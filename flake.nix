@@ -356,6 +356,8 @@
         devShells.ci = dev-shell [ ];
         # `just test` runs tests with `swole test`, and `just bench` times benches with `swole bench`.
         devShells.default = dev-shell [ swole-cli ];
+        # `just mutants`, apart so the default shell and the merge queue never fetch cargo-mutants.
+        devShells.mutants = dev-shell [ pkgs.cargo-mutants ];
         # `just interop`'s live peers: FFmpeg for RTMP and SRT, and libsrt's srt-live-transmit.
         # ffmpeg-headless is the build kodecs-h264-reference binds, so it comes from cache.nixos.org.
         devShells.interop = dev-shell [

@@ -174,6 +174,7 @@ nix develop --command just semver          # check every released crate against 
 
 # Hardware, sanitizers and interop (Linux)
 nix develop --command just miri            # offline FFI tests under Miri
+nix develop --command just mutants <crate> # mutate a crate's unproven Rust and list the changes no test notices (-j8 to go faster)
 nix develop --command just sanitize        # live FFI tests under ASan and LSan
 nix develop --command just nvidia          # kodecs-nvenc NVENC/NVDEC tests on NVIDIA GPUs
 nix develop --command just vaapi           # kodecs-vaapi tests on each Intel and AMD GPU

@@ -593,6 +593,35 @@ fn enforce_body_limit_across_tracks() {
 }
 
 #[test]
+fn a_body_can_fill_its_24_bit_size() {
+	const LIMIT: usize = 0xff_ffff;
+	// The packet type and FourCC take five bytes.
+	let payload = vec![0; LIMIT - 5 + 1];
+	let audio = |data| {
+		AudioMessage::Enhanced(AudioPacket::CodedFrames(Tracks::Single {
+			codec: FourCC::OPUS,
+			data,
+		}))
+	};
+	assert_eq!(audio(&payload[1..]).encode().unwrap().len(), LIMIT);
+	assert_eq!(audio(&payload).encode(), Err(Error::TooLarge));
+}
+
+#[test]
+fn track_lists_compare_every_track() {
+	let track = |id| Track {
+		id,
+		data: b"x".as_slice(),
+	};
+	let (one, both, other) = ([track(1)], [track(1), track(2)], [track(1), track(3)]);
+	let list = |tracks| TrackList::new(tracks).unwrap();
+	let same = both;
+	assert_eq!(list(&both), list(&same));
+	assert_ne!(list(&both), list(&other));
+	assert_ne!(list(&both), list(&one));
+}
+
+#[test]
 fn reject_invalid_media_before_exposing_tracks() {
 	for (bytes, error) in [
 		(b"\xb0".as_slice(), Error::UnsupportedCodec),

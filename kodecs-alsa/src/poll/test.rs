@@ -23,3 +23,8 @@ fn finite_timeouts_never_become_infinite_or_round_down() {
 		assert!(matches!(timeout_ms(Some(timeout)), Err(Error::Alsa(_, libc::EINVAL))));
 	}
 }
+
+#[test]
+fn an_elapsed_timeout_is_no_error() {
+	assert_eq!(poll(&mut [], Some(Duration::ZERO)).unwrap(), 0);
+}

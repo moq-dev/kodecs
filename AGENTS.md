@@ -2,7 +2,7 @@ kodecs is a Cargo workspace of media crates useful without MoQ; `moq-dev/moq` de
 
 # Commands
 
-Run recipes inside the Nix dev shell. Before pushing, run `nix develop --command just ci` for Rattle MIR checks/offline packaging, lint, formatting, compilation (including `wasm32` and Windows cross-checks), tests, doctests, FFI Miri, and Verus proofs on Linux. Like the merge queue, it scopes to crates changed since the merge base with `origin/main` and their dependents; changes to `flake.nix`, `flake.lock`, or files in `quest.toml`'s `invalidate_all` and `shell` lists select the full gate. Nightly runs `just ci --all --no-cache --no-phases`, `just reference`, `just sanitize`, `just interop`, `just semver`, and `just bench`. Use `just test <crate>...` for specific crates and `just --list` for all recipes.
+Run recipes inside the Nix dev shell. Before pushing, run `nix develop --command just ci` for Rattle MIR checks/offline packaging, lint, formatting, compilation (including `wasm32` and Windows cross-checks), tests, doctests, FFI Miri, and Verus proofs on Linux. Like the merge queue, it scopes to crates changed since the merge base with `origin/main` and their dependents; changes to `flake.nix`, `flake.lock`, or files in `quest.toml`'s `invalidate_all` and `shell` lists select the full gate. Nightly runs `just ci --all --no-cache --no-phases`, `just reference`, `just sanitize`, `just interop`, `just semver`, and `just bench`; the weekly Mutants workflow runs `just mutants`. Use `just test <crate>...` for specific crates and `just --list` for all recipes.
 
 On Windows (no Nix), run `just` from Git Bash with the tools Nightly's `windows` job pins on PATH. The merge queue gates on Linux only, so a Windows `just ci` pass does not replace Linux.
 

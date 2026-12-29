@@ -218,3 +218,41 @@ release:
 		fi
 	done <<< "$packages"
 	release-plz release-pr --git-token "$GITHUB_TOKEN"
+
+# Change the Rust no Rattle proof covers one expression at a time and run its crate's tests on each
+# change, in the flake's .#mutants shell: `just mutants kodecs-flv -j8` for one crate, with any of
+# cargo-mutants' options after it, or `just mutants` for every crate in .cargo/mutants.toml, which
+# takes hours. It prints a table and the missed mutants, each a change no test noticed, and leaves
+# the logs and diffs in mutants.out/. Missed mutants do not fail it, only a run that could not test.
+# The Mutants workflow runs it weekly.
+[positional-arguments]
+[doc("Find untested code by mutating it: just mutants [crate] [cargo-mutants options].")]
+mutants *args:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The FFI crates are empty elsewhere, so every mutant would be missed.
+	[ "$(uname -s)" = Linux ] || { echo "just mutants needs Linux" >&2; exit 1; }
+	if ! command -v cargo-mutants > /dev/null; then
+		exec nix develop .#mutants --command just mutants "$@"
+	fi
+	crates=()
+	select=()
+	if [[ $# -gt 0 && $1 != -* ]]; then
+		crates=("$1")
+		select=(--package="$1")
+		shift
+	fi
+	# cargo-mutants passes when it has nothing to test, as for a misspelled or excluded crate.
+	listed=$(cargo mutants --list "${select[@]}" "$@")
+	if [[ -z $listed ]]; then
+		echo "just mutants: no mutants in ${crates[*]:-the workspace}; .cargo/mutants.toml lists the crates it covers" >&2
+		exit 1
+	fi
+	just fetch-tests "${crates[@]}"
+	status=0
+	cargo mutants "${select[@]}" "$@" || status=$?
+	# 2 is a missed mutant and 3 a timeout. Any other failure left mutants untested.
+	case $status in
+		0 | 2 | 3) .github/mutants-report.sh mutants.out/outcomes.json ;;
+		*) exit "$status" ;;
+	esac

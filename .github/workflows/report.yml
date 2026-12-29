@@ -9,6 +9,7 @@ on:
     # Each workflow's `name:`. `just lint` fails when one with a schedule is missing.
     workflows:
       - Fuzz
+      - Mutants
       - Nightly
       - NVIDIA
       - Release

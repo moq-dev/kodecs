@@ -40,3 +40,20 @@ fn format_codes() {
 		));
 	}
 }
+
+/// What `Ctl::pcm_info` asks a card about.
+#[test]
+#[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
+fn info_selects_a_subdevice() {
+	let path = std::env::var_os("KODECS_LIBASOUND").expect("Linux tests require KODECS_LIBASOUND");
+	// SAFETY: the dev shell's KODECS_LIBASOUND is the alsa-lib this crate's bindings target.
+	unsafe { crate::load_from(path) }.unwrap();
+	let mut info = Info::new().unwrap();
+	info.set_device(3);
+	info.set_subdevice(5);
+	assert_eq!((info.get_device(), info.get_subdevice()), (3, 5));
+	for direction in [Direction::Capture, Direction::Playback] {
+		info.set_stream(direction);
+		assert_eq!(info.get_stream().unwrap(), direction);
+	}
+}

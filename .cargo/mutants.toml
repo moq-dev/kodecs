@@ -1,0 +1,59 @@
+# `just mutants`: which handwritten Rust cargo-mutants changes, and how it tests each change.
+
+# The Rust no Rattle proof covers. Every other crate is a proven core or a test harness.
+examine_globs = [
+    # FFI crates, tested against fake drivers.
+    "kodecs-alsa/src/**/*.rs",
+    "kodecs-nvenc/src/**/*.rs",
+    "kodecs-pipewire/src/**/*.rs",
+    "kodecs-v4l/src/**/*.rs",
+    "kodecs-vaapi/src/**/*.rs",
+    # Container and protocol shells.
+    "kodecs-flv/src/**/*.rs",
+    "kodecs-mp4/src/**/*.rs",
+    "kodecs-mpegts/src/**/*.rs",
+    "kodecs-rtmp/src/**/*.rs",
+    "kodecs-rtsp/src/**/*.rs",
+    "kodecs-srt/src/**/*.rs",
+    "kodecs-webrtc/src/**/*.rs",
+    # The H.264 encoder's heuristics. Conformance streams and Verus cover the rest of the crate.
+    "kodecs-h264/src/encode/**/*.rs",
+]
+
+exclude_globs = [
+    # Rust that snek generates from proven MIR.
+    "**/src/generated/**",
+    # Bindings generated from C headers.
+    "kodecs-alsa/src/alsa.rs",
+    "kodecs-nvenc/src/sys/linux_sys/**",
+    "kodecs-pipewire/src/sys.rs",
+    "kodecs-pipewire/src/spa/sys.rs",
+    "kodecs-v4l/src/sys/videodev2.rs",
+    "kodecs-vaapi/src/bindings/libva.rs",
+    # Fuzz harnesses, and the fake driver kodecs-vaapi's fuzzing exposes.
+    "**/fuzz/**",
+    "**/src/fuzz.rs",
+    "kodecs-vaapi/src/mock.rs",
+]
+
+exclude_re = [
+    # Text for people, which no caller parses. `Debug` stays in for kodecs-rtsp, kodecs-webrtc, and
+    # kodecs-srt's keys and options, whose impls hide credentials.
+    '^kodecs-(alsa|mp4|mpegts|nvenc|pipewire|rtmp|v4l|vaapi)/.*<impl (\w+::)*Debug for ',
+    '^kodecs-srt/src/(connection|instant|listener|packet/(data|mod|socket_id|time)|protocol/(output|receiver|sender|time))\b.*<impl (\w+::)*Debug for ',
+    '<impl (\w+::)*Display for \w*Error>::fmt',
+
+    # kodecs-alsa's sound cards, which no test has. Its other tests drive libasound's null PCM.
+    '^kodecs-alsa/src/ctl\.rs:',
+    '^kodecs-alsa/src/card\.rs:.* Card::get_(long)?name ',
+    # Only a leak shows these missing, and `just sanitize` runs the same tests under LeakSanitizer.
+    '^kodecs-alsa/.*<impl Drop for ',
+]
+
+# The fuzz replays are tests behind the `fuzz` feature. Doctests are left out: they cost a link each,
+# and those that need hardware never run.
+all_features = true
+additional_cargo_test_args = ["--tests"]
+
+# The Rattle crates' build scripts list their sources with `git ls-files`.
+copy_vcs = true

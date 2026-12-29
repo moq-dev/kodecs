@@ -28,7 +28,12 @@ fn null_plugin() {
 #[test]
 #[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
 fn rate_plugin() {
-	if !child(true) {
+	if child(true) {
+		// The converter takes only linear formats, unlike the null PCM behind it.
+		let builder = PlaybackBuilder::open(c"test", true).unwrap();
+		assert!(!builder.test_format::<f32>().unwrap());
+		assert!(!builder.test_raw_format(Format::MuLaw).unwrap());
+	} else {
 		spawn(
 			"rate_plugin",
 			"pcm.test { type rate slave { pcm { type null } rate 44100 } }",

@@ -708,6 +708,71 @@ fn parameter_set_hints_are_optional() {
 	}
 }
 
+/// Cameras send stray start codes, truncated units, and units under the wrong name.
+#[test]
+fn parameter_sets_are_trimmed_and_checked() {
+	let codecs = |format: &str, fmtp: &str| {
+		let sdp = format!("v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {format}/90000\r\na=fmtp:96 {fmtp}\r\n");
+		let description = Description::parse("rtsp://camera/live", sdp.as_bytes()).unwrap();
+		description.streams[0].codec().clone()
+	};
+	let base64 = |unit: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, unit);
+
+	let framed = base64(b"\0\0\0\x01\x67\x42\x00\x1f\0\0\0\x01");
+	let short = base64(b"\x68");
+	assert_eq!(
+		codecs(
+			"H264",
+			&format!("packetization-mode=1;sprop-parameter-sets={framed},{short}")
+		),
+		Codec::H264 {
+			sps: vec![Bytes::from_static(b"\x67\x42\x00\x1f")],
+			pps: vec![]
+		}
+	);
+
+	let vps = Bytes::from_static(b"\x40\x01\x0c");
+	// An SPS, a bare header, and a temporal ID of zero, which H.265 forbids.
+	let units = [&vps[..], b"\x42\x01\x01", b"\x40\x01", b"\x40\x00\x0c"].map(base64);
+	assert_eq!(
+		codecs("H265", &format!("sprop-vps={}", units.join(","))),
+		Codec::H265 {
+			vps: vec![vps],
+			sps: vec![],
+			pps: vec![]
+		}
+	);
+}
+
+#[test]
+fn stream_exposes_its_sdp_fields() {
+	let sdp = b"v=0\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 opus/48000/2\r\n";
+	let description = Description::parse("rtsp://camera/live", sdp).unwrap();
+	let stream = &description.streams[0];
+	assert_eq!((stream.media(), stream.payload_type()), ("audio", 97));
+	assert_eq!((stream.clock_rate(), stream.channels()), (48_000, Some(2)));
+}
+
+#[test]
+fn requests_carry_their_headers() {
+	let mut s = Session::new("rtsp://camera/live", None).unwrap();
+	let describe = sent(&mut s, Instant::ZERO);
+	assert!(describe.contains("\r\nAccept: application/sdp\r\n"), "{describe}");
+	assert!(!describe.contains("Session:"), "{describe}");
+	feed(&mut s, Instant::ZERO, &response(1, "", SDP)).unwrap();
+	let setup = sent(&mut s, Instant::ZERO);
+	assert!(!setup.contains("Accept:"), "{setup}");
+	assert!(!setup.contains("Session:"), "{setup}");
+	let reply = response(
+		2,
+		"Session: sid;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
+		&[],
+	);
+	feed(&mut s, Instant::ZERO, &reply).unwrap();
+	let play = sent(&mut s, Instant::ZERO);
+	assert!(play.contains("\r\nSession: sid\r\n"), "{play}");
+}
+
 /// The Authorization header that answers a 401 with these challenge headers.
 fn answer(challenges: &[&str]) -> Result<String, Error> {
 	let credentials = Credentials::new("user", "password", "cnonce").unwrap();
