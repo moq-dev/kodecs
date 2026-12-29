@@ -6,7 +6,8 @@ internal. The packaged crate has no dependencies.
 ```sh
 just test kodecs-aac kodecs-aac-harness
 bash kodecs-aac-harness/parity.sh
-bash kodecs-aac-harness/vectors.sh
+nix develop .#interop --command bash kodecs-aac-harness/vectors.sh
+nix develop .#interop --command bash kodecs-aac-harness/he.sh
 bash kodecs-aac-harness/bench.sh
 swole sim --report .tmp/alloc.json -- -p kodecs-aac-harness --bench decode
 swole bench -- -p kodecs-aac-harness --bench encode

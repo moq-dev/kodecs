@@ -4,13 +4,13 @@
 
 ## Software codecs
 
-- [kodecs-yuv](kodecs-yuv/README.md) — [API and proof boundary](rattle/kodecs_yuv/README.md) for 8-bit color conversion and CPU scaling.
+- [kodecs-yuv](rattle/kodecs_yuv/README.md) — 8-bit I420/NV12/YUYV color conversion and CPU scaling (`to_rgb`, `from_rgb`, `repack`, `Scaler`).
 - [kodecs-aac](kodecs-aac/README.md) — AAC-LC and HE-AAC v1/v2 decoding, AAC-LC encoding. Use `Decoder::new(asc)` for raw access units or `Decoder::from_adts(first_frame)` for ADTS. Pass the first frame to decode too. Both output methods return samples per channel in MPEG channel order. `Encoder::new(rate, layout, bitrate)` takes 1024 samples per channel at a time in WAVE order and gives raw access units, with `config()` as their ASC.
 - [kodecs-aec](kodecs-aec/README.md) — echo cancellation, noise suppression, gain control and limiting. [Pipeline example](kodecs-aec/examples/pipeline.rs). Per 10 ms of planar `f32`, give `AudioProcessor::process_render` the playback, then `process_capture` the microphone, which it cleans in place.
 - [kodecs-h264](kodecs-h264/README.md) — AVC syntax, decode through High, encode Constrained Baseline (default) or Main (`encode::Profile::Main`). [Streaming I420 example](kodecs-h264/examples/roundtrip.rs).
   - Disable default features for syntax only. Add `decode` for decoding. The default `encode` feature includes `decode`.
-  - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `split_annex_b` on complete input, then give `Decoder::unit` one raw NAL without its start code. Push pieces through the handle and finish it.
-  - Drain `next_picture()` as you go and after `flush()`, even on `Err(Error::Incomplete)`. If the VUI omits reorder depth, use `decode::Config::reorder = Some(0)` only for known output-order streams.
+  - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `Decoder::decode_access_unit(&au, tag)` for whole Annex B access units (checking `AccessUnit::{lost, abandoned}` on `Ok`), or `Decoder::unit(tag)` with one raw NAL without its start code to push pieces and finish it.
+  - Drain `next_picture()` as you go (including after a decode error, for pictures already completed) and after `flush()`, which returns `Option<u64>` for a last picture still missing slices. If the VUI omits reorder depth, use `decode::Config::reorder = Some(0)` only for known output-order streams.
   - Decoded `PlaneRef.data` spans `(height - 1) * stride + width` bytes. Copy only the visible width per row.
 - [kodecs-h265](rattle/kodecs_h265/README.md) — HEVC syntax. Create `Units` from an Annex-B byte slice and call `next(max_bytes)`. Dispatch valid NAL units to `Parser`'s `parse_vps`, `parse_sps`, `parse_pps` or `parse_slice`.
 - [kodecs-opus](kodecs-opus/README.md) — [Stereo example with packet loss](kodecs-opus/examples/roundtrip.rs). Use `Mapping::family0(channels)?` for mono/stereo decode. Encode with the channel count and an application.
@@ -19,7 +19,7 @@
 
 ## WebAssembly and measurements
 
-- `nix develop --command just clippy kodecs-h264 kodecs-h265 kodecs-opus` checks these codecs on `wasm32-unknown-unknown`, including all three H.264 feature sets.
+- `nix develop --command just clippy` checks `wasm32-unknown-unknown` for `kodecs-aac` and `kodecs-aec` (both with and without `+simd128`), `kodecs-h264` (all three feature sets), `kodecs-h265`, `kodecs-mp4`, `kodecs-opus`, and `kodecs-rtsp`.
 - [Browser lab](demo/README.md) — isolated [Rust bindings](demo/wasm/src/lib.rs). On Linux, run `nix develop .#demo --command just demo-test` for Chromium timings, WebCodecs pixel comparisons and the full module size.
 - [Benchmark report](BENCHMARKS.md) — native speed, quality, stripped sizes and a decoder-only H.264 WASM size probe. Check the measured commit before applying results to current code. Regenerate on Linux with `nix develop --command just bench-report`.
 
@@ -39,5 +39,5 @@
 - [kodecs-vaapi](kodecs-vaapi/README.md) — Intel/AMD. Decode whole Annex B AVC/HEVC access units to packed NV12. Encode AVC, HEVC or AV1 from NV12 or DMA-BUF.
 - [kodecs-nvenc](kodecs-nvenc/README.md) — NVIDIA. Supply whole Annex B AVC/HEVC access units to NVDEC. NVDEC also decodes AV1. Share NV12 `cuda::Buffer`s with NVENC.
 
-CI runs both examples and runs README doctests (hardware examples compile only).
-Run either with `nix develop --command cargo run -p kodecs-h264 --example roundtrip` or `nix develop --command cargo run -p kodecs-opus --example roundtrip`.
+CI builds all examples (running `#[test]` harnesses in the `kodecs-h264` and `kodecs-opus` roundtrips) and runs README doctests (`no_run` hardware examples compile only).
+Run the runnable examples with `nix develop --command cargo run -p <crate> --example <name>`: `kodecs-h264` (`roundtrip`), `kodecs-opus` (`roundtrip`), `kodecs-aac` (`roundtrip`), `kodecs-aec` (`pipeline`), and `kodecs-mp4` (`record`).

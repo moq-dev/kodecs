@@ -1,6 +1,6 @@
 # Migrating kodecs-rtmp
 
-## After kodecs-rtmp 0.7
+## kodecs-rtmp 0.7 -> 0.8
 
 Replace `Io::outgoing()` with `Io::outgoing_slices`. It borrows the next batch of
 headers and payloads in wire order. Use `Io::outgoing_len()` for backpressure.

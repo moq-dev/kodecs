@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# From the root dev shell. Check the encoder against FFmpeg, and then the
-# decoder. Pin the ISO/IEC 14496-26 streams before passing
+# Run in the interop development shell (`nix develop .#interop`). Check the encoder
+# against FFmpeg, and then the decoder. Pin the ISO/IEC 14496-26 streams before passing
 # them to FFmpeg. No fixtures need to be installed on the build host.
 set -euo pipefail
 cd "$(dirname "$0")/.."

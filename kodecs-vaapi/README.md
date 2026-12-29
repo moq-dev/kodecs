@@ -56,15 +56,12 @@ requires the caller to recreate it before more submissions.
   formats go through the same video processor call untested.
   Checked on Intel Meteor Lake (iHD 26.1.5) by decoding with ffmpeg: luma
   above 35 dB PSNR against the source, and RGB converted to BT.601 and BT.709
-  to within a few code values. Run these tests for both codecs with
-  `just vaapi`, which runs them on each Intel and AMD render node in turn. Both codecs pass them on Intel
-  Arrow Lake (iHD 26.3.5) and AMD Radeon RX 9070 (radeonsi, Mesa 26.2.5),
-  where the test checks that the settled rate stays at most 25% above target
-  before and after a change from 2 Mbps to 250 kbps.
-  AV1 hardware tests on desktop pass 39/39 on the AMD Radeon RX 9070
-  (`radeonsi`, `/dev/dri/renderD129`) with the default qindex range `32..=255`.
-  Intel Arrow Lake (`iHD`, `/dev/dri/renderD128`) passes all 40 VA-API
-  hardware tests, including the H.265 low-QP regression and AV1 tests.
+  to within a few code values. Run `just vaapi` to execute the hardware suite
+  across every Intel and AMD render node, checking H.264/H.265 settled rate
+  stays at most 25% above target before and after a 2 Mbps to 250 kbps change
+  (passing on Intel Arrow Lake iHD 26.3.5 and AMD Radeon RX 9070 radeonsi /
+  Mesa 26.2.5), H.265 low-QP regressions, and AV1 encode with the default
+  `32..=255` qindex range.
 - **DMA-BUF import and video post-processing.** `dmabuf` wraps a DRM PRIME
   buffer as a surface without copying it; `vpp` blits one surface into another
   through `VAEntrypointVideoProc`, scaling, converting, and re-tiling on the

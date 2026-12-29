@@ -54,7 +54,8 @@ For a continuous stream, follow the [round trip](https://github.com/moq-dev/kode
 
 The parsers take frames and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, and bit
 depths up to 14. `Sps::check_decoder_scope` tells a decoder whether a sequence
-is progressive 8-bit 4:2:0 within its level.
+is progressive 8-bit 4:2:0 within a Table A-1 level (promoting an understated
+wire `level_idc` via `Sps::effective_level`).
 
 - `Parser::new(max_bytes)` frames an Annex B stream (`next`) or takes one NAL
   unit (`parse`), keeps the stream's parameter sets, and parses slice headers
@@ -126,15 +127,24 @@ is progressive 8-bit 4:2:0 within its level.
   builds reference picture lists (8.2.4), and orders output (C.4) for frames,
   each with a handle of any type `H`.
 
+## Features
+
 `Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
 `default-features = false` leaves the syntax alone, as `kodecs-mpegts` takes it.
 The `dpb` feature, which `decode` brings, adds only the buffer.
+The `internals` feature names each motion compensation kernel for this
+repository's tests and per-kernel benchmarks, outside any semver promise.
 
-The parsers refuse malformed input, frames larger than their level allows, slice
-groups with an `Error`.
-Verus proves they stay within the bounds the largest level sets, and that the
-decoder's CAVLC macroblock parsers and picture sizing do too. It also checks
-reference plane padding.
+## Verification
+
+The parsers refuse malformed input, frames larger than level 6.2 allows, and
+slice groups with an `Error`. When an SPS understates `level_idc`,
+`Sps::effective_level` promotes it to the smallest Table A-1 level that fits
+the picture and its declared DPB (up to level 6.2), and `Decoder` enforces
+`Config::max_level` against that effective level.
+Verus proves the parsers stay within the bounds the largest level sets, and
+that the decoder's CAVLC macroblock parsers and picture sizing do too. It also
+checks reference plane padding.
 
 Rattle proves termination and safety of the 64-bit MIR for the CABAC arithmetic
 engine and the scalar and vector motion compensation kernels. Its contracts
@@ -157,21 +167,23 @@ moving the `dpb` handles. Unit tests, `klaw` models, and the conformance streams
 check the `dpb` wrapper. On 64-bit targets the translation leaves out the bounds
 and overflow checks that the proofs make redundant.
 
-The published crate includes the generated Rust and builds offline with Cargo
-alone. For a Git checkout use the workspace Nix shell and run
-`just rattle-check` before building.
-
-The translation supports little-endian 64-bit targets, wasm32, and 32-bit Arm,
-so `dpb` and the codecs build only there. The syntax builds anywhere. The
-[fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
+The [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same
 values, that a stream decodes the same pushed in random pieces as whole, and that
 every access unit's picture is output or reported lost, never both.
 The `kernels` target compares motion compensation kernels with their scalar
 counterparts, using guard pages to catch out-of-bounds accesses.
 The conformance streams decode bit for bit with every motion compensation kernel
-set the CPU runs, which the `internals` feature names for this repository's
-tests and per-kernel benchmarks, outside any semver promise.
+set the CPU runs.
+
+## Packaging and targets
+
+The published crate includes the generated Rust and builds offline with Cargo
+alone. For a Git checkout use the workspace Nix shell and run
+`just rattle-check` before building.
+
+The translation supports little-endian 64-bit targets, wasm32, and 32-bit Arm,
+so `dpb` and the codecs build only there. The syntax builds anywhere.
 [Migration notes](MIGRATE.md) cover each breaking release.
 
 Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

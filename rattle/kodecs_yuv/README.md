@@ -1,6 +1,6 @@
 # kodecs-yuv
 
-Experimental 8-bit conversion and resizing with no dependencies. Supply borrowed
+8-bit YUV conversion and resizing with no dependencies. Supply borrowed
 planes with byte strides, including any padding. A final row may end after
 its last visible byte. Width must be positive and even. Height must be positive
 and even for I420 and NV12. YUYV also accepts an odd height.
@@ -62,4 +62,3 @@ Run `cargo test -p kodecs-yuv -- --nocapture` for error and PSNR measurements.
 
 Git builds use the pinned snek via the workspace development shell.
 `just rattle-package` materializes Rust in the archive for offline Cargo builds.
-Release automation is disabled during evaluation.

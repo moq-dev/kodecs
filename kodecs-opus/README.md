@@ -92,7 +92,7 @@ The port covers libopus's non-ML core: the 1.5 and 1.6 neural features (DRED, De
 OSCE, and bandwidth extension) stay out. The encoder runs at libopus's default complexity
 with variable bitrate, as `Encoder`'s settings expose.
 
-[`kodecs-opus-harness`](../kodecs-opus-harness) checks decoding and encoding bit for bit against
+[`kodecs-opus-harness`](https://github.com/moq-dev/kodecs/tree/main/kodecs-opus-harness) checks decoding and encoding bit for bit against
 scalar C libopus 1.6.1, including RFC 8251's vectors, packet loss, and differential fuzzing.
 
 The `internals` feature, which no semver promise covers, names each kernel with fixed input for
