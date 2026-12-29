@@ -41,6 +41,16 @@ try {
     await page.click("[data-tab="+id+"]");
     await page.locator("#"+id).waitFor({state:"visible"});
   };
+  // The name and size of every slice, across all pages of the syntax tree.
+  async function slices() {
+    const found = [];
+    for (;;) {
+      const rows = await page.locator("#syntax-tree summary").allTextContents();
+      found.push(...rows.filter(row => / slice · /.test(row)).map(row => row.replace(/Byte \d+ · /," ")));
+      if (await page.isDisabled("#next")) return found;
+      await page.click("#next");
+    }
+  }
   const frameHash = "361d11f8c894c0ea2cfdcf65550a8cc7c119ca1c7029b56cc2637edc541eb77f";
   async function exact() {
     assert.equal(await get("webcodecs-status"),"4 identical / 4");
@@ -82,6 +92,8 @@ try {
   await wait("inspector-status",/H.265 · syntax only/);
   assert.match(await get("syntax-tree"),/VPS[\s\S]+SPS[\s\S]+PPS[\s\S]+slice/);
   assert.ok(await page.isDisabled("#chunk-slider"));
+  const hevcSlices = await slices();
+  assert.equal(hevcSlices.length,10);
   // B pictures leave both decoders in display order, not the order they arrive in.
   await page.setInputFiles("#stream-file","kodecs-h264/tests/data/bframes_64x64_pattern_30f.h264");
   await wait("inspector-status",/30 frames · bframes/);
@@ -90,20 +102,41 @@ try {
   assert.equal(await get("pixel-delta"),"0");
   assert.equal(await get("sha-match"),"Match");
   const mp4 = Buffer.from(await Bun.file("demo/tests/sample.mp4").arrayBuffer());
-  const damaged = Buffer.from(mp4);
-  damaged.write("free",damaged.indexOf("stco"));
+  const damage = (box,offset,...bytes) => {
+    const file = Buffer.from(mp4);
+    file.set(bytes,file.lastIndexOf(box)+offset);
+    return file;
+  };
   for (const [buffer,message] of [
-    [Buffer.from("This text is not a movie."),"Invalid MP4: no movie header"],
-    [damaged,"Invalid MP4: damaged boxes"],
-    [mp4.subarray(0,mp4.length-20),"Invalid MP4: truncated samples"]
+    [Buffer.from("This text is not a movie."),"missing MP4 box moov"],
+    [Buffer.alloc(0),"missing MP4 box moov"],
+    [damage("stco",0,...Buffer.from("free")),"invalid MP4 sample table: samples without chunk offsets"],
+    [damage("avc1",0,...Buffer.from("mp4v")),"no AVC or HEVC track"],
+    [damage("avcC",4,0),"damaged video configuration"],
+    [damage("mdat",4,255),"damaged NAL length"],
+    [mp4.subarray(0,mp4.length-20),"a sample of 1718 bytes at byte 6168 lies outside the MP4 file's media"]
   ]) {
     await page.setInputFiles("#stream-file",{name:"broken.mp4",mimeType:"video/mp4",buffer});
-    await page.locator("#inspector-status.error").getByText(message,{exact:true}).waitFor();
+    await page.locator("#inspector-status.error").getByText("Invalid MP4: "+message,{exact:true}).waitFor();
   }
-  // A good file clears the error.
-  await page.setInputFiles("#stream-file","demo/tests/sample.mp4");
-  await wait("inspector-status",/4 frames · sample.mp4/);
+  // A good file clears the error. The seekable file indexes its samples in the moov. The other has
+  // the same pictures in a moof, behind an audio track.
+  for (const name of ["sample.mp4","fragmented.mp4"]) {
+    await page.setInputFiles("#stream-file","demo/tests/"+name);
+    await wait("inspector-status",new RegExp("4 frames · "+name));
+    await exact();
+  }
+  // Damage to the audio description leaves the video readable.
+  const silent = Buffer.from(await Bun.file("demo/tests/fragmented.mp4").arrayBuffer());
+  assert.ok(silent.includes("esds"));
+  silent.fill(255,silent.indexOf("esds")+8,silent.indexOf("esds")+12);
+  await page.setInputFiles("#stream-file",{name:"audio.mp4",mimeType:"video/mp4",buffer:silent});
+  await wait("inspector-status",/4 frames · audio.mp4/);
   await exact();
+  await page.setInputFiles("#stream-file","demo/tests/hevc.mp4");
+  await wait("inspector-status",/H.265 · syntax only · hevc.mp4/);
+  assert.match(await get("syntax-tree"),/VPS[\s\S]+SPS[\s\S]+PPS[\s\S]+slice/);
+  assert.deepEqual(await slices(),hevcSlices);
 
   await tab("opus");
   await page.click("#opus-run");
@@ -177,7 +210,7 @@ try {
   const wasm = Buffer.from(await Bun.file(root+"/pkg/kodecs_demo_wasm_bg.wasm").arrayBuffer());
   assert.equal(sizes.raw,wasm.byteLength);
   for (const path of [process.env.HOME,process.cwd()]) assert.ok(!wasm.includes(path),"WASM leaks "+path);
-  const fixtures = [root+"/assets/fixture.h264",root+"/assets/fixture.h265","demo/tests/sample.mp4"];
+  const fixtures = [root+"/assets/fixture.h264",root+"/assets/fixture.h265",..."sample fragmented hevc".split(" ").map(name=>"demo/tests/"+name+".mp4")];
   const bytes = fixtures.reduce((sum,path)=>sum+Bun.file(path).size,0);
   assert.ok(bytes<500*1024);
   assert.deepEqual(errors,[]);
@@ -186,7 +219,7 @@ try {
     times.sort((a,b) => a-b);
     console.log(chunk,"B chunks · 4/4 identical · ms/clip median",times[2],"range",times[0],"-",times[4]);
   }
-  console.log("3 tabs, WebGL2, exact WebCodecs with B frames and mismatch, CSP, MP4, HEVC, Opus ranges, DTX, PLC, mic, QP/VBR/CBR, PSNR "+psnr+" dB, "+bytes+" fixture bytes, zero errors");
+  console.log("3 tabs, WebGL2, exact WebCodecs with B frames and mismatch, CSP, MP4, fMP4, HEVC, Opus ranges, DTX, PLC, mic, QP/VBR/CBR, PSNR "+psnr+" dB, "+bytes+" fixture bytes, zero errors");
 } catch (error) {
   console.error(errors,await page?.locator("section:visible").innerText());
   throw error;

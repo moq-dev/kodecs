@@ -1,51 +1,11 @@
-import init, {Decoder, Parser, nal_ranges} from "./pkg/kodecs_demo_wasm.js";
+import init, {Decoder, Mp4, Parser, nal_ranges} from "./pkg/kodecs_demo_wasm.js";
 import {difference, frameData} from "./media.js";
 
-// MP4Box resolves track/sample tables, including interleaved audio and fragmented movies.
-// Reframe just the selected video track, including the out-of-band parameter sets.
-async function demux(buffer) {
-  const {createFile} = await import("./mp4box.js");
-  const file = createFile();
-  file.onError = (_, message) => { throw Error(message); };
-  let info, track, samples;
-  try {
-    buffer.fileStart = 0;
-    file.appendBuffer(buffer);
-    file.flush();
-    info = file.getInfo();
-    track = info.videoTracks?.find(t => /^(avc[13]|hvc1|hev1)\./.test(t.codec));
-    samples = track && file.getTrackSamplesInfo(track.id);
-  } catch (cause) {
-    // MP4Box dereferences missing boxes, so a damaged file can surface as its TypeError.
-    throw Error("Invalid MP4: damaged boxes", {cause});
-  }
-  if (!info.hasMoov) throw Error("Invalid MP4: no movie header");
-  if (!track) throw Error("MP4 needs an AVC or HEVC track");
-  const hevc = /^(hvc1|hev1)/.test(track.codec);
-  const parts = [];
-  const start = new Uint8Array([0,0,0,1]);
-  let current;
-  for (const {description, offset, size} of samples) {
-    const config = hevc ? description?.hvcC : description?.avcC;
-    if (!config) throw Error("Missing MP4 video configuration");
-    if (offset + size > buffer.byteLength) throw Error("Invalid MP4: truncated samples");
-    if (current !== config) {
-      const sets = hevc ? config.nalu_arrays.flat() : [...config.SPS, ...config.PPS];
-      for (const {data} of sets) parts.push(start,data);
-      current = config;
-    }
-    const sample = new Uint8Array(buffer, offset, size);
-    const lengthSize = config.lengthSizeMinusOne + 1;
-    for (let i=0; i<size;) {
-      if (i + lengthSize > size) throw Error("Missing MP4 NAL length");
-      let length = 0;
-      for (let j=0; j<lengthSize; j++) length = length * 256 + sample[i++];
-      if (!length || i+length > size) throw Error("Invalid MP4 NAL length");
-      parts.push(start, sample.subarray(i,i+length));
-      i += length;
-    }
-  }
-  return {bytes: new Uint8Array(await new Blob(parts).arrayBuffer()), hevc};
+function demux(file) {
+  const mp4 = new Mp4(file);
+  // Taking the stream frees the binding, so read the codec first.
+  const {hevc} = mp4;
+  return {bytes:mp4.annex_b(), hevc};
 }
 
 function parse(bytes, hevc) {
@@ -158,10 +118,10 @@ async function compare(frame, ref) {
 
 async function inspect({file,chunk}) {
   await init();
-  const buffer = await file.arrayBuffer();
+  const input = new Uint8Array(await file.arrayBuffer());
   const {bytes,hevc} = /\.mp4$/i.test(file.name)
-    ? await demux(buffer)
-    : {bytes:new Uint8Array(buffer), hevc:/\.(h?265|hevc)$/i.test(file.name)};
+    ? demux(input)
+    : {bytes:input, hevc:/\.(h?265|hevc)$/i.test(file.name)};
   const {codec,pictures} = parse(bytes,hevc);
   if (hevc) return;
   if (!pictures.length) throw Error("No AVC pictures");

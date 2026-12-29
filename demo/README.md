@@ -1,6 +1,6 @@
 # kodecs browser lab
 
-This directory contains a static, zero-backend browser lab. `just demo-build` emits the complete site to `demo/dist/`, including the isolated Rust/WASM wrapper, its size manifest, MP4Box.js for local demuxing, license notices, and short permissively licensed fixtures. The browser performs decoding and encoding locally. No API, relay, upload endpoint, or runtime server is required.
+This directory contains a static, zero-backend browser lab. `just demo-build` emits the complete site to `demo/dist/`, including the isolated Rust/WASM wrapper, its size manifest, license notices, and short permissively licensed fixtures. The browser performs decoding and encoding locally. No API, relay, upload endpoint, or runtime server is required.
 
 ## Build and test
 
@@ -13,7 +13,7 @@ python3 -m http.server --bind 127.0.0.1 --directory demo/dist
 
 Open <http://127.0.0.1:8000> in a browser with WebGL2. Use localhost or HTTPS for the microphone and WebCodecs. The included samples work without a microphone or local files.
 
-- **Inspector** starts with a four-frame H.264 sample. Move the payload slider to see how many macroblocks are ready before each slice ends. The comparison needs a WebCodecs decoder for the stream's AVC profile. H.265 inspection covers syntax only.
+- **Inspector** starts with a four-frame H.264 sample. Move the payload slider to see how many macroblocks are ready before each slice ends. The comparison needs a WebCodecs decoder for the stream's AVC profile. H.265 inspection covers syntax only. MP4 and fragmented MP4 files open through `kodecs-mp4`, which shows the pictures that the edit list presents and refuses a video track with several sample descriptions.
 - **Opus playground** plays synthetic speech or your microphone. Add packet loss to hear concealment, then switch between raw and decoded audio.
 - **Round-trip** encodes a moving pattern. Change the quantizer or target bitrate and compare picture quality, bitrate and frame sizes.
 
@@ -34,7 +34,7 @@ The [test](tests/smoke.js) alternates chunk sizes for five measured runs each. E
 
 The inspector sums elapsed time in the first four WASM `Decoder.decode` calls, including input copies, chunk processing and any lazy compilation. Worker startup, syntax inspection, I420 output copies, hashing, WebCodecs and rendering fall outside that interval. Timings depend on the host and browser.
 
-The full H.264, H.265 and Opus module measured **712,283 bytes** after `wasm-opt -Oz` and **278,175 bytes** with Brotli quality 11. These sizes exclude JS and fixtures. The build used Rust 1.98.1, wasm-bindgen 0.2.130 and Binaryen 133. For the smaller H.264 decode-only probe and native results, see the [benchmark report](../BENCHMARKS.md).
+The full H.264, H.265, MP4 and Opus module measured **863,903 bytes** after `wasm-opt -Oz` and **344,295 bytes** with Brotli quality 11. These sizes exclude JS and fixtures. The build used Rust 1.98.1, wasm-bindgen 0.2.130 and Binaryen 133. For the smaller H.264 decode-only probe and native results, see the [benchmark report](../BENCHMARKS.md).
 
 ## Cloudflare Pages
 

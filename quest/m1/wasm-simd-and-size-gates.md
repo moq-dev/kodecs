@@ -10,9 +10,7 @@ Node WebAssembly parity checks for `kodecs-h264`, `kodecs-opus`, and
 `#822`/`#848`-class binary bloat automatically, and run `just demo-test` in
 Nightly so Chromium WebCodecs pixel parity never rots silently.
 
-Non-goals: replacing `mp4box` in `demo/` with `kodecs-mp4` (split out to
-[demo-replace-mp4box-with-kodecs-mp4](/quest/m2/demo-replace-mp4box-with-kodecs-mp4.md));
-blocking PRs on noisy host-dependent timing regressions (speed stays in `swole`
+Non-goals: blocking PRs on noisy host-dependent timing regressions (speed stays in `swole`
 benchmarks; this gate enforces deterministic binary/WASM byte budgets).
 
 ## Plan
@@ -85,5 +83,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 ## Related
 
 - [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md) - may create `kodecs-opus-harness/parity.sh` and `wasm32` harness gating first; reuse and wire into `just/gate.just` here
-- [demo-replace-mp4box-with-kodecs-mp4](/quest/m2/demo-replace-mp4box-with-kodecs-mp4.md) - removes `mp4box` from the browser lab tested here
 - [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - refreshes `BENCHMARKS.md` after H.264 Rattle Wave 3

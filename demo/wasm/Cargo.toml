@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 [dependencies]
 kodecs-h264 = { path = "../../kodecs-h264", features = ["internals"] }
 kodecs-h265 = { path = "../../rattle/kodecs_h265" }
+kodecs-mp4 = { path = "../../kodecs-mp4" }
 kodecs-opus = { path = "../../kodecs-opus" }
 wasm-bindgen = "=0.2.130"
 

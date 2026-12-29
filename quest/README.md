@@ -15,7 +15,7 @@ x86-64 AVX2 and NVENC mock fuzzing, and trustworthy Nightly hardware CI.
 m2 holds completing the native Rattle port of `kodecs-h264` and retiring Verus
 (`rattle-port/`), adopting advanced Rattle and AnTT capabilities
 (`rattle-advanced-features/`), pruning dual Rattle layouts, compat crutches,
-fat Rust shells (`shrink-rust-shells/`), and browser `mp4box`, adding Nightly
+and fat Rust shells (`shrink-rust-shells/`), adding Nightly
 mutation testing, owning the remaining platform hardware video backends
 (`platform-hw-backends/`), building clean-room native-Rattle `kodecs-webrtc`
 (`kodecs-webrtc/`), pushing the post-Rattle codec frontier

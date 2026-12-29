@@ -17,12 +17,11 @@ demo-build:
 	mkdir -p demo/dist/pkg
 	cp -a demo/web/. demo/dist/
 	bun install --cwd demo --frozen-lockfile
-	bun build demo/node_modules/mp4box/dist/mp4box.all.mjs --minify --outfile demo/dist/mp4box.js
 	cp rattle/kodecs_h265/LICENSE demo/dist/assets/kodecs-h265.txt
 	cp rattle/kodecs_h265/LICENSE-rbsp-MIT demo/dist/assets/kodecs-h265-rbsp.txt
+	cp kodecs-mp4/LICENSE-MIT demo/dist/assets/kodecs-mp4.txt
 	cp kodecs-opus/LICENSE demo/dist/assets/kodecs-opus.txt
 	cp LICENSE-MIT demo/dist/assets/kodecs.txt
-	cp demo/node_modules/mp4box/LICENSE demo/dist/assets/mp4box.txt
 	wasm-bindgen demo/wasm/target/wasm32-unknown-unknown/release/kodecs_demo_wasm.wasm --out-dir demo/dist/pkg --target web
 	wasm-opt -Oz --strip-debug --strip-producers demo/dist/pkg/kodecs_demo_wasm_bg.wasm -o demo/dist/pkg/kodecs_demo_wasm_bg.optimized.wasm
 	mv demo/dist/pkg/kodecs_demo_wasm_bg.optimized.wasm demo/dist/pkg/kodecs_demo_wasm_bg.wasm

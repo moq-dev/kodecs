@@ -10,6 +10,8 @@ use kodecs_opus as opus;
 use std::num::NonZeroU32;
 use wasm_bindgen::prelude::*;
 
+mod mp4;
+
 fn error(e: impl std::fmt::Display) -> JsError {
 	JsError::new(&format!("{e:#}"))
 }

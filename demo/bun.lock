@@ -3,17 +3,12 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "dependencies": {
-        "mp4box": "2.6.0",
-      },
       "devDependencies": {
         "playwright-core": "1.66.1",
       },
     },
   },
   "packages": {
-    "mp4box": ["mp4box@2.6.0", "", {}, "sha512-qsq+0GXcZfbrDpG6CrSsooha4R9+lMBnYGaaIjKgD/7dSddyERe9Q2FaGceXFvGfRLuAJkFrbI6MOZZInAVpGQ=="],
-
     "playwright-core": ["playwright-core@1.66.1", "", { "bin": { "playwright-core": "cli.js" } }, "sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg=="],
   }
 }

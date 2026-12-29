@@ -3,8 +3,5 @@
   "type": "module",
   "devDependencies": {
     "playwright-core": "1.66.1"
-  },
-  "dependencies": {
-    "mp4box": "2.6.0"
   }
 }
