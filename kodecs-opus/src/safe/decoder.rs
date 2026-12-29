@@ -1,7 +1,7 @@
 //! The decoder, whose streams are in Rattle, behind their allocations.
 
 use super::{Error, SampleRate};
-use crate::api::{self, DecodeError, DecodeMode, OpusStream};
+use crate::api::{self, DecodeError, DecodeMode, Streams};
 
 /// Decoder output gain, in the signed Q7.8 dB units used by OpusHead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl Mapping {
 /// ```
 pub struct Decoder {
 	rate: SampleRate,
-	streams: Vec<OpusStream>,
+	streams: Streams,
 	table: Vec<u8>,
 	/// One stream's PCM, sized for the longest packet.
 	scratch: Vec<f32>,
@@ -119,21 +119,15 @@ impl Decoder {
 	/// Decode to the output channels in `mapping` at `rate`.
 	/// Use [`Mapping::mono`] or [`Mapping::stereo`] for a single stream.
 	pub fn new(rate: SampleRate, mapping: &Mapping) -> Result<Self, Error> {
-		let streams = usize::from(mapping.streams);
-		let coupled = usize::from(mapping.coupled);
-		let mut decoders = Vec::new();
-		decoders.try_reserve_exact(streams).map_err(|_| Error::AllocFail)?;
-		for index in 0..streams {
-			decoders.push(api::opus_stream(rate, index < coupled));
-		}
+		let streams = Streams::new(rate, mapping.streams, mapping.coupled).ok_or(Error::AllocFail)?;
 		// One stream's samples of the longest packet, 120 ms, so no decode allocates.
 		let mut scratch = Vec::new();
-		let scratch_len = rate.hz() as usize * 3 / 25 * if coupled > 0 { 2 } else { 1 };
+		let scratch_len = rate.hz() as usize * 3 / 25 * if mapping.coupled > 0 { 2 } else { 1 };
 		scratch.try_reserve_exact(scratch_len).map_err(|_| Error::AllocFail)?;
 		scratch.resize(scratch_len, 0.0);
 		Ok(Self {
 			rate,
-			streams: decoders,
+			streams,
 			table: mapping.table.clone(),
 			scratch,
 		})
@@ -151,9 +145,7 @@ impl Decoder {
 
 	/// Scale the output starting with the next call. Resets keep the gain.
 	pub fn set_gain(&mut self, gain: Gain) {
-		for stream in &mut self.streams {
-			stream.set_gain(gain.q7_8());
-		}
+		self.streams.set_gain(gain.q7_8());
 	}
 
 	/// Decode a nonempty packet into unclipped interleaved PCM, returning samples per channel.
@@ -245,16 +237,12 @@ impl Decoder {
 	/// Like libopus, an FEC decode can report a nonzero range even when the
 	/// carrier has no redundancy. Use [`super::packet::has_lbrr`] for inspection.
 	pub fn final_range(&self) -> u32 {
-		self.streams
-			.iter()
-			.fold(0, |range, stream| range ^ stream.final_range())
+		self.streams.final_range()
 	}
 
 	/// Forget all history, as if newly created, keeping the gain.
 	pub fn reset(&mut self) {
-		for stream in &mut self.streams {
-			stream.reset();
-		}
+		self.streams.reset();
 	}
 }
 

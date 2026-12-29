@@ -89,30 +89,36 @@ fn separator(rest: &[u8]) -> usize
 }
 
 fn text(bytes: &[u8], out: &mut Vec<u8>) -> bool {
-    let mut count: usize = 0;
-    let mut any = false;
-    let mut i = 0;
-    let mut start = 0;
     let before = out.len();
-    'parts: while i < bytes.len() {
-        let skip = separator(&bytes[i..]);
-        if skip == 0 {
-            i += 1;
-        } else {
-            if start < i {
-                if count >= MAX_ENTRIES { out.truncate(before); return false; }
-                count += 1;
-                any |= add(&bytes[start..i], out);
+    let mut complete = false;
+    do {
+        let mut count: usize = 0;
+        let mut any = false;
+        let mut i = 0;
+        let mut start = 0;
+        'parts: while i < bytes.len() {
+            let skip = separator(&bytes[i..]);
+            if skip == 0 {
+                i += 1;
+            } else {
+                if start < i {
+                    if count >= MAX_ENTRIES { return false; }
+                    count += 1;
+                    any |= add(&bytes[start..i], out);
+                }
+                i += skip;
+                start = i;
             }
-            i += skip;
-            start = i;
         }
+        if start < bytes.len() {
+            if count >= MAX_ENTRIES { return false; }
+            any |= add(&bytes[start..], out);
+        }
+        complete = true;
+        any
+    } finally {
+        if !complete { out.truncate(before); }
     }
-    if start < bytes.len() {
-        if count >= MAX_ENTRIES { out.truncate(before); return false; }
-        any |= add(&bytes[start..], out);
-    }
-    any
 }
 
 pub fn fourcc(value: Value<'_>, accepted: Option<u32>, out: &mut Vec<u8>) -> Result<bool, Amf0Error> {

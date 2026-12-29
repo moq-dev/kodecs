@@ -144,11 +144,14 @@ impl Decoder {
         ensures { self.new.start ≤ length bytes.now }
         ensures { (run : _) → result ≡ Ok (Some run) → run.start ≤ self.new.start }
     {
-        let result = self.read(bytes);
-        if result.is_err() {
-            self.poison();
+        let mut complete = false;
+        do {
+            let run = self.read(bytes)?;
+            complete = true;
+            Ok(run)
+        } finally {
+            if !complete { self.poison(); }
         }
-        result
     }
 
     pub fn poison(&mut self)

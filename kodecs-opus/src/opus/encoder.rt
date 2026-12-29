@@ -5,6 +5,7 @@
 //! Only what its settings reach: variable bitrate with optional in-band FEC, without forced modes, bandwidths, or
 //! channels, surround masking, or DRED. Durations are in ticks of 2.5 ms.
 
+use std::alloc::Global;
 use std::num::Wrapping;
 
 use super::analysis::{Info, NO_INFO, Tonality, is_silence, tonality};
@@ -168,25 +169,25 @@ pub struct OpusEncoder {
     /// The tonality analysis's percent chance of speech, kept over silence.
     voice_ratio: Option<i32>,
     silk_mode: SilkEncoderControl,
-    analysis: Tonality,
-    silk: SilkEncoder,
-    celt: CeltEncoder,
+    analysis: Box<Tonality>,
+    silk: Box<SilkEncoder>,
+    celt: Box<CeltEncoder>,
     /// Whether CELT codes without prediction from earlier frames.
     independent: bool,
     /// The input's last 10 ms, interleaved.
-    delay_buffer: [Sample; MAX_DELAY],
+    delay_buffer: Box<[Sample; MAX_DELAY]>,
     /// What each frame codes: delayed and filtered input.
-    pcm_buf: [Sample; MAX_FRAME_BUF],
+    pcm_buf: Box<[Sample; MAX_FRAME_BUF]>,
     state: History,
     ghost percent: { loss ≤ 100 },
 }
 
 /// An encoder of input at a rate, of one or two channels.
-pub fn opus_encoder(rate: SampleRate, stereo: bool, application: OpusApplication) -> OpusEncoder {
+pub fn opus_encoder(rate: SampleRate, stereo: bool, application: OpusApplication) -> Option<OpusEncoder> {
     let channels = if stereo { 2 } else { 1 };
     let mut celt = celt_encoder(channels, decimation(rate));
     celt.complexity = COMPLEXITY as usize;
-    OpusEncoder {
+    Some(OpusEncoder {
         application,
         stereo,
         rate,
@@ -223,14 +224,14 @@ pub fn opus_encoder(rate: SampleRate, stereo: bool, application: OpusApplication
             signal_type: SignalType::Inactive,
             offset: 0,
         },
-        analysis: tonality(rate),
-        silk: silk_encoder(),
-        celt,
+        analysis: Box::try_new_in(tonality(rate), Global).ok()?,
+        silk: Box::try_new_in(silk_encoder(), Global).ok()?,
+        celt: Box::try_new_in(celt, Global).ok()?,
         independent: false,
-        delay_buffer: [ZERO; MAX_DELAY],
-        pcm_buf: [ZERO; MAX_FRAME_BUF],
+        delay_buffer: Box::try_new_in([ZERO; MAX_DELAY], Global).ok()?,
+        pcm_buf: Box::try_new_in([ZERO; MAX_FRAME_BUF], Global).ok()?,
         state: no_history(channels),
-    }
+    })
 }
 
 /// What the encoder decided for a frame.
@@ -726,6 +727,7 @@ impl OpusEncoder {
         lsb_depth: u32,
     ) -> Result<usize, OpusEncodeError>
         requires { ticks ≤ 48 }
+        ensures { (self.new.silk_mode.to_mono ≡ self.old.silk_mode.to_mono) × (self.new.state.nonfinal_frame ≡ false) }
     {
         let frame_ticks = match ticks {
             32 if self.state.mode == Mode::Silk => 16,
@@ -741,50 +743,54 @@ impl OpusEncoder {
         // codes mono for good, even across a reset. Like 1.3.1, we let later packets choose their channels again, one of two
         // divergences from 1.6.1.
         let to_mono = self.silk_mode.to_mono;
-        if !to_mono {
-            self.state.prev_channels = self.state.stream_channels;
-        }
-        let per_frame = frame_ticks * quarter(self.rate) * self.channels();
-        let target = (bitrate_to_bits(self.bitrate, frame_ticks) / Wrapping(8)).0.max(0) as usize;
-        let mut info = info;
-        let mut rest = pcm;
-        let mut total: usize = 0;
-        for i in 0..frames {
-            let last = i + 1 == frames;
-            self.silk_mode.to_mono = false;
-            self.state.nonfinal_frame = !last;
-            if analyzed {
-                info = self.analysis.get_info(frame_ticks);
+        do {
+            if !to_mono {
+                self.state.prev_channels = self.state.stream_channels;
             }
-            let (pcm, after) = rest.split_at(per_frame.min(rest.len()));
-            rest = after;
-            // Switch from SILK or hybrid to CELT only at the last frame.
-            let to_celt = plan.to_celt && last;
-            let plan = Plan {
-                silent: is_silence(pcm, lsb_depth),
-                redundancy: plan.redundancy && (to_celt || (!plan.to_celt && i == 0)),
-                to_celt,
-                celt_to_silk: plan.celt_to_silk,
-                prefill: plan.prefill,
-                equiv_rate: plan.equiv_rate,
-            };
-            // libopus offers a frame more room than its 1276 bytes when the packet has it, which only lets a frame that busts
-            // its budget write further before it is dropped.
-            let mut packet = [0u8; MAX_PACKET];
-            let room = target.min(most / frames).min(most.saturating_sub(total)).min(MAX_PACKET);
-            let Ok(len) = self.encode_frame(pcm, frame_ticks, part_mut(&mut packet, 0, room), &info, plan) else {
-                return Err(OpusEncodeError::Internal);
-            };
-            let len = len.min(MAX_PACKET).max(1);
-            if !packets.add(packet[0], part(&packet, 1, len)) {
-                return Err(OpusEncodeError::Internal);
+            let per_frame = frame_ticks * quarter(self.rate) * self.channels();
+            let target = (bitrate_to_bits(self.bitrate, frame_ticks) / Wrapping(8)).0.max(0) as usize;
+            let mut info = info;
+            let mut rest = pcm;
+            let mut total: usize = 0;
+            for i in 0..frames {
+                let last = i + 1 == frames;
+                self.silk_mode.to_mono = false;
+                self.state.nonfinal_frame = !last;
+                if analyzed {
+                    info = self.analysis.get_info(frame_ticks);
+                }
+                let (pcm, after) = rest.split_at(per_frame.min(rest.len()));
+                rest = after;
+                // Switch from SILK or hybrid to CELT only at the last frame.
+                let to_celt = plan.to_celt && last;
+                let plan = Plan {
+                    silent: is_silence(pcm, lsb_depth),
+                    redundancy: plan.redundancy && (to_celt || (!plan.to_celt && i == 0)),
+                    to_celt,
+                    celt_to_silk: plan.celt_to_silk,
+                    prefill: plan.prefill,
+                    equiv_rate: plan.equiv_rate,
+                };
+                // libopus offers a frame more room than its 1276 bytes when the packet has it, which only lets a frame that busts
+                // its budget write further before it is dropped.
+                let mut packet = [0u8; MAX_PACKET];
+                let room = target.min(most / frames).min(most.saturating_sub(total)).min(MAX_PACKET);
+                let Ok(len) = self.encode_frame(pcm, frame_ticks, part_mut(&mut packet, 0, room), &info, plan) else {
+                    return Err(OpusEncodeError::Internal);
+                };
+                let len = len.min(MAX_PACKET).max(1);
+                if !packets.add(packet[0], part(&packet, 1, len)) {
+                    return Err(OpusEncodeError::Internal);
+                }
+                total = total.saturating_add(len);
             }
-            total = total.saturating_add(len);
-        }
-        self.silk_mode.to_mono = to_mono;
-        match packets.write(data) {
-            Some(len) => Ok(len),
-            None => Err(OpusEncodeError::Internal),
+            match packets.write(data) {
+                Some(len) => Ok(len),
+                None => Err(OpusEncodeError::Internal),
+            }
+        } finally {
+            self.silk_mode.to_mono = to_mono;
+            self.state.nonfinal_frame = false;
         }
     }
 
@@ -817,14 +823,14 @@ impl OpusEncoder {
         let total = delay * channels;
         // The clamp does nothing.
         let start = ((4 * quarter - delay) * channels).min(MAX_DELAY - total);
-        part_mut(&mut self.pcm_buf, 0, total).copy_from_slice(part(&self.delay_buffer, start, start + total));
+        part_mut(&mut self.pcm_buf[..], 0, total).copy_from_slice(part(&self.delay_buffer[..], start, start + total));
 
         let smth1 =
             if self.state.mode == Mode::Celt { min_cutoff_q15() } else { self.silk.variable_hp_smth1_q15() };
         let smth2 = self.state.variable_hp_smth2_q15;
         let smth2 = smlawb(smth2, smth1.wrapping_sub(smth2), VARIABLE_HP_SMTH_COEF2_Q16);
         self.state.variable_hp_smth2_q15 = smth2;
-        let input = part_mut(&mut self.pcm_buf, total, total + ticks * quarter * channels);
+        let input = part_mut(&mut self.pcm_buf[..], total, total + ticks * quarter * channels);
         if self.application == OpusApplication::Voip {
             let cutoff = log2lin(smth2 >> 8);
             hp_cutoff(pcm, cutoff, input, &mut self.state.hp_mem, channels, quarter * 2 / 5);
@@ -1049,10 +1055,10 @@ impl OpusEncoder {
         let channels = self.channels();
         let quarter = quarter(self.rate);
         let start = (3 * quarter - compensation(quarter)) * channels;
-        let faded = part_mut(&mut self.delay_buffer, start, start + quarter * channels);
+        let faded = part_mut(&mut self.delay_buffer[..], start, start + quarter * channels);
         gain_fade(faded, ZERO, ONE, channels, decimation(self.rate));
-        part_mut(&mut self.delay_buffer, 0, start).fill(ZERO);
-        let input = part(&self.delay_buffer, 0, 4 * quarter * channels);
+        part_mut(&mut self.delay_buffer[..], 0, start).fill(ZERO);
+        let input = part(&self.delay_buffer[..], 0, 4 * quarter * channels);
         if self.silk.encode(&mut self.silk_mode, input, None, &mut [], prefill, active).is_err() {
             return Err(OpusEncodeError::Internal);
         }
@@ -1067,7 +1073,7 @@ impl OpusEncoder {
     {
         let channels = self.channels();
         let from = compensation(quarter(self.rate)) * channels;
-        let input = part(&self.pcm_buf, from, from + ticks * quarter(self.rate) * channels);
+        let input = part(&self.pcm_buf[..], from, from + ticks * quarter(self.rate) * channels);
         let coded =
             self.silk.encode(&mut self.silk_mode, input, Some(&mut enc.state), enc.buf, SilkPrefill::None, active);
         match coded {
@@ -1088,7 +1094,7 @@ impl OpusEncoder {
         let total = delay * channels;
         let mode = self.state.mode;
         if mode != Mode::Silk && self.state.prev_mode.is_some() && !was(self.state.prev_mode, mode) {
-            part_mut(prefill, 0, quarter).copy_from_slice(part(&self.delay_buffer, start, start + quarter));
+            part_mut(prefill, 0, quarter).copy_from_slice(part(&self.delay_buffer[..], start, start + quarter));
         }
         let buffered = 4 * quarter;
         let len = ticks * quarter + total;
@@ -1097,10 +1103,10 @@ impl OpusEncoder {
             for i in 0..kept {
                 self.delay_buffer[i] = self.delay_buffer[ticks * quarter + i];
             }
-            part_mut(&mut self.delay_buffer, kept, buffered).copy_from_slice(part(&self.pcm_buf, 0, len));
+            part_mut(&mut self.delay_buffer[..], kept, buffered).copy_from_slice(part(&self.pcm_buf[..], 0, len));
         } else {
-            part_mut(&mut self.delay_buffer, 0, buffered)
-                .copy_from_slice(part(&self.pcm_buf, len - buffered, len));
+            part_mut(&mut self.delay_buffer[..], 0, buffered)
+                .copy_from_slice(part(&self.pcm_buf[..], len - buffered, len));
         }
     }
 
@@ -1110,7 +1116,7 @@ impl OpusEncoder {
     {
         let channels = self.channels();
         let step = decimation(self.rate);
-        let frame = part_mut(&mut self.pcm_buf, 0, ticks * quarter(self.rate) * channels);
+        let frame = part_mut(&mut self.pcm_buf[..], 0, ticks * quarter(self.rate) * channels);
         let last = self.state.prev_hb_gain;
         if last < ONE || hb_gain < ONE {
             gain_fade(frame, last, hb_gain, channels, step);
@@ -1185,7 +1191,7 @@ impl OpusEncoder {
         requires { (13 ≤ end) × (end ≤ 21) }
     {
         let control = self.celt_control(false, end, Bitrate::Max, false);
-        let pcm = self.pcm_buf.split_at(at.saturating_mul(self.channels()).min(MAX_FRAME_BUF)).1;
+        let pcm = self.pcm_buf[..].split_at(at.saturating_mul(self.channels()).min(MAX_FRAME_BUF)).1;
         let mut enc = Writer::new(data);
         if self.celt.encode(control, pcm, 2 * quarter(self.rate), &mut enc).is_err() || enc.finish().is_err() {
             return Err(OpusEncodeError::Internal);
@@ -1205,7 +1211,7 @@ impl OpusEncoder {
         let control = self.celt_control(false, end, Bitrate::Max, false);
         let from = frame.saturating_sub(3 * quarter) * self.channels();
         let mut dummy = [0u8; 2];
-        let _ = self.celt.encode(control, self.pcm_buf.split_at(from).1, quarter, &mut Writer::new(&mut dummy));
+        let _ = self.celt.encode(control, self.pcm_buf[..].split_at(from).1, quarter, &mut Writer::new(&mut dummy));
         self.encode_redundancy(frame.saturating_sub(2 * quarter), end, data)
     }
 
@@ -1261,7 +1267,7 @@ impl OpusEncoder {
         if tell <= 8 * room {
             let control = self.celt_control(hybrid, end, bitrate, true);
             let frame = ticks * quarter(self.rate);
-            if self.celt.encode(control, &self.pcm_buf, frame, &mut enc).is_err() {
+            if self.celt.encode(control, &self.pcm_buf[..], frame, &mut enc).is_err() {
                 return Err(OpusEncodeError::Internal);
             }
             let Ok(len) = enc.finish() else { return Err(OpusEncodeError::Internal) };

@@ -84,13 +84,13 @@ fn round_trip() -> bool {
     for i in 0..160 {
         pcm[i] = float::count(i & 31) * std::num::MaybeNan::<f32>::new(0.01);
     }
-    let mut encoder = opus::encoder::opus_encoder(rate, false, opus::encoder::OpusApplication::Voip);
+    let Some(mut encoder) = opus::encoder::opus_encoder(rate, false, opus::encoder::OpusApplication::Voip) else { return false };
     encoder.set_inband_fec(opus::encoder::OpusFec::On);
     encoder.set_packet_loss(5);
     encoder.set_dtx(false);
     encoder.set_signal(opus::encoder::OpusSignal::Voice);
-    let mut streams = [opus::stream::opus_stream(rate, false)];
-    streams[0].set_gain(-256);
+    let Some(mut streams) = opus::player::Streams::new(rate, 1, 0) else { return false };
+    streams.set_gain(-256);
     let mut scratch = [zero; 1920];
     let mut out = [zero; 160];
     let mut integers = [0i16; 160];
@@ -102,7 +102,7 @@ fn round_trip() -> bool {
         if opus::player::decode_floats(&mut streams, rate, &[0], &mut scratch, packet, &mut out, opus::player::DecodeMode::Decode).is_err() {
             return false;
         }
-        if streams[0].final_range() != encoder.final_range() {
+        if streams.final_range() != encoder.final_range() {
             return false;
         }
         if opus::player::decode_integers(&mut streams, rate, &[0], &mut scratch, &[], &mut integers, opus::player::DecodeMode::Conceal).is_err() {
@@ -111,7 +111,7 @@ fn round_trip() -> bool {
     }
     let _ = (encoder.bitrate(), encoder.in_dtx(), encoder.lookahead());
     encoder.reset();
-    streams[0].reset();
+    streams.reset();
     true
 }
 

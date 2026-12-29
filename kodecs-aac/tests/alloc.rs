@@ -70,9 +70,9 @@ fn run() {
 
 #[test]
 fn coding_reuses_its_buffers_on_a_small_stack() {
-	// WebAssembly has 1 MiB by default. Debug builds take more than release ones do.
+	// Keep the worker stack small enough for browser and embedded hosts. Debug builds take more than release ones do.
 	std::thread::Builder::new()
-		.stack_size(1 << 20)
+		.stack_size(256 * 1024)
 		.spawn(run)
 		.unwrap()
 		.join()

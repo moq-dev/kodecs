@@ -81,7 +81,6 @@ Shared rules for every child quest:
 
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md)
 - [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md)
-- [audio-stack-slots-and-finally](/quest/m2/rattle-advanced-features/audio-stack-slots-and-finally.md)
 - [fast-scanning-and-h265-zero-alloc](/quest/m2/rattle-advanced-features/fast-scanning-and-h265-zero-alloc.md)
 - [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)

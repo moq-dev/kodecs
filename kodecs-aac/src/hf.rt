@@ -41,9 +41,14 @@ pub struct Matrix {
     pub x: [[C; 64]; 38],
 }
 
+static INITIAL_MATRIX: [Matrix; 1] = [Matrix::new()];
+
 impl Matrix {
-    pub fn new() -> Matrix { Matrix { x: [[ZERO; 64]; 38] } }
+    pub const fn new() -> Matrix { Matrix { x: [[ZERO; 64]; 38] } }
+
 }
+
+pub fn initial_matrices() -> &'static [Matrix] { &INITIAL_MATRIX }
 
 #[derive(Clone, Copy, Drop)]
 struct Level {
@@ -67,14 +72,19 @@ pub struct High {
     phase: usize,
 }
 
+static INITIAL_HIGH: [High; 1] = [High::new()];
+
 impl High {
-    pub fn new() -> High {
+    pub const fn new() -> High {
         High {
             past: [0.0; 288], low: [[ZERO; 32]; 40], tail: [[ZERO; 64]; 6], previous: [0; 5],
             bw: [0.0; 5], levels: [[OFF; 64]; 4], sine: [false; 64], attack: false, index: 0, phase: 0,
         }
     }
+
 }
+
+pub fn initial_highs() -> &'static [High] { &INITIAL_HIGH }
 
 fn chirp(state: &mut High, side: &Side) {
     for i in 0..5 {

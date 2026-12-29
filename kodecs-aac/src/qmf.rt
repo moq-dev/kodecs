@@ -16,15 +16,20 @@ pub struct QmfScratch {
     line: [f32; 5248],
 }
 
+static INITIAL_QMF_SCRATCH: [QmfScratch; 1] = [QmfScratch::new()];
+
 impl QmfScratch {
-    pub fn new() -> QmfScratch {
+    pub const fn new() -> QmfScratch {
         QmfScratch {
             split: Points { re: [0.0; 16], im: [0.0; 16], next_re: [0.0; 16], next_im: [0.0; 16] },
             join: Points { re: [0.0; 32], im: [0.0; 32], next_re: [0.0; 32], next_im: [0.0; 32] },
             line: [0.0; 5248],
         }
     }
+
 }
+
+pub fn initial_qmf_scratch() -> &'static [QmfScratch] { &INITIAL_QMF_SCRATCH }
 
 /// Every other lane with its sign changed.
 #[inline(always)]

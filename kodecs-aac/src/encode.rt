@@ -231,8 +231,10 @@ pub struct State {
     scratch: Scratch,
 }
 
+static INITIAL_STATES: [State; 1] = [State::new()];
+
 impl State {
-    pub fn new() -> State {
+    pub const fn new() -> State {
         State {
             voices: [SILENT; 8],
             saved: 0,
@@ -247,7 +249,19 @@ impl State {
             scratch: Scratch::new(),
         }
     }
+
+    /// Reset stream accounting and channel history in place. The remaining fields are frame work space.
+    pub fn reset(&mut self) {
+        self.voices.copy_from_slice(&INITIAL_STATES[0].voices);
+        self.saved = 0;
+        self.rest = 0;
+        self.size = 0.0;
+        self.bitrate = 0;
+        self.aim = 0;
+    }
 }
+
+pub fn initial_states() -> &'static [State] { &INITIAL_STATES }
 
 /// Takes the next 1024 samples of one channel of the input, which are `step` apart from `first` on. Nothing of a frame counts
 /// until `encode`, so a caller can stop at an error.
@@ -322,13 +336,13 @@ fn analyze_element(plan: &Plan, state: &mut State, at: usize)
     let slopes = if short { &plan.short_slopes } else { &plan.slopes };
     arrange(&state.spectrum, grid, swb, &mut state.tracks[first]);
     mask(&mut state.tracks[first], grid, slopes, &mut state.voices[first].limits);
-    if pair {
+    if pair && first < 7 {
         arrange(&state.other, grid, swb, &mut state.tracks[second]);
         mask(&mut state.tracks[second], grid, slopes, &mut state.voices[second].limits);
-        let mut other = state.tracks[second];
-        join(&mut state.tracks[first], &mut other, grid);
-        prepare(&mut other, grid);
-        state.tracks[second] = other;
+        let (left, right) = state.tracks.split_at_mut(first + 1);
+        let (first_track, second_track) = (&mut left[first], &mut right[0]);
+        join(first_track, second_track, grid);
+        prepare(second_track, grid);
         state.voices[second].window = window;
     }
     prepare(&mut state.tracks[first], grid);

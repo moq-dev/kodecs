@@ -2,7 +2,7 @@
 //! Copyright (c) 2011 Xiph.Org Foundation and Gregory Maxwell.
 
 use super::clip::{clamp, soft_clip};
-use super::stream::{DecodeError, OpusStream};
+use super::stream::{DecodeError, OpusStream, opus_stream};
 use crate::config::SampleRate;
 use crate::float::{Sample, ZERO, f, float2int};
 use crate::multistream::{capacity, duration, output_samples};
@@ -157,9 +157,40 @@ fn decode(
     Ok(samples)
 }
 
+/// Own the decoders here so streams with heap-backed state never cross the Rust boundary by value.
+#[derive(Drop)]
+pub struct Streams {
+    streams: Vec<OpusStream>,
+}
+
+impl Streams {
+    pub fn new(rate: SampleRate, count: u8, coupled: u8) -> Option<Streams> {
+        let mut streams = Vec::new();
+        streams.try_reserve_exact(count as usize).ok()?;
+        for i in 0..count {
+            streams.try_push(opus_stream(rate, i < coupled)?).ok()?;
+        }
+        Some(Streams { streams })
+    }
+
+    pub fn set_gain(&mut self, gain: i16) {
+        for stream in &mut self.streams { stream.set_gain(gain); }
+    }
+
+    pub fn reset(&mut self) {
+        for stream in &mut self.streams { stream.reset(); }
+    }
+
+    pub fn final_range(&self) -> u32 {
+        let mut range = 0;
+        for stream in &self.streams { range ^= stream.final_range(); }
+        range
+    }
+}
+
 /// As [`decode`], into floats that aren't clipped.
 pub fn decode_floats(
-    streams: &mut [OpusStream],
+    streams: &mut Streams,
     rate: SampleRate,
     table: &[u8],
     scratch: &mut [Sample],
@@ -167,12 +198,12 @@ pub fn decode_floats(
     pcm: &mut [Sample],
     mode: DecodeMode,
 ) -> Result<usize, DecodeError> {
-    decode(streams, rate, table, scratch, packet, Output::Float(pcm), mode)
+    decode(&mut streams.streams[..], rate, table, scratch, packet, Output::Float(pcm), mode)
 }
 
 /// As [`decode`], into 16-bit integers, after soft clipping.
 pub fn decode_integers(
-    streams: &mut [OpusStream],
+    streams: &mut Streams,
     rate: SampleRate,
     table: &[u8],
     scratch: &mut [Sample],
@@ -180,5 +211,5 @@ pub fn decode_integers(
     pcm: &mut [i16],
     mode: DecodeMode,
 ) -> Result<usize, DecodeError> {
-    decode(streams, rate, table, scratch, packet, Output::Int(pcm), mode)
+    decode(&mut streams.streams[..], rate, table, scratch, packet, Output::Int(pcm), mode)
 }

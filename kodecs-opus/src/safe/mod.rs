@@ -1,4 +1,4 @@
-//! The public API over the codec in Rattle, which leaves allocation to it.
+//! The public API over the codec in Rattle.
 
 mod decoder;
 mod encoder;
@@ -38,6 +38,7 @@ impl TryFrom<u32> for SampleRate {
 }
 
 /// Build a fixed buffer one element at a time, without a full-size stack temporary.
+#[cfg(test)]
 fn heap_array<T, const N: usize>(init: impl FnMut() -> T) -> Result<Box<[T; N]>, Error> {
 	let mut values = Vec::new();
 	values.try_reserve_exact(N).map_err(|_| Error::AllocFail)?;

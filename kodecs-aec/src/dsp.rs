@@ -506,7 +506,7 @@ pub struct AudioProcessor {
 	render_banks: [BandSplitter; 2],
 	capture_banks: [BandSplitter; 2],
 	renders: Vec<Render>,
-	aligner: Box<Aligner>,
+	aligner: Vec<Aligner>,
 	/// One for each capture channel, and for each of those one path from each render channel.
 	cancellers: Vec<Canceller>,
 	paths: Vec<Path>,
@@ -533,10 +533,10 @@ impl AudioProcessor {
 			render,
 			render_banks: std::array::from_fn(|_| BandSplitter::new(render.rate)),
 			capture_banks: std::array::from_fn(|_| BandSplitter::new(capture.rate)),
-			renders: vec![Render::new(); render.channels.count()],
-			aligner: Box::new(Aligner::new()),
+			renders: api::initial_renders().repeat(render.channels.count()),
+			aligner: api::initial_aligners().to_vec(),
 			cancellers: vec![Canceller::new(); capture.channels.count()],
-			paths: vec![Path::new(); render.channels.count() * capture.channels.count()],
+			paths: api::initial_paths().repeat(render.channels.count() * capture.channels.count()),
 			suppressors: [suppressor.clone(), suppressor],
 			agc,
 			limiter: Limiter::new(capture.rate, capture.channels),
@@ -600,7 +600,7 @@ impl AudioProcessor {
 			));
 		}
 		let healthy = self.cancellers.iter().any(Canceller::healthy);
-		let alignment = self.aligner.align(&self.renders, bands, n, healthy);
+		let alignment = self.aligner[0].align(&self.renders, bands, n, healthy);
 		for render in &mut self.renders {
 			render.view(alignment.end);
 		}
@@ -636,7 +636,7 @@ impl AudioProcessor {
 	}
 
 	fn measure(&mut self) {
-		self.telemetry.delay_ms = self.aligner.lag() as f32 / 16.0;
+		self.telemetry.delay_ms = self.aligner[0].lag() as f32 / 16.0;
 		if !self.echo_cancellation_enabled {
 			self.telemetry.erle_db = 0.0;
 			self.telemetry.echo_return_loss_db = 0.0;

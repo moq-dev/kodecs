@@ -37,14 +37,28 @@ pub struct Stereo {
     mix: [Mix; 34],
 }
 
+static INITIAL_STEREO: [Stereo; 1] = [Stereo::new()];
+
 impl Stereo {
-    pub fn new() -> Stereo {
+    pub const fn new() -> Stereo {
         Stereo {
             wide: false, low: [[ZERO; 5]; 44], power: [QUIET; 34], delay: [[ZERO; 14]; 91],
             pass: [[[ZERO; 5]; 3]; 50], cursor: 0, mix: [EMPTY; 34],
         }
     }
+
+    fn reset(&mut self) {
+        self.wide = false;
+        self.low.fill([ZERO; 5]);
+        self.power.fill(QUIET);
+        self.delay.fill([ZERO; 14]);
+        self.pass.fill([[ZERO; 5]; 3]);
+        self.cursor = 0;
+        self.mix.fill(EMPTY);
+    }
 }
+
+pub fn initial_stereos() -> &'static [Stereo] { &INITIAL_STEREO }
 
 #[inline(always)]
 fn complex(pair: (f32, f32)) -> C { C { re: pair.0, im: pair.1 } }
@@ -236,7 +250,7 @@ fn mix_slot(state: &mut Stereo, row: &[C; 91], h: &[[C; 4]; 34], l: &mut [C; 64]
 pub fn stereo_bands(frame: &SbrFrame, state: &mut Stereo, left: &mut Matrix, right: &mut Matrix) -> Result<bool, Error> {
     let ps = &frame.stereo;
     if !ps.active {
-        *state = Stereo::new();
+        state.reset();
         return Ok(false);
     }
     let wide = ps.iid % 3 == 2 || ps.icc % 3 == 2;

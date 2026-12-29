@@ -49,8 +49,10 @@ pub struct Scratch {
     span: [f32; 1152],
 }
 
+static INITIAL_SCRATCH: [Scratch; 1] = [Scratch::new()];
+
 impl Scratch {
-    pub fn new() -> Scratch {
+    pub const fn new() -> Scratch {
         Scratch {
             long: Points { re: [0.0; 512], im: [0.0; 512], next_re: [0.0; 512], next_im: [0.0; 512] },
             short: Points { re: [0.0; 64], im: [0.0; 64], next_re: [0.0; 64], next_im: [0.0; 64] },
@@ -59,7 +61,10 @@ impl Scratch {
             span: [0.0; 1152],
         }
     }
+
 }
+
+pub fn initial_scratch() -> &'static [Scratch] { &INITIAL_SCRATCH }
 
 /// Adds the rising half of a window's samples from `at` on. The outputs of the transform from `from` on are the first half of
 /// them, and the second half is their mirror image with the sign changed.

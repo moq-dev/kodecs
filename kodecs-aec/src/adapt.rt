@@ -32,6 +32,8 @@ pub struct Path {
     shadow: [Spectrum; PARTITIONS],
 }
 
+static INITIAL_PATH: [Path; 1] = [Path::new()];
+
 /// The energy of the render that the filters see, in each bin.
 #[derive(Clone, Copy, Drop)]
 pub struct Load {
@@ -69,7 +71,7 @@ fn correlation(x: &Spectrum, e: &Spectrum, i: usize) -> (f32x8, f32x8)
 
 impl Path {
     /// Start with no echo.
-    pub fn new() -> Path {
+    pub const fn new() -> Path {
         Path { main: [SILENT; PARTITIONS], doubt: [[UNKNOWN; 88]; PARTITIONS], shadow: [SILENT; PARTITIONS] }
     }
 
@@ -157,37 +159,44 @@ impl Path {
 
     /// The shadow filter is right.
     pub fn take_shadow(&mut self) {
-        self.main = self.shadow;
-        self.doubt = [[RETRY; 88]; PARTITIONS];
+        self.main.copy_from_slice(&self.shadow);
+        self.doubt.fill([RETRY; 88]);
     }
 
     /// The main filter is right.
     pub fn take_main(&mut self) {
-        self.shadow = self.main;
+        self.shadow.copy_from_slice(&self.main);
     }
 
     /// Start over with no echo. It is `likely` that there is some, or else enough render went by without any.
     pub fn reset(&mut self, likely: bool) {
-        self.main = [SILENT; PARTITIONS];
-        self.shadow = [SILENT; PARTITIONS];
-        self.doubt = [[if likely { UNKNOWN } else { RETRY }; 88]; PARTITIONS];
+        self.main.fill(SILENT);
+        self.shadow.fill(SILENT);
+        self.doubt.fill([if likely { UNKNOWN } else { RETRY }; 88]);
     }
 
     /// Start later in the same echo path by some blocks, or earlier.
     pub fn shift(&mut self, blocks: i32) {
-        let old = *self;
-        for k in 0..PARTITIONS {
-            let from = (k as i32).saturating_add(blocks);
-            if from >= 0 && from < 24 {
-                let from = from as usize;
-                self.main[k] = old.main[from];
-                self.shadow[k] = old.shadow[from];
-                self.doubt[k] = old.doubt[from];
-            } else {
-                self.main[k] = SILENT;
-                self.shadow[k] = SILENT;
-                self.doubt[k] = [RETRY; 88];
-            }
+        let blocks = blocks.clamp(-(PARTITIONS as i32), PARTITIONS as i32);
+        if blocks >= 0 {
+            let blocks = blocks as usize;
+            self.main.copy_within(blocks..PARTITIONS, 0);
+            self.shadow.copy_within(blocks..PARTITIONS, 0);
+            self.doubt.copy_within(blocks..PARTITIONS, 0);
+            self.main[PARTITIONS - blocks..].fill(SILENT);
+            self.shadow[PARTITIONS - blocks..].fill(SILENT);
+            self.doubt[PARTITIONS - blocks..].fill([RETRY; 88]);
+        } else {
+            let blocks = (-blocks) as usize;
+            let count = PARTITIONS - blocks;
+            self.main.copy_within(0..count, blocks);
+            self.shadow.copy_within(0..count, blocks);
+            self.doubt.copy_within(0..count, blocks);
+            self.main[..blocks].fill(SILENT);
+            self.shadow[..blocks].fill(SILENT);
+            self.doubt[..blocks].fill([RETRY; 88]);
         }
     }
 }
+
+pub fn initial_paths() -> &'static [Path] { &INITIAL_PATH }

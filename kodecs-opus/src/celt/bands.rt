@@ -1174,39 +1174,44 @@ impl<'c, 'a, 'e> Ctx<'c, 'a, 'e> {
         y_save.copy_from_slice(y);
         let start_state = self.coder.state();
         let ctx_save = (self.remaining_bits, self.seed);
+        let theta_round = self.theta_round;
 
-        self.theta_round = -1;
-        let cm_down = self.stereo(x, y, band, norm, buf);
-        let dist_down = wx * inner_prod(x_save, x) + wy * inner_prod(y_save, y);
-        let enc_down = self.coder.snapshot(start_state.front(), &mut rdo.enc_down);
-        let ctx_down = (self.remaining_bits, self.seed);
-        let x_down = part_mut(&mut rdo.x_down, 0, n);
-        let y_down = part_mut(&mut rdo.y_down, 0, n);
-        let norm_down = part_mut(&mut rdo.norm_down, 0, band.kept.min(MAX_BAND));
-        x_down.copy_from_slice(x);
-        y_down.copy_from_slice(y);
-        let out = band.out.min(MAX_NORM - norm_down.len());
-        norm_down.copy_from_slice(part(norm, out, out + norm_down.len()));
+        do {
+            self.theta_round = -1;
+            let cm_down = self.stereo(x, y, band, norm, buf);
+            let dist_down = wx * inner_prod(x_save, x) + wy * inner_prod(y_save, y);
+            let enc_down = self.coder.snapshot(start_state.front(), &mut rdo.enc_down);
+            let ctx_down = (self.remaining_bits, self.seed);
+            let x_down = part_mut(&mut rdo.x_down, 0, n);
+            let y_down = part_mut(&mut rdo.y_down, 0, n);
+            let norm_down = part_mut(&mut rdo.norm_down, 0, band.kept.min(MAX_BAND));
+            x_down.copy_from_slice(x);
+            y_down.copy_from_slice(y);
+            let out = band.out.min(MAX_NORM - norm_down.len());
+            norm_down.copy_from_slice(part(norm, out, out + norm_down.len()));
 
-        self.coder.rewind(start_state);
-        (self.remaining_bits, self.seed) = ctx_save;
-        x.copy_from_slice(x_save);
-        y.copy_from_slice(y_save);
-        if let Some((n1, n2)) = refold {
-            special_hybrid_folding(norm, n1, n2);
-        }
-        self.theta_round = 1;
-        let cm_up = self.stereo(x, y, band, norm, buf);
-        let dist_up = wx * inner_prod(x_save, x) + wy * inner_prod(y_save, y);
-        if dist_down >= dist_up {
-            self.coder.restore(enc_down, &rdo.enc_down);
-            (self.remaining_bits, self.seed) = ctx_down;
-            x.copy_from_slice(x_down);
-            y.copy_from_slice(y_down);
-            put(norm, out, norm_down);
-            cm_down
-        } else {
-            cm_up
+            self.coder.rewind(start_state);
+            (self.remaining_bits, self.seed) = ctx_save;
+            x.copy_from_slice(x_save);
+            y.copy_from_slice(y_save);
+            if let Some((n1, n2)) = refold {
+                special_hybrid_folding(norm, n1, n2);
+            }
+            self.theta_round = 1;
+            let cm_up = self.stereo(x, y, band, norm, buf);
+            let dist_up = wx * inner_prod(x_save, x) + wy * inner_prod(y_save, y);
+            if dist_down >= dist_up {
+                self.coder.restore(enc_down, &rdo.enc_down);
+                (self.remaining_bits, self.seed) = ctx_down;
+                x.copy_from_slice(x_down);
+                y.copy_from_slice(y_down);
+                put(norm, out, norm_down);
+                cm_down
+            } else {
+                cm_up
+            }
+        } finally {
+            self.theta_round = theta_round;
         }
     }
 }
@@ -1403,10 +1408,7 @@ fn code_bands(
                     let refold = if second { Some(widths) } else { None };
                     ctx.stereo_both_ways(x, y, band, &mut norm, &mut buf, rdo, refold)
                 }
-                _ => {
-                    ctx.theta_round = 0;
-                    ctx.stereo(x, y, band, &mut norm, &mut buf)
-                }
+                _ => ctx.stereo(x, y, band, &mut norm, &mut buf),
             };
             y_cm = x_cm;
         } else {

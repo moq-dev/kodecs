@@ -1,6 +1,7 @@
 //! The decoder of a mono or coupled stream, from libopus 1.6.1's src/opus_decoder.c.
 //! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
 
+use std::alloc::Global;
 use super::{decimation, fade_weight, quarter, was};
 use crate::celt::decoder::{CeltDecoder, CeltError, celt_decoder};
 use crate::celt::math::exp2;
@@ -38,16 +39,16 @@ fn of_celt(error: CeltError) -> DecodeError {
     }
 }
 
-/// A single mono or coupled stream of a multistream decoder. It is only `Copy` for Rust to pass a slice of them.
-#[derive(Clone, Copy, Drop)]
+/// A single mono or coupled stream of a multistream decoder.
+#[derive(Drop)]
 pub struct OpusStream {
     stereo: bool,
     rate: SampleRate,
     gain: Sample,
     /// Soft clipping follows the coded stream, before channel mapping.
     pub(crate) clip_memory: [Sample; 2],
-    celt: CeltDecoder,
-    silk: SilkDecoder,
+    celt: Box<CeltDecoder>,
+    silk: Box<SilkDecoder>,
     /// The channels and rate that SILK last coded, which a packet without data leaves alone.
     internal_channels: usize,
     internal_rate: i32,
@@ -65,15 +66,15 @@ pub struct OpusStream {
 }
 
 /// A stream's decoder at a rate, for one or two channels.
-pub fn opus_stream(rate: SampleRate, stereo: bool) -> OpusStream {
+pub fn opus_stream(rate: SampleRate, stereo: bool) -> Option<OpusStream> {
     let channels = if stereo { 2 } else { 1 };
-    OpusStream {
+    Some(OpusStream {
         stereo,
         rate,
         gain: ONE,
         clip_memory: [ZERO; 2],
-        celt: celt_decoder(channels, decimation(rate)),
-        silk: silk_decoder(),
+        celt: Box::try_new_in(celt_decoder(channels, decimation(rate)), Global).ok()?,
+        silk: Box::try_new_in(silk_decoder(), Global).ok()?,
         internal_channels: 0,
         internal_rate: 0,
         frame_size: quarter(rate),
@@ -82,7 +83,7 @@ pub fn opus_stream(rate: SampleRate, stereo: bool) -> OpusStream {
         previous_mode: None,
         previous_redundancy: false,
         range: 0,
-    }
+    })
 }
 
 impl OpusStream {

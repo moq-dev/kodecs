@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 
-use super::{Error, SampleRate, heap_array};
+use super::{Error, SampleRate};
 use crate::api::{self, OpusApplication, OpusEncodeError, OpusEncoder, OpusFec, OpusSignal};
 
 /// Channel layout of the interleaved encoder input.
@@ -65,7 +65,7 @@ const MAX_INPUT: usize = 2 * 5760;
 /// # Ok::<(), kodecs_opus::Error>(())
 /// ```
 pub struct Encoder {
-	state: Box<[OpusEncoder; 1]>,
+	state: OpusEncoder,
 	/// Conversion storage allocated only for signed 16-bit input.
 	input: Vec<f32>,
 }
@@ -78,27 +78,27 @@ impl Encoder {
 			Application::Audio => OpusApplication::Audio,
 		};
 		Ok(Self {
-			state: heap_array(|| api::opus_encoder(rate, channels == Channels::Stereo, application))?,
+			state: api::opus_encoder(rate, channels == Channels::Stereo, application).ok_or(Error::AllocFail)?,
 			input: Vec::new(),
 		})
 	}
 
 	/// The target bitrate in bits per second.
 	pub fn bitrate(&self) -> u32 {
-		self.state[0].bitrate() as u32
+		self.state.bitrate() as u32
 	}
 
 	/// Target bits per second, clamped to at least 500 and at most 750,000
 	/// times the channel count. Values above `i32::MAX` return [`Error::BadArg`].
 	pub fn set_bitrate(&mut self, bitrate: NonZeroU32) -> Result<(), Error> {
 		let bitrate = i32::try_from(bitrate.get()).map_err(|_| Error::BadArg)?;
-		self.state[0].set_bitrate(bitrate);
+		self.state.set_bitrate(bitrate);
 		Ok(())
 	}
 
 	/// Hint what the input is.
 	pub fn set_signal(&mut self, signal: Signal) {
-		self.state[0].set_signal(match signal {
+		self.state.set_signal(match signal {
 			Signal::Auto => OpusSignal::Auto,
 			Signal::Voice => OpusSignal::Voice,
 			Signal::Music => OpusSignal::Music,
@@ -108,31 +108,31 @@ impl Encoder {
 	/// Turn discontinuous transmission on or off: when on, silence codes as
 	/// occasional keep-alive packets instead of full frames.
 	pub fn set_dtx(&mut self, dtx: bool) {
-		self.state[0].set_dtx(dtx);
+		self.state.set_dtx(dtx);
 	}
 
 	/// Whether the last packet encoded was discontinuous transmission.
 	pub fn in_dtx(&self) -> bool {
-		self.state[0].in_dtx()
+		self.state.in_dtx()
 	}
 
 	/// The range coder's state after the last packet, as `OPUS_GET_FINAL_RANGE` reports it: a
 	/// decoder's [`Decoder::final_range`](crate::Decoder::final_range) after that packet matches.
 	/// 0 when the packet carries no coded frame, such as under DTX.
 	pub fn final_range(&self) -> u32 {
-		self.state[0].final_range()
+		self.state.final_range()
 	}
 
 	/// Samples per channel the encoder delays its input by, at its sample rate.
 	/// To align a recording, pad the input with at least this much silence to a packet
 	/// boundary, then skip this many samples per channel once at the start of the output.
 	pub fn lookahead(&self) -> usize {
-		self.state[0].lookahead()
+		self.state.lookahead()
 	}
 
 	/// Request in-band redundancy. Set an expected loss percentage as well.
 	pub fn set_inband_fec(&mut self, mode: InbandFec) {
-		self.state[0].set_inband_fec(match mode {
+		self.state.set_inband_fec(match mode {
 			InbandFec::Off => OpusFec::Off,
 			InbandFec::On => OpusFec::On,
 			InbandFec::ExceptMusic => OpusFec::ExceptMusic,
@@ -145,13 +145,13 @@ impl Encoder {
 		if percent > 100 {
 			return Err(Error::BadArg);
 		}
-		self.state[0].set_packet_loss(percent);
+		self.state.set_packet_loss(percent);
 		Ok(())
 	}
 
 	/// Reset codec history, keeping settings and libopus's FEC rate hysteresis.
 	pub fn reset(&mut self) {
-		self.state[0].reset();
+		self.state.reset();
 	}
 
 	/// Encode one frame of interleaved `pcm` into `packet`, returning the packet's length.
@@ -162,7 +162,7 @@ impl Encoder {
 	/// into a packet. A 4000-byte buffer is common, and `1276 * 6` bytes gives
 	/// the encoder its full packet budget.
 	pub fn encode_float(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
-		self.state[0].encode(pcm, packet, LSB_DEPTH).map_err(error)
+		self.state.encode(pcm, packet, LSB_DEPTH).map_err(error)
 	}
 
 	/// Encode one interleaved signed 16-bit PCM frame, returning the packet length.
@@ -178,7 +178,7 @@ impl Encoder {
 		self.input.try_reserve_exact(pcm.len()).map_err(|_| Error::AllocFail)?;
 		self.input
 			.extend(pcm.iter().map(|&sample| f32::from(sample) * (1.0 / 32768.0)));
-		self.state[0].encode(&self.input, packet, 16).map_err(error)
+		self.state.encode(&self.input, packet, 16).map_err(error)
 	}
 }
 

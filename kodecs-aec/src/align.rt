@@ -75,8 +75,10 @@ pub struct Aligner {
     capture: [f32; 40],
 }
 
+static INITIAL_ALIGNER: [Aligner; 1] = [Aligner::new()];
+
 impl Aligner {
-    pub fn new() -> Aligner {
+    pub const fn new() -> Aligner {
         Aligner {
             now: 0, written: 0, late: 0, least: AHEAD, most: -PAUSE, frames: 0, behind: 0, delay: 0, lag: 0, known: false, candidate: 0, streak: 0,
             newest: 0, render: [NONE; 128], loud: [0.0; 128], cross: [NONE; LAGS], power: [[0.0; 40]; LAGS],
@@ -91,8 +93,8 @@ impl Aligner {
 
     /// Forget the averages, as every lag changed.
     fn forget(&mut self) {
-        self.cross = [NONE; LAGS];
-        self.power = [[0.0; 40]; LAGS];
+        self.cross.fill(NONE);
+        self.power.fill([0.0; 40]);
         self.capture = [0.0; 40];
         self.streak = 0;
     }
@@ -320,3 +322,5 @@ impl Aligner {
         alignment
     }
 }
+
+pub fn initial_aligners() -> &'static [Aligner] { &INITIAL_ALIGNER }

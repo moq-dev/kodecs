@@ -200,7 +200,7 @@ fn round_trip(channels: Channels) -> Result<Vec<u8>, kodecs_opus::Error> {
 #[test]
 fn small_worker_stack() {
 	std::thread::Builder::new()
-		.stack_size(512 * 1024)
+		.stack_size(256 * 1024)
 		.spawn(|| {
 			let mono = round_trip(Channels::Mono).unwrap();
 			let stereo = round_trip(Channels::Stereo).unwrap();

@@ -30,7 +30,7 @@ struct CoreDecoder<const ADTS: bool> {
 	windows: Vec<u8>,
 	spectra: Vec<f32>,
 	pcm: Vec<f32>,
-	scratch: Box<Scratch>,
+	scratch: Vec<Scratch>,
 	fills: Vec<u32>,
 	he: Option<Extension>,
 }
@@ -64,7 +64,7 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 			windows: vec![0; slots],
 			spectra: vec![0.0; slots * 1024],
 			pcm: vec![0.0; blocks * channels * if doubled { 2048 } else { 1024 }],
-			scratch: Box::new(Scratch::new()),
+			scratch: api::initial_scratch().to_vec(),
 			fills: vec![0; slots],
 			he: (!matches!(config.sbr, Signal::Absent)).then(|| Extension::new(n, channels)),
 		}
@@ -132,10 +132,11 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 		// HE reconstruction is stateful and can reject a later payload.
 		// Stage its filter state, including the core overlap, as one packet.
 		if let Some(ext) = &mut self.he {
-			ext.work.copy_from_slice(&ext.saved);
+			ext.work.clone_from(&ext.saved);
+			ext.work_high.clone_from(&ext.saved_high);
 			ext.core.copy_from_slice(&self.history);
 			if let Some(ps) = &mut ext.ps {
-				*ps.work = *ps.saved;
+				ps.work.clone_from(&ps.saved);
 			}
 		}
 		for block in 0..n / step {
@@ -152,7 +153,7 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 					self.windows[slot],
 					&mut h.overlap,
 					&mut dst[..1024],
-					&mut self.scratch,
+					&mut self.scratch[0],
 				)
 				.map_err(|_| Error::Invalid)?;
 				h.window = self.windows[slot];
@@ -173,21 +174,21 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 						&frame,
 						right,
 						&dst[..1024],
-						&mut state.high,
-						&mut ext.bands,
-						&mut ext.scratch,
+						&mut ext.work_high[i],
+						&mut ext.bands[0],
+						&mut ext.scratch[0],
 					)?;
 					let stereo = if let Some(ps) = &mut ext.ps {
-						api::stereo_bands(&frame, &mut ps.work, &mut ext.bands, &mut ps.right)?
+						api::stereo_bands(&frame, &mut ps.work[0], &mut ext.bands[0], &mut ps.right[0])?
 					} else {
 						false
 					};
-					api::synthesize_bands(&ext.bands, &mut state.joined, dst, &mut ext.scratch)?;
+					api::synthesize_bands(&ext.bands[0], &mut state.joined, dst, &mut ext.scratch[0])?;
 					if let Some(ps) = &mut ext.ps {
 						let (left, right) = self.pcm.split_at_mut(n);
 						let out = &mut right[block * step..][..step];
 						if stereo {
-							api::synthesize_bands(&ps.right, &mut ext.work[1].joined, out, &mut ext.scratch)?;
+							api::synthesize_bands(&ps.right[0], &mut ext.work[1].joined, out, &mut ext.scratch[0])?;
 						} else {
 							out.copy_from_slice(&left[block * step..][..step]);
 							ext.work[1].joined = ext.work[0].joined;
@@ -198,6 +199,7 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 		}
 		if let Some(ext) = &mut self.he {
 			std::mem::swap(&mut ext.saved, &mut ext.work);
+			std::mem::swap(&mut ext.saved_high, &mut ext.work_high);
 			std::mem::swap(&mut self.history, &mut ext.core);
 			if let Some(ps) = &mut ext.ps {
 				std::mem::swap(&mut ps.saved, &mut ps.work);
@@ -309,22 +311,23 @@ impl AdtsDecoder {
 #[derive(Clone, Copy)]
 struct State {
 	frame: SbrFrame,
-	high: High,
 	joined: [f32; 1152],
 }
 
 struct Parametric {
-	saved: Box<Stereo>,
-	work: Box<Stereo>,
-	right: Box<Matrix>,
+	saved: Vec<Stereo>,
+	work: Vec<Stereo>,
+	right: Vec<Matrix>,
 }
 
 struct Extension {
 	ps: Option<Parametric>,
-	scratch: Box<QmfScratch>,
-	bands: Box<Matrix>,
+	scratch: Vec<QmfScratch>,
+	bands: Vec<Matrix>,
 	saved: Vec<State>,
 	work: Vec<State>,
+	saved_high: Vec<High>,
+	work_high: Vec<High>,
 	core: Vec<History>,
 }
 
@@ -333,20 +336,21 @@ impl Extension {
 		let saved = vec![
 			State {
 				frame: SbrFrame::new(),
-				high: High::new(),
 				joined: [0.0; 1152],
 			};
 			channels
 		];
 		Self {
-			scratch: Box::new(QmfScratch::new()),
-			bands: Box::new(Matrix::new()),
+			scratch: api::initial_qmf_scratch().to_vec(),
+			bands: api::initial_matrices().to_vec(),
 			ps: (n == 1 && channels == 2).then(|| Parametric {
-				saved: Box::new(Stereo::new()),
-				work: Box::new(Stereo::new()),
-				right: Box::new(Matrix::new()),
+				saved: api::initial_stereos().to_vec(),
+				work: api::initial_stereos().to_vec(),
+				right: api::initial_matrices().to_vec(),
 			}),
 			work: saved.clone(),
+			saved_high: api::initial_highs().repeat(n),
+			work_high: api::initial_highs().repeat(n),
 			saved,
 			core: vec![
 				History {

@@ -294,7 +294,33 @@ struct Frame {
 impl Tonality {
     /// `tonality_analysis_reset`: forgets everything, as at a discontinuity.
     pub fn reset(&mut self) {
-        *self = tonality(self.rate);
+        self.angle.fill(ZERO);
+        self.d_angle.fill(ZERO);
+        self.d2_angle.fill(ZERO);
+        self.inmem.fill(ZERO);
+        self.mem_fill = 240;
+        self.prev_band_tonality.fill(ZERO);
+        self.prev_tonality = ZERO;
+        self.prev_bandwidth = 0;
+        self.e.fill([ZERO; NB_TBANDS]);
+        self.log_e.fill([ZERO; NB_TBANDS]);
+        self.low_e.fill(ZERO);
+        self.high_e.fill(ZERO);
+        self.mean_e.fill(ZERO);
+        self.mem.fill(ZERO);
+        self.cmean.fill(ZERO);
+        self.std.fill(ZERO);
+        self.e_tracker = ZERO;
+        self.low_e_count = ZERO;
+        self.e_count = 0;
+        self.count = 0;
+        self.write_pos = 0;
+        self.read_pos = 0;
+        self.read_subframe = 0;
+        self.hp_ener_accum = ZERO;
+        self.rnn_state.fill(ZERO);
+        self.downmix_state.fill(ZERO);
+        self.info.fill(NO_INFO);
     }
 
     /// Where the next [`Tonality::get_info`] reads.
