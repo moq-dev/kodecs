@@ -174,8 +174,149 @@ RS
 )
 probe opus-decode-encode kodecs-opus '' "$opus_roundtrip"
 
+# Decode the checked-in stereo AAC-LC tones as ADTS and HE-AAC v2 as raw access units
+# with the explicit AudioSpecificConfig from kodecs-aac/tests/decode.rs.
+aac_decode=$(cat <<RS
+fn main() {
+    use kodecs_aac::{AdtsConfig, AdtsDecoder, Decoder, parse_adts};
+    let mut lc = &include_bytes!("$root/kodecs-aac/tests/data/tones.aac")[..];
+    let mut adts = AdtsDecoder::new(AdtsConfig::parse(lc).unwrap());
+    let mut pcm = [0.0; 4096];
+    while !lc.is_empty() {
+        let (frame, rest) = lc.split_at(usize::from(parse_adts(lc).unwrap().frame_bytes));
+        let samples = adts.decode_interleaved(frame, &mut pcm).unwrap();
+        std::hint::black_box((samples, &pcm));
+        lc = rest;
+    }
+    let mut he = &include_bytes!("$root/kodecs-aac/tests/data/he-v2.aac")[..];
+    let mut raw = Decoder::new(&[0xeb, 0x09, 0x88]).unwrap();
+    while !he.is_empty() {
+        let header = parse_adts(he).unwrap();
+        let (frame, rest) = he.split_at(usize::from(header.frame_bytes));
+        let samples = raw.decode_interleaved(&frame[usize::from(header.header_bytes)..], &mut pcm).unwrap();
+        std::hint::black_box((samples, &pcm));
+        he = rest;
+    }
+}
+RS
+)
+probe aac-decode kodecs-aac '' "$aac_decode"
+
+aac_roundtrip=$(cat <<'RS'
+fn main() {
+    use kodecs_aac::{ChannelLayout, Decoder, Encoder, SampleRate};
+    let mut encoder = Encoder::new(SampleRate::Hz48000, ChannelLayout::Mono, 64_000).unwrap();
+    let mut decoder = Decoder::new(&encoder.config()).unwrap();
+    let mut packet = vec![0; encoder.max_packet_len()];
+    let tone: [f32; Encoder::FRAME_LEN] = std::array::from_fn(|i| (i as f32 * 0.1).sin() * 0.5);
+    let mut pcm = [0.0; Encoder::FRAME_LEN];
+    // The first decoded frame is priming. Flush the tone with silence.
+    for frame in [&tone, &[0.0; Encoder::FRAME_LEN]] {
+        let bytes = encoder.encode_interleaved(frame, &mut packet).unwrap();
+        let samples = decoder.decode_interleaved(&packet[..bytes], &mut pcm).unwrap();
+        std::hint::black_box((bytes, samples, &pcm));
+    }
+}
+RS
+)
+probe aac-decode-encode kodecs-aac '' "$aac_roundtrip"
+
+aec_process=$(cat <<'RS'
+fn main() {
+    use kodecs_aec::{AudioProcessor, Channels, Config, FrameRate, Stream};
+    let stream = Stream::new(FrameRate::Khz48, Channels::Mono);
+    let mut processor = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
+    let render: [f32; 480] = std::array::from_fn(|i| (i as f32 * 0.1).sin() * 0.2);
+    let mut capture: [f32; 480] = std::array::from_fn(|i| render[i] * 0.5 + (i as f32 * 0.03).sin() * 0.3);
+    processor.process_render(&[&render]).unwrap();
+    let telemetry = processor.process_capture(&mut [&mut capture]).unwrap();
+    std::hint::black_box((telemetry, &capture));
+}
+RS
+)
+probe aec-process kodecs-aec '' "$aec_process"
+
+wasm_rows=()
+wasm_probe() {
+	local name=$1 package=$2 features=$3 source=$4
+	local flags="--remap-path-prefix=$root=."
+	if [[ $name == *-simd128 ]]; then
+		flags="-C target-feature=+simd128 $flags"
+	fi
+	cat >"$work/Cargo.toml" <<EOF_WASM
+[package]
+name = "kodecs-size-wasm"
+version = "0.0.0"
+edition = "2024"
+autobins = false
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+[lib]
+crate-type = ["cdylib"]
+[workspace]
+[dependencies]
+$package = { path = "$root/$package", default-features = false, features = [$features] }
+EOF_WASM
+	printf '%s\n' "$source" >"$work/src/lib.rs"
+	pin_versions
+	local args=(--quiet --release --lib --manifest-path "$work/Cargo.toml" --target wasm32-unknown-unknown --target-dir "$target")
+	if [[ $check_only == --check ]]; then
+		RUSTFLAGS="$flags" cargo check "${args[@]}"
+		return
+	fi
+	RUSTFLAGS="$flags" cargo build "${args[@]}"
+	local wasm="$target/wasm32-unknown-unknown/release/kodecs_size_wasm.wasm"
+	local opt="$work/optimized.wasm"
+	wasm-opt -Oz --enable-simd --enable-bulk-memory-opt --enable-nontrapping-float-to-int "$wasm" -o "$opt"
+	brotli -q 11 -c "$opt" >"$opt.br"
+	gzip -9 -n -c "$opt" >"$opt.gz"
+	local row
+	row=$(jq -cn --arg name "$name" --argjson raw "$(stat -c %s "$wasm")" --argjson opt "$(stat -c %s "$opt")" \
+		--argjson brotli "$(stat -c %s "$opt.br")" --argjson gzip "$(stat -c %s "$opt.gz")" \
+		'{name:$name,raw:$raw,opt:$opt,brotli:$brotli,gzip:$gzip}')
+	wasm_rows+=("$row")
+}
+
+h264_wasm=$(cat <<RS
+use kodecs_h264::{split_annex_b, Decoder};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kodecs_size_probe() -> usize {
+    let bytes: Vec<u8> = (0.."$h264_stream".len()).step_by(2)
+        .map(|i| u8::from_str_radix(&"$h264_stream"[i..i + 2], 16).unwrap()).collect();
+    let mut stream = bytes.as_slice();
+    let max_bytes = bytes.len();
+    let mut decoder = Decoder::new();
+    let mut pictures = 0;
+    while let Some(nal) = split_annex_b(&mut stream, max_bytes).unwrap() {
+        decoder.unit(0).finish_with(nal).unwrap();
+        while decoder.next_picture().is_some() { pictures += 1; }
+    }
+    let _ = decoder.flush();
+    pictures
+}
+RS
+)
+wasm_probe h264-decode kodecs-h264 '"decode"' "$h264_wasm"
+wasm_probe h264-decode-simd128 kodecs-h264 '"decode"' "$h264_wasm"
+
+# Export each native audio probe's entry point so the cdylib keeps the same work alive.
+audio_wasm() {
+	wasm_probe "$1-simd128" "$2" '' "$3
+#[unsafe(no_mangle)]
+pub extern \"C\" fn kodecs_size_probe() { main() }"
+}
+audio_wasm opus-decode kodecs-opus "$opus_decode"
+audio_wasm opus-decode-encode kodecs-opus "$opus_roundtrip"
+audio_wasm aac-decode kodecs-aac "$aac_decode"
+audio_wasm aac-decode-encode kodecs-aac "$aac_roundtrip"
+audio_wasm aec-process kodecs-aec "$aec_process"
+
 if [[ $check_only == --check ]]; then
-	echo 'bench-size: Rust probe compile checks passed' >&2
+	echo 'bench-size: native and WebAssembly probe compile checks passed' >&2
 	exit 0
 fi
 
@@ -201,63 +342,8 @@ if [[ -z $libopus_path ]]; then
 fi
 add_library libopus-1.6.1 "$libopus_path"
 
-wasm_status=available
-wasm_rows=()
-	cat >"$work/Cargo.toml" <<EOF_WASM
-[package]
-name = "kodecs-size-wasm"
-version = "0.0.0"
-edition = "2024"
-autobins = false
-[profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-strip = "symbols"
-[lib]
-crate-type = ["cdylib"]
-[workspace]
-[dependencies]
-kodecs-h264 = { path = "$root/kodecs-h264", default-features = false, features = ["decode"] }
-EOF_WASM
-	cat >"$work/src/lib.rs" <<RS
-use kodecs_h264::{split_annex_b, Decoder};
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kodecs_size_probe() -> usize {
-    let bytes: Vec<u8> = (0.."$h264_stream".len()).step_by(2)
-        .map(|i| u8::from_str_radix(&"$h264_stream"[i..i + 2], 16).unwrap()).collect();
-    let mut stream = bytes.as_slice();
-    let max_bytes = bytes.len();
-    let mut decoder = Decoder::new();
-    let mut pictures = 0;
-    while let Some(nal) = split_annex_b(&mut stream, max_bytes).unwrap() {
-        decoder.unit(0).finish_with(nal).unwrap();
-        while decoder.next_picture().is_some() { pictures += 1; }
-    }
-    let _ = decoder.flush();
-    pictures
-}
-RS
-	pin_versions
-	cargo build --quiet --release --lib --manifest-path "$work/Cargo.toml" --target wasm32-unknown-unknown --target-dir "$target"
-	wasm="$target/wasm32-unknown-unknown/release/kodecs_size_wasm.wasm"
-	wasm_opt_input="$wasm"
-	if command -v wasm-opt >/dev/null; then
-		wasm_opt="$work/optimized.wasm"
-		wasm-opt -Oz --enable-bulk-memory-opt "$wasm" -o "$wasm_opt"
-		wasm_opt_input="$wasm_opt"
-		wasm_rows+=("{\"name\":\"wasm-opt-Oz\",\"bytes\":$(stat -c '%s' "$wasm_opt")}")
-	fi
-	wasm_rows+=("{\"name\":\"wasm-raw\",\"bytes\":$(stat -c '%s' "$wasm")}")
-	for compressor in brotli gzip; do
-		if command -v "$compressor" >/dev/null; then
-			compressed="$work/$compressor.wasm"
-			if [[ $compressor == brotli ]]; then brotli -q 11 -c "$wasm_opt_input" >"$compressed"; else gzip -9 -c "$wasm_opt_input" >"$compressed"; fi
-			wasm_rows+=("{\"name\":\"wasm-$compressor\",\"bytes\":$(stat -c '%s' "$compressed")}")
-		fi
-	done
-
 join() { local IFS=,; printf '%s' "$*"; }
-printf '{"schema_version":1,"empty_binary_bytes":%s,"rows":[%s],"shared_libraries":[%s],"wasm":{"status":"%s","rows":[%s]}}\n' \
-	"$empty_size" "$(join "${json_rows[@]}")" "$(join "${lib_rows[@]}")" "$wasm_status" "$(join "${wasm_rows[@]}")" >"$output"
+jq -n --argjson empty "$empty_size" --argjson native "[$(join "${json_rows[@]}")]" \
+	--argjson libs "[$(join "${lib_rows[@]}")]" --argjson probes "[$(join "${wasm_rows[@]}")]" '
+	{schema_version:2, empty_binary_bytes:$empty, rows:$native, shared_libraries:$libs,
+	 wasm:{probes:$probes}}' >"$output"

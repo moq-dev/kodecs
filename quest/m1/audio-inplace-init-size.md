@@ -24,14 +24,13 @@ Decided 2026-12-29 (maintainer, `/quest-plan` audit of `#822`):
   until `kixel-ai/rattle#94` adds `Slots<T, A>`).
 
 1. **Measure baseline regression first**:
-   - `scripts/bench-size.sh` only probes H.264 and Opus (not AAC or AEC). Measure
-     stripped `wasm32 +simd128` sizes using the existing harness scripts
-     (`kodecs-aac-harness/bench.sh` for AAC decode stages,
-     `kodecs-aec-harness/wasm-bench.sh` for AEC), plus lightweight throwaway
-     stripped release probes (native and `wasm32 +simd128`) for `kodecs-aac`
-     encode+decode and `kodecs-aec` `AudioProcessor`, comparing `HEAD` against
+   - Measure the canonical native and `wasm32 +simd128` rows from
+     `scripts/bench-size.sh` (`aac-decode`, `aac-decode-encode`, and
+     `aec-process`) before and after the cleanup, comparing `HEAD` against
      `4a4b7a10^` (pre-`#822`) so the regression and recovery are recorded in
-     PR `## Validation`.
+     PR `## Validation`. For the baseline, run this branch's
+     `scripts/bench-size.sh` by absolute path from inside a `4a4b7a10^`
+     worktree.
 2. **Delete the 9 `static INITIAL_*` globals and `initial_*` exports**:
    - **`kodecs-aac`**: remove `INITIAL_STATES` (`src/encode.rt:234`, ~195 KiB
      with non-zero `Voice.limits = [f32::INFINITY; 64]`, `Track.scale =
@@ -80,7 +79,7 @@ Decided 2026-12-29 (maintainer, `/quest-plan` audit of `#822`):
      `kodecs-aec/tests/alloc.rs`) in debug and release.
    - Verify native and `wasm32 +simd128` probe sizes (via
      `kodecs-aac-harness/bench.sh`, `kodecs-aec-harness/wasm-bench.sh`, and
-     the throwaway native/WASM probes) return to pre-`#822` kilobyte baselines
+     `scripts/bench-size.sh`) return to pre-`#822` kilobyte baselines
      (~127 KiB AAC encode probe, ~152 KiB AEC WASM probe) with stack high-water
      marks still comfortably under 256 KiB.
 

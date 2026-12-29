@@ -185,6 +185,8 @@ jq -n \
 	--argjson correctness "$correctness" \
 	'{schema_version:1,provenance:$provenance[0],commands:["nix develop --command just bench-report"],compression:$compression[0],speed:$speed[0],h264_bench:$h264[0],opus_bench:$opus[0],opus_correctness:$correctness,size:$size[0]}' > .tmp/benchmarks.json
 
+report_output=$(mktemp "$report_dir/report.XXXXXX")
+trap 'rm -f "$report_output"' EXIT
 {
 	cat <<EOF_MD
 # Benchmark report
@@ -224,9 +226,15 @@ EOF_MD
 	jq -r '
 		"## Stripped binary and WebAssembly sizes", "", "| artifact | bytes | delta over empty |", "|---|---:|---:|",
 		(.rows[] | "| \(.name) | \(.bytes) | \(.delta_over_empty) |"), "",
-		"Native probes use the Cargo release profile with symbol stripping; Wasm uses opt-level=z and LTO.", "", "Shared reference libraries report the text section for comparison.", "", "| library | text bytes |", "|---|---:|",
+		"Native probes use the Cargo release profile with symbol stripping.", "", "Shared reference libraries report the text section for comparison.", "", "| library | text bytes |", "|---|---:|",
 		(.shared_libraries[] | "| \(.name) | \(.text_bytes) |"), "",
-		("Wasm probe status: \(.wasm.status). The probe is `kodecs-h264` with `decode` alone; brotli and gzip compress the `wasm-opt` output."), "", "| wasm artifact | bytes |", "|---|---:|",
-		(.wasm.rows[] | "| \(.name) | \(.bytes) |")
+		if .schema_version == 2 then
+			"WebAssembly probes target `wasm32-unknown-unknown` with `opt-level=z`, fat LTO, one codegen unit and stripped symbols.",
+			"The `-simd128` rows enable SIMD. Brotli and gzip compress the `wasm-opt -Oz` output. All sizes are in bytes.", "",
+			"| Wasm probe | raw | wasm-opt -Oz | Brotli -q 11 | gzip -9 |", "|---|---:|---:|---:|---:|",
+			(.wasm.probes[] | "| \(.name) | \(.raw) | \(.opt) | \(.brotli) | \(.gzip) |")
+		else error("unsupported size report version") end
 	' "$report_dir/size.json"
-} > BENCHMARKS.md
+} >"$report_output"
+chmod 644 "$report_output"
+mv "$report_output" BENCHMARKS.md

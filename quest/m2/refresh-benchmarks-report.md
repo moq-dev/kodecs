@@ -33,8 +33,9 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
    and stripped native + `wasm32 +simd128` sizes across H.264, Opus, AAC, and
    AEC) for any unexpected regression; if a real regression appears, file a
    concrete follow-up issue/quest rather than hiding it.
-3. Update `README.md`'s `Development` section to remove the obsolete `894d2e3f`
-   staleness disclaimer and describe the refreshed snapshot accurately.
+3. Update `README.md`'s `Development` section and the benchmark description in
+   `llms.txt` to remove the obsolete `894d2e3f` staleness disclaimer and describe
+   the refreshed snapshot accurately.
 4. Verify `nix develop --command just ci` passes cleanly.
 
 ## Hosts
@@ -43,7 +44,6 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 
 ## Required
 
-- [bench-size-audio-and-wasm](/quest/m2/bench-size-audio-and-wasm.md) - supplies AAC, AEC, and Opus WASM size probes
 - [audio-inplace-init-size](/quest/m1/audio-inplace-init-size.md) - restores kilobyte-scale AAC and AEC footprints before recording sizes
 - [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md) - recovers Opus native size before recording sizes
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - completes the native-Rattle H.264 decoder before recording timing

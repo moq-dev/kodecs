@@ -63,9 +63,7 @@ the long-term direction pass; amends the 2026-12-28 `avx2 = true` decision in
    - With `avx2 = true` removed, measure and record in PR `## Validation`:
      - stripped native decode and round-trip sizes via `scripts/bench-size.sh`,
      - stripped `wasm32 +simd128` raw, `wasm-opt -Oz`, and `brotli` sizes
-       (via `scripts/bench-size.sh` if
-       [bench-size-audio-and-wasm](/quest/m2/bench-size-audio-and-wasm.md) has
-       landed, or a standalone wasm probe), and
+       via the same script, and
      - `celt-10ms` encode/decode timings (native and ARM64 NEON / Node
        `wasm32 +simd128` where available) as the clean baseline for
        `snek-v0.3.0` per-function AVX2.
@@ -102,7 +100,6 @@ the long-term direction pass; amends the 2026-12-28 `avx2 = true` decision in
 ## Related
 
 - [audio-inplace-init-size](/quest/m1/audio-inplace-init-size.md) - sibling `#822` static-blob cleanup for `kodecs-aac` and `kodecs-aec`
-- [bench-size-audio-and-wasm](/quest/m2/bench-size-audio-and-wasm.md) - permanent native + `wasm32 +simd128` size probes for Opus, AAC, and AEC
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - re-evaluate per-function AVX2 on `kodecs-opus`'s four preserved `std::simd` loops once `snek-v0.3.0` ships
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - `kodecs-opus` `specs/Allows.antt` coordination
 - [kixel-ai/snek#653](https://github.com/kixel-ai/snek/issues/653) - process-wide SIMD dispatch test race
