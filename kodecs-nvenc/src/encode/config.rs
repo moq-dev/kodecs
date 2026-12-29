@@ -100,16 +100,70 @@ impl Preset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Framerate {
 	/// Pictures in `denominator` seconds.
-	pub numerator: u32,
+	pub numerator: NonZeroU32,
 	/// Seconds in which `numerator` pictures pass.
-	pub denominator: u32,
+	pub denominator: NonZeroU32,
 }
 
 impl Framerate {
 	/// `numerator / denominator` pictures per second, such as 30000 / 1001.
 	#[must_use]
-	pub const fn new(numerator: u32, denominator: u32) -> Self {
+	pub const fn new(numerator: NonZeroU32, denominator: NonZeroU32) -> Self {
 		Self { numerator, denominator }
+	}
+}
+
+/// A constant-quality target from 1, the finest, to 51, the coarsest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QualityLevel(u8);
+
+impl QualityLevel {
+	/// The largest quality value NVENC accepts.
+	pub const MAX: u8 = 51;
+
+	/// Validate a constant-quality target.
+	pub fn new(value: u8) -> Result<Self, Error> {
+		if (1..=Self::MAX).contains(&value) {
+			Ok(Self(value))
+		} else {
+			Err(Error::Invalid(format!(
+				"quality level {value} is not from 1 to {}",
+				Self::MAX
+			)))
+		}
+	}
+
+	/// The numeric quality target sent to NVENC.
+	#[must_use]
+	pub const fn get(self) -> u8 {
+		self.0
+	}
+}
+
+/// A quantizer value from 1, the finest, to 51.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct QpValue(u8);
+
+impl QpValue {
+	/// The largest quantizer NVENC accepts.
+	pub const MAX: u8 = 51;
+
+	/// Validate a quantizer value.
+	pub fn new(value: u8) -> Result<Self, Error> {
+		if (1..=Self::MAX).contains(&value) {
+			Ok(Self(value))
+		} else {
+			Err(Error::Invalid(format!(
+				"QP value {value} is not from 1 to {}",
+				Self::MAX
+			)))
+		}
+	}
+
+	/// The numeric quantizer sent to NVENC.
+	#[must_use]
+	pub const fn get(self) -> u8 {
+		self.0
 	}
 }
 
@@ -121,110 +175,106 @@ pub enum Rate {
 	/// Hold the stream to a bitrate, whatever the pictures need (CBR).
 	Constant {
 		/// Bits per second.
-		bitrate: u32,
+		bitrate: NonZeroU32,
 		/// How many bits pictures may take at once, NVENC's VBV. A second of `bitrate` lets a
 		/// keyframe be many times the size of other pictures.
-		buffer: u32,
+		buffer: NonZeroU32,
 	},
 	/// Hold a quality, and spend no more than a peak bitrate on it (VBR with a target quality).
 	Quality {
-		/// The quality on the QP scale, from 1, the best, to 51.
-		level: u8,
+		/// The quality on the QP scale, from 1, the finest, to 51.
+		level: QualityLevel,
 		/// The most bits per second.
-		bitrate: u32,
+		bitrate: NonZeroU32,
 		/// How many bits pictures may take at once, NVENC's VBV. NVENC drops the quality target when
 		/// this holds two pictures or fewer at the peak.
-		buffer: u32,
+		buffer: NonZeroU32,
 	},
 }
 
 impl Rate {
-	fn parts(&mut self) -> (&mut u32, &mut u32) {
+	fn parts(&mut self) -> (&mut NonZeroU32, &mut NonZeroU32) {
 		match self {
 			Self::Constant { bitrate, buffer } | Self::Quality { bitrate, buffer, .. } => (bitrate, buffer),
 		}
 	}
 
 	/// The same rate at another bitrate, with the buffer lasting as long.
-	pub(super) fn at(mut self, new: u32) -> Result<Self, Error> {
+	pub(super) fn at(mut self, new: NonZeroU32) -> Result<Self, Error> {
 		let (bitrate, buffer) = self.parts();
-		let scaled = u64::from(*buffer) * u64::from(new) / u64::from(*bitrate);
-		*buffer = u32::try_from(scaled)
-			.map_err(|_| Error::Invalid(format!("at {new} bits per second the buffer exceeds {} bits", u32::MAX)))?;
+		let scaled = u64::from(buffer.get()) * u64::from(new.get()) / u64::from(bitrate.get());
+		let scaled = NonZeroU32::new(u32::try_from(scaled).map_err(|_| {
+			Error::Invalid(format!(
+				"at {} bits per second the buffer exceeds {} bits",
+				new,
+				u32::MAX
+			))
+		})?)
+		.ok_or_else(|| Error::Invalid("the scaled buffer is zero".into()))?;
+		*buffer = scaled;
 		*bitrate = new;
-		self.check()?;
 		Ok(self)
-	}
-
-	fn check(mut self) -> Result<(), Error> {
-		if let Self::Quality { level, .. } = self {
-			if !(1..=Qp::MAX).contains(&level) {
-				return Err(Error::Invalid(format!(
-					"quality level {level} is not from 1 to {}",
-					Qp::MAX
-				)));
-			}
-		}
-		// NVENC takes a zero for either as its own default.
-		let (bitrate, buffer) = self.parts();
-		for (name, value) in [("bitrate", bitrate), ("buffer", buffer)] {
-			if *value == 0 {
-				return Err(Error::Invalid(format!("the {name} is zero")));
-			}
-		}
-		Ok(())
 	}
 
 	pub(super) fn apply(self, rc: &mut NV_ENC_RC_PARAMS) {
 		let buffer = match self {
 			Self::Constant { bitrate, buffer } => {
 				rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-				rc.averageBitRate = bitrate;
+				rc.averageBitRate = bitrate.get();
 				buffer
 			}
 			Self::Quality { level, bitrate, buffer } => {
 				rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR;
 				// No average, so only the quality decides what a picture spends below the peak.
 				rc.averageBitRate = 0;
-				rc.maxBitRate = bitrate;
-				rc.targetQuality = level;
+				rc.maxBitRate = bitrate.get();
+				rc.targetQuality = level.get();
 				buffer
 			}
 		};
-		rc.vbvBufferSize = buffer;
-		rc.vbvInitialDelay = buffer;
+		rc.vbvBufferSize = buffer.get();
+		rc.vbvInitialDelay = buffer.get();
 	}
 }
 
-/// Bounds on the quantizer of every picture, from 0, the finest, to 51. Without one, NVENC picks.
+/// Bounds on the quantizer of every picture. Without one, NVENC picks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Qp {
-	/// The finest, which keeps easy pictures from spending bits nobody sees.
-	pub min: Option<u8>,
-	/// The coarsest, past which pictures overrun the bitrate instead.
-	pub max: Option<u8>,
+	min: Option<QpValue>,
+	max: Option<QpValue>,
 }
 
 impl Qp {
 	/// The coarsest quantizer.
-	pub const MAX: u8 = 51;
+	pub const MAX: u8 = QpValue::MAX;
 
-	fn check(self) -> Result<(), Error> {
-		let max = self.max.unwrap_or(Self::MAX);
-		if max > Self::MAX || self.min.is_some_and(|min| min > max) {
-			return Err(Error::Invalid(format!(
-				"QP bounds {self:?} are not a range within 0 to {}",
-				Self::MAX
-			)));
+	/// Validate inclusive quantizer bounds. `None` leaves that bound to NVENC.
+	pub fn new(min: Option<u8>, max: Option<u8>) -> Result<Self, Error> {
+		let min = min.map(QpValue::new).transpose()?;
+		let max = max.map(QpValue::new).transpose()?;
+		if min.zip(max).is_some_and(|(min, max)| min > max) {
+			return Err(Error::Invalid(format!("QP bounds {min:?} and {max:?} are not a range")));
 		}
-		Ok(())
+		Ok(Self { min, max })
+	}
+
+	/// The finest configured quantizer.
+	#[must_use]
+	pub const fn min(self) -> Option<QpValue> {
+		self.min
+	}
+
+	/// The coarsest configured quantizer.
+	#[must_use]
+	pub const fn max(self) -> Option<QpValue> {
+		self.max
 	}
 
 	fn apply(self, rc: &mut NV_ENC_RC_PARAMS) {
-		let every = |qp: u8| NV_ENC_QP {
-			qpInterP: qp.into(),
-			qpInterB: qp.into(),
-			qpIntra: qp.into(),
+		let every = |qp: QpValue| NV_ENC_QP {
+			qpInterP: qp.get().into(),
+			qpInterB: qp.get().into(),
+			qpIntra: qp.get().into(),
 		};
 		if let Some(min) = self.min {
 			rc.set_enableMinQP(1);
@@ -405,12 +455,6 @@ impl Config {
 		self.size
 			.check_nv12()
 			.map_err(|error| Error::Invalid(error.to_string()))?;
-		let Framerate { numerator, denominator } = self.framerate;
-		if numerator == 0 || denominator == 0 {
-			return Err(Error::Invalid(format!("{numerator}/{denominator} is not a framerate")));
-		}
-		self.rate.check()?;
-		self.qp.check()?;
 		if self.queue_depth.get() > MAX_QUEUE_DEPTH {
 			return Err(Error::Invalid(format!(
 				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",

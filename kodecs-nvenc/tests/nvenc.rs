@@ -8,7 +8,7 @@ use std::{
 use kodecs_nvenc::{
 	cuda::{self, Buffer, Size},
 	decode::{self, Decoder},
-	encode::{Codec, Color, Config, Encoder, Error, Force, Framerate, Preset, Profile, Rate},
+	encode::{Codec, Color, Config, Encoder, Error, Force, Framerate, Preset, Profile, QualityLevel, Rate},
 };
 
 fn download(buffer: &cuda::Buffer) -> Vec<u8> {
@@ -37,14 +37,22 @@ fn upload(input: &mut Arc<Buffer>, nv12: &[u8]) {
 
 const SIZE: Size = Size::new(320, 240);
 
-const QUALITY: Rate = Rate::Quality {
-	level: 15,
-	bitrate: 20_000_000,
-	buffer: 2_000_000,
-};
+fn quality() -> Rate {
+	Rate::Quality {
+		level: QualityLevel::new(15).unwrap(),
+		bitrate: NonZeroU32::new(20_000_000).unwrap(),
+		buffer: NonZeroU32::new(2_000_000).unwrap(),
+	}
+}
 
 fn config(codec: Codec, rate: Rate) -> Config {
-	Config::new(codec, SIZE, Framerate::new(30, 1), rate, Color::BT601)
+	Config::new(
+		codec,
+		SIZE,
+		Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
+		rate,
+		Color::BT601,
+	)
 }
 
 /// A gradient that moves with each picture, over chroma that differs by plane and column.
@@ -82,9 +90,9 @@ fn noise(seed: usize) -> Vec<u8> {
 fn pinned_staging_round_trips() {
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
 	let expected = picture(0);
-	let mut source = cuda::Pinned::new(&cuda, expected.len()).unwrap();
+	let mut source = cuda::Pinned::new(&cuda, SIZE).unwrap();
 	source.as_mut_slice().unwrap().copy_from_slice(&expected);
-	let mut target = cuda::Pinned::new(&cuda, expected.len()).unwrap();
+	let mut target = cuda::Pinned::new(&cuda, SIZE).unwrap();
 	let mut buffer = Buffer::new(&cuda, SIZE).unwrap();
 	buffer.upload_pinned(&source).unwrap();
 	buffer.download_pinned(&mut target).unwrap();
@@ -152,7 +160,7 @@ fn every_codec_and_preset_round_trips() {
 			Preset::P6,
 			Preset::P7,
 		] {
-			let mut config = config(codec, QUALITY);
+			let mut config = config(codec, quality());
 			config.preset = preset;
 			config.gop = NonZeroU32::new(5);
 			let mut encoder = Encoder::open(&cuda, &config).unwrap();
@@ -205,7 +213,7 @@ fn the_reported_minimum_is_the_smallest_that_opens() {
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
 	for codec in [Codec::H264(Profile::High), Codec::H265] {
 		let open = |width, height| {
-			let mut config = config(codec, QUALITY);
+			let mut config = config(codec, quality());
 			config.size = Size::new(width, height);
 			Encoder::open(&cuda, &config)
 		};
@@ -232,21 +240,21 @@ fn the_reported_minimum_is_the_smallest_that_opens() {
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVENC and its driver"]
 fn a_new_bitrate_takes_effect_without_a_keyframe() {
-	const HIGH: u32 = 12_000_000;
+	const HIGH: NonZeroU32 = NonZeroU32::new(12_000_000).unwrap();
 	const PICTURES: usize = 60;
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
-	let buffer = HIGH / 10;
+	let buffer = NonZeroU32::new(HIGH.get() / 10).unwrap();
 	for rate in [
 		Rate::Constant { bitrate: HIGH, buffer },
 		Rate::Quality {
-			level: 20,
+			level: QualityLevel::new(20).unwrap(),
 			bitrate: HIGH,
 			buffer,
 		},
 	] {
 		let mut encoder = Encoder::open(&cuda, &config(Codec::H265, rate)).unwrap();
 		let mut input = Arc::new(Buffer::new(&cuda, SIZE).unwrap());
-		let measured = [HIGH, HIGH / 4, HIGH].map(|bitrate| {
+		let measured = [HIGH, NonZeroU32::new(HIGH.get() / 4).unwrap(), HIGH].map(|bitrate| {
 			encoder.set_bitrate(bitrate).unwrap();
 			let mut bits = 0;
 			for index in 0..PICTURES {
@@ -260,7 +268,10 @@ fn a_new_bitrate_takes_effect_without_a_keyframe() {
 			}
 			let measured = bits * 30 / (PICTURES / 2);
 			println!("{rate:?} at {bitrate}: {measured}");
-			assert!(measured <= bitrate as usize, "{measured} bits per second at {bitrate}");
+			assert!(
+				measured <= bitrate.get() as usize,
+				"{measured} bits per second at {bitrate}"
+			);
 			measured
 		});
 		let [before, low, after] = measured;
@@ -278,7 +289,7 @@ fn an_encoder_runs_on_a_thread_without_the_context() {
 	let codec = Codec::H264(Profile::High);
 	let unit = std::thread::scope(|scope| {
 		let encode = || {
-			let mut encoder = Encoder::open(&cuda, &config(codec, QUALITY)).unwrap();
+			let mut encoder = Encoder::open(&cuda, &config(codec, quality())).unwrap();
 			encode(&mut encoder, &input, Force::None)
 		};
 		scope.spawn(encode).join().unwrap()
@@ -296,7 +307,7 @@ fn three_in_flight_receive_in_order() {
 	let pictures: Vec<_> = (0..PICTURES).map(|index| picture_of(size, index)).collect();
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
 	for codec in [Codec::H264(Profile::High), Codec::H265] {
-		let mut config = config(codec, QUALITY);
+		let mut config = config(codec, quality());
 		config.size = size;
 		config.queue_depth = NonZeroUsize::new(3).unwrap();
 		let mut encoder = Encoder::open(&cuda, &config).unwrap();
@@ -334,7 +345,7 @@ fn three_in_flight_receive_in_order() {
 			if index == PICTURES / 2 {
 				encoder.flush().unwrap();
 				assert!(encoder.is_full());
-				encoder.set_bitrate(20_000_000).unwrap();
+				encoder.set_bitrate(NonZeroU32::new(20_000_000).unwrap()).unwrap();
 			}
 		}
 		encoder.flush().unwrap();

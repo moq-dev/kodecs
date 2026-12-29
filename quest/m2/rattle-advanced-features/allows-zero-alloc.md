@@ -12,7 +12,7 @@ Non-goals: rewriting container/protocol crates that inherently grow dynamic
 buffers (`kodecs-mp4`, `kodecs-srt`, `kodecs-rtsp`, `kodecs-rtmp`, owned by
 [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md));
 changing public Rust crate APIs (owned by
-[anti-misuse-apis](/quest/m2/anti-misuse-apis/README.md)); or refactoring
+anti-misuse-apis); or refactoring
 `kodecs-h264` syntax/transforms currently in flight in
 [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md).
 

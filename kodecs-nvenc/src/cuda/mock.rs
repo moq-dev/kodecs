@@ -13,8 +13,8 @@ use std::{
 
 use cudarc::driver::sys::{CUcontext, CUevent, CUmemorytype, CUstream, CUDA_MEMCPY2D};
 
+use super::Status;
 use super::{lock, Buffer, Device, Error, Raw, Size};
-use crate::cuvid::Status;
 
 /// The context every mock device has unless [`Mock::other`] gives it another.
 pub(crate) const CONTEXT: CUcontext = std::ptr::without_provenance_mut(0xc0de);

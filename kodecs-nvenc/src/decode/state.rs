@@ -10,7 +10,7 @@ use std::{
 use super::{
 	caps::{self, Coded},
 	hardware::{holds, Geometry, Hardware, Mode},
-	pool, Chroma, Codec, Config, Deinterlace, Error, Picture,
+	pool, Codec, Config, Deinterlace, Error, Picture,
 };
 use crate::{
 	cuda::{self, Buffers, Device, Size, Stream},
@@ -131,7 +131,7 @@ impl State {
 	/// The context must be current, and the parser in its sequence callback.
 	unsafe fn sequence(&mut self, format: &CUVIDEOFORMAT, max: Size) -> Result<c_int, Error> {
 		self.timestamps.clear();
-		caps::check_format(chroma(format.chroma_format)?, bit_depth(format))?;
+		check_format(format)?;
 		let coded = Size::new(format.coded_width, format.coded_height);
 		let crop = format.display_area;
 		let geometry = Geometry::new(coded, [crop.left, crop.top, crop.right, crop.bottom], self.config.scale)?;
@@ -389,14 +389,21 @@ fn surface(index: c_int) -> Result<usize, Error> {
 	usize::try_from(index).map_err(|_| no_sequence())
 }
 
-fn chroma(format: cudaVideoChromaFormat) -> Result<Chroma, Error> {
-	match format {
-		cudaVideoChromaFormat::cudaVideoChromaFormat_Monochrome => Ok(Chroma::Monochrome),
-		cudaVideoChromaFormat::cudaVideoChromaFormat_420 => Ok(Chroma::Yuv420),
-		cudaVideoChromaFormat::cudaVideoChromaFormat_422 => Ok(Chroma::Yuv422),
-		cudaVideoChromaFormat::cudaVideoChromaFormat_444 => Ok(Chroma::Yuv444),
-		other => Err(Error::Unsupported(format!("chroma format {other:?}"))),
+fn check_format(format: &CUVIDEOFORMAT) -> Result<(), Error> {
+	let depth = bit_depth(format);
+	if format.chroma_format == cudaVideoChromaFormat::cudaVideoChromaFormat_420 && depth == 8 {
+		return Ok(());
 	}
+	let chroma = match format.chroma_format {
+		cudaVideoChromaFormat::cudaVideoChromaFormat_Monochrome => "Monochrome",
+		cudaVideoChromaFormat::cudaVideoChromaFormat_420 => "Yuv420",
+		cudaVideoChromaFormat::cudaVideoChromaFormat_422 => "Yuv422",
+		cudaVideoChromaFormat::cudaVideoChromaFormat_444 => "Yuv444",
+		other => return Err(Error::Unsupported(format!("chroma format {other:?}"))),
+	};
+	Err(Error::Unsupported(format!(
+		"{depth}-bit {chroma}, where only 8-bit Yuv420 fits NV12"
+	)))
 }
 
 fn bit_depth(format: &CUVIDEOFORMAT) -> u8 {

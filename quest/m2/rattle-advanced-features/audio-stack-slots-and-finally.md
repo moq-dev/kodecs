@@ -12,7 +12,7 @@ comfortably inside small WASM and worker stacks.
 Non-goals: static `tools/stack-depth` CI enforcement (tracked upstream in
 [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662)); breaking
 public Rust APIs of `kodecs-opus`, `kodecs-aac`, or `kodecs-aec` (owned by
-[anti-misuse-apis](/quest/m2/anti-misuse-apis/README.md)); or altering audio
+anti-misuse-apis); or altering audio
 DSP output bits (Opus must stay 100% bit-exact with libopus 1.6.1).
 
 ## Plan

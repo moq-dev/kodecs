@@ -8,7 +8,9 @@
 //! [`cudaVideoCodec`](cuviddec::cudaVideoCodec), is an integer newtype, so a
 //! value newer than these headers is still valid.
 
+#[expect(dead_code, reason = "private bindings include unused SDK constants")]
 mod guid;
+#[expect(dead_code, reason = "private bindings include unused SDK constants")]
 mod version;
 
 // The bindgen output is plain C-ABI type/enum/fn-pointer definitions generated

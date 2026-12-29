@@ -1,7 +1,7 @@
 //! NVDEC against independent decoders: `just nvidia` runs these on an NVIDIA GPU.
 
 use std::{
-	num::NonZeroUsize,
+	num::{NonZeroU32, NonZeroUsize},
 	sync::{mpsc, Arc, Mutex},
 };
 
@@ -15,7 +15,7 @@ use kodecs_h264_harness::{
 use kodecs_nvenc::{
 	cuda::{self, Size},
 	decode::{Codec, Config, Decoder, Deinterlace, Error, Picture, Pool},
-	encode::{self, Color, Encoder, Force, Framerate, Profile, Qp, Rate},
+	encode::{self, Color, Encoder, Force, Framerate, Profile, Qp, QualityLevel, Rate},
 };
 
 fn download(buffer: &cuda::Buffer) -> Vec<u8> {
@@ -382,15 +382,18 @@ fn decoded_pictures_encode_without_a_copy() {
 	let scaled: Vec<_> = pictures.iter().map(i420).collect();
 
 	let rate = Rate::Constant {
-		bitrate: 100_000_000,
-		buffer: 100_000_000,
+		bitrate: NonZeroU32::new(100_000_000).unwrap(),
+		buffer: NonZeroU32::new(100_000_000).unwrap(),
 	};
 	let codec = encode::Codec::H264(Profile::High);
-	let mut config = encode::Config::new(codec, size, Framerate::new(30, 1), rate, Color::BT601);
-	config.qp = Qp {
-		min: Some(10),
-		max: Some(10),
-	};
+	let mut config = encode::Config::new(
+		codec,
+		size,
+		Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
+		rate,
+		Color::BT601,
+	);
+	config.qp = Qp::new(Some(10), Some(10)).unwrap();
 	let mut encoder = Encoder::open(&cuda::open(0).unwrap(), &config).unwrap();
 	let mut stream = Vec::new();
 	for picture in pictures {
@@ -416,8 +419,8 @@ fn decoded_pictures_encode_without_a_copy() {
 fn threads_decode_beside_open_encoders() {
 	let size = Size::new(320, 240);
 	let rate = Rate::Constant {
-		bitrate: 1_000_000,
-		buffer: 100_000,
+		bitrate: NonZeroU32::new(1_000_000).unwrap(),
+		buffer: NonZeroU32::new(100_000).unwrap(),
 	};
 	std::thread::scope(|scope| {
 		for thread in 0..8 {
@@ -431,7 +434,13 @@ fn threads_decode_beside_open_encoders() {
 						0 => (encode::Codec::H265, Codec::H265),
 						_ => (encode::Codec::H264(Profile::High), Codec::H264),
 					};
-					let config = encode::Config::new(encoded, size, Framerate::new(30, 1), rate, Color::BT601);
+					let config = encode::Config::new(
+						encoded,
+						size,
+						Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
+						rate,
+						Color::BT601,
+					);
 					let mut encoder = Encoder::open(&cuda, &config).unwrap();
 					let units: Vec<_> = (0..5).map(|_| encode(&mut encoder, input.clone())).collect();
 					let pictures = decode(&mut open(&Config::new(decoded)), units.iter().map(Vec::as_slice));
@@ -457,12 +466,18 @@ fn pictures_encode_on_another_thread_while_still_copying() {
 	let mut decode_config = Config::new(Codec::H264);
 	(decode_config.scale, decode_config.queue_depth) = (Some(size), three);
 	let rate = Rate::Quality {
-		level: 15,
-		bitrate: 100_000_000,
-		buffer: 100_000_000,
+		level: QualityLevel::new(15).unwrap(),
+		bitrate: NonZeroU32::new(100_000_000).unwrap(),
+		buffer: NonZeroU32::new(100_000_000).unwrap(),
 	};
 	let codec = encode::Codec::H264(Profile::High);
-	let mut encode_config = encode::Config::new(codec, size, Framerate::new(30, 1), rate, Color::BT709);
+	let mut encode_config = encode::Config::new(
+		codec,
+		size,
+		Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
+		rate,
+		Color::BT709,
+	);
 	encode_config.queue_depth = three;
 	let units = access_units(PATTERN, true).unwrap();
 

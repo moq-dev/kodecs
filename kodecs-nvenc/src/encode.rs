@@ -1,6 +1,6 @@
 //! H.264 and H.265 encoding on NVENC, from [`cuda::Buffer`]s.
 
-use std::{collections::VecDeque, ffi::c_void, fmt, mem, ptr, sync::Arc};
+use std::{collections::VecDeque, ffi::c_void, fmt, mem, num::NonZeroU32, ptr, sync::Arc};
 
 use cudarc::driver::CudaContext;
 
@@ -21,8 +21,14 @@ mod mock;
 mod session;
 
 pub use config::{
-	Codec, Color, Config, Framerate, Matrix, Preset, Primaries, Profile, Qp, Rate, Transfer, MAX_QUEUE_DEPTH,
+	Codec, Color, Config, Framerate, Matrix, Preset, Primaries, Profile, Qp, QpValue, QualityLevel, Rate, Transfer,
+	MAX_QUEUE_DEPTH,
 };
+
+/// Probe whether the NVENC driver and its dynamically loaded entry points are available.
+pub fn load() -> Result<(), LoadError> {
+	api::get().map(|_| ())
+}
 
 use api::EncodeAPI;
 use session::{Failure, Session};
@@ -130,14 +136,14 @@ pub struct Encoded {
 /// # Examples
 ///
 /// ```no_run
-/// use std::sync::Arc;
+/// use std::{num::NonZeroU32, sync::Arc};
 /// use kodecs_nvenc::{cuda, encode::{Codec, Color, Config, Encoder, Force, Framerate, Profile, Rate}};
 ///
 /// # let frames: Vec<Vec<u8>> = Vec::new();
 /// let cuda = cuda::open(0)?;
 /// let size = cuda::Size::new(1280, 720);
-/// let rate = Rate::Constant { bitrate: 3_000_000, buffer: 300_000 };
-/// let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
+/// let rate = Rate::Constant { bitrate: NonZeroU32::new(3_000_000).unwrap(), buffer: NonZeroU32::new(300_000).unwrap() };
+/// let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()), rate, Color::BT709);
 /// let mut encoder = Encoder::open(&cuda, &config)?;
 /// let mut input = cuda::Buffer::new(&cuda, size)?;
 /// let mut access_unit = Vec::new();
@@ -399,7 +405,7 @@ impl Encoder {
 	/// Returns [`Error::Invalid`] when the bitrate or the buffer would be zero or the buffer too
 	/// large, [`Error::Call`] when the driver refuses, and [`Error::Ended`] once the encoder has.
 	/// Until then it keeps the last bitrate it took.
-	pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
+	pub fn set_bitrate(&mut self, bitrate: NonZeroU32) -> Result<(), Error> {
 		self.check_open()?;
 		// From the opening rate, so rounding never adds up.
 		let rate = self.config.rate.at(bitrate)?;
@@ -554,8 +560,8 @@ fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_IN
 		tuningInfo: TUNING,
 		encodeWidth: config.size.width,
 		encodeHeight: config.size.height,
-		frameRateNum: config.framerate.numerator,
-		frameRateDen: config.framerate.denominator,
+		frameRateNum: config.framerate.numerator.get(),
+		frameRateDen: config.framerate.denominator.get(),
 		// The driver decides picture types, which the low-latency presets are tuned for.
 		enablePTD: 1,
 		encodeConfig: ptr::from_mut(settings),

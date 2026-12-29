@@ -11,7 +11,7 @@ driver libraries at runtime (`libnvidia-encode` for NVENC, `libnvcuvid` for
 NVDEC). Builds need neither the CUDA toolkit nor the driver libraries.
 
 ```rust,no_run
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use kodecs_nvenc::cuda;
 use kodecs_nvenc::encode::{Codec, Color, Config, Encoder, Force, Framerate, Profile, Rate};
@@ -19,8 +19,8 @@ use kodecs_nvenc::encode::{Codec, Color, Config, Encoder, Force, Framerate, Prof
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cuda = cuda::open(0)?;
     let size = cuda::Size::new(1280, 720);
-    let rate = Rate::Constant { bitrate: 3_000_000, buffer: 300_000 };
-    let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
+    let rate = Rate::Constant { bitrate: NonZeroU32::new(3_000_000).unwrap(), buffer: NonZeroU32::new(300_000).unwrap() };
+    let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()), rate, Color::BT709);
     let mut encoder = Encoder::open(&cuda, &config)?;
     let mut input = cuda::Buffer::new(&cuda, size)?;
     let nv12 = vec![128; 1280 * 720 * 3 / 2];
@@ -50,8 +50,9 @@ without a copy, and `Buffer::download` copies one out. NVDEC's parser reports no
 or top cropping, so pictures keep those columns and rows.
 
 Both return an error, never panic, on a host without the driver. Only Linux loads it;
-builds for other targets keep the API and report it missing. `sys` and `cuvid` have the
-raw bindings, for what the two do not cover.
+builds for other targets keep the API and report it missing. The raw `sys` and dynamic
+`cuvid` bindings are private. Use `encode::load` or `decode::load` to probe a driver
+without opening a context.
 
 The `sys` bindings are generated with bindgen from the vendored headers
 (`src/sys/headers/`) by `src/sys/linux_sys/bindgen.sh`, which downloads the

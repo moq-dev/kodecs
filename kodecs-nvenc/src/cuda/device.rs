@@ -9,7 +9,7 @@ use cudarc::driver::{
 };
 
 use super::Error;
-use crate::cuvid::Status;
+use super::Status;
 
 /// A CUDA context, shared by everything allocated in it.
 pub(crate) trait Device: Send + Sync {

@@ -1,12 +1,12 @@
 //! Defines a wrapper around
-//! [`NVENCSTATUS`](crate::sys::nvEncodeAPI::NVENCSTATUS) to provide ergonomic
+//! `NVENCSTATUS` to provide ergonomic
 //! error handling.
 
 use std::{error::Error, fmt};
 
 use crate::sys::nvEncodeAPI::NVENCSTATUS;
 
-/// Wrapper enum around [`NVENCSTATUS`].
+/// Wrapper enum around `NVENCSTATUS`.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorKind {
 	/// No encode capable devices were detected.
@@ -107,7 +107,7 @@ pub enum ErrorKind {
 	NeedMoreOutput = 26,
 }
 
-/// Wrapper struct around [`NVENCSTATUS`].
+/// Wrapper struct around `NVENCSTATUS`.
 ///
 /// This struct also contains a string with additional info
 /// when it is relevant and available.

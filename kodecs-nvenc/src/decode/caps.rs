@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use super::{Chroma, Codec, Error};
+use super::{Codec, Error};
 use crate::{
 	cuda::{check as check_status, lock, Device, Size},
 	cuvid,
@@ -17,16 +17,6 @@ pub(super) enum Coded {
 	AtLeast(Size),
 	/// A sequence header's.
 	Exact(Size),
-}
-
-/// Refuse a format other than the 8-bit 4:2:0 that NV12 holds.
-pub(super) fn check_format(chroma: Chroma, bit_depth: u8) -> Result<(), Error> {
-	if (chroma, bit_depth) != (Chroma::Yuv420, 8) {
-		return Err(Error::Unsupported(format!(
-			"{bit_depth}-bit {chroma:?}, where only 8-bit Yuv420 fits NV12"
-		)));
-	}
-	Ok(())
 }
 
 /// Refuse 8-bit 4:2:0 `codec` pictures of the `coded` size unless the GPU decodes them into NV12.

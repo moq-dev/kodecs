@@ -2,7 +2,8 @@
 //!
 //! - [`encode::Encoder`] and [`decode::Decoder`] are safe, and exchange pictures as
 //!   [`cuda::Buffer`]s, which stay on the GPU.
-//! - [`sys`] holds the raw bindings, and [`cuvid`] NVDEC's functions, for what those don't cover.
+//!
+//! The raw driver bindings are private and loaded only by the safe wrappers.
 //!
 //! Start with [`cuda::open`], which fails on a host without the driver.
 //!
@@ -19,18 +20,19 @@
 //! stay on the GPU until [`cuda::Buffer::download`] copies one out.
 
 #![warn(missing_docs)]
+#![warn(unnameable_types)]
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
 pub mod cuda;
-pub mod cuvid;
+mod cuvid;
 pub mod decode;
 pub mod encode;
 mod loader;
 mod result;
-pub mod sys;
+mod sys;
 
 pub use loader::LoadError;
 pub use result::{EncodeError, ErrorKind};

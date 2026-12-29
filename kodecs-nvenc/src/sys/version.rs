@@ -1,4 +1,4 @@
-#![expect(missing_docs, reason = "the constants mirror nvEncodeAPI")]
+#![allow(missing_docs, reason = "the constants mirror nvEncodeAPI")]
 //! Constants from `nvEncodeAPI` that bindgen fails to generate.
 
 #[must_use]

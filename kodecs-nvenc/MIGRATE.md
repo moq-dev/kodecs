@@ -2,6 +2,25 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.8 -> 0.9
+
+The raw `sys` and dynamically loaded `cuvid` modules are private. Use `encode::load()` or
+`decode::load()` to probe the corresponding driver. CUDA and NVDEC statuses are available as
+`cuda::Status` and `cuda::UnknownStatus` through the public CUDA error surface.
+
+`decode::Config` no longer has `chroma` or `bit_depth`. NVDEC output is always 8-bit NV12, and a
+sequence using another format returns `decode::Error::Unsupported`.
+
+Configuration values validate at construction. `Framerate` and rate bitrates and buffers take
+`NonZeroU32`. `Rate::Quality::level` is a `QualityLevel` in `1..=51`. Construct QP bounds with
+`Qp::new(min, max)`, which validates `1..=51` and their order, and read them with `Qp::min()` and
+`Qp::max()`. `Encoder::set_bitrate` takes `NonZeroU32`.
+
+`cuda::Pinned::new` takes a `cuda::Size` and allocates its exact packed NV12 size. The pinned
+allocation can be queried with `Pinned::size()`, and copies reject a pinned allocation made for a
+different picture size.
+
+
 ## kodecs-nvenc 0.7 -> 0.8
 
 Replace `Encoder::try_receive` with `encoder.receive(&mut out)?`. It waits for the oldest
@@ -74,7 +93,7 @@ at the crate root. The new types are in `encode`.
 let cuda = cuda::open(0)?;
 let rate = Rate::Constant { bitrate, buffer };
 let size = cuda::Size::new(1280, 720);
-let mut config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
+let mut config = Config::new(Codec::H264(Profile::High), size, Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()), rate, Color::BT709);
 config.preset = Preset::P1;
 let mut encoder = Encoder::open(&cuda, &config)?;
 let encoded = encoder.encode(&input, Force::Idr)?; // `data` and `keyframe`

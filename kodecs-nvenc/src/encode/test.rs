@@ -13,13 +13,13 @@ const SIZE: Size = Size::new(4, 2);
 
 fn config() -> Config {
 	let rate = Rate::Constant {
-		bitrate: 1_000_000,
-		buffer: 100_000,
+		bitrate: NonZeroU32::new(1_000_000).unwrap(),
+		buffer: NonZeroU32::new(100_000).unwrap(),
 	};
 	Config::new(
 		Codec::H264(Profile::High),
 		SIZE,
-		Framerate::new(30, 1),
+		Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
 		rate,
 		Color::BT601,
 	)
@@ -166,7 +166,7 @@ fn a_deeper_queue_keeps_whole_picture_output() {
 	config.codec = Codec::H265;
 	config.queue_depth = NonZeroUsize::new(3).unwrap();
 	let mut encoder = Encoder::with_driver(&API, Mock::new().shared(), &config).unwrap();
-	encoder.set_bitrate(500_000).unwrap();
+	encoder.set_bitrate(NonZeroU32::new(500_000).unwrap()).unwrap();
 	driver(|driver| {
 		// Only the four picture size limits.
 		assert_eq!(driver.queried, [NV_ENC_CODEC_HEVC_GUID; 4]);
@@ -274,7 +274,7 @@ fn leaks_an_input_only_when_its_copy_cannot_be_ordered() {
 	let device = Mock::new();
 	let mut encoder = open(&device);
 	let pending = || {
-		let host = cuda::Pinned::with_device(device.shared(), 12).unwrap();
+		let host = cuda::Pinned::with_device(device.shared(), Size::new(4, 2)).unwrap();
 		let mut input = Arc::into_inner(buffer(&device)).unwrap();
 		input.upload_pinned(&host).unwrap();
 		(host, Arc::new(input))
@@ -424,7 +424,7 @@ fn leaks_on_a_lost_picture_and_ends_the_encoder() {
 
 		for later in [
 			encode(&mut encoder, &other, Force::None).map(drop),
-			encoder.set_bitrate(500_000),
+			encoder.set_bitrate(NonZeroU32::new(500_000).unwrap()),
 		] {
 			assert_eq!(later.unwrap_err().to_string(), ended.to_string());
 		}
@@ -524,10 +524,10 @@ fn unreadable_buffers_are_refused() {
 #[test]
 fn set_bitrate_does_not_drift() {
 	let mut encoder = open(&Mock::new());
-	for bitrate in [333_333, 1_000_000, 333_333, 1_000_000] {
+	for bitrate in [333_333, 1_000_000, 333_333, 1_000_000].map(|value| NonZeroU32::new(value).unwrap()) {
 		encoder.set_bitrate(bitrate).unwrap();
 	}
-	assert!(matches!(encoder.set_bitrate(0), Err(Error::Invalid(_))));
+	assert!(NonZeroU32::new(0).is_none());
 	let rates: Vec<_> = driver(|driver| std::mem::take(&mut driver.settings))
 		.iter()
 		.map(|(params, settings)| {
@@ -540,12 +540,12 @@ fn set_bitrate_does_not_drift() {
 	assert_eq!(rates, [high, low, high, low, high]);
 
 	fail("reconfigure", NVENCSTATUS::NV_ENC_ERR_UNSUPPORTED_PARAM);
-	let error = encoder.set_bitrate(500_000).unwrap_err();
+	let error = encoder.set_bitrate(NonZeroU32::new(500_000).unwrap()).unwrap_err();
 	assert_eq!(
 		error.to_string(),
 		"NvEncReconfigureEncoder: UnsupportedParam: the driver's reason"
 	);
-	encoder.set_bitrate(500_000).unwrap();
+	encoder.set_bitrate(NonZeroU32::new(500_000).unwrap()).unwrap();
 }
 
 /// Open a 200x100 encoder on a GPU with these limits.

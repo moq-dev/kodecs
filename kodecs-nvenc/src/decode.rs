@@ -19,6 +19,7 @@ use crate::{
 		cuviddec::cudaVideoCodec,
 		nvcuvid::{CUvideopacketflags, CUvideoparser, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET},
 	},
+	LoadError,
 };
 
 mod caps;
@@ -29,6 +30,14 @@ mod pool;
 mod state;
 
 pub use pool::Pool;
+
+/// Probe whether the NVDEC driver and its dynamically loaded entry points are available.
+///
+/// This performs no device or codec query. Use [`Decoder::open`] to validate a particular GPU
+/// and stream configuration.
+pub fn load() -> Result<(), LoadError> {
+	cuvid::Api::get().map(|_| ())
+}
 
 use caps::Coded;
 use state::{Failure, State};
@@ -78,20 +87,6 @@ impl Codec {
 	}
 }
 
-/// How a stream samples chroma.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Chroma {
-	/// No chroma, 4:0:0.
-	Monochrome,
-	/// Half the width and height, 4:2:0.
-	Yuv420,
-	/// Half the width, 4:2:2.
-	Yuv422,
-	/// Full size, 4:4:4.
-	Yuv444,
-}
-
 /// What a decoder does with pictures made of two fields. Either way it returns one picture for each,
 /// at the first field's time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -112,10 +107,6 @@ pub enum Deinterlace {
 pub struct Config {
 	/// The bitstream format.
 	pub codec: Codec,
-	/// The stream's chroma sampling, 4:2:0 unless set. Others are refused.
-	pub chroma: Chroma,
-	/// The stream's bits per sample, 8 unless set. Others are refused.
-	pub bit_depth: u8,
 	/// The stream's picture size, before or after cropping, when known. [`Decoder::open`] refuses one
 	/// past the GPU's limit.
 	pub size: Option<Size>,
@@ -141,8 +132,6 @@ impl Config {
 	pub fn new(codec: Codec) -> Self {
 		Self {
 			codec,
-			chroma: Chroma::Yuv420,
-			bit_depth: 8,
 			size: None,
 			scale: None,
 			deinterlace: Deinterlace::Auto,
@@ -160,7 +149,6 @@ impl Config {
 			))
 			.into());
 		}
-		caps::check_format(self.chroma, self.bit_depth)?;
 		if let Some(scale) = self.scale {
 			hardware::check_scale(scale)?;
 		}

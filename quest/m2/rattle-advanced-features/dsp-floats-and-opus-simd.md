@@ -13,7 +13,7 @@ Non-goals: relaxing `kodecs-opus`'s 100% bit-exact parity with scalar
 libopus 1.6.1 (never substitute `Simd::*_faithful` or reassociate sums where
 `12/12` RFC 8251 or `moq-audio` exact packet/sample parity would break);
 adding neural/ML audio features (`VISION.md`); or breaking public Rust APIs
-(owned by [anti-misuse-apis](/quest/m2/anti-misuse-apis/README.md)).
+(owned by anti-misuse-apis).
 
 ## Plan
 

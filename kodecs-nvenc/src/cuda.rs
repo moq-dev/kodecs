@@ -11,11 +11,151 @@ use std::{
 };
 
 use cudarc::driver::{
-	sys::{CUmemorytype, CUstream, CUDA_MEMCPY2D},
+	sys::{CUmemorytype, CUresult, CUstream, CUDA_MEMCPY2D},
 	CudaContext,
 };
 
-use crate::{cuvid::Status, LoadError};
+use crate::LoadError;
+
+/// A status code returned by a CUDA or NVDEC entry point.
+///
+/// Use [`CUresult::try_from`] to convert it to a known CUDA status.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status(
+	/// The numeric code returned by the driver.
+	pub u32,
+);
+
+impl core::fmt::Display for Status {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match CUresult::try_from(*self) {
+			Ok(result) => write!(f, "{result:?}"),
+			Err(unknown) => unknown.fmt(f),
+		}
+	}
+}
+
+/// A driver status code that has no corresponding [`CUresult`] variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("unknown driver status {0}")]
+pub struct UnknownStatus(
+	/// The numeric code returned by the driver.
+	pub u32,
+);
+
+impl TryFrom<Status> for CUresult {
+	type Error = UnknownStatus;
+
+	fn try_from(status: Status) -> Result<Self, Self::Error> {
+		macro_rules! known_statuses {
+			($($name:ident),+ $(,)?) => {{
+				$(const $name: u32 = CUresult::$name as u32;)+
+				match status.0 {
+					$($name => Ok(CUresult::$name),)+
+					code => Err(UnknownStatus(code)),
+				}
+			}};
+		}
+
+		// Match the cudarc driver bindings for CUDA 12.2, selected in Cargo.toml.
+		known_statuses!(
+			CUDA_SUCCESS,
+			CUDA_ERROR_INVALID_VALUE,
+			CUDA_ERROR_OUT_OF_MEMORY,
+			CUDA_ERROR_NOT_INITIALIZED,
+			CUDA_ERROR_DEINITIALIZED,
+			CUDA_ERROR_PROFILER_DISABLED,
+			CUDA_ERROR_PROFILER_NOT_INITIALIZED,
+			CUDA_ERROR_PROFILER_ALREADY_STARTED,
+			CUDA_ERROR_PROFILER_ALREADY_STOPPED,
+			CUDA_ERROR_STUB_LIBRARY,
+			CUDA_ERROR_DEVICE_UNAVAILABLE,
+			CUDA_ERROR_NO_DEVICE,
+			CUDA_ERROR_INVALID_DEVICE,
+			CUDA_ERROR_DEVICE_NOT_LICENSED,
+			CUDA_ERROR_INVALID_IMAGE,
+			CUDA_ERROR_INVALID_CONTEXT,
+			CUDA_ERROR_CONTEXT_ALREADY_CURRENT,
+			CUDA_ERROR_MAP_FAILED,
+			CUDA_ERROR_UNMAP_FAILED,
+			CUDA_ERROR_ARRAY_IS_MAPPED,
+			CUDA_ERROR_ALREADY_MAPPED,
+			CUDA_ERROR_NO_BINARY_FOR_GPU,
+			CUDA_ERROR_ALREADY_ACQUIRED,
+			CUDA_ERROR_NOT_MAPPED,
+			CUDA_ERROR_NOT_MAPPED_AS_ARRAY,
+			CUDA_ERROR_NOT_MAPPED_AS_POINTER,
+			CUDA_ERROR_ECC_UNCORRECTABLE,
+			CUDA_ERROR_UNSUPPORTED_LIMIT,
+			CUDA_ERROR_CONTEXT_ALREADY_IN_USE,
+			CUDA_ERROR_PEER_ACCESS_UNSUPPORTED,
+			CUDA_ERROR_INVALID_PTX,
+			CUDA_ERROR_INVALID_GRAPHICS_CONTEXT,
+			CUDA_ERROR_NVLINK_UNCORRECTABLE,
+			CUDA_ERROR_JIT_COMPILER_NOT_FOUND,
+			CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+			CUDA_ERROR_JIT_COMPILATION_DISABLED,
+			CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY,
+			CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC,
+			CUDA_ERROR_INVALID_SOURCE,
+			CUDA_ERROR_FILE_NOT_FOUND,
+			CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND,
+			CUDA_ERROR_SHARED_OBJECT_INIT_FAILED,
+			CUDA_ERROR_OPERATING_SYSTEM,
+			CUDA_ERROR_INVALID_HANDLE,
+			CUDA_ERROR_ILLEGAL_STATE,
+			CUDA_ERROR_NOT_FOUND,
+			CUDA_ERROR_NOT_READY,
+			CUDA_ERROR_ILLEGAL_ADDRESS,
+			CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
+			CUDA_ERROR_LAUNCH_TIMEOUT,
+			CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING,
+			CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED,
+			CUDA_ERROR_PEER_ACCESS_NOT_ENABLED,
+			CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE,
+			CUDA_ERROR_CONTEXT_IS_DESTROYED,
+			CUDA_ERROR_ASSERT,
+			CUDA_ERROR_TOO_MANY_PEERS,
+			CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED,
+			CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED,
+			CUDA_ERROR_HARDWARE_STACK_ERROR,
+			CUDA_ERROR_ILLEGAL_INSTRUCTION,
+			CUDA_ERROR_MISALIGNED_ADDRESS,
+			CUDA_ERROR_INVALID_ADDRESS_SPACE,
+			CUDA_ERROR_INVALID_PC,
+			CUDA_ERROR_LAUNCH_FAILED,
+			CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE,
+			CUDA_ERROR_NOT_PERMITTED,
+			CUDA_ERROR_NOT_SUPPORTED,
+			CUDA_ERROR_SYSTEM_NOT_READY,
+			CUDA_ERROR_SYSTEM_DRIVER_MISMATCH,
+			CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE,
+			CUDA_ERROR_MPS_CONNECTION_FAILED,
+			CUDA_ERROR_MPS_RPC_FAILURE,
+			CUDA_ERROR_MPS_SERVER_NOT_READY,
+			CUDA_ERROR_MPS_MAX_CLIENTS_REACHED,
+			CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED,
+			CUDA_ERROR_MPS_CLIENT_TERMINATED,
+			CUDA_ERROR_CDP_NOT_SUPPORTED,
+			CUDA_ERROR_CDP_VERSION_MISMATCH,
+			CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+			CUDA_ERROR_STREAM_CAPTURE_INVALIDATED,
+			CUDA_ERROR_STREAM_CAPTURE_MERGE,
+			CUDA_ERROR_STREAM_CAPTURE_UNMATCHED,
+			CUDA_ERROR_STREAM_CAPTURE_UNJOINED,
+			CUDA_ERROR_STREAM_CAPTURE_ISOLATION,
+			CUDA_ERROR_STREAM_CAPTURE_IMPLICIT,
+			CUDA_ERROR_CAPTURED_EVENT,
+			CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD,
+			CUDA_ERROR_TIMEOUT,
+			CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+			CUDA_ERROR_EXTERNAL_DEVICE,
+			CUDA_ERROR_INVALID_CLUSTER_SIZE,
+			CUDA_ERROR_UNKNOWN,
+		)
+	}
+}
 
 mod device;
 #[cfg(test)]
@@ -224,6 +364,7 @@ fn finish(slot: &Mutex<Option<Arc<PendingCopy>>>) -> Result<(), Error> {
 /// never freed, and using it again returns an error.
 pub struct Pinned {
 	device: Arc<dyn Device>,
+	size: Size,
 	address: NonNull<u8>,
 	len: usize,
 	retired: Arc<AtomicBool>,
@@ -237,19 +378,19 @@ unsafe impl Send for Pinned {}
 unsafe impl Sync for Pinned {}
 
 impl Pinned {
-	/// Allocate `len` bytes of zeros, `width * height * 3 / 2` for a [`Buffer`]'s picture.
+	/// Allocate zeroed page-locked memory for a packed NV12 picture of `size`.
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::Invalid`] when `len` is zero, and [`Error::Call`] when the driver refuses.
-	pub fn new(cuda: &Arc<CudaContext>, len: usize) -> Result<Self, Error> {
-		Self::with_device(cuda.clone(), len)
+	/// Returns [`Error::Invalid`] when `size` is not an even, nonzero NV12 size or cannot fit in
+	/// an allocation, and [`Error::Call`] when the driver refuses.
+	pub fn new(cuda: &Arc<CudaContext>, size: Size) -> Result<Self, Error> {
+		Self::with_device(cuda.clone(), size)
 	}
 
-	pub(crate) fn with_device(device: Arc<dyn Device>, len: usize) -> Result<Self, Error> {
-		if len == 0 {
-			return Err(Error::Invalid("a pinned allocation cannot be empty".into()));
-		}
+	pub(crate) fn with_device(device: Arc<dyn Device>, size: Size) -> Result<Self, Error> {
+		size.check_nv12()?;
+		let len = nv12_len(size, size.width)?;
 		device.bind()?;
 		// SAFETY: the context is current, and the allocation is freed once, on drop.
 		let address = unsafe { device.alloc_host(len) }?;
@@ -257,11 +398,18 @@ impl Pinned {
 		unsafe { address.write_bytes(0, len) };
 		Ok(Self {
 			device,
+			size,
 			address,
 			len,
 			retired: Arc::default(),
 			pending: Mutex::new(None),
 		})
+	}
+
+	/// The NV12 picture size this allocation was made for.
+	#[must_use]
+	pub const fn size(&self) -> Size {
+		self.size
 	}
 
 	/// The bytes, once any queued copy is done.
@@ -314,7 +462,9 @@ impl Drop for Pinned {
 
 impl fmt::Debug for Pinned {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("Pinned").field("len", &self.len).finish_non_exhaustive()
+		f.debug_struct("Pinned")
+			.field("size", &self.size)
+			.finish_non_exhaustive()
 	}
 }
 
@@ -776,12 +926,10 @@ impl Buffer {
 				"the pinned memory belongs to another CUDA context".into(),
 			));
 		}
-		if host.len != self.packed_len() {
+		if host.size != self.size {
 			return Err(Error::Invalid(format!(
-				"{} bytes for a {} NV12 picture, which takes {}",
-				host.len,
-				self.size,
-				self.packed_len()
+				"pinned memory is for {}, but this buffer is {}",
+				host.size, self.size
 			)));
 		}
 		Ok(())

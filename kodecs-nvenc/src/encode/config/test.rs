@@ -1,17 +1,26 @@
 use super::*;
 
 const CONSTANT: Rate = Rate::Constant {
-	bitrate: 1_000_000,
-	buffer: 100_000,
-};
-const QUALITY: Rate = Rate::Quality {
-	level: 30,
-	bitrate: 4_000_000,
-	buffer: 400_000,
+	bitrate: NonZeroU32::new(1_000_000).unwrap(),
+	buffer: NonZeroU32::new(100_000).unwrap(),
 };
 
+fn quality() -> Rate {
+	Rate::Quality {
+		level: QualityLevel::new(30).unwrap(),
+		bitrate: NonZeroU32::new(4_000_000).unwrap(),
+		buffer: NonZeroU32::new(400_000).unwrap(),
+	}
+}
+
 fn config(codec: Codec, rate: Rate) -> Config {
-	Config::new(codec, Size::new(320, 240), Framerate::new(30, 1), rate, Color::BT709)
+	Config::new(
+		codec,
+		Size::new(320, 240),
+		Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
+		rate,
+		Color::BT709,
+	)
 }
 
 fn applied(config: &Config) -> NV_ENC_CONFIG {
@@ -74,7 +83,7 @@ fn rates_become_rate_control() {
 	};
 	type Mode = NV_ENC_PARAMS_RC_MODE;
 	assert_eq!(rc(CONSTANT), (Mode::NV_ENC_PARAMS_RC_CBR, 1_000_000, 0, 100_000, 0));
-	assert_eq!(rc(QUALITY), (Mode::NV_ENC_PARAMS_RC_VBR, 0, 4_000_000, 400_000, 30));
+	assert_eq!(rc(quality()), (Mode::NV_ENC_PARAMS_RC_VBR, 0, 4_000_000, 400_000, 30));
 }
 
 /// Each bound is set alone, for every picture type.
@@ -82,20 +91,11 @@ fn rates_become_rate_control() {
 fn qp_bounds_are_independent() {
 	for qp in [
 		Qp::default(),
-		Qp {
-			min: Some(20),
-			max: None,
-		},
-		Qp {
-			min: None,
-			max: Some(40),
-		},
-		Qp {
-			min: Some(20),
-			max: Some(40),
-		},
+		Qp::new(Some(20), None).unwrap(),
+		Qp::new(None, Some(40)).unwrap(),
+		Qp::new(Some(20), Some(40)).unwrap(),
 	] {
-		let mut config = config(Codec::H265, QUALITY);
+		let mut config = config(Codec::H265, quality());
 		config.qp = qp;
 		config.check().unwrap();
 		let rc = applied(&config).rcParams;
@@ -103,8 +103,8 @@ fn qp_bounds_are_independent() {
 			assert_eq!((bound.qpInterP, bound.qpInterB), (bound.qpIntra, bound.qpIntra));
 			(enabled == 1).then_some(bound.qpIntra as u8)
 		};
-		assert_eq!(bound(rc.enableMinQP(), rc.minQP), qp.min);
-		assert_eq!(bound(rc.enableMaxQP(), rc.maxQP), qp.max);
+		assert_eq!(bound(rc.enableMinQP(), rc.minQP), qp.min().map(QpValue::get));
+		assert_eq!(bound(rc.enableMaxQP(), rc.maxQP), qp.max().map(QpValue::get));
 	}
 }
 
@@ -149,83 +149,36 @@ fn colors_become_code_points() {
 
 #[test]
 fn a_new_bitrate_keeps_the_time_the_buffer_lasts() {
-	let quality = |bitrate, buffer| Rate::Quality {
-		level: 30,
-		bitrate,
-		buffer,
+	let quality_at = |bitrate, buffer| Rate::Quality {
+		level: QualityLevel::new(30).unwrap(),
+		bitrate: NonZeroU32::new(bitrate).unwrap(),
+		buffer: NonZeroU32::new(buffer).unwrap(),
 	};
-	assert_eq!(QUALITY.at(1_000_001).unwrap(), quality(1_000_001, 100_000));
 	assert_eq!(
-		CONSTANT.at(3_000_000).unwrap(),
+		quality().at(NonZeroU32::new(1_000_001).unwrap()).unwrap(),
+		quality_at(1_000_001, 100_000)
+	);
+	assert_eq!(
+		CONSTANT.at(NonZeroU32::new(3_000_000).unwrap()).unwrap(),
 		Rate::Constant {
-			bitrate: 3_000_000,
-			buffer: 300_000
+			bitrate: NonZeroU32::new(3_000_000).unwrap(),
+			buffer: NonZeroU32::new(300_000).unwrap()
 		}
 	);
-	// A zero would mean the driver's own default, and the buffer must fit.
-	assert!(CONSTANT.at(0).is_err());
-	assert!(CONSTANT.at(9).is_err());
-	assert!(quality(1, 2).at(u32::MAX).is_err());
+	assert!(CONSTANT.at(NonZeroU32::new(9).unwrap()).is_err());
+	assert!(quality_at(1, 2).at(NonZeroU32::MAX).is_err());
 }
 
 #[test]
 fn impossible_configurations_are_refused() {
-	config(Codec::H265, QUALITY).check().unwrap();
-	type Break = fn(&mut Config);
-	let refused: [(&str, Break); 13] = [
-		("319x240", |config| config.size.width = 319),
-		("320x0", |config| config.size.height = 0),
-		("0/1", |config| config.framerate.numerator = 0),
-		("30/0", |config| config.framerate.denominator = 0),
-		("bitrate", |config| {
-			config.rate = Rate::Constant { bitrate: 0, buffer: 1 }
-		}),
-		("buffer", |config| {
-			config.rate = Rate::Constant { bitrate: 1, buffer: 0 }
-		}),
-		("level 0", |config| {
-			config.rate = Rate::Quality {
-				level: 0,
-				bitrate: 1,
-				buffer: 1,
-			};
-		}),
-		("level 52", |config| {
-			config.rate = Rate::Quality {
-				level: 52,
-				bitrate: 1,
-				buffer: 1,
-			};
-		}),
-		("bitrate", |config| {
-			config.rate = Rate::Quality {
-				level: 1,
-				bitrate: 0,
-				buffer: 1,
-			};
-		}),
-		("buffer", |config| {
-			config.rate = Rate::Quality {
-				level: 1,
-				bitrate: 1,
-				buffer: 0,
-			};
-		}),
-		("52", |config| config.qp.max = Some(52)),
-		("52", |config| config.qp.min = Some(52)),
-		("31", |config| {
-			config.qp = Qp {
-				min: Some(31),
-				max: Some(30),
-			}
-		}),
-	];
-	for (reason, break_it) in refused {
-		let mut config = config(Codec::H265, QUALITY);
-		break_it(&mut config);
-		match config.check() {
-			Err(Error::Invalid(message)) => assert!(message.contains(reason), "{message}"),
-			other => panic!("{reason}: {other:?}"),
-		}
-	}
+	assert!(QualityLevel::new(0).is_err());
+	assert!(QualityLevel::new(52).is_err());
+	assert!(QpValue::new(0).is_err());
+	assert!(Qp::new(Some(31), Some(30)).is_err());
+	assert!(Qp::new(Some(20), Some(40)).is_ok());
+	let mut config = config(Codec::H265, quality());
+	config.size = Size::new(319, 240);
+	assert!(config.check().is_err());
+	config.size = Size::new(320, 0);
+	assert!(config.check().is_err());
 }

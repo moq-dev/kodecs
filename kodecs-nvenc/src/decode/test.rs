@@ -313,16 +313,6 @@ fn open_refuses_what_cannot_decode() {
 	};
 	let config = Config::new(H264);
 	assert!(refused(Config {
-		bit_depth: 10,
-		..config.clone()
-	})
-	.contains("10-bit"));
-	assert!(refused(Config {
-		chroma: Chroma::Yuv422,
-		..config.clone()
-	})
-	.contains("Yuv422"));
-	assert!(refused(Config {
 		size: Some(Size::new(4098, 32)),
 		..config.clone()
 	})

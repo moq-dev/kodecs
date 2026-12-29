@@ -10,8 +10,8 @@ use std::{
 
 use super::ulong;
 use crate::{
-	cuda::{lock, mock::Mock, Size},
-	cuvid::{Api, Status},
+	cuda::{lock, mock::Mock, Size, Status},
+	cuvid::Api,
 	sys::{
 		cuviddec::{
 			cudaVideoChromaFormat, cudaVideoCodec, cudaVideoDeinterlaceMode, CUvideodecoder, CUVIDDECODECAPS,

@@ -212,7 +212,11 @@ fn open_never_panics() {
 }
 
 fn pinned(device: &Arc<Mock>, bytes: &[u8]) -> Pinned {
-	let mut pinned = Pinned::with_device(device.shared(), bytes.len()).unwrap();
+	pinned_size(device, Size::new(4, 4), bytes)
+}
+
+fn pinned_size(device: &Arc<Mock>, size: Size, bytes: &[u8]) -> Pinned {
+	let mut pinned = Pinned::with_device(device.shared(), size).unwrap();
 	pinned.as_mut_slice().unwrap().copy_from_slice(bytes);
 	pinned
 }
@@ -232,8 +236,8 @@ fn pinned_copies_round_trip() {
 	let device = Mock::new();
 	let size = Size::new(6, 4);
 	let (packed, _) = picture(size, 6, 0);
-	let source = pinned(&device, &packed);
-	let mut target = Pinned::with_device(device.shared(), packed.len()).unwrap();
+	let source = pinned_size(&device, size, &packed);
+	let mut target = Pinned::with_device(device.shared(), size).unwrap();
 	assert_eq!(
 		target.as_slice().unwrap(),
 		vec![0; packed.len()],
@@ -262,16 +266,20 @@ fn pinned_copies_round_trip() {
 #[test]
 fn unusable_pinned_memory_is_refused() {
 	let device = Mock::new();
-	let empty = Pinned::with_device(device.shared(), 0);
+	let empty = Pinned::with_device(device.shared(), Size::new(0, 0));
 	assert!(matches!(empty, Err(Error::Invalid(_))));
 	for call in ["bind", "alloc_host"] {
 		lock(&device.memory).fail.push(call);
-		let refused = Pinned::with_device(device.shared(), 24);
+		let refused = Pinned::with_device(device.shared(), Size::new(4, 4));
 		assert!(matches!(refused, Err(Error::Call { call: failed, .. }) if failed == call));
 	}
 	let mut buffer = allocate(&device, Size::new(4, 4));
-	for (owner, len) in [(&device, 23), (&device, 25), (&Mock::other(), 24)] {
-		let mut host = Pinned::with_device(owner.shared(), len).unwrap();
+	for (owner, size) in [
+		(&device, Size::new(4, 2)),
+		(&device, Size::new(6, 2)),
+		(&Mock::other(), Size::new(4, 4)),
+	] {
+		let mut host = Pinned::with_device(owner.shared(), size).unwrap();
 		assert!(matches!(buffer.upload_pinned(&host), Err(Error::Invalid(_))));
 		assert!(matches!(buffer.download_pinned(&mut host), Err(Error::Invalid(_))));
 	}

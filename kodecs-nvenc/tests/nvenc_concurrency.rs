@@ -1,7 +1,7 @@
 //! The first NVENC session of a process, dropped before the second. Keep this the only test here: a
 //! session opened earlier in the process, or by a test beside it, would be the first instead.
 
-use std::{thread, time::Duration};
+use std::{num::NonZeroU32, thread, time::Duration};
 
 use kodecs_nvenc::{
 	cuda::{self, Size},
@@ -13,11 +13,17 @@ use kodecs_nvenc::{
 fn the_first_encoder_can_close_before_the_second() {
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
 	let rate = Rate::Constant {
-		bitrate: 1_000_000,
-		buffer: 100_000,
+		bitrate: NonZeroU32::new(1_000_000).unwrap(),
+		buffer: NonZeroU32::new(100_000).unwrap(),
 	};
 	let codec = Codec::H264(Profile::High);
-	let config = Config::new(codec, Size::new(320, 240), Framerate::new(30, 1), rate, Color::BT601);
+	let config = Config::new(
+		codec,
+		Size::new(320, 240),
+		Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::new(1).unwrap()),
+		rate,
+		Color::BT601,
+	);
 	let first = Encoder::open(&cuda, &config).unwrap();
 	let _second = Encoder::open(&cuda, &config).unwrap();
 	drop(first);
