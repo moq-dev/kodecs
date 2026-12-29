@@ -3,10 +3,13 @@
 ## Goal
 
 Graduate `rattle/kodecs_h264` syntax over graduated `rbsp`,
-`rattle/h264_transform` kernels, the remaining `kodecs-h264` decoder, and its
-Constrained Baseline and Main (CABAC) encoder into proven native Rattle. Seven
-independently landable `[M]` children across three parallel waves keep 99/99
-bit-exact ITU-T H.264.1 conformance, 1..N-thread encoder determinism,
+`rattle/h264_transform` kernels, the remaining `kodecs-h264` decoder, and the
+conformance-critical emitters, pixel reconstruction kernels, and remaining
+`unsafe` SIMD of its Constrained Baseline and Main (CABAC) encoder into proven
+native Rattle (keeping encoder search heuristics, rate control, macroblock
+coordination, and row threading in `#[forbid(unsafe_code)]` Rust). Seven
+independently landable `[S]`/`[M]` children across three parallel waves keep
+99/99 bit-exact ITU-T H.264.1 conformance, 1..N-thread encoder determinism,
 clean-room compliance, and offline crates.io `.rs` packaging intact.
 
 Non-goals are implementing half-pel encoder caching, complexity ME reuse, and a
@@ -41,8 +44,9 @@ three parallel waves with disjoint Rust module ownership:
   - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
     (`decode/intra.rs`, `decode/deblock{,/strength}.rs` — zero `syntax`/Verus
     deps; retires handwritten `unsafe` SIMD in `deblock.rs`)
-  - [encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
-    (`encode/{cabac,bits,rate}.rs` — zero `syntax`/Verus deps)
+  - [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
+    (`encode/cabac.rs` — zero `syntax`/Verus deps; `encode/{bits,rate}.rs` stay
+    in `#[forbid(unsafe_code)]` Rust as untrusted heuristics)
 - **Wave 2 (unblocked once `syntax-and-transforms.md` lands, parallel)**:
   - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
     (`decode/{cavlc,macroblock,cabac,picture,state,sei,unescape}.rs` — retires
@@ -54,9 +58,33 @@ three parallel waves with disjoint Rust module ownership:
   - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
     (`decode/{slice,slice/cabac,slice/inter}.rs`, `decode/decoder.rs`)
   - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
-    (`encode/{macroblock,macroblock/inter,halves,scroll,intra,transform,colour,mod}.rs`
-    plus remaining `encode/kernels.rs` `across`/`halves`/`sads` SIMD and
-    `Block` helpers)
+    (conformance-critical `encode/{intra,transform}.rs`, edge-clamped chroma,
+    and remaining `encode/kernels.rs` `across`/`halves`/`sads` SIMD retiring
+    all encoder `unsafe`; untrusted ME/RDO/scroll/half-pel search heuristics
+    and `encode/rows.rs` threading stay in `#[forbid(unsafe_code)]` Rust)
+
+Decided 2026-12-28 (maintainer, `/quest-plan` Rattle feature audit):
+
+- ✅ **Adopt Rattle's `examples/zlib` untrusted-heuristic + verified-emitter
+  split for the encoder port**
+  ([encoder-cabac-and-rate.md](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md),
+  [encoder.md](/quest/m2/rattle-port/kodecs-h264/encoder.md)): keep `f64` rate
+  control (`encode/rate.rs`, including its tested-only A.3.1 `MinCR` level-cap
+  enforcement), CABAC bit-cost RDO (`encode/bits.rs`), ME/mode search and
+  macroblock coordination (`encode/macroblock.rs` including `Coder::{write,
+  code, add, pcm}` `I_PCM` fallback glue, `encode/macroblock/inter.rs`,
+  `encode/scroll.rs`, `encode/halves.rs` search cache, `encode/mod.rs`), and
+  row threading (`encode/rows.rs`) in tested-only `#[forbid(unsafe_code)]`
+  Rust proposing candidate `Mb` decisions, and prove the conformance-critical
+  emitters (`write.rt`, `encode_cavlc.rt`, `encode_cabac.rt`,
+  `encode_slice.rt`), pixel reconstruction kernels (`intra`, `transform`,
+  `mc`, `deblock`), and remaining `unsafe` SIMD kernels in native Rattle
+  (rejected: porting `f64` rate control and ME search heuristics into `.rt`;
+  deferring until after PR #801).
+- ✅ **Scale H.264 proofs with `PREFIX-default_tactic` and
+  `native.Bool.eq_of_all_below`** rather than growing one monolithic global
+  `default_tactic` across all H.264 proof modules (see
+  [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)).
 
 Shared rules for every child:
 
@@ -79,7 +107,7 @@ Shared rules for every child:
 - Whichever of [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
   or [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) lands last cleans up
   any leftover unused items in `decode/tables.rs` and files the upstream
-  `kixel-ai/rattle2` retirement issue for `rattle/kodecs_h264` and
+  `kixel-ai/snek` retirement issue for `rattle/kodecs_h264` and
   `rattle/h264_transform`.
 
 ## Hosts
@@ -91,7 +119,7 @@ Shared rules for every child:
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
-- [encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
+- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)

@@ -47,7 +47,7 @@ focused Wave 3 `[M]` quest that runs in parallel with
   remaining child in `quest/m2/rattle-port/kodecs-h264/` (after
   [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) has landed), also
   remove any leftover unused items in `decode/tables.rs` and file the upstream
-  `kixel-ai/rattle2` retirement issue for `rattle/kodecs_h264` and
+  `kixel-ai/snek` retirement issue for `rattle/kodecs_h264` and
   `rattle/h264_transform` once unique parity vectors are permanent tests here.
 - Prove all `.rt` modules on Linux, commit refreshed `kodecs-h264/mir/`
   records, and run 99/99 conformance in debug, release, ASan, and `wasm32`,

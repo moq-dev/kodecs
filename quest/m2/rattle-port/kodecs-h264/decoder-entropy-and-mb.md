@@ -39,7 +39,7 @@ Wave 3.
     `#![total]` / `#![never_panics]` `.rt` modules with bounds/termination
     proofs and permanent differential cases.
   - Reuse any `CABAC_INIT` table already moved into `.rt` by
-    [encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
+    [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
     if landed. Clean up or `#[cfg(test)]`-gate `decode/tables.rs` entries whose
     last Rust caller retires (`CABAC_INIT_8X8`, `LAST_8X8`,
     `SIGNIFICANT_8X8`). For tables that become encoder/test-only once
@@ -85,6 +85,6 @@ Wave 3.
 ## Related
 
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md) - parallel Wave 2 sibling; shares CAVLC tables in `decode/tables.rs`
-- [encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md) - shares `CABAC_INIT` table
+- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md) - shares `CABAC_INIT` table
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - Wave 3 consumer
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - Wave 3 consumer of `Picture`, `Mbs`, `Mb`, and `Context`

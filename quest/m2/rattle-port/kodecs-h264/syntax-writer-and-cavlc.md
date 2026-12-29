@@ -10,11 +10,12 @@ of `syntax/` (including `--no-default-features` syntax-only builds) while
 preserving public builder/POC APIs, `internals` CAVLC benchmarks, and
 1..N-thread encoder byte identity.
 
-Non-goals: porting `encode/cabac.rs`, `encode/bits.rs`, or `encode/rate.rs`
-(handled in
-[encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md));
-porting `encode/macroblock*`, `encode/mod.rs`, `encode/halves.rs`, or
-`encode/scroll.rs` (handled in
+Non-goals: porting `encode/cabac.rs` (handled in
+[encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md));
+porting `encode/bits.rs`, `encode/rate.rs`, `encode/macroblock*`,
+`encode/mod.rs`, `encode/halves.rs`, or `encode/scroll.rs` (kept in
+`#[forbid(unsafe_code)]` Rust as untrusted heuristics, while reconstruction and
+remaining `unsafe` SIMD kernels are handled in
 [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)); changing public
 `SpsBuilder`, `PpsBuilder`, `SliceHeaderBuilder`, `PocTracker`, or
 `au_boundary` signatures.
@@ -54,7 +55,7 @@ its `--no-default-features` Rattle wiring and graduated `Sps`/`Pps`/`SliceHeader
   - Keep `encode/slice.rs`'s `Row` and `Slice` Rust wrapper enums dispatching
     to `encode::cabac` (`RowBins`, `Writer`, `States`, `zero_words`) cleanly
     regardless of whether
-    [encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
+    [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
     landed before or after (zero Rust file overlap).
   - Clean up or `#[cfg(test)]`-gate CAVLC tables in `decode/tables.rs`
     (`COEFF_TOKEN`, `RUN_BEFORE`, `TOTAL_ZEROS`, `TOTAL_ZEROS_DC`, `CBP_INTER`,
@@ -82,6 +83,6 @@ its `--no-default-features` Rattle wiring and graduated `Sps`/`Pps`/`SliceHeader
 ## Related
 
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md) - parallel Wave 2 sibling; shares CAVLC tables in `decode/tables.rs`
-- [encoder CABAC and rate control](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md) - parallel sibling providing `encode/cabac.rs` used by `encode/slice.rs`
+- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md) - parallel sibling providing `encode/cabac.rs` used by `encode/slice.rs`
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - `decode/decoder.rs` calls `PocTracker` via its stable public API
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - Wave 3 consumer of `syntax/write`, `encode/cavlc`, and `encode/slice`
