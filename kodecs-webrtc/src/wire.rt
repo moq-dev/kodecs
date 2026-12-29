@@ -1,5 +1,6 @@
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
-pub enum Error { Short, Rtp, Extension, Rtcp, Payload, Limit, Sequence, Exhausted, Allocation }
+pub enum Error { Short, Rtp, Extension, Rtcp, Payload, Limit, Sequence, Exhausted, Allocation,
+    Stun, Fingerprint, Integrity, Credentials, Candidate, Transaction, Session }
 
 pub fn put(out: &mut [u8], at: &mut usize, bytes: &[u8]) -> Result<(), Error> {
     let end = at.checked_add(bytes.len()).ok_or(Error::Limit)?;

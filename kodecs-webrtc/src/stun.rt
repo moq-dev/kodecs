@@ -1,0 +1,234 @@
+//! STUN Binding messages (RFC 5389) with the ICE attributes of RFC 8445 section 16.1.
+use crate::address::Address;
+use crate::crc::crc32;
+use crate::wire::{Error, byte, short, word, skip, put};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Class { Request, Indication, Success, Failure }
+
+/// The role the sender claims, with its tie-breaker.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Role { Controlling(u64), Controlled(u64) }
+
+/// Everything but the username, which stays borrowed, and the two checksums.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Binding {
+    pub class: Class,
+    pub transaction: [u8; 12],
+    pub priority: Option<u32>,
+    pub role: Option<Role>,
+    pub use_candidate: bool,
+    /// XOR-MAPPED-ADDRESS, already decoded.
+    pub mapped: Option<Address>,
+    /// ERROR-CODE, 300 to 699. Every failure has one, and nothing else does.
+    pub error: Option<u16>,
+    /// The first attribute that UNKNOWN-ATTRIBUTES lists.
+    pub unknown: Option<u16>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct StunLayout {
+    pub binding: Binding,
+    pub username: Option<(usize, usize)>,
+    /// Where MESSAGE-INTEGRITY starts. Nothing after it is authenticated or reported.
+    pub integrity: Option<usize>,
+    pub fingerprint: bool,
+    /// The first comprehension-required attribute this parser does not know.
+    pub unsupported: Option<u16>,
+}
+
+const COOKIE: u32 = 0x2112a442;
+const FINGERPRINT: u32 = 0x5354554e;
+
+fn code(class: Class) -> u16 {
+    match class { Class::Request => 0x001, Class::Indication => 0x011, Class::Success => 0x101, Class::Failure => 0x111 }
+}
+
+fn long(data: &[u8]) -> Result<u64, Error> {
+    let mut at = 0;
+    if data.len() != 8 { return Err(Error::Stun); }
+    Ok((u64::from(word(data, &mut at)?) << 32) | u64::from(word(data, &mut at)?))
+}
+
+// The cookie, then the transaction, masks an address. The mapping is its own inverse.
+fn mask(address: Address, id: [u8; 12]) -> Address {
+    let port = 0x2112;
+    let [a, b, c, d] = COOKIE.to_be_bytes();
+    match address {
+        Address::V4(ip, p) => Address::V4((u32::from_be_bytes(ip) ^ COOKIE).to_be_bytes(), p ^ port),
+        Address::V6(ip, p) => {
+            let [e, f, g, h, i, j, k, l, m, n, o, q] = id;
+            let key = u128::from_be_bytes([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, q]);
+            Address::V6((u128::from_be_bytes(ip) ^ key).to_be_bytes(), p ^ port)
+        }
+    }
+}
+
+fn address(data: &[u8]) -> Result<Address, Error> {
+    let mut at = 1;
+    let family = byte(data, &mut at)?;
+    let port = short(data, &mut at)?;
+    if family == 1 && data.len() == 8 {
+        return Ok(Address::V4(word(data, &mut at)?.to_be_bytes(), port));
+    }
+    if family != 2 || data.len() != 20 { return Err(Error::Stun); }
+    let mut ip = [0u8; 16];
+    for b in ip.iter_mut() { *b = byte(data, &mut at)?; }
+    Ok(Address::V6(ip, port))
+}
+
+/// Read one whole datagram. The first of a repeated attribute counts (RFC 5389 section 15).
+pub fn parse_stun(data: &[u8]) -> Result<StunLayout, Error> {
+    let mut at = 0;
+    let class = match short(data, &mut at)? {
+        0x001 => Class::Request, 0x011 => Class::Indication, 0x101 => Class::Success, 0x111 => Class::Failure,
+        _ => return Err(Error::Stun),
+    };
+    let size = short(data, &mut at)? as usize;
+    if word(data, &mut at)? != COOKIE || size % 4 != 0 || data.len() != size + 20 { return Err(Error::Stun); }
+    let mut transaction = [0u8; 12];
+    for b in transaction.iter_mut() { *b = byte(data, &mut at)?; }
+    let mut m = Binding { class, transaction, priority: None, role: None, use_candidate: false, mapped: None,
+        error: None, unknown: None };
+    let mut username = None;
+    let mut integrity = None;
+    let mut fingerprint = false;
+    let mut unsupported = None;
+    for _ in 0..size / 4 {
+        if at >= data.len() { break; }
+        // FINGERPRINT is last.
+        if fingerprint { return Err(Error::Stun); }
+        let start = at;
+        let kind = short(data, &mut at)?;
+        let len = short(data, &mut at)? as usize;
+        let body = at;
+        skip(data, &mut at, (len + 3) / 4 * 4)?;
+        let value = data.get(body..).ok_or(Error::Short)?.get(..len).ok_or(Error::Short)?;
+        if kind == 0x8028 {
+            let mut pos = 0;
+            if len != 4 { return Err(Error::Stun); }
+            let covered = data.get(..start).ok_or(Error::Short)?;
+            if word(value, &mut pos)? != crc32(covered) ^ FINGERPRINT { return Err(Error::Fingerprint); }
+            fingerprint = true;
+            continue;
+        }
+        if integrity.is_some() { continue; }
+        let mut pos = 0;
+        match kind {
+            0x0006 => {
+                if len == 0 || len > 512 { return Err(Error::Stun); }
+                if username.is_none() { username = Some((body, len)); }
+            }
+            0x0008 => {
+                if len != 20 { return Err(Error::Stun); }
+                integrity = Some(start);
+            }
+            0x0009 => {
+                let n = word(value, &mut pos)?;
+                let class = (n >> 8) & 7;
+                if class < 3 || class > 6 || n & 255 > 99 { return Err(Error::Stun); }
+                if m.error.is_none() { m.error = Some((class * 100 + (n & 255)) as u16); }
+            }
+            0x000a => {
+                if len % 2 != 0 { return Err(Error::Stun); }
+                if len != 0 && m.unknown.is_none() { m.unknown = Some(short(value, &mut pos)?); }
+            }
+            0x0020 => {
+                let decoded = mask(address(value)?, transaction);
+                if m.mapped.is_none() { m.mapped = Some(decoded); }
+            }
+            0x0024 => {
+                if len != 4 { return Err(Error::Stun); }
+                if m.priority.is_none() { m.priority = Some(word(value, &mut pos)?); }
+            }
+            0x0025 => {
+                if len != 0 { return Err(Error::Stun); }
+                m.use_candidate = true;
+            }
+            0x8029 | 0x802a => {
+                let tie = long(value)?;
+                let role = if kind == 0x8029 { Role::Controlled(tie) } else { Role::Controlling(tie) };
+                // Claiming both leaves no way to settle a conflict.
+                match (m.role, role) {
+                    (Some(Role::Controlled(_)), Role::Controlling(_)) => return Err(Error::Stun),
+                    (Some(Role::Controlling(_)), Role::Controlled(_)) => return Err(Error::Stun),
+                    (None, _) => m.role = Some(role),
+                    _ => {}
+                }
+            }
+            // MAPPED-ADDRESS, REALM and NONCE are known, and mean nothing to ICE.
+            0x0001 | 0x0014 | 0x0015 => {}
+            _ => if kind < 0x8000 && unsupported.is_none() { unsupported = Some(kind); },
+        }
+    }
+    if at != data.len() || (class == Class::Failure) != m.error.is_some() { return Err(Error::Stun); }
+    Ok(StunLayout { binding: m, username, integrity, fingerprint, unsupported })
+}
+
+fn attribute(out: &mut [u8], at: &mut usize, kind: u16, value: &[u8]) -> Result<(), Error> {
+    if value.len() > 65535 { return Err(Error::Limit); }
+    put(out, at, &kind.to_be_bytes())?;
+    put(out, at, &(value.len() as u16).to_be_bytes())?;
+    put(out, at, value)?;
+    for _ in 0..((4 - value.len() % 4) % 4) { put(out, at, &[0])?; }
+    Ok(())
+}
+
+/// Set the header's length for a message that ends at `end`, before a checksum covers it.
+pub fn stun_length(out: &mut [u8], end: usize) -> Result<(), Error> {
+    let size = end.checked_sub(20).ok_or(Error::Short)?;
+    if size > 65532 { return Err(Error::Limit); }
+    let mut at = 2;
+    put(out, &mut at, &(size as u16).to_be_bytes())
+}
+
+pub fn write_stun(out: &mut [u8], m: Binding, username: &[u8]) -> Result<usize, Error> {
+    if username.len() > 512 || (m.class == Class::Failure) != m.error.is_some() { return Err(Error::Stun); }
+    let mut at = 0;
+    put(out, &mut at, &code(m.class).to_be_bytes())?;
+    put(out, &mut at, &[0, 0])?;
+    put(out, &mut at, &COOKIE.to_be_bytes())?;
+    put(out, &mut at, &m.transaction)?;
+    if !username.is_empty() { attribute(out, &mut at, 0x0006, username)?; }
+    if let Some(error) = m.error {
+        if error < 300 || error > 699 { return Err(Error::Stun); }
+        attribute(out, &mut at, 0x0009, &[0, 0, (error / 100) as u8, (error % 100) as u8])?;
+    }
+    if let Some(kind) = m.unknown { attribute(out, &mut at, 0x000a, &kind.to_be_bytes())?; }
+    if let Some(mapped) = m.mapped {
+        match mask(mapped, m.transaction) {
+            Address::V4([a, b, c, d], port) => {
+                let [p, q] = port.to_be_bytes();
+                attribute(out, &mut at, 0x0020, &[0, 1, p, q, a, b, c, d])?;
+            }
+            Address::V6(ip, port) => {
+                let [p, q] = port.to_be_bytes();
+                put(out, &mut at, &[0, 0x20, 0, 20, 0, 2, p, q])?;
+                put(out, &mut at, &ip)?;
+            }
+        }
+    }
+    if let Some(priority) = m.priority { attribute(out, &mut at, 0x0024, &priority.to_be_bytes())?; }
+    if m.use_candidate { attribute(out, &mut at, 0x0025, &[])?; }
+    match m.role {
+        Some(Role::Controlled(tie)) => attribute(out, &mut at, 0x8029, &tie.to_be_bytes())?,
+        Some(Role::Controlling(tie)) => attribute(out, &mut at, 0x802a, &tie.to_be_bytes())?,
+        None => {}
+    }
+    stun_length(out, at)?;
+    Ok(at)
+}
+
+pub fn write_integrity(out: &mut [u8], end: usize, mac: [u8; 20]) -> Result<usize, Error> {
+    let mut at = end;
+    attribute(out, &mut at, 0x0008, &mac)?;
+    Ok(at)
+}
+
+pub fn write_fingerprint(out: &mut [u8], end: usize) -> Result<usize, Error> {
+    let mut at = end;
+    stun_length(out, end.checked_add(8).ok_or(Error::Limit)?)?;
+    let crc = crc32(out.get(..end).ok_or(Error::Short)?) ^ FINGERPRINT;
+    attribute(out, &mut at, 0x8028, &crc.to_be_bytes())?;
+    Ok(at)
+}

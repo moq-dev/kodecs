@@ -32,7 +32,7 @@
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
 - [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
 - [kodecs-rtsp](kodecs-rtsp/README.md) — bounded sans-I/O RTSP 1.0 session, SDP, Basic/Digest authentication, and TCP-interleaved RTP/RTCP with H.264, H.265, AAC and Opus depacketizers. Drive `Session` with `Instant::from_elapsed`. Create a `Depacketizer` from each `Event::Setup` track and a `NonZeroUsize` frame budget. Route `Event::Rtp` and `Event::Rtcp` by stream index. Packet errors are terminal.
-- [kodecs-webrtc](kodecs-webrtc/README.md) — sans-I/O RTP/RTCP wire codecs, H.264/H.265/Opus/VP8/VP9/AV1 packetizers and a shared immutable `SharedRing` with compact `ViewerCursor` state. Callers own sockets, clocks and SRTP. Use `Packetizer` for bounded payloads and `parse_rtcp` for compound feedback.
+- [kodecs-webrtc](kodecs-webrtc/README.md) — sans-I/O RTP/RTCP wire codecs, H.264/H.265/Opus/VP8/VP9/AV1 packetizers and a shared immutable `SharedRing` with compact `ViewerCursor` state. Callers own sockets, clocks, randomness and SRTP. Use `Packetizer` for bounded payloads, `parse_rtcp` for compound feedback, `parse_offer`/`write_answer` for WHIP/WHEP SDP, `IceAgent` for connectivity and consent, and `IceMux` for many sessions on one port.
 
 ## Platform devices
 

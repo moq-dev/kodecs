@@ -1,0 +1,192 @@
+//! Sessions that share one port. A request names its session by the username fragment minted
+//! here, an answer by its transaction, and everything else by the address it came from.
+//!
+//! An address belongs to one session. A signature does not prove where its sender is, so a signed
+//! request takes only an address nobody holds, and a proven one takes it from any other session.
+//! That way a peer that offers again from the same address reaches its new session.
+//!
+//! The shell keeps the index from address to slot, since no map here can both grow fallibly and
+//! shrink without allocating. It holds exactly the addresses that live slots do.
+use crate::address::Address;
+use crate::wire::Error;
+
+/// Addresses held for each session. A peer checks from a handful, and the one in use is the latest.
+const HELD: usize = 16;
+
+/// A session's place. Another session may reuse the slot, never the generation.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct IceSession { pub slot: u32, pub generation: u64 }
+
+/// Whether the address is now the session's, and the one it gave up for that.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Learned { pub taken: bool, pub evicted: Option<Address> }
+
+#[derive(Clone, Copy, Drop)]
+struct Hold { address: Address, proven: bool }
+
+#[derive(Clone, Copy, Drop)]
+struct Slot {
+    generation: u64,
+    live: bool,
+    tail: [u8; 5],
+    /// Newest first.
+    held: [Option<Hold>; 16],
+}
+
+#[derive(Drop)]
+pub struct Mux {
+    limit: u32,
+    generation: u64,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+}
+
+const ALPHABET: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Four ice-chars for three bytes (RFC 8839 section 5.4).
+pub fn ice_chars(bytes: [u8; 3]) -> [u8; 4] {
+    let [a, b, c] = bytes;
+    [ALPHABET[(a >> 2) as usize], ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize],
+        ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize], ALPHABET[(c & 63) as usize]]
+}
+
+fn sextet(ch: u8) -> Option<u8> {
+    match ch {
+        b'A'..=b'Z' => Some(ch - b'A'),
+        b'a'..=b'z' => Some(ch - b'a' + 26),
+        b'0'..=b'9' => Some(ch - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn unpack(text: [u8; 4]) -> Option<[u8; 3]> {
+    let [a, b, c, d] = text;
+    let (a, b, c, d) = (sextet(a)?, sextet(b)?, sextet(c)?, sextet(d)?);
+    Some([(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d])
+}
+
+fn without(held: [Option<Hold>; 16], address: Address) -> [Option<Hold>; 16] {
+    let mut kept = held;
+    for slot in kept.iter_mut() {
+        if let Some(hold) = *slot { if hold.address == address { *slot = None; } }
+    }
+    kept
+}
+
+impl Mux {
+    pub fn new(limit: u32) -> Mux {
+        Mux { limit, generation: 0, slots: Vec::new(), free: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize { self.slots.len().saturating_sub(self.free.len()) }
+
+    pub fn insert(&mut self, tail: [u8; 5]) -> Result<IceSession, Error> {
+        let generation = self.generation.checked_add(1).ok_or(Error::Exhausted)?;
+        let fresh = Slot { generation, live: true, tail, held: [None; 16] };
+        let mut slot = 0;
+        if let Some(&reused) = self.free.last() {
+            slot = reused;
+            let place = self.slots.get_mut(slot as usize).ok_or(Error::Session)?;
+            *place = fresh;
+            self.free.pop();
+        } else {
+            if self.slots.len() >= self.limit as usize { return Err(Error::Limit); }
+            slot = self.slots.len() as u32;
+            // Reserve what removing this session needs, so that removal cannot fail.
+            self.free.try_reserve(self.slots.len().saturating_add(1)).map_err(|_| Error::Allocation)?;
+            self.slots.try_push(fresh).map_err(|_| Error::Allocation)?;
+        }
+        self.generation = generation;
+        Ok(IceSession { slot, generation })
+    }
+
+    fn get(&self, session: IceSession) -> Option<Slot> {
+        let &slot = self.slots.get(session.slot as usize)?;
+        if slot.live && slot.generation == session.generation { Some(slot) } else { None }
+    }
+
+    /// End a session. Returns the addresses to forget, or None if it already ended.
+    pub fn remove(&mut self, session: IceSession) -> Option<[Option<Address>; 16]> {
+        let slot = self.get(session)?;
+        let mut freed = [None; 16];
+        for (place, hold) in freed.iter_mut().zip(slot.held) { *place = hold.map(|h| h.address); }
+        if let Some(place) = self.slots.get_mut(session.slot as usize) {
+            place.live = false;
+            place.held = [None; 16];
+        }
+        // `insert` reserved this place.
+        if self.free.push_within_capacity(session.slot).is_err() { return None; }
+        Some(freed)
+    }
+
+    pub fn fragment(&self, session: IceSession) -> Option<[u8; 12]> {
+        let [d, e, f, g, h] = self.get(session)?.tail;
+        let [z, a, b, c] = session.slot.to_be_bytes();
+        let [p0, p1, p2, p3] = ice_chars([z, a, b]);
+        let [q0, q1, q2, q3] = ice_chars([c, d, e]);
+        let [r0, r1, r2, r3] = ice_chars([f, g, h]);
+        Some([p0, p1, p2, p3, q0, q1, q2, q3, r0, r1, r2, r3])
+    }
+
+    /// The live session in a slot.
+    pub fn place(&self, slot: u32) -> Option<IceSession> {
+        let found = self.slots.get(slot as usize)?;
+        if found.live { Some(IceSession { slot, generation: found.generation }) } else { None }
+    }
+
+    pub fn by_fragment(&self, name: &[u8]) -> Option<IceSession> {
+        let &[p0, p1, p2, p3, q0, q1, q2, q3, r0, r1, r2, r3] = name else { return None };
+        let [z, a, b] = unpack([p0, p1, p2, p3])?;
+        let [c, d, e] = unpack([q0, q1, q2, q3])?;
+        let [f, g, h] = unpack([r0, r1, r2, r3])?;
+        let session = self.place(u32::from_be_bytes([z, a, b, c]))?;
+        if self.get(session)?.tail == [d, e, f, g, h] { Some(session) } else { None }
+    }
+
+    /// Our transactions start with the slot. The agent there knows whether one is its own.
+    pub fn by_transaction(&self, id: [u8; 12]) -> Option<IceSession> {
+        let [a, b, c, d, _, _, _, _, _, _, _, _] = id;
+        self.place(u32::from_be_bytes([a, b, c, d]))
+    }
+
+    /// Record where a session's peer is heard from, given the slot that holds the address now.
+    pub fn learn(&mut self, session: IceSession, address: Address, proven: bool, owner: Option<u32>) -> Result<Learned, Error> {
+        let slot = self.get(session).ok_or(Error::Session)?;
+        let mut proven = proven;
+        if let Some(other) = owner {
+            if other != session.slot {
+                if !proven { return Ok(Learned { taken: false, evicted: None }); }
+                if let Some(place) = self.slots.get_mut(other as usize) { place.held = without(place.held, address); }
+            }
+        }
+        for hold in slot.held {
+            if let Some(hold) = hold { if hold.address == address { proven = proven || hold.proven; } }
+        }
+        let held = without(slot.held, address);
+        // When full, the oldest address that proved nothing makes room, or else the oldest.
+        let mut count = 0usize;
+        let mut victim: Option<Hold> = None;
+        for hold in held {
+            if let Some(hold) = hold {
+                count = count.saturating_add(1);
+                let worse = match victim { Some(v) => !hold.proven || v.proven, None => true };
+                if worse { victim = Some(hold); }
+            }
+        }
+        let mut drop = None;
+        if count >= HELD { drop = victim; }
+        let mut next = [None; 16];
+        next[0] = Some(Hold { address, proven });
+        let mut at = 1usize;
+        for hold in held {
+            let Some(hold) = hold else { continue };
+            if let Some(victim) = drop { if victim.address == hold.address { continue; } }
+            if let Some(place) = next.get_mut(at) { *place = Some(hold); }
+            at = at.saturating_add(1);
+        }
+        if let Some(place) = self.slots.get_mut(session.slot as usize) { place.held = next; }
+        Ok(Learned { taken: true, evicted: drop.map(|h| h.address) })
+    }
+}

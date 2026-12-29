@@ -101,7 +101,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Rattle MIR proofs, model tests, fuzz replay, FFmpeg interop | MIT |
 | [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rust, WebAssembly | Rattle MIR proofs, redacted errors, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle MIR proofs, model tests, fuzz replay, libsrt interop | Apache-2.0 |
-| [kodecs-webrtc](kodecs-webrtc) | Sans-IO RTP/RTCP, browser codec packetizers and shared zero-copy fanout ring | Rust, WebAssembly | Rattle MIR proofs, property tests, model checks and fuzz targets | MIT or Apache-2.0 |
+| [kodecs-webrtc](kodecs-webrtc) | Sans-IO RTP/RTCP, ICE, WHIP/WHEP SDP, browser codec packetizers and shared zero-copy fanout ring | Rust, WebAssembly | Rattle MIR proofs, property tests, model checks and fuzz targets | MIT or Apache-2.0 |
 
 ### Platform devices
 

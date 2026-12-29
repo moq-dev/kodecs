@@ -1,0 +1,849 @@
+//! WHIP and WHEP session descriptions (RFC 8866, RFC 8829, RFC 9725): one BUNDLE transport
+//! (RFC 8843) with rtcp-mux, carrying audio and video.
+//!
+//! An attribute nobody here uses is skipped, as RFC 8866 section 5.13 requires. One that is used
+//! has to parse, appear once, and agree with the rest. `validate` holds both what is read and
+//! what is written to the same rules.
+use crate::address::{Address, parse_address, usable};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SdpError {
+    Limit, Syntax, Origin, Media, Bundle, Mux, Ice, Fingerprint, Setup, Candidate, Mid,
+    Payload, Extension, Duplicate, Answer, Allocation,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum MediaKind { Audio, Video }
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Direction { SendRecv, SendOnly, RecvOnly, Inactive }
+
+/// Who starts the DTLS handshake (RFC 4145).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Setup { ActPass, Active, Passive }
+
+/// A UDP host candidate for the one component, by literal address.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct HostCandidate { pub address: Address, pub priority: u32 }
+
+/// The feedback a payload type supports. Any other kind is skipped.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Feedback { pub nack: bool, pub pli: bool, pub fir: bool, pub transport_cc: bool }
+
+#[derive(Drop)]
+pub struct Encoding {
+    pub payload_type: u8,
+    pub name: String,
+    pub clock_rate: u32,
+    pub channels: Option<u8>,
+    /// The fmtp line's parameters, verbatim. Empty for none.
+    pub parameters: String,
+    pub feedback: Feedback,
+}
+
+#[derive(Drop)]
+pub struct HeaderExtension {
+    pub id: u8,
+    pub uri: String,
+    /// When narrower than its section.
+    pub direction: Option<Direction>,
+}
+
+#[derive(Drop)]
+pub struct Media {
+    pub kind: MediaKind,
+    /// Empty only when rejected.
+    pub mid: String,
+    /// Port zero outside the bundle. Such a section keeps its place and nothing else.
+    pub rejected: bool,
+    pub direction: Direction,
+    pub reduced_size: bool,
+    /// Most preferred first.
+    pub encodings: Vec<Encoding>,
+    pub extensions: Vec<HeaderExtension>,
+}
+
+#[derive(Drop)]
+pub struct Description {
+    pub id: u64,
+    pub version: u64,
+    pub ice_lite: bool,
+    pub ice_options: Vec<String>,
+    pub username_fragment: String,
+    pub password: String,
+    /// SHA-256 of the DTLS certificate.
+    pub fingerprint: [u8; 32],
+    pub setup: Setup,
+    pub candidates: Vec<HostCandidate>,
+    pub end_of_candidates: bool,
+    pub media: Vec<Media>,
+}
+
+// Not derived, as that would print the password. This only keeps snek from deriving it: Rust sees
+// the impl in `sdp.rs`.
+impl std::fmt::Debug for Description {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+}
+
+const MAX_BYTES: usize = 65535;
+const MAX_LIST: usize = 128;
+
+fn add(out: &mut String, text: &str) -> Result<(), SdpError> {
+    out.try_push_str(text).map_err(|_| SdpError::Allocation)?;
+    Ok(())
+}
+
+fn copy(text: &str) -> Result<String, SdpError> {
+    let mut out = String::new();
+    add(&mut out, text)?;
+    Ok(out)
+}
+
+fn push<T: Drop>(out: &mut Vec<T>, value: T) -> Result<(), SdpError> {
+    if out.len() >= MAX_LIST { return Err(SdpError::Limit); }
+    out.try_push(value).map_err(|_| SdpError::Allocation)?;
+    Ok(())
+}
+
+fn printable(text: &str) -> bool {
+    for &b in text.as_bytes() {
+        if b < 32 || b == 127 { return false; }
+    }
+    true
+}
+
+fn token(text: &str) -> bool {
+    for &b in text.as_bytes() {
+        if !b.is_ascii_alphanumeric() && !b"!#$%&'*+-.^_`{|}~".contains(&b) { return false; }
+    }
+    !text.is_empty()
+}
+
+fn ice_chars(text: &str, least: usize, most: usize) -> bool {
+    for &b in text.as_bytes() {
+        if !b.is_ascii_alphanumeric() && b != b'+' && b != b'/' { return false; }
+    }
+    text.len() >= least && text.len() <= most
+}
+
+
+fn decimal(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return None; }
+    let mut value = 0u64;
+    for &b in text.as_bytes() {
+        if !b.is_ascii_digit() { return None; }
+        value = value.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(value)
+}
+
+fn decimal32(text: &str) -> Option<u32> {
+    let n = decimal(text)?;
+    if n > 0xffff_ffff { None } else { Some(n as u32) }
+}
+
+fn port(text: &str) -> Option<u16> {
+    let n = decimal(text)?;
+    if n > 65535 { None } else { Some(n as u16) }
+}
+
+// RFC 5761 section 4 keeps 64 to 95 free, which RTCP occupies on a shared port.
+fn payload(text: &str) -> Option<u8> {
+    let n = decimal(text)?;
+    if n > 127 || (n >= 64 && n <= 95) { None } else { Some(n as u8) }
+}
+
+fn direction(text: &str) -> Option<Direction> {
+    match text {
+        "sendrecv" => Some(Direction::SendRecv),
+        "sendonly" => Some(Direction::SendOnly),
+        "recvonly" => Some(Direction::RecvOnly),
+        "inactive" => Some(Direction::Inactive),
+        _ => None,
+    }
+}
+
+fn direction_text(value: Direction) -> &'static str {
+    match value {
+        Direction::SendRecv => "sendrecv",
+        Direction::SendOnly => "sendonly",
+        Direction::RecvOnly => "recvonly",
+        Direction::Inactive => "inactive",
+    }
+}
+
+fn fingerprint(text: &str) -> Option<[u8; 32]> {
+    let mut hash = [0u8; 32];
+    let mut parts = text.split(':');
+    for out in hash.iter_mut() {
+        let part = parts.next()?;
+        if part.len() != 2 { return None; }
+        let mut value = 0u8;
+        for ch in part.chars() { value = (value << 4) | (ch.to_digit(16)? as u8); }
+        *out = value;
+    }
+    if parts.next().is_some() { None } else { Some(hash) }
+}
+
+// Browsers offer mDNS names, TCP and a second component, none of which this transport can use.
+fn candidate(text: &str) -> Result<Option<HostCandidate>, SdpError> {
+    let mut words = text.split(' ');
+    let foundation = words.next().ok_or(SdpError::Candidate)?;
+    let component = decimal(words.next().ok_or(SdpError::Candidate)?).ok_or(SdpError::Candidate)?;
+    let transport = words.next().ok_or(SdpError::Candidate)?;
+    let priority = decimal32(words.next().ok_or(SdpError::Candidate)?).ok_or(SdpError::Candidate)?;
+    let host = words.next().ok_or(SdpError::Candidate)?;
+    let port = port(words.next().ok_or(SdpError::Candidate)?).ok_or(SdpError::Candidate)?;
+    let label = words.next();
+    let kind = words.next().ok_or(SdpError::Candidate)?;
+    if !ice_chars(foundation, 1, 32) || component == 0 || component > 256 || !token(transport)
+        || host.is_empty() || label != Some("typ") || !token(kind) || priority == 0 || priority > 0x7fff_ffff {
+        return Err(SdpError::Candidate);
+    }
+    if component != 1 || !transport.eq_ignore_ascii_case("udp") || kind != "host" { return Ok(None); }
+    let Some(address) = parse_address(host, port) else {
+        // Digits, dots and colons are a broken literal, not a name.
+        for &b in host.as_bytes() {
+            if b != b'.' && b != b'-' && !b.is_ascii_alphanumeric() { return Err(SdpError::Candidate); }
+        }
+        if !host.as_bytes().iter().any(|b| b.is_ascii_alphabetic()) { return Err(SdpError::Candidate); }
+        return Ok(None);
+    };
+    if usable(address) { Ok(Some(HostCandidate { address, priority })) } else { Ok(None) }
+}
+
+/// Attributes that a session gives its sections as defaults.
+#[derive(Drop)]
+struct Shared {
+    fragment: Option<String>,
+    password: Option<String>,
+    fingerprint: Option<[u8; 32]>,
+    setup: Option<Setup>,
+    options: Option<Vec<String>>,
+    direction: Option<Direction>,
+    complete: bool,
+}
+
+#[derive(Drop)]
+struct Section {
+    shared: Shared,
+    media: Media,
+    zero: bool,
+    bundle_only: bool,
+    mux: bool,
+    candidates: Vec<HostCandidate>,
+}
+
+fn shared() -> Shared {
+    Shared { fragment: None, password: None, fingerprint: None, setup: None, options: None, direction: None,
+        complete: false }
+}
+
+fn once(slot: &mut Option<String>, value: &str) -> Result<(), SdpError> {
+    if slot.is_some() { return Err(SdpError::Duplicate); }
+    *slot = Some(copy(value)?);
+    Ok(())
+}
+
+// Returns whether the attribute was one of these.
+fn share(s: &mut Shared, name: &str, value: &str) -> Result<bool, SdpError> {
+    if let Some(way) = direction(name) {
+        if s.direction.is_some() { return Err(SdpError::Duplicate); }
+        s.direction = Some(way);
+        return Ok(true);
+    }
+    match name {
+        "ice-ufrag" => once(&mut s.fragment, value)?,
+        "ice-pwd" => once(&mut s.password, value)?,
+        "ice-options" => {
+            if s.options.is_some() { return Err(SdpError::Duplicate); }
+            let mut options = Vec::new();
+            for word in value.split_ascii_whitespace() { push(&mut options, copy(word)?)?; }
+            s.options = Some(options);
+        }
+        "fingerprint" => {
+            let (hash, bytes) = value.split_once(' ').ok_or(SdpError::Fingerprint)?;
+            // RFC 8122 section 5 lets a certificate have one per hash.
+            if hash.eq_ignore_ascii_case("sha-256") {
+                if s.fingerprint.is_some() { return Err(SdpError::Duplicate); }
+                s.fingerprint = Some(fingerprint(bytes.trim_ascii()).ok_or(SdpError::Fingerprint)?);
+            }
+        }
+        "setup" => {
+            if s.setup.is_some() { return Err(SdpError::Duplicate); }
+            s.setup = Some(match value {
+                "actpass" => Setup::ActPass, "active" => Setup::Active, "passive" => Setup::Passive,
+                _ => return Err(SdpError::Setup),
+            });
+        }
+        "end-of-candidates" => s.complete = true,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn section(text: &str) -> Result<Section, SdpError> {
+    let mut words = text.split(' ');
+    let kind = match words.next() {
+        Some("audio") => MediaKind::Audio, Some("video") => MediaKind::Video, _ => return Err(SdpError::Media),
+    };
+    let at = port(words.next().ok_or(SdpError::Media)?).ok_or(SdpError::Media)?;
+    if words.next() != Some("UDP/TLS/RTP/SAVPF") { return Err(SdpError::Media); }
+    let mut encodings: Vec<Encoding> = Vec::new();
+    for word in words {
+        let payload_type = payload(word).ok_or(SdpError::Payload)?;
+        if encodings.iter().any(|e| e.payload_type == payload_type) { return Err(SdpError::Duplicate); }
+        push(&mut encodings, Encoding { payload_type, name: String::new(), clock_rate: 0, channels: None,
+            parameters: String::new(), feedback: Feedback { nack: false, pli: false, fir: false, transport_cc: false } })?;
+    }
+    if encodings.is_empty() { return Err(SdpError::Media); }
+    let media = Media { kind, mid: String::new(), rejected: false, direction: Direction::SendRecv, reduced_size: false,
+        encodings, extensions: Vec::new() };
+    Ok(Section { shared: shared(), media, zero: at == 0, bundle_only: false, mux: false, candidates: Vec::new() })
+}
+
+fn rtpmap(e: &mut Encoding, value: &str) -> Result<(), SdpError> {
+    if !e.name.is_empty() { return Err(SdpError::Duplicate); }
+    let mut parts = value.split('/');
+    let name = parts.next().ok_or(SdpError::Payload)?;
+    if !token(name) { return Err(SdpError::Payload); }
+    e.clock_rate = decimal32(parts.next().ok_or(SdpError::Payload)?).ok_or(SdpError::Payload)?;
+    if let Some(text) = parts.next() {
+        let n = decimal(text).ok_or(SdpError::Payload)?;
+        if n == 0 || n > 255 { return Err(SdpError::Payload); }
+        e.channels = Some(n as u8);
+    }
+    if parts.next().is_some() { return Err(SdpError::Payload); }
+    e.name = copy(name)?;
+    Ok(())
+}
+
+fn feedback(f: &mut Feedback, value: &str) {
+    match value {
+        "nack" => f.nack = true,
+        "nack pli" => f.pli = true,
+        "ccm fir" => f.fir = true,
+        "transport-cc" => f.transport_cc = true,
+        _ => {}
+    }
+}
+
+fn extension(value: &str) -> Result<HeaderExtension, SdpError> {
+    let mut words = value.split(' ');
+    let first = words.next().ok_or(SdpError::Extension)?;
+    let (id, way) = match first.split_once('/') {
+        Some((id, way)) => (id, Some(direction(way).ok_or(SdpError::Extension)?)),
+        None => (first, None),
+    };
+    let n = decimal(id).ok_or(SdpError::Extension)?;
+    if n > 255 { return Err(SdpError::Extension); }
+    Ok(HeaderExtension { id: n as u8, uri: copy(words.next().ok_or(SdpError::Extension)?)?, direction: way })
+}
+
+fn attribute(s: &mut Section, name: &str, value: &str) -> Result<(), SdpError> {
+    if share(&mut s.shared, name, value)? { return Ok(()); }
+    match name {
+        "mid" => {
+            if !s.media.mid.is_empty() { return Err(SdpError::Duplicate); }
+            if !token(value) { return Err(SdpError::Mid); }
+            s.media.mid = copy(value)?;
+        }
+        "rtcp-mux" => s.mux = true,
+        "rtcp-rsize" => s.media.reduced_size = true,
+        "bundle-only" => s.bundle_only = true,
+        "candidate" => if let Some(c) = candidate(value)? { push(&mut s.candidates, c)?; },
+        "extmap" => push(&mut s.media.extensions, extension(value)?)?,
+        "rtpmap" | "fmtp" | "rtcp-fb" => {
+            let (id, rest) = value.split_once(' ').ok_or(SdpError::Payload)?;
+            if id == "*" && name == "rtcp-fb" {
+                for e in s.media.encodings.iter_mut() { feedback(&mut e.feedback, rest); }
+                return Ok(());
+            }
+            let payload_type = payload(id).ok_or(SdpError::Payload)?;
+            for e in s.media.encodings.iter_mut() {
+                if e.payload_type != payload_type { continue; }
+                match name {
+                    "rtpmap" => rtpmap(e, rest)?,
+                    "fmtp" => {
+                        if !e.parameters.is_empty() { return Err(SdpError::Duplicate); }
+                        e.parameters = copy(rest.trim_ascii())?;
+                        if e.parameters.is_empty() { return Err(SdpError::Payload); }
+                    }
+                    _ => feedback(&mut e.feedback, rest),
+                }
+            }
+            // One the m= line does not list is no part of the offer.
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The payload type that a retransmission format repairs (RFC 4588 section 8.1).
+pub fn associated(parameters: &str) -> Option<u8> {
+    for item in parameters.split(';') {
+        if let Some((key, value)) = item.split_once('=') {
+            if key.trim_ascii().eq_ignore_ascii_case("apt") { return payload(value.trim_ascii()); }
+        }
+    }
+    None
+}
+
+// RFC 3551 gives these a meaning without an rtpmap.
+fn static_encoding(e: &mut Encoding) -> Result<(), SdpError> {
+    if !e.name.is_empty() { return Ok(()); }
+    e.name = copy(match e.payload_type { 0 => "PCMU", 8 => "PCMA", 9 => "G722", _ => return Err(SdpError::Payload) })?;
+    e.clock_rate = 8000;
+    Ok(())
+}
+
+fn same_encoding(a: &Encoding, b: &Encoding) -> bool {
+    a.name.as_str().eq_ignore_ascii_case(b.name.as_str()) && a.clock_rate == b.clock_rate
+        && a.channels.unwrap_or(1) == b.channels.unwrap_or(1)
+}
+
+fn check_media(m: &Media) -> Result<(), SdpError> {
+    if m.rejected {
+        if !m.mid.is_empty() && !token(&m.mid) { return Err(SdpError::Mid); }
+        if !m.encodings.is_empty() || !m.extensions.is_empty() || m.reduced_size || m.direction != Direction::Inactive {
+            return Err(SdpError::Media);
+        }
+        return Ok(());
+    }
+    if !token(&m.mid) { return Err(SdpError::Mid); }
+    if m.encodings.is_empty() { return Err(SdpError::Payload); }
+    if m.encodings.len() > MAX_LIST || m.extensions.len() > MAX_LIST { return Err(SdpError::Limit); }
+    let mut seen = [false; 256];
+    for e in &m.encodings {
+        if e.payload_type > 127 || (e.payload_type >= 64 && e.payload_type <= 95) || !token(&e.name)
+            || e.clock_rate == 0 || e.channels == Some(0) || !printable(&e.parameters)
+            || e.parameters.as_str().trim_ascii().len() != e.parameters.len() {
+            return Err(SdpError::Payload);
+        }
+        if seen[e.payload_type as usize] { return Err(SdpError::Duplicate); }
+        seen[e.payload_type as usize] = true;
+    }
+    for e in &m.encodings {
+        if !e.name.as_str().eq_ignore_ascii_case("rtx") { continue; }
+        let apt = associated(&e.parameters).ok_or(SdpError::Payload)?;
+        let mut found = false;
+        for other in &m.encodings {
+            if other.payload_type == apt {
+                found = !other.name.as_str().eq_ignore_ascii_case("rtx") && other.clock_rate == e.clock_rate;
+            }
+        }
+        if !found { return Err(SdpError::Payload); }
+    }
+    let mut used = [false; 256];
+    for x in &m.extensions {
+        // RFC 8285 section 4.2 reserves 15.
+        if x.id == 0 || x.id == 15 || x.uri.is_empty() { return Err(SdpError::Extension); }
+        for &b in x.uri.as_bytes() {
+            if b <= 32 || b >= 127 { return Err(SdpError::Extension); }
+        }
+        if used[x.id as usize] { return Err(SdpError::Duplicate); }
+        used[x.id as usize] = true;
+    }
+    Ok(())
+}
+
+// Sections of a bundle share one RTP session, so an ID means the same in each (RFC 8843
+// sections 9.1 and 9.2).
+fn check_bundle(media: &[Media]) -> Result<(), SdpError> {
+    let mut formats: [Option<&Encoding>; 256] = [None; 256];
+    let mut uris: [Option<&HeaderExtension>; 256] = [None; 256];
+    for (i, m) in media.iter().enumerate() {
+        if !m.mid.is_empty() {
+            for (j, other) in media.iter().enumerate() {
+                if j < i && other.mid == m.mid { return Err(SdpError::Duplicate); }
+            }
+        }
+        for e in &m.encodings {
+            if let Some(other) = formats[e.payload_type as usize] {
+                if !same_encoding(e, other) || e.parameters != other.parameters { return Err(SdpError::Payload); }
+            }
+            formats[e.payload_type as usize] = Some(e);
+        }
+        for x in &m.extensions {
+            if let Some(other) = uris[x.id as usize] {
+                if x.uri != other.uri { return Err(SdpError::Extension); }
+            }
+            uris[x.id as usize] = Some(x);
+        }
+    }
+    Ok(())
+}
+
+/// What every description obeys, whichever side made it.
+pub fn validate(d: &Description, answer: bool) -> Result<(), SdpError> {
+    if d.media.len() > MAX_LIST || d.candidates.len() > MAX_LIST || d.ice_options.len() > MAX_LIST {
+        return Err(SdpError::Limit);
+    }
+    // RFC 8839 section 5.4.
+    if !ice_chars(&d.username_fragment, 4, 256) || !ice_chars(&d.password, 22, 256) { return Err(SdpError::Ice); }
+    for word in &d.ice_options {
+        if !token(word) { return Err(SdpError::Ice); }
+    }
+    if answer && d.setup == Setup::ActPass { return Err(SdpError::Setup); }
+    for c in &d.candidates {
+        if !usable(c.address) || c.priority == 0 || c.priority > 0x7fff_ffff { return Err(SdpError::Candidate); }
+    }
+    let mut active = false;
+    for m in &d.media {
+        check_media(m)?;
+        active = active || !m.rejected;
+    }
+    if !active { return Err(SdpError::Media); }
+    check_bundle(&d.media)
+}
+
+fn origin(value: &str) -> Result<(u64, u64), SdpError> {
+    let mut words = value.split(' ');
+    let user = words.next().ok_or(SdpError::Origin)?;
+    let id = decimal(words.next().ok_or(SdpError::Origin)?).ok_or(SdpError::Origin)?;
+    let version = decimal(words.next().ok_or(SdpError::Origin)?).ok_or(SdpError::Origin)?;
+    let network = words.next();
+    let family = words.next();
+    let address = words.next().ok_or(SdpError::Origin)?;
+    if user.is_empty() || network != Some("IN") || (family != Some("IP4") && family != Some("IP6"))
+        || address.is_empty() || words.next().is_some() {
+        return Err(SdpError::Origin);
+    }
+    Ok((id, version))
+}
+
+// The section whose transport every other one uses: the first that the group names (RFC 8843
+// section 7.2). Without a group there can only be one.
+fn bundle(group: &Option<String>, sections: &[Section]) -> Result<usize, SdpError> {
+    let mut active = 0usize;
+    let mut tagged = None;
+    for (i, s) in sections.iter().enumerate() {
+        if s.media.rejected { continue; }
+        active = active.saturating_add(1);
+        if tagged.is_none() { tagged = Some(i); }
+        if !s.mux { return Err(SdpError::Mux); }
+    }
+    if let Some(group) = group.as_ref() {
+        let mut named = 0usize;
+        for mid in group.as_str().split_ascii_whitespace() {
+            // More names than sections repeats one or names a stranger.
+            if named >= active { return Err(SdpError::Bundle); }
+            let mut found = None;
+            for (i, s) in sections.iter().enumerate() {
+                if s.media.mid.as_str() == mid && !s.media.rejected { found = Some(i); }
+            }
+            let found = found.ok_or(SdpError::Bundle)?;
+            if named == 0 { tagged = Some(found); }
+            named = named.saturating_add(1);
+        }
+        for s in sections {
+            if !s.media.rejected && !group.as_str().split_ascii_whitespace().any(|mid| mid == s.media.mid.as_str()) {
+                return Err(SdpError::Bundle);
+            }
+        }
+        if named != active { return Err(SdpError::Bundle); }
+    } else if active > 1 { return Err(SdpError::Bundle); }
+    tagged.ok_or(SdpError::Media)
+}
+
+fn split(line: &str) -> Result<(&str, &str), SdpError> {
+    if !printable(line) { return Err(SdpError::Syntax); }
+    line.split_once('=').ok_or(SdpError::Syntax)
+}
+
+fn field<'a>(line: Option<&'a str>, key: &str) -> Result<&'a str, SdpError> {
+    let (name, value) = split(line.ok_or(SdpError::Syntax)?)?;
+    if name == key { Ok(value) } else { Err(SdpError::Syntax) }
+}
+
+/// Read an offer, or an answer, whole.
+pub fn parse_sdp(text: &str, answer: bool) -> Result<Description, SdpError> {
+    if text.len() > MAX_BYTES { return Err(SdpError::Limit); }
+    let mut session = shared();
+    let mut lite = false;
+    let mut group = None;
+    let mut sections: Vec<Section> = Vec::new();
+    let mut timed = false;
+    let mut lines = text.lines();
+    // RFC 8866 section 5 fixes the order of the first three.
+    if lines.next() != Some("v=0") { return Err(SdpError::Syntax); }
+    let ids = origin(field(lines.next(), "o")?)?;
+    field(lines.next(), "s")?;
+    for line in lines {
+        let (key, value) = split(line)?;
+        match key {
+            "m" => {
+                if !timed { return Err(SdpError::Syntax); }
+                push(&mut sections, section(value)?)?;
+            }
+            "a" => {
+                let (name, value) = value.split_once(':').unwrap_or((value, ""));
+                if let Some(s) = sections.last_mut() {
+                    attribute(s, name, value)?;
+                } else if !share(&mut session, name, value)? {
+                    match name {
+                        "ice-lite" => lite = true,
+                        "group" => if let Some(("BUNDLE", mids)) = value.split_once(' ') {
+                            if group.is_some() { return Err(SdpError::Duplicate); }
+                            group = Some(copy(mids)?);
+                        },
+                        // RFC 8285 allows this for every section at once, which nobody sends.
+                        "extmap" => return Err(SdpError::Extension),
+                        _ => {}
+                    }
+                }
+            }
+            "t" => { if !sections.is_empty() { return Err(SdpError::Syntax); } timed = true; }
+            "u" | "e" | "p" | "r" | "z" => if !sections.is_empty() { return Err(SdpError::Syntax); },
+            "i" | "c" | "b" | "k" => {}
+            _ => return Err(SdpError::Syntax),
+        }
+    }
+    for s in sections.iter_mut() {
+        // RFC 8843 section 6: a bundle-only section has port zero and is wanted.
+        s.media.rejected = s.zero && !s.bundle_only;
+        if s.media.rejected {
+            s.media.encodings = Vec::new();
+            s.media.extensions = Vec::new();
+            s.media.reduced_size = false;
+            s.media.direction = Direction::Inactive;
+        } else {
+            s.media.direction = s.shared.direction.or(session.direction).unwrap_or(Direction::SendRecv);
+            for e in s.media.encodings.iter_mut() { static_encoding(e)?; }
+        }
+    }
+    let tagged = bundle(&group, &sections)?;
+    let mut candidates = Vec::new();
+    if let Some(s) = sections.get_mut(tagged) {
+        candidates = std::mem::take(&mut s.candidates);
+        let own = &mut s.shared;
+        if own.fragment.is_some() { session.fragment = own.fragment.take(); }
+        if own.password.is_some() { session.password = own.password.take(); }
+        if own.options.is_some() { session.options = own.options.take(); }
+        session.fingerprint = own.fingerprint.or(session.fingerprint);
+        session.setup = own.setup.or(session.setup);
+        session.complete = session.complete || own.complete;
+    }
+    let mut media = Vec::new();
+    for s in sections { push(&mut media, s.media)?; }
+    let d = Description {
+        id: ids.0, version: ids.1, ice_lite: lite, ice_options: session.options.unwrap_or(Vec::new()),
+        username_fragment: session.fragment.ok_or(SdpError::Ice)?, password: session.password.ok_or(SdpError::Ice)?,
+        fingerprint: session.fingerprint.ok_or(SdpError::Fingerprint)?, setup: session.setup.ok_or(SdpError::Setup)?,
+        candidates, end_of_candidates: session.complete, media,
+    };
+    validate(&d, answer)?;
+    Ok(d)
+}
+
+fn number(out: &mut String, value: u64) -> Result<(), SdpError> {
+    let mut digits = [b'0'; 20];
+    let mut rest = value;
+    let mut first = 19usize;
+    for (i, digit) in digits.iter_mut().enumerate().rev() {
+        *digit = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if *digit != b'0' { first = i; }
+    }
+    for (i, &digit) in digits.iter().enumerate() {
+        if i >= first { out.try_push(char::from(digit)).map_err(|_| SdpError::Allocation)?; }
+    }
+    Ok(())
+}
+
+const HEX: [u8; 16] = *b"0123456789ABCDEF";
+
+fn hex(out: &mut String, byte: u8) -> Result<(), SdpError> {
+    out.try_push(char::from(HEX[(byte >> 4) as usize])).map_err(|_| SdpError::Allocation)?;
+    out.try_push(char::from(HEX[(byte & 15) as usize])).map_err(|_| SdpError::Allocation)?;
+    Ok(())
+}
+
+// The whole of an IPv6 literal, uncompressed. It names the same address.
+fn write_address(out: &mut String, address: Address) -> Result<(), SdpError> {
+    let at = match address {
+        Address::V4(ip, port) => {
+            for (i, &b) in ip.iter().enumerate() {
+                if i != 0 { add(out, ".")?; }
+                number(out, b as u64)?;
+            }
+            port
+        }
+        Address::V6(ip, port) => {
+            for (i, &b) in ip.iter().enumerate() {
+                if i != 0 && i % 2 == 0 { add(out, ":")?; }
+                hex(out, b)?;
+            }
+            port
+        }
+    };
+    add(out, " ")?;
+    number(out, at as u64)
+}
+
+fn line(out: &mut String, name: &str, value: &str) -> Result<(), SdpError> {
+    add(out, name)?;
+    add(out, value)?;
+    add(out, "\r\n")
+}
+
+fn write_encoding(out: &mut String, e: &Encoding) -> Result<(), SdpError> {
+    let id = e.payload_type as u64;
+    add(out, "a=rtpmap:")?;
+    number(out, id)?;
+    add(out, " ")?;
+    add(out, &e.name)?;
+    add(out, "/")?;
+    number(out, e.clock_rate as u64)?;
+    if let Some(n) = e.channels {
+        add(out, "/")?;
+        number(out, n as u64)?;
+    }
+    add(out, "\r\n")?;
+    let f = e.feedback;
+    for (wanted, kind) in [(f.transport_cc, "transport-cc"), (f.fir, "ccm fir"), (f.nack, "nack"), (f.pli, "nack pli")] {
+        if !wanted { continue; }
+        add(out, "a=rtcp-fb:")?;
+        number(out, id)?;
+        line(out, " ", kind)?;
+    }
+    if !e.parameters.is_empty() {
+        add(out, "a=fmtp:")?;
+        number(out, id)?;
+        line(out, " ", &e.parameters)?;
+    }
+    Ok(())
+}
+
+fn write_media(out: &mut String, d: &Description, m: &Media, tagged: bool) -> Result<(), SdpError> {
+    add(out, match m.kind { MediaKind::Audio => "m=audio ", MediaKind::Video => "m=video " })?;
+    if m.rejected {
+        add(out, "0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\n")?;
+        if !m.mid.is_empty() { line(out, "a=mid:", &m.mid)?; }
+        return add(out, "a=inactive\r\n");
+    }
+    add(out, "9 UDP/TLS/RTP/SAVPF")?;
+    for e in &m.encodings {
+        add(out, " ")?;
+        number(out, e.payload_type as u64)?;
+    }
+    add(out, "\r\nc=IN IP4 0.0.0.0\r\n")?;
+    line(out, "a=mid:", &m.mid)?;
+    line(out, "a=ice-ufrag:", &d.username_fragment)?;
+    line(out, "a=ice-pwd:", &d.password)?;
+    if !d.ice_options.is_empty() {
+        add(out, "a=ice-options:")?;
+        for (i, word) in d.ice_options.iter().enumerate() {
+            if i != 0 { add(out, " ")?; }
+            add(out, word)?;
+        }
+        add(out, "\r\n")?;
+    }
+    add(out, "a=fingerprint:sha-256 ")?;
+    for (i, &b) in d.fingerprint.iter().enumerate() {
+        if i != 0 { add(out, ":")?; }
+        hex(out, b)?;
+    }
+    line(out, "\r\na=setup:", match d.setup { Setup::ActPass => "actpass", Setup::Active => "active", Setup::Passive => "passive" })?;
+    if tagged {
+        for (i, c) in d.candidates.iter().enumerate() {
+            add(out, "a=candidate:")?;
+            number(out, i as u64)?;
+            add(out, " 1 udp ")?;
+            number(out, c.priority as u64)?;
+            add(out, " ")?;
+            write_address(out, c.address)?;
+            add(out, " typ host\r\n")?;
+        }
+        if d.end_of_candidates { add(out, "a=end-of-candidates\r\n")?; }
+    }
+    line(out, "a=", direction_text(m.direction))?;
+    add(out, "a=rtcp-mux\r\n")?;
+    if m.reduced_size { add(out, "a=rtcp-rsize\r\n")?; }
+    for x in &m.extensions {
+        add(out, "a=extmap:")?;
+        number(out, x.id as u64)?;
+        if let Some(way) = x.direction {
+            add(out, "/")?;
+            add(out, direction_text(way))?;
+        }
+        line(out, " ", &x.uri)?;
+    }
+    for e in &m.encodings { write_encoding(out, e)?; }
+    Ok(())
+}
+
+/// Write an offer, or an answer, that `parse_sdp` reads back unchanged.
+pub fn write_sdp(description: Description, answer: bool) -> Result<String, SdpError> {
+    let d = &description;
+    validate(d, answer)?;
+    let mut out = String::new();
+    add(&mut out, "v=0\r\no=- ")?;
+    number(&mut out, d.id)?;
+    add(&mut out, " ")?;
+    number(&mut out, d.version)?;
+    add(&mut out, " IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE")?;
+    for m in &d.media {
+        if !m.rejected {
+            add(&mut out, " ")?;
+            add(&mut out, &m.mid)?;
+        }
+    }
+    add(&mut out, "\r\n")?;
+    if d.ice_lite { add(&mut out, "a=ice-lite\r\n")?; }
+    let mut first = true;
+    for m in &d.media {
+        write_media(&mut out, d, m, first && !m.rejected)?;
+        first = first && m.rejected;
+    }
+    if out.len() > MAX_BYTES { return Err(SdpError::Limit); }
+    Ok(out)
+}
+
+fn sends(way: Direction) -> bool { way == Direction::SendRecv || way == Direction::SendOnly }
+
+fn receives(way: Direction) -> bool { way == Direction::SendRecv || way == Direction::RecvOnly }
+
+fn fits(offer: Direction, answer: Direction) -> bool {
+    (receives(offer) || !sends(answer)) && (sends(offer) || !receives(answer))
+}
+
+/// Whether an answer takes only what its offer gave (RFC 3264 section 6, RFC 8843 section 7.3).
+pub fn check_answer(offer: Description, answer: Description) -> Result<(), SdpError> {
+    validate(&offer, false)?;
+    validate(&answer, true)?;
+    if offer.media.len() != answer.media.len() || offer.setup == answer.setup || (offer.ice_lite && answer.ice_lite) {
+        return Err(SdpError::Answer);
+    }
+    for (a, b) in offer.media.iter().zip(answer.media.iter()) {
+        if a.kind != b.kind || (a.rejected && !b.rejected) || (a.mid != b.mid && !(b.rejected && b.mid.is_empty())) {
+            return Err(SdpError::Answer);
+        }
+        if !fits(a.direction, b.direction) || (b.reduced_size && !a.reduced_size) {
+            return Err(SdpError::Answer);
+        }
+        for e in &b.encodings {
+            let mut found = false;
+            for o in &a.encodings {
+                if o.payload_type == e.payload_type {
+                    let (x, y) = (o.feedback, e.feedback);
+                    let rtx = e.name.as_str().eq_ignore_ascii_case("rtx");
+                    found = same_encoding(o, e) && (!rtx || associated(&o.parameters) == associated(&e.parameters))
+                        && (x.nack || !y.nack) && (x.pli || !y.pli) && (x.fir || !y.fir)
+                        && (x.transport_cc || !y.transport_cc);
+                }
+            }
+            if !found { return Err(SdpError::Answer); }
+        }
+        for x in &b.extensions {
+            let mut found = false;
+            for o in &a.extensions {
+                if o.id == x.id && o.uri == x.uri {
+                    found = fits(o.direction.unwrap_or(a.direction), x.direction.unwrap_or(b.direction));
+                }
+            }
+            if !found { return Err(SdpError::Answer); }
+        }
+    }
+    Ok(())
+}

@@ -573,8 +573,11 @@ name = "kodecs-webrtc"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hmac",
  "klaw",
  "proptest",
+ "sha1",
+ "swole",
 ]
 
 [[package]]

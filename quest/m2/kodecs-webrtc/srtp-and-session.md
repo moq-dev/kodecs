@@ -59,10 +59,6 @@ after `kodecs-webrtc` publishes).
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, and loopback interop tests.
 
-## Required
-
-- [stun-ice-and-sdp](/quest/m2/kodecs-webrtc/stun-ice-and-sdp.md) - supplies proven STUN, ICE, and WHIP/WHEP SDP cores on top of `kodecs-webrtc`
-
 ## Related
 
 - [kodecs-webrtc](/quest/m2/kodecs-webrtc/README.md)

@@ -2,7 +2,7 @@
 
 mod support;
 use std::path::Path;
-use support::{webrtc_codec, webrtc_rtcp, webrtc_rtp};
+use support::{webrtc_codec, webrtc_rtcp, webrtc_rtp, webrtc_sdp, webrtc_stun};
 
 #[test]
 fn seeds() {
@@ -17,6 +17,12 @@ fn seeds() {
 	assert!(webrtc_codec(&[3, 2, 0x10, 1, 2, 0, 2]));
 	assert!(webrtc_codec(&[4, 2, 0x08, 1, 2, 0x04, 2]));
 	assert!(webrtc_codec(&[5, 3, 0x50, 0x30, 1, 2, 0x90, 2]));
+	assert!(webrtc_stun(&[
+		0, 1, 0, 4, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0x25, 0, 0
+	]));
+	assert!(!webrtc_stun(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]));
+	assert!(webrtc_sdp(include_bytes!("data/offers/firefox-162-whip.sdp")));
+	assert!(!webrtc_sdp(b"v=0"));
 	// A start without its end.
 	assert!(!webrtc_codec(&[0, 3, 124, 133, 129]));
 }
@@ -33,6 +39,8 @@ fn regressions() {
 			"webrtc_rtp" => webrtc_rtp,
 			"webrtc_rtcp" => webrtc_rtcp,
 			"webrtc_codec" => webrtc_codec,
+			"webrtc_stun" => webrtc_stun,
+			"webrtc_sdp" => webrtc_sdp,
 			name => panic!("unknown target {name}"),
 		};
 		for file in dir.path().read_dir().unwrap() {

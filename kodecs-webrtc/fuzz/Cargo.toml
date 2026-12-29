@@ -32,4 +32,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "webrtc_stun"
+path = "fuzz_targets/webrtc_stun.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_sdp"
+path = "fuzz_targets/webrtc_sdp.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

@@ -1,7 +1,20 @@
+-- Packets are parsed and written without allocating. Descriptions and session tables report a
+-- failed allocation, and what the media path asks of them never makes one.
 mod Allows {𝓁} where
 from Prim.Native.String use String
-from RattleDescriptions.Mode {𝓁} use Allowance, no_more
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
 from std.List use List, [], ◌∷◌
 
 abbrev pub allowances : List (String × Allowance)
-allowances = [ ("", no_more) ]
+allowances = [
+  ("", no_more),
+  ("sdp", fallible_allocations),
+  ("ice::Agent::impl-Drop", fallible_allocations),
+  ("ice::impl-Agent::add_local", fallible_allocations),
+  ("ice::impl-Agent::add_remote", fallible_allocations),
+  ("ice::impl-Agent::pair", fallible_allocations),
+  ("ice::impl-Agent::evict", fallible_allocations),
+  ("ice::impl-Agent::request", fallible_allocations),
+  ("mux::Mux::impl-Drop", fallible_allocations),
+  ("mux::impl-Mux::insert", fallible_allocations),
+]

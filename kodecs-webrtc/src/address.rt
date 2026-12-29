@@ -1,0 +1,93 @@
+//! Transport addresses, and the literals an SDP candidate line carries.
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Address { V4([u8; 4], u16), V6([u8; 16], u16) }
+
+/// One local base and one remote address: what a check travels between.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Path { pub local: Address, pub remote: Address }
+
+/// Only an address that a datagram can come from. Link-local IPv6 needs a scope that neither
+/// SDP nor STUN carries, and a mapped IPv4 address would name one host twice.
+pub fn usable(address: Address) -> bool {
+    match address {
+        Address::V4(ip, port) => port != 0 && ip[0] != 0 && ip[0] < 224,
+        Address::V6(ip, port) => {
+            let value = u128::from_be_bytes(ip);
+            port != 0 && value != 0 && ip[0] != 255 && !(ip[0] == 0xfe && ip[1] & 0xc0 == 0x80)
+                && value >> 32 != 0xffff
+        }
+    }
+}
+
+pub fn routable(path: Path) -> bool {
+    let same = match (path.local, path.remote) {
+        (Address::V4(_, _), Address::V4(_, _)) => true,
+        (Address::V6(_, _), Address::V6(_, _)) => true,
+        _ => false,
+    };
+    same && usable(path.local) && usable(path.remote)
+}
+
+fn octet(text: &str) -> Option<u8> {
+    if text.len() == 0 || text.len() > 3 || (text.len() > 1 && text.starts_with('0')) { return None; }
+    let mut value = 0u32;
+    for &b in text.as_bytes() {
+        if !b.is_ascii_digit() { return None; }
+        value = value.wrapping_mul(10).wrapping_add((b - b'0') as u32);
+    }
+    if value > 255 { None } else { Some(value as u8) }
+}
+
+fn ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut parts = text.split('.');
+    let ip = [octet(parts.next()?)?, octet(parts.next()?)?, octet(parts.next()?)?, octet(parts.next()?)?];
+    if parts.next().is_some() { return None; }
+    Some(ip)
+}
+
+fn group(text: &str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 4 { return None; }
+    let mut value = 0u16;
+    for ch in text.chars() { value = (value << 4) | (ch.to_digit(16)? as u16); }
+    Some(value)
+}
+
+// Shift the groups of one side of `::` into the low end of a 128-bit value.
+fn groups(text: &str, tail: bool) -> Option<(u128, u32)> {
+    if text.is_empty() { return Some((0, 0)); }
+    let mut value = 0u128;
+    let mut count = 0u32;
+    let mut dotted = false;
+    for part in text.split(':') {
+        // Only the last 32 bits may be dotted.
+        if dotted || count >= 8 { return None; }
+        if part.contains('.') {
+            if !tail { return None; }
+            value = (value << 32) | u32::from_be_bytes(ipv4(part)?) as u128;
+            count += 2;
+            dotted = true;
+        } else {
+            value = (value << 16) | group(part)? as u128;
+            count += 1;
+        }
+    }
+    if count > 8 { None } else { Some((value, count)) }
+}
+
+fn ipv6(text: &str) -> Option<[u8; 16]> {
+    if let Some((left, right)) = text.split_once("::") {
+        let (high, a) = groups(left, false)?;
+        let (low, b) = groups(right, true)?;
+        if a > 7 || b > 7 || a + b > 7 { return None; }
+        if a == 0 { return Some(low.to_be_bytes()); }
+        return Some(((high << (128 - 16 * a)) | low).to_be_bytes());
+    }
+    let (value, count) = groups(text, true)?;
+    if count == 8 { Some(value.to_be_bytes()) } else { None }
+}
+
+pub fn parse_address(text: &str, port: u16) -> Option<Address> {
+    if text.contains(':') { return Some(Address::V6(ipv6(text)?, port)); }
+    Some(Address::V4(ipv4(text)?, port))
+}

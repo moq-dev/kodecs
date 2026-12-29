@@ -14,6 +14,13 @@ impl std::fmt::Display for Error {
 			Self::Limit => "packet or frame exceeds its budget",
 			Self::Exhausted => "stream index exhausted",
 			Self::Allocation => "allocation failed",
+			Self::Stun => "invalid or unexpected STUN message",
+			Self::Fingerprint => "STUN fingerprint mismatch",
+			Self::Integrity => "STUN message integrity missing or wrong",
+			Self::Credentials => "invalid or unknown ICE credentials",
+			Self::Candidate => "unusable or unknown transport address",
+			Self::Transaction => "answer to no outstanding check",
+			Self::Session => "ICE session ended or unknown",
 		})
 	}
 }
