@@ -18,7 +18,7 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -128,6 +128,9 @@ struct Socket {
 	/// The one data datagram, counted from zero, it drops on receipt.
 	drop_data: Option<usize>,
 	dropped: bool,
+	/// Datagrams sent so far, the last of them, and when it left.
+	sent: usize,
+	last_sent: Option<(Instant, Bytes)>,
 }
 
 impl Socket {
@@ -140,6 +143,8 @@ impl Socket {
 			data: 0,
 			drop_data: None,
 			dropped: false,
+			sent: 0,
+			last_sent: None,
 		}
 	}
 
@@ -164,6 +169,8 @@ impl Socket {
 	fn send(&mut self, datagram: &[u8], to: SocketAddr) {
 		if !self.rng.random_bool(self.loss) {
 			self.udp.send_to(datagram, to).unwrap();
+			self.sent += 1;
+			self.last_sent = Some((self.now(), Bytes::copy_from_slice(datagram)));
 		}
 	}
 
@@ -224,6 +231,8 @@ fn concat(messages: &[Bytes]) -> Vec<u8> {
 
 /// A child process, killed if the test ends before it does.
 struct Peer {
+	/// Its program and arguments, for [`Peer::fail`].
+	command: String,
 	child: Child,
 	stdin: Option<ChildStdin>,
 	/// Writes to stdin without blocking the test on the pipe, handing it back once done.
@@ -265,6 +274,7 @@ impl Peer {
 			}
 		});
 		Self {
+			command: format!("{program} {args:?}"),
 			stdin: child.stdin.take(),
 			feeder: None,
 			child,
@@ -316,17 +326,70 @@ impl Peer {
 		}
 	}
 
-	/// Its exit, stdout, and stderr, within [`TIMEOUT`].
-	fn wait(mut self) -> Output {
-		self.close_stdin();
-		let start = std::time::Instant::now();
-		let status = loop {
-			if let Some(status) = self.child.try_wait().unwrap() {
-				break status;
+	/// Wait until `srt-live-transmit`, reading stdin and calling us, polls its SRT socket.
+	///
+	/// It registers the socket with its epoll only after `srt_connect` returns, and libsrt raises no
+	/// event for a socket that failed before then (`CUDT::addEPoll` in 1.5.7), so a refusal that
+	/// beats the registration leaves it polling forever. It reads stdin only after registering, so
+	/// it has once it takes more than the pipe holds.
+	fn wait_polling(&mut self, case: &str) {
+		// A pipe holds 16 pages, of 64 KiB at the largest.
+		const PIPE: usize = 16 * 64 * 1024;
+		let mut stdin = self.stdin.take().unwrap();
+		let (done, written) = mpsc::channel();
+		std::thread::spawn(move || {
+			let result = stdin.write_all(&vec![0; PIPE + 1]).map(|()| stdin);
+			let _ = done.send(result);
+		});
+		match written.recv_timeout(TIMEOUT) {
+			Ok(Ok(stdin)) => self.stdin = Some(stdin),
+			Ok(Err(error)) => {
+				// It is exiting; what it says of why comes first.
+				self.exited(case);
+				self.log.extend(self.stderr.iter());
+				self.fail(case, &format!("closed its stdin: {error}"))
 			}
-			assert!(start.elapsed() < TIMEOUT, "the peer ran past {TIMEOUT:?}");
-			std::thread::sleep(Duration::from_millis(20));
+			Err(_) => self.fail(case, &format!("read too little of its stdin in {TIMEOUT:?}")),
+		}
+	}
+
+	/// Panic with `problem` and all there is to know of the peer.
+	fn fail(&mut self, case: &str, problem: &str) -> ! {
+		let status = match self.child.try_wait() {
+			Ok(Some(status)) => status.to_string(),
+			Ok(None) => "still running".to_string(),
+			Err(error) => format!("unknown: {error}"),
 		};
+		let log = self.log().join("\n");
+		// A copy, as panicking with the lock would poison it for the reader.
+		let stdout = self.stdout.lock().unwrap().clone();
+		// Media can be megabytes of binary.
+		let head = String::from_utf8_lossy(&stdout[..stdout.len().min(1024)]);
+		panic!(
+			"{case}: the peer {problem}\ncommand: {}\nstatus: {status}\nstderr:\n{log}\nstdout, {} bytes: {head:?}",
+			self.command,
+			stdout.len(),
+		);
+	}
+
+	/// Its exit status, within [`TIMEOUT`], or a failure that names `case`.
+	fn exited(&mut self, case: &str) -> ExitStatus {
+		let start = std::time::Instant::now();
+		loop {
+			if let Some(status) = self.child.try_wait().unwrap() {
+				return status;
+			}
+			if start.elapsed() >= TIMEOUT {
+				self.fail(case, &format!("ran past {TIMEOUT:?}"));
+			}
+			std::thread::sleep(Duration::from_millis(20));
+		}
+	}
+
+	/// Its exit, stdout, and stderr, within [`TIMEOUT`], or a failure that names `case`.
+	fn wait(mut self, case: &str) -> Output {
+		self.close_stdin();
+		let status = self.exited(case);
 		self.reader.take().unwrap().join().unwrap();
 		self.log.extend(self.stderr.iter());
 		Output {
@@ -564,7 +627,7 @@ fn receive_all(
 	assert!(socket.dropped, "the peer sent too little for the drop");
 	let prefix = received.get(..expected.len()).unwrap_or(&received);
 	assert_same(prefix, expected, case);
-	peer.wait();
+	peer.wait(case);
 }
 
 /// Receive until the peer ends its stream.
@@ -599,7 +662,8 @@ fn a_dialed_connection_sends_to_libsrt() {
 		let remote = SocketAddr::new(family.loopback(), port);
 		let mut connection = dial(&socket, remote, cipher.encryption(PASSPHRASE, MediaDirection::Send));
 		send_all(&mut socket, &mut connection, None, &messages, LINGER);
-		assert_same(&peer.wait().stdout, &expected, &format!("{family:?} {cipher:?}"));
+		let case = format!("{family:?} {cipher:?}");
+		assert_same(&peer.wait(&case).stdout, &expected, &case);
 	}
 }
 
@@ -646,7 +710,7 @@ fn an_accepted_connection_sends_to_libsrt() {
 		let (accepted, mut connection) =
 			accept(&mut socket, cipher, MediaDirection::Send).unwrap_or_else(|reason| panic!("{case}: {reason}"));
 		send_all(&mut socket, &mut connection, Some(accepted), &messages, LINGER);
-		assert_same(&peer.wait().stdout, &expected, &case);
+		assert_same(&peer.wait(&case).stdout, &expected, &case);
 	}
 }
 
@@ -690,7 +754,8 @@ fn libsrt_plays_the_tail_on_immediate_close() {
 		let remote = SocketAddr::new(Family::V4.loopback(), port);
 		let mut connection = dial(&socket, remote, cipher.encryption(PASSPHRASE, MediaDirection::Send));
 		send_all(&mut socket, &mut connection, None, &messages, Duration::ZERO);
-		assert_same(&peer.wait().stdout, &expected, &format!("dialed {cipher:?}"));
+		let case = format!("dialed {cipher:?}");
+		assert_same(&peer.wait(&case).stdout, &expected, &case);
 
 		let mut socket = Socket::bind(Family::V4, 0.0, 0);
 		let peer = Peer::live_transmit(
@@ -703,7 +768,8 @@ fn libsrt_plays_the_tail_on_immediate_close() {
 		);
 		let (accepted, mut connection) = accept(&mut socket, cipher, MediaDirection::Send).unwrap();
 		send_all(&mut socket, &mut connection, Some(accepted), &messages, Duration::ZERO);
-		assert_same(&peer.wait().stdout, &expected, &format!("accepted {cipher:?}"));
+		let case = format!("accepted {cipher:?}");
+		assert_same(&peer.wait(&case).stdout, &expected, &case);
 	}
 }
 
@@ -733,10 +799,11 @@ fn a_libsrt_caller_reports_a_listener_refusal() {
 		"srt://127.0.0.1:{}?mode=caller&streamid=#!::r=other,m=publish",
 		socket.port()
 	);
-	let peer = Peer::spawn("srt-live-transmit", &["-a:no", "file://con", &url]);
+	let mut peer = Peer::spawn("srt-live-transmit", &["-a:no", "file://con", &url]);
+	peer.wait_polling("refused");
 	let refused = accept(&mut socket, Cipher::Clear, MediaDirection::Receive);
 	assert_eq!(refused.err(), Some(ServerRejectReason::Forbidden.into()));
-	let stderr = String::from_utf8_lossy(&peer.wait().stderr).into_owned();
+	let stderr = String::from_utf8_lossy(&peer.wait("refused").stderr).into_owned();
 	assert!(stderr.contains("PREDEFINED:403"), "no refusal reported: {stderr}");
 }
 
@@ -745,6 +812,8 @@ fn a_libsrt_caller_reports_a_listener_refusal() {
 #[test]
 #[ignore = "requires srt-live-transmit"]
 fn a_libsrt_caller_reports_an_accepted_connection_aborted_at_once() {
+	/// The handshake type of a refusal as `SRT_REJ_CLOSE`.
+	const CLOSE: u32 = 1007;
 	for cipher in [Cipher::Clear, Cipher::Aes(KeySize::AES128)] {
 		let mut socket = Socket::bind(Family::V4, 0.0, 0);
 		let url = format!(
@@ -752,12 +821,21 @@ fn a_libsrt_caller_reports_an_accepted_connection_aborted_at_once() {
 			socket.port(),
 			cipher.query()
 		);
-		let peer = Peer::spawn("srt-live-transmit", &["-a:no", "file://con", &url]);
+		let mut peer = Peer::spawn("srt-live-transmit", &["-a:no", "file://con", &url]);
+		peer.wait_polling(&format!("{cipher:?}"));
 		let (accepted, mut connection) = accept(&mut socket, cipher, MediaDirection::Receive).unwrap();
-		connection.abort(socket.now());
+		let before = socket.sent;
+		let aborted = socket.now();
+		connection.abort(aborted);
 		let reason = drive(&mut socket, &mut connection, Some(accepted), |_, _, _| None);
 		assert_eq!(reason, Reason::Aborted);
-		let stderr = String::from_utf8_lossy(&peer.wait().stderr).into_owned();
+		assert_eq!(socket.sent - before, 1, "{cipher:?}: only the refusal follows an abort");
+		let (at, refusal) = socket.last_sent.clone().unwrap();
+		assert_eq!(refusal[..2], [0x80, 0x00], "{cipher:?}: not a handshake: {refusal:?}");
+		// The handshake type, after a 16-byte header and five words.
+		assert_eq!(refusal[36..40], CLOSE.to_be_bytes(), "{cipher:?}: {refusal:?}");
+		let case = format!("{cipher:?}, refused {:?} after the abort", at - aborted);
+		let stderr = String::from_utf8_lossy(&peer.wait(&case).stderr).into_owned();
 		assert!(
 			stderr.contains("ERROR:CLOSE"),
 			"{cipher:?}: no refusal reported: {stderr}"
@@ -818,7 +896,7 @@ fn transport_stream(dir: &Path) -> PathBuf {
 		"mpegts",
 		out.to_str().unwrap(),
 	])
-	.wait();
+	.wait("ffmpeg");
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 	out
 }
@@ -836,7 +914,7 @@ fn frames(file: &Path) -> String {
 		"framecrc",
 		"-",
 	])
-	.wait();
+	.wait("ffmpeg");
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 	let frames = String::from_utf8(output.stdout).unwrap();
 	frames
@@ -900,7 +978,7 @@ fn ffmpeg_publishes_to_the_listener() {
 			.unwrap_or_else(|reason| panic!("{cipher:?}: {reason}"));
 		// FFmpeg remuxes, so the stream is not byte for byte the file; read until it ends.
 		let received = receive_to_end(&mut socket, &mut connection, Some(accepted));
-		let output = peer.wait();
+		let output = peer.wait(&format!("{cipher:?}"));
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 		let file = dir.join("received.ts");
 		std::fs::write(&file, &received).unwrap();
@@ -926,7 +1004,7 @@ fn caller_publishes_to_ffmpeg() {
 		let remote = SocketAddr::new(Family::V4.loopback(), port);
 		let mut connection = dial(&socket, remote, cipher.encryption(PASSPHRASE, MediaDirection::Send));
 		send_all(&mut socket, &mut connection, None, &messages, LINGER);
-		let output = peer.wait();
+		let output = peer.wait(&format!("{cipher:?}"));
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 		assert_eq!(frames(&received), frames(&source), "{cipher:?}");
 	}
@@ -947,7 +1025,7 @@ fn caller_plays_from_ffmpeg() {
 		let remote = SocketAddr::new(Family::V4.loopback(), port);
 		let mut connection = dial(&socket, remote, cipher.encryption(PASSPHRASE, MediaDirection::Receive));
 		let received = receive_to_end(&mut socket, &mut connection, None);
-		let output = peer.wait();
+		let output = peer.wait(&format!("{cipher:?}"));
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 		let file = dir.join("received.ts");
 		std::fs::write(&file, &received).unwrap();
@@ -975,7 +1053,7 @@ fn listener_serves_ffmpeg() {
 		let (accepted, mut connection) =
 			accept(&mut socket, cipher, MediaDirection::Send).unwrap_or_else(|reason| panic!("{cipher:?}: {reason}"));
 		send_all(&mut socket, &mut connection, Some(accepted), &messages, LINGER);
-		let output = peer.wait();
+		let output = peer.wait(&format!("{cipher:?}"));
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 		assert_eq!(frames(&received), frames(&source), "{cipher:?}");
 	}
