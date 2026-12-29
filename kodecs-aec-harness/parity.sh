@@ -2,10 +2,10 @@
 # Replay the Rattle cases in native Rust and in both bare wasm32 dispatch modes.
 set -euo pipefail
 
-cargo test -p kodecs-aec-harness --example parity
-cargo test --release -p kodecs-aec-harness --example parity
+cargo test --locked -p kodecs-aec-harness --example parity
+cargo test --locked --release -p kodecs-aec-harness --example parity
 for flags in '--cfg mir2rs_scalar' '-C target-feature=+simd128'; do
-	RUSTFLAGS="$flags" cargo build --release -p kodecs-aec-harness --example parity --target wasm32-unknown-unknown
+	RUSTFLAGS="$flags" cargo build --locked --release -p kodecs-aec-harness --example parity --target wasm32-unknown-unknown
 	node -e '
 		const wasm = require("node:fs").readFileSync(process.argv[1]);
 		const binary = new WebAssembly.Module(wasm);

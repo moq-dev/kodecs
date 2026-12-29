@@ -227,6 +227,7 @@
           ++ snek-tools
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.pipewire
+            pkgs.util-linux # flock for the shared Miri sysroot
             # The llvm-symbolizer sanitizer reports name their frames with.
             pkgs.llvm
           ];

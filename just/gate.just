@@ -205,6 +205,31 @@ default-crates:
 		jq -r '.workspace_default_members as $ids | .packages[] | select(.id as $id | $ids | index($id)) | .name' |
 		tr -d '\r'
 
+# Match the native Cargo units built by swole test, including its Clippy wrapper (part of
+# Cargo's unit hash). Even cargo doc runs build scripts, including the C libopus build.
+[private]
+[positional-arguments]
+test-cargo +args:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	profile=(--config 'profile.dev.debug="line-tables-only"')
+	if ! command -v cygpath > /dev/null; then
+		driver=$(rustc --print sysroot)/bin/clippy-driver
+		profile+=(--config 'profile.dev.build-override.debug=0' --config "build.rustc-workspace-wrapper=\"$driver\""
+			--config 'build.warnings="deny"')
+		case $(uname -s) in
+			Linux)
+				# Swole appends the remap to the caller's flags only for cacheable Linux builds.
+				# Encode the argument so a space in the checkout path does not split it.
+				flags=${RUSTFLAGS:-}
+				flags=${CARGO_ENCODED_RUSTFLAGS-${flags// /$'\x1f'}}
+				export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$'\x1f'}--remap-path-prefix=$PWD=\${workspace}"
+				;;
+			Darwin) profile+=(--config 'profile.dev.split-debuginfo="packed"') ;;
+		esac
+	fi
+	exec cargo "$@" "${profile[@]}"
+
 # Every default member, or just the crates named, as quest.toml's task names those a change reaches.
 [private]
 [positional-arguments]
@@ -266,34 +291,28 @@ clippy *crates:
 	# kodecs-srt and kodecs-rtmp can join once /quest/m2/dep-trim/srt-and-rtmp-deps.md drops
 	# getrandom.
 	if ! command -v cygpath > /dev/null; then
-		if selected kodecs-aac; then
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-aac --target wasm32-unknown-unknown --locked
-			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-aac --target wasm32-unknown-unknown --locked
+		wasm=()
+		simd=()
+		for crate in kodecs-aac kodecs-aec kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-opus kodecs-rtsp; do
+			selected "$crate" || continue
+			wasm+=(--package="$crate")
+			case $crate in
+				kodecs-aac | kodecs-aec) simd+=(--package="$crate") ;;
+			esac
+		done
+		if [ ${#wasm[@]} -gt 0 ]; then
+			RUSTFLAGS="-D warnings" cargo check "${wasm[@]}" --target wasm32-unknown-unknown --locked
 		fi
+		if [ ${#simd[@]} -gt 0 ]; then
+			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check "${simd[@]}" --target wasm32-unknown-unknown --locked
+		fi
+		# Keep these apart so Cargo cannot unify them with the default encoder features.
 		if selected kodecs-h264; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --locked
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --locked
-		fi
-		if selected kodecs-opus; then
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-opus --target wasm32-unknown-unknown --locked
-		fi
-		if selected kodecs-h265; then
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --locked
-		fi
-		if selected kodecs-aec; then
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-aec --target wasm32-unknown-unknown --locked
-			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-aec --target wasm32-unknown-unknown --locked
-			./kodecs-aec-harness/parity.sh
-		fi
-		if selected kodecs-rtsp; then
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-rtsp --target wasm32-unknown-unknown --locked
-		fi
-		if selected kodecs-mp4; then
-			RUSTFLAGS="-D warnings" cargo check -p kodecs-mp4 --target wasm32-unknown-unknown --locked
 		fi
 	fi
-	RUSTDOCFLAGS="-D warnings" cargo doc "${packages[@]}" --no-deps --all-features --locked
+	RUSTDOCFLAGS="-D warnings" just test-cargo doc "${packages[@]}" --no-deps --all-features --locked
 
 # Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
 # Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
@@ -377,22 +396,22 @@ test-sandboxed *crates:
 		# harness = false benches once each, to check they still run, and builds the examples, running the tests in them.
 		targets=(--lib --bins --tests --benches --examples --all-features --locked)
 		if [ ${#sandboxed[@]} -gt 0 ]; then
-			swole test -- "${sandboxed[@]}" "${targets[@]}"
+			swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- "${sandboxed[@]}" "${targets[@]}"
 		fi
 		# The scalar translation answers the interpreter's cases too, not just the host's vectors.
 		if [[ " ${crates[*]} " == *" kodecs-aec "* ]]; then
-			RUSTFLAGS="--cfg mir2rs_scalar -D warnings" swole test -- --package=kodecs-aec --lib --locked
+			RUSTFLAGS="--cfg mir2rs_scalar -D warnings" swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- --package=kodecs-aec --lib --locked
+			./kodecs-aec-harness/parity.sh
 		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
 		fi
 	fi
 	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a
-	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib. The
-	# profile matches swole test, so Cargo reuses the same artifact instead of compiling a second one.
+	# binary links two of its major versions. Ask Cargo for the rlib even after a Swole cache hit,
+	# which can skip the local build entirely.
 	if [[ $(uname -s) == Linux && " ${crates[*]} " == *" kodecs-h264 "* ]]; then
-		rlib=$(cargo build -p kodecs-h264 --lib --all-features --locked \
-			--config 'profile.dev.debug="line-tables-only"' --message-format=json 2> /dev/null |
+		rlib=$(just test-cargo build -p kodecs-h264 --lib --all-features --locked --message-format=json |
 			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
 				| .filenames[] | select(endswith(".rlib"))')
 		# Exactly one path: none, or a multi-line value, names no file.
@@ -426,13 +445,13 @@ test-host *crates:
 	packages=()
 	for crate in "${crates[@]}"; do packages+=(--package="$crate"); done
 	if [[ $(uname -s) == Linux ]]; then
-		swole test --no-sandbox --real-time --timeout 5m -- "${packages[@]}" \
+		swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} --no-sandbox --real-time --timeout 5m -- "${packages[@]}" \
 			--lib --bins --tests --benches --examples --all-features --locked
 	else
 		cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
 	fi
 
-# Run doctests with the same debug profile as swole test, so their dependencies reuse its artifacts.
+# Run doctests against the same libraries as swole test.
 [private]
 [positional-arguments]
 doctest *crates: (fetch-builds crates)
@@ -444,8 +463,7 @@ doctest *crates: (fetch-builds crates)
 		mapfile -t crates <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
-	cargo test --doc "${packages[@]}" --all-features --locked \
-		--config 'profile.dev.debug="line-tables-only"'
+	just test-cargo test --doc "${packages[@]}" --all-features --locked
 
 # Interpret the FFI crates' offline tests under Miri, at once, in the flake's .#nightly shell, to
 # catch the undefined behavior in their unsafe code that a native run misses: `just miri
@@ -479,8 +497,10 @@ miri-crates *crates:
 			*) echo "just miri: $crate is not an FFI crate it runs" >&2; exit 2 ;;
 		esac
 	done
-	# Build the shared sysroot once, before the runs would race to.
-	cargo miri setup
+	# The five gate tasks share Miri's per-user sysroot. Only setup needs the lock.
+	cache=${XDG_CACHE_HOME:-$HOME/.cache}/kodecs
+	mkdir -p "$cache"
+	flock --close "$cache/miri-setup.lock" cargo miri setup
 	crates=()
 	pids=()
 	# Interprets a crate's tests in the background, each line naming the crate.

@@ -8,8 +8,7 @@ use kodecs_opus_harness::{Application, Encode, EncoderConfig, Implementation, Si
 /// reach what moq-audio's settings rarely do: mode and bandwidth switches with their redundant
 /// frames, every frame duration, packets too small for a frame, and silent, clipping, and
 /// non-finite input.
-#[test]
-fn random_settings_match_libopus() {
+fn check_cases(cases: std::ops::Range<usize>) {
 	let mut rng = 0x9e37_79b9_7f4a_7c15u64;
 	let mut next = move || {
 		rng ^= rng << 13;
@@ -17,9 +16,9 @@ fn random_settings_match_libopus() {
 		rng ^= rng << 17;
 		rng
 	};
-	// Draw each frame's roll in the original sequence before distributing the cases.
-	let mut cases = Vec::new();
-	for case in 0..120 {
+	let mut failures = Vec::new();
+	// Replay earlier draws, including every frame's roll, so each case keeps its original inputs.
+	for case in 0..cases.end {
 		let sample_rate = [8_000, 12_000, 16_000, 24_000, 48_000][next() as usize % 5];
 		let channels = 1 + (next() % 2) as u8;
 		let config = EncoderConfig {
@@ -44,25 +43,38 @@ fn random_settings_match_libopus() {
 		};
 		let frames = sample_rate as usize * spec.seconds / frame;
 		let rolls: Vec<_> = (0..frames).map(|_| next()).collect();
-		cases.push((case, spec, rolls));
+		if cases.contains(&case)
+			&& let Some(failure) = check(case, &spec, &rolls)
+		{
+			failures.push(failure);
+		}
+	}
+	assert!(failures.is_empty(), "encodes differ:\n{}", failures.join("\n"));
+}
+
+// Let the test runner schedule the encodes within its worker budget.
+mod random_settings_match_libopus {
+	macro_rules! shard {
+		($name:ident, $cases:expr) => {
+			#[test]
+			fn $name() {
+				super::check_cases($cases);
+			}
+		};
 	}
 
-	let workers = std::thread::available_parallelism().map_or(1, usize::from);
-	let failures: Vec<String> = std::thread::scope(|scope| {
-		let checks: Vec<_> = cases
-			.chunks(cases.len().div_ceil(workers))
-			.map(|chunk| {
-				scope.spawn(|| {
-					chunk
-						.iter()
-						.filter_map(|(case, spec, rolls)| check(*case, spec, rolls))
-						.collect::<Vec<_>>()
-				})
-			})
-			.collect();
-		checks.into_iter().flat_map(|check| check.join().unwrap()).collect()
-	});
-	assert!(failures.is_empty(), "encodes differ:\n{}", failures.join("\n"));
+	shard!(cases_000_009, 0..10);
+	shard!(cases_010_019, 10..20);
+	shard!(cases_020_029, 20..30);
+	shard!(cases_030_039, 30..40);
+	shard!(cases_040_049, 40..50);
+	shard!(cases_050_059, 50..60);
+	shard!(cases_060_069, 60..70);
+	shard!(cases_070_079, 70..80);
+	shard!(cases_080_089, 80..90);
+	shard!(cases_090_099, 90..100);
+	shard!(cases_100_109, 100..110);
+	shard!(cases_110_119, 110..120);
 }
 
 fn check(case: usize, spec: &Spec, rolls: &[u64]) -> Option<String> {
