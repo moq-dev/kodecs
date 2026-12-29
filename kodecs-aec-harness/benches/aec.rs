@@ -1,7 +1,7 @@
 //! Check allocation counts with swole bench --out metrics.json -- -p kodecs-aec-harness --bench aec.
 //! Every case keeps its filter state across calls, as a stream does.
 #![forbid(unsafe_code)]
-use kodecs_aec::{AudioProcessor, FrameRate, Resampler, Stream, Telemetry};
+use kodecs_aec::{AudioProcessor, Channels, Config, FrameRate, Resampler, Stream, Telemetry};
 use kodecs_aec_harness::scene::{convolve, room, speech};
 use swole::bench;
 
@@ -15,14 +15,12 @@ struct Duplex {
 	capture: Vec<f32>,
 	frame: usize,
 	planes: [[[f32; 480]; 2]; 2],
-	bands: [[f32; 480]; 2],
 }
 
 impl Duplex {
 	fn run(&mut self) -> Telemetry {
 		let [render, [l, r]] = &mut self.planes;
-		let [a, b] = &mut self.bands;
-		self.dsp.process_render(&[&render[0], &render[1]], &mut [a, b]).unwrap();
+		self.dsp.process_render(&[&render[0], &render[1]]).unwrap();
 		self.dsp.process_capture(&mut [l, r]).unwrap()
 	}
 }
@@ -31,14 +29,13 @@ impl Duplex {
 fn talking() -> Duplex {
 	let render = speech(1, RATE, FRAMES * 480, 0.1);
 	let capture = convolve(&render, &room(4, RATE, 960, 0.05, 0.5));
-	let stream = Stream::new(FrameRate::Khz48, 2);
+	let stream = Stream::new(FrameRate::Khz48, Channels::Stereo);
 	let mut duplex = Duplex {
-		dsp: AudioProcessor::new(stream, stream).unwrap(),
+		dsp: AudioProcessor::new(Config::render(stream).capture(stream)).unwrap(),
 		render,
 		capture,
 		frame: 0,
 		planes: [[[0.0; 480]; 2]; 2],
-		bands: [[0.0; 480]; 2],
 	};
 	for _ in 0..200 {
 		talk(&mut duplex);

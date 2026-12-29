@@ -1,6 +1,8 @@
 //! Measure the whole public path, including state across 10 ms boundaries.
 #![forbid(unsafe_code)]
-use kodecs_aec::{AudioProcessor, BandSplitter, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream};
+use kodecs_aec::{
+	AudioProcessor, BandSplitter, Channels, Config, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream,
+};
 use std::f64::consts::TAU;
 
 const RATES: [FrameRate; 3] = [FrameRate::Khz16, FrameRate::Khz32, FrameRate::Khz48];
@@ -33,9 +35,9 @@ fn subband_selectivity_and_resampling() {
 			let mut up = vec![0.0; n];
 			// Analysis and synthesis each need less than one frame of history.
 			for _ in 0..3 {
-				bank.split(&input, &mut bands).unwrap();
+				let typed = bank.split(&input, &mut bands).unwrap();
 				down.process(&input, &mut low).unwrap();
-				assert_eq!(low, bands[..160]);
+				assert_eq!(low, typed.as_slice()[..160]);
 				upsampler.process(&low, &mut up).unwrap();
 			}
 			for (k, band) in bands.as_chunks::<160>().0.iter().enumerate() {
@@ -66,7 +68,7 @@ fn reconstructs_all_phases_across_frames() {
 		let mut bands = vec![0.0; n];
 		let mut output = vec![0.0; 5 * n];
 		for (input, out) in signal.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
-			bank.split(input, &mut bands).unwrap();
+			let bands = bank.split(input, &mut bands).unwrap();
 			bank.synthesize(&bands, out).unwrap();
 		}
 		// Below one 16-bit PCM step, including the leading silence and drain.
@@ -84,19 +86,27 @@ fn reconstructs_all_phases_across_frames() {
 fn capture_blocks_dc_and_rumble_but_render_preserves_dc() {
 	for rate in RATES {
 		let n = rate.frame_samples();
-		let mut dsp = AudioProcessor::new(Stream::new(rate, 1), Stream::new(rate, 1)).unwrap();
+		let mut dsp = AudioProcessor::new(
+			Config::render(Stream::new(rate, Channels::Mono)).capture(Stream::new(rate, Channels::Mono)),
+		)
+		.unwrap();
 		let dc = vec![0.5; n];
 		let mut mic = dc.clone();
+		let mut bank = BandSplitter::new(rate);
 		let mut reference = vec![0.0; n];
 		for _ in 0..8 {
-			dsp.process_render(&[&dc], &mut [&mut reference]).unwrap();
+			dsp.process_render(&[&dc]).unwrap();
+			bank.split(&dc, &mut reference).unwrap();
 			mic.copy_from_slice(&dc);
 			dsp.process_capture(&mut [&mut mic]).unwrap();
 		}
 		assert!(reference[..160].iter().all(|x| (*x - 0.5).abs() < 0.001));
 		assert!(mic.iter().all(|x| x.abs() < 1.0 / 32768.0));
 		// Without render, so that nothing is suppressed, and with noise suppression and AGC2 off.
-		let mut dsp = AudioProcessor::new(Stream::new(rate, 1), Stream::new(rate, 1)).unwrap();
+		let mut dsp = AudioProcessor::new(
+			Config::render(Stream::new(rate, Channels::Mono)).capture(Stream::new(rate, Channels::Mono)),
+		)
+		.unwrap();
 		dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
 		dsp.set_agc_target_level(0.0).unwrap();
 		for hz in [10, 1000] {
@@ -125,7 +135,7 @@ fn limiter_anticipates_a_peak_in_the_next_frame_and_links_stereo() {
 	for rate in RATES {
 		let n = rate.frame_samples();
 		let delay = n / 10;
-		let mut limiter = Limiter::new(rate, 2).unwrap();
+		let mut limiter = Limiter::new(rate, Channels::Stereo);
 		let mut left = vec![0.5; n];
 		let mut right = vec![-0.25; n];
 		assert!(!limiter.process(&mut [&mut left, &mut right]).unwrap());
@@ -146,7 +156,7 @@ fn limiter_anticipates_a_peak_in_the_next_frame_and_links_stereo() {
 fn overload_is_smooth_and_does_not_flatten_sine_peaks() {
 	for rate in RATES {
 		let n = rate.frame_samples();
-		let mut limiter = Limiter::new(rate, 1).unwrap();
+		let mut limiter = Limiter::new(rate, Channels::Mono);
 		let input = tone(n, 1000, 2.0);
 		let mut plane = input.clone();
 		limiter.process(&mut [&mut plane]).unwrap();
@@ -165,7 +175,10 @@ fn overload_is_smooth_and_does_not_flatten_sine_peaks() {
 fn invalid_second_plane_is_transactional() {
 	for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
 		let rate = FrameRate::Khz48;
-		let mut dsp = AudioProcessor::new(Stream::new(rate, 2), Stream::new(rate, 2)).unwrap();
+		let mut dsp = AudioProcessor::new(
+			Config::render(Stream::new(rate, Channels::Stereo)).capture(Stream::new(rate, Channels::Stereo)),
+		)
+		.unwrap();
 		let mut a = [0.4; 480];
 		let mut b = [3.0; 480];
 		// The overload is louder in the second frame, as the first starts with the latency.
@@ -184,16 +197,11 @@ fn invalid_second_plane_is_transactional() {
 		assert_eq!(dsp.process_capture(&mut [&mut a, &mut b]), Err(err));
 		assert_eq!(dsp.telemetry(), last);
 		assert_eq!(a, first);
-		let mut x = [7.0; 480];
-		let mut y = x;
-		assert_eq!(dsp.process_render(&[&a, &b], &mut [&mut x, &mut y]), Err(err));
-		assert_eq!(x, [7.0; 480]);
+		assert_eq!(dsp.process_render(&[&a, &b]), Err(err));
 		b.fill(0.25);
 		let (mut c, mut d) = (a, b);
-		dsp.process_render(&[&a, &b], &mut [&mut x, &mut y]).unwrap();
-		let (mut u, mut v) = ([0.0; 480], [0.0; 480]);
-		control.process_render(&[&a, &b], &mut [&mut u, &mut v]).unwrap();
-		assert_eq!((x, y), (u, v));
+		dsp.process_render(&[&a, &b]).unwrap();
+		control.process_render(&[&a, &b]).unwrap();
 		dsp.process_capture(&mut [&mut a, &mut b]).unwrap();
 		control.process_capture(&mut [&mut c, &mut d]).unwrap();
 		assert_eq!((a, b), (c, d));
@@ -204,26 +212,25 @@ fn invalid_second_plane_is_transactional() {
 fn directions_keep_their_own_rate_and_layout() {
 	for render in RATES {
 		for capture in RATES {
-			let mut dsp = AudioProcessor::new(Stream::new(render, 2), Stream::new(capture, 1)).unwrap();
+			let mut dsp = AudioProcessor::new(
+				Config::render(Stream::new(render, Channels::Stereo)).capture(Stream::new(capture, Channels::Mono)),
+			)
+			.unwrap();
 			// What the banks give alone. The canceller only hears the low bands, so it does the same with
 			// render that is at 16 kHz to begin with.
 			let mut banks = [BandSplitter::new(render), BandSplitter::new(render)];
-			let low = Stream::new(FrameRate::Khz16, 2);
-			let mut alone = AudioProcessor::new(low, Stream::new(capture, 1)).unwrap();
+			let low = Stream::new(FrameRate::Khz16, Channels::Stereo);
+			let mut alone =
+				AudioProcessor::new(Config::render(low).capture(Stream::new(capture, Channels::Mono))).unwrap();
 			let (n, m) = (render.frame_samples(), capture.frame_samples());
 			let left = tone(n, 1000, 0.5);
 			let right = tone(n, 3000, 0.25);
 			for _ in 0..3 {
 				let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
-				dsp.process_render(&[&left, &right], &mut [&mut a, &mut b]).unwrap();
-				for ((bank, input), bands) in banks.iter_mut().zip([&left, &right]).zip([&a, &b]) {
-					let mut expected = vec![0.0; n];
-					bank.split(input, &mut expected).unwrap();
-					assert_eq!(*bands, expected, "render {render:?} capture {capture:?}");
-				}
-				alone
-					.process_render(&[&a[..160], &b[..160]], &mut [&mut [0.0; 160], &mut [0.0; 160]])
-					.unwrap();
+				dsp.process_render(&[&left, &right]).unwrap();
+				banks[0].split(&left, &mut a).unwrap();
+				banks[1].split(&right, &mut b).unwrap();
+				alone.process_render(&[&a[..160], &b[..160]]).unwrap();
 				let mut mic = tone(m, 2000, 0.5);
 				let mut expected = mic.clone();
 				let telemetry = dsp.process_capture(&mut [&mut mic]).unwrap();
@@ -232,13 +239,11 @@ fn directions_keep_their_own_rate_and_layout() {
 			}
 			// The 1 kHz reference lands in the low band, which is at 16 kHz whatever the rate.
 			let mut bands = vec![0.0; n];
-			dsp.process_render(&[&left, &right], &mut [&mut bands, &mut vec![0.0; n]])
-				.unwrap();
+			banks[0].split(&left, &mut bands).unwrap();
 			assert!((amplitude(&bands[..160]) - 0.5).abs() < 0.001);
 			if n != m {
-				let (mut x, mut y) = (vec![0.0; m], vec![0.0; m]);
 				assert_eq!(
-					dsp.process_render(&[&vec![0.0; m], &vec![0.0; m]], &mut [&mut x, &mut y]),
+					dsp.process_render(&[&vec![0.0; m], &vec![0.0; m]]),
 					Err(Error::InvalidFrameLength)
 				);
 				assert_eq!(
@@ -255,8 +260,8 @@ fn capture_latency_is_the_bank_both_suppressors_and_the_lookahead() {
 	// Samples at each rate, so 11 ms at 16 kHz and 14.94 ms at 32 and 48 kHz.
 	for (rate, expected) in RATES.into_iter().zip([176, 478, 717]) {
 		let n = rate.frame_samples();
-		let stream = Stream::new(rate, 1);
-		let mut dsp = AudioProcessor::new(stream, stream).unwrap();
+		let stream = Stream::new(rate, Channels::Mono);
+		let mut dsp = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
 		let mut mic = vec![0.0; 2 * n];
 		mic[0] = 0.5;
 		for frame in mic.chunks_exact_mut(n) {
@@ -275,15 +280,53 @@ fn capture_latency_is_the_bank_both_suppressors_and_the_lookahead() {
 }
 
 #[test]
-fn errors_explain_themselves() {
-	for channels in [0, 3] {
-		let (bad, good) = (
-			Stream::new(FrameRate::Khz48, channels),
-			Stream::new(FrameRate::Khz16, 1),
-		);
-		for (render, capture) in [(bad, good), (good, bad)] {
-			let err: Box<dyn std::error::Error> = AudioProcessor::new(render, capture).err().unwrap().into();
-			assert!(err.to_string().contains("one or two"));
-		}
+fn channel_counts_are_checked_at_conversion() {
+	for count in [0, 3, usize::MAX] {
+		let err = Channels::try_from(count).unwrap_err();
+		assert_eq!(err, Error::InvalidChannels);
+		assert!(err.to_string().contains("one or two"));
 	}
+	for (count, channels) in [(1, Channels::Mono), (2, Channels::Stereo)] {
+		assert_eq!(channels.count(), count);
+		assert_eq!(Channels::try_from(count), Ok(channels));
+	}
+}
+
+#[test]
+fn stage_selection_and_live_levels_have_distinct_delays() {
+	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
+	let mut config = Config::render(stream).capture(stream);
+	config.high_pass = false;
+	config.echo_cancellation = false;
+	config.agc = false;
+	config.limiter = false;
+	config.noise_suppression_aggressiveness = 0.0;
+	let mut delayed = AudioProcessor::new(config).unwrap();
+	config.noise_suppression = false;
+	let mut bypassed = AudioProcessor::new(config).unwrap();
+	let mut input = [0.0; 160];
+	input[0] = 1.5;
+	let mut mic = input;
+	bypassed.process_capture(&mut [&mut mic]).unwrap();
+	assert_eq!(mic, input);
+	for strength in [0.0, 1.0, 0.0] {
+		delayed.set_noise_suppression_aggressiveness(strength).unwrap();
+		mic = input;
+		delayed.process_capture(&mut [&mut mic]).unwrap();
+		let peak = (0..mic.len())
+			.max_by(|&a, &b| mic[a].abs().total_cmp(&mic[b].abs()))
+			.unwrap();
+		assert_eq!(peak, NoiseSuppressor::DELAY);
+	}
+}
+
+#[test]
+fn synthesis_checks_the_source_rate_before_writing() {
+	let mut bank = BandSplitter::new(FrameRate::Khz48);
+	let mut storage = [0.0; 480];
+	let bands = bank.split(&[0.5; 480], &mut storage).unwrap();
+	let mut other = BandSplitter::new(FrameRate::Khz16);
+	let mut output = [1.0; 160];
+	assert_eq!(other.synthesize(&bands, &mut output), Err(Error::InvalidFrameLength));
+	assert_eq!(output, [1.0; 160]);
 }

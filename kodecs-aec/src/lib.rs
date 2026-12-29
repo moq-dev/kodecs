@@ -16,7 +16,8 @@ include!(concat!(env!("OUT_DIR"), "/generated/private.rs"));
 
 mod dsp;
 pub use dsp::{
-	Agc2, AudioProcessor, BandSplitter, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream, Telemetry,
+	Agc2, AudioProcessor, BandSplitter, BandsMut, Channels, Config, Error, FrameRate, Limiter, NoiseSuppressor,
+	RenderConfig, Resampler, Stream, Telemetry,
 };
 
 /// Replay one generated MIR parity case. This is hidden from the API docs and is

@@ -1,7 +1,7 @@
 //! Noise suppression over half a minute of each kind of noise, alone and under a talker.
 #![forbid(unsafe_code)]
 
-use kodecs_aec::{Error, NoiseSuppressor};
+use kodecs_aec::{BandSplitter, Error, FrameRate, NoiseSuppressor};
 use kodecs_aec_harness::scene::{
 	babble, colored, decibels, fidelity, hum, mix, noise, pink, power, scaled, spectral_distortion, speech,
 };
@@ -9,13 +9,20 @@ use std::f64::consts::TAU;
 
 const RATE: usize = 16000;
 const DELAY: usize = NoiseSuppressor::DELAY;
+fn process(s: &mut NoiseSuppressor, bank: &mut BandSplitter, frame: &mut [f32]) -> Result<(), Error> {
+	let mut storage = [0.0; 160];
+	let mut bands = bank.split(frame, &mut storage)?;
+	s.process(&mut bands)?;
+	bank.synthesize(&bands, frame)
+}
 
 /// The output of a new suppressor, without its delay. It is that much shorter.
 fn suppress(input: &[f32]) -> Vec<f32> {
 	let mut suppressor = NoiseSuppressor::new();
+	let mut bank = BandSplitter::new(FrameRate::Khz16);
 	let mut output = input.to_vec();
 	for frame in output.as_chunks_mut::<160>().0 {
-		suppressor.process(frame).unwrap();
+		process(&mut suppressor, &mut bank, frame).unwrap();
 	}
 	output.split_off(DELAY)
 }
@@ -205,11 +212,12 @@ fn what_is_left_of_noise_does_not_tinkle() {
 fn no_aggressiveness_is_only_a_delay() {
 	let input = mix(&[&speech(3, RATE, 5 * RATE, 0.1), &noise(3, 5 * RATE, 0.02)]);
 	let mut suppressor = NoiseSuppressor::with_aggressiveness(0.0).unwrap();
+	let mut bank = BandSplitter::new(FrameRate::Khz16);
 	let mut output = input.clone();
 	for (i, frame) in output.as_chunks_mut::<160>().0.iter_mut().enumerate() {
 		// It goes on learning, so that noise suppression starts at once.
 		suppressor.set_aggressiveness(if i < 400 { 0.0 } else { 1.0 }).unwrap();
-		suppressor.process(frame).unwrap();
+		process(&mut suppressor, &mut bank, frame).unwrap();
 	}
 	assert!(output[..DELAY].iter().all(|x| x.abs() < 1.0 / 32768.0));
 	for (x, y) in input.iter().zip(&output[DELAY..64000]) {
@@ -220,26 +228,31 @@ fn no_aggressiveness_is_only_a_delay() {
 
 #[test]
 fn invalid_input_changes_nothing() {
-	let background = noise(2, 320 * 50, 0.03);
+	let background = noise(2, 160 * 50, 0.03);
 	for (bad, error) in [
 		(f32::NAN, Error::NonFinite),
 		(f32::INFINITY, Error::NonFinite),
 		(-65537.0, Error::OutOfRange),
 	] {
 		let (mut suppressor, mut control) = (NoiseSuppressor::new(), NoiseSuppressor::new());
-		for frame in background.as_chunks::<320>().0 {
+		let (mut bank, mut control_bank) = (BandSplitter::new(FrameRate::Khz16), BandSplitter::new(FrameRate::Khz16));
+		for frame in background.as_chunks::<160>().0 {
 			let mut broken = *frame;
-			broken[319] = bad;
-			assert_eq!(suppressor.process(&mut broken), Err(error));
-			assert_eq!(broken[..319], frame[..319]);
+			broken[159] = bad;
+			assert_eq!(process(&mut suppressor, &mut bank, &mut broken), Err(error));
+			assert_eq!(broken[..159], frame[..159]);
 			let (mut a, mut b) = (*frame, *frame);
-			suppressor.process(&mut a).unwrap();
-			control.process(&mut b).unwrap();
+			process(&mut suppressor, &mut bank, &mut a).unwrap();
+			process(&mut control, &mut control_bank, &mut b).unwrap();
 			assert_eq!(a, b);
 		}
 	}
 	let mut suppressor = NoiseSuppressor::new();
-	assert_eq!(suppressor.process(&mut [0.0; 161]), Err(Error::InvalidFrameLength));
+	let mut bank = BandSplitter::new(FrameRate::Khz16);
+	assert_eq!(
+		process(&mut suppressor, &mut bank, &mut [0.0; 161]),
+		Err(Error::InvalidFrameLength)
+	);
 	assert_eq!(suppressor.set_aggressiveness(f32::NAN), Err(Error::NonFinite));
 	assert_eq!(suppressor.set_aggressiveness(1.1), Err(Error::OutOfRange));
 	assert!(NoiseSuppressor::with_aggressiveness(-0.1).is_err());

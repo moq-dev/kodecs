@@ -117,6 +117,10 @@ const POWER_LIMIT: f32 = 65536.0;
 
 fn validate(frame: &[f32], n: usize, limit: f32) -> Result<(), Error> {
 	length(frame, n)?;
+	validate_samples(frame, limit)
+}
+
+fn validate_samples(frame: &[f32], limit: f32) -> Result<(), Error> {
 	for sample in frame {
 		if !sample.is_finite() {
 			return Err(Error::NonFinite);
@@ -128,11 +132,48 @@ fn validate(frame: &[f32], n: usize, limit: f32) -> Result<(), Error> {
 	Ok(())
 }
 
-fn count(channels: usize) -> Result<(), Error> {
-	if !(1..=2).contains(&channels) {
-		return Err(Error::InvalidChannels);
+/// One or two planar audio channels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Channels {
+	/// One channel.
+	Mono,
+	/// Two channels.
+	Stereo,
+}
+
+impl Channels {
+	/// Number of planes per frame.
+	pub const fn count(self) -> usize {
+		match self {
+			Self::Mono => 1,
+			Self::Stereo => 2,
+		}
 	}
-	Ok(())
+}
+
+impl TryFrom<usize> for Channels {
+	type Error = Error;
+
+	fn try_from(value: usize) -> Result<Self, Self::Error> {
+		match value {
+			1 => Ok(Self::Mono),
+			2 => Ok(Self::Stereo),
+			_ => Err(Error::InvalidChannels),
+		}
+	}
+}
+
+/// Ten milliseconds of contiguous 16 kHz subbands, low first.
+/// Only [`BandSplitter::split`] produces this view into caller-owned storage.
+#[derive(Debug)]
+pub struct BandsMut<'a>(&'a mut [f32]);
+
+impl BandsMut<'_> {
+	/// Inspect the bands, each containing 160 samples.
+	pub fn as_slice(&self) -> &[f32] {
+		self.0
+	}
 }
 
 /// Streaming filter bank for one channel. Keep a separate instance for each
@@ -198,12 +239,14 @@ impl NoiseSuppressor {
 
 	/// Suppress noise in ten milliseconds of contiguous 16 kHz bands, as [`BandSplitter`] splits them.
 	/// Rejects samples above 65536.
-	pub fn process(&mut self, bands: &mut [f32]) -> Result<(), Error> {
-		if !matches!(bands.len(), 160 | 320 | 480) {
-			return Err(Error::InvalidFrameLength);
-		}
-		validate(bands, bands.len(), POWER_LIMIT)?;
-		self.apply(bands);
+	///
+	/// ```compile_fail,E0308
+	/// let pcm: &mut [f32] = &mut [0.0; 480];
+	/// kodecs_aec::NoiseSuppressor::new().process(pcm).unwrap();
+	/// ```
+	pub fn process(&mut self, bands: &mut BandsMut<'_>) -> Result<(), Error> {
+		validate_samples(bands.0, POWER_LIMIT)?;
+		self.apply(bands.0);
 		Ok(())
 	}
 
@@ -264,7 +307,7 @@ impl Agc2 {
 	/// Level ten milliseconds of one or two channels in place. The louder one counts. Rejects samples
 	/// above 65536.
 	pub fn process(&mut self, planes: &mut [&mut [f32]]) -> Result<(), Error> {
-		count(planes.len())?;
+		Channels::try_from(planes.len())?;
 		let n = planes[0].len();
 		if !matches!(n, 160 | 320 | 480) {
 			return Err(Error::InvalidFrameLength);
@@ -294,20 +337,20 @@ impl BandSplitter {
 	}
 
 	/// Analyze a full-rate frame into all bands.
-	pub fn split(&mut self, input: &[f32], bands: &mut [f32]) -> Result<(), Error> {
+	pub fn split<'a>(&mut self, input: &[f32], storage: &'a mut [f32]) -> Result<BandsMut<'a>, Error> {
 		let n = self.rate.frame_samples();
-		length(bands, n)?;
+		length(storage, n)?;
 		validate(input, n, FILTER_LIMIT)?;
-		assert!(api::analyze(input, bands, &mut self.analysis, false));
-		Ok(())
+		assert!(api::analyze(input, storage, &mut self.analysis, false));
+		Ok(BandsMut(storage))
 	}
 
-	/// Reconstruct one full-rate frame from all bands.
-	pub fn synthesize(&mut self, bands: &[f32], output: &mut [f32]) -> Result<(), Error> {
+	/// Reconstruct one full-rate frame from bands split at this rate.
+	pub fn synthesize(&mut self, bands: &BandsMut<'_>, output: &mut [f32]) -> Result<(), Error> {
 		let n = self.rate.frame_samples();
 		length(output, n)?;
-		validate(bands, n, FILTER_LIMIT)?;
-		assert!(api::synthesize(bands, output, &mut self.synthesis));
+		validate(bands.0, n, FILTER_LIMIT)?;
+		assert!(api::synthesize(bands.0, output, &mut self.synthesis));
 		Ok(())
 	}
 }
@@ -317,21 +360,20 @@ impl BandSplitter {
 #[derive(Clone)]
 pub struct Limiter {
 	rate: FrameRate,
-	channels: usize,
+	channels: Channels,
 	state: [f32; 98],
 }
 
 impl Limiter {
 	/// Start with silence and unity gain.
-	pub fn new(rate: FrameRate, channels: usize) -> Result<Self, Error> {
-		count(channels)?;
+	pub fn new(rate: FrameRate, channels: Channels) -> Self {
 		let mut state = [0.0; 98];
 		state[96..].fill(1.0);
-		Ok(Self { rate, channels, state })
+		Self { rate, channels, state }
 	}
 
 	fn validate(&self, planes: &[&mut [f32]], limit: f32) -> Result<(), Error> {
-		if planes.len() != self.channels {
+		if planes.len() != self.channels.count() {
 			return Err(Error::InvalidChannels);
 		}
 		for plane in planes {
@@ -387,18 +429,77 @@ pub struct Stream {
 	/// Sample rate of every plane.
 	pub rate: FrameRate,
 	/// Number of planes, one or two.
-	pub channels: usize,
+	pub channels: Channels,
 }
 
 impl Stream {
-	/// Describe one direction. [`AudioProcessor::new`] checks the channel count.
-	pub const fn new(rate: FrameRate, channels: usize) -> Self {
+	/// Describe one direction.
+	pub const fn new(rate: FrameRate, channels: Channels) -> Self {
 		Self { rate, channels }
 	}
 }
 
+/// Select the stages once per call to keep the capture latency fixed.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Config {
+	/// Format of the playback reference.
+	pub render: Stream,
+	/// Format of the microphone input and processed output.
+	pub capture: Stream,
+	/// Block DC and low-frequency rumble in capture.
+	pub high_pass: bool,
+	/// Cancel the echo of render in capture.
+	pub echo_cancellation: bool,
+	/// Suppress stationary noise.
+	pub noise_suppression: bool,
+	/// Level speech with AGC2.
+	pub agc: bool,
+	/// Limit peaks with one millisecond of lookahead.
+	pub limiter: bool,
+	/// Initial noise suppression strength from zero to one, default 0.75.
+	pub noise_suppression_aggressiveness: f32,
+	/// Initial speech RMS target from zero to one, default 0.125.
+	pub agc_target_level: f32,
+}
+
+/// Playback format awaiting the microphone format.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderConfig(Stream);
+
+impl Config {
+	/// Start with the format of the audio about to play.
+	pub const fn render(stream: Stream) -> RenderConfig {
+		RenderConfig(stream)
+	}
+}
+
+impl RenderConfig {
+	/// Finish with the microphone format. All stages default to enabled.
+	pub const fn capture(self, stream: Stream) -> Config {
+		Config {
+			render: self.0,
+			capture: stream,
+			high_pass: true,
+			echo_cancellation: true,
+			noise_suppression: true,
+			agc: true,
+			limiter: true,
+			noise_suppression_aggressiveness: 0.75,
+			agc_target_level: 0.125,
+		}
+	}
+}
+
 /// Cancels the echo of render in capture, for caller-owned planar audio.
-/// The two directions share neither a rate nor a channel layout.
+/// Each direction can have its own rate and channel layout.
+/// Choose stages in [`Config`] before starting the call.
+///
+/// ```compile_fail,E0599
+/// fn change_latency(processor: &mut kodecs_aec::AudioProcessor) {
+///     processor.set_noise_suppression_enabled(false);
+/// }
+/// ```
 #[derive(Clone)]
 pub struct AudioProcessor {
 	render: Stream,
@@ -421,59 +522,31 @@ pub struct AudioProcessor {
 }
 
 impl AudioProcessor {
-	/// Configure each direction for one or two planes at its own rate.
-	/// This allocates all that the processor will ever need.
-	pub fn new(render: Stream, capture: Stream) -> Result<Self, Error> {
-		count(render.channels)?;
-		let limiter = Limiter::new(capture.rate, capture.channels)?;
+	/// Validate both initial levels (finite and in `0..=1`) before allocating
+	/// all the storage this processor will need.
+	pub fn new(config: Config) -> Result<Self, Error> {
+		let render = config.render;
+		let capture = config.capture;
+		let suppressor = NoiseSuppressor::with_aggressiveness(config.noise_suppression_aggressiveness)?;
+		let agc = Agc2::with_target_level(config.agc_target_level)?;
 		Ok(Self {
 			render,
 			render_banks: std::array::from_fn(|_| BandSplitter::new(render.rate)),
 			capture_banks: std::array::from_fn(|_| BandSplitter::new(capture.rate)),
-			renders: vec![Render::new(); render.channels],
+			renders: vec![Render::new(); render.channels.count()],
 			aligner: Box::new(Aligner::new()),
-			cancellers: vec![Canceller::new(); capture.channels],
-			paths: vec![Path::new(); render.channels * capture.channels],
-			suppressors: std::array::from_fn(|_| NoiseSuppressor::new()),
-			agc: Agc2::new(),
-			limiter,
-			high_pass_enabled: true,
-			echo_cancellation_enabled: true,
-			noise_suppression_enabled: true,
-			agc_enabled: true,
-			limiter_enabled: true,
+			cancellers: vec![Canceller::new(); capture.channels.count()],
+			paths: vec![Path::new(); render.channels.count() * capture.channels.count()],
+			suppressors: [suppressor.clone(), suppressor],
+			agc,
+			limiter: Limiter::new(capture.rate, capture.channels),
+			high_pass_enabled: config.high_pass,
+			echo_cancellation_enabled: config.echo_cancellation,
+			noise_suppression_enabled: config.noise_suppression,
+			agc_enabled: config.agc,
+			limiter_enabled: config.limiter,
 			telemetry: Telemetry::default(),
 		})
-	}
-
-	/// Enable or bypass the capture DC blocker without rebuilding the processor.
-	/// Configure this before starting a call because changing it mid-stream changes latency.
-	pub fn set_high_pass_enabled(&mut self, enabled: bool) {
-		self.high_pass_enabled = enabled;
-	}
-
-	/// Enable or bypass echo cancellation without rebuilding the processor.
-	/// Configure this before starting a call because changing it mid-stream changes latency.
-	pub fn set_echo_cancellation_enabled(&mut self, enabled: bool) {
-		self.echo_cancellation_enabled = enabled;
-	}
-
-	/// Enable or bypass noise suppression without rebuilding the processor.
-	/// Configure this before starting a call because changing it mid-stream changes latency.
-	pub fn set_noise_suppression_enabled(&mut self, enabled: bool) {
-		self.noise_suppression_enabled = enabled;
-	}
-
-	/// Enable or bypass AGC2 without rebuilding the processor.
-	/// Configure this before starting a call because changing it mid-stream changes latency.
-	pub fn set_agc_enabled(&mut self, enabled: bool) {
-		self.agc_enabled = enabled;
-	}
-
-	/// Enable or bypass the soft-knee limiter without rebuilding the processor.
-	/// Configure this before starting a call because changing it mid-stream changes latency.
-	pub fn set_limiter_enabled(&mut self, enabled: bool) {
-		self.limiter_enabled = enabled;
 	}
 
 	/// Set how strongly every capture channel suppresses noise, as [`NoiseSuppressor::set_aggressiveness`].
@@ -489,23 +562,22 @@ impl AudioProcessor {
 		self.agc.set_target_level(target_level)
 	}
 
-	/// Take ten milliseconds that are about to play, and split each plane into
-	/// contiguous 16 kHz bands. Every plane is at the render rate, unfiltered, and
-	/// each output plane has the same length as its input. Call this before the
-	/// `process_capture` that may hear it. A few calls may come late or in a burst.
-	pub fn process_render(&mut self, input: &[&[f32]], bands: &mut [&mut [f32]]) -> Result<(), Error> {
-		if input.len() != self.render.channels || bands.len() != input.len() {
+	/// Record ten milliseconds of unfiltered playback as an echo reference.
+	/// Call this before the [`Self::process_capture`] that may hear it. A few
+	/// calls may come late or in a burst. Play the original input unchanged.
+	pub fn process_render(&mut self, input: &[&[f32]]) -> Result<(), Error> {
+		if input.len() != self.render.channels.count() {
 			return Err(Error::InvalidChannels);
 		}
 		let n = self.render.rate.frame_samples();
-		for (plane, dest) in input.iter().zip(bands.iter()) {
+		for plane in input {
 			validate(plane, n, POWER_LIMIT)?;
-			length(dest, n)?;
 		}
+		let mut scratch = [0.0; 480];
 		let banks = self.render_banks.iter_mut().zip(&mut self.renders);
-		for ((plane, dest), (bank, render)) in input.iter().zip(bands).zip(banks) {
-			assert!(api::analyze(plane, dest, &mut bank.analysis, false));
-			assert!(render.push(&dest[..160]));
+		for (plane, (bank, render)) in input.iter().zip(banks) {
+			assert!(api::analyze(plane, &mut scratch[..n], &mut bank.analysis, false));
+			assert!(render.push(&scratch[..160]));
 		}
 		Ok(())
 	}
@@ -537,7 +609,7 @@ impl AudioProcessor {
 				path.shift(alignment.shift);
 			}
 		}
-		let paths = self.paths.chunks_exact_mut(self.render.channels);
+		let paths = self.paths.chunks_exact_mut(self.render.channels.count());
 		for (i, (canceller, paths)) in self.cancellers.iter_mut().zip(paths).enumerate() {
 			if alignment.reset {
 				canceller.restart(paths);

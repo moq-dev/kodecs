@@ -4,14 +4,13 @@ Acoustic echo cancellation, noise suppression and gain control for ten-milliseco
 `f32` frames, without allocations after construction.
 
 ```rust
-use kodecs_aec::{AudioProcessor, FrameRate, Stream};
+use kodecs_aec::{AudioProcessor, Channels, Config, FrameRate, Stream};
 
-let stream = Stream::new(FrameRate::Khz48, 1);
-let mut processor = AudioProcessor::new(stream, stream)?;
+let stream = Stream::new(FrameRate::Khz48, Channels::Mono);
+let mut processor = AudioProcessor::new(Config::render(stream).capture(stream))?;
 let render = [0.0; 480];
-let mut render_bands = [0.0; 480];
 let mut capture = [0.0; 480];
-processor.process_render(&[&render], &mut [&mut render_bands])?;
+processor.process_render(&[&render])?;
 let telemetry = processor.process_capture(&mut [&mut capture])?;
 assert!(telemetry.delay_ms.is_finite());
 # Ok::<(), kodecs_aec::Error>(())
@@ -54,11 +53,14 @@ be echo is suppressed. Near-end speech in that time is ducked while render plays
 `Telemetry` has the linear filter's echo return loss enhancement, the delay, the echo
 return loss, and whether the limiter or the microphone saturated.
 
-Applications can choose whether the high-pass filter, echo canceller, noise
-suppressor, AGC2, or limiter runs with the corresponding `set_*_enabled` method.
-Set these options before starting a call. Changing a toggle during a call changes
-the pipeline latency, while the processor remains allocation-free and keeps its
-state allocated.
+Choose the stages before constructing the processor. All five are enabled by
+default. Set `high_pass`, `echo_cancellation`, `noise_suppression`, `agc`, or
+`limiter` to `false` in `Config` to bypass a stage for the entire call.
+
+To keep the delay and the adapted echo filter during a call, use
+`set_noise_suppression_aggressiveness(0.0)` to keep the noise or
+`set_agc_target_level(0.0)` to let gain return to unity. Both levels accept
+finite values from zero through one, including their initial values in `Config`.
 
 The algorithms come from the literature, and no code from another canceller:
 Enzner and Vary, "Frequency-domain adaptive Kalman filter for acoustic echo control in
@@ -69,6 +71,23 @@ enhancement using a minimum mean-square error short-time spectral amplitude esti
 estimation based on optimal smoothing and minimum statistics" (2001).
 
 ## Noise suppression
+
+For standalone suppression, split each frame into 16 kHz bands. Keep the same
+splitter and suppressor for successive frames of one channel. The returned
+`BandsMut` borrows the supplied storage until synthesis finishes.
+
+```rust
+use kodecs_aec::{BandSplitter, FrameRate, NoiseSuppressor};
+
+let mut bank = BandSplitter::new(FrameRate::Khz48);
+let mut suppressor = NoiseSuppressor::new();
+let mut storage = [0.0; 480];
+let mut mic = [0.0; 480];
+let mut bands = bank.split(&mic, &mut storage)?;
+suppressor.process(&mut bands)?;
+bank.synthesize(&bands, &mut mic)?;
+# Ok::<(), kodecs_aec::Error>(())
+```
 
 Each 16 kHz band goes through half-overlapping windows of 10 ms, and each 100 Hz bin gets
 its own gain, down to -18 dB by default and -24 dB at most. A steady noise is learned in
@@ -89,7 +108,7 @@ speech does, it can lower the gain but not raise it. A target of zero turns it o
 
 ## Latency and response
 
-`AudioProcessor::process_capture` delays its input by the filter bank, the overlapping
+With all stages enabled, `AudioProcessor::process_capture` delays its input by the filter bank, the overlapping
 windows of the canceller and of noise suppression, and the limiter's one-millisecond
 look-ahead:
 

@@ -3,7 +3,9 @@
 
 pub mod scene;
 
-use kodecs_aec::{Agc2, AudioProcessor, BandSplitter, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream};
+use kodecs_aec::{
+	Agc2, AudioProcessor, BandSplitter, Channels, Config, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream,
+};
 
 fn samples(data: &[u8]) -> (FrameRate, [f32; 480]) {
 	let rate = match data.first().copied().unwrap_or(0) % 3 {
@@ -29,28 +31,28 @@ pub fn aec_resample(data: &[u8]) {
 	let mut bank = BandSplitter::new(rate);
 	let mut bands = [0.0; 480];
 	let mut output = [0.0; 480];
-	let result = bank.split(input, &mut bands[..n]);
+	let typed = bank.split(input, &mut bands[..n]);
 	if let Some(sample) = input.iter().find(|x| !x.is_finite() || x.abs() > f32::MAX / 2048.0) {
 		assert_eq!(
-			result,
-			Err(if sample.is_finite() {
+			typed.unwrap_err(),
+			if sample.is_finite() {
 				Error::OutOfRange
 			} else {
 				Error::NonFinite
-			})
+			}
 		);
 		return;
 	}
-	result.unwrap();
-	assert!(bands.iter().all(|x| x.is_finite()));
+	let typed = typed.unwrap();
+	assert!(typed.as_slice().iter().all(|x| x.is_finite()));
 	let mut low = [0.0; 160];
 	let mut down = Resampler::downsample(rate);
 	let mut upsampler = Resampler::upsample(rate);
 	down.process(input, &mut low).unwrap();
-	assert_eq!(low, bands[..160]);
+	assert_eq!(low, typed.as_slice()[..160]);
 	// A finite near-MAX input may produce bands outside the public input range.
-	if bands.iter().all(|x| x.abs() <= f32::MAX / 2048.0) {
-		bank.synthesize(&bands[..n], &mut output[..n]).unwrap();
+	if typed.as_slice().iter().all(|x| x.abs() <= f32::MAX / 2048.0) {
+		bank.synthesize(&typed, &mut output[..n]).unwrap();
 		assert!(output.iter().all(|x| x.is_finite()));
 		upsampler.process(&low, &mut output[..n]).unwrap();
 		assert!(output.iter().all(|x| x.is_finite()));
@@ -62,7 +64,7 @@ pub fn aec_limiter(data: &[u8]) {
 	let (rate, mut left) = samples(data);
 	let mut right = left;
 	right[..rate.frame_samples()].reverse();
-	let mut limiter = Limiter::new(rate, 2).unwrap();
+	let mut limiter = Limiter::new(rate, Channels::Stereo);
 	let left = &mut left[..rate.frame_samples()];
 	let right = &mut right[..rate.frame_samples()];
 	let finite = left.iter().all(|x| x.is_finite());
@@ -85,9 +87,13 @@ pub fn aec_limiter(data: &[u8]) {
 pub fn aec_cancel(data: &[u8]) {
 	let [formats, layout, frames @ ..] = data else { return };
 	let rates = [FrameRate::Khz16, FrameRate::Khz32, FrameRate::Khz48];
-	let render = Stream::new(rates[usize::from(formats % 3)], 1 + usize::from(layout & 1));
-	let capture = Stream::new(rates[usize::from(formats / 3 % 3)], 1 + usize::from(layout >> 1 & 1));
-	let mut dsp = AudioProcessor::new(render, capture).unwrap();
+	let channels = [Channels::Mono, Channels::Stereo];
+	let render = Stream::new(rates[usize::from(formats % 3)], channels[usize::from(layout & 1)]);
+	let capture = Stream::new(
+		rates[usize::from(formats / 3 % 3)],
+		channels[usize::from(layout >> 1 & 1)],
+	);
+	let mut dsp = AudioProcessor::new(Config::render(render).capture(capture)).unwrap();
 	let mut seed = 1_u32;
 	// Long enough for a delay to be found, and bounded by the input.
 	for (at, &byte) in frames.iter().enumerate().take(200) {
@@ -113,16 +119,14 @@ pub fn aec_cancel(data: &[u8]) {
 		let valid = |planes: &[Vec<f32>]| planes.iter().flatten().all(|x| x.abs() <= 65536.0);
 		// None, one, or a burst of up to six.
 		for _ in 0..byte & 7 {
-			let input: Vec<_> = (0..render.channels).map(|_| plane(render, 1.0)).collect();
-			let mut bands = vec![vec![0.0; render.rate.frame_samples()]; render.channels];
+			let input: Vec<_> = (0..render.channels.count()).map(|_| plane(render, 1.0)).collect();
 			let planes: Vec<&[f32]> = input.iter().map(Vec::as_slice).collect();
-			let mut dest: Vec<&mut [f32]> = bands.iter_mut().map(Vec::as_mut_slice).collect();
-			assert_eq!(dsp.process_render(&planes, &mut dest).is_ok(), valid(&input));
+			assert_eq!(dsp.process_render(&planes).is_ok(), valid(&input));
 			if byte & 7 == 7 {
 				break;
 			}
 		}
-		let mut output: Vec<_> = (0..capture.channels).map(|_| plane(capture, 0.5)).collect();
+		let mut output: Vec<_> = (0..capture.channels.count()).map(|_| plane(capture, 0.5)).collect();
 		let before = output.clone();
 		let last = dsp.telemetry();
 		let result = dsp.process_capture(&mut output.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
@@ -151,10 +155,8 @@ pub fn aec_ns_agc2(data: &[u8]) {
 	let input = &input[..n];
 	let mut suppressor = NoiseSuppressor::new();
 	let mut agc = Agc2::new();
-	let mut bands = input.to_vec();
 	let mut left = input.to_vec();
-	let result = suppressor.process(&mut bands);
-	assert_eq!(result, agc.process(&mut [&mut left]));
+	let result = agc.process(&mut [&mut left]);
 	if let Some(sample) = input.iter().find(|x| !x.is_finite() || x.abs() > 65536.0) {
 		let error = if sample.is_finite() {
 			Error::OutOfRange
@@ -162,26 +164,36 @@ pub fn aec_ns_agc2(data: &[u8]) {
 			Error::NonFinite
 		};
 		assert_eq!(result, Err(error));
-		// Neither may have touched its input. NaN differs from itself, so compare bits.
-		for output in [&bands, &left] {
-			assert!(output.iter().zip(input).all(|(a, b)| a.to_bits() == b.to_bits()));
-		}
+		assert!(left.iter().zip(input).all(|(a, b)| a.to_bits() == b.to_bits()));
 		return;
 	}
 	result.unwrap();
+
+	let mut bank = BandSplitter::new(rate);
+	let mut storage = vec![0.0; n];
+	let mut right = vec![0.0; n];
 	let scales = data.get(1 + 4 * n..).unwrap_or_default();
 	for i in 0..100 {
 		let scale = scales
 			.get(i % scales.len().max(1))
 			.map_or(1.0, |byte| f32::from(*byte) / 255.0);
-		for ((x, y), z) in bands.iter_mut().zip(&mut left).zip(input) {
+		for (x, z) in left.iter_mut().zip(input) {
 			*x = z * scale;
-			*y = *x;
+		}
+		let mut bands = bank.split(&left, &mut storage).unwrap();
+		// Analysis can amplify a valid full-rate sample past the suppressor's input limit.
+		if bands.as_slice().iter().any(|x| x.abs() > 65536.0) {
+			let before = bands.as_slice().to_vec();
+			assert_eq!(suppressor.process(&mut bands), Err(Error::OutOfRange));
+			assert_eq!(bands.as_slice(), before);
+			continue;
 		}
 		suppressor.process(&mut bands).unwrap();
-		// Gains between neighboring bins add up to little more than the input.
-		assert!(bands.iter().all(|x| x.abs() <= 4.0 * 65536.0));
-		let mut right = bands.iter().map(|x| x.clamp(-65536.0, 65536.0)).collect::<Vec<_>>();
+		assert!(bands.as_slice().iter().all(|x| x.abs() <= 4.0 * 65536.0));
+		bank.synthesize(&bands, &mut right).unwrap();
+		for x in &mut right {
+			*x = x.clamp(-65536.0, 65536.0);
+		}
 		agc.process(&mut [&mut left, &mut right]).unwrap();
 		assert!(left.iter().chain(&right).all(|x| x.abs() <= 4.001 * 65536.0));
 	}

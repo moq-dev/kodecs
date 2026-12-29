@@ -6,7 +6,10 @@ use super::*;
 fn filter_state_reaches_zero_after_a_signal() {
 	for rate in [FrameRate::Khz16, FrameRate::Khz32, FrameRate::Khz48] {
 		let n = rate.frame_samples();
-		let mut dsp = AudioProcessor::new(Stream::new(rate, 1), Stream::new(rate, 1)).unwrap();
+		let mut dsp = AudioProcessor::new(
+			Config::render(Stream::new(rate, Channels::Mono)).capture(Stream::new(rate, Channels::Mono)),
+		)
+		.unwrap();
 		let mut mic = vec![0.5; n];
 		dsp.process_capture(&mut [&mut mic]).unwrap();
 		// Each frame of silence shrinks a pole's memory to 0.023, so about 10 reach 1e-15.

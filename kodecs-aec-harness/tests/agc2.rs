@@ -1,7 +1,7 @@
 //! AGC2 over talkers, noises and knocks at each rate, alone and after noise suppression.
 #![forbid(unsafe_code)]
 
-use kodecs_aec::{Agc2, AudioProcessor, Error, FrameRate, Stream};
+use kodecs_aec::{Agc2, AudioProcessor, Channels, Config, Error, FrameRate, Stream};
 use kodecs_aec_harness::scene::{
 	babble, call, call_with, colored, convolve, decibels, hum, mix, noise, pink, power, room, speech,
 };
@@ -281,7 +281,10 @@ fn invalid_input_changes_nothing() {
 
 /// The output of a new processor for one channel.
 fn capture(rate: FrameRate, input: &[f32]) -> Vec<f32> {
-	let mut dsp = AudioProcessor::new(Stream::new(rate, 1), Stream::new(rate, 1)).unwrap();
+	let mut dsp = AudioProcessor::new(
+		Config::render(Stream::new(rate, Channels::Mono)).capture(Stream::new(rate, Channels::Mono)),
+	)
+	.unwrap();
 	let mut output = input.to_vec();
 	for frame in output.chunks_exact_mut(rate.frame_samples()) {
 		dsp.process_capture(&mut [frame]).unwrap();
@@ -326,8 +329,8 @@ fn noise_that_fades_under_suppression_is_not_raised() {
 	let rate = 16000;
 	let len = 12 * rate;
 	let capture = |input: &[f32], target: f32| {
-		let stream = Stream::new(FrameRate::Khz16, 1);
-		let mut dsp = AudioProcessor::new(stream, stream).unwrap();
+		let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
+		let mut dsp = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
 		dsp.set_agc_target_level(target).unwrap();
 		let mut output = input.to_vec();
 		for frame in output.as_chunks_mut::<160>().0 {
@@ -367,8 +370,8 @@ fn echo_is_not_raised_again() {
 	let mut near = speech(2, rate, 20 * rate, 0.03);
 	near[..10 * rate].fill(0.0);
 	let mic = mix(&[&echo, &near, &colored(4, 20 * rate, 0.97, 0.002)]);
-	let stream = Stream::new(FrameRate::Khz16, 1);
-	let dsp = AudioProcessor::new(stream, stream).unwrap();
+	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
+	let dsp = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
 	let whole = call_with(dsp, FrameRate::Khz16, &[&far], &[&mic], |_| 1);
 	let canceled = call(FrameRate::Khz16, &[&far], &[&mic], |_| 1);
 	let level = |x: &[f32], from: usize, to: usize| decibels(power(&x[from * rate..to * rate]), 1.0);

@@ -1,6 +1,6 @@
 //! Run the complete render and capture pipeline for a short synthetic call.
 
-use kodecs_aec::{AudioProcessor, FrameRate, Stream};
+use kodecs_aec::{AudioProcessor, Channels, Config, FrameRate, Stream};
 
 fn noise(sample: usize) -> f32 {
 	let mut state = (sample as u32).wrapping_add(0x9e37_79b9);
@@ -13,13 +13,10 @@ fn noise(sample: usize) -> f32 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let stream = Stream::new(FrameRate::Khz48, 1);
-	let mut processor = AudioProcessor::new(stream, stream)?;
-	processor.set_noise_suppression_aggressiveness(0.75)?;
-	processor.set_agc_target_level(0.125)?;
+	let stream = Stream::new(FrameRate::Khz48, Channels::Mono);
+	let mut processor = AudioProcessor::new(Config::render(stream).capture(stream))?;
 
 	let mut render = [0.0; 480];
-	let mut render_bands = [0.0; 480];
 	let mut capture = [0.0; 480];
 	for frame in 0..100 {
 		for (sample, (render, capture)) in render.iter_mut().zip(capture.iter_mut()).enumerate() {
@@ -34,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			*capture = echo + near;
 		}
 
-		processor.process_render(&[&render], &mut [&mut render_bands])?;
+		processor.process_render(&[&render])?;
 		let telemetry = processor.process_capture(&mut [&mut capture])?;
 		if frame % 10 == 0 {
 			println!(

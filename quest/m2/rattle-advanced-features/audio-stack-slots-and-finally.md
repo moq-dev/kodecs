@@ -91,6 +91,5 @@ DSP output bits (Opus must stay 100% bit-exact with libopus 1.6.1).
 
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - zero-alloc `Allows.antt` for these same audio cores
 - [kodecs-aac anti-misuse API](/quest/m2/anti-misuse-apis/kodecs-aac.md) - coordinate edits to `kodecs-aac/src/{decoder,encoder}.rs`
-- [kodecs-aec anti-misuse API](/quest/m2/anti-misuse-apis/kodecs-aec.md) - coordinate edits to `kodecs-aec/src/dsp.rs`
 - [kodecs-opus anti-misuse API](/quest/m2/anti-misuse-apis/kodecs-opus.md) - coordinate edits to `kodecs-opus/src/safe/`
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `tools/stack-depth` static CI verification

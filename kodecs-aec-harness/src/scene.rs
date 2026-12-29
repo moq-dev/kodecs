@@ -1,7 +1,7 @@
 //! Deterministic synthetic calls: talkers, rooms and loudspeakers, and what is left of them in the output.
 //! All of it is made up here, so the tests need no recordings.
 
-use kodecs_aec::{AudioProcessor, FrameRate, Stream, Telemetry};
+use kodecs_aec::{AudioProcessor, Channels, Config, FrameRate, Stream, Telemetry};
 use std::f64::consts::TAU;
 
 /// What came out of a call.
@@ -16,9 +16,11 @@ pub struct Call {
 /// capture frame come as many render frames as `paced` says, for as long as there are any. Noise
 /// suppression and AGC2 are off, to show what the canceller does.
 pub fn call(rate: FrameRate, render: &[&[f32]], capture: &[&[f32]], paced: impl Fn(usize) -> usize) -> Call {
-	let mut dsp = AudioProcessor::new(Stream::new(rate, render.len()), Stream::new(rate, capture.len())).unwrap();
-	dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
-	dsp.set_agc_target_level(0.0).unwrap();
+	let mut config = Config::render(Stream::new(rate, Channels::try_from(render.len()).unwrap()))
+		.capture(Stream::new(rate, Channels::try_from(capture.len()).unwrap()));
+	config.noise_suppression_aggressiveness = 0.0;
+	config.agc_target_level = 0.0;
+	let dsp = AudioProcessor::new(config).unwrap();
 	call_with(dsp, rate, render, capture, paced)
 }
 
@@ -40,9 +42,7 @@ pub fn call_with(
 				break;
 			}
 			let frames: Vec<&[f32]> = render.iter().map(|plane| &plane[played * n..][..n]).collect();
-			let mut bands = vec![vec![0.0; n]; render.len()];
-			let mut dest: Vec<&mut [f32]> = bands.iter_mut().map(Vec::as_mut_slice).collect();
-			dsp.process_render(&frames, &mut dest).unwrap();
+			dsp.process_render(&frames).unwrap();
 			played += 1;
 		}
 		let mut frames: Vec<Vec<f32>> = capture.iter().map(|plane| plane[i * n..][..n].to_vec()).collect();

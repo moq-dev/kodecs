@@ -1,7 +1,7 @@
 //! Calls in synthetic rooms, through the public path. Each bound is a few decibels short of what was
 //! measured when it was written, so that it catches a regression and not a change of rounding.
 #![forbid(unsafe_code)]
-use kodecs_aec::{AudioProcessor, Error, FrameRate, Stream};
+use kodecs_aec::{AudioProcessor, Channels, Config, Error, FrameRate, Stream};
 use kodecs_aec_harness::scene::*;
 
 const S: usize = 16000;
@@ -138,35 +138,19 @@ fn near_end_speech_alone_passes_unchanged() {
 }
 
 #[test]
-fn disabling_echo_cancellation_keeps_delay_and_clears_echo_telemetry() {
+fn bypassed_echo_cancellation_still_tracks_delay_without_echo_metrics() {
 	let far = speech(1, S, 5 * S, 0.1);
 	let mic = convolve(&far, &room(4, S, 320, 0.2, 0.5));
-	let mut dsp = AudioProcessor::new(Stream::new(FrameRate::Khz16, 1), Stream::new(FrameRate::Khz16, 1)).unwrap();
-	let mut render_out = vec![0.0; 160];
-	let mut last = None;
-	for frame in 0..499 {
-		let start = frame * 160;
-		dsp.process_render(&[&far[start..][..160]], &mut [&mut render_out])
-			.unwrap();
-		let mut capture = mic[start..][..160].to_vec();
-		last = Some(dsp.process_capture(&mut [&mut capture]).unwrap());
+	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
+	let mut config = Config::render(stream).capture(stream);
+	config.echo_cancellation = false;
+	let dsp = AudioProcessor::new(config).unwrap();
+	let call = call_with(dsp, stream.rate, &[&far], &[&mic], |_| 1);
+	for t in &call.telemetry {
+		assert_eq!((t.erle_db, t.echo_return_loss_db, t.echo_saturated), (0.0, 0.0, false));
 	}
-	let before = last.unwrap();
-	assert!(before.delay_ms > 10.0, "{before:?}");
-	dsp.set_echo_cancellation_enabled(false);
-	let start = 499 * 160;
-	dsp.process_render(&[&far[start..][..160]], &mut [&mut render_out])
-		.unwrap();
-	let mut capture = mic[start..][..160].to_vec();
-	let after = dsp.process_capture(&mut [&mut capture]).unwrap();
-	assert_eq!(
-		(after.erle_db, after.echo_return_loss_db, after.echo_saturated),
-		(0.0, 0.0, false)
-	);
-	assert!(
-		(after.delay_ms - before.delay_ms).abs() < 1.0,
-		"before={before:?} after={after:?}"
-	);
+	let last = call.telemetry.last().unwrap();
+	assert!(last.delay_ms > 10.0, "{last:?}");
 }
 
 #[test]
@@ -357,7 +341,10 @@ fn works_at_every_rate_and_mutes_the_high_bands() {
 	] {
 		let rate = 100 * capture.frame_samples();
 		let step = 100 * render.frame_samples();
-		let mut dsp = AudioProcessor::new(Stream::new(render, 1), Stream::new(capture, 1)).unwrap();
+		let mut dsp = AudioProcessor::new(
+			Config::render(Stream::new(render, Channels::Mono)).capture(Stream::new(capture, Channels::Mono)),
+		)
+		.unwrap();
 		dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
 		dsp.set_agc_target_level(0.0).unwrap();
 		// The same tones at both rates, one in each band, and an echo at once.
@@ -373,8 +360,7 @@ fn works_at_every_rate_and_mutes_the_high_bands() {
 		for frame in 0..200 {
 			let n = render.frame_samples();
 			let far: Vec<f32> = (0..n).map(|i| tone(frame * n + i, step)).collect();
-			let mut bands = vec![0.0; n];
-			dsp.process_render(&[&far], &mut [&mut bands]).unwrap();
+			dsp.process_render(&[&far]).unwrap();
 			let n = capture.frame_samples();
 			let mut mic: Vec<f32> = (0..n).map(|i| 0.5 * tone(frame * n + i, rate)).collect();
 			let before = power(&mic);
@@ -393,7 +379,11 @@ fn works_at_every_rate_and_mutes_the_high_bands() {
 fn bad_samples_leave_the_filters_alone() {
 	let far = speech(1, S, 2 * S, 0.1);
 	let mic = mix(&[&convolve(&far, &room(4, S, 320, 0.2, 0.5)), &hiss(2 * S)]);
-	let mut dsp = AudioProcessor::new(Stream::new(FrameRate::Khz16, 1), Stream::new(FrameRate::Khz16, 1)).unwrap();
+	let mut dsp = AudioProcessor::new(
+		Config::render(Stream::new(FrameRate::Khz16, Channels::Mono))
+			.capture(Stream::new(FrameRate::Khz16, Channels::Mono)),
+	)
+	.unwrap();
 	let mut control = dsp.clone();
 	for (i, (x, y)) in far
 		.as_chunks::<160>()
@@ -410,13 +400,13 @@ fn bad_samples_leave_the_filters_alone() {
 			let mut broken = y.to_vec();
 			broken[i % 160] = bad;
 			let copy = broken.clone();
-			assert_eq!(dsp.process_render(&[&broken], &mut [&mut [0.0; 160]]), Err(error));
+			assert_eq!(dsp.process_render(&[&broken]), Err(error));
 			assert_eq!(dsp.process_capture(&mut [&mut broken]), Err(error));
 			assert!(broken.iter().zip(&copy).all(|(a, b)| a.to_bits() == b.to_bits()));
 		}
 		let mut outputs = [y.to_vec(), y.to_vec()];
 		for (dsp, output) in [&mut dsp, &mut control].into_iter().zip(&mut outputs) {
-			dsp.process_render(&[x], &mut [&mut [0.0; 160]]).unwrap();
+			dsp.process_render(&[x]).unwrap();
 			dsp.process_capture(&mut [output]).unwrap();
 		}
 		assert_eq!(outputs[0], outputs[1]);
@@ -429,7 +419,11 @@ fn bad_samples_leave_the_filters_alone() {
 fn recovers_from_the_loudest_samples() {
 	let far = speech(1, S, 6 * S, 0.1);
 	let echo = convolve(&far, &room(4, S, 320, 0.2, 0.5));
-	let mut dsp = AudioProcessor::new(Stream::new(FrameRate::Khz16, 1), Stream::new(FrameRate::Khz16, 1)).unwrap();
+	let mut dsp = AudioProcessor::new(
+		Config::render(Stream::new(FrameRate::Khz16, Channels::Mono))
+			.capture(Stream::new(FrameRate::Khz16, Channels::Mono)),
+	)
+	.unwrap();
 	dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
 	dsp.set_agc_target_level(0.0).unwrap();
 	let mut left = 0.0;
@@ -447,7 +441,7 @@ fn recovers_from_the_loudest_samples() {
 				.enumerate()
 				.for_each(|(i, y)| *y = if i % 2 == 0 { 65536.0 } else { -65536.0 });
 		}
-		dsp.process_render(&[&x], &mut [&mut [0.0; 160]]).unwrap();
+		dsp.process_render(&[&x]).unwrap();
 		dsp.process_capture(&mut [&mut y]).unwrap();
 		assert!(y.iter().all(|x| x.abs() < 1.0));
 		if i >= 500 {
