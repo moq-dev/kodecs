@@ -101,6 +101,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Rattle MIR proofs, model tests, fuzz replay, FFmpeg interop | MIT |
 | [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rust, WebAssembly | Rattle MIR proofs, redacted errors, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle MIR proofs, model tests, fuzz replay, libsrt interop | Apache-2.0 |
+| [kodecs-webrtc](kodecs-webrtc) | Sans-IO RTP/RTCP, browser codec packetizers and shared zero-copy fanout ring | Rust, WebAssembly | Rattle MIR proofs, property tests, model checks and fuzz targets | MIT or Apache-2.0 |
 
 ### Linux devices
 
@@ -126,7 +127,7 @@ python3 -m http.server --bind 127.0.0.1 --directory demo/dist
 In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `kodecs-aac`,
 `kodecs-aec`, and `kodecs-opus` (with and without `+simd128`), `kodecs-h264`
 (syntax only with `--no-default-features`, decode only with `--no-default-features --features decode`,
-and the default encode+decode set), `kodecs-h265`, `kodecs-mp4`, and `kodecs-rtsp`.
+and the default encode+decode set), `kodecs-h265`, `kodecs-mp4`, `kodecs-rtsp`, and `kodecs-webrtc`.
 `just test kodecs-aac kodecs-aec` also runs both harnesses’ parity scripts on native and WebAssembly builds.
 The lab's [Rust bindings](demo/wasm/src/lib.rs) live in a separate Cargo workspace.
 

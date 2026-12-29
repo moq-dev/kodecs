@@ -1,0 +1,31 @@
+[package]
+name = "kodecs-webrtc"
+version = "0.1.0"
+description = "Sans-IO WebRTC RTP, RTCP, packetization and shared fanout primitives"
+readme = "README.md"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+include = [
+    "/build.rs",
+    "/src/**",
+    "/tests/**",
+    "/fuzz/regressions/**",
+    "/mir/**",
+    "/snek.toml",
+    "/README.md",
+    "/LICENSE*",
+]
+keywords = ["webrtc", "rtp", "rtcp", "sans-io", "media"]
+categories = ["multimedia", "network-programming", "parser-implementations"]
+
+[dependencies]
+bytes = "1"
+
+[dev-dependencies]
+klaw = "0.8"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

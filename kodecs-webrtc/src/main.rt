@@ -1,0 +1,12 @@
+#![total]
+#![never_panics]
+
+pub mod ring;
+pub mod wire;
+pub mod rtp;
+pub mod rtcp;
+pub mod twcc;
+pub mod codec;
+pub mod descriptor;
+
+fn main() -> u8 { 0 }

@@ -1,0 +1,107 @@
+//! VP8 (RFC 7741), VP9 (RFC 9628), and AV1 RTP payload descriptors.
+use crate::wire::{Error, byte, skip};
+
+fn picture_id(data: &[u8], pos: &mut usize) -> Result<(), Error> {
+    if byte(data,pos)? & 128 != 0 { skip(data,pos,1)?; }
+    Ok(())
+}
+
+// Return the payload offset and whether it starts and finishes a unit. A VP8 unit is the
+// whole frame. A VP9 unit is one spatial layer frame, delimited by the B and E bits.
+pub fn vp(data: &[u8], vp9: bool, first: bool, last: bool) -> Result<(usize,bool,bool),Error> {
+    let mut pos = 0;
+    let flags = byte(data, &mut pos)?;
+    if !vp9 {
+        if first != (flags & 0x17 == 0x10) { return Err(Error::Payload); }
+        if flags & 128 != 0 {
+            let x = byte(data,&mut pos)?;
+            if x & 128 != 0 { picture_id(data,&mut pos)?; }
+            if x & 64 != 0 { skip(data,&mut pos,1)?; }
+            if x & 48 != 0 { skip(data,&mut pos,1)?; }
+        }
+    } else {
+        if flags & 128 != 0 { picture_id(data,&mut pos)?; }
+        if flags & 32 != 0 {
+            skip(data,&mut pos,1)?;
+            if flags & 16 == 0 { skip(data,&mut pos,1)?; }
+        }
+        if flags & 16 != 0 && flags & 128 == 0 { return Err(Error::Payload); }
+        if flags & 0x50 == 0x50 {
+            for i in 0..3 {
+                let reference = byte(data,&mut pos)?;
+                if reference >> 1 == 0 { return Err(Error::Payload); }
+                if reference & 1 == 0 { break; }
+                if i == 2 { return Err(Error::Payload); }
+            }
+        }
+        if flags & 2 != 0 {
+            let ss = byte(data,&mut pos)?;
+            if ss & 16 != 0 { skip(data,&mut pos,4 * (usize::from(ss >> 5) + 1))?; }
+            if ss & 8 != 0 {
+                let count = byte(data,&mut pos)?;
+                for _ in 0..count {
+                    let group = byte(data,&mut pos)?;
+                    skip(data, &mut pos, usize::from((group >> 2) & 3))?;
+                }
+            }
+        }
+    }
+    if pos >= data.len() { return Err(Error::Payload); }
+    if vp9 { Ok((pos,flags & 8 != 0,flags & 4 != 0)) } else { Ok((pos,first,last)) }
+}
+
+// Sent AV1 units use the RTP form: no internal obu_size field or temporal delimiter.
+pub fn validate_obu(data: &[u8]) -> Result<(), Error> {
+    let (&h,tail) = data.split_first().ok_or(Error::Payload)?;
+    let kind = (h >> 3) & 15;
+    if h & 0x83 != 0 || kind == 0 || kind == 2 || kind == 8 { return Err(Error::Payload); }
+    if h & 4 != 0 && (tail.is_empty() || tail[0] & 7 != 0) { return Err(Error::Payload); }
+    Ok(())
+}
+
+// Receivers must ignore temporal delimiters and tile lists, and a sender may keep the size
+// field. Return the header and body offsets of an OBU to keep, which differ by that field.
+pub fn received_obu(data: &[u8]) -> Result<Option<(usize,usize)>, Error> {
+    let mut at = 0;
+    let h = byte(data,&mut at)?;
+    if h & 128 != 0 { return Err(Error::Payload); }
+    let kind = (h >> 3) & 15;
+    if kind == 2 || kind == 8 { return Ok(None); }
+    if h & 4 != 0 { skip(data,&mut at,1)?; }
+    let header = at;
+    if h & 2 != 0 {
+        let size = leb(data,&mut at)?;
+        if at.checked_add(size).ok_or(Error::Payload)? != data.len() { return Err(Error::Payload); }
+    }
+    Ok(Some((header,at)))
+}
+
+fn leb(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
+    let mut len = 0usize;
+    // Even a padded leb128 describes less than 256 MiB, more than any frame here.
+    for i in 0..8 {
+        let b = byte(data, pos)?;
+        let low = b & 127;
+        if i < 4 { len |= (low as usize) << (7 * i); }
+        else if low != 0 { return Err(Error::Payload); }
+        if b & 128 == 0 { return Ok(len); }
+    }
+    Err(Error::Payload)
+}
+
+pub fn av1_element(data: &[u8], offset: usize, ordinal: usize) -> Result<(usize,usize,bool,bool),Error> {
+    let &flags = data.first().ok_or(Error::Payload)?;
+    let count = usize::from((flags >> 4) & 3);
+    if flags & 0x88 == 0x88 || (count != 0 && ordinal >= count) { return Err(Error::Payload); }
+    let mut pos = if ordinal == 0 { 1 } else { offset };
+    let end = if count != 0 && ordinal == count - 1 { data.len() } else {
+        let size = leb(data, &mut pos)?;
+        pos.checked_add(size).ok_or(Error::Payload)?
+    };
+    if end <= pos || end > data.len() || (end == data.len() && count != 0 && ordinal != count - 1) {
+        return Err(Error::Payload);
+    }
+    let start = ordinal != 0 || flags & 128 == 0;
+    let finish = end != data.len() || flags & 64 == 0;
+    Ok((pos,end,start,finish))
+}

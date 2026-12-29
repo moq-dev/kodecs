@@ -22,6 +22,7 @@ members = [
     "kodecs-srt",
     "kodecs-v4l",
     "kodecs-vaapi",
+    "kodecs-webrtc",
     "rattle/kodecs_h265",
     "rattle/kodecs_yuv",
 ]
@@ -48,6 +49,7 @@ default-members = [
     "kodecs-srt",
     "kodecs-v4l",
     "kodecs-vaapi",
+    "kodecs-webrtc",
     "rattle/kodecs_h265",
     "rattle/kodecs_yuv",
 ]

@@ -293,7 +293,7 @@ clippy *crates:
 	if ! command -v cygpath > /dev/null; then
 		wasm=()
 		simd=()
-		for crate in kodecs-aac kodecs-aec kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-opus kodecs-rtsp; do
+		for crate in kodecs-aac kodecs-aec kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-opus kodecs-rtsp kodecs-webrtc; do
 			selected "$crate" || continue
 			wasm+=(--package="$crate")
 			case $crate in

@@ -20,7 +20,7 @@
 
 ## WebAssembly and measurements
 
-- `nix develop --command just clippy` checks `wasm32-unknown-unknown` for `kodecs-aac`, `kodecs-aec`, and `kodecs-opus` (with and without `+simd128`), `kodecs-h264` (all three feature sets), `kodecs-h265`, `kodecs-mp4`, and `kodecs-rtsp`.
+- `nix develop --command just clippy` checks `wasm32-unknown-unknown` for `kodecs-aac`, `kodecs-aec`, and `kodecs-opus` (with and without `+simd128`), `kodecs-h264` (all three feature sets), `kodecs-h265`, `kodecs-mp4`, `kodecs-rtsp`, and `kodecs-webrtc`.
 - [Browser lab](demo/README.md) — isolated [Rust bindings](demo/wasm/src/lib.rs). On Linux, run `nix develop .#demo --command just demo-test` for Chromium timings, WebCodecs pixel comparisons and the full module size.
 - [Benchmark report](BENCHMARKS.md) — native speed, quality, stripped sizes and a decoder-only H.264 WASM size probe. Check the measured commit before applying results to current code. Regenerate on Linux with `nix develop --command just bench-report`.
 
@@ -32,6 +32,7 @@
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
 - [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
 - [kodecs-rtsp](kodecs-rtsp/README.md) — bounded sans-I/O RTSP 1.0 session, SDP, Basic/Digest authentication, and TCP-interleaved RTP/RTCP with H.264, H.265, AAC and Opus depacketizers. Drive `Session` with `Instant::from_elapsed`. Create a `Depacketizer` from each `Event::Setup` track and a `NonZeroUsize` frame budget. Route `Event::Rtp` and `Event::Rtcp` by stream index. Packet errors are terminal.
+- [kodecs-webrtc](kodecs-webrtc/README.md) — sans-I/O RTP/RTCP wire codecs, H.264/H.265/Opus/VP8/VP9/AV1 packetizers and a shared immutable `SharedRing` with compact `ViewerCursor` state. Callers own sockets, clocks and SRTP. Use `Packetizer` for bounded payloads and `parse_rtcp` for compound feedback.
 
 ## Linux devices
 

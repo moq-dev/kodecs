@@ -1,0 +1,209 @@
+//! Unit-oriented RTP framing. Input is one NAL, one Opus packet, one
+//! VP8/VP9 frame or one AV1 OBU. The caller supplies packet and frame storage.
+use crate::wire::{Error, byte, short, put, skip};
+use crate::descriptor::{vp, validate_obu, received_obu, av1_element};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Codec { H264, H265, Opus, Vp8, Vp9, Av1 }
+
+fn nal(data: &[u8], hevc: bool) -> Result<(u8,u8,u8),Error> {
+    let (&a,tail) = data.split_first().ok_or(Error::Payload)?;
+    if a & 128 != 0 { return Err(Error::Payload); }
+    if hevc {
+        let &b = tail.first().ok_or(Error::Payload)?;
+        if b & 7 == 0 { return Err(Error::Payload); }
+        Ok((a,b,a >> 1))
+    } else { Ok((a,0,a & 31)) }
+}
+
+fn single(data: &[u8], hevc: bool) -> Result<(u8,u8,u8),Error> {
+    let (a,b,ty) = nal(data,hevc)?;
+    if (hevc && ty >= 48) || (!hevc && (ty == 0 || ty > 23)) { return Err(Error::Payload); }
+    Ok((a,b,ty))
+}
+
+// RFC 6184 STAP-A and RFC 7798 AP (no DONL). Derive the aggregate
+// header from the maximum NRI or minimum LayerId and temporal ID.
+pub fn aggregate(out: &mut [u8], pos: usize, hevc: bool, data: &[u8]) -> Result<usize,Error> {
+    let (a,b,_) = single(data,hevc)?;
+    if data.len() > 65535 { return Err(Error::Limit); }
+    let mut at = pos;
+    let mut header = 0;
+    if hevc {
+        let mut layer = ((a & 1) << 5) | (b >> 3);
+        let mut tid = b & 7;
+        if pos != 0 {
+            let (x,y,_) = nal(out,true)?;
+            layer = layer.min(((x & 1) << 5) | (y >> 3));
+            tid = tid.min(y & 7);
+        }
+        put(out, &mut header, &[96 | (layer >> 5), (layer << 3) | tid])?;
+    } else {
+        let mut nri = a & 96;
+        if pos != 0 { nri = nri.max(*out.first().ok_or(Error::Short)? & 96); }
+        put(out, &mut header, &[24 | nri])?;
+    }
+    if pos == 0 { at = header; }
+    put(out,&mut at,&(data.len() as u16).to_be_bytes())?;
+    put(out,&mut at,data)?;
+    Ok(at)
+}
+
+pub fn fragment(codec: Codec, data: &[u8], offset: usize, out: &mut [u8], predicted: bool) -> Result<(usize,usize),Error> {
+    if data.is_empty() || offset >= data.len() || out.len() > 65535 { return Err(Error::Payload); }
+    let first = offset == 0;
+    let mut start = offset;
+    let mut at = 0;
+    match codec {
+        Codec::Opus => {
+            opus(data)?;
+            if !first || data.len() > out.len() { return Err(Error::Limit); }
+        },
+        Codec::H264 | Codec::H265 => {
+            let hevc = codec == Codec::H265;
+            let (a,b,ty) = single(data,hevc)?;
+            if data.len() > out.len() {
+                let width = if hevc { 2 } else { 1 };
+                if first { start = width; }
+                if start >= data.len() || out.len() <= width + 1 { return Err(Error::Limit); }
+                let end = data.len() - start <= out.len() - (width + 1);
+                let flags = if first { 128 } else if end { 64 } else { 0 };
+                if hevc { put(out,&mut at,&[98 | (a & 1), b, ty | flags])?; }
+                else { put(out,&mut at,&[28 | (a & 96),ty | flags])?; }
+            }
+        },
+        _ => {
+            if out.len() < 2 { return Err(Error::Limit); }
+            let last = data.len() - offset < out.len();
+            let tag = if codec == Codec::Vp8 { if first { 16 } else { 0 } }
+            else if codec == Codec::Vp9 {
+                (if first { 8 } else { 0 }) | (if last { 4 } else { 0 }) | (if predicted { 64 } else { 0 })
+            } else {
+                if first { validate_obu(data)?; }
+                let sequence = first && (*data.first().ok_or(Error::Payload)? >> 3) & 15 == 1;
+                16 | (if first { 0 } else { 128 }) | (if last { 0 } else { 64 }) | (if sequence { 8 } else { 0 })
+            };
+            put(out,&mut at,&[tag])?;
+        },
+    }
+    let remaining = out.len().checked_sub(at).ok_or(Error::Limit)?;
+    let end = data.len().min(start.saturating_add(remaining));
+    if end <= start { return Err(Error::Limit); }
+    put(out,&mut at,data.get(start..end).ok_or(Error::Payload)?)?;
+    Ok((end,at))
+}
+
+#[derive(Clone,Copy,Drop)]
+pub struct Piece {
+    pub from: usize, pub end: usize, pub start: bool, pub finish: bool,
+    pub prefix: [u8;2], pub len: usize,
+}
+
+fn piece(from: usize, end: usize, start: bool, finish: bool) -> Piece {
+    Piece { from,end,start,finish,prefix:[0,0],len:0 }
+}
+
+fn video(data: &[u8], hevc: bool, offset: usize, ordinal: usize) -> Result<Piece,Error> {
+    let (a,b,ty) = nal(data,hevc)?;
+    let width = if hevc { 2 } else { 1 };
+    if ty == (if hevc { 48 } else { 24 }) {
+        let mut at = if ordinal == 0 { width } else { offset };
+        let n = short(data,&mut at)?;
+        let from = at;
+        skip(data,&mut at,n as usize)?;
+        if hevc && ordinal == 0 && at == data.len() { return Err(Error::Payload); }
+        single(data.get(from..at).ok_or(Error::Payload)?,hevc)?;
+        return Ok(piece(from,at,true,true));
+    }
+    if ty != (if hevc { 49 } else { 28 }) {
+        single(data,hevc)?;
+        return Ok(piece(0,data.len(),true,true));
+    }
+    let mut pos = width;
+    let f = byte(data,&mut pos)?;
+    if f & 192 == 192 || pos >= data.len() { return Err(Error::Payload); }
+    let mut item = piece(pos,data.len(),f & 128 != 0,f & 64 != 0);
+    item.prefix = if hevc { [(a & 1) | ((f & 63) << 1), b] } else { [(a & 96) | (f & 31),0] };
+    item.len = width;
+    single(&item.prefix,hevc)?;
+    Ok(item)
+}
+
+// One element at a time, even for AP and W=0 AV1 aggregation.
+pub fn unpack(codec: Codec, data: &[u8], offset: usize, ordinal: usize, first: bool, last: bool) -> Result<Piece,Error> {
+    if data.is_empty() || data.len() > 65535 { return Err(Error::Payload); }
+    match codec {
+        Codec::Opus => {
+            if !first || !last { return Err(Error::Payload); }
+            opus(data)?;
+            Ok(piece(0,data.len(),true,true))
+        },
+        Codec::H264 | Codec::H265 => video(data,codec == Codec::H265,offset,ordinal),
+        Codec::Vp8 | Codec::Vp9 => {
+            let (from,start,finish) = vp(data,codec == Codec::Vp9,first,last)?;
+            Ok(piece(from,data.len(),start,finish))
+        },
+        Codec::Av1 => {
+            let (from,end,start,finish) = av1_element(data,offset,ordinal)?;
+            Ok(piece(from,end,start,finish))
+        },
+    }
+}
+
+// The bytes to cut from a reassembled unit, or None to drop it.
+pub fn trim(codec: Codec, data: &[u8]) -> Result<Option<(usize,usize)>,Error> {
+    if codec == Codec::Av1 { received_obu(data) } else { Ok(Some((0,0))) }
+}
+
+pub fn next_sequence(previous: u16) -> u16 { previous.wrapping_add(1) }
+
+// RFC 6716 sections 3.1 and 3.2. Validate framing without interpreting the coded audio.
+fn opus(payload: &[u8]) -> Result<(), Error> {
+    let (&toc, mut data) = payload.split_first().ok_or(Error::Payload)?;
+    let config = toc >> 3;
+    let duration = if config < 12 {
+        match config & 3 { 0 => 480, 1 => 960, 2 => 1920, _ => 2880 }
+    } else if config < 16 {
+        if config & 1 == 0 { 480 } else { 960 }
+    } else {
+        match config & 3 { 0 => 120, 1 => 240, 2 => 480, _ => 960 }
+    };
+    let (count, vbr) = match toc & 3 {
+        0 => (1u8, false),
+        1 => (2, false),
+        2 => (2, true),
+        _ => {
+            let (&code, tail) = data.split_first().ok_or(Error::Payload)?;
+            data = tail;
+            if code & 64 != 0 {
+                for _ in payload {
+                    let (&n, tail) = data.split_first().ok_or(Error::Payload)?;
+                    let pad = if n == 255 { 254 } else { n as usize };
+                    data = tail.get(..tail.len().checked_sub(pad).ok_or(Error::Payload)?).ok_or(Error::Payload)?;
+                    if n != 255 { break; }
+                }
+            }
+            (code & 63, code & 128 != 0)
+        }
+    };
+    let samples = (count as u32).checked_mul(duration).ok_or(Error::Payload)?;
+    if count == 0 || samples > 5760 { return Err(Error::Payload); }
+    if vbr {
+        let mut used = 0usize;
+        for _ in 1..count {
+            let (&n, tail) = data.split_first().ok_or(Error::Payload)?;
+            data = tail;
+            let mut len = n as usize;
+            if n >= 252 {
+                let (&extra, tail) = data.split_first().ok_or(Error::Payload)?;
+                len += 4 * (extra as usize);
+                data = tail;
+            }
+            used = used.checked_add(len).ok_or(Error::Payload)?;
+        }
+        if data.len().checked_sub(used).ok_or(Error::Payload)? > 1275 { return Err(Error::Payload); }
+    } else if data.len() % (count as usize) != 0 || data.len() / (count as usize) > 1275 {
+        return Err(Error::Payload);
+    }
+    Ok(())
+}

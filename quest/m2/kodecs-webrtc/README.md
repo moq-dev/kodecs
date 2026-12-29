@@ -63,7 +63,6 @@ Shared rules for every child:
 
 ## Related
 
-- [rtp-rtcp-and-fanout](/quest/m2/kodecs-webrtc/rtp-rtcp-and-fanout.md)
 - [stun-ice-and-sdp](/quest/m2/kodecs-webrtc/stun-ice-and-sdp.md)
 - [srtp-and-session](/quest/m2/kodecs-webrtc/srtp-and-session.md)
 - [#555](https://github.com/moq-dev/kodecs/issues/555) - closed `str0m` fork proposal; superseded by this clean-room native-Rattle design

@@ -1,0 +1,147 @@
+//! One member of an RFC 3550 compound packet or RFC 5506 reduced-size feedback.
+use crate::wire::{Error, byte, short, word, put, skip};
+use crate::ring::Nack;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Kind { Sr, Rr, Nack, Pli, Fir, Twcc, Other }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Control {
+    pub kind: Kind,
+    pub sender: u32,
+    pub media: u32,
+    pub size: usize,
+    pub end: usize,
+}
+
+fn bounds(kind: Kind, len: usize) -> Result<(u8,u8), Error> {
+    // libwebrtc pads TWCC by 1 to 3 bytes, so its unpadded length is unaligned.
+    if len < 8 || len > 65535 || (len % 4 != 0 && kind != Kind::Twcc) { return Err(Error::Rtcp); }
+    match kind {
+        Kind::Sr | Kind::Rr => {
+            let base = if kind == Kind::Sr { 28 } else { 8 };
+            let blocks = len.checked_sub(base).ok_or(Error::Rtcp)?;
+            if blocks % 24 != 0 || blocks / 24 > 31 { return Err(Error::Rtcp); }
+            Ok((if kind == Kind::Sr { 200 } else { 201 }, (blocks / 24) as u8))
+        },
+        Kind::Nack if len >= 16 => Ok((205, 1)),
+        Kind::Pli if len == 12 => Ok((206, 1)),
+        Kind::Fir if len >= 20 && (len - 12) % 8 == 0 => Ok((206, 4)),
+        Kind::Twcc if len >= 20 => Ok((205, 15)),
+        _ => Err(Error::Rtcp),
+    }
+}
+
+pub fn control(data: &[u8]) -> Result<Control, Error> {
+    let mut at = 0;
+    let flags = byte(data, &mut at)?;
+    if flags >> 6 != 2 { return Err(Error::Rtcp); }
+    let pt = byte(data, &mut at)?;
+    let size = (usize::from(short(data, &mut at)?) + 1) * 4;
+    let packet = data.get(..size).ok_or(Error::Short)?;
+    let kind = match (pt, flags & 31) {
+        (200, _) => Kind::Sr, (201, _) => Kind::Rr, (205, 1) => Kind::Nack,
+        (206, 1) => Kind::Pli, (206, 4) => Kind::Fir, (205, 15) => Kind::Twcc,
+        // Every full compound carries SDES. Skip the types this crate has no use for.
+        _ => {
+            if pt < 192 || pt > 223 { return Err(Error::Rtcp); }
+            return Ok(Control { kind: Kind::Other, sender: 0, media: 0, size, end: size });
+        },
+    };
+    let mut end = size;
+    if flags & 32 != 0 {
+        let &pad = packet.last().ok_or(Error::Rtcp)?;
+        // libwebrtc also concatenates padded TWCC members into one datagram.
+        if pad == 0 || (data.len() != size && kind != Kind::Twcc) { return Err(Error::Rtcp); }
+        end = size.checked_sub(pad as usize).ok_or(Error::Rtcp)?;
+    }
+    let sender = word(packet, &mut at)?;
+    let media = if kind == Kind::Sr || kind == Kind::Rr { 0 } else { word(packet, &mut at)? };
+    if bounds(kind, end)?.1 != flags & 31 { return Err(Error::Rtcp); }
+    Ok(Control { kind, sender, media, size, end })
+}
+
+pub fn write_control(out: &mut [u8], kind: Kind, sender: u32, media: u32, size: usize) -> Result<usize, Error> {
+    let (pt, count) = bounds(kind, size)?;
+    if size > out.len() || size < 4 || size > 65535 { return Err(Error::Short); }
+    if size % 4 != 0 { return Err(Error::Rtcp); }
+    let mut at = 0;
+    put(out, &mut at, &[128 | count, pt])?;
+    put(out, &mut at, &((size / 4 - 1) as u16).to_be_bytes())?;
+    put(out, &mut at, &sender.to_be_bytes())?;
+    if kind != Kind::Sr && kind != Kind::Rr { put(out, &mut at, &media.to_be_bytes())?; }
+    Ok(at)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct SenderInfo { pub ntp: u64, pub timestamp: u32, pub packets: u32, pub octets: u32 }
+
+pub fn sender_info(data: &[u8]) -> Result<SenderInfo, Error> {
+    let mut at = 0;
+    let ntp = (u64::from(word(data, &mut at)?) << 32) | u64::from(word(data, &mut at)?);
+    Ok(SenderInfo { ntp, timestamp: word(data, &mut at)?, packets: word(data, &mut at)?, octets: word(data, &mut at)? })
+}
+
+pub fn write_sender(out: &mut [u8], info: SenderInfo) -> Result<(), Error> {
+    let mut at = 0;
+    put(out, &mut at, &info.ntp.to_be_bytes())?;
+    put(out, &mut at, &info.timestamp.to_be_bytes())?;
+    put(out, &mut at, &info.packets.to_be_bytes())?;
+    put(out, &mut at, &info.octets.to_be_bytes())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Report {
+    pub source: u32, pub fraction_lost: u8, pub lost: i32, pub highest_sequence: u32,
+    pub jitter: u32, pub last_sr: u32, pub delay: u32,
+}
+
+pub fn report(data: &[u8]) -> Result<Report, Error> {
+    let mut at = 0;
+    let source = word(data, &mut at)?;
+    let fraction_lost = byte(data, &mut at)?;
+    let high = byte(data, &mut at)?;
+    let sign = if high < 128 { 0 } else { 255 };
+    let lost = i32::from_be_bytes([sign, high, byte(data, &mut at)?, byte(data, &mut at)?]);
+    Ok(Report { source, fraction_lost, lost, highest_sequence: word(data, &mut at)?,
+        jitter: word(data, &mut at)?, last_sr: word(data, &mut at)?, delay: word(data, &mut at)? })
+}
+
+pub fn write_report(out: &mut [u8], r: Report) -> Result<(), Error> {
+    if r.lost < -8388608 || r.lost > 8388607 { return Err(Error::Rtcp); }
+    let mut at = 0;
+    let [_,a,b,c] = r.lost.to_be_bytes();
+    put(out, &mut at, &r.source.to_be_bytes())?;
+    put(out, &mut at, &[r.fraction_lost, a, b, c])?;
+    put(out, &mut at, &r.highest_sequence.to_be_bytes())?;
+    put(out, &mut at, &r.jitter.to_be_bytes())?;
+    put(out, &mut at, &r.last_sr.to_be_bytes())?;
+    put(out, &mut at, &r.delay.to_be_bytes())
+}
+
+pub fn nack(data: &[u8]) -> Result<Nack, Error> {
+    let mut at = 0;
+    Ok(Nack { pid: short(data, &mut at)?, blp: short(data, &mut at)? })
+}
+
+pub fn write_nack(out: &mut [u8], n: Nack) -> Result<(), Error> {
+    let mut at = 0;
+    put(out, &mut at, &n.pid.to_be_bytes())?;
+    put(out, &mut at, &n.blp.to_be_bytes())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Fir { pub source: u32, pub sequence: u8 }
+
+pub fn fir(data: &[u8]) -> Result<Fir, Error> {
+    let mut at = 0;
+    let f = Fir { source: word(data, &mut at)?, sequence: byte(data, &mut at)? };
+    skip(data, &mut at, 3)?;
+    Ok(f)
+}
+
+pub fn write_fir(out: &mut [u8], f: Fir) -> Result<(), Error> {
+    let mut at = 0;
+    put(out, &mut at, &f.source.to_be_bytes())?;
+    put(out, &mut at, &[f.sequence,0,0,0])
+}

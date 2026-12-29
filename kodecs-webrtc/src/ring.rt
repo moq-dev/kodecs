@@ -1,0 +1,50 @@
+use crate::wire::Error;
+
+// The extended index, never the wrapping RTP sequence, selects the slot.
+// Restrict the retained history to one unambiguous half-cycle (RFC 3550).
+pub fn slot(index: u64, capacity: u16) -> Result<usize, Error> {
+    if capacity == 0 || capacity > 32768 { return Err(Error::Limit); }
+    Ok((index % capacity as u64) as usize)
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Nack { pub pid: u16, pub blp: u16 }
+
+pub fn requested(nack: Nack, bit: u8) -> Option<u16> {
+    if bit == 0 { return Some(nack.pid); }
+    if bit > 16 || (nack.blp >> (bit - 1)) & 1 == 0 { return None; }
+    Some(nack.pid.wrapping_add(bit as u16))
+}
+
+pub fn lookup(sent: u64, first: u64, offset: u16, sequence: u16) -> Option<u64> {
+    let last = sent.checked_sub(1)?;
+    let age = low(last).wrapping_add(offset).wrapping_sub(sequence);
+    let index = last.checked_sub(age as u64)?;
+    if index < first || age >= 32768 { return None; }
+    Some(index)
+}
+
+fn low(index: u64) -> u16 {
+    let bytes = index.to_le_bytes();
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+pub fn advance(index: u64) -> Result<u64, Error> {
+    index.checked_add(1).ok_or(Error::Exhausted)
+}
+
+pub fn oldest(next: u64, capacity: u16) -> u64 { next.saturating_sub(capacity as u64) }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Stream {
+    pub ssrc: u32,
+    pub payload_type: u8,
+    pub first_sequence: u16,
+}
+
+pub fn offset(first: u64, sequence: u16) -> u16 { sequence.wrapping_sub(low(first)) }
+
+pub fn stamp(stream: Stream, sequence_offset: u16, index: u64, time: u32, time_offset: u32, marker: bool) -> crate::rtp::Header {
+    crate::rtp::Header { marker, payload_type: stream.payload_type, ssrc: stream.ssrc,
+        sequence: low(index).wrapping_add(sequence_offset), timestamp: time.wrapping_add(time_offset) }
+}

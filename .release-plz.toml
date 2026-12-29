@@ -20,3 +20,6 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # `<package>-v<version>` (release-plz tags only what it publishes, and `just semver` fails
 # every breaking change without the tag), adds its crates.io trusted publisher (repository
 # moq-dev/kodecs, workflow release.yml, environment publish), then deletes its entry.
+[[package]]
+name = "kodecs-webrtc"
+release = false

@@ -54,10 +54,6 @@ edge cases outside WHIP/WHEP, or SRTP/DTLS encryption (owned by
 
 - linux - run `just rattle-prove`, `just ci`, and `just rattle-package`.
 
-## Required
-
-- [rtp-rtcp-and-fanout](/quest/m2/kodecs-webrtc/rtp-rtcp-and-fanout.md) - bootstraps the `kodecs-webrtc` native-Rattle crate and shared workspace plumbing
-
 ## Related
 
 - [kodecs-webrtc](/quest/m2/kodecs-webrtc/README.md)

@@ -1,0 +1,138 @@
+//! RFC 3550 section 5, RFC 8285 and RFC 4588.
+use crate::wire::{Error, byte, short, word, skip, put};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Header {
+    pub marker: bool,
+    pub payload_type: u8,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Layout {
+    pub header: Header,
+    pub csrc_end: usize,
+    pub profile: u16,
+    pub start: usize,
+    pub end: usize,
+    pub padding: u8,
+}
+
+fn one_byte(profile: u16) -> Result<bool, Error> {
+    if profile == 0xbede { return Ok(true); }
+    if profile & 0xfff0 != 0x1000 { return Err(Error::Extension); }
+    Ok(false)
+}
+
+pub fn parse_header(data: &[u8]) -> Result<Layout, Error> {
+    if data.len() > 65535 { return Err(Error::Limit); }
+    let mut pos = 0;
+    let flags = byte(data, &mut pos)?;
+    if flags >> 6 != 2 { return Err(Error::Rtp); }
+    let pt = byte(data, &mut pos)?;
+    let header = Header { marker: pt & 128 != 0, payload_type: pt & 127,
+        sequence: short(data, &mut pos)?, timestamp: word(data, &mut pos)?, ssrc: word(data, &mut pos)? };
+    skip(data, &mut pos, usize::from(flags & 15) * 4)?;
+    let csrc_end = pos;
+    let mut profile = 0;
+    if flags & 16 != 0 {
+        profile = short(data, &mut pos)?;
+        one_byte(profile)?;
+        let n = short(data, &mut pos)?;
+        skip(data, &mut pos, usize::from(n) * 4)?;
+    }
+    let mut padding = 0;
+    if flags & 32 != 0 {
+        padding = *data.last().ok_or(Error::Short)?;
+        if padding == 0 { return Err(Error::Rtp); }
+    }
+    let end = data.len().checked_sub(padding as usize).ok_or(Error::Rtp)?;
+    if end < pos { return Err(Error::Rtp); }
+    Ok(Layout { header, csrc_end, profile, start: pos, end, padding })
+}
+
+pub fn csrc(data: &[u8]) -> Result<u32, Error> {
+    let mut at = 0;
+    word(data, &mut at)
+}
+
+// Return the ID and the extent of its borrowed value. ID 0 is padding.
+// One-byte ID 15, or ID 0 with a length, terminates parsing (RFC 8285 section 4.2).
+pub fn extension(data: &[u8], profile: u16) -> Result<(u8, usize, usize), Error> {
+    let mut at = 0;
+    let tag = byte(data, &mut at)?;
+    if tag == 0 { return Ok((0, 1, 1)); }
+    let (id, size) = if one_byte(profile)? {
+        if tag >> 4 == 15 || tag >> 4 == 0 { return Ok((0, data.len(), data.len())); }
+        (tag >> 4, usize::from(tag & 15) + 1)
+    } else {
+        (tag, byte(data, &mut at)? as usize)
+    };
+    let start = at;
+    skip(data, &mut at, size)?;
+    Ok((id, start, at))
+}
+
+pub fn write_extension(out: &mut [u8], profile: u16, id: u8, data: &[u8]) -> Result<usize, Error> {
+    if id == 0 || data.len() > 255 { return Err(Error::Extension); }
+    let mut at = 0;
+    if one_byte(profile)? {
+        if id > 14 || data.is_empty() || data.len() > 16 { return Err(Error::Extension); }
+        put(out, &mut at, &[(id << 4) | (data.len() as u8 - 1)])?;
+    } else {
+        put(out, &mut at, &[id, data.len() as u8])?;
+    }
+    put(out, &mut at, data)?;
+    Ok(at)
+}
+
+pub fn write_header(out: &mut [u8], h: Header, sources: &[u32], profile: u16, size: usize, padding: u8) -> Result<usize, Error> {
+    if h.payload_type > 127 || sources.len() > 15 || size > 65535 { return Err(Error::Rtp); }
+    let mut flags = 128 | sources.len() as u8;
+    if padding != 0 { flags |= 32; }
+    if profile != 0 { one_byte(profile)?; flags |= 16; }
+    else if size != 0 { return Err(Error::Extension); }
+    let mut pos = 0;
+    put(out, &mut pos, &[flags, h.payload_type | if h.marker { 128 } else { 0 }])?;
+    put(out, &mut pos, &h.sequence.to_be_bytes())?;
+    put(out, &mut pos, &h.timestamp.to_be_bytes())?;
+    put(out, &mut pos, &h.ssrc.to_be_bytes())?;
+    for &s in sources { put(out, &mut pos, &s.to_be_bytes())?; }
+    if profile != 0 {
+        put(out, &mut pos, &profile.to_be_bytes())?;
+        put(out, &mut pos, &(((size + 3) / 4) as u16).to_be_bytes())?;
+    }
+    Ok(pos)
+}
+
+pub fn finish_rtp(out: &mut [u8], start: usize, payload: &[u8], padding: u8) -> Result<usize, Error> {
+    let mut at = start;
+    for _ in 0..((4 - start % 4) % 4) { put(out, &mut at, &[0])?; }
+    put(out, &mut at, payload)?;
+    if padding != 0 {
+        for _ in 1..padding { put(out, &mut at, &[0])?; }
+        put(out, &mut at, &[padding])?;
+    }
+    if at > 65535 { return Err(Error::Limit); }
+    Ok(at)
+}
+
+pub fn rtx_sequence(data: &[u8]) -> Result<u16, Error> {
+    let mut pos = 0;
+    short(data, &mut pos)
+}
+
+pub fn write_osn(sequence: u16) -> [u8; 2] { sequence.to_be_bytes() }
+
+pub fn abs_send_time(data: &[u8]) -> Result<u32, Error> {
+    let &[a,b,c] = data else { return Err(Error::Extension) };
+    Ok(u32::from_be_bytes([0,a,b,c]))
+}
+
+pub fn write_abs_send_time(value: u32) -> Result<[u8; 3], Error> {
+    if value > 0xffffff { return Err(Error::Extension); }
+    let [_,a,b,c] = value.to_be_bytes();
+    Ok([a,b,c])
+}

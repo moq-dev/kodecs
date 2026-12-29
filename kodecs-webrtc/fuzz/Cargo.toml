@@ -1,0 +1,35 @@
+[package]
+name = "kodecs-webrtc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kodecs-webrtc = { path = ".." }
+
+[[bin]]
+name = "webrtc_rtp"
+path = "fuzz_targets/webrtc_rtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_rtcp"
+path = "fuzz_targets/webrtc_rtcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_codec"
+path = "fuzz_targets/webrtc_codec.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

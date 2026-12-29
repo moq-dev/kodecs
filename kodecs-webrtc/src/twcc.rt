@@ -1,0 +1,82 @@
+//! draft-holmer-rmcat-transport-wide-cc-extensions section 3.1.
+//! Status symbols are expanded into caller storage, never into a peer-sized allocation.
+use crate::wire::{Error, byte, short, put};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Timing { pub base: u16, pub reference: u32, pub feedback: u8 }
+
+pub fn timing(data: &[u8]) -> Result<(Timing,u16), Error> {
+    let mut at = 0;
+    let base = short(data, &mut at)?;
+    let count = short(data, &mut at)?;
+    let reference = u32::from_be_bytes([0, byte(data,&mut at)?, byte(data,&mut at)?, byte(data,&mut at)?]);
+    Ok((Timing { base, reference, feedback: byte(data, &mut at)? }, count))
+}
+
+// A run may not exceed the remaining count. A vector's unused symbols are padding.
+pub fn read_deltas(data: &[u8], deltas: &mut [i32]) -> Result<(), Error> {
+    if deltas.len() != timing(data)?.1 as usize { return Err(Error::Limit); }
+    let mut at = 8;
+    let mut left = 0usize;
+    let mut vector = 0u16;
+    let mut bits = 0;
+    let mut run = 0;
+    for value in deltas.iter_mut() {
+        if left == 0 {
+            vector = short(data, &mut at)?;
+            if vector & 0x8000 == 0 {
+                bits = 0;
+                run = (vector >> 13) & 3;
+                left = usize::from(vector & 8191);
+                if left == 0 { return Err(Error::Rtcp); }
+            } else if vector & 0x4000 == 0 {
+                bits = 1; left = 14;
+            } else { bits = 2; left = 7; }
+        }
+        let symbol = if bits == 0 { run }
+            else if bits == 1 { (vector >> 13) & 1 } else { (vector >> 12) & 3 };
+        if symbol == 3 { return Err(Error::Rtcp); }
+        *value = symbol as i32;
+        vector = if bits == 1 { vector << 1 } else { vector << 2 };
+        left = left.checked_sub(1).ok_or(Error::Rtcp)?;
+    }
+    if bits == 0 && left != 0 { return Err(Error::Rtcp); }
+    for value in deltas.iter_mut() {
+        *value = if *value == 0 { 65536 }
+            else if *value == 1 { byte(data, &mut at)? as i32 }
+            else { i16::from_be_bytes(short(data, &mut at)?.to_be_bytes()) as i32 };
+    }
+    let rest = data.get(at..).ok_or(Error::Short)?;
+    if rest.len() > 3 { return Err(Error::Rtcp); }
+    for &b in rest { if b != 0 { return Err(Error::Rtcp); } }
+    Ok(())
+}
+
+// Canonical writer uses two-bit vectors. 65536 is outside both delta domains.
+pub fn write_deltas(out: &mut [u8], t: Timing, deltas: &[i32]) -> Result<usize, Error> {
+    if t.reference > 0xffffff || deltas.len() > 65535 { return Err(Error::Limit); }
+    let mut at = 0;
+    put(out, &mut at, &t.base.to_be_bytes())?;
+    put(out, &mut at, &(deltas.len() as u16).to_be_bytes())?;
+    let [_,a,b,c] = t.reference.to_be_bytes();
+    put(out, &mut at, &[a,b,c,t.feedback])?;
+    for chunk in deltas.chunks(7) {
+        let mut vector = 0xc000u16;
+        let mut mask = 0x1000u16;
+        for &delta in chunk {
+            if delta != 65536 {
+                vector |= if delta >= 0 && delta <= 255 { mask } else { mask << 1 };
+            }
+            mask >>= 2;
+        }
+        put(out, &mut at, &vector.to_be_bytes())?;
+    }
+    for &delta in deltas {
+        if delta == 65536 { continue; }
+        if delta >= 0 && delta <= 255 { put(out, &mut at, &[delta as u8])?; }
+        else if delta >= -32768 && delta <= 32767 { put(out, &mut at, &(delta as i16).to_be_bytes())?; }
+        else { return Err(Error::Rtcp); }
+    }
+    for _ in 0..((4 - at % 4) % 4) { put(out, &mut at, &[0])?; }
+    Ok(at)
+}
