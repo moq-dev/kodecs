@@ -21,6 +21,7 @@ pub mod slice;
 pub mod sps;
 pub mod vps;
 pub mod vui;
+pub mod write;
 
 /// 0 if the cases find no wrong byte.
 fn main() -> u8 {

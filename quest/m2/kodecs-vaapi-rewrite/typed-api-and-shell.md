@@ -34,8 +34,8 @@ Decided 2026-12-28 (maintainer, `/quest-plan`):
   `Display`'s raw bindgen methods (`query_config_profiles`,
   `query_config_entrypoints`, `query_image_formats`, `create_surfaces`)
   `pub(crate)`.
-- ✅ **Ship one breaking `0.11.0` release** after `h265-dpb.md` and
-  `h265-header-writer.md` land, leaving `kodecs-vaapi/Cargo.toml` at `0.10.x`
+- ✅ **Ship one breaking `0.11.0` release** after the VA-API H.265 work lands,
+  leaving `kodecs-vaapi/Cargo.toml` at `0.10.x`
   with a `feat(kodecs-vaapi)!:` commit title so `release-plz` performs the
   `0.10 -> 0.11` bump.
 
@@ -109,10 +109,6 @@ Decided 2026-12-28 (maintainer, `/quest-plan`):
 ## Hosts
 
 - linux - `just miri kodecs-vaapi` and `just ci` run on Linux (plus `just vaapi` on an Intel/AMD render node when available)
-
-## Required
-
-- [H.265 header writer](/quest/m2/kodecs-vaapi-rewrite/h265-header-writer.md)
 
 ## Related
 

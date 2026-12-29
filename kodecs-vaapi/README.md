@@ -45,8 +45,8 @@ requires the caller to recreate it before more submissions.
   The encoder uses VBR with the configured bitrate as its peak on Intel iHD when
   available. H.264 targets 90% of that peak and H.265 targets 100%. Other drivers
   use CBR. The bitrate can change between frames. H.265 is Main
-  profile with its VPS, SPS, PPS, and slice headers written here, its coding
-  tools following what the driver reports, and its coded size following the
+  profile with its VPS, SPS, PPS, and slice headers written by the proven
+  `kodecs-h265` core, its coding tools following what the driver reports, and its coded size following the
   driver's surface alignment, so the crop holds on radeonsi, which rewrites the
   SPS at that alignment. Three inputs:
   tightly-packed NV12 from the CPU, an NV12 DMA-BUF at the encoder's size
@@ -147,8 +147,8 @@ advisories checked, not a guarantee that no undisclosed vulnerabilities exist.
 ## Layout
 
 - `src/`: libva bindings (`bindings`, `display`, `surface`, `buffer`, ...), the
-  H.265 DPB from `kodecs_h265::dpb`, the H.265
-  header writer (`encode/h265.rs`), the thin encode
+  H.265 DPB from `kodecs_h265::dpb`, which uses kodecs-h265 syntax parsing, the H.265
+  header packing (`encode/h265.rs`; `kodecs-h265` writes the headers), the thin encode
   and decode drivers (`encode`, `decode`), DMA-BUF import (`dmabuf`), video
   post-processing (`vpp`), and the color space both share (`color`). kodecs-h264
   supplies both the H.264 syntax and the H.264 DPB.

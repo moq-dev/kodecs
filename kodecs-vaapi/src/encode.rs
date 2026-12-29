@@ -11,8 +11,9 @@
 //! drives libva directly for surface upload +
 //! slice submission, rather than vendoring cros-codecs's generic multi-backend
 //! encoder framework. The per-frame VA buffer population is ported from
-//! cros-codecs's `encoder/stateless/h264/vaapi.rs`. H.265 writes its own
-//! parameter sets and slice headers (see `h265.rs`).
+//! cros-codecs's `encoder/stateless/h264/vaapi.rs`. H.265 parameter sets and
+//! slice headers come from the proven `kodecs-h265` writer and are packed by
+//! `h265.rs` alongside the VA buffers.
 //!
 //! AV1 emits low-overhead OBUs, with a temporal delimiter per picture and a
 //! sequence header on each keyframe. H.264 and H.265 use Annex B.

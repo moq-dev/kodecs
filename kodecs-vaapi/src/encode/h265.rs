@@ -1,9 +1,9 @@
-//! The H.265 half of the encoder: Main profile parameter sets and slice headers
-//! written here, and the VA-API buffers that describe each picture.
+//! The H.265 half of the encoder: VA-API buffers that describe each picture,
+//! using `kodecs-h265` for Main-profile parameter sets and slice headers.
 //!
-//! The parameter sets and slice headers are written here and handed to the
-//! driver packed, so it produces only the slice data. That is what ffmpeg's
-//! `hevc_vaapi` does, and the path the Intel and AMD drivers are exercised on.
+//! The headers from `kodecs-h265` are handed to the driver packed, so it
+//! produces only the slice data. That is what ffmpeg's `hevc_vaapi` does, and
+//! the path the Intel and AMD drivers are exercised on.
 //! A driver must take the packed parameter sets, since VA's sequence parameters
 //! cannot carry the conformance window or the VUI; one that does not take
 //! packed slice headers writes them itself, from parameter buffers that
@@ -19,19 +19,17 @@
 
 use anyhow::{anyhow, bail};
 
-use super::{bits::Rbsp, Config, Reference};
+use super::{Config, Reference};
 use crate::{
 	bindings, Display, EncCodedBuffer, Picture, VAConfigAttrib, VAConfigAttribType, VAEncPackedHeaderType,
 	VAEntrypoint, VAProfile, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
 	VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
 };
+use kodecs_h265::{PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools as WriteTools, VpsBuilder};
 
 /// NAL unit types, H.265 Table 7-1.
 const TRAIL_R: u8 = 1;
 const IDR_W_RADL: u8 = 19;
-const VPS: u8 = 32;
-const SPS: u8 = 33;
-const PPS: u8 = 34;
 
 /// Slice types, H.265 Table 7-7.
 const SLICE_B: u8 = 0;
@@ -40,9 +38,6 @@ const SLICE_I: u8 = 2;
 
 /// `general_profile_idc` of the Main profile.
 const MAIN: u8 = 1;
-
-/// `log2_max_pic_order_cnt_lsb_minus4`: twelve bits of order count per slice, as ffmpeg writes.
-const LOG2_MAX_POC_LSB_MINUS4: u32 = 8;
 
 /// The QP the PPS opens each picture at; rate control moves off it per picture.
 const INIT_QP: i32 = 26;
@@ -221,7 +216,26 @@ impl Stream {
 			level_idc,
 			headers: Vec::new(),
 		};
-		stream.headers = [stream.vps(config), stream.sps(config), stream.pps()].concat();
+		let header_tools = stream.header_tools();
+		stream.headers = [
+			VpsBuilder::new(level_idc)
+				.framerate(config.framerate)
+				.build()?
+				.into_bytes(),
+			SpsBuilder::new(level_idc, header_tools)
+				.resolution(stream.coded.0, stream.coded.1, config.width, config.height)
+				.framerate(config.framerate)
+				.colour(
+					config.color.vui().0,
+					config.color.vui().1,
+					config.color.vui().2,
+					config.color.full_range,
+				)
+				.build()?
+				.into_bytes(),
+			PpsBuilder::new(header_tools).build()?.into_bytes(),
+		]
+		.concat();
 		Ok(stream)
 	}
 
@@ -276,12 +290,12 @@ impl Stream {
 			)?;
 		}
 		if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
-			let header = self.slice_header(nal_type, slice_type, picture.count);
+			let header = self.slice_header(nal_type, slice_type, picture.count)?;
 			super::packed_header(
 				picture_out,
 				VAEncPackedHeaderType::VAEncPackedHeaderSlice,
-				&header,
-				header.len() * 8,
+				header.bytes(),
+				header.bit_length() as usize,
 			)?;
 		}
 		Ok(())
@@ -290,6 +304,22 @@ impl Stream {
 	fn ctb_count(&self) -> u32 {
 		let ctb = 1 << self.tools.log2_ctb;
 		self.coded.0.div_ceil(ctb) * self.coded.1.div_ceil(ctb)
+	}
+
+	fn header_tools(&self) -> WriteTools {
+		WriteTools {
+			log2_min_cb: self.tools.log2_min_cb,
+			log2_ctb: self.tools.log2_ctb,
+			log2_min_tb: self.tools.log2_min_tb,
+			log2_max_tb: self.tools.log2_max_tb,
+			depth_inter: self.tools.depth_inter,
+			depth_intra: self.tools.depth_intra,
+			amp: self.tools.amp,
+			sao: self.tools.sao,
+			temporal_mvp: self.tools.temporal_mvp,
+			transform_skip: self.tools.transform_skip,
+			cu_qp_delta: self.tools.cu_qp_delta,
+		}
 	}
 
 	fn sequence_parameters(&self, config: &Config, bitrate: u32) -> bindings::VAEncSequenceParameterBufferHEVC {
@@ -480,209 +510,16 @@ impl Stream {
 		}
 	}
 
-	/// Writes `profile_tier_level` for Main with no sub-layers, H.265 7.3.3.
-	fn profile_tier_level(&self, w: &mut Rbsp) {
-		w.bits(2, 0); // general_profile_space
-		w.flag(false); // general_tier_flag: Main
-		w.bits(5, MAIN.into());
-		// Main, and Main 10 which every Main stream also conforms to.
-		w.bits(32, 1 << (31 - 1) | 1 << (31 - 2));
-		w.flag(true); // general_progressive_source_flag
-		w.flag(false); // general_interlaced_source_flag
-		w.flag(true); // general_non_packed_constraint_flag
-		w.flag(true); // general_frame_only_constraint_flag
-				// The 43 reserved bits and general_inbld_flag of a Main profile.
-		w.bits(32, 0);
-		w.bits(12, 0);
-		w.bits(8, self.level_idc.into());
-	}
-
-	/// Writes the video parameter set, H.265 7.3.2.1.
-	fn vps(&self, config: &Config) -> Vec<u8> {
-		let mut w = Rbsp::default();
-		w.bits(4, 0); // vps_video_parameter_set_id
-		w.flag(true); // vps_base_layer_internal_flag
-		w.flag(true); // vps_base_layer_available_flag
-		w.bits(6, 0); // vps_max_layers_minus1
-		w.bits(3, 0); // vps_max_sub_layers_minus1
-		w.flag(true); // vps_temporal_id_nesting_flag
-		w.bits(16, 0xffff);
-		self.profile_tier_level(&mut w);
-		w.flag(false); // vps_sub_layer_ordering_info_present_flag
-		ordering(&mut w);
-		w.bits(6, 0); // vps_max_layer_id
-		w.ue(0); // vps_num_layer_sets_minus1
-		w.flag(true); // vps_timing_info_present_flag
-		timing(&mut w, config.framerate);
-		w.ue(0); // vps_num_hrd_parameters
-		w.flag(false); // vps_extension_flag
-		w.trailing();
-		nal(VPS, &w.finish())
-	}
-
-	/// Writes the sequence parameter set, H.265 7.3.2.2, with its VUI.
-	fn sps(&self, config: &Config) -> Vec<u8> {
-		let tools = &self.tools;
-		let mut w = Rbsp::default();
-		w.bits(4, 0); // sps_video_parameter_set_id
-		w.bits(3, 0); // sps_max_sub_layers_minus1
-		w.flag(true); // sps_temporal_id_nesting_flag
-		self.profile_tier_level(&mut w);
-		w.ue(0); // sps_seq_parameter_set_id
-		w.ue(1); // chroma_format_idc: 4:2:0
-		w.ue(self.coded.0);
-		w.ue(self.coded.1);
-		// The conformance window crops the coded size back to the frame, in
-		// chroma samples, so in units of two luma samples each way.
-		let crop = (self.coded.0 - config.width, self.coded.1 - config.height);
-		w.flag(crop != (0, 0));
-		if crop != (0, 0) {
-			w.ue(0);
-			w.ue(crop.0 / 2);
-			w.ue(0);
-			w.ue(crop.1 / 2);
-		}
-		w.ue(0); // bit_depth_luma_minus8
-		w.ue(0); // bit_depth_chroma_minus8
-		w.ue(LOG2_MAX_POC_LSB_MINUS4);
-		w.flag(false); // sps_sub_layer_ordering_info_present_flag
-		ordering(&mut w);
-		w.ue(tools.log2_min_cb - 3);
-		w.ue(tools.log2_ctb - tools.log2_min_cb);
-		w.ue(tools.log2_min_tb - 2);
-		w.ue(tools.log2_max_tb - tools.log2_min_tb);
-		w.ue(tools.depth_inter);
-		w.ue(tools.depth_intra);
-		w.flag(false); // scaling_list_enabled_flag
-		w.flag(tools.amp);
-		w.flag(tools.sao);
-		w.flag(false); // pcm_enabled_flag
-		w.ue(0); // num_short_term_ref_pic_sets: each slice carries its own
-		w.flag(false); // long_term_ref_pics_present_flag
-		w.flag(tools.temporal_mvp);
-		w.flag(false); // strong_intra_smoothing_enabled_flag
-		w.flag(true); // vui_parameters_present_flag
-		self.vui(&mut w, config);
-		w.flag(false); // sps_extension_present_flag
-		w.trailing();
-		nal(SPS, &w.finish())
-	}
-
-	/// Writes the VUI, H.265 E.2.1: the color space, the frame rate, and the restrictions IPPP coding keeps.
-	fn vui(&self, w: &mut Rbsp, config: &Config) {
-		let (primaries, transfer, matrix) = config.color.vui();
-		w.flag(false); // aspect_ratio_info_present_flag
-		w.flag(false); // overscan_info_present_flag
-		w.flag(true); // video_signal_type_present_flag
-		w.bits(3, 5); // video_format: unspecified
-		w.flag(config.color.full_range);
-		w.flag(true); // colour_description_present_flag
-		w.bits(8, primaries.into());
-		w.bits(8, transfer.into());
-		w.bits(8, matrix.into());
-		w.flag(false); // chroma_loc_info_present_flag
-		w.flag(false); // neutral_chroma_indication_flag
-		w.flag(false); // field_seq_flag
-		w.flag(false); // frame_field_info_present_flag
-		w.flag(false); // default_display_window_flag
-		w.flag(true); // vui_timing_info_present_flag
-		timing(w, config.framerate);
-		w.flag(false); // vui_hrd_parameters_present_flag
-		w.flag(true); // bitstream_restriction_flag
-		w.flag(false); // tiles_fixed_structure_flag
-		w.flag(true); // motion_vectors_over_pic_boundaries_flag
-		w.flag(true); // restricted_ref_pic_lists_flag
-		w.ue(0); // min_spatial_segmentation_idc
-		w.ue(0); // max_bytes_per_pic_denom
-		w.ue(0); // max_bits_per_min_cu_denom
-		w.ue(15); // log2_max_mv_length_horizontal
-		w.ue(15); // log2_max_mv_length_vertical
-	}
-
-	/// Writes the picture parameter set, H.265 7.3.2.3.
-	fn pps(&self) -> Vec<u8> {
-		let tools = &self.tools;
-		let mut w = Rbsp::default();
-		w.ue(0); // pps_pic_parameter_set_id
-		w.ue(0); // pps_seq_parameter_set_id
-		w.flag(false); // dependent_slice_segments_enabled_flag
-		w.flag(false); // output_flag_present_flag
-		w.bits(3, 0); // num_extra_slice_header_bits
-		w.flag(false); // sign_data_hiding_enabled_flag
-		w.flag(false); // cabac_init_present_flag
-		w.ue(0); // num_ref_idx_l0_default_active_minus1
-		w.ue(0); // num_ref_idx_l1_default_active_minus1
-		w.se(INIT_QP - 26);
-		w.flag(false); // constrained_intra_pred_flag
-		w.flag(tools.transform_skip);
-		w.flag(tools.cu_qp_delta);
-		if tools.cu_qp_delta {
-			w.ue(self.diff_cu_qp_delta_depth());
-		}
-		w.se(0); // pps_cb_qp_offset
-		w.se(0); // pps_cr_qp_offset
-		w.flag(false); // pps_slice_chroma_qp_offsets_present_flag
-		w.flag(false); // weighted_pred_flag
-		w.flag(false); // weighted_bipred_flag
-		w.flag(false); // transquant_bypass_enabled_flag
-		w.flag(false); // tiles_enabled_flag
-		w.flag(false); // entropy_coding_sync_enabled_flag
-		w.flag(true); // pps_loop_filter_across_slices_enabled_flag
-		w.flag(false); // deblocking_filter_control_present_flag
-		w.flag(false); // pps_scaling_list_data_present_flag
-		w.flag(false); // lists_modification_present_flag
-		w.ue(0); // log2_parallel_merge_level_minus2
-		w.flag(false); // slice_segment_header_extension_present_flag
-		w.flag(false); // pps_extension_present_flag
-		w.trailing();
-		nal(PPS, &w.finish())
-	}
-
-	/// Writes the header of a picture's one slice segment, H.265 7.3.6.1.
-	///
-	/// A P or GPB picture refers to the one before it, so its short-term
-	/// reference set is that single picture, one order count back.
-	fn slice_header(&self, nal_type: u8, slice_type: u8, count: u32) -> Vec<u8> {
-		let tools = &self.tools;
-		let mut w = Rbsp::default();
-		w.flag(true); // first_slice_segment_in_pic_flag
-		if nal_type == IDR_W_RADL {
-			w.flag(false); // no_output_of_prior_pics_flag
-		}
-		w.ue(0); // slice_pic_parameter_set_id
-		w.ue(slice_type.into());
-		if nal_type != IDR_W_RADL {
-			let lsb_bits = LOG2_MAX_POC_LSB_MINUS4 + 4;
-			w.bits(lsb_bits, count & ((1 << lsb_bits) - 1));
-			w.flag(false); // short_term_ref_pic_set_sps_flag
-				  // st_ref_pic_set(0): no inter prediction of the set at index 0.
-			w.ue(1); // num_negative_pics
-			w.ue(0); // num_positive_pics
-			w.ue(0); // delta_poc_s0_minus1: the previous picture
-			w.flag(true); // used_by_curr_pic_s0_flag
-			if tools.temporal_mvp {
-				w.flag(true); // slice_temporal_mvp_enabled_flag
-			}
-		}
-		if tools.sao {
-			w.flag(true); // slice_sao_luma_flag
-			w.flag(true); // slice_sao_chroma_flag
-		}
-		if slice_type != SLICE_I {
-			w.flag(false); // num_ref_idx_active_override_flag
-			if slice_type == SLICE_B {
-				w.flag(false); // mvd_l1_zero_flag
-			}
-			if tools.temporal_mvp && slice_type == SLICE_B {
-				w.flag(true); // collocated_from_l0_flag
-			}
-			w.ue(0); // five_minus_max_num_merge_cand
-		}
-		w.se(0); // slice_qp_delta
-		   // Loop filtering is on, so this is present; with one slice it filters nothing.
-		w.flag(false); // slice_loop_filter_across_slices_enabled_flag
-		w.trailing(); // byte_alignment(), the same bits
-		nal(nal_type, &w.finish())
+	fn slice_header(&self, nal_type: u8, slice_type: u8, count: u32) -> anyhow::Result<kodecs_h265::EncodedHeader> {
+		let slice_type = match slice_type {
+			SLICE_B => SliceType::B,
+			SLICE_P => SliceType::P,
+			SLICE_I => SliceType::I,
+			_ => anyhow::bail!("invalid H.265 slice type {slice_type}"),
+		};
+		Ok(SliceHeaderBuilder::new(nal_type, slice_type, self.header_tools())
+			.count(count)
+			.build()?)
 	}
 }
 
@@ -696,13 +533,6 @@ fn invalid() -> bindings::VAPictureHEVC {
 	}
 }
 
-/// Writes the one set of sub-layer ordering limits, for IPPP coding: one reference and the current picture, nothing reordered.
-fn ordering(w: &mut Rbsp) {
-	w.ue(1); // max_dec_pic_buffering_minus1
-	w.ue(0); // max_num_reorder_pics
-	w.ue(0); // max_latency_increase_plus1
-}
-
 /// Returns the multiple, across and down, the encoder on `display` at `entrypoint`, codes a frame's size at.
 ///
 /// # Errors
@@ -714,14 +544,6 @@ pub(super) fn round(
 	attrs: &[bindings::VASurfaceAttrib],
 ) -> anyhow::Result<(u32, u32)> {
 	Ok(Tools::query(display, entrypoint)?.round(super::alignment(attrs)))
-}
-
-/// Writes the timing a VPS and a VUI share: one tick per frame, and an order count step per picture.
-fn timing(w: &mut Rbsp, framerate: u32) {
-	w.bits(32, 1); // num_units_in_tick
-	w.bits(32, framerate.max(1)); // time_scale
-	w.flag(true); // poc_proportional_to_timing_flag
-	w.ue(0); // num_ticks_poc_diff_one_minus1
 }
 
 /// Returns `general_level_idc` for the lowest Main tier level whose picture size and sample rate cover a `coded` picture at `framerate`.
@@ -755,55 +577,378 @@ fn level((width, height): (u32, u32), framerate: u32) -> Option<u8> {
 		.map(|(level, _, _)| level)
 }
 
-/// Writes NAL unit type `kind` behind a four-byte start code, with emulation prevention.
-fn nal(kind: u8, rbsp: &[u8]) -> Vec<u8> {
-	// nal_unit_header: forbidden_zero_bit, nal_unit_type, nuh_layer_id 0, nuh_temporal_id_plus1 1.
-	let mut out = Vec::with_capacity(6 + rbsp.len());
-	out.extend_from_slice(&[0, 0, 0, 1, kind << 1, 1]);
-	kodecs_h264::escape(rbsp, &mut out);
-	out
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use kodecs_h265::{PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools as WriteTools, VpsBuilder};
 
-	#[test]
-	fn nal_escapes_trailing_zero_pair() {
-		assert_eq!(nal(32, &[0x00, 0x00]), [0, 0, 0, 1, 64, 1, 0, 0, 3]);
-		assert_eq!(nal(32, &[0x00, 0x00, 0x01]), [0, 0, 0, 1, 64, 1, 0, 0, 3, 1]);
+	#[derive(Default)]
+	struct LegacyRbsp {
+		bytes: Vec<u8>,
+		current: u8,
+		filled: u32,
 	}
 
-	fn written(write: impl FnOnce(&mut Rbsp)) -> Vec<u8> {
-		let mut w = Rbsp::default();
-		write(&mut w);
+	impl LegacyRbsp {
+		fn bits(&mut self, count: u32, value: u32) {
+			for bit in (0..count).rev() {
+				self.flag(value >> bit & 1 != 0);
+			}
+		}
+
+		fn flag(&mut self, value: bool) {
+			self.current |= (value as u8) << (7 - self.filled);
+			self.filled += 1;
+			if self.filled == 8 {
+				self.bytes.push(self.current);
+				self.current = 0;
+				self.filled = 0;
+			}
+		}
+
+		fn ue(&mut self, value: u32) {
+			let coded = u64::from(value) + 1;
+			let length = 64 - coded.leading_zeros();
+			self.bits(length - 1, 0);
+			for bit in (0..length).rev() {
+				self.flag(coded >> bit & 1 != 0);
+			}
+		}
+
+		fn se(&mut self, value: i32) {
+			let mapped = if value > 0 {
+				2 * value.unsigned_abs() - 1
+			} else {
+				2 * value.unsigned_abs()
+			};
+			self.ue(mapped);
+		}
+
+		fn trailing(&mut self) {
+			self.flag(true);
+			while self.filled != 0 {
+				self.flag(false);
+			}
+		}
+
+		fn finish(self) -> Vec<u8> {
+			self.bytes
+		}
+	}
+
+	fn legacy_nal(kind: u8, rbsp: &[u8]) -> Vec<u8> {
+		let mut out = vec![0, 0, 0, 1, kind << 1, 1];
+		kodecs_h264::escape(rbsp, &mut out);
+		out
+	}
+
+	fn legacy_profile(w: &mut LegacyRbsp, level: u8) {
+		w.bits(2, 0);
+		w.flag(false);
+		w.bits(5, 1);
+		w.bits(32, 1 << (31 - 1) | 1 << (31 - 2));
+		w.flag(true);
+		w.flag(false);
+		w.flag(true);
+		w.flag(true);
+		w.bits(32, 0);
+		w.bits(12, 0);
+		w.bits(8, level.into());
+	}
+
+	fn legacy_ordering(w: &mut LegacyRbsp) {
+		w.ue(1);
+		w.ue(0);
+		w.ue(0);
+	}
+
+	fn legacy_timing(w: &mut LegacyRbsp, framerate: u32) {
+		w.bits(32, 1);
+		w.bits(32, framerate.max(1));
+		w.flag(true);
+		w.ue(0);
+	}
+
+	fn legacy_vps(level: u8, framerate: u32) -> Vec<u8> {
+		let mut w = LegacyRbsp::default();
+		w.bits(4, 0);
+		w.flag(true);
+		w.flag(true);
+		w.bits(6, 0);
+		w.bits(3, 0);
+		w.flag(true);
+		w.bits(16, 0xffff);
+		legacy_profile(&mut w, level);
+		w.flag(false);
+		legacy_ordering(&mut w);
+		w.bits(6, 0);
+		w.ue(0);
+		w.flag(true);
+		legacy_timing(&mut w, framerate);
+		w.ue(0);
+		w.flag(false);
 		w.trailing();
-		w.finish()
+		legacy_nal(32, &w.finish())
+	}
+
+	fn legacy_sps(
+		tools: Tools,
+		coded: (u32, u32),
+		visible: (u32, u32),
+		level: u8,
+		framerate: u32,
+		colour: (u8, u8, u8, bool),
+	) -> Vec<u8> {
+		let mut w = LegacyRbsp::default();
+		w.bits(4, 0);
+		w.bits(3, 0);
+		w.flag(true);
+		legacy_profile(&mut w, level);
+		w.ue(0);
+		w.ue(1);
+		w.ue(coded.0);
+		w.ue(coded.1);
+		let crop = (coded.0 - visible.0, coded.1 - visible.1);
+		w.flag(crop != (0, 0));
+		if crop != (0, 0) {
+			w.ue(0);
+			w.ue(crop.0 / 2);
+			w.ue(0);
+			w.ue(crop.1 / 2);
+		}
+		w.ue(0);
+		w.ue(0);
+		w.ue(8);
+		w.flag(false);
+		legacy_ordering(&mut w);
+		w.ue(tools.log2_min_cb - 3);
+		w.ue(tools.log2_ctb - tools.log2_min_cb);
+		w.ue(tools.log2_min_tb - 2);
+		w.ue(tools.log2_max_tb - tools.log2_min_tb);
+		w.ue(tools.depth_inter);
+		w.ue(tools.depth_intra);
+		w.flag(false);
+		w.flag(tools.amp);
+		w.flag(tools.sao);
+		w.flag(false);
+		w.ue(0);
+		w.flag(false);
+		w.flag(tools.temporal_mvp);
+		w.flag(false);
+		w.flag(true);
+		w.flag(false);
+		w.flag(false);
+		w.flag(true);
+		w.bits(3, 5);
+		w.flag(colour.3);
+		w.flag(true);
+		w.bits(8, colour.0.into());
+		w.bits(8, colour.1.into());
+		w.bits(8, colour.2.into());
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(true);
+		legacy_timing(&mut w, framerate);
+		w.flag(false);
+		w.flag(true);
+		w.flag(false);
+		w.flag(true);
+		w.flag(true);
+		w.ue(0);
+		w.ue(0);
+		w.ue(0);
+		w.ue(15);
+		w.ue(15);
+		w.flag(false);
+		w.trailing();
+		legacy_nal(33, &w.finish())
+	}
+
+	fn legacy_pps(tools: Tools) -> Vec<u8> {
+		let mut w = LegacyRbsp::default();
+		w.ue(0);
+		w.ue(0);
+		w.flag(false);
+		w.flag(false);
+		w.bits(3, 0);
+		w.flag(false);
+		w.flag(false);
+		w.ue(0);
+		w.ue(0);
+		w.se(0);
+		w.flag(false);
+		w.flag(tools.transform_skip);
+		w.flag(tools.cu_qp_delta);
+		if tools.cu_qp_delta {
+			w.ue(tools.log2_ctb - tools.log2_min_cb);
+		}
+		w.se(0);
+		w.se(0);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.flag(true);
+		w.flag(false);
+		w.flag(false);
+		w.flag(false);
+		w.ue(0);
+		w.flag(false);
+		w.flag(false);
+		w.trailing();
+		legacy_nal(34, &w.finish())
+	}
+
+	fn legacy_slice(tools: Tools, nal_type: u8, slice_type: u8, count: u32) -> Vec<u8> {
+		let mut w = LegacyRbsp::default();
+		w.flag(true);
+		if nal_type == IDR_W_RADL {
+			w.flag(false);
+		}
+		w.ue(0);
+		w.ue(slice_type.into());
+		if nal_type != IDR_W_RADL {
+			w.bits(12, count & ((1 << 12) - 1));
+			w.flag(false);
+			w.ue(1);
+			w.ue(0);
+			w.ue(0);
+			w.flag(true);
+			if tools.temporal_mvp {
+				w.flag(true);
+			}
+		}
+		if tools.sao {
+			w.flag(true);
+			w.flag(true);
+		}
+		if slice_type != SLICE_I {
+			w.flag(false);
+			if slice_type == SLICE_B {
+				w.flag(false);
+			}
+			if tools.temporal_mvp && slice_type == SLICE_B {
+				w.flag(true);
+			}
+			w.ue(0);
+		}
+		w.se(0);
+		w.flag(false);
+		w.trailing();
+		legacy_nal(nal_type, &w.finish())
+	}
+
+	fn write_tools(tools: Tools) -> WriteTools {
+		WriteTools {
+			log2_min_cb: tools.log2_min_cb,
+			log2_ctb: tools.log2_ctb,
+			log2_min_tb: tools.log2_min_tb,
+			log2_max_tb: tools.log2_max_tb,
+			depth_inter: tools.depth_inter,
+			depth_intra: tools.depth_intra,
+			amp: tools.amp,
+			sao: tools.sao,
+			temporal_mvp: tools.temporal_mvp,
+			transform_skip: tools.transform_skip,
+			cu_qp_delta: tools.cu_qp_delta,
+		}
 	}
 
 	#[test]
-	fn exp_golomb_codes_match_the_spec_table() {
-		// 9.2: 0 -> 1, 1 -> 010, 2 -> 011, 3 -> 00100, then the stop bit.
-		assert_eq!(written(|w| w.ue(0)), [0b1100_0000]);
-		assert_eq!(written(|w| w.ue(1)), [0b0101_0000]);
-		assert_eq!(written(|w| w.ue(2)), [0b0111_0000]);
-		assert_eq!(written(|w| w.ue(3)), [0b0010_0100]);
-		// 9.2.2: k > 0 maps to 2k - 1, k <= 0 to -2k.
-		assert_eq!(written(|w| w.se(1)), written(|w| w.ue(1)));
-		assert_eq!(written(|w| w.se(-1)), written(|w| w.ue(2)));
-		assert_eq!(written(|w| w.se(-26)), written(|w| w.ue(52)));
-		assert_eq!(written(|w| w.ue(u32::MAX - 1)).len(), 8, "63 bits and the stop bit");
-		assert_eq!(written(|w| w.ue(u32::MAX)).len(), 9, "65 bits and the stop bit");
-	}
-
-	/// 7.4.2: two zeros then a byte below 4 take an emulation prevention byte,
-	/// and the zeros count again from the byte after it.
-	#[test]
-	fn start_code_patterns_are_escaped() {
-		assert_eq!(
-			nal(PPS, &[0, 0, 1, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0]),
-			[0, 0, 0, 1, 0x44, 1, 0, 0, 3, 1, 0, 0, 3, 0, 0, 4, 0, 0, 3, 0, 0, 3, 0]
-		);
+	fn migrated_headers_match_the_legacy_writer_for_all_tools_and_colours() {
+		let coded = (1280, 736);
+		let visible = (1278, 734);
+		let colours = [(6, 1, 6, false), (6, 1, 6, true), (1, 1, 1, false), (1, 1, 1, true)];
+		// The native test covers the full cross-product. Miri executes every allocation and
+		// bit operation in both writers, so keep representative boundary values there and
+		// leave the exhaustive generated-writer cases to Rattle's test matrix.
+		let min_cb_values: &[u32] = if cfg!(miri) { &[3] } else { &[3, 4, 5, 6] };
+		let depth_values: &[u32] = if cfg!(miri) { &[0, 3] } else { &[0, 1, 2, 3] };
+		for &min_cb in min_cb_values {
+			let ctb_end = if cfg!(miri) { min_cb } else { 6 };
+			for ctb in min_cb..=ctb_end {
+				let min_tb_end = if cfg!(miri) { 2 } else { min_cb - 1 };
+				for min_tb in 2..=min_tb_end {
+					for max_tb in min_tb..=ctb.min(5) {
+						for &depth_inter in depth_values {
+							for &depth_intra in depth_values {
+								for amp in [false, true] {
+									for sao in [false, true] {
+										for temporal_mvp in [false, true] {
+											for transform_skip in [false, true] {
+												for cu_qp_delta in [false, true] {
+													let tools = Tools {
+														log2_min_cb: min_cb,
+														log2_ctb: ctb,
+														log2_min_tb: min_tb,
+														log2_max_tb: max_tb,
+														depth_inter,
+														depth_intra,
+														amp,
+														sao,
+														temporal_mvp,
+														transform_skip,
+														cu_qp_delta,
+														gpb: false,
+													};
+													let writer_tools = write_tools(tools);
+													let vps =
+														VpsBuilder::new(93).framerate(30).build().unwrap().into_bytes();
+													assert_eq!(vps, legacy_vps(93, 30));
+													for colour in colours {
+														let sps = SpsBuilder::new(93, writer_tools)
+															.resolution(coded.0, coded.1, visible.0, visible.1)
+															.framerate(30)
+															.colour(colour.0, colour.1, colour.2, colour.3)
+															.build()
+															.unwrap()
+															.into_bytes();
+														assert_eq!(
+															sps,
+															legacy_sps(tools, coded, visible, 93, 30, colour)
+														);
+													}
+													let pps =
+														PpsBuilder::new(writer_tools).build().unwrap().into_bytes();
+													assert_eq!(pps, legacy_pps(tools));
+													for (nal_type, slice_type) in
+														[(IDR_W_RADL, SLICE_I), (TRAIL_R, SLICE_P), (TRAIL_R, SLICE_B)]
+													{
+														let actual_type = match slice_type {
+															SLICE_I => SliceType::I,
+															SLICE_P => SliceType::P,
+															_ => SliceType::B,
+														};
+														let slice = SliceHeaderBuilder::new(
+															nal_type,
+															actual_type,
+															writer_tools,
+														)
+														.count(17)
+														.build()
+														.unwrap()
+														.into_bytes();
+														assert_eq!(
+															slice,
+															legacy_slice(tools, nal_type, slice_type, 17)
+														);
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	#[test]

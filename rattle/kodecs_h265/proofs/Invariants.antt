@@ -1,6 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-
 use Rattle.kodecs_h265.specs as specs
 from std.List use ◌++◌
 from RattleGenerated.Prelude use None
@@ -103,6 +102,24 @@ slice-read_entry_points = record { entry_points = λ now. Reads now.r.old × (le
 abbrev pub slice-impl-SliceHeader-read {𝓁} : given.slice-impl-SliceHeader-read-given {𝓁, _}
 slice-impl-SliceHeader-read = record { align = λ now. Reads now.r.old; align-measure = λ now. left now.r }
 
+-- ---- Header writer
+
+abbrev pub write-impl-BitWriter-bit {𝓁} : given.write-impl-BitWriter-bit-given {𝓁}
+write-impl-BitWriter-bit = record { }
+
+abbrev pub write-impl-BitWriter-bits {𝓁} : given.write-impl-BitWriter-bits-given {𝓁, _}
+write-impl-BitWriter-bits = record {
+  loop-left = λ now. now.left ≤ now.count;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub write-impl-BitWriter-trailing {𝓁} : given.write-impl-BitWriter-trailing-given {𝓁, _}
+write-impl-BitWriter-trailing = record {
+  loop-left = λ now. now.left ≤ now.padding;
+  loop-left-measure = λ now. now.left;
+}
+
+-- ---- Decoded picture buffer
 abbrev pub dpb-pruned {𝓁} : given.dpb-pruned-given {𝓁, _}
 dpb-pruned = record {
   frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now;

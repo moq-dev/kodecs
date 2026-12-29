@@ -53,6 +53,10 @@ pub mod dpb;
 mod parser;
 pub use parser::{Parser, Unit};
 
+#[forbid(unsafe_code)]
+mod write;
+pub use write::{EncodedHeader, PpsBuilder, SliceHeaderBuilder, SpsBuilder, Tools, VpsBuilder, WriteError};
+
 // The include above owns the entire unsafe boundary (API conversion, MIR, runtime and SIMD).
 #[forbid(unsafe_code)]
 #[cfg(any(test, fuzzing))]

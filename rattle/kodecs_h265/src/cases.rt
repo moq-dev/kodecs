@@ -49,6 +49,57 @@ pub fn stream_cases(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
+/// A small writer oracle. The checked-in records exercise each header family
+/// in both the interpreter and the translated Rust API.
+pub fn write_cases(bytes: &[u8]) -> u64 {
+    let seed = match bytes.first() {
+        Some(byte) => *byte as u32,
+        None => 0,
+    };
+    let min_cb = 3 + seed % 4;
+    let ctb = min_cb + seed % (7 - min_cb);
+    let max_ctb = ctb.min(5);
+    let min_tb = 2 + seed % (max_ctb - 1);
+    let max_tb = min_tb + seed % (max_ctb - min_tb + 1);
+    let depth_inter = seed % 4;
+    let depth_intra = (seed / 2) % 4;
+    let amp = seed & 1 != 0;
+    let sao = seed & 2 != 0;
+    let temporal_mvp = seed & 4 != 0;
+    let transform_skip = seed & 8 != 0;
+    let cu_qp_delta = seed & 16 != 0;
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let vps = crate::write::write_vps(93, seed + 1);
+    let sps = crate::write::write_sps(
+        1280,
+        736,
+        1278,
+        734,
+        93,
+        seed + 1,
+        min_cb,
+        ctb,
+        min_tb,
+        max_tb,
+        depth_inter,
+        depth_intra,
+        amp,
+        sao,
+        temporal_mvp,
+        6,
+        1,
+        6,
+        seed & 32 != 0,
+    );
+    let pps = crate::write::write_pps(transform_skip, cu_qp_delta, ctb - min_cb);
+    let slice = crate::write::write_slice(1, if seed & 64 != 0 { 0 } else { 1 }, seed, temporal_mvp, sao);
+    vps.hash(&mut hash);
+    sps.hash(&mut hash);
+    pps.hash(&mut hash);
+    slice.hash(&mut hash);
+    hash.finish()
+}
+
 fn unit(
     nalu: &Nalu<'_>,
     parser: &mut CaseParser,

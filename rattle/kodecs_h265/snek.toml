@@ -57,8 +57,17 @@ exports = [
   "kodecs_h265::dpb::impl-Core::flush",
   "kodecs_h265::slice::impl-SliceHeader::inherit",
   "kodecs_h265::cases::stream_cases",
+  "kodecs_h265::cases::write_cases",
+  "kodecs_h265::write::write_vps",
+  "kodecs_h265::write::write_sps",
+  "kodecs_h265::write::write_pps",
+  "kodecs_h265::write::write_slice",
   "kodecs_h265::cases::dpb_cases",
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.
-interpreted = ["kodecs_h265::cases::stream_cases", "kodecs_h265::cases::dpb_cases"]
+interpreted = [
+  "kodecs_h265::cases::stream_cases",
+  "kodecs_h265::cases::write_cases",
+  "kodecs_h265::cases::dpb_cases",
+]

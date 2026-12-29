@@ -6,7 +6,19 @@ from Rattle.kodecs_h265.crate.proofs.Frames use
 from std.List use append-nil, append_assoc
 from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-goal, slice-impl-SliceHeader-read-prove-goal, sps-impl-Sps-read-prove-goal
+from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-goal, slice-impl-SliceHeader-read-prove-goal, sps-impl-Sps-read-prove-goal,
+    write-impl-BitWriter-bit-overflow_sub-current-goal,
+    write-impl-BitWriter-bit-overflow_add-filled-goal,
+    write-impl-BitWriter-bits-loop-left-init-goal,
+    write-impl-BitWriter-bits-overflow_sub-left-goal,
+    write-impl-BitWriter-bits-overflow_shr-value-goal,
+    write-impl-BitWriter-bits-loop-left-preserved-goal,
+    write-impl-BitWriter-bits-loop-left-smaller-goal,
+    write-impl-BitWriter-trailing-overflow_sub-padding-goal,
+    write-impl-BitWriter-trailing-loop-left-init-goal,
+    write-impl-BitWriter-trailing-overflow_sub-left-goal,
+    write-impl-BitWriter-trailing-loop-left-preserved-goal,
+    write-impl-BitWriter-trailing-loop-left-smaller-goal
 from Rattle.kodecs_h265.specs use Below, HrdWithin, HrdsWithin, LayersWithin, SetWithin, SetsWithin, SubLayerWithin, Upto15
 from Rattle.kodecs_h265.types use hrd-Hrd, hrd-SubLayerHrd, rps-ShortTermRefPicSet
 from RattleGenerated.Prelude use Some
@@ -138,3 +150,30 @@ pub slice-impl-SliceHeader-read-prove {𝓁} : slice-impl-SliceHeader-read-prove
 slice-impl-SliceHeader-read-prove known =
     (known.read_address-address.ensures.inside _ known.in_ok-address.is, grind_qf, grind_qf,
         known.read-independent.ensures.named _ known.in_ok-independent.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+-- ---- Header writer
+
+pub write-impl-BitWriter-bit-prove {𝓁} : write-impl-BitWriter-bit-overflow_sub-current-goal {𝓁}
+write-impl-BitWriter-bit-prove known = grind_qf
+pub write-impl-BitWriter-bit-prove-filled {𝓁} : write-impl-BitWriter-bit-overflow_add-filled-goal {𝓁}
+write-impl-BitWriter-bit-prove-filled known = grind_qf
+pub write-impl-BitWriter-bits-prove-init {𝓁} : write-impl-BitWriter-bits-loop-left-init-goal {𝓁}
+write-impl-BitWriter-bits-prove-init known = grind_qf
+pub write-impl-BitWriter-bits-prove-sub {𝓁} : write-impl-BitWriter-bits-overflow_sub-left-goal {𝓁}
+write-impl-BitWriter-bits-prove-sub known = grind_qf
+pub write-impl-BitWriter-bits-prove-shr {𝓁} : write-impl-BitWriter-bits-overflow_shr-value-goal {𝓁}
+write-impl-BitWriter-bits-prove-shr known = grind_qf
+pub write-impl-BitWriter-bits-prove-preserved {𝓁} : write-impl-BitWriter-bits-loop-left-preserved-goal {𝓁}
+write-impl-BitWriter-bits-prove-preserved known = grind_qf
+pub write-impl-BitWriter-bits-prove-smaller {𝓁} : write-impl-BitWriter-bits-loop-left-smaller-goal {𝓁}
+write-impl-BitWriter-bits-prove-smaller known = grind_qf
+pub write-impl-BitWriter-trailing-prove-padding {𝓁} : write-impl-BitWriter-trailing-overflow_sub-padding-goal {𝓁}
+write-impl-BitWriter-trailing-prove-padding known = grind_qf
+pub write-impl-BitWriter-trailing-prove-init {𝓁} : write-impl-BitWriter-trailing-loop-left-init-goal {𝓁}
+write-impl-BitWriter-trailing-prove-init known = grind_qf
+pub write-impl-BitWriter-trailing-prove-sub {𝓁} : write-impl-BitWriter-trailing-overflow_sub-left-goal {𝓁}
+write-impl-BitWriter-trailing-prove-sub known = grind_qf
+pub write-impl-BitWriter-trailing-prove-preserved {𝓁} : write-impl-BitWriter-trailing-loop-left-preserved-goal {𝓁}
+write-impl-BitWriter-trailing-prove-preserved known = grind_qf
+pub write-impl-BitWriter-trailing-prove-smaller {𝓁} : write-impl-BitWriter-trailing-loop-left-smaller-goal {𝓁}
+write-impl-BitWriter-trailing-prove-smaller known = grind_qf

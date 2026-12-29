@@ -34,25 +34,6 @@ impl Rbsp {
 		}
 	}
 
-	/// Writes `value` as an unsigned Exp-Golomb code, H.265 9.2.
-	pub(super) fn ue(&mut self, value: u32) {
-		let coded = u64::from(value) + 1;
-		let length = 64 - coded.leading_zeros();
-		self.bits(length - 1, 0);
-		for bit in (0..length).rev() {
-			self.flag(coded >> bit & 1 == 1);
-		}
-	}
-
-	/// Writes `value` as a signed Exp-Golomb code, H.265 9.2.2.
-	pub(super) fn se(&mut self, value: i32) {
-		let mapped = match value > 0 {
-			true => 2 * value.unsigned_abs() - 1,
-			false => 2 * value.unsigned_abs(),
-		};
-		self.ue(mapped);
-	}
-
 	/// Writes `rbsp_trailing_bits`: a one, then zeros to the byte boundary.
 	pub(super) fn trailing(&mut self) {
 		self.flag(true);

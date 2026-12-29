@@ -45,6 +45,5 @@ Decided 2026-12-28 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [H.265 header writer](/quest/m2/kodecs-vaapi-rewrite/h265-header-writer.md)
 - [typed API and shell](/quest/m2/kodecs-vaapi-rewrite/typed-api-and-shell.md)
 - [nightly VA-API](/quest/m1/nightly-vaapi.md) - hardware GPU runner validation
