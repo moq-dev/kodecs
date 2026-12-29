@@ -30,7 +30,7 @@ struct CoreDecoder<const ADTS: bool> {
 	windows: Vec<u8>,
 	spectra: Vec<f32>,
 	pcm: Vec<f32>,
-	scratch: Vec<Scratch>,
+	scratch: Box<Scratch>,
 	fills: Vec<u32>,
 	he: Option<Extension>,
 }
@@ -64,7 +64,7 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 			windows: vec![0; slots],
 			spectra: vec![0.0; slots * 1024],
 			pcm: vec![0.0; blocks * channels * if doubled { 2048 } else { 1024 }],
-			scratch: api::initial_scratch().to_vec(),
+			scratch: bytemuck::zeroed_box(),
 			fills: vec![0; slots],
 			he: (!matches!(config.sbr, Signal::Absent)).then(|| Extension::new(n, channels)),
 		}
@@ -153,7 +153,7 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 					self.windows[slot],
 					&mut h.overlap,
 					&mut dst[..1024],
-					&mut self.scratch[0],
+					&mut self.scratch,
 				)
 				.map_err(|_| Error::Invalid)?;
 				h.window = self.windows[slot];
@@ -175,20 +175,20 @@ impl<const ADTS: bool> CoreDecoder<ADTS> {
 						right,
 						&dst[..1024],
 						&mut ext.work_high[i],
-						&mut ext.bands[0],
-						&mut ext.scratch[0],
+						&mut ext.bands,
+						&mut ext.scratch,
 					)?;
 					let stereo = if let Some(ps) = &mut ext.ps {
-						api::stereo_bands(&frame, &mut ps.work[0], &mut ext.bands[0], &mut ps.right[0])?
+						api::stereo_bands(&frame, &mut ps.work, &mut ext.bands, &mut ps.right)?
 					} else {
 						false
 					};
-					api::synthesize_bands(&ext.bands[0], &mut state.joined, dst, &mut ext.scratch[0])?;
+					api::synthesize_bands(&ext.bands, &mut state.joined, dst, &mut ext.scratch)?;
 					if let Some(ps) = &mut ext.ps {
 						let (left, right) = self.pcm.split_at_mut(n);
 						let out = &mut right[block * step..][..step];
 						if stereo {
-							api::synthesize_bands(&ps.right[0], &mut ext.work[1].joined, out, &mut ext.scratch[0])?;
+							api::synthesize_bands(&ps.right, &mut ext.work[1].joined, out, &mut ext.scratch)?;
 						} else {
 							out.copy_from_slice(&left[block * step..][..step]);
 							ext.work[1].joined = ext.work[0].joined;
@@ -315,15 +315,15 @@ struct State {
 }
 
 struct Parametric {
-	saved: Vec<Stereo>,
-	work: Vec<Stereo>,
-	right: Vec<Matrix>,
+	saved: Box<Stereo>,
+	work: Box<Stereo>,
+	right: Box<Matrix>,
 }
 
 struct Extension {
 	ps: Option<Parametric>,
-	scratch: Vec<QmfScratch>,
-	bands: Vec<Matrix>,
+	scratch: Box<QmfScratch>,
+	bands: Box<Matrix>,
 	saved: Vec<State>,
 	work: Vec<State>,
 	saved_high: Vec<High>,
@@ -341,16 +341,16 @@ impl Extension {
 			channels
 		];
 		Self {
-			scratch: api::initial_qmf_scratch().to_vec(),
-			bands: api::initial_matrices().to_vec(),
+			scratch: bytemuck::zeroed_box(),
+			bands: bytemuck::zeroed_box(),
 			ps: (n == 1 && channels == 2).then(|| Parametric {
-				saved: api::initial_stereos().to_vec(),
-				work: api::initial_stereos().to_vec(),
-				right: api::initial_matrices().to_vec(),
+				saved: bytemuck::zeroed_box(),
+				work: bytemuck::zeroed_box(),
+				right: bytemuck::zeroed_box(),
 			}),
 			work: saved.clone(),
-			saved_high: api::initial_highs().repeat(n),
-			work_high: api::initial_highs().repeat(n),
+			saved_high: bytemuck::zeroed_vec(n),
+			work_high: bytemuck::zeroed_vec(n),
 			saved,
 			core: vec![
 				History {

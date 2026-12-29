@@ -24,5 +24,8 @@ readme = "README.md"
 keywords = ["audio", "aec", "echo", "dsp", "resampler"]
 categories = ["multimedia::audio"]
 
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc", "min_const_generics"] }
+
 [lints]
 workspace = true

@@ -10,6 +10,7 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release -p kodecs-
 for stage in sbr ps v1 v2; do
     AAC_STAGE=$stage rustc --edition 2024 -O --target "$target" -C target-feature=+simd128 -C strip=symbols \
         --extern kodecs_aac="$dir/libkodecs_aac.rlib" -L "dependency=$dir/deps" \
+        -L "dependency=${CARGO_TARGET_DIR:-target}/release/deps" \
         kodecs-aac-harness/web/bench.rs -o "$AAC_WASM_BENCH/$stage.wasm"
 done
 wc -c "$AAC_WASM_BENCH"/*.wasm

@@ -30,6 +30,9 @@ include = [
 internals = []
 fuzz = []
 
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc", "min_const_generics"] }
+
 [lints]
 workspace = true
 

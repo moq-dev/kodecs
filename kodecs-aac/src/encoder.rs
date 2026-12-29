@@ -170,7 +170,7 @@ pub struct Encoder {
 	plan: Plan,
 	rate: SampleRate,
 	layout: ChannelLayout,
-	state: Vec<State>,
+	state: Box<State>,
 }
 
 impl Encoder {
@@ -183,11 +183,14 @@ impl Encoder {
 
 	/// Bits per second for all channels together. [`bitrates`](Self::bitrates) has the range.
 	pub fn new(rate: SampleRate, layout: ChannelLayout, bitrate: u32) -> Result<Self, EncodeError> {
+		let plan = api::plan(rate.hz(), layout.configuration(), bitrate).map_err(map_error)?;
+		let mut state = bytemuck::zeroed_box::<State>();
+		state.init();
 		Ok(Self {
-			plan: api::plan(rate.hz(), layout.configuration(), bitrate).map_err(map_error)?,
+			plan,
 			rate,
 			layout,
-			state: api::initial_states().to_vec(),
+			state,
 		})
 	}
 
@@ -236,7 +239,7 @@ impl Encoder {
 
 	/// Forgets the input so far, as for a new stream with the same settings.
 	pub fn reset(&mut self) {
-		self.state[0].reset();
+		self.state.reset();
 	}
 
 	/// Encodes one slice of [`FRAME_LEN`](Self::FRAME_LEN) samples per channel, in the order of
@@ -247,9 +250,9 @@ impl Encoder {
 			return Err(EncodeError::Size);
 		}
 		for (channel, samples) in planes.iter().enumerate() {
-			api::load(&self.plan, &mut self.state[0], channel, samples, 0, 1).map_err(map_error)?;
+			api::load(&self.plan, &mut self.state, channel, samples, 0, 1).map_err(map_error)?;
 		}
-		api::encode(&self.plan, &mut self.state[0], output).map_err(map_error)
+		api::encode(&self.plan, &mut self.state, output).map_err(map_error)
 	}
 
 	/// The same for samples that take turns between the channels.
@@ -259,8 +262,8 @@ impl Encoder {
 			return Err(EncodeError::Size);
 		}
 		for channel in 0..channels {
-			api::load(&self.plan, &mut self.state[0], channel, samples, channel, channels).map_err(map_error)?;
+			api::load(&self.plan, &mut self.state, channel, samples, channel, channels).map_err(map_error)?;
 		}
-		api::encode(&self.plan, &mut self.state[0], output).map_err(map_error)
+		api::encode(&self.plan, &mut self.state, output).map_err(map_error)
 	}
 }

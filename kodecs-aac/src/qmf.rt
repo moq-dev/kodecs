@@ -16,8 +16,6 @@ pub struct QmfScratch {
     line: [f32; 5248],
 }
 
-static INITIAL_QMF_SCRATCH: [QmfScratch; 1] = [QmfScratch::new()];
-
 impl QmfScratch {
     pub const fn new() -> QmfScratch {
         QmfScratch {
@@ -26,10 +24,7 @@ impl QmfScratch {
             line: [0.0; 5248],
         }
     }
-
 }
-
-pub fn initial_qmf_scratch() -> &'static [QmfScratch] { &INITIAL_QMF_SCRATCH }
 
 /// Every other lane with its sign changed.
 #[inline(always)]

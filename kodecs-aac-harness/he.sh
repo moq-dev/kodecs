@@ -38,6 +38,7 @@ dir=${CARGO_TARGET_DIR:-target}/$target/release
 RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release -p kodecs-aac --target "$target"
 rustc --edition 2024 -O --target "$target" -C target-feature=+simd128 \
     --extern kodecs_aac="$dir/libkodecs_aac.rlib" -L "dependency=$dir/deps" \
+    -L "dependency=${CARGO_TARGET_DIR:-target}/release/deps" \
     kodecs-aac-harness/web/conformance.rs -o .tmp/he.wasm
 node -e "$(cat kodecs-aac-harness/web/run.cjs)" .tmp/he.wasm
 echo "HE-AAC wasm32 +simd128 passed"

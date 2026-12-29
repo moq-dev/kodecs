@@ -39,7 +39,7 @@ fn main() {
 			fs::read(generated.join("snek.toml")).unwrap()
 		);
 		for file in ["api.rs", "mir.rs", "rt.rs", "simd.rs"] {
-			fs::copy(generated.join(file), out.join(file)).unwrap();
+			fs::write(out.join(file), fs::read(generated.join(file)).unwrap()).unwrap();
 		}
 	} else {
 		println!("cargo::rerun-if-changed=../snek.toml");
@@ -55,6 +55,41 @@ fn main() {
 			.status()
 			.expect("a Git checkout needs Python and snek");
 		assert!(status.success(), "failed to translate kodecs-aac MIR");
+	}
+	// mir2rs has no placement constructor (kixel-ai/snek#713). These records have only
+	// numeric and boolean fields, with no Rattle invariant excluding zero. Have the
+	// derive check all their fields, for both Git and packaged translations.
+	const ZEROABLE: &[&str] = &[
+		"State",
+		"Voice",
+		"Track",
+		"Grid",
+		"Scratch",
+		"Points",
+		"QmfScratch",
+		"Matrix",
+		"C",
+		"High",
+		"Stereo",
+		"Power",
+		"Mix",
+	];
+	for file in ["api.rs", "mir.rs"] {
+		let path = out.join(file);
+		let source = fs::read_to_string(&path).unwrap();
+		let mut annotated = String::with_capacity(source.len());
+		for line in source.split_inclusive('\n') {
+			if let Some(decl) = line.strip_prefix("pub struct ") {
+				let name = decl.split([' ', '(']).next().unwrap();
+				// MIR prefixes type names with a translation-specific T<number>_.
+				let name = name.split_once('_').map_or(name, |(_, ty)| ty);
+				if ZEROABLE.contains(&name) {
+					annotated.push_str("#[derive(bytemuck::Zeroable)]\n");
+				}
+			}
+			annotated.push_str(line);
+		}
+		fs::write(path, annotated).unwrap();
 	}
 	// mir2rs uses crate-relative paths. Keep the generated API private and
 	// re-export only the stable surface from the Rust shell.

@@ -75,8 +75,6 @@ pub struct Aligner {
     capture: [f32; 40],
 }
 
-static INITIAL_ALIGNER: [Aligner; 1] = [Aligner::new()];
-
 impl Aligner {
     pub const fn new() -> Aligner {
         Aligner {
@@ -190,7 +188,7 @@ impl Aligner {
     }
 
     /// Watch the pace anew.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         (self.least, self.most, self.frames) = (AHEAD, -PAUSE, 0);
     }
 
@@ -322,5 +320,3 @@ impl Aligner {
         alignment
     }
 }
-
-pub fn initial_aligners() -> &'static [Aligner] { &INITIAL_ALIGNER }

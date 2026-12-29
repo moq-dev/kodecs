@@ -32,8 +32,6 @@ pub struct Path {
     shadow: [Spectrum; PARTITIONS],
 }
 
-static INITIAL_PATH: [Path; 1] = [Path::new()];
-
 /// The energy of the render that the filters see, in each bin.
 #[derive(Clone, Copy, Drop)]
 pub struct Load {
@@ -73,6 +71,11 @@ impl Path {
     /// Start with no echo.
     pub const fn new() -> Path {
         Path { main: [SILENT; PARTITIONS], doubt: [[UNKNOWN; 88]; PARTITIONS], shadow: [SILENT; PARTITIONS] }
+    }
+
+    /// The only nonzero field in a newly allocated, silent path.
+    pub fn init(&mut self) {
+        self.doubt.fill([UNKNOWN; 88]);
     }
 
     /// Add this path's echo, by the main and by the shadow filter, and its render's energy.
@@ -198,5 +201,3 @@ impl Path {
         }
     }
 }
-
-pub fn initial_paths() -> &'static [Path] { &INITIAL_PATH }

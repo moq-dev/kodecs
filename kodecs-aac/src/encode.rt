@@ -231,8 +231,6 @@ pub struct State {
     scratch: Scratch,
 }
 
-static INITIAL_STATES: [State; 1] = [State::new()];
-
 impl State {
     pub const fn new() -> State {
         State {
@@ -250,9 +248,26 @@ impl State {
         }
     }
 
+    /// Complete a zeroed heap allocation with the nonzero defaults from `new`.
+    pub fn init(&mut self) {
+        for voice in &mut self.voices { voice.limits.fill(f32::INFINITY); }
+        for track in &mut self.tracks { track.scale.fill(-1); }
+        for grid in &mut self.grids {
+            grid.groups = 1;
+            grid.sizes.fill(1);
+        }
+    }
+
     /// Reset stream accounting and channel history in place. The remaining fields are frame work space.
     pub fn reset(&mut self) {
-        self.voices.copy_from_slice(&INITIAL_STATES[0].voices);
+        for voice in &mut self.voices {
+            voice.past.fill(0.0);
+            voice.fresh.fill(0.0);
+            voice.window = 0;
+            voice.watch = attack::QUIET;
+            voice.late = false;
+            voice.limits.fill(f32::INFINITY);
+        }
         self.saved = 0;
         self.rest = 0;
         self.size = 0.0;
@@ -260,8 +275,6 @@ impl State {
         self.aim = 0;
     }
 }
-
-pub fn initial_states() -> &'static [State] { &INITIAL_STATES }
 
 /// Takes the next 1024 samples of one channel of the input, which are `step` apart from `first` on. Nothing of a frame counts
 /// until `encode`, so a caller can stop at an error.

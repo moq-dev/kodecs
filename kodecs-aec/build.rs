@@ -39,7 +39,11 @@ fn main() {
 		);
 		fs::create_dir_all(&out).expect("create generated output");
 		for file in ["lib.rs", "api.rs", "mir.rs", "rt.rs", "simd.rs"] {
-			fs::copy(Path::new("src/generated").join(file), out.join(file)).expect("copy generated source");
+			fs::write(
+				out.join(file),
+				fs::read(Path::new("src/generated").join(file)).expect("read generated source"),
+			)
+			.expect("write generated source");
 		}
 	} else {
 		for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs"] {
@@ -57,6 +61,27 @@ fn main() {
 			emit.status().expect("Git builds require Python and snek").success(),
 			"Rattle translation failed. Run just rattle-prove after editing the core"
 		);
+	}
+	// mir2rs has no placement constructor (kixel-ai/snek#713). These records have only
+	// numeric and boolean fields, with no Rattle invariant excluding zero. Have the
+	// derive check all their fields, for both Git and packaged translations.
+	const ZEROABLE: &[&str] = &["Render", "Spectrum", "Aligner", "Band", "Path"];
+	for file in ["api.rs", "mir.rs"] {
+		let path = out.join(file);
+		let source = fs::read_to_string(&path).unwrap();
+		let mut annotated = String::with_capacity(source.len());
+		for line in source.split_inclusive('\n') {
+			if let Some(decl) = line.strip_prefix("pub struct ") {
+				let name = decl.split([' ', '(']).next().unwrap();
+				// MIR prefixes type names with a translation-specific T<number>_.
+				let name = name.split_once('_').map_or(name, |(_, ty)| ty);
+				if ZEROABLE.contains(&name) {
+					annotated.push_str("#[derive(bytemuck::Zeroable)]\n");
+				}
+			}
+			annotated.push_str(line);
+		}
+		fs::write(path, annotated).unwrap();
 	}
 	let root = fs::read_to_string(out.join("lib.rs")).expect("generated lib.rs");
 	// Keep the generated modules private. Only the validated shell is public.

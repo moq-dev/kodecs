@@ -37,8 +37,6 @@ pub struct Stereo {
     mix: [Mix; 34],
 }
 
-static INITIAL_STEREO: [Stereo; 1] = [Stereo::new()];
-
 impl Stereo {
     pub const fn new() -> Stereo {
         Stereo {
@@ -57,8 +55,6 @@ impl Stereo {
         self.mix.fill(EMPTY);
     }
 }
-
-pub fn initial_stereos() -> &'static [Stereo] { &INITIAL_STEREO }
 
 #[inline(always)]
 fn complex(pair: (f32, f32)) -> C { C { re: pair.0, im: pair.1 } }

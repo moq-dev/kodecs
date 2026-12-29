@@ -25,8 +25,6 @@ pub struct Render {
     recent: [f32; 88],
 }
 
-static INITIAL_RENDER: [Render; 1] = [Render::new()];
-
 impl Render {
     /// Start with silence.
     pub const fn new() -> Render {
@@ -100,5 +98,3 @@ impl Render {
         true
     }
 }
-
-pub fn initial_renders() -> &'static [Render] { &INITIAL_RENDER }
