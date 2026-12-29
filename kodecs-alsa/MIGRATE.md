@@ -1,5 +1,34 @@
 # Migrating kodecs-alsa
 
+## kodecs-alsa 0.3 -> 0.4
+
+The PCM API is direction-, format- and state-typed.
+
+- Replace `PCM::open(name, direction, nonblock)` with
+  `PlaybackConfig::<S>::open(name, nonblock)` or
+  `CaptureConfig::<S>::open(name, nonblock)`.
+- For probing, use `PlaybackBuilder::open` or `CaptureBuilder::open`, then
+  `test_format` or `test_raw_format` and `select_format::<S>`.
+- Hardware setters now take `&mut self` on `PlaybackConfig<S>` or
+  `CaptureConfig<S>`. Call `install()` once negotiation is complete.
+  It consumes the config and returns a prepared stream. Read `channels()`,
+  `rate()`, `can_pause()`, `can_resume()` and `supports_audio_ts_type()` there.
+- `Playback<S>::write` and `Capture<S>::read` accept only the direction's
+  sample type and are available after installation. Replace
+  `io_checked::<S>()?.writei(samples)` with `write(samples)`, and likewise
+  `readi` with `read`. Both return frame counts.
+- `PCM::drop` is `Stream::abort`, and recovery takes `Error` through
+  `Stream::recover`. `try_recover` and raw negative errno recovery are gone.
+- `wait` and `poll` take `Option<Duration>` instead of millisecond integers.
+- `SwParams` is configured with `stream.configure_sw(|params| { ... })`, which
+  prevents parameters from being passed to another stream.
+- `Format::Unknown`, `Access` and `poll::Descriptors` were removed. Use the
+  interleaved sample type and `stream.poll_fds()?.poll(timeout)`. For external
+  loops, poll `fds.as_mut_slice()` and then call `fds.revents()` on the same buffer.
+
+`ctl::DeviceIter` now yields `Result<u32>`, matching `Ctl::pcm_info`'s device
+index type.
+
 ## kodecs-alsa 0.2 -> 0.3
 
 `Error` is now `#[non_exhaustive]`. Add a wildcard arm to exhaustive matches.

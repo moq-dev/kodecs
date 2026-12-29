@@ -1,10 +1,10 @@
-//! Misuses streams whose ALSA plugins kill the process instead of returning an error.
+//! Exercise plugins that can crash on an invalid format, descriptor count or uninstalled PCM.
 //!
 //! libasound reads its configuration path from the environment, and a crash takes its whole process
 //! down, so each stream runs in a child: this binary again, filtered to the same test.
 #![cfg(target_os = "linux")]
 
-use kodecs_alsa::{Direction, Error, PCM, Result, ValueOr, pcm::*, poll::Descriptors};
+use kodecs_alsa::{ValueOr, pcm::*};
 use std::{
 	ffi::CString,
 	os::unix::{ffi::OsStrExt, net::UnixListener},
@@ -19,7 +19,7 @@ const CHILD: &str = "KODECS_ALSA_TEST_PCM";
 #[test]
 #[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
 fn null_plugin() {
-	if !child() {
+	if !child(true) {
 		spawn("null_plugin", "pcm.test { type null }");
 	}
 }
@@ -28,7 +28,7 @@ fn null_plugin() {
 #[test]
 #[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
 fn rate_plugin() {
-	if !child() {
+	if !child(true) {
 		spawn(
 			"rate_plugin",
 			"pcm.test { type rate slave { pcm { type null } rate 44100 } }",
@@ -41,7 +41,7 @@ fn rate_plugin() {
 #[test]
 #[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
 fn pipewire_plugin() {
-	if child() {
+	if child(false) {
 		return;
 	}
 	let library = std::env::var_os("KODECS_LIBPIPEWIRE").expect("Linux tests require KODECS_LIBPIPEWIRE");
@@ -96,75 +96,34 @@ fn spawn(test: &str, config: &str) {
 	);
 }
 
-/// Misuse the configured PCM in both directions, or return false outside a child.
-fn child() -> bool {
+/// The stub PipeWire socket only accepts a connection. Installing parameters
+/// requires a daemon, so exercise all the steps up to that point there.
+fn child(install: bool) -> bool {
 	let Some(name) = std::env::var_os(CHILD) else {
 		return false;
 	};
 	let library = std::env::var_os("KODECS_LIBASOUND").expect("Linux tests require KODECS_LIBASOUND");
-	// SAFETY: the dev shell's `KODECS_LIBASOUND` is the alsa-lib this crate's bindings target.
+	// SAFETY: the dev shell's KODECS_LIBASOUND is the alsa-lib this crate's bindings target.
 	unsafe { kodecs_alsa::load_from(library) }.unwrap();
 	let name = CString::new(name.as_bytes()).unwrap();
-	for direction in [Direction::Playback, Direction::Capture] {
-		println!("{direction:?}");
-		misuse(&mut PCM::open(&name, direction, true).unwrap());
-	}
+	exercise(PlaybackBuilder::open(&name, true).unwrap(), install);
+	exercise(CaptureBuilder::open(&name, true).unwrap(), install);
 	true
 }
 
-/// Call everything a stream offers before `hw_params`, and `revents` with the wrong descriptors.
-fn misuse(pcm: &mut PCM) {
-	fn errno<T: std::fmt::Debug>(call: &str, result: Result<T>) -> i32 {
-		match result {
-			Err(Error::Alsa(_, errno)) => errno,
-			other => panic!("{call}: {other:?}"),
-		}
+fn exercise<D>(builder: Builder<D>, install: bool) {
+	for &format in Format::all() {
+		builder.test_raw_format(format).unwrap();
 	}
-	// Printed before each call, so a crash names its culprit.
-	macro_rules! call {
-		($pcm:ident: $($call:ident $(::<$sample:ty>)? ($($arg:expr),*))*) => {$(
-			println!("{}", stringify!($call));
-			let _ = $pcm.$call$(::<$sample>)?($($arg),*);
-		)*};
+	assert!(builder.test_format::<i16>().unwrap());
+	let mut config = builder.select_format::<i16>().unwrap();
+	config.set_channels(2).unwrap();
+	config.set_rate(48_000, ValueOr::Nearest).unwrap();
+	if install {
+		let stream = config.install().unwrap();
+		stream.avail_update().unwrap();
+		let mut descriptors = stream.poll_fds().unwrap();
+		descriptors.poll(Some(std::time::Duration::ZERO)).unwrap();
+		descriptors.revents().unwrap();
 	}
-
-	assert_eq!(pcm.state().unwrap(), State::Open);
-	let mut descriptors = pcm.get().unwrap();
-	println!("revents, one too many");
-	let mut extra = descriptors.clone();
-	extra.push(extra[0]);
-	assert_eq!(errno("extra revents", pcm.revents(&mut extra)), libc::EINVAL);
-	println!("revents, none");
-	assert_eq!(errno("empty revents", pcm.revents(&mut [])), libc::EINVAL);
-	println!("revents");
-	assert_eq!(errno("early revents", pcm.revents(&mut descriptors)), libc::EBADFD);
-	println!("avail_update");
-	assert_eq!(errno("early avail_update", pcm.avail_update()), libc::EBADFD);
-
-	{
-		let pcm: &PCM = pcm;
-		call! { pcm:
-			start() drop() pause(true) pause(false) resume() drain() prepare() reset()
-			recover(-libc::EPIPE, true) recover(-libc::ESTRPIPE, true) wait(Some(0))
-			avail() avail_delay() delay() status() hw_params_current() sw_params_current()
-			get_params() info() fill(&mut [])
-		}
-		println!("unset hardware parameters");
-		let hw = HwParams::any(pcm).unwrap();
-		let _ = (hw.can_pause(), hw.can_resume());
-		let _ = hw.supports_audio_ts_type(AudioTstampType::Link);
-		let _ = (hw.get_rate(), hw.get_buffer_size(), hw.get_period_time());
-		let _ = hw.set_rate_near(48_000, ValueOr::Nearest);
-		println!("set_format unknown");
-		assert!(matches!(
-			hw.set_format(Format::Unknown),
-			Err(Error::Alsa("snd_pcm_hw_params_set_format", libc::EINVAL))
-		));
-		println!("test_format unknown");
-		assert!(matches!(
-			hw.test_format(Format::Unknown),
-			Err(Error::Alsa("snd_pcm_hw_params_test_format", libc::EINVAL))
-		));
-	}
-	call! { pcm: io_checked::<i16>() }
 }

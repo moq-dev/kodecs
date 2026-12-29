@@ -5,7 +5,13 @@ Linux ALSA PCM streaming, poll descriptors and device enumeration. The crate is 
 Call `load()` to probe for `libasound.so.2`. To select a trusted, ABI-compatible
 library at a specific path, call the unsafe `load_from(path)` first. The process
 caches the first selection even if loading fails.
-See the [migration guide](MIGRATE.md) for changes to constructors and error handling.
+
+Open `PlaybackConfig::<i16>` or `CaptureConfig::<i16>` for a direct typed stream,
+or use `PlaybackBuilder` and `CaptureBuilder` when format probing is needed. A
+configuration owns its hardware parameters until `install()` returns a configured
+stream. Playback streams expose `write`, capture streams expose `read`, and
+`stream.poll_fds()` owns the exact descriptor set used for `poll(2)`.
+See the [migration guide](MIGRATE.md) for the breaking API changes.
 
 The safe wrappers are adapted from alsa-rs under MIT or Apache-2.0. The crate includes the upstream license notices. [Upstream repository](https://github.com/diwic/alsa-rs)
 

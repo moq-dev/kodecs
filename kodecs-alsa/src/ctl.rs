@@ -10,6 +10,8 @@ use std::{
 /// [snd_ctl_pcm_next_device](https://www.alsa-project.org/alsa-doc/alsa-lib/control_8c.html#accbb0be6e5ca7361ffec0ea304ed1b05) wrapper.
 ///
 /// Iterate over a card's PCM device indices, the `D` in `hw:C,D`.
+/// Pass successful indices directly to [`Ctl::pcm_info`]. ALSA's -1 ends
+/// iteration. Other negative indices return `ENOTSUP` and stop iteration.
 #[derive(Debug)]
 pub struct DeviceIter<'a>(&'a Ctl, Option<c_int>);
 
@@ -21,16 +23,19 @@ impl<'a> DeviceIter<'a> {
 }
 
 impl<'a> Iterator for DeviceIter<'a> {
-	type Item = Result<c_int>;
+	type Item = Result<u32>;
 
 	fn next(&mut self) -> Option<Self::Item> {
 		let mut device = self.1.take()?;
 		match acheck!(snd_ctl_pcm_next_device(self.0.0, &mut device)) {
 			Ok(_) if device == -1 => None,
-			Ok(_) => {
-				self.1 = Some(device);
-				Some(Ok(device))
-			}
+			Ok(_) => match u32::try_from(device) {
+				Ok(index) => {
+					self.1 = Some(device);
+					Some(Ok(index))
+				}
+				Err(_) => Some(Err(Error::unsupported("snd_ctl_pcm_next_device"))),
+			},
 			Err(e) => Some(Err(e)),
 		}
 	}

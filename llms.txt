@@ -34,7 +34,7 @@
 
 ## Linux devices
 
-- [kodecs-alsa](kodecs-alsa/README.md) — PCM and devices. [kodecs-pipewire](kodecs-pipewire/README.md) — streams, registry and SPA. Probe each with `load()`.
+- [kodecs-alsa](kodecs-alsa/README.md) — typed playback and capture PCM streams, owned poll descriptors, and devices. Open `PlaybackConfig::<S>` or `CaptureConfig::<S>`, then `install()`. [kodecs-pipewire](kodecs-pipewire/README.md) — streams, registry and SPA. Probe each with `load()`.
 - [kodecs-v4l](kodecs-v4l/README.md) — V4L2 camera capture and memory-to-memory codecs.
 - [kodecs-vaapi](kodecs-vaapi/README.md) — Intel/AMD. Decode whole Annex B AVC/HEVC access units to packed NV12. Encode AVC, HEVC or AV1 from NV12 or DMA-BUF.
 - [kodecs-nvenc](kodecs-nvenc/README.md) — NVIDIA. Supply whole Annex B AVC/HEVC access units to NVDEC. NVDEC also decodes AV1. Share NV12 `cuda::Buffer`s with NVENC.

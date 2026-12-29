@@ -29,11 +29,14 @@ fn unknown_stream() {
 }
 
 #[test]
-fn revents_retain_unknown_bits() {
-	// 0x4000 is no `POLL*` constant `poll::Flags` names, and 0x8000 sets the sign bit.
-	for unknown in [0x4000, 0x8000] {
-		let flags = revents_flags(unknown | libc::POLLIN as c_ushort);
-		assert!(flags.contains(poll::Flags::IN));
-		assert_eq!(flags.bits() as c_ushort, unknown | libc::POLLIN as c_ushort);
+fn format_codes() {
+	for &format in Format::all() {
+		assert_eq!(Format::from_c_int(format as c_int, "format").unwrap(), format);
+	}
+	for code in [alsa::SND_PCM_FORMAT_UNKNOWN, 1_000] {
+		assert!(matches!(
+			Format::from_c_int(code, "format"),
+			Err(Error::Alsa("format", libc::ENOTSUP))
+		));
 	}
 }

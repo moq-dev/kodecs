@@ -6,48 +6,94 @@
 	target_os = "linux",
 	doc = r#"Linux ALSA PCM streams and device enumeration.
 
-libasound is loaded at runtime: call [`load`] to probe for it, or the unsafe [`load_from`]
-to pick a path first. Open a stream with [`PCM::open`], negotiate it with
-[`pcm::HwParams`] and [`pcm::SwParams`], then transfer samples through [`PCM::io_checked`].
-Enumerate devices with [`card::Iter`], [`ctl::DeviceIter`] and [`device_name::HintIter`].
+libasound is loaded at runtime. Call [`load`] to probe for it, or the unsafe [`load_from`]
+to pick a path first. Enumerate devices with [`card::Iter`], [`ctl::DeviceIter`] and
+[`device_name::HintIter`].
 
-Play silence, recovering from underruns:
+Open [`PlaybackConfig`] or [`CaptureConfig`] with a native [`pcm::IoFormat`]. If you
+need to probe formats first, use [`PlaybackBuilder`] or [`CaptureBuilder`].
+[`pcm::Config::install`] chooses a single configuration and returns a prepared
+[`Playback`] or [`Capture`] stream.
+
+## Playing one second of stereo silence
 
 ```no_run
-use kodecs_alsa::pcm::{Access, Format, HwParams};
-use kodecs_alsa::{Direction, PCM, ValueOr};
+use kodecs_alsa::{PlaybackConfig, ValueOr};
 
 # fn main() -> kodecs_alsa::Result<()> {
 kodecs_alsa::load()?;
-let mut pcm = PCM::open(c"default", Direction::Playback, false)?;
-let hw = HwParams::any(&pcm)?;
-hw.set_access(Access::RWInterleaved)?;
-hw.set_format(Format::s16())?;
-hw.set_channels(2)?;
-let rate = hw.set_rate_near(48_000, ValueOr::Nearest)?;
-pcm.hw_params(&hw)?;
-drop(hw);
+let mut config = PlaybackConfig::<i16>::open(c"default", false)?;
+config.set_channels(2)?;
+config.set_rate_near(48_000, ValueOr::Nearest)?;
+let mut pcm = config.install()?;
 
-// Ten milliseconds of stereo frames at a time, for one second.
-let silence = vec![0_i16; 2 * (rate as usize / 100)];
-for _ in 0..100 {
-    let mut pending = &silence[..];
-    while !pending.is_empty() {
-        let io = pcm.io_checked::<i16>()?;
-        match io.writei(pending) {
-            // A signal or underrun can cut a write short; retry the rest.
-            Ok(frames) => pending = &pending[2 * frames..],
-            Err(err) => {
-                // `io` borrows the stream mutably, so release it before recovering.
-                drop(io);
-                pcm.try_recover(err, false)?;
-            }
-        }
+let silence = vec![0_i16; 2 * pcm.rate() as usize];
+let mut pending = &silence[..];
+while !pending.is_empty() {
+    match pcm.write(pending) {
+        // A signal or underrun can cut a write short. Retry the rest.
+        Ok(frames) => pending = &pending[2 * frames..],
+        Err(err) => pcm.recover(err, false)?,
     }
 }
 pcm.drain()?;
 # Ok(())
 # }
+```
+
+## Compile-time guarantees
+
+Only the selected direction and sample type can transfer.
+
+```compile_fail,E0599
+fn wrong_direction(mut stream: kodecs_alsa::Playback<i16>) {
+    stream.read(&mut [0_i16; 2]).unwrap();
+}
+```
+
+```compile_fail,E0599
+fn wrong_direction(mut stream: kodecs_alsa::Capture<i16>) {
+    stream.write(&[0_i16; 2]).unwrap();
+}
+```
+
+```compile_fail,E0308
+fn wrong_format(mut stream: kodecs_alsa::Playback<i16>) {
+    stream.write(&[0_f32; 2]).unwrap();
+}
+```
+
+A builder must select a format before narrowing the channel count or rate.
+Transfers, poll descriptors and capabilities require installation.
+
+```compile_fail,E0599
+fn too_early(mut builder: kodecs_alsa::PlaybackBuilder) {
+    builder.set_channels(2).unwrap();
+}
+```
+
+```compile_fail,E0599
+fn too_early(mut builder: kodecs_alsa::PlaybackBuilder) {
+    builder.write(&[0_i16; 2]).unwrap();
+}
+```
+
+```compile_fail,E0599
+fn too_early(builder: kodecs_alsa::CaptureBuilder) {
+    builder.poll_fds().unwrap();
+}
+```
+
+```compile_fail,E0599
+fn too_early(mut config: kodecs_alsa::CaptureConfig<i16>) {
+    config.read(&mut [0_i16; 2]).unwrap();
+}
+```
+
+```compile_fail,E0599
+fn too_early(config: kodecs_alsa::PlaybackConfig<i16>) {
+    config.can_pause();
+}
 ```
 "#
 )]
@@ -118,7 +164,7 @@ pub enum Direction {
 /// ALSA's sub-unit direction for a hardware parameter value: the target lies just below, at, or
 /// just above the submitted value.
 ///
-/// The `*_near` setters in [`pcm::HwParams`] use it to choose among supported values around the
+/// The `*_near` setters in [`pcm::Config`] use it to choose among supported values around the
 /// target; the exact setters restrict the space to it. Pass [`ValueOr::Nearest`] for the value
 /// itself.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -137,5 +183,5 @@ pub mod ctl;
 pub use ctl::Ctl;
 pub mod device_name;
 pub mod pcm;
-pub use pcm::PCM;
+pub use pcm::{Capture, CaptureBuilder, CaptureConfig, Playback, PlaybackBuilder, PlaybackConfig};
 pub mod poll;

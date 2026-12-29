@@ -53,7 +53,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 
 ## Related
 
-- [kodecs-alsa](/quest/m2/anti-misuse-apis/kodecs-alsa.md)
 - [kodecs-opus](/quest/m2/anti-misuse-apis/kodecs-opus.md)
 - [kodecs-aac](/quest/m2/anti-misuse-apis/kodecs-aac.md)
 - [kodecs-aec](/quest/m2/anti-misuse-apis/kodecs-aec.md)
