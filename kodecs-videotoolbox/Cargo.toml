@@ -1,0 +1,41 @@
+[package]
+name = "kodecs-videotoolbox"
+version = "0.1.0"
+description = "Hardware H.264 and H.265 encoding and decoding with Apple VideoToolbox"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["videotoolbox", "h264", "h265", "macos", "ios"]
+categories = ["multimedia::video", "hardware-support"]
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]
+
+[dependencies]
+kodecs-h264 = { path = "../kodecs-h264", version = "0.9.0", default-features = false, features = ["dpb"] }
+kodecs-h265 = { path = "../rattle/kodecs_h265", version = "0.6.0" }
+thiserror = "2"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2-core-foundation = "0.3.2"
+objc2-core-media = "0.3.2"
+objc2-core-video = "0.3.2"
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = [
+    "VTCompressionProperties",
+    "VTCompressionSession",
+    "VTDecompressionProperties",
+    "VTDecompressionSession",
+    "VTErrors",
+    "VTSession",
+    "objc2-core-media",
+    "objc2-core-video",
+    "std",
+] }
+
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+kodecs-h264-harness = { path = "../kodecs-h264-harness" }
+
+[lints]
+workspace = true

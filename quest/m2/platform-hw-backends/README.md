@@ -70,7 +70,6 @@ Shared rules for every child crate:
 
 ## Related
 
-- [kodecs-videotoolbox](/quest/m2/platform-hw-backends/kodecs-videotoolbox.md)
 - [kodecs-mediafoundation](/quest/m2/platform-hw-backends/kodecs-mediafoundation.md)
 - [kodecs-vkvideo](/quest/m2/platform-hw-backends/kodecs-vkvideo.md)
 - [kodecs-mediacodec](/quest/m2/platform-hw-backends/kodecs-mediacodec.md)

@@ -1,0 +1,76 @@
+use super::super::property;
+use super::*;
+use crate::Range;
+
+#[test]
+#[ignore = "requires VideoToolbox hardware"]
+fn rate_control() {
+	for profile in [Profile::H264High, Profile::H265Main] {
+		for drops in [FrameDrops::Allowed, FrameDrops::Never] {
+			let mut cfg = Config::new(profile, 320, 240, (30, 1), 800_000).unwrap();
+			cfg.rate.frame_drops = drops;
+			cfg.rate.max_qp = Some(20);
+			let mut encoder = Encoder::new(cfg).unwrap();
+			assert_eq!(encoder.applied().rate.min_qp, Some(20));
+			assert_eq!(encoder.applied().rate.max_qp, Some(20));
+			let mut pixels = vec![128; 320 * 240 * 3 / 2];
+			let mut seed = 1u32;
+			let mut total = 0;
+			for i in 0..30 {
+				if i == 1 {
+					encoder.set_bitrate(50_000.try_into().unwrap()).unwrap();
+				}
+				for x in &mut pixels[..320 * 240] {
+					seed ^= seed << 13;
+					seed ^= seed >> 17;
+					seed ^= seed << 5;
+					*x = seed as u8;
+				}
+				let input = PixelBuffer::from_nv12(320, 240, Range::Video, &pixels).unwrap();
+				let frame = encoder.encode(&input, false).unwrap();
+				if drops == FrameDrops::Never {
+					assert!(frame.is_some());
+				}
+				if let Some(frame) = frame {
+					total += frame.data.len();
+				}
+			}
+			if drops == FrameDrops::Never {
+				assert!(total * 8 > 50_000);
+			}
+			let number = |key| {
+				property(&encoder.session.raw, key)
+					.unwrap()
+					.downcast_ref::<CFNumber>()
+					.unwrap()
+					.as_i32()
+					.unwrap()
+			};
+			// SAFETY: these are process-lifetime keys for this live session.
+			unsafe {
+				assert_eq!(number(kVTCompressionPropertyKey_AverageBitRate), 50_000);
+				for (key, expected) in [
+					(kVTCompressionPropertyKey_RealTime, true),
+					(kVTCompressionPropertyKey_AllowFrameReordering, false),
+				] {
+					assert_eq!(
+						property(&encoder.session.raw, key)
+							.unwrap()
+							.downcast_ref::<CFBoolean>()
+							.unwrap()
+							.as_bool(),
+						expected
+					);
+				}
+				if drops == FrameDrops::Allowed {
+					let limits = property(&encoder.session.raw, kVTCompressionPropertyKey_DataRateLimits).unwrap();
+					assert_eq!(limits.downcast_ref::<CFArray>().unwrap().len(), 4);
+				}
+			}
+			let min_key = CFString::from_static_str(MIN_QP);
+			let max_key = CFString::from_static_str(MAX_QP);
+			assert_eq!(number(&min_key), 20);
+			assert_eq!(number(&max_key), 20);
+		}
+	}
+}
