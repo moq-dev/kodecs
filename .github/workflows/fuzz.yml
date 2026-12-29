@@ -33,6 +33,9 @@ jobs:
 
   fuzz:
     needs: discover
+    permissions:
+      contents: read
+      id-token: write # setup-mbx on hosted runners
     env:
       TARGET: ${{ matrix.target }}
     name: Fuzz (${{ matrix.target }})
@@ -47,6 +50,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Scheduled mbx writers seed their Cargo.lock manifest from history.
+          fetch-depth: 0
+          filter: blob:none
 
       # Nix ignores the flake's nixConfig, which names the nix.moq.dev cache,
       # unless told to accept it.
@@ -74,6 +80,51 @@ jobs:
           key: rattle-fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             rattle-fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0bf007fd805c16c811694de36ae3fb0f7926f557 # v0.39.27
+        if: runner.environment != 'self-hosted'
+        with:
+          auth: oidc
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        if: runner.environment == 'self-hosted'
+        id: mbx
+        with:
+          backend: local
+          empty-volume-fallback: false
+
+      # Discard workspace outputs across mbx upgrades. The guest manages shared cache eviction.
+      - name: Prepare the cache
+        if: runner.environment == 'self-hosted'
+        env:
+          VERSION: ${{ steps.mbx.outputs.mbx-version }}
+        run: |
+          : "${VERSION:?the mbx action reported no version}"
+          stamp="$HOME/.cache/mbx-versions$RUNNER_WORKSPACE"
+          if [ "$(cat "$stamp" 2>/dev/null)" != "$VERSION" ]; then
+            mbx clean --under "$RUNNER_WORKSPACE"
+            mkdir -p "${stamp%/*}"
+            printf '%s\n' "$VERSION" > "$stamp"
+          fi
+          auto=$(env -i HOME="$HOME" PATH="$PATH" mbx settings get gc.auto)
+          if [ "$auto" != "false" ]; then
+            echo "::error::the runner's global mbx config must set gc.auto = false, but it reads '$auto'"
+            exit 1
+          fi
+
+      - name: Install the local Cargo shim
+        if: runner.environment == 'self-hosted'
+        run: mbx setup --yes
+
+      - name: Check the fuzz shell uses the mbx Cargo shim
+        shell: bash
+        run: |
+          shim=$(mbx setup --status | sed -n '1s/.*: //p')
+          cargo=$(nix develop .#fuzz --command sh -c 'command -v cargo')
+          if [[ ! -x $shim || $cargo != "$shim" ]]; then
+            echo "::error::expected mbx shim $shim, found $cargo"
+            exit 1
+          fi
 
       - name: Fuzz
         # A low per-input timeout, so unbounded work an input causes is a finding.

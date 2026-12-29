@@ -15,20 +15,31 @@ jobs:
     if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && !github.event.repository.private && !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       has_rattle: ${{ steps.rattle.outputs.has_rattle }}
+      base: ${{ steps.rattle.outputs.base }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
       - id: rattle
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          has_rattle=false
-          if git ls-files -z -- ':(glob)rattle/**/snek.toml' ':(glob)kodecs-*/**/snek.toml' | grep -qz .; then
-            has_rattle=true
+          manifests=$(git ls-files -- ':(glob)rattle/**/snek.toml' ':(glob)kodecs-*/**/snek.toml')
+          if [[ -z $manifests ]]; then
+            echo "has_rattle=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "has_rattle=$has_rattle" >> "$GITHUB_OUTPUT"
+          echo "has_rattle=true" >> "$GITHUB_OUTPUT"
+          bash .github/release-base.sh >> "$GITHUB_OUTPUT"
 
   mir:
     name: Publish proven MIR
@@ -40,20 +51,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: mir-write
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - &install-nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
+      # Keep both jobs successful on unrelated pushes so Plz still refreshes
+      # the release PR. A failed proof must continue to block publication.
+      - name: Scope checks against verified archives and public MIR
+        id: plan
+        env:
+          QUEST_BASE: ${{ needs.detect.outputs.base }}
+        run: nix develop .#release --command just mir scope
       - name: Check proofs and tracked MIR hashes
+        if: steps.plan.outputs.scope != 'unchanged'
         run: nix develop .#release --command just mir
       - name: Upload missing MIR (create only)
+        if: steps.plan.outputs.scope != 'unchanged'
         run: nix develop .#release --command just mir upload
         env:
           SNEK_R2_ENDPOINT: ${{ secrets.SNEK_R2_ENDPOINT }}
@@ -77,6 +96,9 @@ jobs:
       - *checkout
       - *install-nix
       - name: Build and test the crates.io archives offline without snek
+        env:
+          QUEST_BASE: ${{ needs.mir.outputs.scope == 'changed' && needs.detect.outputs.base || '' }}
+        if: needs.mir.outputs.scope != 'unchanged'
         run: nix develop .#release --command just rattle-package
 
   release:
@@ -119,6 +141,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           # release-plz pushes the release branch and tags with this credential.
           token: ${{ steps.generate-token.outputs.token }} # zizmor: ignore[artipacked]
 

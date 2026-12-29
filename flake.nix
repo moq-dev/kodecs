@@ -121,6 +121,15 @@
           KODECS_LIBPIPEWIRE = "${pkgs.lib.getLib pkgs.pipewire}/lib/libpipewire-0.3.so.0";
         };
 
+        # Put the mbx Cargo shim back ahead of the shell's pinned toolchain when installed.
+        cargo-shim = ''
+          status=$(mbx setup --status 2>/dev/null || true)
+          shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
+          if [ -x "$shim" ]; then
+            export PATH="$(dirname "$shim"):$PATH"
+          fi
+        '';
+
         dev-shell =
           extraPackages:
           pkgs.mkShell {
@@ -146,15 +155,7 @@
               NIX_NO_SELF_RPATH = "1";
             };
 
-            # The pinned toolchain goes on PATH ahead of the Cargo shim `mbx setup`
-            # installs, so put the shim back in front: a bare `cargo` here then
-            # reaches the shared mbx cache, as it does in moq-dev/moq's shell.
-            shellHook = ''
-              status=$(mbx setup --status 2>/dev/null || true)
-              shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
-              if [ -x "$shim" ]; then
-                export PATH="$(dirname "$shim"):$PATH"
-              fi
+            shellHook = cargo-shim + ''
 
               # Names the checkout this shell was entered for, so `quest test` runs quest.toml's
               # tasks here instead of entering the shell again; quest checks the shells match first.
@@ -208,6 +209,7 @@
             pkgs.rust-bin.nightly."2026-11-22".minimal
             pkgs.cargo-fuzz
           ] ++ snek-tools;
+          shellHook = cargo-shim;
         };
 
         # `just miri` and `just sanitize`, on the fuzz shell's nightly so the three share one
@@ -232,15 +234,7 @@
             pkgs.llvm
           ];
           env = ffi-env;
-          # The pinned toolchain goes on PATH ahead of the Cargo shim `mbx setup`
-          # installs, so put the shim back in front for cached nightly builds.
-          shellHook = ''
-            status=$(mbx setup --status 2>/dev/null || true)
-            shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
-            if [ -x "$shim" ]; then
-              export PATH="$(dirname "$shim"):$PATH"
-            fi
-          '';
+          shellHook = cargo-shim;
         };
 
         # `just pipewire-1_0`: the dev shell, with kodecs-pipewire's tests loading libpipewire 1.0.
@@ -339,13 +333,7 @@
             pkgs.release-plz
             pkgs.cargo-semver-checks
           ] ++ snek-tools;
-          shellHook = ''
-            status=$(mbx setup --status 2>/dev/null || true)
-            shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
-            if [ -x "$shim" ]; then
-              export PATH="$(dirname "$shim"):$PATH"
-            fi
-          '';
+          shellHook = cargo-shim;
         };
 
         # Browser demos only. dev-shell supplies rust-toolchain and snek-tools.

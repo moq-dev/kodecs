@@ -20,9 +20,8 @@ hardware drivers stay thin Rust FFI shells per `AGENTS.md` and `VISION.md`);
 modifying `unsafe` in `.rt` (e.g. `Simd::unchecked_*`, which remain forbidden
 in `.rt`); or duplicating work already owned by
 [rattle-port/kodecs-h264](/quest/m2/rattle-port/kodecs-h264/README.md),
-[kodecs-vaapi-rewrite](/quest/m2/kodecs-vaapi-rewrite/README.md),
-[anti-misuse-apis](/quest/m2/anti-misuse-apis/README.md), or
-[ci-concurrency](/quest/m1/ci-concurrency/README.md).
+[kodecs-vaapi-rewrite](/quest/m2/kodecs-vaapi-rewrite/README.md), or
+[anti-misuse-apis](/quest/m2/anti-misuse-apis/README.md).
 
 ## Plan
 

@@ -90,12 +90,37 @@ def package_dir(crate):
     return crate if crate.parts[0] == "rattle" else Path(crate.parts[0])
 
 
-def changed_crates(crates):
-    """Pick the crates whose Cargo package this change touches."""
+def release_scope(crates, root):
+    """Only reuse a verified baseline while every recorded MIR is public."""
     changed = changed_paths()
-    if changed is None:
-        return list(crates)
-    return [crate for crate in crates if any(package_dir(crate) in path.parents for path in changed)]
+    if changed is None or any(
+        path.match("just/rattle.*") or path == Path(".github/workflows/release.yml")
+        or (path.name == "snek.toml" and not path.exists())
+        for path in changed
+    ):
+        return "full"
+    # Use snek's public availability check so new digests trigger proof, upload
+    # and full archive verification. The final fresh fetch still verifies bytes.
+    if subprocess.run(["snek", "upload", "--check"], cwd=root).returncode:
+        return "full"
+    if any(package_dir(crate) in path.parents for crate in crates for path in changed):
+        return "changed"
+    return "unchanged"
+
+
+def changed_crates(crates):
+    """Return publishable Cargo packages affected via Rattle or Cargo dependencies."""
+    changed = changed_paths()
+    touched = {name(crate) for crate in crates if changed is None or any(
+        package_dir(crate) in path.parents for path in changed
+    )}
+    if not touched:
+        return []
+    affected = reach(touched, dependents(rattle_dependencies(crates)))
+    packages = {path: p for path, p in workspace_packages().items() if p["publish"] != []}
+    roots = {package_dir(crate).resolve() for crate, manifest in crates.items()
+             if name(crate) in affected and "rs" in manifest} & packages.keys()
+    return sorted(path.relative_to(Path.cwd()) for path in reach(roots, dependents(dependencies(packages))))
 
 
 def workspace_packages():
@@ -113,6 +138,10 @@ def dependencies(packages):
         & packages.keys()
         for path, package in packages.items()
     }
+
+
+def dependents(uses):
+    return {path: {user for user, used in uses.items() if path in used} for path in uses}
 
 
 def reach(start, edges):
@@ -154,16 +183,11 @@ def built_crates(crates):
             # Cargo doesn't know a Rattle-only library, so follow snek.toml instead.
             libraries |= {name(crate) for crate in crates if crate in path.parents}
     uses = dependencies(packages)
-    users = {path: {user for user, used in uses.items() if path in used} for path in uses}
-    built = reach(reach(touched, users), uses)
+    built = reach(reach(touched, dependents(uses)), uses)
     # The harness builds this standalone Rattle program directly from build.rs.
     if Path("kodecs-rbsp-harness").resolve() in built:
         built.add(Path("rattle/rbsp").resolve())
-    rattle_users = {}
-    for program, deps in rattle_dependencies(crates).items():
-        for dep in deps:
-            rattle_users.setdefault(dep, []).append(program)
-    affected = reach(libraries, rattle_users)
+    affected = reach(libraries, dependents(rattle_dependencies(crates)))
     return [crate for crate in crates
             if package_dir(crate).resolve() in built or name(crate) in affected]
 
@@ -328,7 +352,16 @@ def verify(packages, tested):
         env = dict(os.environ, PATH=search, XDG_CACHE_HOME=str(temp / "cache"),
                    CARGO_TARGET_DIR=str(temp / "target"), RUSTC_WRAPPER="")
         for path in tested:
-            for args in [["fetch"], ["test", "--offline"]]:
+            test = ["test", "--offline"]
+            # Cargo strips unpublished path-only dev dependencies (e.g. VA-API's
+            # conformance harness). Check the consumer library and its doctests
+            # from the archive. Always run every test for materialized packages.
+            if path not in materialized and any(
+                dep["kind"] == "dev" and dep.get("path") and Path(dep["path"]).resolve() not in members
+                for dep in members[path]["dependencies"]
+            ):
+                test.append("--doc")
+            for args in [["fetch"], test]:
                 subprocess.run(["cargo", "--config", config, *args], cwd=roots[path], env=env, check=True)
 
 
@@ -452,6 +485,11 @@ def run(action, args, cleanup):
             snek("fetch", *programs)
         if action == "prove" and root != Path("."):
             update_records(root, crates, files)
+    elif action == "mir-scope":
+        scope = release_scope(crates, root)
+        print(f"Release Rattle scope: {scope}")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"scope={scope}", file=output)
     elif action == "mir-upload":
         snek("upload")
     elif action == "mir-verify":
@@ -461,7 +499,7 @@ def run(action, args, cleanup):
     elif action == "package-copy":
         # Materialize what the changed packages build with too, since each archive builds
         # against its unchanged siblings'.
-        changed = {package_dir(Path(crate)).resolve() for crate in args}
+        changed = {Path(package).resolve() for package in args}
         closure = reach(changed, dependencies(workspace_packages()))
         crates = {
             crate: manifest for crate, manifest in crates.items()
@@ -470,9 +508,7 @@ def run(action, args, cleanup):
         if crates:
             snek("fetch", *map(name, crates))
         packages = materialize(root, crates, snek, cleanup)
-        tested = [package for package in packages if package.resolve() in changed]
-        if tested:
-            verify(packages, tested)
+        verify(packages, sorted(changed))
     elif action == "release":
         snek("fetch")
         if subprocess.check_output(["git", "status", "--porcelain"]):

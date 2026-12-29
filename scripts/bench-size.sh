@@ -10,7 +10,6 @@ check_only=${2:-}
 mkdir -p "$root/.tmp"
 work=$(mktemp -d "$root/.tmp/bench-size.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-target="$work/target"
 mkdir -p "$work/src"
 
 # Cargo prunes the lock to what each probe uses, so every manifest starts from the workspace's
@@ -39,14 +38,16 @@ EOF_MANIFEST
 	pin_versions
 }
 
-# The empty binary uses exactly the same Cargo release profile as every codec probe.
-write_manifest
-cat >"$work/src/main.rs" <<'RS'
-fn main() {}
-RS
-cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
-empty="$target/release/probe"
-empty_size=$(stat -c '%s' "$empty")
+if [[ $check_only == --check ]]; then
+	target="${CARGO_TARGET_DIR:-$root/target}/bench-size"
+else
+	# Keep measured binaries private so concurrent runs cannot overwrite them before stat.
+	target="$work/target"
+	write_manifest
+	echo 'fn main() {}' >"$work/src/main.rs"
+	cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
+	empty_size=$(stat -c '%s' "$target/release/probe")
+fi
 
 json_rows=()
 probe() {
@@ -55,9 +56,9 @@ probe() {
 	printf '%s\n' "$source" >"$work/src/main.rs"
 	if [[ $check_only == --check ]]; then
 		cargo check --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
-	else
-		cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
+		return
 	fi
+	cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
 	local binary="$target/release/probe"
 	local bytes
 	bytes=$(stat -c '%s' "$binary")
