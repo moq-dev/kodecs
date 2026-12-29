@@ -61,7 +61,6 @@ focused Wave 3 `[M]` quest that runs in parallel with
 
 ## Required
 
-- [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 
 ## Related

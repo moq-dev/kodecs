@@ -27,6 +27,10 @@ fn out_of_range() {
 /// what 16-bit lanes would hold, and over residuals small enough not to clip.
 #[test]
 fn lanes_match_scalar() {
+	crate::decode::mc::each_vectors(|_| lanes_match_scalar_once());
+}
+
+fn lanes_match_scalar_once() {
 	type Add<const N: usize> = fn(&[i32; N], &mut [u8], usize);
 	fn check<const N: usize>(rng: &mut Rng, add: Add<N>, scalar: Add<N>) {
 		let bits = 1 + rng.below(16) as u32;
@@ -75,6 +79,10 @@ fn check_add(
 /// lists, every QP, and levels small to past 16 bits, whose results some lists keep within them.
 #[test]
 fn scale_matches_equations() {
+	crate::decode::mc::each_vectors(|_| scale_matches_equations_once());
+}
+
+fn scale_matches_equations_once() {
 	/// The coefficients in raster order, or `None` where one is outside 16 bits.
 	fn expected<const N: usize>(
 		levels: [i32; N],
@@ -187,6 +195,10 @@ fn scale_matches_equations() {
 /// DCs alone add what the whole transform does with each.
 #[test]
 fn dc_matches_transform() {
+	crate::decode::mc::each_vectors(|_| dc_matches_transform_once());
+}
+
+fn dc_matches_transform_once() {
 	fn check<const N: usize>(dc: [i32; N]) {
 		let mut want: [u8; 80] = std::array::from_fn(|i| 51 * (i % 6) as u8);
 		let mut got = want;

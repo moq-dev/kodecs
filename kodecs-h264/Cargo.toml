@@ -7,7 +7,8 @@ readme = "README.md"
 keywords = ["h264", "avc", "bitstream", "parser", "sps"]
 categories = ["multimedia::video", "parser-implementations", "encoding"]
 edition.workspace = true
-license.workspace = true
+# The native Rattle parser reuses rbsp, which carries the ChromiumOS BSD-3-Clause notice.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 repository.workspace = true
 rust-version.workspace = true
 include = [
@@ -28,6 +29,10 @@ include = [
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
+
+# Verus loads this proof crate directly rather than through Cargo.
+[package.metadata.cargo-shear]
+ignored-paths = ["verify/lib.rs"]
 
 [features]
 default = ["decode", "encode"]

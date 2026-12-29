@@ -17,6 +17,8 @@ fn generated_matches_interpreter() {
 			"encode_cases" => crate::api::encode_cases(&script),
 			"motion_cases" => crate::api::motion_cases(&script),
 			"pixel_cases" => crate::api::pixel_cases(&script),
+			"stream_cases" => crate::api::stream_cases(&script),
+			"transform_cases" => crate::api::transform_cases(&script),
 			_ => panic!("unknown function in {line}"),
 		};
 		assert_eq!(got, want, "{line}");

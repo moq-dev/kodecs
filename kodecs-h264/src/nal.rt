@@ -1,0 +1,253 @@
+//! NAL unit framing (7.3.1 and Annex B).
+
+use rbsp::annex_b;
+use rbsp::bits::BitReader;
+
+use crate::error::Error;
+
+/// `nal_unit_type` (Table 7-1).
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum NaluType {
+    /// A slice of a non-IDR picture.
+    Slice,
+    /// Slice data partition A.
+    SliceDpa,
+    /// Slice data partition B.
+    SliceDpb,
+    /// Slice data partition C.
+    SliceDpc,
+    /// A slice of an IDR picture.
+    SliceIdr,
+    /// Supplemental enhancement information.
+    Sei,
+    /// A sequence parameter set.
+    Sps,
+    /// A picture parameter set.
+    Pps,
+    /// An access unit delimiter.
+    AuDelimiter,
+    /// The end of a sequence.
+    SeqEnd,
+    /// The end of the stream.
+    StreamEnd,
+    /// Filler data.
+    FillerData,
+    /// A sequence parameter set extension.
+    SpsExt,
+    /// A prefix NAL unit.
+    PrefixUnit,
+    /// A subset sequence parameter set.
+    SubsetSps,
+    /// A depth parameter set.
+    DepthSps,
+    /// A slice of an auxiliary coded picture without partitioning.
+    SliceAux,
+    /// A coded slice extension.
+    SliceExt,
+    /// A coded slice extension for a depth view component.
+    SliceDepth,
+    /// A type the specification reserves: 17, 18, 22, or 23.
+    Reserved(u8),
+    /// A type the specification leaves unspecified: 0 or 24 to 31.
+    Unspecified(u8),
+}
+
+/// The one-byte header of a NAL unit (7.3.1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct NaluHeader {
+    /// `nal_ref_idc`: zero when the NAL unit is not used for reference.
+    pub ref_idc: u8,
+    /// `nal_unit_type`.
+    pub type_: NaluType,
+}
+
+/// A borrowed NAL unit without its start code or transport padding.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Nalu<'a> {
+    /// The reference indication and unit type from the first byte.
+    pub header: NaluHeader,
+    /// The escaped payload following the header byte.
+    pub payload: &'a [u8],
+    /// The whole unit: the header byte followed by its escaped payload.
+    pub raw: &'a [u8],
+}
+
+
+impl NaluType {
+    /// The type a NAL unit header's low five bits name; higher bits are ignored.
+    pub fn new(nal_unit_type: u8) -> NaluType {
+        match nal_unit_type % 32 {
+            1 => NaluType::Slice,
+            2 => NaluType::SliceDpa,
+            3 => NaluType::SliceDpb,
+            4 => NaluType::SliceDpc,
+            5 => NaluType::SliceIdr,
+            6 => NaluType::Sei,
+            7 => NaluType::Sps,
+            8 => NaluType::Pps,
+            9 => NaluType::AuDelimiter,
+            10 => NaluType::SeqEnd,
+            11 => NaluType::StreamEnd,
+            12 => NaluType::FillerData,
+            13 => NaluType::SpsExt,
+            14 => NaluType::PrefixUnit,
+            15 => NaluType::SubsetSps,
+            16 => NaluType::DepthSps,
+            19 => NaluType::SliceAux,
+            20 => NaluType::SliceExt,
+            21 => NaluType::SliceDepth,
+            17 => NaluType::Reserved(17),
+            18 => NaluType::Reserved(18),
+            22 => NaluType::Reserved(22),
+            23 => NaluType::Reserved(23),
+            other => NaluType::Unspecified(other),
+        }
+    }
+
+    /// The `nal_unit_type` value.
+    pub fn value(self) -> u8 {
+        match self {
+            NaluType::Slice => 1,
+            NaluType::SliceDpa => 2,
+            NaluType::SliceDpb => 3,
+            NaluType::SliceDpc => 4,
+            NaluType::SliceIdr => 5,
+            NaluType::Sei => 6,
+            NaluType::Sps => 7,
+            NaluType::Pps => 8,
+            NaluType::AuDelimiter => 9,
+            NaluType::SeqEnd => 10,
+            NaluType::StreamEnd => 11,
+            NaluType::FillerData => 12,
+            NaluType::SpsExt => 13,
+            NaluType::PrefixUnit => 14,
+            NaluType::SubsetSps => 15,
+            NaluType::DepthSps => 16,
+            NaluType::SliceAux => 19,
+            NaluType::SliceExt => 20,
+            NaluType::SliceDepth => 21,
+            NaluType::Reserved(value) => value,
+            NaluType::Unspecified(value) => value,
+        }
+    }
+}
+
+impl<'a> Nalu<'a> {
+    /// Reads a complete NAL unit, trimming trailing transport padding as in Annex B.
+    pub fn new(nal: &'a [u8], max_bytes: usize) -> Result<Nalu<'a>, Error> {
+        if nal.len() > max_bytes {
+            return Err(Error::Budget);
+        }
+        let raw = annex_b::trim(nal);
+        let (first, payload) = match raw {
+            &[first, ref payload @ ..] => (first, payload),
+            _ => return Err(Error::Range),
+        };
+        if first >= 128 {
+            return Err(Error::Range);
+        }
+        let type_ = NaluType::new(first);
+        let ref_idc = first / 32;
+        match type_ {
+            NaluType::Sps | NaluType::Pps => if ref_idc == 0 {
+                return Err(Error::Range);
+            },
+            // end_of_seq_rbsp() and end_of_stream_rbsp() contain no syntax (7.3.2.5-6).
+            NaluType::SeqEnd | NaluType::StreamEnd => if payload.len() > 0 {
+                return Err(Error::Range);
+            },
+            _ => {}
+        }
+        Ok(Nalu { header: NaluHeader { ref_idc, type_ }, payload, raw })
+    }
+
+    /// The next Annex B unit whose header parses, skipping empty and malformed ones, and what comes after it. Its bytes except
+    /// the start code count toward the budget. After an error the stream holds no more.
+    pub fn next(stream: &'a [u8], max_bytes: usize) -> Result<Option<(Nalu<'a>, &'a [u8])>, Error> {
+        let mut stream = stream;
+        'units: while let Some((unit, rest)) = split_annex_b(stream, max_bytes)? {
+            if let Ok(nalu) = Nalu::new(unit, max_bytes) {
+                return Ok(Some((nalu, rest)));
+            }
+            stream = rest;
+        }
+        Ok(None)
+    }
+}
+
+/// Splits the next unit off an Annex B stream: the bytes after its start code up to the next start code or the end, less
+/// trailing zero bytes, and then the rest. The unit may be empty or open with an invalid header; `Ok(None)` means no start code
+/// remains. Its bytes except the start code count toward the budget. After an error the stream holds no more.
+pub fn split_annex_b(stream: &[u8], max_bytes: usize) -> Result<Option<(&[u8], &[u8])>, Error>
+    ensures shorter {
+        (it : _) → result ≡ Ok (Some it)
+            → (length it.0.now + 3 + length it.1.now ≤ length stream.now) × (length it.0.now ≤ max_bytes)
+    }
+{
+    Ok(annex_b::split(stream, max_bytes)?)
+}
+
+/// Removes emulation prevention bytes (7.4.1), turning a NAL unit's payload into its RBSP, and refuses the byte sequences 7.4.1
+/// forbids: 0x000000 to 0x000002, and 0x000003 followed by a byte over 3.
+pub fn unescape(payload: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → (length it ≤ length payload.now) × (length payload.now ≤ max_bytes) }
+{
+    if payload.len() > max_bytes {
+        return Err(Error::Budget);
+    }
+    let (out, whole) = rbsp::escape::unescape(payload);
+    if whole { Ok(out) } else { Err(Error::Range) }
+}
+
+/// As [`unescape`], but stops at the first sequence 7.4.1 forbids and gives the RBSP before it, and `false`.
+pub fn unescape_prefix(payload: &[u8]) -> (Vec<u8>, bool)
+    ensures { length result.0 ≤ length payload.now }
+{
+    rbsp::escape::unescape(payload)
+}
+
+/// Appends an RBSP to `out` with emulation prevention (7.4.1).
+pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
+    rbsp::escape::escape(rbsp, out);
+}
+
+/// Reads an RBSP, refusing one without a stop bit. Only a slice's may end in zero bytes, its `cabac_zero_word`s (7.3.2.10).
+pub fn reader(rbsp: &[u8], slice: bool) -> Result<BitReader<'_>, Error> {
+    if !slice && rbsp.last() == Some(&0) {
+        return Err(Error::Range);
+    }
+    // Slice parsing stops after the header. Its data may contain cabac_zero_word
+    // padding or bytes the decoder validates later, so do not inspect the
+    // trailing stop bit here (7.4.1).
+    Ok(if slice { BitReader::new(rbsp)? } else { BitReader::before_stop(rbsp)? })
+}
+
+/// Whether a bit is set in what `payload` unescapes to from byte `limit` on, up to the first place
+/// that is wrong. All before `limit` has to be right. With `skip`, the first bit does not count.
+pub fn data_follows(payload: &[u8], limit: usize, skip: bool) -> bool {
+    let mut counted: u8 = if skip { 0x7f } else { 0xff };
+    let mut zeros: u32 = 0;
+    // An escape and the zeros before it take 3 bytes.
+    let mut i = limit.saturating_sub(3);
+    'bytes: while i < payload.len() {
+        let byte = payload[i];
+        if zeros == 2 && byte <= 3 {
+            if byte != 3 || payload.len() - i > 1 && payload[i + 1] > 3 {
+                return false;
+            }
+            zeros = 0;
+        } else {
+            if i >= limit {
+                if byte & counted != 0 {
+                    return true;
+                }
+                counted = 0xff;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        i += 1;
+    }
+    false
+}

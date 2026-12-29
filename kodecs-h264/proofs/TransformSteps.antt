@@ -1,0 +1,134 @@
+-- The scalar scan, a level at a time.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformSteps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.kodecs_h264.crate.invariants use Filled
+from Rattle.kodecs_h264.crate.needs use transform_scalar-quant-quantize-level-requires-goal, transform_scalar-quant-returns-clause-scan-goal,
+    transform_scalar-quant-scan-init-goal, transform_scalar-quant-scan-preserved-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformScan use one, one-small
+from Rattle.kodecs_h264.specs use AtMost, TransformWithin, class, level, nonzero, quantize, scan, weight, weights, zigzag
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from RattleIntegers.Integer use eqb_ℤ, magnitude, pos, ℤ
+from native.List use get_elem?, get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, replicate, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a step reads
+
+at-most-get : (m : ℕ) (xs : List ℕ) (i : ℕ) → AtMost m xs → get_or xs i 0 ≤ m
+unfolding get_or
+at-most-get m [] i _ = omega
+at-most-get m (x ∷ xs) zero (p, _) = p
+at-most-get m (x ∷ xs) (suc i) (_, ps) = at-most-get m xs i ps
+
+small-weights : (r : ℕ) → AtMost 13107 (get_or weights r [])
+unfolding get_or
+small-weights zero = (omega, (omega, (omega, tt)))
+small-weights (suc zero) = (omega, (omega, (omega, tt)))
+small-weights (suc (suc zero)) = (omega, (omega, (omega, tt)))
+small-weights (suc (suc (suc zero))) = (omega, (omega, (omega, tt)))
+small-weights (suc (suc (suc (suc zero)))) = (omega, (omega, (omega, tt)))
+small-weights (suc (suc (suc (suc (suc zero))))) = (omega, (omega, (omega, tt)))
+small-weights (suc (suc (suc (suc (suc (suc r)))))) = tt
+
+mod _ (raster : List ℤ) (qp i : ℕ) {place at cls w shift : ℕ} {row : List ℕ} {x : ℤ} (place-is : get_elem? zigzag i ≡ some place)
+    (at-is : at ≡ place) (x-is : get_elem? raster at ≡ some x) (cls-is : get_elem? class at ≡ some cls)
+    (row-is : get_elem? weights (qp % 6) ≡ some row) (w-is : get_elem? row cls ≡ some w) where
+  weighs : w ≡ weight qp at
+  weighs = Exact.get-is 0 row cls w-is ∙ ap₂ (λ row cls. get_or row cls 0) (Exact.get-is [] weights (qp % 6) row-is) (Exact.get-is 0 class at cls-is)
+
+  steps : {v : ℤ} → shift ≡ 15 + qp / 6 → v ≡ quantize w shift x → v ≡ level raster qp (get_or zigzag i 0)
+  steps shift-is v-is =
+      v-is ∙ (λ j. quantize (weighs j) (shift-is j) (Exact.get-is (pos 0) raster at x-is j))
+      ∙ ap (level raster qp) (at-is ∙ Exact.get-is 0 zigzag i place-is)
+
+  reads : TransformWithin 9180 raster → qp < 52 → shift ≡ 15 + qp / 6 → TransformWithin 9180 [ x ] × w ≤ 13107 × 15 ≤ shift × shift < 24
+  reads small below shift-is =
+      ((subst (λ x. magnitude x ≤ 9180) (sym (Exact.get-is (pos 0) raster at x-is)) (Exact.within-get 9180 raster at small), tt),
+        subst (λ w. w ≤ 13107) (sym weighs) (at-most-get 13107 (get_or weights (qp % 6) []) (get_or class at 0) (small-weights (qp % 6))),
+        omega shift-is, omega (shift-is, below))
+
+-- ---- What it writes
+
+set-counts : (xs : List ℤ) (n : ℕ) (v : ℤ) → n < length xs → get_or xs n (pos 0) ≡ pos 0 → nonzero (set xs n v) ≡ nonzero xs + one v
+unfolding get_or set length
+set-counts [] n v p is = absurd (omega p)
+set-counts (x ∷ xs) zero v p is = grind only is
+set-counts (x ∷ xs) (suc n) v p is = omega (set-counts xs n v (omega p) is)
+
+filled-more : (raster : List ℤ) (qp first i : ℕ) (levels : List ℤ) (v : ℤ) → length levels ≡ 16 → first ≤ i → i < 16
+    → v ≡ level raster qp (get_or zigzag i 0) → Filled raster qp first i levels → Filled raster qp first (i + 1) (set levels (i - first) v)
+filled-more raster qp first i levels v long low high v-is (done, rest) = (
+    λ k p. elim (ℕ-cases k (i - first)) [
+      inl before ↦ get_or-set-ne levels (i - first) k v (pos 0) (apart (inr before)) ∙ done k (omega (before, low))
+      | inr (inl same) ↦ ap (λ k. get_or (set levels (i - first) v) k (pos 0)) same ∙ get_or-set_same levels (i - first) v (pos 0) (omega (high, long))
+        ∙ v-is ∙ ap (λ i. level raster qp (get_or zigzag i 0)) (omega (same, low))
+      | inr (inr after) ↦ absurd (omega (after, p, low))
+    ],
+    λ k p. get_or-set-ne levels (i - first) k v (pos 0) (apart (inl (omega (p, low)))) ∙ rest k (omega p))
+  where
+    apart : {a b : ℕ} → (a < b) ⊎ (b < a) → a ≢ b
+    apart h is = grind only (h, is)
+
+    ℕ-cases : (a b : ℕ) → (a < b) ⊎ ((a ≡ b) ⊎ (b < a))
+    ℕ-cases a b = grind
+
+zeros : (n k : ℕ) → get_or (replicate n (pos 0)) k (pos 0) ≡ pos 0
+unfolding get_or replicate
+zeros zero k = refl
+zeros (suc n) zero = refl
+zeros (suc n) (suc k) = zeros n k
+
+all-filled : (raster : List ℤ) (qp : ℕ) (skip_dc : Bool) (levels : List ℤ) → length levels ≡ 16
+    → Filled raster qp (cond skip_dc 1 0) 16 levels → levels ≡ scan raster qp skip_dc
+all-filled raster qp false levels long (done, _) = Exact.listed16 (pos 0) levels long ∙ λ i. [ done 0 omega i, done 1 omega i, done 2 omega i, done 3 omega i, done 4 omega i, done 5 omega i, done 6 omega i, done 7 omega i, done 8 omega i, done 9 omega i, done 10 omega i, done 11 omega i, done 12 omega i, done 13 omega i, done 14 omega i, done 15 omega i ]
+all-filled raster qp true levels long (done, rest) = Exact.listed16 (pos 0) levels long ∙ λ i. [ done 0 omega i, done 1 omega i, done 2 omega i, done 3 omega i, done 4 omega i, done 5 omega i, done 6 omega i, done 7 omega i, done 8 omega i, done 9 omega i, done 10 omega i, done 11 omega i, done 12 omega i, done 13 omega i, done 14 omega i, rest 15 omega i ]
+
+first-small : (skip_dc : Bool) → cond skip_dc 1 0 ≤ 1
+first-small skip_dc = grind_qf
+
+-- ---- Goals
+
+pub transform_scalar-quant-quantize-level-requires {𝓁} : transform_scalar-quant-quantize-level-requires-goal {𝓁}
+transform_scalar-quant-quantize-level-requires known =
+    reads known.args.coefficients.now.raster known.args.qp.value known.scan.i known.element-value-2.is known.at.is known.element-w.is
+      known.element-value-3.is known.element-value.is known.element-row.is known.ranges.coefficients-invariant.small known.ranges.qp-invariant.below known.shift.is
+
+pub transform_scalar-quant-scan-init {𝓁} : transform_scalar-quant-scan-init-goal {𝓁}
+unfolding replicate
+transform_scalar-quant-scan-init known =
+    let starts : known.first.result ≡ cond known.args.skip_dc 1 0 = grind_qf only known.first.is in
+    (omega, omega (first-small known.args.skip_dc, starts), omega, refl, ((λ k p. absurd (omega p)), λ k _. zeros 16 k))
+
+pub transform_scalar-quant-scan-preserved {𝓁} : transform_scalar-quant-scan-preserved-goal {𝓁}
+transform_scalar-quant-scan-preserved known =
+    let (low, high, few, count-is, filled) = known.scan.invariant in
+    let raster = known.args.coefficients.now.raster in
+    let i = known.scan.i in
+    let n = i - known.first.result in
+    let v = known.quantize-level.result in
+    let levels = known.scan.levels in
+    let long = known.ranges-scan.levels-length in
+    let v-is : v ≡ level raster known.args.qp.value (get_or zigzag i 0) =
+      steps raster known.args.qp.value i known.element-value-2.is known.at.is known.element-w.is known.element-value-3.is
+        known.element-value.is known.element-row.is known.shift.is known.quantize-level.ensures.value in
+    let counted = set-counts levels n v (omega (known.scan-test.is, long)) (filled.1 n (omega low)) in
+    let added : known.count.result ≡ known.scan.count + one v = grind_qf only known.count.is in
+    let next : i + 1 ≡ known.i.result = sym known.i.is in
+    (omega (low, next), omega (known.scan-test.is, next), omega (few, added, one-small v, next), added ∙ ap (λ n. n + one v) count-is ∙ sym counted,
+      subst (λ i. Filled raster known.args.qp.value known.first.result i (set levels n v)) next
+        (filled-more raster known.args.qp.value known.first.result i levels v long low known.scan-test.is v-is filled))
+
+pub transform_scalar-quant-returns-clause-scan {𝓁} : transform_scalar-quant-returns-clause-scan-goal {𝓁}
+transform_scalar-quant-returns-clause-scan known =
+    let (_, high, _, _, filled) = known.scan.invariant in
+    let end : known.scan.i ≡ 16 = omega (high, known.scan-test.is) in
+    let levels = known.scan.levels in
+    all-filled known.args.coefficients.now.raster known.args.qp.value known.args.skip_dc levels known.ranges-scan.levels-length
+      (subst (λ i. Filled known.args.coefficients.now.raster known.args.qp.value (cond known.args.skip_dc 1 0) i levels) end
+        (subst (λ first. Filled known.args.coefficients.now.raster known.args.qp.value first known.scan.i levels) (grind_qf only known.first.is) filled))

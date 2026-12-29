@@ -1,0 +1,273 @@
+//! Video usability information (E.1.1), with its HRD parameters (E.1.2).
+
+use rbsp::bits::BitReader;
+
+use crate::error::{ensure, Error};
+
+/// One coded picture buffer's HRD parameters (E.1.2).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Cpb {
+    /// `bit_rate_value_minus1`.
+    pub bit_rate_value_minus1: u32,
+    /// `cpb_size_value_minus1`.
+    pub cpb_size_value_minus1: u32,
+    /// `cbr_flag`.
+    pub cbr: bool,
+}
+
+/// Hypothetical reference decoder parameters (E.1.2).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Hrd {
+    /// `bit_rate_scale`.
+    pub bit_rate_scale: u8,
+    /// `cpb_size_scale`.
+    pub cpb_size_scale: u8,
+    /// One per CPB, `cpb_cnt_minus1 + 1` of them: 1 to 32.
+    pub cpbs: Vec<Cpb>,
+    /// `initial_cpb_removal_delay_length_minus1`.
+    pub initial_cpb_removal_delay_length_minus1: u8,
+    /// `cpb_removal_delay_length_minus1`.
+    pub cpb_removal_delay_length_minus1: u8,
+    /// `dpb_output_delay_length_minus1`.
+    pub dpb_output_delay_length_minus1: u8,
+    /// `time_offset_length`.
+    pub time_offset_length: u8,
+}
+
+/// `video_signal_type` (E.1.1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct VideoSignal {
+    /// `video_format`.
+    pub video_format: u8,
+    /// `video_full_range_flag`.
+    pub full_range: bool,
+    /// The colour description, when present.
+    pub colour: Option<Colour>,
+}
+
+/// `colour_description` (E.1.1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Colour {
+    /// `colour_primaries`.
+    pub primaries: u8,
+    /// `transfer_characteristics`.
+    pub transfer: u8,
+    /// `matrix_coefficients`.
+    pub matrix: u8,
+}
+
+/// `aspect_ratio_info` (E.1.1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct AspectRatio {
+    /// `aspect_ratio_idc`.
+    pub idc: u8,
+    /// `sar_width`, when `idc` is 255 (`Extended_SAR`), else 0.
+    pub sar_width: u16,
+    /// `sar_height`, when `idc` is 255, else 0.
+    pub sar_height: u16,
+}
+
+/// `timing_info` (E.1.1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Timing {
+    /// `num_units_in_tick`, never zero.
+    pub num_units_in_tick: u32,
+    /// `time_scale`, never zero.
+    pub time_scale: u32,
+    /// `fixed_frame_rate_flag`.
+    pub fixed_frame_rate: bool,
+}
+
+/// `bitstream_restriction` (E.1.1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Restriction {
+    /// `motion_vectors_over_pic_boundaries_flag`.
+    pub motion_vectors_over_pic_boundaries: bool,
+    /// `max_bytes_per_pic_denom`, up to 16.
+    pub max_bytes_per_pic_denom: u8,
+    /// `max_bits_per_mb_denom`, up to 16.
+    pub max_bits_per_mb_denom: u8,
+    /// `log2_max_mv_length_horizontal`, up to 16.
+    pub log2_max_mv_length_horizontal: u8,
+    /// `log2_max_mv_length_vertical`, up to 16.
+    pub log2_max_mv_length_vertical: u8,
+    /// `max_num_reorder_frames`, up to `max_dec_frame_buffering`.
+    pub max_num_reorder_frames: u8,
+    /// `max_dec_frame_buffering`, from `max_num_ref_frames` to 16, and to `MaxDpbFrames` within
+    /// the level.
+    pub max_dec_frame_buffering: u8,
+}
+
+/// Video usability information (E.1.1).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Vui {
+    /// `aspect_ratio_info`, when present.
+    pub aspect_ratio: Option<AspectRatio>,
+    /// `overscan_appropriate_flag`.
+    pub overscan_appropriate: Option<bool>,
+    /// `video_signal_type`.
+    pub video_signal: Option<VideoSignal>,
+    /// `chroma_sample_loc_type_top_field` and `_bottom_field`, each up to 5.
+    pub chroma_loc: Option<[u8; 2]>,
+    /// `timing_info`.
+    pub timing: Option<Timing>,
+    /// `nal_hrd_parameters`.
+    pub nal_hrd: Option<Hrd>,
+    /// `vcl_hrd_parameters`.
+    pub vcl_hrd: Option<Hrd>,
+    /// `low_delay_hrd_flag`, false without either HRD.
+    pub low_delay_hrd: bool,
+    /// `pic_struct_present_flag`.
+    pub pic_struct_present: bool,
+    /// `bitstream_restriction`.
+    pub restriction: Option<Restriction>,
+}
+
+
+impl Hrd {
+    /// Whether both give the buffering period and picture timing SEI fields the same widths.
+    fn same_lengths(&self, other: &Hrd) -> bool {
+        self.initial_cpb_removal_delay_length_minus1 == other.initial_cpb_removal_delay_length_minus1
+            && self.cpb_removal_delay_length_minus1 == other.cpb_removal_delay_length_minus1
+            && self.dpb_output_delay_length_minus1 == other.dpb_output_delay_length_minus1
+            && self.time_offset_length == other.time_offset_length
+    }
+
+    /// The CPB count of an HRD that may be absent, zero then.
+    fn cpb_count(hrd: &Option<Hrd>) -> usize {
+        match hrd {
+            Some(hrd) => hrd.cpbs.len(),
+            None => 0,
+        }
+    }
+
+    fn optional(r: &mut BitReader<'_>) -> Result<Option<Hrd>, Error>
+        ensures few { (it : _) → result ≡ Ok (Some it) → specs.HrdWithin it }
+    {
+        if !r.flag()? {
+            return Ok(None);
+        }
+        let count = r.upto(31)? + 1;
+        let bit_rate_scale = r.bits8(4)?;
+        let cpb_size_scale = r.bits8(4)?;
+        let mut cpbs = Vec::new();
+        'cpbs: for i in 0..count {
+            cpbs.push(Cpb { bit_rate_value_minus1: r.code()?, cpb_size_value_minus1: r.code()?, cbr: r.flag()? });
+        }
+        Ok(Some(Hrd {
+            bit_rate_scale,
+            cpb_size_scale,
+            cpbs,
+            initial_cpb_removal_delay_length_minus1: r.bits8(5)?,
+            cpb_removal_delay_length_minus1: r.bits8(5)?,
+            dpb_output_delay_length_minus1: r.bits8(5)?,
+            time_offset_length: r.bits8(5)?,
+        }))
+    }
+}
+
+impl AspectRatio {
+    fn read(r: &mut BitReader<'_>) -> Result<AspectRatio, Error> {
+        let idc = r.bits8(8)?;
+        if idc < 255 {
+            return Ok(AspectRatio { idc, sar_width: 0, sar_height: 0 });
+        }
+        Ok(AspectRatio { idc, sar_width: r.bits16(16)?, sar_height: r.bits16(16)? })
+    }
+}
+
+impl VideoSignal {
+    fn read(r: &mut BitReader<'_>) -> Result<VideoSignal, Error> {
+        Ok(VideoSignal {
+            video_format: r.bits8(3)?,
+            full_range: r.flag()?,
+            colour: if r.flag()? {
+                Some(Colour { primaries: r.bits8(8)?, transfer: r.bits8(8)?, matrix: r.bits8(8)? })
+            } else {
+                None
+            },
+        })
+    }
+}
+
+impl Timing {
+    fn read(r: &mut BitReader<'_>) -> Result<Timing, Error> {
+        let num_units_in_tick = r.bits(32)?;
+        let time_scale = r.bits(32)?;
+        ensure(num_units_in_tick != 0 && time_scale != 0, Error::Range)?;
+        Ok(Timing { num_units_in_tick, time_scale, fixed_frame_rate: r.flag()? })
+    }
+}
+
+impl Restriction {
+    /// The caller checks it against `max_num_ref_frames`, and `check_decoder_scope` against the DPB.
+    fn read(r: &mut BitReader<'_>) -> Result<Restriction, Error>
+        ensures within { (it : _) → result ≡ Ok it → it.max_dec_frame_buffering ≤ 16 }
+    {
+        Ok(Restriction {
+            motion_vectors_over_pic_boundaries: r.flag()?,
+            max_bytes_per_pic_denom: r.upto8(16)?,
+            max_bits_per_mb_denom: r.upto8(16)?,
+            log2_max_mv_length_horizontal: r.upto8(16)?,
+            log2_max_mv_length_vertical: r.upto8(16)?,
+            max_num_reorder_frames: r.upto8(16)?,
+            max_dec_frame_buffering: r.upto8(16)?,
+        })
+    }
+}
+
+impl Vui {
+    /// `vui_parameters_present_flag`'s answer is `present`. Nothing follows them in an SPS.
+    pub fn optional(r: &mut BitReader<'_>, present: bool) -> Result<Option<Vui>, Error>
+        ensures within { (it : _) → result ≡ Ok (Some it) → specs.VuiWithin it }
+    {
+        if !present {
+            ensure(!r.has_bits(), Error::Range)?;
+            return Ok(None);
+        }
+        let vui = Vui::read(r)?;
+        if let Some(it) = &vui.restriction {
+            if it.max_num_reorder_frames > it.max_dec_frame_buffering {
+                return Err(Error::Level);
+            }
+        }
+        ensure(!r.has_bits(), Error::Range)?;
+        Ok(Some(vui))
+    }
+
+    fn read(r: &mut BitReader<'_>) -> Result<Vui, Error>
+        ensures nal { (it hrd : _) → result ≡ Ok it → it.nal_hrd ≡ Some hrd → specs.HrdWithin hrd }
+        ensures vcl { (it hrd : _) → result ≡ Ok it → it.vcl_hrd ≡ Some hrd → specs.HrdWithin hrd }
+        ensures buffered {
+            (it limits : _) → result ≡ Ok it → it.restriction ≡ Some limits → limits.max_dec_frame_buffering ≤ 16
+        }
+    {
+        let aspect_ratio = if r.flag()? { Some(AspectRatio::read(r)?) } else { None };
+        let overscan_appropriate = if r.flag()? { Some(r.flag()?) } else { None };
+        let video_signal = if r.flag()? { Some(VideoSignal::read(r)?) } else { None };
+        let chroma_loc = if r.flag()? { Some([r.upto8(5)?, r.upto8(5)?]) } else { None };
+        let timing = if r.flag()? { Some(Timing::read(r)?) } else { None };
+        let nal_hrd = Hrd::optional(r)?;
+        let vcl_hrd = Hrd::optional(r)?;
+        let low_delay_hrd = (nal_hrd.is_some() || vcl_hrd.is_some()) && r.flag()?;
+        // Both HRDs give the SEI field widths alike, and low delay allows one CPB each (E.2.2).
+        if let (Some(nal), Some(vcl)) = (&nal_hrd, &vcl_hrd) {
+            ensure(nal.same_lengths(vcl), Error::Range)?;
+        }
+        ensure(!low_delay_hrd || Hrd::cpb_count(&nal_hrd) <= 1 && Hrd::cpb_count(&vcl_hrd) <= 1, Error::Range)?;
+        let pic_struct_present = r.flag()?;
+        let restriction = if r.flag()? { Some(Restriction::read(r)?) } else { None };
+        Ok(Vui {
+            aspect_ratio,
+            overscan_appropriate,
+            video_signal,
+            chroma_loc,
+            timing,
+            nal_hrd,
+            vcl_hrd,
+            low_delay_hrd,
+            pic_struct_present,
+            restriction,
+        })
+    }
+}

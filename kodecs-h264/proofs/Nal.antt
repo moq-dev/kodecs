@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Nal ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_h264.crate.needs use
+    nal-data_follows-bytes-init-goal,
+    nal-data_follows-in_bounds-payload-goal,
+    nal-data_follows-overflow_sub-len-goal,
+    nal-data_follows-overflow_add-i-goal,
+    nal-data_follows-in_bounds-payload-2-goal,
+    nal-data_follows-overflow_add-zeros-goal,
+    nal-data_follows-overflow_add-i-2-goal,
+    nal-data_follows-bytes-preserved-goal,
+    nal-data_follows-bytes-smaller-goal
+
+pub nal-data_follows-bytes-init {𝓁} : nal-data_follows-bytes-init-goal {𝓁}
+nal-data_follows-bytes-init known = grind_qf
+
+pub nal-data_follows-in_bounds-payload {𝓁} : nal-data_follows-in_bounds-payload-goal {𝓁}
+nal-data_follows-in_bounds-payload known = grind_qf
+
+pub nal-data_follows-overflow_sub-len {𝓁} : nal-data_follows-overflow_sub-len-goal {𝓁}
+nal-data_follows-overflow_sub-len known = grind_qf
+
+pub nal-data_follows-overflow_add-i {𝓁} : nal-data_follows-overflow_add-i-goal {𝓁}
+nal-data_follows-overflow_add-i known = grind_qf
+
+pub nal-data_follows-in_bounds-payload-2 {𝓁} : nal-data_follows-in_bounds-payload-2-goal {𝓁}
+nal-data_follows-in_bounds-payload-2 known = grind_qf
+
+pub nal-data_follows-overflow_add-zeros {𝓁} : nal-data_follows-overflow_add-zeros-goal {𝓁}
+nal-data_follows-overflow_add-zeros known = grind_qf
+
+pub nal-data_follows-overflow_add-i-2 {𝓁} : nal-data_follows-overflow_add-i-2-goal {𝓁}
+nal-data_follows-overflow_add-i-2 known = grind_qf
+
+pub nal-data_follows-bytes-preserved {𝓁} : nal-data_follows-bytes-preserved-goal {𝓁}
+nal-data_follows-bytes-preserved known = grind_qf
+
+pub nal-data_follows-bytes-smaller {𝓁} : nal-data_follows-bytes-smaller-goal {𝓁}
+nal-data_follows-bytes-smaller known = grind_qf

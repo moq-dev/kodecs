@@ -35,7 +35,7 @@ pub fn stream(data: &[u8]) {
 			nal.header.type_,
 			NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa
 		) {
-			header(&parser, nal, &parsed);
+			header(&mut parser, nal, &parsed);
 		}
 		match parsed {
 			Ok(Unit::Sps { sps, raw: bytes }) => {
@@ -77,15 +77,11 @@ pub fn stream(data: &[u8]) {
 
 /// Checks that a slice `parser` read straight from its payload gives the header, or the error,
 /// that unescaping the whole payload first does.
-fn header(parser: &Parser, nal: Nalu, parsed: &Result<Unit, Error>) {
+fn header(parser: &mut Parser, nal: Nalu, parsed: &Result<Unit, Error>) {
 	let Ok(rbsp) = unescape(nal.payload, MAX_BYTES) else {
 		return;
 	};
-	let expected = SliceHeader::pps_id(&rbsp).and_then(|id| {
-		let pps = parser.pps(id).ok_or(Error::Missing)?;
-		let sps = parser.sps(pps.sps_id).ok_or(Error::Missing)?;
-		SliceHeader::parse(&rbsp, nal.header, sps, pps)
-	});
+	let expected = parser.parse_slice(&rbsp, nal.header).map(|(header, _, _)| header);
 	match parsed {
 		Ok(Unit::Slice { header, .. }) => assert_eq!(Ok(header), expected.as_ref(), "the slice header"),
 		// The unit is over the level of the SPS it names, whatever its header.

@@ -2,7 +2,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use crate::simd::allow_avx2;
+use crate::simd::choice::allow_avx2;
 
 /// The vectors [`Kernels::Simd`](super::Kernels::Simd) runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

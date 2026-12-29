@@ -1,0 +1,380 @@
+-- The goals of the kernels on a strip.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformStrips ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from Rattle.kodecs_h264.types use transform_blocks-Rows as Rows
+from Rattle.kodecs_h264.crate.needs use forward16x4-returns-goal, satd16x4-returns-goal, transform_strips-core_transform-returns-clause-is-goal,
+    transform_strips-difference-returns-goal, transform_strips-differences-returns-clause-bounds-goal, transform_strips-differences-returns-clause-is-goal,
+    transform_strips-forward-core_transform-requires-clause-small-goal, transform_strips-forward-invariant_of-result-2-goal, transform_strips-forward-invariant_of-result-3-goal,
+    transform_strips-forward-invariant_of-result-4-goal, transform_strips-forward-invariant_of-result-goal, transform_strips-forward-returns-goal,
+    transform_strips-hadamard-returns-clause-is-goal, transform_strips-halves-returns-clause-bounds-goal, transform_strips-halves-returns-clause-is-goal,
+    transform_strips-quant-returns-clause-scan-goal, transform_strips-satd-cast-result-2-goal, transform_strips-satd-cast-result-3-goal, transform_strips-satd-cast-result-4-goal,
+    transform_strips-satd-cast-result-goal, transform_strips-satd-returns-goal, transform_strips-turned-returns-clause-is-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use product-within, rows-are-columns, transposed-within
+from Rattle.kodecs_h264.crate.proofs.TransformSatd use abs-is, halves, max-is
+use Rattle.kodecs_h264.crate.proofs.TransformStrip as Strip
+from Rattle.kodecs_h264.crate.proofs.TransformStrip use at, by-blocks, by-vectors, each-map, weaker
+from Rattle.kodecs_h264.specs use Each, TransformWithin, core, differences, halves_of, hadamard, hadamard_by_halves, magnitudes, product, split, split_rows, sums, transform, transposed
+use Rattle.kodecs_h264.specs as specs
+from RattleIntegers.Integer use magnitude, pos, positive_part, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from native.List use get_elem?, get_or, length
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Bool use false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lanes that don't wrap
+
+-- What a vector holds, in numbers that are no further from 0 than the limit.
+abbrev pub Holds : (limit : ℕ) (vector exact : List ℤ) → Type 0
+Holds limit vector exact = (vector ≡ exact) × TransformWithin limit exact
+
+mod _ (m n : ℕ) {a b a' b' r : List ℤ} (small : m + n ≤ 32767) where
+  pub plus : Holds m a a' → Holds n b b' → r ≡ zip_with Simd.i16.add a b → Holds (m + n) r (zip_with ◌+ℤ◌ a' b')
+  plus (p, w) (q, v) is = let it = Exact.sums m n small a' b' w v in (is ∙ ap₂ (zip_with Simd.i16.add) p q ∙ it.0, it.1)
+
+  minus : Holds m a a' → Holds n b b' → r ≡ zip_with Simd.i16.sub a b → Holds (m + n) r (zip_with ◌-ℤ◌ a' b')
+  minus (p, w) (q, v) is = let it = Exact.differences m n small a' b' w v in (is ∙ ap₂ (zip_with Simd.i16.sub) p q ∙ it.0, it.1)
+
+larger : (m : ℕ) {a b a' b' x y r : List ℤ} → m ≤ 32767 → Holds m a a' → Holds m b b' → x ≡ map Simd.i16.abs a → y ≡ map Simd.i16.abs b
+    → r ≡ zip_with Simd.i16.max x y → Holds m r (map pos (halves a' b'))
+larger m {a' = a'} {b' = b'} small (p, w) (q, v) x-is y-is is =
+    (is ∙ ap₂ (zip_with Simd.i16.max) (x-is ∙ ap (map Simd.i16.abs) p ∙ abs-is m small a' w) (y-is ∙ ap (map Simd.i16.abs) q ∙ abs-is m small b' v)
+        ∙ max-is a' b',
+      Strip.halves-within m a' b' w v)
+
+moved : (m : ℕ) (order : List ℕ) {a a' r : List ℤ} → Holds m a a' → r ≡ Exact.shuffled order a a → Holds m r (Exact.shuffled order a' a')
+moved m order {a' = a'} (p, w) is = (is ∙ ap (λ a. Exact.shuffled order a a) p, Exact.shuffles m order a' a' w w)
+
+-- A function of what a zip makes.
+of-zip : {A B C D : Type 0} (f : C → D) (g : A → B → C) (xs : List A) (ys : List B) → map f (zip_with g xs ys) ≡ zip_with (λ x y. f (g x y)) xs ys
+unfolding map zip_with
+of-zip f g [] _ = refl
+of-zip f g (x ∷ xs) [] = refl
+of-zip f g (x ∷ xs) (y ∷ ys) = ap (λ rest. f (g x y) ∷ rest) (of-zip f g xs ys)
+
+-- The blocks that four vectors make.
+abbrev made : List ℤ × List ℤ × List ℤ × List ℤ → List (List ℤ)
+made it = split (pos 0) it.0 it.1 it.2 it.3
+
+-- ---- Differences
+
+pub transform_strips-difference-returns {𝓁} : transform_strips-difference-returns-goal {𝓁}
+transform_strips-difference-returns known =
+    let src = Exact.samples known.args.src known.ranges.src-items in
+    let pred = Exact.samples known.args.pred known.ranges.pred-items in
+    let one = known.cast.ensures.value ∙ ap (map _) known.from_array.ensures.value ∙ Exact.cast-samples known.args.src src in
+    let two = known.cast-2.ensures.value ∙ ap (map _) known.from_array-2.ensures.value ∙ Exact.cast-samples known.args.pred pred in
+    known.sub.ensures.value ∙ ap₂ (zip_with Simd.i16.sub) one two ∙ (Exact.byte-differences known.args.src known.args.pred src pred).0
+
+pub transform_strips-differences-returns-clause-is {𝓁} : transform_strips-differences-returns-clause-is-goal {𝓁}
+unfolding Strip.difference-rows
+transform_strips-differences-returns-clause-is known =
+    let rows = known.args.rows in
+    (λ i. split (pos 0) (known.difference.ensures.value i) (known.difference-2.ensures.value i) (known.difference-3.ensures.value i) (known.difference-4.ensures.value i))
+    ∙ Strip.differences-are _ _ _ _ _ _ _ _ known.ranges-src.value-length known.ranges-src-2.value-length known.ranges-src-3.value-length
+      known.ranges-src-4.value-length known.ranges-pred.value-length known.ranges-pred-2.value-length known.ranges-pred-3.value-length
+      known.ranges-pred-4.value-length
+    ∙ λ i. zip_with differences
+      (split 0 (Exact.get-is [] rows.src 0 known.element-src.is i) (Exact.get-is [] rows.src 1 known.element-src-2.is i)
+        (Exact.get-is [] rows.src 2 known.element-src-3.is i) (Exact.get-is [] rows.src 3 known.element-src-4.is i))
+      (split 0 (Exact.get-is [] rows.pred 0 known.element-pred.is i) (Exact.get-is [] rows.pred 1 known.element-pred-2.is i)
+        (Exact.get-is [] rows.pred 2 known.element-pred-3.is i) (Exact.get-is [] rows.pred 3 known.element-pred-4.is i))
+
+small : {src pred : List ℕ} {r : List ℤ} → r ≡ differences src pred
+    → ((i item : ℕ) → get_elem? src i ≡ some item → item < 2 ^ 8) → ((i item : ℕ) → get_elem? pred i ≡ some item → item < 2 ^ 8) → TransformWithin 255 r
+small {src} {pred} is p q = subst (TransformWithin 255) (sym is) (Exact.byte-differences src pred (Exact.samples src p) (Exact.samples pred q)).1
+
+pub transform_strips-differences-returns-clause-bounds {𝓁} : transform_strips-differences-returns-clause-bounds-goal {𝓁}
+transform_strips-differences-returns-clause-bounds known =
+    by-blocks 255 known.difference.result known.difference-2.result known.difference-3.result known.difference-4.result
+      known.difference.range-length known.difference-2.range-length known.difference-3.range-length known.difference-4.range-length
+      (small known.difference.ensures.value known.ranges-src.value-items known.ranges-pred.value-items)
+      (small known.difference-2.ensures.value known.ranges-src-2.value-items known.ranges-pred-2.value-items)
+      (small known.difference-3.ensures.value known.ranges-src-3.value-items known.ranges-pred-3.value-items)
+      (small known.difference-4.ensures.value known.ranges-src-4.value-items known.ranges-pred-4.value-items)
+
+-- ---- Butterflies
+
+pub transform_strips-hadamard-returns-clause-is {𝓁} : transform_strips-hadamard-returns-clause-is-goal {𝓁}
+unfolding Strip.hadamard-rows
+transform_strips-hadamard-returns-clause-is known =
+    let (la, lb, lc, ld) = known.requires.counts in
+    let (a, b, c, d) = by-vectors 255 _ _ _ _ la lb lc ld known.requires.small in
+    let s = plus 255 255 omega (refl, a) (refl, c) known.add.ensures.value in
+    let t = plus 255 255 omega (refl, b) (refl, d) known.add-2.ensures.value in
+    let u = minus 255 255 omega (refl, a) (refl, c) known.sub.ensures.value in
+    let v = minus 255 255 omega (refl, b) (refl, d) known.sub-2.ensures.value in
+    let w = plus 510 510 omega s t known.add-3.ensures.value in
+    let x = plus 510 510 omega u v known.add-4.ensures.value in
+    let y = minus 510 510 omega s t known.sub-3.ensures.value in
+    let z = minus 510 510 omega u v known.sub-4.ensures.value in
+    (λ i. split (pos 0) (w.0 i) (x.0 i) (y.0 i) (z.0 i)) ∙ Strip.hadamard-is _ _ _ _ la lb lc ld
+
+pub transform_strips-core_transform-returns-clause-is {𝓁} : transform_strips-core_transform-returns-clause-is-goal {𝓁}
+unfolding Strip.core-rows
+transform_strips-core_transform-returns-clause-is known =
+    let (la, lb, lc, ld) = known.requires.counts in
+    let (a, b, c, d) = by-vectors 1530 _ _ _ _ la lb lc ld known.requires.small in
+    let s = plus 1530 1530 omega (refl, a) (refl, d) known.add.ensures.value in
+    let t = plus 1530 1530 omega (refl, b) (refl, c) known.add-2.ensures.value in
+    let u = minus 1530 1530 omega (refl, a) (refl, d) known.sub.ensures.value in
+    let v = minus 1530 1530 omega (refl, b) (refl, c) known.sub-2.ensures.value in
+    let w = plus 3060 3060 omega s t known.add-3.ensures.value in
+    let x = plus 6120 3060 omega (plus 3060 3060 omega u u known.add-4.ensures.value) v known.add-5.ensures.value in
+    let y = minus 3060 3060 omega s t known.sub-3.ensures.value in
+    let z = minus 3060 6120 omega u (plus 3060 3060 omega v v known.add-6.ensures.value) known.sub-4.ensures.value in
+    (λ i. split (pos 0) (w.0 i) (x.0 i) (y.0 i) (z.0 i)) ∙ Strip.core-is _ _ _ _ la lb lc ld
+
+-- ---- Transposition
+
+unfoldable turned-rows : (a b c d : List ℤ) → List (List ℤ)
+turned-rows a b c d =
+    let first = Exact.shuffled [ 0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27 ] in
+    let second = Exact.shuffled [ 4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31 ] in
+    let low = Exact.shuffled [ 0, 1, 16, 17, 2, 3, 18, 19, 8, 9, 24, 25, 10, 11, 26, 27 ] in
+    let high = Exact.shuffled [ 4, 5, 20, 21, 6, 7, 22, 23, 12, 13, 28, 29, 14, 15, 30, 31 ] in
+    [ low (first a b) (first c d), high (first a b) (first c d), low (second a b) (second c d), high (second a b) (second c d) ]
+
+mod _ (a b c d : List ℤ) {first second third fourth p q r s : List ℤ} (a16 : length a ≡ 16) (b16 : length b ≡ 16) (c16 : length c ≡ 16) (d16 : length d ≡ 16)
+    (first-is : first ≡ Exact.shuffled [ 0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27 ] a b)
+    (second-is : second ≡ Exact.shuffled [ 4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31 ] a b)
+    (third-is : third ≡ Exact.shuffled [ 0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27 ] c d)
+    (fourth-is : fourth ≡ Exact.shuffled [ 4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31 ] c d)
+    (p-is : p ≡ Exact.shuffled [ 0, 1, 16, 17, 2, 3, 18, 19, 8, 9, 24, 25, 10, 11, 26, 27 ] first third)
+    (q-is : q ≡ Exact.shuffled [ 4, 5, 20, 21, 6, 7, 22, 23, 12, 13, 28, 29, 14, 15, 30, 31 ] first third)
+    (r-is : r ≡ Exact.shuffled [ 0, 1, 16, 17, 2, 3, 18, 19, 8, 9, 24, 25, 10, 11, 26, 27 ] second fourth)
+    (s-is : s ≡ Exact.shuffled [ 4, 5, 20, 21, 6, 7, 22, 23, 12, 13, 28, 29, 14, 15, 30, 31 ] second fourth) where
+  turned-exact : [ p, q, r, s ] ≡ halves_of (map transposed (split (pos 0) a b c d))
+  unfolding turned-rows Exact.shuffled map
+  turned-exact =
+      let low = Exact.shuffled [ 0, 1, 16, 17, 2, 3, 18, 19, 8, 9, 24, 25, 10, 11, 26, 27 ] in
+      let high = Exact.shuffled [ 4, 5, 20, 21, 6, 7, 22, 23, 12, 13, 28, 29, 14, 15, 30, 31 ] in
+      let lanes = Exact.listed16 (pos 0) in
+      (λ i. [ p-is i, q-is i, r-is i, s-is i ])
+      ∙ (λ i. [ low (first-is i) (third-is i), high (first-is i) (third-is i), low (second-is i) (fourth-is i), high (second-is i) (fourth-is i) ])
+      ∙ λ i. turned-rows (lanes a a16 i) (lanes b b16 i) (lanes c c16 i) (lanes d d16 i)
+
+pub transform_strips-turned-returns-clause-is {𝓁} : transform_strips-turned-returns-clause-is-goal {𝓁}
+unfolding Exact.shuffled
+transform_strips-turned-returns-clause-is known =
+    let (la, lb, lc, ld) = known.requires in
+    let rows = known.args.rows in
+    turned-exact rows.0 rows.1 rows.2 rows.3 la lb lc ld known.first.is known.second.is known.third.is known.fourth.is
+      known.a.is known.b.is known.c.is known.d.is
+
+-- ---- SATD
+
+each-half : (d : List (List ℤ)) → map (λ t. pos (Strip.half t)) (map transposed (map (product hadamard_by_halves) d))
+    ≡ map (λ d. pos ((magnitudes (transform hadamard d) + 1) / 2)) d
+unfolding map
+each-half [] = refl
+each-half (x ∷ d) = ap₂ ◌∷◌ (ap pos (Strip.half-is x)) (each-half d)
+
+mod _ (d : List (List ℤ)) {c0 c1 c2 c3 s t u v s' t' u' v' p q r : List ℤ} (small : Each (TransformWithin 255) d)
+    (l0 : length c0 ≡ 16) (l1 : length c1 ≡ 16) (l2 : length c2 ≡ 16) (l3 : length c3 ≡ 16)
+    (c-is : split (pos 0) c0 c1 c2 c3 ≡ map transposed (map (product hadamard_by_halves) d))
+    (s-is : s ≡ zip_with Simd.i16.add c0 c2) (t-is : t ≡ zip_with Simd.i16.add c1 c3)
+    (u-is : u ≡ zip_with Simd.i16.sub c0 c2) (v-is : v ≡ zip_with Simd.i16.sub c1 c3)
+    (s'-is : s' ≡ map Simd.i16.abs s) (t'-is : t' ≡ map Simd.i16.abs t) (p-is : p ≡ zip_with Simd.i16.max s' t')
+    (u'-is : u' ≡ map Simd.i16.abs u) (v'-is : v' ≡ map Simd.i16.abs v) (q-is : q ≡ zip_with Simd.i16.max u' v')
+    (r-is : r ≡ zip_with Simd.i16.add p q) where
+  halves-exact : (sums r ≡ map (λ d. pos ((magnitudes (transform hadamard d) + 1) / 2)) d) × TransformWithin 4080 r
+  unfolding Strip.half-rows
+  halves-exact =
+      let columns : Each (TransformWithin 1020) (split (pos 0) c0 c1 c2 c3) = subst (Each (TransformWithin 1020)) (sym c-is)
+        (each-map transposed (transposed-within 1020) (map (product hadamard_by_halves) d)
+          (each-map (product hadamard_by_halves) (λ x. product-within 255 4 hadamard_by_halves x omega omega omega omega) d small)) in
+      let (a, b, c, e) = by-vectors 1020 c0 c1 c2 c3 l0 l1 l2 l3 columns in
+      let first = larger 2040 omega (plus 1020 1020 omega (refl, a) (refl, c) s-is) (plus 1020 1020 omega (refl, b) (refl, e) t-is) s'-is t'-is p-is in
+      let second = larger 2040 omega (minus 1020 1020 omega (refl, a) (refl, c) u-is) (minus 1020 1020 omega (refl, b) (refl, e) v-is) u'-is v'-is q-is in
+      let all = plus 2040 2040 omega first second r-is in
+      (ap sums all.0 ∙ Strip.sums-are c0 c1 c2 c3 l0 l1 l2 l3 ∙ ap (map λ t. pos (Strip.half t)) c-is ∙ each-half d,
+        subst (TransformWithin 4080) (sym all.0) all.1)
+
+pub transform_strips-halves-returns-clause-is {𝓁} : transform_strips-halves-returns-clause-is-goal {𝓁}
+transform_strips-halves-returns-clause-is known =
+    let columns = known.transposed-columns.ensures.is ∙ ap (map transposed) known.hadamard.ensures.is in
+    let (l0, l1, l2, l3) = known.transposed-columns.ensures.counts in
+    let it = halves-exact (made known.differences.result) known.differences.ensures.bounds l0 l1 l2 l3 columns known.add.ensures.value known.add-2.ensures.value
+      known.sub.ensures.value known.sub-2.ensures.value known.abs.ensures.value known.abs-2.ensures.value known.simd_max.ensures.value
+      known.abs-3.ensures.value known.abs-4.ensures.value known.simd_max-2.ensures.value known.add-3.ensures.value in
+    let half : List ℤ → ℕ = λ d. (magnitudes (transform hadamard d) + 1) / 2 in
+    it.0 ∙ ap (map λ d. pos (half d)) known.differences.ensures.is ∙ of-zip (λ d. pos (half d)) differences (split_rows known.args.rows.src) (split_rows known.args.rows.pred)
+    ∙ sym (of-zip pos specs.satd (split_rows known.args.rows.src) (split_rows known.args.rows.pred))
+
+pub transform_strips-halves-returns-clause-bounds {𝓁} : transform_strips-halves-returns-clause-bounds-goal {𝓁}
+transform_strips-halves-returns-clause-bounds known =
+    let columns = known.transposed-columns.ensures.is ∙ ap (map transposed) known.hadamard.ensures.is in
+    let (l0, l1, l2, l3) = known.transposed-columns.ensures.counts in
+    let it = halves-exact (made known.differences.result) known.differences.ensures.bounds l0 l1 l2 l3 columns known.add.ensures.value known.add-2.ensures.value
+      known.sub.ensures.value known.sub-2.ensures.value known.abs.ensures.value known.abs-2.ensures.value known.simd_max.ensures.value
+      known.abs-3.ensures.value known.abs-4.ensures.value known.simd_max-2.ensures.value known.add-3.ensures.value in
+    it.1
+
+mod _ (m : List ℤ) {n o pairs both : List ℤ} {total : List ℕ} (long : length m ≡ 16) (small : TransformWithin 4080 m) (m-is : sums m ≡ map pos total)
+    (n-is : n ≡ Exact.shuffled Strip.neighbors m m) (pairs-is : pairs ≡ zip_with Simd.i16.add m n)
+    (o-is : o ≡ Exact.shuffled Strip.next_pairs pairs pairs) (both-is : both ≡ zip_with Simd.i16.add pairs o) where
+  satd-exact : [ at both 0, at both 4, at both 8, at both 12 ] ≡ map pos total
+  unfolding Strip.added
+  satd-exact =
+      let whole : Holds 4080 m m = (refl, small) in
+      let pairs' = plus 4080 4080 omega whole (moved 4080 Strip.neighbors whole n-is) pairs-is in
+      let both' = plus 8160 8160 omega pairs' (moved 8160 Strip.next_pairs pairs' o-is) both-is in
+      (λ i. [ at (both'.0 i) 0, at (both'.0 i) 4, at (both'.0 i) 8, at (both'.0 i) 12 ]) ∙ Strip.added-are m long ∙ m-is
+
+at-pos : (xs : List ℕ) (i : ℕ) → at (map pos xs) i ≡ pos (get_or xs i 0)
+unfolding map
+at-pos [] i = refl
+at-pos (x ∷ xs) zero = refl
+at-pos (x ∷ xs) (suc i) = at-pos xs i
+
+pub transform_strips-satd-cast-result {𝓁} : transform_strips-satd-cast-result-goal {𝓁}
+unfolding Exact.shuffled map
+transform_strips-satd-cast-result known =
+    let it = satd-exact known.halves-all.result known.halves-all.ensures.counts known.halves-all.ensures.bounds known.halves-all.ensures.is
+      refl known.add-pairs.ensures.value refl known.add.ensures.value in
+    let is = Exact.get-is (pos 0) known.to_array-sums.result 0 known.element-sums.is ∙ ap (λ row. at row 0) known.to_array-sums.ensures.value
+      ∙ ap (λ row. at row 0) it ∙ at-pos _ 0 in
+    grind only (is, known.ranges-sums.value)
+
+pub transform_strips-satd-cast-result-2 {𝓁} : transform_strips-satd-cast-result-2-goal {𝓁}
+unfolding Exact.shuffled map
+transform_strips-satd-cast-result-2 known =
+    let it = satd-exact known.halves-all.result known.halves-all.ensures.counts known.halves-all.ensures.bounds known.halves-all.ensures.is
+      refl known.add-pairs.ensures.value refl known.add.ensures.value in
+    let is = Exact.get-is (pos 0) known.to_array-sums.result 4 known.element-sums-2.is ∙ ap (λ row. at row 4) known.to_array-sums.ensures.value
+      ∙ ap (λ row. at row 1) it ∙ at-pos _ 1 in
+    grind only (is, known.ranges-sums-2.value)
+
+pub transform_strips-satd-cast-result-3 {𝓁} : transform_strips-satd-cast-result-3-goal {𝓁}
+unfolding Exact.shuffled map
+transform_strips-satd-cast-result-3 known =
+    let it = satd-exact known.halves-all.result known.halves-all.ensures.counts known.halves-all.ensures.bounds known.halves-all.ensures.is
+      refl known.add-pairs.ensures.value refl known.add.ensures.value in
+    let is = Exact.get-is (pos 0) known.to_array-sums.result 8 known.element-sums-3.is ∙ ap (λ row. at row 8) known.to_array-sums.ensures.value
+      ∙ ap (λ row. at row 2) it ∙ at-pos _ 2 in
+    grind only (is, known.ranges-sums-3.value)
+
+pub transform_strips-satd-cast-result-4 {𝓁} : transform_strips-satd-cast-result-4-goal {𝓁}
+unfolding Exact.shuffled map
+transform_strips-satd-cast-result-4 known =
+    let it = satd-exact known.halves-all.result known.halves-all.ensures.counts known.halves-all.ensures.bounds known.halves-all.ensures.is
+      refl known.add-pairs.ensures.value refl known.add.ensures.value in
+    let is = Exact.get-is (pos 0) known.to_array-sums.result 12 known.element-sums-4.is ∙ ap (λ row. at row 12) known.to_array-sums.ensures.value
+      ∙ ap (λ row. at row 3) it ∙ at-pos _ 3 in
+    grind only (is, known.ranges-sums-4.value)
+
+back : (xs : List ℕ) → map positive_part (map pos xs) ≡ xs
+unfolding map
+back [] = refl
+back (x ∷ xs) = ap (λ rest. x ∷ rest) (back xs)
+
+pub transform_strips-satd-returns {𝓁} : transform_strips-satd-returns-goal {𝓁}
+unfolding Exact.shuffled map
+transform_strips-satd-returns known =
+    let it = satd-exact known.halves-all.result known.halves-all.ensures.counts known.halves-all.ensures.bounds known.halves-all.ensures.is
+      refl known.add-pairs.ensures.value refl known.add.ensures.value in
+    let lane : (i : ℕ) (v : ℤ) → get_elem? known.to_array-sums.result i ≡ some v → v ≡ at known.add.result i =
+      λ i v is. Exact.get-is (pos 0) known.to_array-sums.result i is ∙ ap (λ row. at row i) known.to_array-sums.ensures.value in
+    ap (map positive_part) ((λ i. [ lane 0 _ known.element-sums.is i, lane 4 _ known.element-sums-2.is i, lane 8 _ known.element-sums-3.is i, lane 12 _ known.element-sums-4.is i ]) ∙ it) ∙ back _
+
+-- ---- The transform
+
+-- Both passes, of each block.
+passes : (d : List (List ℤ)) → map transposed (map (product core) (map transposed (map (product core) d))) ≡ map (transform core) d
+unfolding map
+passes [] = refl
+passes (x ∷ d) = ap₂ ◌∷◌ (rows-are-columns core x) (passes d)
+
+first-pass : (d : List (List ℤ)) → Each (TransformWithin 255) d → Each (TransformWithin 1530) (map transposed (map (product core) d))
+first-pass d small = each-map transposed (transposed-within 1530) (map (product core) d)
+    (each-map (product core) (λ x. product-within 255 6 core x omega omega omega omega) d small)
+
+both-passes : (d : List (List ℤ)) → Each (TransformWithin 255) d
+    → Each (TransformWithin 9180) (map transposed (map (product core) (map transposed (map (product core) d))))
+both-passes d small = each-map transposed (transposed-within 9180) (map (product core) (map transposed (map (product core) d)))
+    (each-map (product core) (λ x. product-within 1530 6 core x omega omega omega omega) (map transposed (map (product core) d)) (first-pass d small))
+
+pub transform_strips-forward-core_transform-requires-clause-small {𝓁} : transform_strips-forward-core_transform-requires-clause-small-goal {𝓁}
+transform_strips-forward-core_transform-requires-clause-small known =
+    subst (Each (TransformWithin 1530)) (sym (known.transposed.ensures.is ∙ ap (map transposed) known.core_transform-columns.ensures.is))
+      (first-pass (made known.differences.result) known.differences.ensures.bounds)
+
+pub transform_strips-forward-invariant_of-result {𝓁} : transform_strips-forward-invariant_of-result-goal {𝓁}
+transform_strips-forward-invariant_of-result known =
+    let all = known.gathered-a.ensures.value ∙ ap (map transposed) (known.core_transform.ensures.is
+      ∙ ap (map (product core)) (known.transposed.ensures.is ∙ ap (map transposed) known.core_transform-columns.ensures.is)) in
+    let small = subst (Each (TransformWithin 9180)) (sym all) (both-passes (made known.differences.result) known.differences.ensures.bounds) in
+    record { small = subst (TransformWithin 9180) (sym known.to_array.ensures.value) (small.0) }
+
+pub transform_strips-forward-invariant_of-result-2 {𝓁} : transform_strips-forward-invariant_of-result-2-goal {𝓁}
+transform_strips-forward-invariant_of-result-2 known =
+    let all = known.gathered-a.ensures.value ∙ ap (map transposed) (known.core_transform.ensures.is
+      ∙ ap (map (product core)) (known.transposed.ensures.is ∙ ap (map transposed) known.core_transform-columns.ensures.is)) in
+    let small = subst (Each (TransformWithin 9180)) (sym all) (both-passes (made known.differences.result) known.differences.ensures.bounds) in
+    record { small = subst (TransformWithin 9180) (sym known.to_array-2.ensures.value) (small.1.0) }
+
+pub transform_strips-forward-invariant_of-result-3 {𝓁} : transform_strips-forward-invariant_of-result-3-goal {𝓁}
+transform_strips-forward-invariant_of-result-3 known =
+    let all = known.gathered-a.ensures.value ∙ ap (map transposed) (known.core_transform.ensures.is
+      ∙ ap (map (product core)) (known.transposed.ensures.is ∙ ap (map transposed) known.core_transform-columns.ensures.is)) in
+    let small = subst (Each (TransformWithin 9180)) (sym all) (both-passes (made known.differences.result) known.differences.ensures.bounds) in
+    record { small = subst (TransformWithin 9180) (sym known.to_array-3.ensures.value) (small.1.1.0) }
+
+pub transform_strips-forward-invariant_of-result-4 {𝓁} : transform_strips-forward-invariant_of-result-4-goal {𝓁}
+transform_strips-forward-invariant_of-result-4 known =
+    let all = known.gathered-a.ensures.value ∙ ap (map transposed) (known.core_transform.ensures.is
+      ∙ ap (map (product core)) (known.transposed.ensures.is ∙ ap (map transposed) known.core_transform-columns.ensures.is)) in
+    let small = subst (Each (TransformWithin 9180)) (sym all) (both-passes (made known.differences.result) known.differences.ensures.bounds) in
+    record { small = subst (TransformWithin 9180) (sym known.to_array-4.ensures.value) (small.1.1.1.0) }
+
+pub transform_strips-forward-returns {𝓁} : transform_strips-forward-returns-goal {𝓁}
+unfolding map
+transform_strips-forward-returns known =
+    let all = known.gathered-a.ensures.value ∙ ap (map transposed) (known.core_transform.ensures.is
+      ∙ ap (map (product core)) (known.transposed.ensures.is ∙ ap (map transposed) known.core_transform-columns.ensures.is)) in
+    (λ i. [ known.to_array.ensures.value i, known.to_array-2.ensures.value i, known.to_array-3.ensures.value i, known.to_array-4.ensures.value i ])
+    ∙ all ∙ passes (made known.differences.result) ∙ ap (map (transform core)) known.differences.ensures.is ∙ of-zip (transform core) differences (split_rows known.args.rows.src) (split_rows known.args.rows.pred)
+
+-- ---- Four blocks from slices
+
+-- What two slices give, where they have their rows.
+pub transform_strips-of : (src : List ℕ) (src_stride : ℕ) (pred : List ℕ) (pred_stride : ℕ) {result : Option (Rows)} {it : Rows}
+    → (elim result [
+        some it ↦ (specs.has_strip src src_stride ≡ true) × (specs.has_strip pred pred_stride ≡ true)
+          × (it.src ≡ specs.rows 16 src src_stride) × (it.pred ≡ specs.rows 16 pred pred_stride)
+        | none ↦ specs.has_strip src src_stride && specs.has_strip pred pred_stride ≡ false
+      ])
+    → result ≡ some it
+    → (specs.has_strip src src_stride ≡ true) × (specs.has_strip pred pred_stride ≡ true)
+      × (split_rows it.src ≡ specs.blocks src src_stride) × (split_rows it.pred ≡ specs.blocks pred pred_stride)
+transform_strips-of src src_stride pred pred_stride ensures is =
+    let (has-src, has-pred, src-is, pred-is) = subst (λ it. elim it [
+        some it ↦ (specs.has_strip src src_stride ≡ true) × (specs.has_strip pred pred_stride ≡ true)
+          × (it.src ≡ specs.rows 16 src src_stride) × (it.pred ≡ specs.rows 16 pred pred_stride)
+        | none ↦ specs.has_strip src src_stride && specs.has_strip pred pred_stride ≡ false
+      ]) is ensures in
+    (has-src, has-pred, ap split_rows src-is ∙ Strip.transform_blocks-are src src_stride has-src, ap split_rows pred-is ∙ Strip.transform_blocks-are pred pred_stride has-pred)
+
+pub satd16x4-returns {𝓁} : satd16x4-returns-goal {𝓁}
+satd16x4-returns known =
+    let args = known.args in
+    let (has-src, has-pred, src, pred) = transform_strips-of args.src.now args.src_stride args.pred.now args.pred_stride known.rows-rows.ensures.value known.in_ok-rows.is in
+    (has-src, has-pred, known.satd.ensures.value ∙ ap₂ (zip_with specs.satd) src pred)
+
+pub forward16x4-returns {𝓁} : forward16x4-returns-goal {𝓁}
+forward16x4-returns known =
+    let args = known.args in
+    let (has-src, has-pred, src, pred) = transform_strips-of args.src.now args.src_stride args.pred.now args.pred_stride known.rows-rows.ensures.value known.in_ok-rows.is in
+    (has-src, has-pred, known.forward.ensures.value ∙ ap₂ (zip_with specs.forward) src pred)
+
+pub transform_strips-quant-returns-clause-scan {𝓁} : transform_strips-quant-returns-clause-scan-goal {𝓁}
+unfolding map
+transform_strips-quant-returns-clause-scan known =
+    (λ i. [ known.quant.ensures.scan i, known.quant-2.ensures.scan i, known.quant-3.ensures.scan i, known.quant-4.ensures.scan i ])
+    ∙ ap (map _) (Exact.elements4 known.args.coefficients known.ranges.coefficients-length known.element-coefficients.is
+      known.element-coefficients-2.is known.element-coefficients-3.is known.element-coefficients-4.is)

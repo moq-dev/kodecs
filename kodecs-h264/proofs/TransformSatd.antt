@@ -1,0 +1,176 @@
+-- The sum of the magnitudes, from half of the last transform.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformSatd ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from Rattle.kodecs_h264.crate.needs use transform_vectors-satd-cast-result-goal, transform_vectors-satd-returns-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use dots, half3
+from Rattle.kodecs_h264.specs use AtMost, TransformWithin, hadamard, hadamard_by_halves, magnitudes, product, transform, transposed
+use Rattle.kodecs_h264.specs as specs
+from RattleIntegers.Integer use ltb_ℤ, magnitude, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List, [], foldl, map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub larger : ℕ → ℕ → ℕ
+larger a b = cond (ltb a b) b a
+
+abbrev total : List ℕ → ℕ
+total [] = 0
+total (x ∷ xs) = x + total xs
+
+pair : (a b : ℤ) → 2 * larger (magnitude a) (magnitude b) ≡ magnitude (a +ℤ b) + magnitude (a -ℤ b)
+pair a b = grind
+
+mixed : (a b c d : ℕ) → (a + d) + (b + c) ≡ a + (b + (c + d))
+mixed a b c d = omega
+
+pub row : (a b c d : ℤ) → let one = pos 1 in let minus = negsuc 0 in
+    2 * larger (magnitude (a +ℤ c)) (magnitude (b +ℤ d)) + 2 * larger (magnitude (a -ℤ c)) (magnitude (b -ℤ d))
+    ≡ magnitude (a *ℤ one +ℤ b *ℤ one +ℤ c *ℤ one +ℤ d *ℤ one)
+      + (magnitude (a *ℤ one +ℤ b *ℤ one +ℤ c *ℤ minus +ℤ d *ℤ minus)
+      + (magnitude (a *ℤ one +ℤ b *ℤ minus +ℤ c *ℤ minus +ℤ d *ℤ one)
+      + magnitude (a *ℤ one +ℤ b *ℤ minus +ℤ c *ℤ one +ℤ d *ℤ minus)))
+row a b c d = let one = pos 1 in let minus = negsuc 0 in
+    let t0 : (a +ℤ c) +ℤ (b +ℤ d) ≡ a *ℤ one +ℤ b *ℤ one +ℤ c *ℤ one +ℤ d *ℤ one = grind in
+    let t3 : (a +ℤ c) -ℤ (b +ℤ d) ≡ a *ℤ one +ℤ b *ℤ minus +ℤ c *ℤ one +ℤ d *ℤ minus = grind in
+    let t1 : (a -ℤ c) +ℤ (b -ℤ d) ≡ a *ℤ one +ℤ b *ℤ one +ℤ c *ℤ minus +ℤ d *ℤ minus = grind in
+    let t2 : (a -ℤ c) -ℤ (b -ℤ d) ≡ a *ℤ one +ℤ b *ℤ minus +ℤ c *ℤ minus +ℤ d *ℤ one =
+      half3 a b c d ∙ dots a b c d one minus minus one in
+    ap₂ ◌+◌ (pair (a +ℤ c) (b +ℤ d) ∙ ap₂ ◌+◌ (ap magnitude t0) (ap magnitude t3))
+      (pair (a -ℤ c) (b -ℤ d) ∙ ap₂ ◌+◌ (ap magnitude t1) (ap magnitude t2))
+    ∙ mixed _ _ _ _
+
+unfoldable pub halves : (even odd : List ℤ) → List ℕ
+halves = zip_with λ a b. larger (magnitude a) (magnitude b)
+
+unfoldable even-lanes : (c d : List ℤ) → List ℤ
+even-lanes c d =
+    let left = Exact.shuffled [ 0, 1, 4, 5, 8, 9, 12, 13 ] c d in
+    let right = Exact.shuffled [ 2, 3, 6, 7, 10, 11, 14, 15 ] c d in
+    Exact.shuffled [ 0, 2, 4, 6, 8, 10, 12, 14 ] (zip_with ◌+ℤ◌ left right) (zip_with ◌-ℤ◌ left right)
+
+unfoldable odd-lanes : (c d : List ℤ) → List ℤ
+odd-lanes c d =
+    let left = Exact.shuffled [ 0, 1, 4, 5, 8, 9, 12, 13 ] c d in
+    let right = Exact.shuffled [ 2, 3, 6, 7, 10, 11, 14, 15 ] c d in
+    Exact.shuffled [ 1, 3, 5, 7, 9, 11, 13, 15 ] (zip_with ◌+ℤ◌ left right) (zip_with ◌-ℤ◌ left right)
+
+twice-total : (a b c d e f g h : ℕ) {r0 r1 r2 r3 : ℕ}
+    → 2 * a + 2 * e ≡ r0 → 2 * b + 2 * f ≡ r1 → 2 * c + 2 * g ≡ r2 → 2 * d + 2 * h ≡ r3
+    → 2 * total [ a, b, c, d, e, f, g, h ] ≡ r0 + (r1 + (r2 + r3))
+twice-total a b c d e f g h p q r s = omega
+
+pub fours : (a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : ℕ)
+    → (a0 + (a1 + (a2 + a3))) + ((b0 + (b1 + (b2 + b3))) + ((c0 + (c1 + (c2 + c3))) + (d0 + (d1 + (d2 + d3)))))
+      ≡ a0 + (a1 + (a2 + (a3 + (b0 + (b1 + (b2 + (b3 + (c0 + (c1 + (c2 + (c3 + (d0 + (d1 + (d2 + (d3 + 0)))))))))))))))
+fours a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 = omega
+
+half-is : (c d : List ℤ) → length c ≡ 8 → length d ≡ 8
+    → 2 * total (halves (even-lanes c d) (odd-lanes c d)) ≡ magnitudes (product (c ++ d) (transposed hadamard))
+unfolding halves even-lanes odd-lanes Exact.shuffled zip_with
+half-is c d c8 d8 = Exact.on8 (pos 0)
+    (λ c. 2 * total (halves (even-lanes c d) (odd-lanes c d)) ≡ magnitudes (product (c ++ d) (transposed hadamard)))
+    (λ c0 c1 c2 c3 c4 c5 c6 c7. Exact.on8 (pos 0)
+      (λ d. let c = [ c0, c1, c2, c3, c4, c5, c6, c7 ] in 2 * total (halves (even-lanes c d) (odd-lanes c d)) ≡ magnitudes (product (c ++ d) (transposed hadamard)))
+      (λ d0 d1 d2 d3 d4 d5 d6 d7. twice-total _ _ _ _ _ _ _ _ (row c0 c1 c2 c3) (row c4 c5 c6 c7) (row d0 d1 d2 d3) (row d4 d5 d6 d7) ∙ fours _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+      d d8) c c8
+
+swapped : (a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : ℕ)
+    → a0 + (a1 + (a2 + (a3 + (b0 + (b1 + (b2 + (b3 + (c0 + (c1 + (c2 + (c3 + (d0 + (d1 + (d2 + (d3 + 0)))))))))))))))
+      ≡ a0 + (a1 + (a2 + (a3 + (b0 + (b1 + (b2 + (b3 + (d0 + (d1 + (d2 + (d3 + (c0 + (c1 + (c2 + (c3 + 0)))))))))))))))
+swapped a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 = omega
+
+pub any-order : (x : List ℤ) → magnitudes (product (product hadamard_by_halves x) (transposed hadamard)) ≡ magnitudes (transform hadamard x)
+any-order x = swapped _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+across : (a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : ℕ)
+    → a0 + (a1 + (a2 + (a3 + (b0 + (b1 + (b2 + (b3 + (c0 + (c1 + (c2 + (c3 + (d0 + (d1 + (d2 + (d3 + 0)))))))))))))))
+      ≡ a0 + (b0 + (c0 + (d0 + (a1 + (b1 + (c1 + (d1 + (a2 + (b2 + (c2 + (d2 + (a3 + (b3 + (c3 + (d3 + 0)))))))))))))))
+across a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 = omega
+
+pub turned : (a x : List ℤ) → magnitudes (transform a x) ≡ magnitudes (transposed (transform a x))
+turned a x = across _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+-- ---- In lanes
+
+pub abs-is : (m : ℕ) → m ≤ 32767 → (xs : List ℤ) → TransformWithin m xs → map Simd.i16.abs xs ≡ map (λ x. pos (magnitude x)) xs
+unfolding map
+abs-is m small [] _ = refl
+abs-is m small (x ∷ xs) (p, ps) = ap₂ ◌∷◌ (Exact.wrap16 (pos (magnitude x)) (omega (p, small))) (abs-is m small xs ps)
+
+pub max-is : (a b : List ℤ) → zip_with Simd.i16.max (map (λ x. pos (magnitude x)) a) (map (λ x. pos (magnitude x)) b) ≡ map pos (halves a b)
+unfolding halves map zip_with
+max-is [] _ = refl
+max-is (x ∷ a) [] = refl
+max-is (x ∷ a) (y ∷ b) = ap₂ ◌∷◌ (grind) (max-is a b)
+
+halves-at-most : (m : ℕ) (a b : List ℤ) → TransformWithin m a → TransformWithin m b → total (halves a b) ≤ m * length a
+unfolding halves zip_with
+halves-at-most m [] _ _ _ = omega
+halves-at-most m (x ∷ a) [] _ _ = omega
+halves-at-most m (x ∷ a) (y ∷ b) (p, ps) (q, qs) =
+    let one : larger (magnitude x) (magnitude y) ≤ m = grind only (p, q) in grind only (one, halves-at-most m a b ps qs)
+
+fold-is : (start : ℕ) (xs : List ℕ) → start + total xs ≤ 32767 → foldl Simd.i16.add (pos start) (map pos xs) ≡ pos (start + total xs)
+unfolding foldl map
+fold-is start [] _ = ap pos omega
+fold-is start (x ∷ xs) small =
+    ap (λ start. foldl Simd.i16.add start (map pos xs)) (Exact.wrap16 (pos (start + x)) (omega small))
+    ∙ fold-is (start + x) xs (omega small) ∙ ap pos omega
+
+mod _ (d : List ℤ) {c0 c1 left right s f even odd a b m : List ℤ} {sum : ℤ} (c0-8 : length c0 ≡ 8) (c1-8 : length c1 ≡ 8)
+    (c-is : c0 ++ c1 ≡ product hadamard_by_halves d) (small : TransformWithin 1020 (c0 ++ c1))
+    (left-is : left ≡ Exact.shuffled [ 0, 1, 4, 5, 8, 9, 12, 13 ] c0 c1)
+    (right-is : right ≡ Exact.shuffled [ 2, 3, 6, 7, 10, 11, 14, 15 ] c0 c1)
+    (s-is : s ≡ zip_with Simd.i16.add left right) (f-is : f ≡ zip_with Simd.i16.sub left right)
+    (even-is : even ≡ Exact.shuffled [ 0, 2, 4, 6, 8, 10, 12, 14 ] s f)
+    (odd-is : odd ≡ Exact.shuffled [ 1, 3, 5, 7, 9, 11, 13, 15 ] s f)
+    (even-8 : length even ≡ 8)
+    (a-is : a ≡ map Simd.i16.abs even) (b-is : b ≡ map Simd.i16.abs odd) (m-is : m ≡ zip_with Simd.i16.max a b)
+    (sum-is : sum ≡ foldl Simd.i16.add (pos 0) m) where
+  satd-exact : sum ≡ pos ((magnitudes (transform hadamard d) + 1) / 2)
+  unfolding even-lanes odd-lanes
+  satd-exact =
+      let (in-c0, in-c1) = Exact.split 1020 c0 c1 small in
+      let in-left = subst (TransformWithin 1020) (sym left-is) (Exact.shuffles 1020 _ c0 c1 in-c0 in-c1) in
+      let in-right = subst (TransformWithin 1020) (sym right-is) (Exact.shuffles 1020 _ c0 c1 in-c0 in-c1) in
+      let s' = Exact.sums 1020 1020 omega left right in-left in-right in
+      let f' = Exact.differences 1020 1020 omega left right in-left in-right in
+      let in-s = subst (TransformWithin 2040) (sym (s-is ∙ s'.0)) s'.1 in
+      let in-f = subst (TransformWithin 2040) (sym (f-is ∙ f'.0)) f'.1 in
+      let in-even = subst (TransformWithin 2040) (sym even-is) (Exact.shuffles 2040 _ s f in-s in-f) in
+      let in-odd = subst (TransformWithin 2040) (sym odd-is) (Exact.shuffles 2040 _ s f in-s in-f) in
+      let evens : even ≡ even-lanes c0 c1 = cc (even-is, s-is, s'.0, f-is, f'.0, left-is, right-is) in
+      let odds : odd ≡ odd-lanes c0 c1 = cc (odd-is, s-is, s'.0, f-is, f'.0, left-is, right-is) in
+      let m' : m ≡ map pos (halves even odd) =
+        m-is ∙ ap₂ (zip_with Simd.i16.max) (a-is ∙ abs-is 2040 omega even in-even) (b-is ∙ abs-is 2040 omega odd in-odd) ∙ max-is even odd in
+      let bound : total (halves even odd) ≤ 16320 = omega only (halves-at-most 2040 even odd in-even in-odd, even-8) in
+      let doubled : 2 * total (halves even odd) ≡ magnitudes (transform hadamard d) =
+        ap (λ n. 2 * total n) (ap₂ halves evens odds) ∙ half-is c0 c1 c0-8 c1-8
+        ∙ ap (λ c. magnitudes (product c (transposed hadamard))) c-is ∙ any-order d in
+      sum-is ∙ ap (foldl Simd.i16.add (pos 0)) m' ∙ fold-is 0 (halves even odd) (omega only bound) ∙ ap pos (omega only doubled)
+
+pub transform_vectors-satd-cast-result {𝓁} : transform_vectors-satd-cast-result-goal {𝓁}
+unfolding Exact.shuffled
+transform_vectors-satd-cast-result known =
+    let it = satd-exact (known.differences.result.0 ++ known.differences.result.1) known.hadamard-columns.ensures.counts.0
+      known.hadamard-columns.ensures.counts.1 known.hadamard-columns.ensures.is known.hadamard-columns.ensures.bounds
+      known.left.is known.right.is known.add-sums.ensures.value known.sub-differences.ensures.value known.even.is known.odd.is
+      known.even.range-length known.abs.ensures.value known.abs-2.ensures.value known.simd_max.ensures.value known.reduce_sum.ensures.value in
+    grind only (it, known.reduce_sum.range)
+
+pub transform_vectors-satd-returns {𝓁} : transform_vectors-satd-returns-goal {𝓁}
+unfolding Exact.shuffled
+transform_vectors-satd-returns known =
+    let it = satd-exact (known.differences.result.0 ++ known.differences.result.1) known.hadamard-columns.ensures.counts.0
+      known.hadamard-columns.ensures.counts.1 known.hadamard-columns.ensures.is known.hadamard-columns.ensures.bounds
+      known.left.is known.right.is known.add-sums.ensures.value known.sub-differences.ensures.value known.even.is known.odd.is
+      known.even.range-length known.abs.ensures.value known.abs-2.ensures.value known.simd_max.ensures.value known.reduce_sum.ensures.value in
+    ap positive_part it ∙ ap (λ d. (magnitudes (transform hadamard d) + 1) / 2) known.differences.ensures.is

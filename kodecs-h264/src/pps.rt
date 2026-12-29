@@ -1,0 +1,125 @@
+//! The picture parameter set (7.3.2.2).
+
+use rbsp::bits::BitReader;
+
+use crate::error::{ensure, Error};
+use crate::nal::reader;
+use crate::scaling::Matrix;
+use crate::sps::Sps;
+
+/// A picture parameter set, without slice groups (7.3.2.2).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Pps {
+    /// `pic_parameter_set_id`.
+    pub id: u8,
+    /// `seq_parameter_set_id`, up to 31.
+    pub sps_id: u8,
+    /// `entropy_coding_mode_flag`: CABAC rather than CAVLC.
+    pub entropy_coding_mode: bool,
+    /// `bottom_field_pic_order_in_frame_present_flag`.
+    pub bottom_field_pic_order_in_frame_present: bool,
+    /// `num_ref_idx_l0_default_active_minus1 + 1`, in 1..=32.
+    pub num_ref_idx_l0_default_active: u8,
+    /// `num_ref_idx_l1_default_active_minus1 + 1`, in 1..=32.
+    pub num_ref_idx_l1_default_active: u8,
+    /// `weighted_pred_flag`.
+    pub weighted_pred: bool,
+    /// `weighted_bipred_idc`, up to 2.
+    pub weighted_bipred_idc: u8,
+    /// `pic_init_qp_minus26 + 26`, in `-QpBdOffsetY..=51`: -36 to 51 at 14 bits.
+    pub pic_init_qp: i32,
+    /// `pic_init_qs_minus26 + 26`, in 0..=51.
+    pub pic_init_qs: i32,
+    /// `chroma_qp_index_offset`, in -12..=12.
+    pub chroma_qp_index_offset: i32,
+    /// `deblocking_filter_control_present_flag`.
+    pub deblocking_filter_control_present: bool,
+    /// `constrained_intra_pred_flag`.
+    pub constrained_intra_pred: bool,
+    /// `redundant_pic_cnt_present_flag`.
+    pub redundant_pic_cnt_present: bool,
+    /// `transform_8x8_mode_flag`.
+    pub transform_8x8_mode: bool,
+    /// The scaling lists after fall-back rule B, when the PPS carries any.
+    pub scaling: Option<Matrix>,
+    /// `second_chroma_qp_index_offset`, in -12..=12: `chroma_qp_index_offset` when absent.
+    pub second_chroma_qp_index_offset: i32,
+}
+
+impl Pps {
+    /// Reads the PPS id and the id of the SPS that a PPS needs before parsing the rest.
+    pub fn ids(rbsp: &[u8]) -> Result<(u8, u8), Error>
+        ensures { (it : _) → result ≡ Ok it → it.1 ≤ 31 }
+    {
+        let mut r = reader(rbsp, false)?;
+        Ok((r.upto8(255)?, r.upto8(31)?))
+    }
+
+    /// Parses a PPS RBSP against the SPS it names.
+    pub fn read(rbsp: &[u8], sps: &Sps) -> Result<Pps, Error>
+        requires { specs.SpsWithin sps.now }
+        ensures within { (it : _) → result ≡ Ok it → specs.PpsWithin it }
+        ensures named { (it : _) → result ≡ Ok it → it.sps_id ≡ sps.now.id }
+    {
+        let mut reader = reader(rbsp, false)?;
+        let r = &mut reader;
+        let id = r.upto8(255)?;
+        let sps_id = r.upto8(31)?;
+        if sps_id != sps.id {
+            return Err(Error::Missing);
+        }
+        let entropy_coding_mode = r.flag()?;
+        let bottom_field_pic_order_in_frame_present = r.flag()?;
+        // num_slice_groups_minus1: flexible macroblock ordering is out of scope.
+        ensure(r.upto(7)? == 0, Error::Unsupported)?;
+        let num_ref_idx_l0_default_active = r.upto8(31)? + 1;
+        let num_ref_idx_l1_default_active = r.upto8(31)? + 1;
+        let weighted_pred = r.flag()?;
+        let weighted_bipred_idc = r.bits8(2)?;
+        if weighted_bipred_idc > 2 {
+            return Err(Error::Range);
+        }
+        // pic_init_qp_minus26 is in -(26 + QpBdOffsetY)..=25 and pic_init_qs_minus26 in -26..=25.
+        let pic_init_qp = r.signed(-26 - sps.qp_bd_offset(), 25)? + 26;
+        let pic_init_qs = r.signed(-26, 25)? + 26;
+        let chroma_qp_index_offset = r.signed(-12, 12)?;
+        let deblocking_filter_control_present = r.flag()?;
+        let constrained_intra_pred = r.flag()?;
+        let redundant_pic_cnt_present = r.flag()?;
+
+        let mut transform_8x8_mode = false;
+        let mut scaling = None;
+        let mut second_chroma_qp_index_offset = chroma_qp_index_offset;
+        if r.has_bits() {
+            transform_8x8_mode = r.flag()?;
+            if r.flag()? {
+                // 4:4:4 brings four 8x8 chroma lists.
+                let chroma_444 = sps.chroma_format_idc == 3;
+                let count = if !transform_8x8_mode { 6 } else if chroma_444 { 12 } else { 8 };
+                // Fall-back rule B, onto the SPS's lists, only when the SPS has them; rule A otherwise (7.4.2.2).
+                scaling = Some(Matrix::read(r, count, chroma_444, sps.scaling.as_ref())?);
+            }
+            second_chroma_qp_index_offset = r.signed(-12, 12)?;
+        }
+        ensure(!r.has_bits(), Error::Range)?;
+        Ok(Pps {
+            id,
+            sps_id,
+            entropy_coding_mode,
+            bottom_field_pic_order_in_frame_present,
+            num_ref_idx_l0_default_active,
+            num_ref_idx_l1_default_active,
+            weighted_pred,
+            weighted_bipred_idc,
+            pic_init_qp,
+            pic_init_qs,
+            chroma_qp_index_offset,
+            deblocking_filter_control_present,
+            constrained_intra_pred,
+            redundant_pic_cnt_present,
+            transform_8x8_mode,
+            scaling,
+            second_chroma_qp_index_offset,
+        })
+    }
+}

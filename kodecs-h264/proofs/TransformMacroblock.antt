@@ -1,0 +1,156 @@
+-- The goals of the sum over a macroblock.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformMacroblock ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from Rattle.kodecs_h264.types use transform_blocks-Rows as Rows
+from Rattle.kodecs_h264.crate.needs use satd16x16-returns-goal, transform_strips-sum-returns-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformStrips use Holds, plus, transform_strips-of
+from Rattle.kodecs_h264.specs use TransformWithin, blocks, has_macroblock, has_strip, macroblock, rows, satd, split_rows, sum, sums, total
+from RattleIntegers.Integer use magnitude, pos, positive_part, ℤ, ◌+ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.List use drop, length, length-drop, length-zip_with
+from std.List use List, [], foldl, map, zip_with, ◌++◌, ◌∷◌
+from std.Bool use false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lanes
+
+cast32 : (xs : List ℤ) → TransformWithin 32767 xs → map (wrap IntTy.i32) xs ≡ xs
+unfolding map
+cast32 [] _ = refl
+cast32 (x ∷ xs) (p, ps) = ap₂ ◌∷◌ {x = wrap IntTy.i32 x} {y = x} (grind only p) (cast32 xs ps)
+
+fold-is : (start : ℤ) (xs : List ℤ) → TransformWithin 32767 xs → magnitude start + 32767 * length xs ≤ 2147483647
+    → foldl Simd.i32.add start xs ≡ start +ℤ sum xs
+unfolding foldl
+fold-is start [] _ _ = grind
+fold-is start (x ∷ xs) (p, ps) small =
+    let near : magnitude (start +ℤ x) + 32767 * length xs ≤ 2147483647 = grind only (p, small) in
+    let one : wrap IntTy.i32 (start +ℤ x) ≡ start +ℤ x = grind only near in
+    ap (λ start. foldl Simd.i32.add start xs) one ∙ fold-is (start +ℤ x) xs ps near ∙ after start x (sum xs)
+  where
+    after : (a b c : ℤ) → a +ℤ b +ℤ c ≡ a +ℤ (b +ℤ c)
+    after a b c = grind
+
+exchange : (a b c d : ℤ) → a +ℤ b +ℤ (c +ℤ d) ≡ a +ℤ c +ℤ (b +ℤ d)
+exchange a b c d = grind
+
+sum-zip : (a b : List ℤ) → length a ≡ length b → sum (zip_with ◌+ℤ◌ a b) ≡ sum a +ℤ sum b
+unfolding zip_with
+sum-zip [] [] _ = refl
+sum-zip [] (y ∷ b) is = absurd (grind only is)
+sum-zip (x ∷ a) [] is = absurd (grind only is)
+sum-zip (x ∷ a) (y ∷ b) is = ap (λ rest. x +ℤ y +ℤ rest) (sum-zip a b (grind only is)) ∙ exchange x y (sum a) (sum b)
+
+mod _ (a b c d : List ℤ) {ab cd all wide : List ℤ} {r : ℤ} (a16 : length a ≡ 16) (b16 : length b ≡ 16) (c16 : length c ≡ 16) (d16 : length d ≡ 16)
+    (a-in : TransformWithin 4080 a) (b-in : TransformWithin 4080 b) (c-in : TransformWithin 4080 c) (d-in : TransformWithin 4080 d)
+    (ab-is : ab ≡ zip_with Simd.i16.add a b) (cd-is : cd ≡ zip_with Simd.i16.add c d) (all-is : all ≡ zip_with Simd.i16.add ab cd)
+    (long : length all ≡ 16) (wide-is : wide ≡ map (wrap IntTy.i32) all) (r-is : r ≡ foldl Simd.i32.add (pos 0) wide) where
+  sum-exact : r ≡ (sum a +ℤ sum b) +ℤ (sum c +ℤ sum d)
+  sum-exact =
+      let ab' = plus 4080 4080 omega (refl, a-in) (refl, b-in) ab-is in
+      let cd' = plus 4080 4080 omega (refl, c-in) (refl, d-in) cd-is in
+      let all' = plus 8160 8160 omega ab' cd' all-is in
+      let small = subst (TransformWithin 16320) (sym all'.0) all'.1 in
+      let near = wider all small in
+      r-is ∙ ap (foldl Simd.i32.add (pos 0)) (wide-is ∙ cast32 all near) ∙ fold-is (pos 0) all near (omega long) ∙ none (sum all)
+      ∙ ap sum all'.0 ∙ sum-zip _ _ (grind only (a16, b16, c16, d16, length-zip_with)) ∙ ap₂ ◌+ℤ◌ (sum-zip a b (grind only (a16, b16))) (sum-zip c d (grind only (c16, d16)))
+    where
+      none : (x : ℤ) → pos 0 +ℤ x ≡ x
+      none x = grind
+
+      wider : (xs : List ℤ) → TransformWithin 16320 xs → TransformWithin 32767 xs
+      wider [] _ = tt
+      wider (x ∷ xs) (p, ps) = (omega p, wider xs ps)
+
+pub transform_strips-sum-returns {𝓁} : transform_strips-sum-returns-goal {𝓁}
+transform_strips-sum-returns known =
+    let (a, b, c, d) = known.requires.counts in
+    let (a', b', c', d') = known.requires.small in
+    let strips = known.args.strips in
+    sum-exact strips.0 strips.1 strips.2 strips.3 a b c d a' b' c' d' known.add.ensures.value known.add-2.ensures.value known.add-3.ensures.value
+      known.add-3.range-length known.cast.ensures.value known.reduce_sum.ensures.value
+
+-- ---- Blocks
+
+next : (a b c d rest : ℤ) → a +ℤ (b +ℤ (c +ℤ (d +ℤ rest))) ≡ a +ℤ b +ℤ c +ℤ d +ℤ rest
+next a b c d rest = grind
+
+sum-sums : (lanes : List ℤ) → length lanes ≡ 16 → sum lanes ≡ sum (sums lanes)
+sum-sums = Exact.on16 (pos 0) (λ lanes. sum lanes ≡ sum (sums lanes)) λ a b c d e f g h k l m n o p q r.
+    next a b c d _ ∙ ap (λ rest. a +ℤ b +ℤ c +ℤ d +ℤ rest) (next e f g h _ ∙ ap (λ rest. e +ℤ f +ℤ g +ℤ h +ℤ rest) (next k l m n _ ∙ ap (λ rest. k +ℤ l +ℤ m +ℤ n +ℤ rest) (next o p q r _)))
+
+sum-pos : (xs : List ℕ) → sum (map pos xs) ≡ pos (total xs)
+unfolding map
+sum-pos [] = refl
+sum-pos (x ∷ xs) = ap (λ rest. pos x +ℤ rest) (sum-pos xs)
+
+one : {m : List ℤ} {costs : List ℕ} → length m ≡ 16 → sums m ≡ map pos costs → sum m ≡ pos (total costs)
+one {m} {costs} long is = sum-sums m long ∙ ap sum is ∙ sum-pos costs
+
+total-append : (a b : List ℕ) → total (a ++ b) ≡ total a + total b
+total-append [] b = omega
+total-append (x ∷ a) b = grind only (total-append a b)
+
+grouped : (a b c d : ℕ) → a + (b + (c + d)) ≡ (a + b) + (c + d)
+grouped a b c d = omega
+
+totals : (a b c d a' b' c' d' : List (List ℕ)) → length a ≡ length a' → length b ≡ length b' → length c ≡ length c'
+    → (total (zip_with satd a a') + total (zip_with satd b b')) + (total (zip_with satd c c') + total (zip_with satd d d'))
+      ≡ total (zip_with satd (a ++ (b ++ (c ++ d))) (a' ++ (b' ++ (c' ++ d'))))
+totals a b c d a' b' c' d' p q r = sym (
+    ap total (Exact.zip-append satd a a' (b ++ (c ++ d)) (b' ++ (c' ++ d')) p) ∙ total-append _ _
+    ∙ ap (λ rest. total (zip_with satd a a') + rest) (ap total (Exact.zip-append satd b b' (c ++ d) (c' ++ d') q) ∙ total-append _ _
+      ∙ ap (λ rest. total (zip_with satd b b') + rest) (ap total (Exact.zip-append satd c c' d d' r) ∙ total-append (zip_with satd c c') (zip_with satd d d')))
+    ∙ grouped (total (zip_with satd a a')) _ _ _)
+
+mod _ (src : List ℕ) (src_stride : ℕ) (pred : List ℕ) (pred_stride : ℕ) where
+  cost : ℕ
+  cost = total (zip_with satd (blocks src src_stride) (blocks pred pred_stride))
+
+  strip-cost : {result : Option Rows} {it : Rows} {m : List ℤ}
+      → (elim result [
+          some it ↦ (has_strip src src_stride ≡ true) × (has_strip pred pred_stride ≡ true)
+            × (it.src ≡ rows 16 src src_stride) × (it.pred ≡ rows 16 pred pred_stride)
+          | none ↦ has_strip src src_stride && has_strip pred pred_stride ≡ false
+        ])
+      → result ≡ some it → length m ≡ 16 → sums m ≡ map pos (zip_with satd (split_rows it.src) (split_rows it.pred))
+      → (has_strip src src_stride ≡ true) × (has_strip pred pred_stride ≡ true) × (sum m ≡ pos cost)
+  unfolding cost
+  strip-cost ensures is long m-is =
+      let (has-src, has-pred, src-is, pred-is) = transform_strips-of src src_stride pred pred_stride ensures is in
+      (has-src, has-pred, one long (m-is ∙ ap (map pos) (ap₂ (zip_with satd) src-is pred-is)))
+
+long : (samples : List ℕ) (stride : ℕ) → has_strip (drop (12 * stride) samples) stride ≡ true → has_macroblock samples stride ≡ true
+long samples stride is = grind only (is, length-drop)
+
+pub satd16x16-returns {𝓁} : satd16x16-returns-goal {𝓁}
+unfolding cost
+satd16x16-returns known =
+    let args = known.args in
+    let src = args.src.now in
+    let pred = args.pred.now in
+    let n = args.src_stride in
+    let m = args.pred_stride in
+    let src-b : known.in_ok-get.field-0.now ≡ drop (4 * n) src = grind only (known.get.ensures.value, known.in_ok-get.is) in
+    let pred-b : known.in_ok-get-2.field-0.now ≡ drop (4 * m) pred = grind only (known.get-2.ensures.value, known.in_ok-get-2.is) in
+    let src-c : known.in_ok-get-3.field-0.now ≡ drop (8 * n) src = grind only (known.get-3.ensures.value, known.in_ok-get-3.is) in
+    let pred-c : known.in_ok-get-4.field-0.now ≡ drop (8 * m) pred = grind only (known.get-4.ensures.value, known.in_ok-get-4.is) in
+    let src-d : known.in_ok-get-5.field-0.now ≡ drop (12 * n) src = grind only (known.get-5.ensures.value, known.in_ok-get-5.is) in
+    let pred-d : known.in_ok-get-6.field-0.now ≡ drop (12 * m) pred = grind only (known.get-6.ensures.value, known.in_ok-get-6.is) in
+    let a = strip-cost src n pred m known.rows.ensures.value known.in_ok-rows.is known.halves-a.ensures.counts known.halves-a.ensures.is in
+    let b = strip-cost _ n _ m known.rows-2.ensures.value known.in_ok-rows-2.is known.halves-b.ensures.counts known.halves-b.ensures.is in
+    let c = strip-cost _ n _ m known.rows-3.ensures.value known.in_ok-rows-3.is known.halves-c.ensures.counts known.halves-c.ensures.is in
+    let d = strip-cost _ n _ m known.rows-4.ensures.value known.in_ok-rows-4.is known.halves-d.ensures.counts known.halves-d.ensures.is in
+    let is : known.sum.result ≡ pos (total (zip_with satd (macroblock src n) (macroblock pred m))) =
+      known.sum.ensures.value ∙ (λ i. (a.2 i +ℤ b.2 i) +ℤ (c.2 i +ℤ d.2 i))
+      ∙ (λ i. pos ((cost src n pred m + cost (src-b i) n (pred-b i) m) + (cost (src-c i) n (pred-c i) m + cost (src-d i) n (pred-d i) m)))
+      ∙ ap pos (totals (blocks src n) (blocks (drop (4 * n) src) n) (blocks (drop (8 * n) src) n) (blocks (drop (12 * n) src) n)
+        (blocks pred m) (blocks (drop (4 * m) pred) m) (blocks (drop (8 * m) pred) m) (blocks (drop (12 * m) pred) m) refl refl refl) in
+    (long src n (subst (λ it. has_strip it n ≡ true) src-d d.0), long pred m (subst (λ it. has_strip it m ≡ true) pred-d d.1),
+      known.cast_unsigned.ensures.value ∙ grind only (is, known.sum.range))

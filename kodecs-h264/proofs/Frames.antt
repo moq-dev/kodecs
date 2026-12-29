@@ -6,7 +6,7 @@ from RattleGenerated.Prelude use
 from Rattle.kodecs_h264.types use
     dpb-Frame as Frame, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, Short, Slot, Unused
 from Rattle.kodecs_h264.specs use
-    Past, Follows, Has, Longs, Slots, Sole, Waits, Within, below, covers, earliest, find_long, holds, is_kept, is_late,
+    Past, Follows, Has, Longs, Slots, Sole, Waits, DpbWithin, below, covers, earliest, find_long, holds, is_kept, is_late,
     is_reference, is_short, later, mark_as, oldest, older, pruned, references, remark, show, shown, sooner, waiting
 from RattleIntegers.Integer use ltb_ℤ
 from std.List use List, [], ◌++◌, ◌∷◌

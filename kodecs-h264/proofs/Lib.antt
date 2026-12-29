@@ -30,6 +30,21 @@ pub mod Rows
 pub mod Same
 pub mod Scalar
 pub mod Weights
+pub mod ParserPps
+pub mod SliceRead
+pub mod Nal
+pub mod TransformExact
+pub mod TransformMacroblock
+pub mod TransformMatrices
+pub mod TransformQuant
+pub mod TransformRows
+pub mod TransformSatd
+pub mod TransformScalar
+pub mod TransformScan
+pub mod TransformSteps
+pub mod TransformStrip
+pub mod TransformStrips
+pub mod TransformVectors
 
 pub ruleset default_tactic = (auto, with_powers, lanes, weighted, append-nil, append_assoc, get_elem?-eq-none, drop_next, take_next,
     place_next, length_place, length_same, refer_initial, refer_take, refer_moved, length_moved, found_short, found_long,

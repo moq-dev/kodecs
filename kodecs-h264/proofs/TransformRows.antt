@@ -1,0 +1,103 @@
+-- A transform gives the same from the rows as from the columns.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use rows-are-columns, same16
+from Rattle.kodecs_h264.specs use each_row, entry, matrix, product, transform, transposed
+from RattleIntegers.Integer use neg_ℤ, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from std.List use List
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Laws of ℤ
+
+exchange : (a b c d : ℤ) → a +ℤ b +ℤ (c +ℤ d) ≡ a +ℤ c +ℤ (b +ℤ d)
+exchange a b c d = grind
+
+commute : (a b : ℤ) → a *ℤ b ≡ b *ℤ a
+commute a b = grind
+
+times-suc : (x : ℤ) (n : ℕ) → x *ℤ pos (suc n) ≡ x *ℤ pos n +ℤ x
+times-suc x n = grind
+
+times-zero : (x : ℤ) → x *ℤ pos 0 ≡ pos 0
+times-zero x = grind
+
+times-negsuc : (x : ℤ) (n : ℕ) → x *ℤ negsuc n ≡ neg_ℤ (x *ℤ pos (suc n))
+times-negsuc x n = grind
+
+neg-sum : (x y : ℤ) → neg_ℤ (x +ℤ y) ≡ neg_ℤ x +ℤ neg_ℤ y
+neg-sum x y = grind
+
+neg-times : (x y : ℤ) → neg_ℤ x *ℤ y ≡ neg_ℤ (x *ℤ y)
+neg-times x y = grind
+
+spread-pos : (n : ℕ) (p q : ℤ) → (p +ℤ q) *ℤ pos n ≡ p *ℤ pos n +ℤ q *ℤ pos n
+spread-pos zero p q = times-zero (p +ℤ q) ∙ sym (ap₂ ◌+ℤ◌ (times-zero p) (times-zero q))
+spread-pos (suc n) p q =
+    times-suc (p +ℤ q) n ∙ ap (λ x. x +ℤ (p +ℤ q)) (spread-pos n p q) ∙ exchange (p *ℤ pos n) (q *ℤ pos n) p q
+    ∙ sym (ap₂ ◌+ℤ◌ (times-suc p n) (times-suc q n))
+
+spread : (a p q : ℤ) → (p +ℤ q) *ℤ a ≡ p *ℤ a +ℤ q *ℤ a
+spread (pos n) p q = spread-pos n p q
+spread (negsuc n) p q =
+    times-negsuc (p +ℤ q) n ∙ ap neg_ℤ (spread-pos (suc n) p q) ∙ neg-sum (p *ℤ pos (suc n)) (q *ℤ pos (suc n))
+    ∙ sym (ap₂ ◌+ℤ◌ (times-negsuc p n) (times-negsuc q n))
+
+turn-pos : (n : ℕ) (b x : ℤ) → b *ℤ x *ℤ pos n ≡ pos n *ℤ x *ℤ b
+turn-pos zero b x = times-zero (b *ℤ x) ∙ sym (ap (λ y. y *ℤ b) (commute (pos 0) x ∙ times-zero x) ∙ commute (pos 0) b ∙ times-zero b)
+turn-pos (suc n) b x =
+    times-suc (b *ℤ x) n ∙ ap₂ ◌+ℤ◌ (turn-pos n b x) (commute b x) ∙ sym (spread b (pos n *ℤ x) x)
+    ∙ ap (λ y. y *ℤ b) (ap (λ y. y +ℤ x) (commute (pos n) x) ∙ sym (times-suc x n) ∙ commute x (pos (suc n)))
+
+turn : (a b x : ℤ) → b *ℤ x *ℤ a ≡ a *ℤ x *ℤ b
+turn (pos n) b x = turn-pos n b x
+turn (negsuc n) b x =
+    times-negsuc (b *ℤ x) n ∙ ap neg_ℤ (turn-pos (suc n) b x) ∙ sym (neg-times (pos (suc n) *ℤ x) b)
+    ∙ ap (λ y. y *ℤ b) (ap neg_ℤ (commute (pos (suc n)) x) ∙ sym (times-negsuc x n) ∙ commute x (negsuc n))
+
+-- ---- Sums of sums
+
+sum4 : (ℕ → ℤ) → ℤ
+sum4 f = f 0 +ℤ f 1 +ℤ f 2 +ℤ f 3
+
+mod _ (a : ℤ) (f : ℕ → ℤ) where
+  spread4 : sum4 f *ℤ a ≡ sum4 λ k. f k *ℤ a
+  unfolding sum4
+  spread4 = spread a (f 0 +ℤ f 1 +ℤ f 2) (f 3)
+      ∙ ap (λ x. x +ℤ f 3 *ℤ a) (spread a (f 0 +ℤ f 1) (f 2) ∙ ap (λ x. x +ℤ f 2 *ℤ a) (spread a (f 0) (f 1)))
+
+add4 : (f g : ℕ → ℤ) → sum4 f +ℤ sum4 g ≡ sum4 λ k. f k +ℤ g k
+unfolding sum4
+add4 f g =
+    exchange (f 0 +ℤ f 1 +ℤ f 2) (f 3) (g 0 +ℤ g 1 +ℤ g 2) (g 3)
+    ∙ ap (λ x. x +ℤ (f 3 +ℤ g 3)) (exchange (f 0 +ℤ f 1) (f 2) (g 0 +ℤ g 1) (g 2)
+      ∙ ap (λ x. x +ℤ (f 2 +ℤ g 2)) (exchange (f 0) (f 1) (g 0) (g 1)))
+
+swap4 : (f : ℕ → ℕ → ℤ) → (sum4 λ l. sum4 λ k. f l k) ≡ (sum4 λ k. sum4 λ l. f l k)
+unfolding sum4
+swap4 f =
+    ap (λ x. x +ℤ sum4 (f 2) +ℤ sum4 (f 3)) (add4 (f 0) (f 1))
+    ∙ ap (λ x. x +ℤ sum4 (f 3)) (add4 (λ k. f 0 k +ℤ f 1 k) (f 2))
+    ∙ add4 (λ k. f 0 k +ℤ f 1 k +ℤ f 2 k) (f 3)
+
+same4 : {f g : ℕ → ℤ} → ((k : ℕ) → f k ≡ g k) → sum4 f ≡ sum4 g
+unfolding sum4
+same4 is = λ i. is 0 i +ℤ is 1 i +ℤ is 2 i +ℤ is 3 i
+
+-- `transform a` of the rows, turned back.
+pub rows-first : (a x : List ℤ) → transposed (transform a (transposed x)) ≡ transform a x
+unfolding sum4
+rows-first a x = same16 λ i j. go (λ l. entry a i l) (λ k. entry a j k) (λ l k. entry x l k)
+  where
+    go : (α β : ℕ → ℤ) (x : ℕ → ℕ → ℤ)
+        → (sum4 λ l. (sum4 λ k. β k *ℤ x l k) *ℤ α l) ≡ (sum4 λ k. (sum4 λ l. α l *ℤ x l k) *ℤ β k)
+    go α β x =
+        same4 (λ l. spread4 (α l) (λ k. β k *ℤ x l k) ∙ same4 λ k. turn (α l) (β k) (x l k))
+        ∙ swap4 (λ l k. α l *ℤ x l k *ℤ β k)
+        ∙ sym (same4 λ k. spread4 (β k) (λ l. α l *ℤ x l k))
+
+-- The rows' transform, and then the columns'.
+pub twice-first : (a x : List ℤ) → each_row a (transposed (each_row a x)) ≡ transform a (transposed x)
+twice-first a x = rows-are-columns a (transposed x)
+
+pub both-sides : (a x : List ℤ) → transposed (each_row a (transposed (each_row a x))) ≡ transform a x
+both-sides a x = ap transposed (twice-first a x) ∙ rows-first a x

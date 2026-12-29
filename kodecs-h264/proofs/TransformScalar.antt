@@ -1,0 +1,339 @@
+-- The kernels one number at a time.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformScalar ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kodecs_h264.crate.needs use transform_scalar-residual-returns-clause-is-goal, transform_scalar-residual-returns-clause-bounds-goal, transform_scalar-satd-hadamard_rows-requires-goal,
+    transform_scalar-satd-hadamard_rows-m-requires-goal, transform_scalar-satd-sum-requires-goal, transform_scalar-satd-sum-2-requires-goal,
+    transform_scalar-satd-sum-3-requires-goal, transform_scalar-satd-sum-4-requires-goal, transform_scalar-satd-returns-goal,
+    transform_scalar-forward-core_rows-requires-goal, transform_scalar-forward-core_rows-2-requires-goal, transform_scalar-forward-returns-goal,
+    transform_scalar-forward-invariant_of-result-goal, transform_scalar-quantize-cast-magnitude-2-goal, transform_scalar-forward-narrowed-requires-goal,
+    transform_scalar-forward-narrowed-2-requires-goal, transform_scalar-forward-narrowed-3-requires-goal, transform_scalar-forward-narrowed-4-requires-goal,
+    transform_scalar-hadamard_rows-returns-goal, transform_scalar-hadamard_rows-hadamard-requires-goal, transform_scalar-hadamard_rows-hadamard-2-requires-goal, transform_scalar-hadamard_rows-hadamard-3-requires-goal, transform_scalar-hadamard_rows-hadamard-4-requires-goal, transform_scalar-core_rows-returns-goal, transform_scalar-core_rows-core_transform-requires-goal, transform_scalar-core_rows-core_transform-2-requires-goal, transform_scalar-core_rows-core_transform-3-requires-goal, transform_scalar-core_rows-core_transform-4-requires-goal,
+    transform_scalar-core_transform-returns-goal, transform_scalar-differences-returns-goal,
+    transform_scalar-hadamard-returns-goal, transform_scalar-transposed-returns-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use each-row-within, half0, half1, half2, half3, transposed-within
+from Rattle.kodecs_h264.crate.proofs.TransformQuant use small-level
+from Rattle.kodecs_h264.crate.proofs.TransformRows use both-sides, rows-first, twice-first
+from Rattle.kodecs_h264.crate.proofs.TransformSatd use turned
+from Rattle.kodecs_h264.crate.proofs.TransformVectors use Row, rows-are as rows-are-listed
+from Rattle.kodecs_h264.specs use TransformWithin, core, each_row, hadamard, joined, magnitudes, product, times, transform, transposed
+use Rattle.kodecs_h264.specs as specs
+from Rattle.core.specs.Numbers.Unsigned use div_ceil
+from RattleIntegers.Integer use magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from native.Bits use two-pow-le-two-pow
+from native.List use get_elem?, get_or, length
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub transform_scalar-differences-returns {𝓁} : transform_scalar-differences-returns-goal {𝓁}
+unfolding zip_with
+transform_scalar-differences-returns known = ap₂ specs.differences
+    (Exact.elements4 known.args.src known.ranges.src-length known.element-src.is known.element-src-2.is known.element-src-3.is known.element-src-4.is)
+    (Exact.elements4 known.args.pred known.ranges.pred-length known.element-pred.is known.element-pred-2.is known.element-pred-3.is known.element-pred-4.is)
+
+pub transform_scalar-transposed-returns {𝓁} : transform_scalar-transposed-returns-goal {𝓁}
+transform_scalar-transposed-returns known =
+    let long = known.ranges.m-items-length in
+    let rows : List (List ℤ) → List ℤ = λ m. transposed (joined m) in
+    ap rows ((λ i. [
+        Exact.elements4 _ (long 0 _ known.element-m.is) known.element-m-2.is known.element-m-9.is known.element-m-13.is known.element-m-17.is i,
+        Exact.elements4 _ (long 1 _ known.element-m-3.is) known.element-m-4.is known.element-m-10.is known.element-m-14.is known.element-m-18.is i,
+        Exact.elements4 _ (long 2 _ known.element-m-5.is) known.element-m-6.is known.element-m-11.is known.element-m-15.is known.element-m-19.is i,
+        Exact.elements4 _ (long 3 _ known.element-m-7.is) known.element-m-8.is known.element-m-12.is known.element-m-16.is known.element-m-20.is i
+      ]) ∙ Exact.elements4 known.args.m known.ranges.m-length known.element-m.is known.element-m-3.is known.element-m-5.is known.element-m-7.is)
+
+pub transform_scalar-hadamard-returns {𝓁} : transform_scalar-hadamard-returns-goal {𝓁}
+transform_scalar-hadamard-returns known =
+    let a = known.element-x.value in let b = known.element-x-3.value in let c = known.element-x-2.value in let d = known.element-x-4.value in
+    (λ i. [ half0 a b c d i, half1 a b c d i, half3 a b c d i, half2 a b c d i ])
+    ∙ ap (times hadamard) (Exact.elements4 known.args.x known.ranges.x-length known.element-x.is known.element-x-3.is known.element-x-2.is known.element-x-4.is)
+
+core0 : (a b c d : ℤ) → (a +ℤ d) +ℤ (b +ℤ c) ≡ pos 1 *ℤ a +ℤ pos 1 *ℤ b +ℤ pos 1 *ℤ c +ℤ pos 1 *ℤ d
+core0 a b c d = grind
+
+core1 : (a b c d : ℤ) → pos 2 *ℤ (a -ℤ d) +ℤ (b -ℤ c) ≡ pos 2 *ℤ a +ℤ pos 1 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ negsuc 1 *ℤ d
+core1 a b c d = grind
+
+core2 : (a b c d : ℤ) → (a +ℤ d) -ℤ (b +ℤ c) ≡ pos 1 *ℤ a +ℤ negsuc 0 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ pos 1 *ℤ d
+core2 a b c d = grind
+
+core3 : (a b c d : ℤ) → (a -ℤ d) -ℤ pos 2 *ℤ (b -ℤ c) ≡ pos 1 *ℤ a +ℤ negsuc 1 *ℤ b +ℤ pos 2 *ℤ c +ℤ negsuc 0 *ℤ d
+core3 a b c d = grind
+
+pub transform_scalar-core_transform-returns {𝓁} : transform_scalar-core_transform-returns-goal {𝓁}
+transform_scalar-core_transform-returns known =
+    let a = known.element-x.value in let b = known.element-x-3.value in let c = known.element-x-4.value in let d = known.element-x-2.value in
+    (λ i. [ core0 a b c d i, core1 a b c d i, core2 a b c d i, core3 a b c d i ])
+    ∙ ap (times core) (Exact.elements4 known.args.x known.ranges.x-length known.element-x.is known.element-x-3.is known.element-x-4.is known.element-x-2.is)
+
+-- ---- Four rows
+
+on4 : (P : List ℤ → Type 0) → ((a b c d : ℤ) → P [ a, b, c, d ]) → (xs : List ℤ) → length xs ≡ 4 → P xs
+on4 P each xs is = subst P (sym (listed4 xs is)) (each _ _ _ _)
+  where
+    listed4 : (xs : List ℤ) → length xs ≡ 4 → xs ≡ [ get_or xs 0 (pos 0), get_or xs 1 (pos 0), get_or xs 2 (pos 0), get_or xs 3 (pos 0) ]
+    listed4 xs is = grind
+
+rows-are : (a : List ℤ) {r0 r1 r2 r3 : List ℤ} → length r0 ≡ 4 → length r1 ≡ 4 → length r2 ≡ 4 → length r3 ≡ 4
+    → joined [ times a r0, times a r1, times a r2, times a r3 ] ≡ each_row a (joined [ r0, r1, r2, r3 ])
+rows-are a {r0} {r1} {r2} {r3} w x y z =
+    on4 (λ r0. joined [ times a r0, times a r1, times a r2, times a r3 ] ≡ each_row a (joined [ r0, r1, r2, r3 ]))
+      (λ a0 a1 a2 a3. let r0 = [ a0, a1, a2, a3 ] in
+        on4 (λ r1. joined [ times a r0, times a r1, times a r2, times a r3 ] ≡ each_row a (joined [ r0, r1, r2, r3 ]))
+          (λ b0 b1 b2 b3. let r1 = [ b0, b1, b2, b3 ] in
+            on4 (λ r2. joined [ times a r0, times a r1, times a r2, times a r3 ] ≡ each_row a (joined [ r0, r1, r2, r3 ]))
+              (λ c0 c1 c2 c3. let r2 = [ c0, c1, c2, c3 ] in
+                on4 (λ r3. joined [ times a r0, times a r1, times a r2, times a r3 ] ≡ each_row a (joined [ r0, r1, r2, r3 ]))
+                  (λ d0 d1 d2 d3. refl) r3 z)
+              r2 y)
+          r1 x)
+      r0 w
+
+pub row-within : (limit : ℕ) (m : List (List ℤ)) → TransformWithin limit (joined m) → (i : ℕ) {row : List ℤ} → get_elem? m i ≡ some row → TransformWithin limit row
+unfolding get_elem?
+row-within limit [] p i is = absurd (grind only is)
+row-within limit (first ∷ m) p zero is = subst (TransformWithin limit) (some-injective _ _ is) (Exact.split limit first (joined m) p).0
+row-within limit (first ∷ m) p (suc i) is = row-within limit m (Exact.split limit first (joined m) p).1 i is
+
+pub transform_scalar-hadamard_rows-hadamard-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-requires-goal {𝓁}
+transform_scalar-hadamard_rows-hadamard-requires known = row-within 1020 known.args.m known.requires 0 known.element-m.is
+
+pub transform_scalar-hadamard_rows-hadamard-2-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-2-requires-goal {𝓁}
+transform_scalar-hadamard_rows-hadamard-2-requires known = row-within 1020 known.args.m known.requires 1 known.element-m-2.is
+
+pub transform_scalar-hadamard_rows-hadamard-3-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-3-requires-goal {𝓁}
+transform_scalar-hadamard_rows-hadamard-3-requires known = row-within 1020 known.args.m known.requires 2 known.element-m-3.is
+
+pub transform_scalar-hadamard_rows-hadamard-4-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-4-requires-goal {𝓁}
+transform_scalar-hadamard_rows-hadamard-4-requires known = row-within 1020 known.args.m known.requires 3 known.element-m-4.is
+
+pub transform_scalar-hadamard_rows-returns {𝓁} : transform_scalar-hadamard_rows-returns-goal {𝓁}
+transform_scalar-hadamard_rows-returns known =
+    let long = known.ranges.m-items-length in
+    (λ i. joined [ known.hadamard.ensures.value i, known.hadamard-2.ensures.value i, known.hadamard-3.ensures.value i, known.hadamard-4.ensures.value i ])
+    ∙ rows-are hadamard (long 0 _ known.element-m.is) (long 1 _ known.element-m-2.is) (long 2 _ known.element-m-3.is) (long 3 _ known.element-m-4.is)
+    ∙ ap (λ m. each_row hadamard (joined m)) (Exact.elements4 known.args.m known.ranges.m-length known.element-m.is known.element-m-2.is known.element-m-3.is known.element-m-4.is)
+
+pub transform_scalar-core_rows-core_transform-requires {𝓁} : transform_scalar-core_rows-core_transform-requires-goal {𝓁}
+transform_scalar-core_rows-core_transform-requires known = row-within 1530 known.args.m known.requires 0 known.element-m.is
+
+pub transform_scalar-core_rows-core_transform-2-requires {𝓁} : transform_scalar-core_rows-core_transform-2-requires-goal {𝓁}
+transform_scalar-core_rows-core_transform-2-requires known = row-within 1530 known.args.m known.requires 1 known.element-m-2.is
+
+pub transform_scalar-core_rows-core_transform-3-requires {𝓁} : transform_scalar-core_rows-core_transform-3-requires-goal {𝓁}
+transform_scalar-core_rows-core_transform-3-requires known = row-within 1530 known.args.m known.requires 2 known.element-m-3.is
+
+pub transform_scalar-core_rows-core_transform-4-requires {𝓁} : transform_scalar-core_rows-core_transform-4-requires-goal {𝓁}
+transform_scalar-core_rows-core_transform-4-requires known = row-within 1530 known.args.m known.requires 3 known.element-m-4.is
+
+pub transform_scalar-core_rows-returns {𝓁} : transform_scalar-core_rows-returns-goal {𝓁}
+transform_scalar-core_rows-returns known =
+    let long = known.ranges.m-items-length in
+    (λ i. joined [ known.core_transform.ensures.value i, known.core_transform-2.ensures.value i, known.core_transform-3.ensures.value i, known.core_transform-4.ensures.value i ])
+    ∙ rows-are core (long 0 _ known.element-m.is) (long 1 _ known.element-m-2.is) (long 2 _ known.element-m-3.is) (long 3 _ known.element-m-4.is)
+    ∙ ap (λ m. each_row core (joined m)) (Exact.elements4 known.args.m known.ranges.m-length known.element-m.is known.element-m-2.is known.element-m-3.is known.element-m-4.is)
+
+nothing : zip_with {A = ℕ} {B = ℕ} {C = ℤ} (λ s p. pos s -ℤ pos p) [] [] ≡ []
+unfolding zip_with
+nothing = refl
+
+mod _ (s0 s1 s2 s3 p0 p1 p2 p3 : List ℕ) where
+  residual-exact : Row s0 → Row s1 → Row s2 → Row s3 → Row p0 → Row p1 → Row p2 → Row p3
+      → let d = joined [ specs.differences s0 p0, specs.differences s1 p1, specs.differences s2 p2, specs.differences s3 p3 ] in
+        (d ≡ specs.differences (joined [ s0, s1, s2, s3 ]) (joined [ p0, p1, p2, p3 ])) × TransformWithin 255 d
+  residual-exact a b c d e f g h =
+      let D = specs.differences in
+      let last = Exact.zip-append (λ s p. pos s -ℤ pos p) s3 p3 [] [] (d.0 ∙ sym h.0) in
+      let two = Exact.zip-append (λ s p. pos s -ℤ pos p) s2 p2 (s3 ++ []) (p3 ++ []) (c.0 ∙ sym g.0) in
+      let three = Exact.zip-append (λ s p. pos s -ℤ pos p) s1 p1 (s2 ++ (s3 ++ [])) (p2 ++ (p3 ++ [])) (b.0 ∙ sym f.0) in
+      let all = Exact.zip-append (λ s p. pos s -ℤ pos p) s0 p0 (s1 ++ (s2 ++ (s3 ++ []))) (p1 ++ (p2 ++ (p3 ++ []))) (a.0 ∙ sym e.0) in
+      let none : zip_with (λ s p. pos s -ℤ pos p) [] [] ≡ [] = nothing in
+      (sym (all ∙ ap (λ x. D s0 p0 ++ x) (three ∙ ap (λ x. D s1 p1 ++ x) (two ∙ ap (λ x. D s2 p2 ++ x) (last ∙ ap (λ x. D s3 p3 ++ x) none)))),
+        Exact.joined 255 _ _ (Exact.byte-differences s0 p0 a.1 e.1).1
+          (Exact.joined 255 _ _ (Exact.byte-differences s1 p1 b.1 f.1).1
+            (Exact.joined 255 _ _ (Exact.byte-differences s2 p2 c.1 g.1).1
+              (Exact.joined 255 _ _ (Exact.byte-differences s3 p3 d.1 h.1).1 tt))))
+
+pub transform_scalar-residual-returns-clause-is {𝓁} : transform_scalar-residual-returns-clause-is-goal {𝓁}
+transform_scalar-residual-returns-clause-is known =
+    let r = known.ranges in
+    let (src-is, a, b, c, d) = rows-are-listed known.args.rows.src r.rows-src-length r.rows-src-items-length r.rows-src-items-items
+      known.element-src.is known.element-src-2.is known.element-src-3.is known.element-src-4.is in
+    let (pred-is, e, f, g, h) = rows-are-listed known.args.rows.pred r.rows-pred-length r.rows-pred-items-length r.rows-pred-items-items
+      known.element-pred.is known.element-pred-2.is known.element-pred-3.is known.element-pred-4.is in
+    let it = residual-exact _ _ _ _ _ _ _ _ a b c d e f g h in
+    let D = specs.differences in
+    let same : joined [ known.differences.result, known.differences-2.result, known.differences-3.result, known.differences-4.result ]
+        ≡ joined [ D known.element-src.value known.element-pred.value, D known.element-src-2.value known.element-pred-2.value,
+          D known.element-src-3.value known.element-pred-3.value, D known.element-src-4.value known.element-pred-4.value ] =
+      λ i. joined [ known.differences.ensures.value i, known.differences-2.ensures.value i, known.differences-3.ensures.value i, known.differences-4.ensures.value i ] in
+    same ∙ it.0 ∙ ap₂ (λ a b. specs.differences (joined a) (joined b)) src-is pred-is
+
+pub transform_scalar-residual-returns-clause-bounds {𝓁} : transform_scalar-residual-returns-clause-bounds-goal {𝓁}
+transform_scalar-residual-returns-clause-bounds known =
+    let r = known.ranges in
+    let (src-is, a, b, c, d) = rows-are-listed known.args.rows.src r.rows-src-length r.rows-src-items-length r.rows-src-items-items
+      known.element-src.is known.element-src-2.is known.element-src-3.is known.element-src-4.is in
+    let (pred-is, e, f, g, h) = rows-are-listed known.args.rows.pred r.rows-pred-length r.rows-pred-items-length r.rows-pred-items-items
+      known.element-pred.is known.element-pred-2.is known.element-pred-3.is known.element-pred-4.is in
+    let it = residual-exact _ _ _ _ _ _ _ _ a b c d e f g h in
+    let D = specs.differences in
+    let same : joined [ known.differences.result, known.differences-2.result, known.differences-3.result, known.differences-4.result ]
+        ≡ joined [ D known.element-src.value known.element-pred.value, D known.element-src-2.value known.element-pred-2.value,
+          D known.element-src-3.value known.element-pred-3.value, D known.element-src-4.value known.element-pred-4.value ] =
+      λ i. joined [ known.differences.ensures.value i, known.differences-2.ensures.value i, known.differences-3.ensures.value i, known.differences-4.ensures.value i ] in
+    subst (TransformWithin 255) (sym same) it.1
+
+-- ---- Both passes
+
+weaker : (m n : ℕ) (xs : List ℤ) → m ≤ n → TransformWithin m xs → TransformWithin n xs
+weaker m n [] _ _ = tt
+weaker m n (x ∷ xs) le (p, ps) = (omega (p, le), weaker m n xs le ps)
+
+pub transform_scalar-satd-hadamard_rows-requires {𝓁} : transform_scalar-satd-hadamard_rows-requires-goal {𝓁}
+transform_scalar-satd-hadamard_rows-requires known = weaker 255 1020 _ omega known.residual.ensures.bounds
+
+mod _ {d r t : List ℤ} (small : TransformWithin 255 d) where
+  one-pass : r ≡ each_row hadamard d → t ≡ transposed r → TransformWithin 1020 t
+  one-pass r-is t-is = subst (TransformWithin 1020) (sym (t-is ∙ ap transposed r-is))
+      (transposed-within 1020 (each_row hadamard d) (each-row-within 255 4 hadamard d omega omega omega omega small))
+
+  two-passes : {u : List ℤ} → r ≡ each_row hadamard d → t ≡ transposed r → u ≡ each_row hadamard t → TransformWithin 4080 u
+  two-passes r-is t-is u-is = subst (TransformWithin 4080) (sym u-is)
+      (each-row-within 1020 4 hadamard t omega omega omega omega (one-pass r-is t-is))
+
+  one-core : r ≡ each_row core d → t ≡ transposed r → TransformWithin 1530 t
+  one-core r-is t-is = subst (TransformWithin 1530) (sym (t-is ∙ ap transposed r-is))
+      (transposed-within 1530 (each_row core d) (each-row-within 255 6 core d omega omega omega omega small))
+
+  two-cores : {u w : List ℤ} → r ≡ each_row core d → t ≡ transposed r → u ≡ each_row core t → w ≡ transposed u → TransformWithin 9180 w
+  two-cores r-is t-is u-is w-is = subst (TransformWithin 9180) (sym (w-is ∙ ap transposed u-is))
+      (transposed-within 9180 (each_row core t) (each-row-within 1530 6 core t omega omega omega omega (one-core r-is t-is)))
+
+pub transform_scalar-satd-hadamard_rows-m-requires {𝓁} : transform_scalar-satd-hadamard_rows-m-requires-goal {𝓁}
+transform_scalar-satd-hadamard_rows-m-requires known =
+    one-pass known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value
+
+pub transform_scalar-satd-sum-requires {𝓁} : transform_scalar-satd-sum-requires-goal {𝓁}
+transform_scalar-satd-sum-requires known = row-within 4080 known.hadamard_rows-m.result
+    (two-passes known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-m.ensures.value)
+    0 known.element-m.is
+
+pub transform_scalar-satd-sum-2-requires {𝓁} : transform_scalar-satd-sum-2-requires-goal {𝓁}
+transform_scalar-satd-sum-2-requires known = row-within 4080 known.hadamard_rows-m.result
+    (two-passes known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-m.ensures.value)
+    1 known.element-m-2.is
+
+pub transform_scalar-satd-sum-3-requires {𝓁} : transform_scalar-satd-sum-3-requires-goal {𝓁}
+transform_scalar-satd-sum-3-requires known = row-within 4080 known.hadamard_rows-m.result
+    (two-passes known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-m.ensures.value)
+    2 known.element-m-3.is
+
+pub transform_scalar-satd-sum-4-requires {𝓁} : transform_scalar-satd-sum-4-requires-goal {𝓁}
+transform_scalar-satd-sum-4-requires known = row-within 4080 known.hadamard_rows-m.result
+    (two-passes known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-m.ensures.value)
+    3 known.element-m-4.is
+
+magnitudes-append : (a b : List ℤ) → magnitudes (a ++ b) ≡ magnitudes a + magnitudes b
+magnitudes-append [] b = omega
+magnitudes-append (x ∷ a) b = omega (magnitudes-append a b)
+
+four-sums : (a b c d : List ℤ) → magnitudes a + magnitudes b + magnitudes c + magnitudes d ≡ magnitudes (joined [ a, b, c, d ])
+four-sums a b c d = omega
+    (magnitudes-append a (b ++ (c ++ (d ++ []))), magnitudes-append b (c ++ (d ++ [])), magnitudes-append c (d ++ []), magnitudes-append d [])
+
+one-times : (n : ℕ) → 1 * n ≡ n
+one-times n = omega
+
+half-up : (n : ℕ) → div_ceil n 2 ≡ (n + 1) / 2
+half-up n = grind
+
+pub transform_scalar-satd-returns {𝓁} : transform_scalar-satd-returns-goal {𝓁}
+transform_scalar-satd-returns known =
+    let m = known.hadamard_rows-m.result in
+    let d = joined known.residual.result in
+    let sums = known.total.is
+      ∙ (λ i. known.sum.ensures.value.0 i + known.sum-2.ensures.value.0 i + known.sum-3.ensures.value.0 i + known.sum-4.ensures.value.0 i)
+      ∙ four-sums _ _ _ _
+      ∙ ap (λ m. magnitudes (joined m)) (Exact.elements4 m known.hadamard_rows-m.range-length known.element-m.is known.element-m-2.is known.element-m-3.is known.element-m-4.is) in
+    let whole : joined m ≡ transform hadamard (transposed d) =
+      known.hadamard_rows-m.ensures.value ∙ ap (each_row hadamard) (known.transposed.ensures.value ∙ ap transposed known.hadamard_rows.ensures.value)
+      ∙ twice-first hadamard d in
+    let total : known.total.result ≡ magnitudes (transform hadamard d) =
+      sums ∙ ap magnitudes whole ∙ turned hadamard (transposed d) ∙ ap magnitudes (rows-first hadamard d) in
+    known.div_ceil.ensures.value ∙ half-up known.total.result ∙ ap (λ n. (n + 1) / 2) total
+    ∙ ap (λ d. (magnitudes (transform hadamard d) + 1) / 2) known.residual.ensures.is
+
+pub transform_scalar-forward-core_rows-requires {𝓁} : transform_scalar-forward-core_rows-requires-goal {𝓁}
+transform_scalar-forward-core_rows-requires known = weaker 255 1530 _ omega known.residual.ensures.bounds
+
+pub transform_scalar-forward-core_rows-2-requires {𝓁} : transform_scalar-forward-core_rows-2-requires-goal {𝓁}
+transform_scalar-forward-core_rows-2-requires known =
+    one-core known.residual.ensures.bounds known.core_rows.ensures.value known.transposed.ensures.value
+
+pub transform_scalar-forward-narrowed-requires {𝓁} : transform_scalar-forward-narrowed-requires-goal {𝓁}
+transform_scalar-forward-narrowed-requires known = row-within 9180 known.transposed-w.result
+    (two-cores known.residual.ensures.bounds known.core_rows.ensures.value known.transposed.ensures.value known.core_rows-2.ensures.value known.transposed-w.ensures.value)
+    0 known.element-w.is
+
+pub transform_scalar-forward-narrowed-2-requires {𝓁} : transform_scalar-forward-narrowed-2-requires-goal {𝓁}
+transform_scalar-forward-narrowed-2-requires known = row-within 9180 known.transposed-w.result
+    (two-cores known.residual.ensures.bounds known.core_rows.ensures.value known.transposed.ensures.value known.core_rows-2.ensures.value known.transposed-w.ensures.value)
+    1 known.element-w-2.is
+
+pub transform_scalar-forward-narrowed-3-requires {𝓁} : transform_scalar-forward-narrowed-3-requires-goal {𝓁}
+transform_scalar-forward-narrowed-3-requires known = row-within 9180 known.transposed-w.result
+    (two-cores known.residual.ensures.bounds known.core_rows.ensures.value known.transposed.ensures.value known.core_rows-2.ensures.value known.transposed-w.ensures.value)
+    2 known.element-w-3.is
+
+pub transform_scalar-forward-narrowed-4-requires {𝓁} : transform_scalar-forward-narrowed-4-requires-goal {𝓁}
+transform_scalar-forward-narrowed-4-requires known = row-within 9180 known.transposed-w.result
+    (two-cores known.residual.ensures.bounds known.core_rows.ensures.value known.transposed.ensures.value known.core_rows-2.ensures.value known.transposed-w.ensures.value)
+    3 known.element-w-4.is
+
+joined-four : {a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : ℤ} {a b c d : List ℤ}
+    → [ a0, a1, a2, a3 ] ≡ a → [ b0, b1, b2, b3 ] ≡ b → [ c0, c1, c2, c3 ] ≡ c → [ d0, d1, d2, d3 ] ≡ d
+    → [ a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3 ] ≡ joined [ a, b, c, d ]
+joined-four a b c d = λ i. joined [ a i, b i, c i, d i ]
+
+pub transform_scalar-forward-returns {𝓁} : transform_scalar-forward-returns-goal {𝓁}
+transform_scalar-forward-returns known =
+    let w = known.transposed-w.result in
+    let listed = joined-four
+      (Exact.elements4 known.narrowed.result known.narrowed.range-length known.element-a.is known.element-a-2.is known.element-a-3.is known.element-a-4.is ∙ known.narrowed.ensures.value)
+      (Exact.elements4 known.narrowed-2.result known.narrowed-2.range-length known.element-b.is known.element-b-2.is known.element-b-3.is known.element-b-4.is ∙ known.narrowed-2.ensures.value)
+      (Exact.elements4 known.narrowed-3.result known.narrowed-3.range-length known.element-c.is known.element-c-2.is known.element-c-3.is known.element-c-4.is ∙ known.narrowed-3.ensures.value)
+      (Exact.elements4 known.narrowed-4.result known.narrowed-4.range-length known.element-d.is known.element-d-2.is known.element-d-3.is known.element-d-4.is ∙ known.narrowed-4.ensures.value)
+      ∙ ap joined (Exact.elements4 w known.transposed-w.range-length known.element-w.is known.element-w-2.is known.element-w-3.is known.element-w-4.is) in
+    listed ∙ known.transposed-w.ensures.value
+    ∙ ap transposed (known.core_rows-2.ensures.value ∙ ap (each_row core) (known.transposed.ensures.value ∙ ap transposed known.core_rows.ensures.value))
+    ∙ both-sides core (joined known.residual.result) ∙ ap (transform core) known.residual.ensures.is
+
+pub transform_scalar-forward-invariant_of-result {𝓁} : transform_scalar-forward-invariant_of-result-goal {𝓁}
+transform_scalar-forward-invariant_of-result known =
+    let w = known.transposed-w.result in
+    let listed = joined-four
+      (Exact.elements4 known.narrowed.result known.narrowed.range-length known.element-a.is known.element-a-2.is known.element-a-3.is known.element-a-4.is ∙ known.narrowed.ensures.value)
+      (Exact.elements4 known.narrowed-2.result known.narrowed-2.range-length known.element-b.is known.element-b-2.is known.element-b-3.is known.element-b-4.is ∙ known.narrowed-2.ensures.value)
+      (Exact.elements4 known.narrowed-3.result known.narrowed-3.range-length known.element-c.is known.element-c-2.is known.element-c-3.is known.element-c-4.is ∙ known.narrowed-3.ensures.value)
+      (Exact.elements4 known.narrowed-4.result known.narrowed-4.range-length known.element-d.is known.element-d-2.is known.element-d-3.is known.element-d-4.is ∙ known.narrowed-4.ensures.value)
+      ∙ ap joined (Exact.elements4 w known.transposed-w.range-length known.element-w.is known.element-w-2.is known.element-w-3.is known.element-w-4.is) in
+    record {
+      small = subst (TransformWithin 9180) (sym listed)
+        (two-cores known.residual.ensures.bounds known.core_rows.ensures.value known.transposed.ensures.value known.core_rows-2.ensures.value known.transposed-w.ensures.value);
+    }
+
+pub transform_scalar-quantize-cast-magnitude-2 {𝓁} : transform_scalar-quantize-cast-magnitude-2-goal {𝓁}
+transform_scalar-quantize-cast-magnitude-2 known = 
+    let shift = known.args.shift in
+    let (small, heavy, low, high) = known.requires in
+    let big : 2 ^ shift ≤ 2 ^ 23 = two-pow-le-two-pow shift 23 (omega high) in
+    let third : 1 * 2 ^ shift % 2 ^ 32 ≡ 2 ^ shift = ap (λ n. n % 2 ^ 32) (one-times (2 ^ shift)) ∙ mod-eq_of_lt {m = 2 ^ 32} (omega big) in
+    let is : (known.unsigned_abs.result * known.args.weight + 1 * 2 ^ shift % 2 ^ 32 / 3) / 2 ^ shift
+        ≡ specs.scaled known.args.weight shift (magnitude known.args.value) =
+      ap₂ (λ m n. (m * known.args.weight + n / 3) / 2 ^ shift) known.unsigned_abs.ensures.value third in
+    grind only (is, small-level known.args.weight shift (magnitude known.args.value) small.0 heavy low)

@@ -15,9 +15,6 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 }
 
 fn main() {
-	if env::var_os("CARGO_FEATURE_DPB").is_none() {
-		return;
-	}
 	let out = env::var_os("OUT_DIR").unwrap();
 	let out = Path::new(&out);
 	let generated = if Path::new("Cargo.toml.orig").exists() {
@@ -45,6 +42,7 @@ fn main() {
 		for path in [
 			"../snek.toml",
 			"../just/rattle.py",
+			"../rattle/rbsp",
 			"snek.toml",
 			"proofs",
 			"specs",
@@ -75,13 +73,14 @@ fn main() {
 	let mut modules = String::new();
 	for name in ["api", "mir", "rt", "simd"] {
 		let path = generated.join(format!("{name}.rs"));
+		let module = if name == "simd" { "simd_runtime" } else { name };
 		modules.push_str(&format!(
 			r#"
 			#[allow(dead_code, unused_imports, unused_macros, unused_unsafe, unexpected_cfgs,
 				improper_ctypes_definitions, clippy::allow_attributes, clippy::allow_attributes_without_reason,
 				reason = "mir2rs emits a common runtime and its own lint attributes")]
 			#[path = {path:?}]
-			mod {name};
+			mod {module};
 		"#
 		));
 	}

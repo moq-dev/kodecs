@@ -128,6 +128,8 @@ fn raw_budget_counts_padding_and_excludes_delimiters() {
 	let nal = [6, 0x80, 0, 0];
 	assert_eq!(Parser::new(4).parse(&nal), Ok(other(&[6, 0x80])));
 	assert_eq!(Parser::new(3).parse(&nal), Err(Error::Budget));
+	let framed = Nalu::new(&nal[..2], 4).unwrap();
+	assert_eq!(Parser::new(4).parse_unit(framed, 5), Err(Error::Budget));
 	assert_eq!(Sps::parse(&nal, 3), Err(Error::Budget));
 	assert_eq!(SpsMetadata::parse(&nal, 3), Err(Error::Budget));
 	assert_eq!(unescape(&nal, 3), Err(Error::Budget));
@@ -421,6 +423,15 @@ fn annex_b_skips_units_without_a_header() {
 	assert_eq!(parser.next(&mut remaining), Ok(None));
 }
 
+/// A forbidden emulation-prevention sequence in a slice header is rejected before its PPS id is
+/// trusted.
+#[test]
+fn damaged_slice_escape_is_rejected() {
+	use kodecs_h264::{Error, Parser};
+
+	assert_eq!(Parser::new(1 << 20).parse(&[0x65, 0, 0, 2]), Err(Error::Range));
+}
+
 /// A replacement SPS with a corrupt header between good units is reported by `Parser::next`,
 /// so a caller learns its slices may use a stale SPS, while `Nalu::next` passes over it.
 #[test]
@@ -441,11 +452,16 @@ fn annex_b_reports_a_corrupt_replacement_sps() {
 	let mut parser = Parser::new(200_000);
 	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Sps { sps: set, .. })) if set.id == 0));
 	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Pps { pps: set, .. })) if set.id == 0));
+	let stored = parser.sps(0).unwrap().clone();
 	for _ in 0..2 {
 		assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice { header, .. })) if header.pps_id == 0));
 		assert_eq!(parser.next(&mut remaining), Err(Error::Range));
 		// The damaged header names no trustworthy set, so the cached SPS stays.
-		assert!(parser.sps(0).is_some());
+		assert!(
+			parser
+				.sps(0)
+				.is_some_and(|current| std::sync::Arc::ptr_eq(current, &stored))
+		);
 	}
 	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice { .. }))));
 	assert_eq!(parser.next(&mut remaining), Ok(None));
@@ -457,6 +473,17 @@ fn annex_b_reports_a_corrupt_replacement_sps() {
 	}
 	let slice = NaluType::SliceIdr;
 	assert_eq!(types, [NaluType::Sps, NaluType::Pps, slice, slice, slice]);
+}
+
+#[test]
+fn truncated_slice_has_no_macroblock_data() {
+	use kodecs_h264::{Error, Parser};
+	let sps = [0x67, 66, 0, 40, 0xda, 0x79];
+	let pps = [0x68, 0xce, 0x38, 0x80];
+	let mut parser = Parser::new(200_000);
+	assert!(parser.parse(&sps).is_ok());
+	assert!(parser.parse(&pps).is_ok());
+	assert_eq!(parser.parse(&[0x65, 0xb8, 0x40, 0x80]), Err(Error::Eof));
 }
 
 /// The splitter agrees with a naive search for start codes on every fixture.

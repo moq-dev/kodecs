@@ -1,0 +1,91 @@
+//! What Rattle's interpreter runs on each line of `mir/cases.txt`. The tests
+//! compile this same file against the translation, so it has to mean the same
+//! in both languages.
+
+use crate::{Coefficients, Levels, Qp};
+
+#[derive(Clone, Copy)]
+struct Hash(u64);
+
+impl Hash {
+    fn add(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x100000001b3).rotate_left(5);
+    }
+
+    fn all(&mut self, values: &[i16]) {
+        for it in values.iter() {
+            self.add(it.cast_unsigned() as u64);
+        }
+    }
+
+    fn sum(&mut self, sum: Option<u32>) {
+        match sum {
+            Some(it) => self.add(it as u64),
+            None => self.add(77),
+        }
+    }
+
+    fn levels(&mut self, levels: &Levels) {
+        self.all(levels.scan());
+        self.add(levels.nonzero() as u64);
+    }
+
+    fn coefficients(&mut self, coefficients: Option<Coefficients>, qp: Qp, skip_dc: bool) {
+        match coefficients {
+            Some(it) => {
+                self.all(it.raster());
+                self.levels(&crate::quant4x4(&it, qp, skip_dc));
+                self.levels(&crate::scalar_quant4x4(&it, qp, skip_dc));
+            }
+            None => self.add(78),
+        }
+    }
+
+    fn costs(&mut self, costs: Option<[u32; 4]>) {
+        match costs {
+            Some(all) => {
+                for it in all {
+                    self.add(it as u64);
+                }
+            }
+            None => self.add(79),
+        }
+    }
+
+    fn strip(&mut self, strip: Option<[Coefficients; 4]>, qp: Qp, skip_dc: bool) {
+        match strip {
+            Some(all) => {
+                for it in all.iter() {
+                    self.all(it.raster());
+                }
+                for it in crate::quant16x4(all, qp, skip_dc).iter() {
+                    self.levels(it);
+                }
+            }
+            None => self.add(80),
+        }
+    }
+}
+
+/// The first three bytes choose the strides and the quantizer. The rest are the samples: half for each block, strip or
+/// macroblock.
+pub fn transform_cases(bytes: &[u8]) -> u64 {
+    let mut hash = Hash(bytes.len() as u64);
+    if bytes.len() < 3 {
+        return hash.0;
+    }
+    let (src_stride, pred_stride) = (bytes[0] as usize, bytes[1] as usize);
+    let samples = &bytes[3..];
+    let (src, pred) = samples.split_at(samples.len() / 2);
+    hash.sum(crate::satd4x4(src, src_stride, pred, pred_stride));
+    hash.sum(crate::scalar_satd4x4(src, src_stride, pred, pred_stride));
+    hash.costs(crate::satd16x4(src, src_stride, pred, pred_stride));
+    hash.sum(crate::satd16x16(src, src_stride, pred, pred_stride));
+    if let Ok(qp) = Qp::try_from(bytes[2] & 63) {
+        let skip_dc = bytes[2] >= 128;
+        hash.coefficients(crate::forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
+        hash.coefficients(crate::scalar_forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
+        hash.strip(crate::forward16x4(src, src_stride, pred, pred_stride), qp, skip_dc);
+    }
+    hash.0
+}

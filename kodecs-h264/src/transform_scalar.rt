@@ -1,0 +1,159 @@
+//! The kernels of kodecs-h264 at https://github.com/moq-dev/kodecs/tree/df83e17, one number at a time.
+
+use crate::transform_blocks::Rows;
+use crate::{Coefficients, Levels, Qp};
+
+type Matrix = [[i32; 4]; 4];
+
+#[inline(always)]
+fn differences(src: [u8; 4], pred: [u8; 4]) -> [i32; 4]
+    ensures { result ≡ specs.differences src pred }
+{
+    [
+        src[0] as i32 - pred[0] as i32,
+        src[1] as i32 - pred[1] as i32,
+        src[2] as i32 - pred[2] as i32,
+        src[3] as i32 - pred[3] as i32,
+    ]
+}
+
+/// The rows of the differences.
+#[inline(always)]
+fn residual(rows: Rows<4>) -> Matrix
+    ensures is { specs.joined result ≡ specs.differences (specs.joined rows.src) (specs.joined rows.pred) }
+    ensures bounds { specs.TransformWithin 255 (specs.joined result) }
+{
+    let Rows { src, pred } = rows;
+    [
+        differences(src[0], pred[0]),
+        differences(src[1], pred[1]),
+        differences(src[2], pred[2]),
+        differences(src[3], pred[3]),
+    ]
+}
+
+/// The columns, which take the place of the rows.
+#[inline(always)]
+fn transposed(m: Matrix) -> Matrix
+    ensures { specs.joined result ≡ specs.transposed (specs.joined m) }
+{
+    [
+        [m[0][0], m[1][0], m[2][0], m[3][0]],
+        [m[0][1], m[1][1], m[2][1], m[3][1]],
+        [m[0][2], m[1][2], m[2][2], m[3][2]],
+        [m[0][3], m[1][3], m[2][3], m[3][3]],
+    ]
+}
+
+#[inline(always)]
+fn hadamard(x: [i32; 4]) -> [i32; 4]
+    requires { specs.TransformWithin 1020 x }
+    ensures { result ≡ specs.times specs.hadamard x }
+{
+    let (a, b, c, d) = (x[0] + x[2], x[0] - x[2], x[1] - x[3], x[1] + x[3]);
+    [a + d, b + c, b - c, a - d]
+}
+
+/// The transform of each row.
+#[inline(always)]
+fn hadamard_rows(m: Matrix) -> Matrix
+    requires { specs.TransformWithin 1020 (specs.joined m) }
+    ensures { specs.joined result ≡ specs.each_row specs.hadamard (specs.joined m) }
+{
+    [hadamard(m[0]), hadamard(m[1]), hadamard(m[2]), hadamard(m[3])]
+}
+
+#[inline(always)]
+fn sum(x: [i32; 4]) -> u32
+    requires { specs.TransformWithin 4080 x }
+    ensures { (result ≡ specs.magnitudes x) × result ≤ 16320 }
+{
+    x[0].unsigned_abs() + x[1].unsigned_abs() + x[2].unsigned_abs() + x[3].unsigned_abs()
+}
+
+pub fn satd(rows: Rows<4>) -> u32
+    ensures { result ≡ specs.satd (specs.joined rows.src) (specs.joined rows.pred) }
+{
+    let m = hadamard_rows(transposed(hadamard_rows(residual(rows))));
+    let total = sum(m[0]) + sum(m[1]) + sum(m[2]) + sum(m[3]);
+    total.div_ceil(2)
+}
+
+#[inline(always)]
+fn core_transform(x: [i32; 4]) -> [i32; 4]
+    requires { specs.TransformWithin 1530 x }
+    ensures { result ≡ specs.times specs.core x }
+{
+    let (a, b, c, d) = (x[0] + x[3], x[1] + x[2], x[1] - x[2], x[0] - x[3]);
+    [a + b, 2 * d + c, a - b, d - 2 * c]
+}
+
+/// The transform of each row.
+#[inline(always)]
+fn core_rows(m: Matrix) -> Matrix
+    requires { specs.TransformWithin 1530 (specs.joined m) }
+    ensures { specs.joined result ≡ specs.each_row specs.core (specs.joined m) }
+{
+    [core_transform(m[0]), core_transform(m[1]), core_transform(m[2]), core_transform(m[3])]
+}
+
+/// The numbers of a transform fit.
+#[inline(always)]
+fn narrowed(w: [i32; 4]) -> [i16; 4]
+    requires { specs.TransformWithin 9180 w }
+    ensures { result ≡ w }
+{
+    [w[0] as i16, w[1] as i16, w[2] as i16, w[3] as i16]
+}
+
+pub fn forward(rows: Rows<4>) -> Coefficients
+    ensures { result.raster ≡ specs.forward (specs.joined rows.src) (specs.joined rows.pred) }
+{
+    let w = transposed(core_rows(transposed(core_rows(residual(rows)))));
+    let (a, b, c, d) = (narrowed(w[0]), narrowed(w[1]), narrowed(w[2]), narrowed(w[3]));
+    Coefficients { raster: [
+        a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3],
+    ] }
+}
+
+/// The multipliers by the remainder of a QP by 6 and a coefficient's class.
+const QUANT: [[u32; 3]; 6] = [
+    [13107, 5243, 8066],
+    [11916, 4660, 7490],
+    [10082, 4194, 6554],
+    [9362, 3647, 5825],
+    [8192, 3355, 5243],
+    [7282, 2893, 4559],
+];
+const NORM_CLASS: [u8; 16] = [0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1];
+const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+#[inline(always)]
+fn quantize(value: i16, weight: u32, shift: u32) -> i16
+    requires { specs.TransformWithin 9180 [ value ] × (weight ≤ 13107) × (15 ≤ shift) × (shift < 24) }
+    ensures { result ≡ specs.quantize weight shift value }
+{
+    let magnitude = ((value.unsigned_abs() as u32 * weight + (1u32 << shift) / 3) >> shift) as i16;
+    if value < 0 { -magnitude } else { magnitude }
+}
+
+pub fn quant(coefficients: &Coefficients, qp: Qp, skip_dc: bool) -> Levels
+    ensures scan { result.scan ≡ specs.scan coefficients.now.raster qp.value skip_dc }
+    ensures nonzero { result.nonzero ≡ specs.nonzero result.scan }
+{
+    let w = coefficients.raster;
+    let shift = 15 + (qp.value / 6) as u32;
+    let row = &QUANT[(qp.value % 6) as usize];
+    let first = skip_dc as usize;
+    let mut levels = [0i16; 16];
+    let mut count: u8 = 0;
+    let mut i = first;
+    'scan: while i < 16 {
+        let at = ZIGZAG[i] as usize;
+        let level = quantize(w[at], row[NORM_CLASS[at] as usize], shift);
+        levels[i - first] = level;
+        count += (level != 0) as u8;
+        i += 1;
+    }
+    Levels { scan: levels, nonzero: count }
+}

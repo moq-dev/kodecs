@@ -337,7 +337,7 @@ impl<H> Dpb<H> {
 			let modifications: Vec<_> = modifications
 				.iter()
 				.flatten()
-				.map(|&Modification { idc, value }| api::Modification { idc, value })
+				.map(|&Modification { idc, value }| api::DpbModification { idc, value })
 				.collect();
 			let active = usize::from(active[index]);
 			let slots = self.core.list(kind, current, active, &modifications).map_err(error)?;

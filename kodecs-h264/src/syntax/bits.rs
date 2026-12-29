@@ -2,50 +2,12 @@
 //! prevention removal (7.4.1).
 
 #[cfg(verus_keep_ghost)]
-use vstd::arithmetic::power2::{lemma_pow2_strictly_increases, lemma_pow2_unfold, lemma2_to64, pow2};
+use vstd::arithmetic::power2::pow2;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// Why a NAL unit failed to parse.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Error {
-	/// The RBSP ended before a syntax element it requires.
-	Eof,
-	/// The RBSP has no `rbsp_stop_one_bit`.
-	NoStopBit,
-	/// An Exp-Golomb code was longer than 32 bits.
-	Golomb,
-	/// A syntax element was outside the range the specification allows.
-	Range,
-	/// The raw input exceeds the byte budget.
-	Budget,
-	/// The stream needs more than its level allows (Table A-1).
-	Level,
-	/// The stream uses a feature the parser leaves out (slice groups), that
-	/// `Sps::check_decoder_scope` finds outside the decoder's, or that `Decoder` does not decode:
-	/// SP and SI slices and data partitions.
-	Unsupported,
-	/// A parameter set refers to one the parser has not seen.
-	Missing,
-	/// A slice or reference marking command names a reference picture the decoder doesn't hold,
-	/// or the stream holds more reference pictures than it declares.
-	Reference,
-	/// A picture's slices don't cover it in order: some are missing, or arrive out of order.
-	Incomplete,
-	/// A picture would be output after one that follows it in output order: the stream breaks
-	/// its declared `max_num_reorder_frames` or `max_dec_frame_buffering`, or the
-	/// `decode::Config::reorder` given for a stream that declares no depth.
-	Order,
-	/// The level of an SPS, or of the one a slice uses, is above the `decode::Config::max_level` the decoder was given.
-	MaxLevel,
-	/// An access unit doesn't open with an Annex B start code: it is empty, or its NAL units are
-	/// length-prefixed, as in MP4.
-	NoStartCode,
-	/// An access unit holds a second coded picture.
-	SecondPicture,
-}
+pub use crate::api::Error;
 
 #[cfg(not(verus_keep_ghost))]
 impl std::fmt::Display for Error {
@@ -63,7 +25,7 @@ impl std::fmt::Display for Error {
 			Self::Incomplete => "a picture's slices are missing or out of order",
 			Self::Order => "a picture would be output out of order",
 			Self::MaxLevel => "the stream's level is above the configured maximum",
-			Self::NoStartCode => "the access unit opens with no Annex B start code",
+			Self::NoStartCode => "an access unit opens with no Annex B start code",
 			Self::SecondPicture => "an access unit holds a second picture",
 		};
 		f.write_str(message)
@@ -74,14 +36,28 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Reads bits from a payload after emulation prevention has been removed.
+///
+/// The state machine is generated from the proven `rbsp` reader. The fields kept under Verus
+/// retain the existing cursor contracts for the handwritten decoder callers.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug)]
 pub struct BitReader<'a> {
+	inner: crate::api::Reader<'a>,
+	#[cfg(verus_keep_ghost)]
 	data: &'a [u8],
-	/// The next bit to read, counted from the first byte's most significant bit.
+	#[cfg(verus_keep_ghost)]
 	pos: usize,
-	/// The exclusive bit limit, set to the stop bit for RBSP syntax.
+	#[cfg(verus_keep_ghost)]
 	end: usize,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl std::fmt::Debug for BitReader<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("BitReader")
+			.field("position", &self.position())
+			.field("more_data", &self.more_data())
+			.finish()
+	}
 }
 
 #[cfg(verus_keep_ghost)]
@@ -102,426 +78,225 @@ impl<'a> BitReader<'a> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> BitReader<'a> {
 	/// Reads a length-delimited payload, including its last bit (e.g. an SEI message).
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r matches Ok(reader) ==> reader.wf(),))]
 	pub fn new(data: &'a [u8]) -> Result<Self, Error> {
-		if data.len() > usize::MAX / 8 {
-			return Err(Error::Range);
-		}
+		let inner = crate::api::Reader::new(data)?;
 		Ok(Self {
+			inner,
+			#[cfg(verus_keep_ghost)]
 			data,
+			#[cfg(verus_keep_ghost)]
 			pos: 0,
+			#[cfg(verus_keep_ghost)]
 			end: data.len() * 8,
 		})
 	}
 
 	/// Skips `count` bits. A truncated field leaves the cursor in place.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
 	pub fn skip_bits(&mut self, count: usize) -> Result<(), Error> {
-		if count > self.end - self.pos {
-			return Err(Error::Eof);
+		let count = u32::try_from(count).map_err(|_| Error::Eof)?;
+		self.inner.skip(count)?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
 		}
-		self.pos += count;
 		Ok(())
 	}
 
-	/// Reads `rbsp`, refusing one without a stop bit. Only a slice's RBSP, which
-	/// `HeaderReader` reads, may end in zero bytes.
-	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		ensures
-			r matches Ok(reader) ==> reader.wf(),
-	))]
+	/// Reads `rbsp`, refusing one without a stop bit. Only a slice's RBSP, which `HeaderReader` reads,
+	/// may end in zero bytes.
+	#[cfg(test)]
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r matches Ok(reader) ==> reader.wf(),))]
 	pub(crate) fn rbsp(rbsp: &'a [u8]) -> Result<Self, Error> {
-		if rbsp.len() > usize::MAX / 8 {
+		if rbsp.last() == Some(&0) {
 			return Err(Error::Range);
 		}
-		if rbsp.is_empty() {
-			return Err(Error::NoStopBit);
-		}
-		let last = rbsp[rbsp.len() - 1];
-		if last == 0 {
-			return Err(Error::Range);
-		}
-		let mut zeros: u8 = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(
-			invariant
-				zeros <= 7,
-			decreases 7 - zeros,
-		))]
-		while zeros < 7 && (last >> zeros) & 1 == 0 {
-			zeros += 1;
-		}
-		Ok(BitReader {
+		let inner = crate::api::Reader::before_stop(rbsp)?;
+		#[cfg(verus_keep_ghost)]
+		let end = inner.position() as usize + (inner.has_bits() as usize);
+		let reader = Self {
+			inner,
+			#[cfg(verus_keep_ghost)]
 			data: rbsp,
+			#[cfg(verus_keep_ghost)]
 			pos: 0,
-			end: (rbsp.len() - 1) * 8 + (7 - zeros as usize),
-		})
+			#[cfg(verus_keep_ghost)]
+			end: rbsp.len() * 8,
+		};
+		#[cfg(verus_keep_ghost)]
+		let reader = Self { end, ..reader };
+		Ok(reader)
 	}
 
 	/// Whether syntax remains before the trailing bits (`more_rbsp_data()`, 7.2).
-	#[cfg_attr(verus_keep_ghost, verus_spec(
-		requires
-			self.wf(),
-	))]
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
 	pub fn more_data(&self) -> bool {
-		self.pos < self.end
+		self.inner.has_bits()
 	}
 
 	/// Whether the reader sits on a byte boundary (`byte_aligned()`, 7.2).
-	#[cfg_attr(verus_keep_ghost, verus_spec(
-		requires
-			self.wf(),
-	))]
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
 	pub fn byte_aligned(&self) -> bool {
-		self.pos.is_multiple_of(8)
+		self.inner.is_aligned()
 	}
 
 	/// Number of RBSP bits consumed.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(n => requires self.wf(), ensures n <= usize::MAX - 7,))]
 	pub fn position(&self) -> usize {
-		self.pos
+		self.inner.position() as usize
 	}
 
 	/// Reads one bit.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
+		requires old(self).wf(),
 		ensures
 			final(self).wf(),
 			r is Ok ==> final(self).remaining() + 1 == old(self).remaining(),
 	))]
 	pub fn read_bit(&mut self) -> Result<bool, Error> {
-		if self.pos >= self.end {
-			return Err(Error::Eof);
+		let bit = self.inner.flag()?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
 		}
-		let byte = self.data[self.pos / 8];
-		let shift = (7 - self.pos % 8) as u8;
-		self.pos += 1;
-		Ok((byte >> shift) & 1 == 1)
+		Ok(bit)
 	}
 
-	/// Reads `u(n)`, an `n`-bit unsigned integer, most significant bit first.
+	/// Reads one bit, using the Rattle reader's native name.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
-		ensures
-			final(self).wf(),
-			r matches Ok(v) ==> (v as nat) < pow2(n as nat),
-	))]
-	pub fn read_bits(&mut self, n: u32) -> Result<u32, Error> {
-		if n > 32 {
-			return Err(Error::Range);
-		}
-		let mut v: u64 = 0;
-		let mut i: u32 = 0;
-		proof! {
-			lemma2_to64();
-		}
-		#[cfg_attr(verus_keep_ghost, verus_spec(
-			invariant
-				self.wf(),
-				i <= n <= 32,
-				(v as nat) < pow2(i as nat),
-				pow2(32) == 0x1_0000_0000,
-			decreases n - i,
-		))]
-		while i < n {
-			let bit = self.read_bit()?;
-			proof! {
-				lemma_pow2_unfold((i + 1) as nat);
-				if i + 1 < 32 {
-					lemma_pow2_strictly_increases((i + 1) as nat, 32);
-				}
-			}
-			v = v * 2 + if bit { 1 } else { 0 };
-			i += 1;
-		}
-		Ok(v as u32)
-	}
-
-	/// The next `n` bits, up to 32, as [`read_bits`](Self::read_bits) would return them, without
-	/// consuming them; bits past the stop bit read as zeros, so no code matches them.
-	#[cfg_attr(verus_keep_ghost, verus_spec(
-		requires
-			self.wf(),
-			n <= 32,
-	))]
-	#[inline(always)]
-	pub(crate) fn peek_bits(&self, n: u32) -> u32 {
-		let left = self.end - self.pos;
-		// CAVLC looks ahead 16 bits at any bit offset. Away from the end, three
-		// bytes always cover the code, even when it starts on the last bit.
-		if n == 16 && left >= 24 {
-			let at = self.pos / 8;
-			// The last byte first, whose bounds check covers the other two.
-			let last = self.data[at + 2] as u32;
-			let window = ((self.data[at] as u32) << 16) | ((self.data[at + 1] as u32) << 8) | last;
-			return (window >> (8 - self.pos % 8)) & 0xffff;
-		}
-		self.peek_each(n)
-	}
-
-	/// [`peek_bits`](Self::peek_bits) a bit at a time.
-	#[cfg_attr(verus_keep_ghost, verus_spec(
-		requires
-			self.wf(),
-			n <= 32,
-	))]
-	#[inline(never)]
-	fn peek_each(&self, n: u32) -> u32 {
-		let left = self.end - self.pos;
-		let mut v: u32 = 0;
-		let mut i: u32 = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(
-			invariant
-				self.wf(),
-				left == self.end - self.pos,
-				i <= n <= 32,
-			decreases n - i,
-		))]
-		while i < n {
-			let bit = if (i as usize) < left {
-				let at = self.pos + i as usize;
-				(self.data[at / 8] >> (7 - at % 8) as u8) & 1
-			} else {
-				0
-			};
-			v = (v << 1) | bit as u32;
-			i += 1;
-		}
-		v
-	}
-
-	/// Reads a flag, `u(1)`.
-	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
-		ensures
-			final(self).wf(),
+		requires old(self).wf(),
+		ensures final(self).wf(),
 	))]
 	pub fn flag(&mut self) -> Result<bool, Error> {
 		self.read_bit()
 	}
 
-	/// Reads `ue(v)`, an unsigned Exp-Golomb code, up to the 32-bit range (9.1).
+	/// Reads `u(n)`, an `n`-bit unsigned integer, most significant bit first.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
+		requires old(self).wf(),
+		ensures
+			final(self).wf(),
+			r matches Ok(v) ==> (v as nat) < pow2(n as nat),
+	))]
+	pub fn read_bits(&mut self, n: u32) -> Result<u32, Error> {
+		let value = self.inner.bits(n)?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
+		}
+		Ok(value)
+	}
+
+	/// The next `n` bits, up to 16, without consuming them. Bits past the stop bit read as zeros.
+	#[cfg(feature = "decode")]
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
+	#[inline(always)]
+	pub(crate) fn peek_bits(&self, n: u32) -> u32 {
+		assert!(n <= 16, "lookahead is limited to the reader's 16-bit window");
+		self.inner.peek16() >> (16 - n)
+	}
+
+	/// Reads `ue(v)`, an unsigned Exp-Golomb code, up to the 32-bit range (9.1).
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+		requires old(self).wf(),
 		ensures
 			final(self).wf(),
 			r matches Ok(v) ==> v < u32::MAX,
 	))]
 	pub fn read_ue(&mut self) -> Result<u32, Error> {
-		// A code of up to 15 bits, as nearly all are, takes one look ahead.
-		let ahead = self.peek_bits(16);
-		if ahead >= 0x100 {
-			let mut zeros: u32 = 0;
-			#[cfg_attr(verus_keep_ghost, verus_spec(
-				invariant
-					self.wf(),
-					zeros <= 7,
-				decreases 7 - zeros,
-			))]
-			while zeros < 7 && ahead >> (15 - zeros) == 0 {
-				zeros += 1;
-			}
-			let len = 2 * zeros as usize + 1;
-			if len <= self.end - self.pos {
-				proof! {
-					assert(ahead >> ((15 - 2 * zeros) as u32) != 0) by (bit_vector)
-						requires zeros <= 7, ahead >= 0x100, zeros == 7 || ahead >> ((15 - zeros) as u32) != 0;
-				}
-				self.pos += len;
-				return Ok((ahead >> (15 - 2 * zeros)) - 1);
-			}
+		let value = self.inner.code()?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
 		}
-		// `base` is 2^zeros - 1, the smallest value with that many leading zeros.
-		let mut zeros: u32 = 0;
-		let mut base: u32 = 0;
-		proof! {
-			lemma2_to64();
-		}
-		#[cfg_attr(verus_keep_ghost, verus_spec(
-			invariant
-				self.wf(),
-				zeros <= 31,
-				base as nat + 1 == pow2(zeros as nat),
-			decreases 31 - zeros,
-		))]
-		loop {
-			if self.read_bit()? {
-				break;
-			}
-			if zeros == 31 {
-				return Err(Error::Golomb);
-			}
-			proof! {
-				lemma_pow2_unfold((zeros + 1) as nat);
-				lemma2_to64();
-				lemma_pow2_strictly_increases(zeros as nat, 31);
-			}
-			base = base * 2 + 1;
-			zeros += 1;
-		}
-		let suffix = self.read_bits(zeros)?;
-		proof! {
-			lemma2_to64();
-			if zeros < 31 {
-				lemma_pow2_strictly_increases(zeros as nat, 31);
-			}
-		}
-		Ok(base + suffix)
+		Ok(value)
 	}
 
 	/// Reads `ue(v)`, refusing a value over `max`.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
+		requires old(self).wf(),
 		ensures
 			final(self).wf(),
 			r matches Ok(v) ==> v <= max,
 	))]
 	pub fn read_ue_max(&mut self, max: u32) -> Result<u32, Error> {
-		let v = self.read_ue()?;
-		if v > max {
-			return Err(Error::Range);
+		let value = self.inner.upto(max)?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
 		}
-		Ok(v)
+		Ok(value)
 	}
 
 	/// Reads `se(v)`, a signed Exp-Golomb code (9.1.1).
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
+		requires old(self).wf(),
 		ensures
 			final(self).wf(),
 			r matches Ok(v) ==> v > i32::MIN,
 	))]
 	pub fn read_se(&mut self) -> Result<i32, Error> {
-		let k = self.read_ue()?;
-		// 1, 2, 3, 4, ... map to 1, -1, 2, -2, ...
-		let magnitude = (k / 2 + k % 2) as i32;
-		Ok(if k % 2 == 1 { magnitude } else { -magnitude })
+		let value = self.inner.signed_code()?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
+		}
+		Ok(value)
 	}
 
 	/// Reads `se(v)`, refusing a value outside `min..=max`.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-		requires
-			old(self).wf(),
+		requires old(self).wf(),
 		ensures
 			final(self).wf(),
 			r matches Ok(v) ==> min <= v <= max,
 	))]
 	pub fn read_se_bounded(&mut self, min: i32, max: i32) -> Result<i32, Error> {
-		let v = self.read_se()?;
-		if v < min || v > max {
-			return Err(Error::Range);
+		let value = self.inner.signed(min, max)?;
+		#[cfg(verus_keep_ghost)]
+		{
+			self.pos = self.inner.position() as usize;
 		}
-		Ok(v)
+		Ok(value)
 	}
 }
 
-/// Removes emulation prevention bytes (7.4.1), turning a NAL unit's payload into its RBSP, and
-/// refuses the byte sequences 7.4.1 forbids: 0x000000 to 0x000002, and 0x000003 followed by a
-/// byte over 3.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-	ensures
-		r matches Ok(v) ==> v.len() <= ebsp.len() <= max_bytes,
-))]
+/// Removes emulation prevention bytes as [`unescape`] does, stopping at the first damaged sequence.
+pub fn unescape_prefix(ebsp: &[u8]) -> (Vec<u8>, Result<(), Error>) {
+	let (out, whole) = crate::api::unescape_prefix(ebsp);
+	(out, whole.then_some(()).ok_or(Error::Range))
+}
+
+/// Removes emulation prevention bytes (7.4.1).
 pub fn unescape(ebsp: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
 	if ebsp.len() > max_bytes {
 		return Err(Error::Budget);
 	}
-	let (out, status) = unescape_prefix(ebsp);
-	status?;
-	Ok(out)
-}
-
-/// Removes emulation prevention bytes as [`unescape`] does, but stops at the first sequence
-/// 7.4.1 forbids, returning the RBSP before it with the error, so a reader can use syntax that
-/// precedes the damage.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.0.len() <= ebsp.len(),))]
-pub fn unescape_prefix(ebsp: &[u8]) -> (Vec<u8>, Result<(), Error>) {
-	let mut out: Vec<u8> = Vec::with_capacity(ebsp.len());
-	// Zero bytes just written, saturating at two.
-	let mut zeros: u8 = 0;
-	let mut i: usize = 0;
-	#[cfg_attr(verus_keep_ghost, verus_spec(
-		invariant
-			i <= ebsp.len(),
-			out.len() <= i,
-			zeros <= 2,
-		decreases ebsp.len() - i,
-	))]
-	while i < ebsp.len() {
-		let byte = ebsp[i];
-		if zeros == 2 && byte < 3 {
-			return (out, Err(Error::Range));
-		}
-		if zeros == 2 && byte == 3 {
-			if i + 1 < ebsp.len() && ebsp[i + 1] > 3 {
-				return (out, Err(Error::Range));
-			}
-			zeros = 0;
-		} else {
-			out.push(byte);
-			zeros = if byte == 0 {
-				if zeros < 2 { zeros + 1 } else { 2 }
-			} else {
-				0
-			};
-		}
-		i += 1;
-	}
-	(out, Ok(()))
+	crate::api::unescape(ebsp, max_bytes)
 }
 
 /// Appends an RBSP to `out` with emulation prevention (7.4.1).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
-	ensures old(out).len() <= final(out).len() <= old(out).len() + 2 * rbsp.len(),
-))]
 pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
-	out.reserve(rbsp.len());
-	// The first byte not yet copied, which is after the last byte inserted.
-	let mut from: usize = 0;
-	let mut i: usize = 0;
-	#[cfg_attr(verus_keep_ghost, verus_spec(
-		invariant
-			from <= i,
-			from <= rbsp.len(),
-			old(out).len() + from <= out.len() <= old(out).len() + 2 * from,
-		decreases rbsp.len() + 2 - i,
-	))]
-	while i < rbsp.len() {
-		i = next_zero(rbsp, i);
-		if rbsp.len() - i < 2 {
-			break;
-		}
-		if rbsp[i + 1] != 0 {
-			i += 2;
-		} else if rbsp.len() - i > 2 && rbsp[i + 2] > 3 {
-			i += 3;
-		} else {
-			// A final cabac_zero_word must also survive Annex B trailing-zero removal (7.4.1).
-			i += 2;
-			out.extend_from_slice(&rbsp[from..i]);
-			out.push(3);
-			from = i;
-		}
-	}
-	out.extend_from_slice(&rbsp[from..]);
+	crate::api::escape(rbsp, out);
 }
 
-/// The first zero byte at or after `from`, or the length where there is none.
-// Trusted: safe slice iterators, opaque to Verus, which stay in `bytes`.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(at =>
-	requires from <= bytes.len(),
-	ensures from <= at <= bytes.len(),
-))]
+/// The first zero byte at or after `from`.
+#[cfg(feature = "decode")]
 pub(crate) fn next_zero(bytes: &[u8], from: usize) -> usize {
 	let rest = &bytes[from..];
 	let words = rest.as_chunks::<16>().0.iter();

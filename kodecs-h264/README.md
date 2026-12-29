@@ -1,11 +1,13 @@
 # kodecs-h264
 
-Clean-room H.264 in Rust and Rattle under MIT or Apache-2.0. Decode progressive 8-bit
-4:2:0 through High profile, encode Constrained Baseline or Main I and P pictures,
+Clean-room H.264 in Rust and Rattle under MIT or Apache-2.0, with the included
+`rbsp` implementation under BSD-3-Clause. Decode progressive 8-bit 4:2:0
+through High profile, encode Constrained Baseline or Main I and P pictures,
 or parse and write bitstreams without enabling either codec. The decoder
 matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
-bit for bit. Rattle proves the decoded picture buffer, CABAC arithmetic and
-motion compensation. Verus checks parser bounds.
+bit for bit. Rattle proves the `rbsp` reader used by the syntax parser, decoded picture buffer, CABAC arithmetic,
+motion compensation, and residual transform kernels. Verus checks the remaining Rust
+parser surface and reference plane layout.
 
 ## Quick start
 
@@ -142,12 +144,13 @@ slice groups with an `Error`. When an SPS understates `level_idc`,
 `Sps::effective_level` promotes it to the smallest Table A-1 level that fits
 the picture and its declared DPB (up to level 6.2), and `Decoder` enforces
 `Config::max_level` against that effective level.
-Verus proves the parsers stay within the bounds the largest level sets, and
-that the decoder's CAVLC macroblock parsers and picture sizing do too. It also
-checks reference plane padding.
+Rattle proves the `rbsp` reader's read bounds. Verus checks the Rust `BitReader`
+wrapper while assuming that reader contract, the decoder's CAVLC macroblock parsers,
+picture sizing, and reference plane padding.
 
-Rattle proves termination and safety of the 64-bit MIR for the CABAC arithmetic
-decoder and the scalar and vector motion compensation kernels. Its contracts
+Rattle proves termination and safety of the 64-bit MIR for the syntax parser,
+CABAC arithmetic decoder, scalar and vector motion compensation kernels,
+and forward, quantization, and inverse residual transform kernels. Its contracts
 cover CABAC register bounds and decision transitions, luma quarter samples,
 chroma eighth samples, bi-predictive weighting, rounding, and leaving the
 destination unchanged on rejected blocks, including both planes for paired
@@ -201,8 +204,8 @@ The published crate includes the generated Rust and builds offline with Cargo
 alone. For a Git checkout use the workspace Nix shell and run
 `just rattle-check` before building.
 
-The translation supports little-endian 64-bit targets, wasm32, and 32-bit Arm,
-so `dpb` and the codecs build only there. The syntax builds anywhere.
+All feature sets use the generated runtime, including syntax-only builds.
+It supports little-endian 64-bit targets, wasm32, and 32-bit Arm.
 [Migration notes](MIGRATE.md) cover each breaking release.
 
-Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), together with [BSD-3-Clause](LICENSE-rbsp) for the included `rbsp` implementation.

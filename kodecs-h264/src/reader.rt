@@ -1,0 +1,63 @@
+//! The compatibility surface for the proven RBSP bit reader.
+
+use rbsp::bits::BitReader as RbspReader;
+
+use crate::error::Error;
+
+/// A bounded reader that keeps the native syntax API's method names while using `rbsp`'s proven
+/// state machine.
+#[derive(Clone, Copy, Drop)]
+pub struct Reader<'a> {
+    inner: RbspReader<'a>,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads every bit in `data`.
+    pub fn new(data: &'a [u8]) -> Result<Reader<'a>, Error> {
+        Ok(Reader { inner: RbspReader::new(data)? })
+    }
+
+    /// Reads the syntax before the final stop bit.
+    pub fn before_stop(data: &'a [u8]) -> Result<Reader<'a>, Error> {
+        Ok(Reader { inner: RbspReader::before_stop(data)? })
+    }
+
+    /// Reads one bit.
+    pub fn flag(&mut self) -> Result<bool, Error> { Ok(self.inner.flag()?) }
+
+    /// Peeks at the next 16 bits without consuming them.
+    pub fn peek16(&self) -> u32 { self.inner.peek16() }
+
+    /// Reads up to 32 bits.
+    pub fn bits(&mut self, count: u32) -> Result<u32, Error> {
+        if count > 32 { return Err(Error::Range) }
+        Ok(self.inner.bits(count)?)
+    }
+
+    /// Reads an unsigned Exp-Golomb code.
+    pub fn code(&mut self) -> Result<u32, Error> { Ok(self.inner.code()?) }
+
+    /// Reads an unsigned Exp-Golomb code no greater than `max`.
+    pub fn upto(&mut self, max: u32) -> Result<u32, Error> { Ok(self.inner.upto(max)?) }
+
+    /// The number of bits consumed.
+    pub fn position(&self) -> u32 { self.inner.position() }
+
+    /// Whether another bit can be read.
+    pub fn has_bits(&self) -> bool { self.inner.has_bits() }
+
+    /// Whether the reader is byte aligned.
+    pub fn is_aligned(&self) -> bool { self.inner.is_aligned() }
+
+    /// Skips `count` bits.
+    pub fn skip(&mut self, count: u32) -> Result<(), Error> { Ok(self.inner.skip(count)?) }
+
+    /// Reads a signed Exp-Golomb code.
+    pub fn signed_code(&mut self) -> Result<i32, Error> { Ok(self.inner.signed_code()?) }
+
+    /// Reads a signed Exp-Golomb code in `min..=max`.
+    pub fn signed(&mut self, min: i32, max: i32) -> Result<i32, Error> {
+        Ok(self.inner.signed(min, max)?)
+    }
+
+}

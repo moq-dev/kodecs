@@ -72,10 +72,6 @@ its `--no-default-features` Rattle wiring and graduated `Sps`/`Pps`/`SliceHeader
 - linux - run Rattle proofs, syntax/encoder tests, `wasm32` checks, and
   `just ci` here.
 
-## Required
-
-- [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - removes the `dpb` feature gate on Rattle modules for `--no-default-features` syntax builds and graduates the Rattle `Sps`, `Pps`, and `SliceHeader` types
-
 ## Related
 
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md) - parallel Wave 2 sibling; shares CAVLC tables in `decode/tables.rs`

@@ -5,7 +5,7 @@ from RattleGenerated.Prelude use
     ◌<◌, ◌<ℤ◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from Rattle.kodecs_h264.types use
     dpb-Core as Core, dpb-Current as Current, dpb-Entry as Entry, dpb-Frame as Frame, dpb-Kind as Kind,
-    dpb-Modification as Modification, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, P, Before, Short, Slot, Unused, After
+    dpb-DpbModification as DpbModification, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, P, Before, Short, Slot, Unused, After
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ
 from std.List use List, [], ◌++◌, ◌∷◌
 
@@ -159,8 +159,8 @@ Bumps old was true new out =
       × (length new.frames ≤ length old.frames)
 
 -- Every slot and LongTermFrameIdx that the first list has, the second has too.
-abbrev pub Within : List Frame → List Frame → Type 0
-Within new old =
+abbrev pub DpbWithin : List Frame → List Frame → Type 0
+DpbWithin new old =
     (length new ≤ length old)
       × ((slot : ℕ) → holds slot old ≡ false → holds slot new ≡ false)
       × ((index : ℕ) → find_long index old ≡ None → find_long index new ≡ None)
@@ -242,7 +242,7 @@ abbrev pub moved : ℕ → ℕ → List ℕ → List ℕ
 moved index slot list = take index list ++ slot ∷ without slot (drop index list)
 
 -- One command moves by abs_diff_pic_num_minus1 + 1, modulo MaxPicNum.
-abbrev pub Steps : ℤ → Modification → ℕ → ℤ → Type 0
+abbrev pub Steps : ℤ → DpbModification → ℕ → ℤ → Type 0
 Steps from it max_frame_num next =
     (pos 0 ≤ℤ next) × (next <ℤ pos max_frame_num)
       × ((next ≡ from +ℤ cond (eqb it.idc 0) (pos 0 -ℤ pos (it.value + 1)) (pos (it.value + 1)))

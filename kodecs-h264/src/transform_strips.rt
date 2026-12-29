@@ -1,0 +1,197 @@
+//! The kernels on a strip, which is four blocks side by side. A vector holds a row of all four.
+
+use crate::transform_blocks::Rows;
+use crate::{transform_vectors as vectors, Coefficients, Levels, Qp};
+use std::simd::{num::*, prelude::*};
+
+ghost { from std.List use map, zip_with };
+
+/// Four rows.
+type Strip = (i16x16, i16x16, i16x16, i16x16);
+
+#[inline(always)]
+fn difference(src: [u8; 16], pred: [u8; 16]) -> i16x16
+    ensures { result ≡ specs.differences src pred }
+{
+    u8x16::from_array(src).cast::<i16>() - u8x16::from_array(pred).cast::<i16>()
+}
+
+#[inline(always)]
+fn differences(rows: Rows<16>) -> Strip
+    ensures counts { (length result.0 ≡ 16) × (length result.1 ≡ 16) × (length result.2 ≡ 16) × (length result.3 ≡ 16) }
+    ensures is {
+        specs.split (pos 0) result.0 result.1 result.2 result.3
+        ≡ zip_with specs.differences (specs.split_rows rows.src) (specs.split_rows rows.pred)
+    }
+    ensures bounds { specs.Each (specs.TransformWithin 255) (specs.split (pos 0) result.0 result.1 result.2 result.3) }
+{
+    let Rows { src, pred } = rows;
+    (
+        difference(src[0], pred[0]),
+        difference(src[1], pred[1]),
+        difference(src[2], pred[2]),
+        difference(src[3], pred[3]),
+    )
+}
+
+/// The Hadamard transform of each column, with its last two rows swapped.
+#[inline(always)]
+fn hadamard(rows: Strip) -> Strip
+    requires counts { (length rows.0 ≡ 16) × (length rows.1 ≡ 16) × (length rows.2 ≡ 16) × (length rows.3 ≡ 16) }
+    requires small { specs.Each (specs.TransformWithin 255) (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3) }
+    ensures counts { (length result.0 ≡ 16) × (length result.1 ≡ 16) × (length result.2 ≡ 16) × (length result.3 ≡ 16) }
+    ensures is { specs.split (pos 0) result.0 result.1 result.2 result.3 ≡ map (specs.product specs.hadamard_by_halves) (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3) }
+{
+    let (a, b) = (rows.0 + rows.2, rows.1 + rows.3);
+    let (c, d) = (rows.0 - rows.2, rows.1 - rows.3);
+    (a + b, c + d, a - b, c - d)
+}
+
+/// The core transform of each column.
+#[inline(always)]
+fn core_transform(rows: Strip) -> Strip
+    requires counts { (length rows.0 ≡ 16) × (length rows.1 ≡ 16) × (length rows.2 ≡ 16) × (length rows.3 ≡ 16) }
+    // The most that the second of two gets.
+    requires small { specs.Each (specs.TransformWithin 1530) (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3) }
+    ensures counts { (length result.0 ≡ 16) × (length result.1 ≡ 16) × (length result.2 ≡ 16) × (length result.3 ≡ 16) }
+    ensures is { specs.split (pos 0) result.0 result.1 result.2 result.3 ≡ map (specs.product specs.core) (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3) }
+{
+    let (a, b) = (rows.0 + rows.3, rows.1 + rows.2);
+    let (c, d) = (rows.0 - rows.3, rows.1 - rows.2);
+    (a + b, c + c + d, a - b, c - (d + d))
+}
+
+/// Each block transposed: the first two rows of the first and the third, the last two of these, and the same of the
+/// second and the fourth.
+#[inline(always)]
+fn turned(rows: Strip) -> Strip
+    requires { (length rows.0 ≡ 16) × (length rows.1 ≡ 16) × (length rows.2 ≡ 16) × (length rows.3 ≡ 16) }
+    ensures counts { (length result.0 ≡ 16) × (length result.1 ≡ 16) × (length result.2 ≡ 16) × (length result.3 ≡ 16) }
+    ensures is {
+        [ result.0, result.1, result.2, result.3 ]
+        ≡ specs.halves_of (map specs.transposed (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3))
+    }
+{
+    let first = rows.0.shuffle(rows.1, [0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27]);
+    let second = rows.0.shuffle(rows.1, [4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31]);
+    let third = rows.2.shuffle(rows.3, [0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27]);
+    let fourth = rows.2.shuffle(rows.3, [4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31]);
+    let a = first.shuffle(third, [0, 1, 16, 17, 2, 3, 18, 19, 8, 9, 24, 25, 10, 11, 26, 27]);
+    let b = first.shuffle(third, [4, 5, 20, 21, 6, 7, 22, 23, 12, 13, 28, 29, 14, 15, 30, 31]);
+    let c = second.shuffle(fourth, [0, 1, 16, 17, 2, 3, 18, 19, 8, 9, 24, 25, 10, 11, 26, 27]);
+    let d = second.shuffle(fourth, [4, 5, 20, 21, 6, 7, 22, 23, 12, 13, 28, 29, 14, 15, 30, 31]);
+    (a, b, c, d)
+}
+
+/// Each block transposed, in the same place.
+#[inline(always)]
+fn transposed(rows: Strip) -> Strip
+    requires { (length rows.0 ≡ 16) × (length rows.1 ≡ 16) × (length rows.2 ≡ 16) × (length rows.3 ≡ 16) }
+    ensures counts { (length result.0 ≡ 16) × (length result.1 ≡ 16) × (length result.2 ≡ 16) × (length result.3 ≡ 16) }
+    ensures is { specs.split (pos 0) result.0 result.1 result.2 result.3 ≡ map specs.transposed (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3) }
+{
+    let (a, b, c, d) = turned(rows);
+    (
+        a.shuffle(c, [0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11, 24, 25, 26, 27]),
+        a.shuffle(c, [4, 5, 6, 7, 20, 21, 22, 23, 12, 13, 14, 15, 28, 29, 30, 31]),
+        b.shuffle(d, [0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11, 24, 25, 26, 27]),
+        b.shuffle(d, [4, 5, 6, 7, 20, 21, 22, 23, 12, 13, 14, 15, 28, 29, 30, 31]),
+    )
+}
+
+/// Each block transposed, one in each vector.
+#[inline(always)]
+fn gathered(rows: Strip) -> Strip
+    requires { (length rows.0 ≡ 16) × (length rows.1 ≡ 16) × (length rows.2 ≡ 16) × (length rows.3 ≡ 16) }
+    ensures { [ result.0, result.1, result.2, result.3 ] ≡ map specs.transposed (specs.split (pos 0) rows.0 rows.1 rows.2 rows.3) }
+{
+    let (a, b, c, d) = turned(rows);
+    (
+        a.shuffle(b, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]),
+        c.shuffle(d, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]),
+        a.shuffle(b, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]),
+        c.shuffle(d, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]),
+    )
+}
+
+/// Numbers whose sum over a block's four lanes is its SATD.
+#[inline(always)]
+pub fn halves(rows: Rows<16>) -> i16x16
+    ensures counts { length result ≡ 16 }
+    ensures is { specs.sums result ≡ map pos (zip_with specs.satd (specs.split_rows rows.src) (specs.split_rows rows.pred)) }
+    ensures bounds { specs.TransformWithin 4080 result }
+{
+    let columns = transposed(hadamard(differences(rows)));
+    // Then half of the transform of each row.
+    let (a, b) = (columns.0 + columns.2, columns.1 + columns.3);
+    let (c, d) = (columns.0 - columns.2, columns.1 - columns.3);
+    // The other half would add and subtract these, and |a + b| + |a - b| is twice the larger of |a| and |b|.
+    a.abs().simd_max(b.abs()) + c.abs().simd_max(d.abs())
+}
+
+#[inline(always)]
+pub fn satd(rows: Rows<16>) -> [u32; 4]
+    ensures { result ≡ zip_with specs.satd (specs.split_rows rows.src) (specs.split_rows rows.pred) }
+{
+    let all = halves(rows);
+    let pairs = all + all.swizzle([1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+    let sums = (pairs + pairs.swizzle([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])).to_array();
+    [sums[0] as u32, sums[4] as u32, sums[8] as u32, sums[12] as u32]
+}
+
+/// The sum of all lanes of the `halves` of four strips. It adds the strips first, which no lane is too small for.
+#[inline(always)]
+pub fn sum(strips: Strip) -> i32
+    requires counts { (length strips.0 ≡ 16) × (length strips.1 ≡ 16) × (length strips.2 ≡ 16) × (length strips.3 ≡ 16) }
+    requires small {
+        specs.TransformWithin 4080 strips.0 × specs.TransformWithin 4080 strips.1 × specs.TransformWithin 4080 strips.2 × specs.TransformWithin 4080 strips.3
+    }
+    ensures { result ≡ (specs.sum strips.0 +ℤ specs.sum strips.1) +ℤ (specs.sum strips.2 +ℤ specs.sum strips.3) }
+{
+    ((strips.0 + strips.1) + (strips.2 + strips.3)).cast::<i32>().reduce_sum()
+}
+
+#[inline(always)]
+pub fn forward(rows: Rows<16>) -> [Coefficients; 4]
+    ensures {
+        map (λ it. it.raster) result ≡ zip_with specs.forward (specs.split_rows rows.src) (specs.split_rows rows.pred)
+    }
+{
+    let columns = core_transform(differences(rows));
+    let (a, b, c, d) = gathered(core_transform(transposed(columns)));
+    [
+        Coefficients { raster: a.to_array() },
+        Coefficients { raster: b.to_array() },
+        Coefficients { raster: c.to_array() },
+        Coefficients { raster: d.to_array() },
+    ]
+}
+
+#[inline(always)]
+pub fn quant(coefficients: [Coefficients; 4], qp: Qp, skip_dc: bool) -> [Levels; 4]
+    ensures scan { map (λ it. it.scan) result ≡ map (λ it. specs.scan it.raster qp.value skip_dc) coefficients }
+    ensures nonzero { map (λ it. it.nonzero) result ≡ map (λ it. specs.nonzero it.scan) result }
+{
+    [
+        vectors::quant(&coefficients[0], qp, skip_dc),
+        vectors::quant(&coefficients[1], qp, skip_dc),
+        vectors::quant(&coefficients[2], qp, skip_dc),
+        vectors::quant(&coefficients[3], qp, skip_dc),
+    ]
+}
+
+pub fn quant_round(coefficients: [Coefficients; 4], qp: Qp, skip_dc: bool, rounding: u32) -> [Levels; 4]
+    requires { rounding > 0 }
+    ensures scan {
+        map (λ it. it.scan) result
+            ≡ map (λ it. specs.scan_round it.raster qp.value skip_dc ((2 ^ (15 + qp.value / 6)) / rounding)) coefficients
+    }
+    ensures nonzero { map (λ it. it.nonzero) result ≡ map (λ it. specs.nonzero it.scan) result }
+{
+    [
+        vectors::quant_round(&coefficients[0], qp, skip_dc, rounding),
+        vectors::quant_round(&coefficients[1], qp, skip_dc, rounding),
+        vectors::quant_round(&coefficients[2], qp, skip_dc, rounding),
+        vectors::quant_round(&coefficients[3], qp, skip_dc, rounding),
+    ]
+}

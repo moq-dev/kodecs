@@ -12,6 +12,15 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
 
+pub mod Syntax
+pub from Syntax use DepthWithin, LimitsWithin, OrderWithin, CropWithin, SpsWithin, PpsWithin, HeaderWithin, SliceWithin, VuiWithin,
+    Within as SyntaxWithin, HrdWithin, UnitWithin, SyntaxFits, SyntaxFitsFormat, Adaptive, Cycle, Lsb, Pps, Slice, Sps
+pub mod Transform
+pub from Transform use Within as TransformWithin, joined, rows, has_rows, block, has_block, blocks, has_strip, macroblock, has_macroblock, total,
+    differences, widened, Of_blocks, Of_strips, quad, split, split_rows, sums, sum, Each, AtMost, satd, forward, scan, nonzero,
+    product, halves_of, each_row, times, transposed, quantize, quantize_round, quantized, quantized_round, magnitudes, hadamard,
+    hadamard_by_halves, core, entry, matrix, transform, weights, class, zigzag, weight, scaled, scaled_round, level, level_round, scan_round
+
 -- The six rows and columns of taps for this many samples side by side.
 abbrev pub Inside : (width : ℕ) (src : List ℕ) (at stride : ℕ) → Type 0
 Inside width src at stride = at + 5 * stride + width + 5 ≤ length src

@@ -854,15 +854,7 @@ impl Decoder {
 			if !complete && !fresh {
 				return Ok(());
 			}
-			let parsed = (|| {
-				let pps = self
-					.parser
-					.pps(SliceHeader::pps_id(&slice.rbsp)?)
-					.ok_or(Error::Missing)?;
-				let sps = self.parser.sps(pps.sps_id).ok_or(Error::Missing)?;
-				let header = SliceHeader::parse(&slice.rbsp, slice.nal, sps, pps)?;
-				Ok((header, Arc::clone(sps), Arc::clone(pps)))
-			})();
+			let parsed = self.parser.parse_slice(&slice.rbsp, slice.nal);
 			let (header, sps, pps) = match parsed {
 				// The header runs past the bytes so far.
 				Err(Error::Eof | Error::NoStopBit) if !complete => return Ok(()),
@@ -1429,7 +1421,7 @@ mod test;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::syntax::SpsBuilder;
+	use crate::syntax::{PpsBuilder, SpsBuilder};
 
 	fn sps_nal(level: Level) -> Vec<u8> {
 		let sps = SpsBuilder::new(Profile::High, level)
@@ -1438,6 +1430,13 @@ mod tests {
 			.unwrap();
 		let mut annex_b = Vec::new();
 		sps.write(3, &mut annex_b).unwrap();
+		annex_b[4..].to_vec()
+	}
+
+	fn pps_nal(sps: &Sps) -> Vec<u8> {
+		let pps = PpsBuilder::new(sps).build().unwrap();
+		let mut annex_b = Vec::new();
+		pps.write(3, &mut annex_b).unwrap();
 		annex_b[4..].to_vec()
 	}
 
@@ -1559,6 +1558,35 @@ mod tests {
 			decoder.unit(0).finish_with(nal),
 			Err(decode::Error::Unsupported(Error::MaxLevel))
 		);
+	}
+
+	#[test]
+	fn a_truncated_slice_has_the_same_result_when_pushed_or_finished() {
+		let sps = SpsBuilder::new(Profile::High, Level::L3)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		let sps_nal = {
+			let mut annex_b = Vec::new();
+			sps.write(3, &mut annex_b).unwrap();
+			annex_b[4..].to_vec()
+		};
+		let pps_nal = pps_nal(&sps);
+		let slice = [0x65, 0xb8, 0x40, 0x80];
+
+		let setup = |decoder: &mut Decoder| {
+			decoder.unit(0).finish_with(&sps_nal).unwrap();
+			decoder.unit(0).finish_with(&pps_nal).unwrap();
+		};
+		let mut whole = Decoder::new();
+		setup(&mut whole);
+		let expected = whole.unit(1).finish_with(&slice);
+
+		let mut split = Decoder::new();
+		setup(&mut split);
+		let mut unit = split.unit(1);
+		unit.push(&slice).unwrap();
+		assert_eq!(unit.finish(), expected);
 	}
 
 	/// A stream that says it never reorders, by `max_num_reorder_frames` (Main CABAC) or picture

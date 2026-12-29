@@ -1,0 +1,46 @@
+//! What the kernels take and give.
+
+use core::slice::copy_chunk_at;
+
+/// Four rows of two pictures.
+#[derive(Clone, Copy)]
+pub struct Rows<const W: usize> {
+    pub src: [[u8; W]; 4],
+    pub pred: [[u8; W]; 4],
+}
+
+/// `None` if a slice ends before its last row does.
+#[inline(always)]
+pub fn rows<const W: usize>(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<Rows<W>>
+    ensures {
+        elim result [
+            Some it ↦ (specs.has_rows W src.now src_stride ≡ true) × (specs.has_rows W pred.now pred_stride ≡ true)
+                × (it.src ≡ specs.rows W src.now src_stride)
+                × (it.pred ≡ specs.rows W pred.now pred_stride)
+            | None ↦ specs.has_rows W src.now src_stride && specs.has_rows W pred.now pred_stride ≡ false
+        ]
+    }
+{
+    Some(Rows { src: of_one(src, src_stride)?, pred: of_one(pred, pred_stride)? })
+}
+
+#[inline(always)]
+fn of_one<const W: usize>(samples: &[u8], stride: usize) -> Option<[[u8; W]; 4]>
+    ensures {
+        elim result [
+            Some rows ↦ (specs.has_rows W samples.now stride ≡ true)
+                × (rows ≡ specs.rows W samples.now stride)
+            | None ↦ specs.has_rows W samples.now stride ≡ false
+        ]
+    }
+{
+    if samples.len() < W || stride > (samples.len() - W) / 3 {
+        return None;
+    }
+    Some([
+        copy_chunk_at(samples, 0),
+        copy_chunk_at(samples, stride),
+        copy_chunk_at(samples, 2 * stride),
+        copy_chunk_at(samples, 3 * stride),
+    ])
+}

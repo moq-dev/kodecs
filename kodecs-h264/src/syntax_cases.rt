@@ -1,0 +1,67 @@
+//! What Rattle's interpreter runs, for tests to compare with the translation. The tests against `kodecs-h264` compare every field
+//! in Rust instead.
+
+use std::hash::{Hash, Hasher};
+
+use crate::nal::{Nalu, NaluType};
+use crate::parser::{Parser, Unit};
+use crate::sps::{Sps, SpsMetadata};
+
+/// The most bytes of a unit.
+const MAX_BYTES: usize = 0x100_0000;
+
+/// FNV-1a.
+#[derive(Clone, Copy, Drop)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+}
+
+/// A hash of all that an Annex B stream says.
+pub fn stream_cases(bytes: &[u8]) -> u64 {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut parser = Parser::new(MAX_BYTES);
+    let mut stream = bytes;
+    'units: loop {
+        let before = stream;
+        let (unit, rest) = parser.next(stream);
+        unit.hash(&mut hash);
+        rest.len().hash(&mut hash);
+        parser.max_nal_bytes().hash(&mut hash);
+        match unit {
+            Ok(None) => break,
+            Ok(Some(Unit::Sps { sps, .. })) => {
+                sps.check_decoder_scope().hash(&mut hash);
+                parser.sps(sps.id).hash(&mut hash);
+            }
+            Ok(Some(Unit::Pps { pps, .. })) => parser.pps(pps.id).hash(&mut hash),
+            _ => {}
+        }
+        if let Ok(Some((nal, _))) = Nalu::next(before, MAX_BYTES) {
+            nal.header.type_.value().hash(&mut hash);
+            if nal.header.type_ == NaluType::Sps {
+                // With its header, which has the same bits but for those of `nal_ref_idc`.
+                let mut unit = Vec::new();
+                unit.push(0x67);
+                unit.extend_from_slice(nal.payload);
+                Sps::parse(&unit, MAX_BYTES).hash(&mut hash);
+                SpsMetadata::parse(&unit, MAX_BYTES).hash(&mut hash);
+            }
+        }
+        // Only a unit over the budget takes nothing, and it empties the stream.
+        if rest.len() >= stream.len() {
+            break;
+        }
+        stream = rest;
+    }
+    hash.finish()
+}

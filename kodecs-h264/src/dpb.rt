@@ -91,7 +91,7 @@ pub struct Current {
 
 /// One command of `ref_pic_list_modification()` (7.3.3.1).
 #[derive(Clone, Copy, Drop)]
-pub struct Modification {
+pub struct DpbModification {
     /// 0, 1 or 2.
     pub idc: u8,
     pub value: u32,
@@ -398,7 +398,7 @@ fn moved(list: &Vec<u8>, index: usize, slot: u8) -> Vec<u8>
 }
 
 /// `picNumLXNoWrap` after a command (8-34, 8-35), from the one before.
-fn stepped(from: i64, modification: Modification, max_frame_num: u32) -> Option<i64>
+fn stepped(from: i64, modification: DpbModification, max_frame_num: u32) -> Option<i64>
     requires { (pos 0 ≤ℤ from) × (from <ℤ pos (2 ^ 32)) }
     ensures { (next : ℤ) → result ≡ Some next → specs.Steps from modification max_frame_num next }
 {
@@ -635,7 +635,7 @@ impl Core {
 
     /// Whether the picture is a reference, once nothing keeps it out but a full buffer.
     fn admit(&mut self, picture: Picture) -> Result<bool, Fault>
-        ensures kept { specs.Within self.new.frames self.old.frames }
+        ensures kept { specs.DpbWithin self.new.frames self.old.frames }
         ensures sole { (kept : Bool) → result ≡ Ok kept → specs.Sole self.new.long_limit picture.mark self.new.frames }
         ensures exists { result ≡ Ok false → picture.exists ≡ true }
         ensures early { result ≡ Ok false → self.new.tolerant ≡ false → specs.is_late picture.poc self.new.last ≡ false }
@@ -675,7 +675,7 @@ impl Core {
     /// (C.4.5.2), which gives `false`.
     fn room(&mut self, referenced: bool, slot: u8, poc: i32, out: &mut Vec<u8>) -> Result<bool, Fault>
         requires { referenced ≡ false → self.old.tolerant ≡ false → specs.is_late poc self.old.last ≡ false }
-        ensures kept { specs.Within self.new.frames self.old.frames }
+        ensures kept { specs.DpbWithin self.new.frames self.old.frames }
         ensures same { self.new.long_limit ≡ self.old.long_limit }
         ensures room { result ≡ Ok true → length self.new.frames < self.new.size }
     {
@@ -727,7 +727,7 @@ impl Core {
 
     /// `RefPicList0` or `RefPicList1` of a slice (8.2.4), as slots. It is shorter than `active` if the buffer has fewer
     /// reference frames.
-    pub fn list(&self, kind: Kind, current: Current, active: usize, modifications: &[Modification]) -> Result<Vec<u8>, Fault>
+    pub fn list(&self, kind: Kind, current: Current, active: usize, modifications: &[DpbModification]) -> Result<Vec<u8>, Fault>
         ensures few { (list : List ℕ) → result ≡ Ok list → length list ≤ active }
         ensures held { (list : List ℕ) → result ≡ Ok list → specs.Refer list self.now.frames }
     {

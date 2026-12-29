@@ -1,0 +1,268 @@
+//! The profiles and levels (Annex A), and what a level allows.
+
+use crate::error::Error;
+
+/// What a level allows (Table A-1).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Limits {
+    /// `MaxFS`: the most macroblocks in a frame.
+    pub max_fs: u32,
+    /// `MaxDpbMbs`: the most macroblocks the decoded picture buffer holds.
+    pub max_dpb_mbs: u32,
+    /// Maximum NAL CPB size in bytes (A.3.1 and Tables A-1 and A-2).
+    pub max_nal_bytes: usize,
+}
+
+/// `profile_idc` (Annex A, G, H, and I).
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// Baseline, 66, which Constrained Baseline shares.
+    Baseline,
+    /// Main, 77.
+    Main,
+    /// Extended, 88.
+    Extended,
+    /// High, 100.
+    High,
+    /// High 10, 110.
+    High10,
+    /// High 4:2:2, 122.
+    High422P,
+    /// High 4:4:4 Predictive, 244.
+    High444P,
+    /// CAVLC 4:4:4 Intra, 44.
+    Cavlc444Intra,
+    /// Scalable Baseline, 83.
+    ScalableBaseline,
+    /// Scalable High, 86.
+    ScalableHigh,
+    /// Multiview High, 118.
+    MultiviewHigh,
+    /// Stereo High, 128.
+    StereoHigh,
+    /// MFC High, 134.
+    MfcHigh,
+    /// MFC Depth High, 135.
+    MfcDepthHigh,
+    /// Multiview Depth High, 138.
+    MultiviewDepthHigh,
+    /// Enhanced Multiview Depth High, 139.
+    EnhancedMultiviewDepthHigh,
+    /// A value no other variant names.
+    Unknown(u8),
+}
+
+/// `level_idc` (Table A-1).
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    /// Level 1b as the High profiles code it, 9. Baseline, Main, and Extended code 1b as
+    /// [`Level::L1_1`] with `constraint_set3_flag` (A.3.1).
+    L1B,
+    /// Level 1.
+    L1,
+    /// Level 1.1, or 1b in Baseline, Main, and Extended with `constraint_set3_flag`.
+    L1_1,
+    /// Level 1.2.
+    L1_2,
+    /// Level 1.3.
+    L1_3,
+    /// Level 2.
+    L2,
+    /// Level 2.1.
+    L2_1,
+    /// Level 2.2.
+    L2_2,
+    /// Level 3.
+    L3,
+    /// Level 3.1.
+    L3_1,
+    /// Level 3.2.
+    L3_2,
+    /// Level 4.
+    L4,
+    /// Level 4.1.
+    L4_1,
+    /// Level 4.2.
+    L4_2,
+    /// Level 5.
+    L5,
+    /// Level 5.1.
+    L5_1,
+    /// Level 5.2.
+    L5_2,
+    /// Level 6.
+    L6,
+    /// Level 6.1.
+    L6_1,
+    /// Level 6.2.
+    L6_2,
+    /// A value no other variant names.
+    Unknown(u8),
+}
+
+
+impl Profile {
+    /// The profile `profile_idc` names.
+    pub fn new(profile_idc: u8) -> Profile {
+        match profile_idc {
+            66 => Profile::Baseline,
+            77 => Profile::Main,
+            88 => Profile::Extended,
+            100 => Profile::High,
+            110 => Profile::High10,
+            122 => Profile::High422P,
+            244 => Profile::High444P,
+            44 => Profile::Cavlc444Intra,
+            83 => Profile::ScalableBaseline,
+            86 => Profile::ScalableHigh,
+            118 => Profile::MultiviewHigh,
+            128 => Profile::StereoHigh,
+            134 => Profile::MfcHigh,
+            135 => Profile::MfcDepthHigh,
+            138 => Profile::MultiviewDepthHigh,
+            139 => Profile::EnhancedMultiviewDepthHigh,
+            other => Profile::Unknown(other),
+        }
+    }
+
+    /// The `profile_idc` value.
+    pub fn value(self) -> u8 {
+        match self {
+            Profile::Baseline => 66,
+            Profile::Main => 77,
+            Profile::Extended => 88,
+            Profile::High => 100,
+            Profile::High10 => 110,
+            Profile::High422P => 122,
+            Profile::High444P => 244,
+            Profile::Cavlc444Intra => 44,
+            Profile::ScalableBaseline => 83,
+            Profile::ScalableHigh => 86,
+            Profile::MultiviewHigh => 118,
+            Profile::StereoHigh => 128,
+            Profile::MfcHigh => 134,
+            Profile::MfcDepthHigh => 135,
+            Profile::MultiviewDepthHigh => 138,
+            Profile::EnhancedMultiviewDepthHigh => 139,
+            Profile::Unknown(value) => value,
+        }
+    }
+}
+
+impl Level {
+    /// The level `level_idc` names.
+    pub fn new(level_idc: u8) -> Level {
+        match level_idc {
+            9 => Level::L1B,
+            10 => Level::L1,
+            11 => Level::L1_1,
+            12 => Level::L1_2,
+            13 => Level::L1_3,
+            20 => Level::L2,
+            21 => Level::L2_1,
+            22 => Level::L2_2,
+            30 => Level::L3,
+            31 => Level::L3_1,
+            32 => Level::L3_2,
+            40 => Level::L4,
+            41 => Level::L4_1,
+            42 => Level::L4_2,
+            50 => Level::L5,
+            51 => Level::L5_1,
+            52 => Level::L5_2,
+            60 => Level::L6,
+            61 => Level::L6_1,
+            62 => Level::L6_2,
+            other => Level::Unknown(other),
+        }
+    }
+
+    /// The `level_idc` value.
+    pub fn value(self) -> u8 {
+        match self {
+            Level::L1B => 9,
+            Level::L1 => 10,
+            Level::L1_1 => 11,
+            Level::L1_2 => 12,
+            Level::L1_3 => 13,
+            Level::L2 => 20,
+            Level::L2_1 => 21,
+            Level::L2_2 => 22,
+            Level::L3 => 30,
+            Level::L3_1 => 31,
+            Level::L3_2 => 32,
+            Level::L4 => 40,
+            Level::L4_1 => 41,
+            Level::L4_2 => 42,
+            Level::L5 => 50,
+            Level::L5_1 => 51,
+            Level::L5_2 => 52,
+            Level::L6 => 60,
+            Level::L6_1 => 61,
+            Level::L6_2 => 62,
+            Level::Unknown(value) => value,
+        }
+    }
+
+    /// The ordering of levels in Table A-1, with level 1b between levels 1 and 1.1.
+    pub fn order(self) -> u16 {
+        match Level::new(self.value()) {
+            Level::L1B => 21,
+            level => 2 * level.value() as u16,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits of `level`, which for [`Level::L1_1`] depends on the profile (level 1b, A.3.1). An unknown level, or
+    /// [`Level::L1B`] in a profile that codes 1b otherwise, is `Range`.
+    pub fn new(profile: Profile, constraint_set3: bool, level: Level) -> Result<Limits, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.LimitsWithin it }
+    {
+        // A hand-built `Unknown` that holds a named value means that variant.
+        let profile = Profile::new(profile.value());
+        let level = Level::new(level.value());
+        let old = match profile {
+            Profile::Baseline | Profile::Main | Profile::Extended => true,
+            _ => false,
+        };
+        let (max_fs, max_dpb_mbs, max_cpb): (u32, u32, u32) = match level {
+            Level::L1B if !old => (99, 396, 350),
+            Level::L1 => (99, 396, 175),
+            Level::L1_1 if constraint_set3 && old => (99, 396, 350),
+            Level::L1_1 => (396, 900, 500),
+            Level::L1_2 => (396, 2376, 1000),
+            Level::L1_3 | Level::L2 => (396, 2376, 2000),
+            Level::L2_1 => (792, 4752, 4000),
+            Level::L2_2 => (1620, 8100, 4000),
+            Level::L3 => (1620, 8100, 10000),
+            Level::L3_1 => (3600, 18000, 14000),
+            Level::L3_2 => (5120, 20480, 20000),
+            Level::L4 => (8192, 32768, 25000),
+            Level::L4_1 => (8192, 32768, 62500),
+            Level::L4_2 => (8704, 34816, 62500),
+            Level::L5 => (22080, 110400, 135000),
+            Level::L5_1 | Level::L5_2 => (36864, 184320, 240000),
+            Level::L6 => (139264, 696320, 240000),
+            Level::L6_1 => (139264, 696320, 480000),
+            Level::L6_2 => (139264, 696320, 800000),
+            _ => return Err(Error::Range),
+        };
+        Ok(Limits { max_fs, max_dpb_mbs, max_nal_bytes: max_nal_bytes(profile, max_cpb) })
+    }
+}
+
+/// `cpbBrNalFactor` is in bits, so the division comes last, to keep the half byte per unit of the High profile.
+fn max_nal_bytes(profile: Profile, max_cpb: u32) -> usize
+    requires { max_cpb ≤ 800000 }
+{
+    let factor = match profile {
+        Profile::Baseline | Profile::Main | Profile::Extended => 1200,
+        Profile::High10 => 3600,
+        Profile::Cavlc444Intra | Profile::High422P | Profile::High444P => 4800,
+        _ => 1500,
+    };
+    (max_cpb * factor / 8) as usize
+}

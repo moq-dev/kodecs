@@ -1,5 +1,15 @@
 use super::*;
 
+#[test]
+fn forced_sse2_survives_cpu_detection() {
+	let forced = with_vectors(Vectors::Sse2, || {
+		// Complete another probe while the override is active, without relying on timing.
+		assert!(crate::simd_runtime::allow_avx2(true));
+		assert!(!crate::simd::choice::has_avx2());
+	});
+	with_vectors(Vectors::Widest, || assert_eq!(crate::simd::choice::has_avx2(), forced));
+}
+
 /// A rejected dual-plane block must leave both destinations unchanged, even
 /// when it is the second plane that ends one byte early.
 #[test]

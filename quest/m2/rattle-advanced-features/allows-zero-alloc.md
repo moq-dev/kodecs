@@ -14,7 +14,7 @@ buffers (`kodecs-mp4`, `kodecs-srt`, `kodecs-rtsp`, `kodecs-rtmp`, owned by
 changing public Rust crate APIs (owned by
 anti-misuse-apis); or refactoring
 `kodecs-h264` syntax/transforms currently in flight in
-[syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md).
+syntax-and-transforms.
 
 ## Plan
 
@@ -74,4 +74,3 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
 ## Related
 
 - [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md) - companion OOM-free certification for allocating container/protocol cores
-- [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - concurrent `kodecs-h264` port kept unblocked by crate-default `allocations`

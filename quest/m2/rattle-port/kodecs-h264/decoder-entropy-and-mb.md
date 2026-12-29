@@ -77,10 +77,6 @@ Wave 3.
 - linux - run Rattle proofs, Verus/CI checks, conformance, reference, and
   sanitizer checks here.
 
-## Required
-
-- [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - provides graduated `rbsp` reader, syntax types, and the temporary `BitReader::wf()` Verus shim retired here
-
 ## Related
 
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md) - parallel Wave 2 sibling; shares CAVLC tables in `decode/tables.rs`

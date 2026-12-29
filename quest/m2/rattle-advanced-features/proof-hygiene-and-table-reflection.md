@@ -25,7 +25,7 @@ All prover hooks and rulesets below are verified available on pinned
    - **`kodecs-h264/proofs/Lib.antt:29-35`**: currently dumps **67 lemmas**
      (`Frames`, `Orders`, `Weights`, `lanes`, `with_powers`) globally onto
      every single goal in the crate — which will severely slow proving as
-     [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
+     syntax-and-transforms
      (PR #766 adds 14 new proof files) and remaining decoder/encoder quests
      land. Keep a lean crate `default_tactic = auto` and scope module rulesets
      via `dpb-default_tactic`, `engine-default_tactic`, `luma-default_tactic`,
@@ -94,6 +94,5 @@ All prover hooks and rulesets below are verified available on pinned
 
 ## Related
 
-- [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - coordinate `kodecs-h264/proofs/Lib.antt` prefix split cleanly with PR #766
 - [kixel-ai/rattle#90](https://github.com/kixel-ai/rattle/issues/90) - upstream `antt report` / `info` profiling
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt` and `snek check --report`

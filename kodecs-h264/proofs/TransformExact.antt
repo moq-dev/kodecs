@@ -1,0 +1,181 @@
+-- Lanes that are too small to wrap.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from Rattle.kodecs_h264.specs use AtMost, TransformWithin
+from RattleIntegers.Integer use magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.List use get_elem?, get_or, length
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub wrap16 : (x : ℤ) → magnitude x ≤ 32767 → wrap IntTy.i16 x ≡ x
+wrap16 x small = grind
+
+pub magnitude-add : (m n : ℕ) (x y : ℤ) → magnitude x ≤ m → magnitude y ≤ n → magnitude (x +ℤ y) ≤ m + n
+magnitude-add m n x y p q = grind
+
+magnitude-sub : (m n : ℕ) (x y : ℤ) → magnitude x ≤ m → magnitude y ≤ n → magnitude (x -ℤ y) ≤ m + n
+magnitude-sub m n x y p q = grind
+
+unfoldable pub shuffled : (order : List ℕ) (a b : List ℤ) → List ℤ
+shuffled order a b = map (λ i. get_or (a ++ b) i (pos 0)) order
+
+magnitude-mul : (m : ℕ) (x y : ℤ) → magnitude x ≤ m → magnitude y ≤ 2 → magnitude (x *ℤ y) ≤ m * 2
+magnitude-mul m x y p q = grind
+
+products : (m : ℕ) → m * 2 ≤ 32767 → (a b : List ℤ) → TransformWithin m a → TransformWithin 2 b
+    → (zip_with Simd.i16.mul a b ≡ zip_with ◌*ℤ◌ a b) × TransformWithin (m * 2) (zip_with ◌*ℤ◌ a b)
+unfolding zip_with
+products m small [] _ _ _ = (refl, tt)
+products m small (x ∷ a) [] _ _ = (refl, tt)
+products m small (x ∷ a) (y ∷ b) (p, ps) (q, qs) =
+    let rest = products m small a b ps qs in
+    let one = magnitude-mul m x y p q in
+    (ap₂ ◌∷◌ (wrap16 (x *ℤ y) (omega (one, small))) rest.0, (one, rest.1))
+
+abbrev pub twice : List ℤ
+twice = [ pos 1, pos 1, pos 1, pos 1, pos 2, pos 2, pos 2, pos 2 ]
+
+-- The lanes that a butterfly takes twice.
+pub weighted : (m : ℕ) → m * 2 ≤ 32767 → (a : List ℤ) → TransformWithin m a
+    → (zip_with Simd.i16.mul a twice ≡ zip_with ◌*ℤ◌ a twice) × TransformWithin (m * 2) (zip_with ◌*ℤ◌ a twice)
+weighted m small a p = products m small a twice p (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))))
+
+mod _ (m n : ℕ) (small : m + n ≤ 32767) where
+  pub sums : (a b : List ℤ) → TransformWithin m a → TransformWithin n b
+      → (zip_with Simd.i16.add a b ≡ zip_with ◌+ℤ◌ a b) × TransformWithin (m + n) (zip_with ◌+ℤ◌ a b)
+  unfolding zip_with
+  sums [] _ _ _ = (refl, tt)
+  sums (x ∷ a) [] _ _ = (refl, tt)
+  sums (x ∷ a) (y ∷ b) (p, ps) (q, qs) =
+      let rest = sums a b ps qs in
+      let one = magnitude-add m n x y p q in
+      (ap₂ ◌∷◌ (wrap16 (x +ℤ y) (omega (one, small))) rest.0, (one, rest.1))
+
+  pub differences : (a b : List ℤ) → TransformWithin m a → TransformWithin n b
+      → (zip_with Simd.i16.sub a b ≡ zip_with ◌-ℤ◌ a b) × TransformWithin (m + n) (zip_with ◌-ℤ◌ a b)
+  unfolding zip_with
+  differences [] _ _ _ = (refl, tt)
+  differences (x ∷ a) [] _ _ = (refl, tt)
+  differences (x ∷ a) (y ∷ b) (p, ps) (q, qs) =
+      let rest = differences a b ps qs in
+      let one = magnitude-sub m n x y p q in
+      (ap₂ ◌∷◌ (wrap16 (x -ℤ y) (omega (one, small))) rest.0, (one, rest.1))
+
+pub joined : (m : ℕ) (a b : List ℤ) → TransformWithin m a → TransformWithin m b → TransformWithin m (a ++ b)
+joined m [] b _ q = q
+joined m (x ∷ a) b (p, ps) q = (p, joined m a b ps q)
+
+pub split : (m : ℕ) (a b : List ℤ) → TransformWithin m (a ++ b) → TransformWithin m a × TransformWithin m b
+split m [] b q = (tt, q)
+split m (x ∷ a) b (p, ps) = let rest = split m a b ps in ((p, rest.0), rest.1)
+
+pub within-get : (m : ℕ) (a : List ℤ) (i : ℕ) → TransformWithin m a → magnitude (get_or a i (pos 0)) ≤ m
+within-get m [] i _ = omega
+within-get m (x ∷ a) zero (p, _) = p
+within-get m (x ∷ a) (suc i) (_, ps) = within-get m a i ps
+
+pub shuffles : (m : ℕ) (order : List ℕ) (a b : List ℤ) → TransformWithin m a → TransformWithin m b → TransformWithin m (shuffled order a b)
+unfolding shuffled
+shuffles m [] a b p q = tt
+shuffles m (i ∷ order) a b p q = (within-get m (a ++ b) i (joined m a b p q), shuffles m order a b p q)
+
+listed8 : {A : Type 0} (d : A) (xs : List A) → length xs ≡ 8
+    → xs ≡ [ get_or xs 0 d, get_or xs 1 d, get_or xs 2 d, get_or xs 3 d,
+             get_or xs 4 d, get_or xs 5 d, get_or xs 6 d, get_or xs 7 d ]
+listed8 d xs h = grind
+
+pub listed16 : {A : Type 0} (d : A) (xs : List A) → length xs ≡ 16
+    → xs ≡ [ get_or xs 0 d, get_or xs 1 d, get_or xs 2 d, get_or xs 3 d, get_or xs 4 d, get_or xs 5 d, get_or xs 6 d, get_or xs 7 d,
+             get_or xs 8 d, get_or xs 9 d, get_or xs 10 d, get_or xs 11 d, get_or xs 12 d, get_or xs 13 d, get_or xs 14 d, get_or xs 15 d ]
+listed16 d xs h = grind
+
+-- What holds for any eight lanes holds for a list of that length.
+pub on8 : {A : Type 0} (default : A) (P : List A → Type 0)
+    → ((a b c d e f g h : A) → P [ a, b, c, d, e, f, g, h ])
+    → (xs : List A) → length xs ≡ 8 → P xs
+on8 default P each xs is = subst P (sym (listed8 default xs is)) (each _ _ _ _ _ _ _ _)
+
+pub on16 : {A : Type 0} (default : A) (P : List A → Type 0)
+    → ((a b c d e f g h k l m n o p q r : A) → P [ a, b, c, d, e, f, g, h, k, l, m, n, o, p, q, r ])
+    → (xs : List A) → length xs ≡ 16 → P xs
+on16 default P each xs is = subst P (sym (listed16 default xs is)) (each _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+pub elements4 : {A : Type 0} {a b c d : A} (xs : List A) → length xs ≡ 4
+    → get_elem? xs 0 ≡ some a → get_elem? xs 1 ≡ some b → get_elem? xs 2 ≡ some c → get_elem? xs 3 ≡ some d
+    → [ a, b, c, d ] ≡ xs
+elements4 xs is a b c d = grind
+
+-- Every lane of both, in order.
+pub whole : (a b : List ℤ) → length (a ++ b) ≡ 8 → shuffled [ 0, 1, 2, 3, 4, 5, 6, 7 ] a b ≡ a ++ b
+unfolding shuffled map
+whole a b is = sym (listed8 (pos 0) (a ++ b) is)
+
+pub whole16 : (a b : List ℤ) → length (a ++ b) ≡ 16
+    → shuffled [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ] a b ≡ a ++ b
+unfolding shuffled map
+whole16 a b is = sym (listed16 (pos 0) (a ++ b) is)
+
+pub get-is : {A : Type 0} (default : A) (xs : List A) (i : ℕ) {x : A} → get_elem? xs i ≡ some x → x ≡ get_or xs i default
+unfolding get_elem? get_or
+get-is default [] i is = absurd (grind only is)
+get-is default (x ∷ xs) zero is = grind only is
+get-is default (x ∷ xs) (suc i) is = get-is default xs i is
+
+pub zip-append : {A B C : Type 0} (f : A → B → C) (a : List A) (b : List B) (a' : List A) (b' : List B)
+    → length a ≡ length b → zip_with f (a ++ a') (b ++ b') ≡ zip_with f a b ++ zip_with f a' b'
+unfolding zip_with
+zip-append f [] [] a' b' is = refl
+zip-append f [] (y ∷ b) a' b' is = absurd (grind only is)
+zip-append f (x ∷ a) [] a' b' is = absurd (grind only is)
+zip-append f (x ∷ a) (y ∷ b) a' b' is = ap (λ rest. f x y ∷ rest) (zip-append f a b a' b' (grind only is))
+
+pub map-append : {A B : Type 0} (f : A → B) (a b : List A) → map f (a ++ b) ≡ map f a ++ map f b
+unfolding map
+map-append f [] b = refl
+map-append f (x ∷ a) b = ap (λ rest. f x ∷ rest) (map-append f a b)
+
+pub append-nil : {A : Type 0} (a : List A) → a ++ [] ≡ a
+append-nil [] = refl
+append-nil (x ∷ a) = ap (λ rest. x ∷ rest) (append-nil a)
+
+append-assoc : {A : Type 0} (a b c : List A) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append-assoc [] b c = refl
+append-assoc (x ∷ a) b c = ap (λ rest. x ∷ rest) (append-assoc a b c)
+
+pub four : {A : Type 0} (a b c d : List A) → (a ++ b) ++ (c ++ d) ≡ a ++ (b ++ (c ++ (d ++ [])))
+four a b c d = append-assoc a b (c ++ d) ∙ ap (λ d. a ++ (b ++ (c ++ d))) (sym (append-nil d))
+
+pub samples : (xs : List ℕ) → ((i item : ℕ) → get_elem? xs i ≡ some item → item < 2 ^ 8) → AtMost 255 xs
+samples [] _ = tt
+samples (x ∷ xs) each = (omega (each 0 x refl), samples xs λ i item is. each (suc i) item is)
+
+pub at-most-joined : (m : ℕ) (a b : List ℕ) → AtMost m a → AtMost m b → AtMost m (a ++ b)
+at-most-joined m [] b _ q = q
+at-most-joined m (x ∷ a) b (p, ps) q = (p, at-most-joined m a b ps q)
+
+pub cast-samples : (xs : List ℕ) → AtMost 255 xs → map (λ x. wrap IntTy.i16 (pos x)) xs ≡ map pos xs
+unfolding map
+cast-samples [] _ = refl
+cast-samples (x ∷ xs) (p, ps) = ap₂ ◌∷◌ (wrap16 (pos x) (omega p)) (cast-samples xs ps)
+
+
+pub widens : (m : ℕ) (xs : List ℕ) → (n : ℕ) → m ≤ n → AtMost m xs → TransformWithin n (map pos xs)
+unfolding map
+widens m [] n _ _ = tt
+widens m (x ∷ xs) n le (p, ps) = (omega, widens m xs n le ps)
+
+-- The difference of two samples.
+pub byte-differences : (a b : List ℕ) → AtMost 255 a → AtMost 255 b
+    → (zip_with Simd.i16.sub (map pos a) (map pos b) ≡ zip_with (λ s p. pos s -ℤ pos p) a b)
+      × TransformWithin 255 (zip_with (λ s p. pos s -ℤ pos p) a b)
+unfolding zip_with map
+byte-differences [] _ _ _ = (refl, tt)
+byte-differences (x ∷ a) [] _ _ = (refl, tt)
+byte-differences (x ∷ a) (y ∷ b) (p, ps) (q, qs) =
+    let rest = byte-differences a b ps qs in
+    let one : magnitude (pos x -ℤ pos y) ≤ 255 = grind only (p, q) in
+    (ap₂ ◌∷◌ (wrap16 (pos x -ℤ pos y) (omega one)) rest.0, (one, rest.1))

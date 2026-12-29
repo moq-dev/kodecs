@@ -50,8 +50,33 @@
 //! ```
 
 // The generated runtime and its unsafe code stay private. Only safe wrappers call them.
-#[cfg(feature = "dpb")]
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
+// The generated dispatch macro calls crate::simd::choice::has_avx2().
+mod simd {
+	pub use crate::simd_runtime::*;
+
+	// A late CPU probe in mir2rs can overwrite a forced SSE2 choice (kixel-ai/snek#653).
+	// Tests keep the override separate and ask the runtime for CPU support just once.
+	#[cfg(all(feature = "decode", any(test, fuzzing, feature = "internals")))]
+	pub(crate) mod choice {
+		use std::sync::LazyLock;
+		use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+		static AVAILABLE: LazyLock<bool> = LazyLock::new(|| crate::simd_runtime::allow_avx2(true));
+		static ALLOWED: AtomicBool = AtomicBool::new(true);
+
+		#[inline]
+		pub fn has_avx2() -> bool {
+			ALLOWED.load(Relaxed) && *AVAILABLE
+		}
+
+		pub fn allow_avx2(allowed: bool) -> bool {
+			ALLOWED.store(allowed, Relaxed);
+			has_avx2()
+		}
+	}
+}
 
 #[cfg(all(doctest, feature = "encode"))]
 #[doc = include_str!("../README.md")]

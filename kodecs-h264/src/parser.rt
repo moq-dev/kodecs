@@ -1,0 +1,319 @@
+//! A stream's parameter sets, and the NAL units that use them (7.3.1).
+
+use std::collections::BTreeMap;
+
+use rbsp::bits::BitReader;
+
+use crate::error::{ensure, Error};
+use crate::nal::{data_follows, split_annex_b, unescape, unescape_prefix, Nalu, NaluHeader, NaluType};
+use crate::pps::Pps;
+use crate::slice::SliceHeader;
+use crate::sps::Sps;
+
+/// What a NAL unit held.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Unit<'a> {
+    /// A sequence parameter set, now stored under its id.
+    Sps {
+        /// The parsed sequence parameter set.
+        sps: Sps,
+        /// The unit's bytes.
+        raw: &'a [u8],
+    },
+    /// A picture parameter set, now stored under its id.
+    Pps {
+        /// The parsed picture parameter set.
+        pps: Pps,
+        /// The unit's bytes.
+        raw: &'a [u8],
+    },
+    /// A slice, of the PPS that its header names.
+    Slice {
+        /// The NAL unit's header, whose type tells data partition A from a whole slice.
+        nal: NaluHeader,
+        /// The slice header.
+        header: SliceHeader,
+        /// The SPS the slice's PPS names.
+        sps: Sps,
+        /// The PPS the slice names.
+        pps: Pps,
+        /// The unit's bytes.
+        raw: &'a [u8],
+    },
+    /// A slice whose extension or data partition is outside this parser's scope.
+    Unsupported {
+        /// The NAL header.
+        nal: NaluHeader,
+        /// The unit's bytes.
+        raw: &'a [u8],
+    },
+    /// Another NAL unit type, unparsed.
+    Other {
+        /// The NAL header.
+        nal: NaluHeader,
+        /// The unit's bytes.
+        raw: &'a [u8],
+    },
+}
+
+/// An SPS that was read, so its sizes are within the limits.
+#[derive(Clone, Drop)]
+struct StoredSps {
+    sps: Sps,
+    ghost within: { specs.SpsWithin sps },
+}
+
+/// A PPS as sent, to parse again when the SPS it names changes.
+#[derive(Clone, Drop)]
+struct StoredPps {
+    rbsp: Vec<u8>,
+    sps_id: u8,
+    /// `None` while the SPS of `sps_id` can't read it, so a stream returning to the sequence it was sent for needn't send it
+    /// again.
+    parsed: Option<Pps>,
+    ghost within: { (it : _) → parsed ≡ Some it → specs.PpsWithin it },
+}
+
+/// The parameter sets a stream has sent, by id.
+#[derive(Clone, Drop)]
+pub struct Parser {
+    max_bytes: usize,
+    initial_max_bytes: usize,
+    sps: BTreeMap<u8, StoredSps>,
+    pps: BTreeMap<u8, StoredPps>,
+}
+
+impl Parser {
+    /// A parser that has seen no parameter sets, for NAL units of at most `max_bytes`.
+    pub fn new(max_bytes: usize) -> Parser {
+        Parser { max_bytes, initial_max_bytes: max_bytes, sps: BTreeMap::new(), pps: BTreeMap::new() }
+    }
+
+    /// Copies the parser state so the copy may follow its own stream.
+    pub fn copy(&self) -> Parser {
+        Parser {
+            max_bytes: self.max_bytes,
+            initial_max_bytes: self.initial_max_bytes,
+            sps: self.sps.clone(),
+            pps: self.pps.clone(),
+        }
+    }
+
+    /// Current raw NAL budget, including transport padding.
+    pub fn max_nal_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// The SPS stored under `id`.
+    pub fn sps(&self, id: u8) -> Option<Sps>
+        ensures within { (it : _) → result ≡ Some it → specs.SpsWithin it }
+    {
+        match self.sps.get(&id) {
+            Some(it) => Some(it.sps.clone()),
+            None => None,
+        }
+    }
+
+    /// The PPS stored under `id`, if the SPS it names can read it.
+    pub fn pps(&self, id: u8) -> Option<Pps>
+        ensures within { (it : _) → result ≡ Some it → specs.PpsWithin it }
+    {
+        match self.pps.get(&id) {
+            Some(it) => it.parsed.clone(),
+            None => None,
+        }
+    }
+
+    /// Frames and parses the next Annex B unit using the current stream budget, skipping empty units, and gives what comes after
+    /// it. A malformed header, which may have been a replacement parameter set, is an error like the unit's other errors, with
+    /// the stream already past it; a unit over the framing budget empties it.
+    pub fn next<'a>(&mut self, stream: &'a [u8]) -> (Result<Option<Unit<'a>>, Error>, &'a [u8])
+        ensures shorter { (it : _) → result.0 ≡ Ok (Some it) → length result.1.now < length stream.now }
+        ensures ends { (error : _) → result.0 ≡ Err error → length result.1.now ≤ length stream.now }
+        ensures within { (it : _) → result.0 ≡ Ok (Some it) → specs.UnitWithin self.new it }
+    {
+        let mut stream = stream;
+        'units: loop {
+            let (raw, rest) = match split_annex_b(stream, self.max_bytes) {
+                Ok(Some(it)) => it,
+                Ok(None) => return (Ok(None), &[]),
+                Err(error) => return (Err(error), &[]),
+            };
+            if raw.is_empty() {
+                stream = rest;
+                continue;
+            }
+            // The header's type bits are untrusted once it breaks the spec, so this evicts nothing.
+            let nal = match Nalu::new(raw, self.max_bytes) {
+                Ok(nal) => nal,
+                Err(error) => return (Err(error), rest),
+            };
+            // The raw size counts leading zeros and trailing padding, not just the trimmed unit.
+            return match self.parse_unit(&nal, stream.len() - rest.len() - 3) {
+                Ok(unit) => (Ok(Some(unit)), rest),
+                Err(error) => (Err(error), rest),
+            };
+        }
+    }
+
+    /// Parses one NAL unit, without its start code, storing any parameter set it holds.
+    pub fn parse<'a>(&mut self, nal: &'a [u8]) -> Result<Unit<'a>, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.UnitWithin self.new it }
+    {
+        let unit = Nalu::new(nal, self.max_bytes)?;
+        self.parse_unit(&unit, nal.len())
+    }
+
+    pub fn parse_unit<'a>(&mut self, nal: &Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.UnitWithin self.new it }
+    {
+        if raw_bytes > self.max_bytes {
+            return Err(Error::Budget);
+        }
+        match nal.header.type_ {
+            // A parameter set that fails to parse takes out the one of its id, so the units naming it fail instead of using what
+            // the stream replaced.
+            NaluType::Sps => match self.parse_sps(nal.payload) {
+                Ok(sps) => Ok(Unit::Sps { sps, raw: nal.raw }),
+                Err(error) => {
+                    // seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
+                    if let Ok(id) = peek_id(nal.payload, 24, 31) {
+                        self.sps.remove(&id);
+                        self.max_bytes = self.framing_budget();
+                    }
+                    Err(error)
+                }
+            },
+            NaluType::Pps => match self.parse_pps(nal.payload, raw_bytes) {
+                Ok(pps) => Ok(Unit::Pps { pps, raw: nal.raw }),
+                Err(error) => {
+                    if let Ok(id) = peek_id(nal.payload, 0, 255) {
+                        self.pps.remove(&id);
+                    }
+                    Err(error)
+                }
+            },
+            // Data partitions B and C (Extended profile) and the MVC and SVC extensions, whose headers start differently: refused
+            // before reading a PPS id they don't hold there.
+            NaluType::SliceDpb | NaluType::SliceDpc | NaluType::SliceExt | NaluType::SliceDepth => {
+                Ok(Unit::Unsupported { nal: nal.header, raw: nal.raw })
+            }
+            // Partition A starts with the slice header.
+            NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => self.parse_slice_unit(nal, raw_bytes),
+            _ => Ok(Unit::Other { nal: nal.header, raw: nal.raw }),
+        }
+    }
+
+    /// Parses a complete NAL unit that the caller has already framed, storing any parameter set
+    /// it holds. The raw slice is rebuilt here so the generated API can expose this operation
+    /// without leaking the internal NAL wrapper's lifetime through its FFI boundary.
+    pub fn parse_unit_raw<'a>(&mut self, raw: &'a [u8], raw_bytes: usize) -> Result<Unit<'a>, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.UnitWithin self.new it }
+    {
+        let nal = Nalu::new(raw, self.max_bytes)?;
+        self.parse_unit(&nal, raw_bytes)
+    }
+
+    fn parse_slice_unit<'a>(&self, nal: &Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.UnitWithin self.now it }
+    {
+        // Slice headers are bounded by the syntax's reference and weighting limits. Keep the
+        // header-only fast path from copying a multi-megabyte slice payload while still giving
+        // malformed short headers their normal error.
+        let prefix = nal.payload.len().min(4096);
+        let mut ahead = BitReader::ebsp(&nal.payload[..prefix])?;
+        let id = match SliceHeader::pps_id_from(&mut ahead) {
+            Ok(id) => id,
+            Err(error) => if ahead.valid() { return Err(error) } else { return Err(Error::Range) },
+        };
+        let Some(StoredPps { parsed: Some(pps), .. }) = self.pps.get(&id) else { return Err(Error::Missing) };
+        let Some(stored) = self.sps.get(&pps.sps_id) else { return Err(Error::Missing) };
+        if raw_bytes > stored.sps.limits.max_nal_bytes {
+            return Err(Error::Budget);
+        }
+        let mut reader = BitReader::ebsp(&nal.payload[..prefix])?;
+        let header = match SliceHeader::read_from(&mut reader, nal.header, &stored.sps, pps) {
+            Ok(header) => header,
+            Err(error) => if reader.valid() { return Err(error) } else { return Err(Error::Range) },
+        };
+        if !reader.has_more() && !(prefix < nal.payload.len() && data_follows(nal.payload, prefix, !reader.has_bits())) {
+            return Err(Error::Eof);
+        }
+        // Always so, but no contract says that a PPS is stored under its own id.
+        ensure(header.pps_id == id, Error::Missing)?;
+        Ok(Unit::Slice {
+            nal: nal.header,
+            header,
+            sps: stored.sps.clone(),
+            pps: pps.clone(),
+            raw: nal.raw,
+        })
+    }
+
+    /// Parses a slice header directly from an unescaped RBSP, leaving slice data unread.
+    pub fn parse_slice(
+        &mut self,
+        rbsp: &[u8],
+        nal: NaluHeader,
+    ) -> Result<(SliceHeader, Sps, Pps), Error> {
+        let id = SliceHeader::pps_id(rbsp)?;
+        let Some(StoredPps { parsed: Some(pps), .. }) = self.pps.get(&id) else { return Err(Error::Missing) };
+        let Some(stored) = self.sps.get(&pps.sps_id) else { return Err(Error::Missing) };
+        let header = SliceHeader::read(rbsp, nal, &stored.sps, pps)?;
+        ensure(header.pps_id == id, Error::Missing)?;
+        Ok((header, stored.sps.clone(), pps.clone()))
+    }
+
+    /// Parses and stores an SPS, parsing each PPS that names it again.
+    fn parse_sps(&mut self, payload: &[u8]) -> Result<Sps, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
+    {
+        let sps = Sps::read(&unescape(payload, self.max_bytes)?)?;
+        // Those that it can't read stay, for the next SPS of its id.
+        'sets: for (_, stored) in self.pps.iter_mut() {
+            if stored.sps_id == sps.id {
+                stored.parsed = Pps::read(&stored.rbsp, &sps).ok();
+            }
+        }
+        self.sps.insert(sps.id, StoredSps { sps: sps.clone() });
+        self.max_bytes = self.framing_budget();
+        Ok(sps)
+    }
+
+    /// Parses and stores a PPS against the SPS it names, which must be stored already.
+    ///
+    /// An RBSP that ends in a zero byte or has syntax after its last element is refused, so the RBSP kept holds only its syntax
+    /// and stop bit.
+    fn parse_pps(&mut self, payload: &[u8], raw_bytes: usize) -> Result<Pps, Error>
+        ensures within { (it : _) → result ≡ Ok it → specs.PpsWithin it }
+    {
+        let rbsp = unescape(payload, self.max_bytes)?;
+        let (id, sps_id) = Pps::ids(&rbsp)?;
+        let Some(stored) = self.sps.get(&sps_id) else { return Err(Error::Missing) };
+        if raw_bytes > stored.sps.limits.max_nal_bytes {
+            return Err(Error::Budget);
+        }
+        let pps = Pps::read(&rbsp, &stored.sps)?;
+        self.pps.insert(id, StoredPps { rbsp, sps_id, parsed: Some(pps.clone()) });
+        Ok(pps)
+    }
+
+    /// Before the unit identifies its SPS, any of the stored levels could apply.
+    fn framing_budget(&self) -> usize {
+        let mut largest = 0;
+        'sets: for (_, stored) in self.sps.iter() {
+            largest = largest.max(stored.sps.limits.max_nal_bytes);
+        }
+        // With no SPS left, no level bounds the stream yet.
+        if largest == 0 { self.initial_max_bytes } else { self.initial_max_bytes.min(largest) }
+    }
+}
+
+/// Reads the `ue(v)` id after `skip` bits of a parameter set's payload, as far as its damage allows, to evict the set of that id
+/// when the rest fails to parse.
+fn peek_id(payload: &[u8], skip: u32, max: u8) -> Result<u8, Error> {
+    let (rbsp, _) = unescape_prefix(payload);
+    let mut r = BitReader::new(&rbsp)?;
+    r.skip(skip)?;
+    Ok(r.upto8(max)?)
+}

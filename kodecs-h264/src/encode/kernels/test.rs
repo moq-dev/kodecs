@@ -1,6 +1,8 @@
 use super::*;
+use crate::decode::tables::NORM_CLASS;
 use crate::decode::tables::ZIGZAG;
 use crate::decode::transform::{FLAT_4X4, add4x4, hadamard4, scale};
+use crate::encode::transform::QUANT;
 use crate::rng::Rng;
 
 /// Strips of any samples, of a source's near its prediction, and of the furthest ones apart.
@@ -83,6 +85,10 @@ mod scalar {
 /// Every set matches the scalar twins, bit for bit.
 #[test]
 fn sets_match_the_scalar_twins() {
+	crate::decode::mc::each_vectors(|_| sets_match_the_scalar_twins_once());
+}
+
+fn sets_match_the_scalar_twins_once() {
 	let mut rng = Rng::new(1);
 	for kernels in Kernels::all() {
 		for n in 0..4000 {

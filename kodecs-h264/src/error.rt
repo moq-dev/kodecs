@@ -1,0 +1,52 @@
+/// Why a NAL unit failed to parse, as `kodecs-h264` names it. It has more names, which only its decoder gives.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Error {
+    /// The RBSP ended before a syntax element it requires.
+    Eof,
+    /// The RBSP has no `rbsp_stop_one_bit`.
+    NoStopBit,
+    /// An Exp-Golomb code was longer than 32 bits.
+    Golomb,
+    /// A syntax element was outside the range the specification allows.
+    Range,
+    /// The raw input exceeds the byte budget, or [`rbsp::bits::MAX_BYTES`].
+    Budget,
+    /// The stream needs more than its level allows (Table A-1).
+    Level,
+    /// The stream uses a feature the parser leaves out (slice groups, data partitions B and C, or the SVC and MVC
+    /// extensions), or that [`crate::sps::Sps::check_decoder_scope`] finds outside the decoder's.
+    Unsupported,
+    /// A parameter set refers to one the parser has not seen.
+    Missing,
+    /// A slice refers to a reference picture the decoder does not hold.
+    Reference,
+    /// A picture's slices do not cover it in decoding order.
+    Incomplete,
+    /// A picture would be output after one that follows it in output order.
+    Order,
+    /// The stream's level is above the configured decoder level.
+    MaxLevel,
+    /// An access unit does not begin with an Annex B start code.
+    NoStartCode,
+    /// An access unit contains more than one coded picture.
+    SecondPicture,
+}
+
+impl From<rbsp::Error> for Error {
+    fn from(error: rbsp::Error) -> Error {
+        match error {
+            rbsp::Error::Eof => Error::Eof,
+            rbsp::Error::Golomb => Error::Golomb,
+            rbsp::Error::Range(_, _, _) | rbsp::Error::Trailing => Error::Range,
+            rbsp::Error::NoStopBit => Error::NoStopBit,
+            rbsp::Error::Budget => Error::Budget,
+        }
+    }
+}
+
+pub fn ensure(valid: bool, error: Error) -> Result<(), Error>
+    ensures { result ≡ Ok _ → valid ≡ true }
+{
+    if valid { Ok(()) } else { Err(error) }
+}

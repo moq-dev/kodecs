@@ -1,0 +1,202 @@
+from RattleGenerated.Prelude use ThisTarget
+mod TransformVectors ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_h264.crate.needs use transform_vectors-core_transform-returns-clause-is-goal, transform_vectors-differences-returns-clause-bounds-goal,
+    transform_vectors-differences-returns-clause-is-goal, transform_vectors-forward-invariant_of-result-goal, transform_vectors-forward-returns-goal,
+    transform_vectors-hadamard-returns-clause-bounds-goal, transform_vectors-hadamard-returns-clause-is-goal, transform_vectors-joined-returns-goal, transform_vectors-widened-returns-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use core-is, core-lanes, hadamard-is, hadamard-lanes, rows-are-columns, transposed-within
+from Rattle.kodecs_h264.specs use TransformWithin, core, product, transform, transposed
+use Rattle.kodecs_h264.specs as specs
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from native.List use get_elem?, length
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+length-both : (a b : List ℤ) → length a ≡ 8 → length b ≡ 8 → length (a ++ b) ≡ 16
+length-both a b p q = grind
+
+mod _ {a b s d even odd x y : List ℤ} (a8 : length a ≡ 8) (b8 : length b ≡ 8) (small : TransformWithin 255 (a ++ b))
+    (s-is : s ≡ zip_with Simd.i16.add a b) (d-is : d ≡ zip_with Simd.i16.sub a b)
+    (even-is : even ≡ Exact.shuffled [ 0, 1, 2, 3, 8, 9, 10, 11 ] s d)
+    (odd-is : odd ≡ Exact.shuffled [ 4, 5, 6, 7, 12, 13, 14, 15 ] s d)
+    (x-is : x ≡ zip_with Simd.i16.add even odd) (y-is : y ≡ zip_with Simd.i16.sub even odd) where
+  hadamard-exact : (x ++ y ≡ hadamard-lanes a b) × TransformWithin 1020 (x ++ y)
+  unfolding hadamard-lanes
+  hadamard-exact =
+      let (in-a, in-b) = Exact.split 255 a b small in
+      let s' = Exact.sums 255 255 omega a b in-a in-b in
+      let d' = Exact.differences 255 255 omega a b in-a in-b in
+      let in-s = subst (TransformWithin 510) (sym (s-is ∙ s'.0)) s'.1 in
+      let in-d = subst (TransformWithin 510) (sym (d-is ∙ d'.0)) d'.1 in
+      let in-even = subst (TransformWithin 510) (sym even-is) (Exact.shuffles 510 _ s d in-s in-d) in
+      let in-odd = subst (TransformWithin 510) (sym odd-is) (Exact.shuffles 510 _ s d in-s in-d) in
+      let x' = Exact.sums 510 510 omega even odd in-even in-odd in
+      let y' = Exact.differences 510 510 omega even odd in-even in-odd in
+      (cc (s-is, s'.0, d-is, d'.0, even-is, odd-is, x-is, x'.0, y-is, y'.0),
+        Exact.joined 1020 x y (subst (TransformWithin 1020) (sym (x-is ∙ x'.0)) x'.1) (subst (TransformWithin 1020) (sym (y-is ∙ y'.0)) y'.1))
+
+pub transform_vectors-hadamard-returns-clause-is {𝓁} : transform_vectors-hadamard-returns-clause-is-goal {𝓁}
+unfolding Exact.shuffled
+transform_vectors-hadamard-returns-clause-is known =
+    (hadamard-exact known.requires.0 known.requires.1 known.requires.2 known.add-sums.ensures.value known.sub-differences.ensures.value
+      known.even.is known.odd.is known.add.ensures.value known.sub.ensures.value).0
+    ∙ hadamard-is known.args.rows.0 known.args.rows.1 known.requires.0 known.requires.1
+
+pub transform_vectors-hadamard-returns-clause-bounds {𝓁} : transform_vectors-hadamard-returns-clause-bounds-goal {𝓁}
+unfolding Exact.shuffled
+transform_vectors-hadamard-returns-clause-bounds known =
+    (hadamard-exact known.requires.0 known.requires.1 known.requires.2 known.add-sums.ensures.value known.sub-differences.ensures.value
+      known.even.is known.odd.is known.add.ensures.value known.sub.ensures.value).1
+
+mod _ {a b turned s d outer inner outer2 inner2 x y : List ℤ} (a8 : length a ≡ 8) (b8 : length b ≡ 8)
+    (turned-is : turned ≡ Exact.shuffled [ 4, 5, 6, 7, 0, 1, 2, 3 ] b b)
+    (s-is : s ≡ zip_with Simd.i16.add a turned) (d-is : d ≡ zip_with Simd.i16.sub a turned)
+    (outer-is : outer ≡ Exact.shuffled [ 0, 1, 2, 3, 8, 9, 10, 11 ] s d)
+    (inner-is : inner ≡ Exact.shuffled [ 4, 5, 6, 7, 12, 13, 14, 15 ] s d)
+    (outer2-is : outer2 ≡ zip_with Simd.i16.mul outer Exact.twice)
+    (inner2-is : inner2 ≡ zip_with Simd.i16.mul inner Exact.twice)
+    (x-is : x ≡ zip_with Simd.i16.add outer2 inner) (y-is : y ≡ zip_with Simd.i16.sub outer inner2) where
+  core-exact : (m : ℕ) → m ≤ 5461 → TransformWithin m (a ++ b) → (x ++ y ≡ core-lanes a b) × TransformWithin (6 * m) (x ++ y)
+  unfolding core-lanes
+  core-exact m small in-both =
+      let (in-a, in-b) = Exact.split m a b in-both in
+      let in-turned = subst (TransformWithin m) (sym turned-is) (Exact.shuffles m _ b b in-b in-b) in
+      let s' = Exact.sums m m omega a turned in-a in-turned in
+      let d' = Exact.differences m m omega a turned in-a in-turned in
+      let in-s = subst (TransformWithin (m + m)) (sym (s-is ∙ s'.0)) s'.1 in
+      let in-d = subst (TransformWithin (m + m)) (sym (d-is ∙ d'.0)) d'.1 in
+      let in-outer = subst (TransformWithin (m + m)) (sym outer-is) (Exact.shuffles (m + m) _ s d in-s in-d) in
+      let in-inner = subst (TransformWithin (m + m)) (sym inner-is) (Exact.shuffles (m + m) _ s d in-s in-d) in
+      let outer' = Exact.weighted (m + m) omega outer in-outer in
+      let inner' = Exact.weighted (m + m) omega inner in-inner in
+      let x' = Exact.sums ((m + m) * 2) (m + m) omega outer2 inner
+        (subst (TransformWithin ((m + m) * 2)) (sym (outer2-is ∙ outer'.0)) outer'.1) in-inner in
+      let y' = Exact.differences (m + m) ((m + m) * 2) omega outer inner2 in-outer
+        (subst (TransformWithin ((m + m) * 2)) (sym (inner2-is ∙ inner'.0)) inner'.1) in
+      let six : (m + m) * 2 + (m + m) ≡ 6 * m = omega in
+      let six' : m + m + (m + m) * 2 ≡ 6 * m = omega in
+      (cc (turned-is, s-is, s'.0, d-is, d'.0, outer-is, inner-is, outer2-is, outer'.0, inner2-is, inner'.0, x-is, x'.0, y-is, y'.0),
+        Exact.joined (6 * m) x y
+          (subst (λ m. TransformWithin m x) six (subst (TransformWithin _) (sym (x-is ∙ x'.0)) x'.1))
+          (subst (λ m. TransformWithin m y) six' (subst (TransformWithin _) (sym (y-is ∙ y'.0)) y'.1)))
+
+pub transform_vectors-core_transform-returns-clause-is {𝓁} : transform_vectors-core_transform-returns-clause-is-goal {𝓁}
+unfolding Exact.shuffled
+transform_vectors-core_transform-returns-clause-is known m small in-both =
+    let found = core-exact known.requires.0 known.requires.1 known.turned.is known.add-sums.ensures.value
+      known.sub-differences.ensures.value known.outer.is known.inner.is
+      (known.mul.ensures.value ∙ ap (zip_with Simd.i16.mul known.outer.result) known.from_array-twice.ensures.value)
+      (known.mul-2.ensures.value ∙ ap (zip_with Simd.i16.mul known.inner.result) known.from_array-twice.ensures.value)
+      known.add.ensures.value
+      known.sub.ensures.value m small in-both in
+    (found.0 ∙ core-is known.args.rows.0 known.args.rows.1 known.requires.0 known.requires.1, found.1)
+
+pub transform_vectors-widened-returns {𝓁} : transform_vectors-widened-returns-goal {𝓁}
+unfolding Exact.shuffled map
+transform_vectors-widened-returns known =
+    let first = known.args.first in
+    let second = known.args.second in
+    let one = known.cast.ensures.value ∙ ap (map _) known.from_array.ensures.value
+      ∙ Exact.cast-samples first (Exact.samples first known.ranges.first-items) in
+    let two = known.cast-2.ensures.value ∙ ap (map _) known.from_array-2.ensures.value
+      ∙ Exact.cast-samples second (Exact.samples second known.ranges.second-items) in
+    Exact.whole known.cast.result known.cast-2.result (grind only (known.cast.range-length, known.cast-2.range-length))
+      ∙ ap₂ ◌++◌ one two ∙ sym (Exact.map-append pos first second)
+
+abbrev pub Row : List ℕ → Type 0
+Row xs = (length xs ≡ 4) × specs.AtMost 255 xs
+
+-- `rows` is what its four elements are, each a row.
+pub rows-are : {a b c d : List ℕ} (rows : List (List ℕ)) → length rows ≡ 4
+    → ((i : ℕ) (row : List ℕ) → get_elem? rows i ≡ some row → length row ≡ 4)
+    → ((i : ℕ) (row : List ℕ) → get_elem? rows i ≡ some row
+      → (j item : ℕ) → get_elem? row j ≡ some item → item < 2 ^ 8)
+    → get_elem? rows 0 ≡ some a → get_elem? rows 1 ≡ some b → get_elem? rows 2 ≡ some c → get_elem? rows 3 ≡ some d
+    → ([ a, b, c, d ] ≡ rows) × Row a × Row b × Row c × Row d
+rows-are rows is long small a b c d =
+    let row : (i : ℕ) (row : List ℕ) → get_elem? rows i ≡ some row → Row row =
+      λ i row is. (long i row is, Exact.samples row (small i row is)) in
+    (Exact.elements4 rows is a b c d, row 0 _ a, row 1 _ b, row 2 _ c, row 3 _ d)
+
+
+-- Four rows, two in each vector.
+mod _ (s0 s1 s2 s3 p0 p1 p2 p3 : List ℕ) where
+  differences-exact : Row s0 → Row s1 → Row s2 → Row s3 → Row p0 → Row p1 → Row p2 → Row p3
+      → let first = zip_with Simd.i16.sub (map pos (s0 ++ s1)) (map pos (p0 ++ p1)) in
+        let second = zip_with Simd.i16.sub (map pos (s2 ++ s3)) (map pos (p2 ++ p3)) in
+        (first ++ second ≡ specs.differences (specs.joined [ s0, s1, s2, s3 ]) (specs.joined [ p0, p1, p2, p3 ]))
+        × TransformWithin 255 (first ++ second)
+  differences-exact a b c d e f g h =
+      let one = Exact.byte-differences (s0 ++ s1) (p0 ++ p1) (Exact.at-most-joined 255 s0 s1 a.1 b.1) (Exact.at-most-joined 255 p0 p1 e.1 f.1) in
+      let two = Exact.byte-differences (s2 ++ s3) (p2 ++ p3) (Exact.at-most-joined 255 s2 s3 c.1 d.1) (Exact.at-most-joined 255 p2 p3 g.1 h.1) in
+      let both = ap₂ ◌++◌ one.0 two.0 in
+      (both ∙ sym (Exact.zip-append (λ s p. pos s -ℤ pos p) (s0 ++ s1) (p0 ++ p1) (s2 ++ s3) (p2 ++ p3) (grind only (a.0, b.0, e.0, f.0)))
+          ∙ ap₂ specs.differences (Exact.four s0 s1 s2 s3) (Exact.four p0 p1 p2 p3),
+        subst (TransformWithin 255) (sym both) (Exact.joined 255 _ _ one.1 two.1))
+
+pub transform_vectors-differences-returns-clause-is {𝓁} : transform_vectors-differences-returns-clause-is-goal {𝓁}
+transform_vectors-differences-returns-clause-is known =
+    let r = known.ranges in
+    let (src-is, a, b, c, d) = rows-are known.args.rows.src r.rows-src-length r.rows-src-items-length r.rows-src-items-items
+      known.element-src.is known.element-src-2.is known.element-src-3.is known.element-src-4.is in
+    let (pred-is, e, f, g, h) = rows-are known.args.rows.pred r.rows-pred-length r.rows-pred-items-length r.rows-pred-items-items
+      known.element-pred.is known.element-pred-2.is known.element-pred-3.is known.element-pred-4.is in
+    let it = differences-exact _ _ _ _ _ _ _ _ a b c d e f g h in
+    let x = known.sub.ensures.value ∙ ap₂ (zip_with Simd.i16.sub) known.widened.ensures.value known.widened-2.ensures.value in
+    let y = known.sub-2.ensures.value ∙ ap₂ (zip_with Simd.i16.sub) known.widened-3.ensures.value known.widened-4.ensures.value in
+    ap₂ ◌++◌ x y ∙ it.0 ∙ ap₂ (λ a b. specs.differences (specs.joined a) (specs.joined b)) src-is pred-is
+
+pub transform_vectors-differences-returns-clause-bounds {𝓁} : transform_vectors-differences-returns-clause-bounds-goal {𝓁}
+transform_vectors-differences-returns-clause-bounds known =
+    let r = known.ranges in
+    let (src-is, a, b, c, d) = rows-are known.args.rows.src r.rows-src-length r.rows-src-items-length r.rows-src-items-items
+      known.element-src.is known.element-src-2.is known.element-src-3.is known.element-src-4.is in
+    let (pred-is, e, f, g, h) = rows-are known.args.rows.pred r.rows-pred-length r.rows-pred-items-length r.rows-pred-items-items
+      known.element-pred.is known.element-pred-2.is known.element-pred-3.is known.element-pred-4.is in
+    let it = differences-exact _ _ _ _ _ _ _ _ a b c d e f g h in
+    let x = known.sub.ensures.value ∙ ap₂ (zip_with Simd.i16.sub) known.widened.ensures.value known.widened-2.ensures.value in
+    let y = known.sub-2.ensures.value ∙ ap₂ (zip_with Simd.i16.sub) known.widened-3.ensures.value known.widened-4.ensures.value in
+    subst (TransformWithin 255) (sym (ap₂ ◌++◌ x y)) it.1
+
+mod _ (d c t r w : List ℤ) (small : TransformWithin 255 d)
+    (c-is : (limit : ℕ) → limit ≤ 5461 → TransformWithin limit d → (c ≡ product core d) × TransformWithin (6 * limit) c)
+    (t-is : t ≡ transposed c)
+    (r-is : (limit : ℕ) → limit ≤ 5461 → TransformWithin limit t → (r ≡ product core t) × TransformWithin (6 * limit) r)
+    (w-is : w ≡ transposed r) where
+  forward-exact : (w ≡ transform core d) × TransformWithin 9180 w
+  forward-exact =
+      let c' = c-is 255 omega small in
+      let r' = r-is 1530 omega (subst (TransformWithin 1530) (sym t-is) (transposed-within 1530 c c'.1)) in
+      (w-is ∙ ap transposed (r'.0 ∙ ap (product core) (t-is ∙ ap transposed c'.0)) ∙ rows-are-columns core d,
+        subst (TransformWithin 9180) (sym w-is) (transposed-within 9180 r r'.1))
+
+pub transform_vectors-joined-returns {𝓁} : transform_vectors-joined-returns-goal {𝓁}
+unfolding Exact.shuffled
+transform_vectors-joined-returns known =
+    Exact.whole16 known.args.first known.args.second (length-both known.args.first known.args.second known.requires.0 known.requires.1)
+
+pub transform_vectors-forward-returns {𝓁} : transform_vectors-forward-returns-goal {𝓁}
+transform_vectors-forward-returns known =
+    let it = forward-exact (known.differences.result.0 ++ known.differences.result.1)
+      (known.core_transform-columns.result.0 ++ known.core_transform-columns.result.1)
+      (known.transposed.result.0 ++ known.transposed.result.1)
+      (known.core_transform.result.0 ++ known.core_transform.result.1)
+      (known.transposed-a.result.0 ++ known.transposed-a.result.1)
+      known.differences.ensures.bounds known.core_transform-columns.ensures.is known.transposed.ensures.is
+      known.core_transform.ensures.is known.transposed-a.ensures.is in
+    known.to_array.ensures.value ∙ known.joined.ensures.value ∙ it.0 ∙ ap (transform core) known.differences.ensures.is
+
+pub transform_vectors-forward-invariant_of-result {𝓁} : transform_vectors-forward-invariant_of-result-goal {𝓁}
+transform_vectors-forward-invariant_of-result known =
+    let it = forward-exact (known.differences.result.0 ++ known.differences.result.1)
+      (known.core_transform-columns.result.0 ++ known.core_transform-columns.result.1)
+      (known.transposed.result.0 ++ known.transposed.result.1)
+      (known.core_transform.result.0 ++ known.core_transform.result.1)
+      (known.transposed-a.result.0 ++ known.transposed-a.result.1)
+      known.differences.ensures.bounds known.core_transform-columns.ensures.is known.transposed.ensures.is
+      known.core_transform.ensures.is known.transposed-a.ensures.is in
+    record { small = subst (TransformWithin 9180) (sym (known.to_array.ensures.value ∙ known.joined.ensures.value)) it.1 }

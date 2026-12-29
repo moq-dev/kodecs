@@ -1,0 +1,173 @@
+//! The kernels on eight lanes at a time. A vector holds two rows.
+
+use crate::transform_blocks::Rows;
+use crate::{Coefficients, Levels, Qp};
+use std::simd::{Select, cmp::*, num::*, prelude::*};
+
+/// Two rows, and the two after them.
+type Pair = (i16x8, i16x8);
+
+#[inline(always)]
+fn widened(first: [u8; 4], second: [u8; 4]) -> i16x8
+    ensures { result ≡ specs.widened (first ++ second) }
+{
+    let (first, second) = (u8x4::from_array(first).cast::<i16>(), u8x4::from_array(second).cast::<i16>());
+    first.shuffle(second, [0, 1, 2, 3, 4, 5, 6, 7])
+}
+
+#[inline(always)]
+fn differences(rows: Rows<4>) -> Pair
+    ensures counts { (length result.0 ≡ 8) × (length result.1 ≡ 8) }
+    ensures is { result.0 ++ result.1 ≡ specs.differences (specs.joined rows.src) (specs.joined rows.pred) }
+    ensures bounds { specs.TransformWithin 255 (result.0 ++ result.1) }
+{
+    let Rows { src, pred } = rows;
+    (
+        widened(src[0], src[1]) - widened(pred[0], pred[1]),
+        widened(src[2], src[3]) - widened(pred[2], pred[3]),
+    )
+}
+
+/// The Hadamard transform of each column, with its last two rows swapped.
+#[inline(always)]
+fn hadamard(rows: Pair) -> Pair
+    requires { (length rows.0 ≡ 8) × (length rows.1 ≡ 8) × specs.TransformWithin 255 (rows.0 ++ rows.1) }
+    ensures counts { (length result.0 ≡ 8) × (length result.1 ≡ 8) }
+    ensures is { result.0 ++ result.1 ≡ specs.product specs.hadamard_by_halves (rows.0 ++ rows.1) }
+    ensures bounds { specs.TransformWithin 1020 (result.0 ++ result.1) }
+{
+    let sums = rows.0 + rows.1;
+    let differences = rows.0 - rows.1;
+    let even = sums.shuffle(differences, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let odd = sums.shuffle(differences, [4, 5, 6, 7, 12, 13, 14, 15]);
+    (even + odd, even - odd)
+}
+
+#[inline(always)]
+pub fn satd(rows: Rows<4>) -> u32
+    ensures { result ≡ specs.satd (specs.joined rows.src) (specs.joined rows.pred) }
+{
+    let columns = hadamard(differences(rows));
+    // Then half of the transform of each row.
+    let left = columns.0.shuffle(columns.1, [0, 1, 4, 5, 8, 9, 12, 13]);
+    let right = columns.0.shuffle(columns.1, [2, 3, 6, 7, 10, 11, 14, 15]);
+    let sums = left + right;
+    let differences = left - right;
+    let even = sums.shuffle(differences, [0, 2, 4, 6, 8, 10, 12, 14]);
+    let odd = sums.shuffle(differences, [1, 3, 5, 7, 9, 11, 13, 15]);
+    // The other half would add and subtract these, and |a + b| + |a - b| is twice the larger of |a| and |b|.
+    even.abs().simd_max(odd.abs()).reduce_sum() as u32
+}
+
+/// The core transform of each column.
+#[inline(always)]
+fn core_transform(rows: Pair) -> Pair
+    requires { (length rows.0 ≡ 8) × (length rows.1 ≡ 8) }
+    ensures counts { (length result.0 ≡ 8) × (length result.1 ≡ 8) }
+    ensures is {
+        (limit : ℕ) → limit ≤ 5461 → specs.TransformWithin limit (rows.0 ++ rows.1)
+        → (result.0 ++ result.1 ≡ specs.product specs.core (rows.0 ++ rows.1))
+          × specs.TransformWithin (6 * limit) (result.0 ++ result.1)
+    }
+{
+    let turned = rows.1.swizzle([4, 5, 6, 7, 0, 1, 2, 3]);
+    let sums = rows.0 + turned;
+    let differences = rows.0 - turned;
+    let outer = sums.shuffle(differences, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let inner = sums.shuffle(differences, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let twice = i16x8::from_array([1, 1, 1, 1, 2, 2, 2, 2]);
+    (outer * twice + inner, outer - inner * twice)
+}
+
+#[inline(always)]
+fn transposed(rows: Pair) -> Pair
+    requires { (length rows.0 ≡ 8) × (length rows.1 ≡ 8) }
+    ensures counts { (length result.0 ≡ 8) × (length result.1 ≡ 8) }
+    ensures is { result.0 ++ result.1 ≡ specs.transposed (rows.0 ++ rows.1) }
+{
+    (
+        rows.0.shuffle(rows.1, [0, 4, 8, 12, 1, 5, 9, 13]),
+        rows.0.shuffle(rows.1, [2, 6, 10, 14, 3, 7, 11, 15]),
+    )
+}
+
+/// All lanes as one vector, which leaves in one store.
+#[inline(always)]
+fn joined(first: i16x8, second: i16x8) -> i16x16
+    requires { (length first ≡ 8) × (length second ≡ 8) }
+    ensures { result ≡ first ++ second }
+{
+    first.shuffle(second, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+}
+
+#[inline(always)]
+pub fn forward(rows: Rows<4>) -> Coefficients
+    ensures { result.raster ≡ specs.forward (specs.joined rows.src) (specs.joined rows.pred) }
+{
+    let columns = core_transform(differences(rows));
+    let (a, b) = transposed(core_transform(transposed(columns)));
+    Coefficients { raster: joined(a, b).to_array() }
+}
+
+/// What to multiply each coefficient of two rows by, for each remainder of a QP by 6.
+const WEIGHTS: [[u32; 8]; 6] = [
+    [13107, 8066, 13107, 8066, 8066, 5243, 8066, 5243],
+    [11916, 7490, 11916, 7490, 7490, 4660, 7490, 4660],
+    [10082, 6554, 10082, 6554, 6554, 4194, 6554, 4194],
+    [9362, 5825, 9362, 5825, 5825, 3647, 5825, 3647],
+    [8192, 5243, 8192, 5243, 5243, 3355, 5243, 3355],
+    [7282, 4559, 7282, 4559, 4559, 2893, 4559, 2893],
+];
+
+#[inline(always)]
+fn quantized(coefficients: i16x16, weights: u32x16, third: u32, shift: u32) -> i16x16
+    requires counts { (length coefficients ≡ 16) × (length weights ≡ 16) }
+    requires small { specs.TransformWithin 9180 coefficients × specs.AtMost 13107 weights }
+    requires rounds { (15 ≤ shift) × (shift < 24) × (third ≡ 2 ^ shift / 3) }
+    ensures { result ≡ specs.quantized shift coefficients weights }
+{
+    let magnitudes = coefficients.abs().cast::<u32>();
+    let levels = ((magnitudes * weights + u32x16::splat(third)) >> u32x16::splat(shift)).cast::<i16>();
+    coefficients.simd_lt(i16x16::splat(0)).select(-levels, levels)
+}
+
+#[inline(always)]
+fn quantized_round(coefficients: i16x16, weights: u32x16, round: u32, shift: u32) -> i16x16
+    requires counts { (length coefficients ≡ 16) × (length weights ≡ 16) }
+    requires small { specs.TransformWithin 9180 coefficients × specs.AtMost 13107 weights }
+    requires rounds { (15 ≤ shift) × (shift < 24) × (round ≤ 2 ^ shift) }
+    ensures { result ≡ specs.quantized_round shift round coefficients weights }
+{
+    let magnitudes = coefficients.abs().cast::<u32>();
+    let levels = ((magnitudes * weights + u32x16::splat(round)) >> u32x16::splat(shift)).cast::<i16>();
+    coefficients.simd_lt(i16x16::splat(0)).select(-levels, levels)
+}
+
+#[inline(always)]
+pub fn quant(coefficients: &Coefficients, qp: Qp, skip_dc: bool) -> Levels
+    ensures scan { result.scan ≡ specs.scan coefficients.now.raster qp.value skip_dc }
+    ensures nonzero { result.nonzero ≡ specs.nonzero result.scan }
+{
+    quant_round(coefficients, qp, skip_dc, 3)
+}
+
+/// Quantization with the encoder's selectable rounding fraction.
+pub fn quant_round(coefficients: &Coefficients, qp: Qp, skip_dc: bool, rounding: u32) -> Levels
+    requires { rounding > 0 }
+    ensures scan { result.scan ≡ specs.scan_round coefficients.now.raster qp.value skip_dc ((2 ^ (15 + qp.value / 6)) / rounding) }
+    ensures nonzero { result.nonzero ≡ specs.nonzero result.scan }
+{
+    let weights = u32x8::from_array(WEIGHTS[(qp.value % 6) as usize]);
+    let weights = weights.shuffle(weights, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let shift = 15 + (qp.value / 6) as u32;
+    let round = (1u32 << shift) / rounding;
+    let levels = quantized_round(i16x16::from_array(coefficients.raster), weights, round, shift);
+    let zero = i16x16::splat(0);
+    let scan = if skip_dc {
+        levels.shuffle(zero, [1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15, 16])
+    } else {
+        levels.swizzle([0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15])
+    };
+    let nonzero = scan.simd_ne(zero).select(i16x16::splat(-1), zero);
+    Levels { scan: scan.to_array(), nonzero: (-nonzero.reduce_sum()) as u8 }
+}

@@ -37,7 +37,7 @@ prod LOC) had grown into monolithic bottlenecks serialized behind
 three parallel waves with disjoint Rust module ownership:
 
 - **Wave 1 (unblocked immediately, parallel with PR `#766`)**:
-  - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
+  - syntax and transforms
     (`syntax/{bits,header,nal,parser,pps,scaling,slice,sps}.rs`,
     `decode/transform*`, and `encode/kernels.rs` SATD, transform, and
     quantization kernels)
@@ -111,7 +111,6 @@ Shared rules for every child:
 
 ## Related
 
-- [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)

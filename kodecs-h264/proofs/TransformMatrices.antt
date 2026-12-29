@@ -1,0 +1,133 @@
+-- What the matrices say of the lanes, where nothing wraps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.kodecs_h264.crate.proofs.TransformExact use magnitude-add, on8, shuffled, twice, within-get
+from Rattle.kodecs_h264.specs use AtMost, TransformWithin, core, each_row, entry, hadamard_by_halves, matrix, product, transform, transposed
+from RattleIntegers.Integer use magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from native.List use get_or, length
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Sixteen numbers, each by itself.
+pub cells : {x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 y11 y12 y13 y14 y15 : ℤ}
+    → x0 ≡ y0 → x1 ≡ y1 → x2 ≡ y2 → x3 ≡ y3 → x4 ≡ y4 → x5 ≡ y5 → x6 ≡ y6 → x7 ≡ y7 → x8 ≡ y8 → x9 ≡ y9 → x10 ≡ y10 → x11 ≡ y11 → x12 ≡ y12 → x13 ≡ y13 → x14 ≡ y14 → x15 ≡ y15
+    → ◌≡◌ {A = List ℤ} [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ] [ y0, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15 ]
+cells p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 =
+    λ i. [ p0 i, p1 i, p2 i, p3 i, p4 i, p5 i, p6 i, p7 i, p8 i, p9 i, p10 i, p11 i, p12 i, p13 i, p14 i, p15 i ]
+
+-- Both ends of a column's butterflies.
+unfoldable pub hadamard-lanes : (a b : List ℤ) → List ℤ
+hadamard-lanes a b =
+    let s = zip_with ◌+ℤ◌ a b in
+    let d = zip_with ◌-ℤ◌ a b in
+    let even = shuffled [ 0, 1, 2, 3, 8, 9, 10, 11 ] s d in
+    let odd = shuffled [ 4, 5, 6, 7, 12, 13, 14, 15 ] s d in
+    zip_with ◌+ℤ◌ even odd ++ zip_with ◌-ℤ◌ even odd
+
+pub half0 : (a b c d : ℤ) → (a +ℤ c) +ℤ (b +ℤ d) ≡ pos 1 *ℤ a +ℤ pos 1 *ℤ b +ℤ pos 1 *ℤ c +ℤ pos 1 *ℤ d
+half0 a b c d = grind
+
+pub half1 : (a b c d : ℤ) → (a -ℤ c) +ℤ (b -ℤ d) ≡ pos 1 *ℤ a +ℤ pos 1 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ negsuc 0 *ℤ d
+half1 a b c d = grind
+
+pub half2 : (a b c d : ℤ) → (a +ℤ c) -ℤ (b +ℤ d) ≡ pos 1 *ℤ a +ℤ negsuc 0 *ℤ b +ℤ pos 1 *ℤ c +ℤ negsuc 0 *ℤ d
+half2 a b c d = grind
+
+pub half3 : (a b c d : ℤ) → (a -ℤ c) -ℤ (b -ℤ d) ≡ pos 1 *ℤ a +ℤ negsuc 0 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ pos 1 *ℤ d
+half3 a b c d = grind
+
+pub hadamard-is : (a b : List ℤ) → length a ≡ 8 → length b ≡ 8 → hadamard-lanes a b ≡ product hadamard_by_halves (a ++ b)
+unfolding hadamard-lanes shuffled zip_with
+hadamard-is a b a8 b8 = on8 (pos 0) (λ a. hadamard-lanes a b ≡ product hadamard_by_halves (a ++ b))
+    (λ a0 a1 a2 a3 a4 a5 a6 a7. on8 (pos 0)
+      (λ b. let a = [ a0, a1, a2, a3, a4, a5, a6, a7 ] in hadamard-lanes a b ≡ product hadamard_by_halves (a ++ b))
+      (λ b0 b1 b2 b3 b4 b5 b6 b7.
+        cells (half0 a0 a4 b0 b4) (half0 a1 a5 b1 b5) (half0 a2 a6 b2 b6) (half0 a3 a7 b3 b7) (half1 a0 a4 b0 b4) (half1 a1 a5 b1 b5) (half1 a2 a6 b2 b6) (half1 a3 a7 b3 b7) (half2 a0 a4 b0 b4) (half2 a1 a5 b1 b5) (half2 a2 a6 b2 b6) (half2 a3 a7 b3 b7) (half3 a0 a4 b0 b4) (half3 a1 a5 b1 b5) (half3 a2 a6 b2 b6) (half3 a3 a7 b3 b7)) b b8) a a8
+
+unfoldable pub core-lanes : (a b : List ℤ) → List ℤ
+core-lanes a b =
+    let turned = shuffled [ 4, 5, 6, 7, 0, 1, 2, 3 ] b b in
+    let s = zip_with ◌+ℤ◌ a turned in
+    let d = zip_with ◌-ℤ◌ a turned in
+    let outer = shuffled [ 0, 1, 2, 3, 8, 9, 10, 11 ] s d in
+    let inner = shuffled [ 4, 5, 6, 7, 12, 13, 14, 15 ] s d in
+    zip_with ◌+ℤ◌ (zip_with ◌*ℤ◌ outer twice) inner ++ zip_with ◌-ℤ◌ outer (zip_with ◌*ℤ◌ inner twice)
+
+core0 : (a b c d : ℤ) → (a +ℤ d) *ℤ pos 1 +ℤ (b +ℤ c) ≡ pos 1 *ℤ a +ℤ pos 1 *ℤ b +ℤ pos 1 *ℤ c +ℤ pos 1 *ℤ d
+core0 a b c d = grind
+
+core1 : (a b c d : ℤ) → (a -ℤ d) *ℤ pos 2 +ℤ (b -ℤ c) ≡ pos 2 *ℤ a +ℤ pos 1 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ negsuc 1 *ℤ d
+core1 a b c d = grind
+
+core2 : (a b c d : ℤ) → (a +ℤ d) -ℤ (b +ℤ c) *ℤ pos 1 ≡ pos 1 *ℤ a +ℤ negsuc 0 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ pos 1 *ℤ d
+core2 a b c d = grind
+
+core3 : (a b c d : ℤ) → (a -ℤ d) -ℤ (b -ℤ c) *ℤ pos 2 ≡ pos 1 *ℤ a +ℤ negsuc 1 *ℤ b +ℤ pos 2 *ℤ c +ℤ negsuc 0 *ℤ d
+core3 a b c d = grind
+
+pub core-is : (a b : List ℤ) → length a ≡ 8 → length b ≡ 8 → core-lanes a b ≡ product core (a ++ b)
+unfolding core-lanes shuffled zip_with
+core-is a b a8 b8 = on8 (pos 0) (λ a. core-lanes a b ≡ product core (a ++ b))
+    (λ a0 a1 a2 a3 a4 a5 a6 a7. on8 (pos 0)
+      (λ b. let a = [ a0, a1, a2, a3, a4, a5, a6, a7 ] in core-lanes a b ≡ product core (a ++ b))
+      (λ b0 b1 b2 b3 b4 b5 b6 b7.
+        cells (core0 a0 a4 b0 b4) (core0 a1 a5 b1 b5) (core0 a2 a6 b2 b6) (core0 a3 a7 b3 b7) (core1 a0 a4 b0 b4) (core1 a1 a5 b1 b5) (core1 a2 a6 b2 b6) (core1 a3 a7 b3 b7) (core2 a0 a4 b0 b4) (core2 a1 a5 b1 b5) (core2 a2 a6 b2 b6) (core2 a3 a7 b3 b7) (core3 a0 a4 b0 b4) (core3 a1 a5 b1 b5) (core3 a2 a6 b2 b6) (core3 a3 a7 b3 b7)) b b8) a a8
+
+pub dots : (a b c d a' b' c' d' : ℤ)
+    → a' *ℤ a +ℤ b' *ℤ b +ℤ c' *ℤ c +ℤ d' *ℤ d ≡ a *ℤ a' +ℤ b *ℤ b' +ℤ c *ℤ c' +ℤ d *ℤ d'
+dots a b c d a' b' c' d' = grind
+
+pub same16 : {f g : ℕ → ℕ → ℤ} → ((i j : ℕ) → f i j ≡ g i j) → matrix f ≡ matrix g
+same16 is = λ k. matrix λ i j. is i j k
+
+-- The rows of a transform are the columns of the other side's.
+pub rows-are-columns : (a x : List ℤ) → transposed (product a (transposed (product a x))) ≡ transform a x
+rows-are-columns a x = go (product a x)
+  where
+    go : (y : List ℤ) → transposed (product a (transposed y)) ≡ product y (transposed a)
+    go y = same16 λ i j. dots (entry y i 0) (entry y i 1) (entry y i 2) (entry y i 3) (entry a j 0) (entry a j 1) (entry a j 2) (entry a j 3)
+
+pub transposed-within : (m : ℕ) (x : List ℤ) → TransformWithin m x → TransformWithin m (transposed x)
+transposed-within m x p =
+    let at : (i : ℕ) → magnitude (get_or x i (pos 0)) ≤ m = λ i. within-get m x i p in
+    (at 0, (at 4, (at 8, (at 12, (at 1, (at 5, (at 9, (at 13, (at 2, (at 6, (at 10, (at 14, (at 3, (at 7, (at 11, (at 15, tt))))))))))))))))
+
+-- ---- Sizes
+
+magnitude-times : (a x : ℤ) → magnitude (a *ℤ x) ≡ magnitude a * magnitude x
+magnitude-times a x = grind
+
+term-bound : (m : ℕ) (a x : ℤ) → magnitude x ≤ m → magnitude (a *ℤ x) ≤ magnitude a * m
+term-bound m a x p = omega (magnitude-times a x, mul-le-mul_left (magnitude a) p)
+
+dot-bound : (m w : ℕ) (a b c d x y z t : ℤ) → magnitude a + magnitude b + magnitude c + magnitude d ≤ w
+    → magnitude x ≤ m → magnitude y ≤ m → magnitude z ≤ m → magnitude t ≤ m
+    → magnitude (a *ℤ x +ℤ b *ℤ y +ℤ c *ℤ z +ℤ d *ℤ t) ≤ w * m
+dot-bound m w a b c d x y z t sums p q r s =
+    let two = magnitude-add (magnitude a * m) (magnitude b * m) (a *ℤ x) (b *ℤ y) (term-bound m a x p) (term-bound m b y q) in
+    let three = magnitude-add (magnitude a * m + magnitude b * m) (magnitude c * m) (a *ℤ x +ℤ b *ℤ y) (c *ℤ z) two (term-bound m c z r) in
+    let all = magnitude-add (magnitude a * m + magnitude b * m + magnitude c * m) (magnitude d * m) (a *ℤ x +ℤ b *ℤ y +ℤ c *ℤ z) (d *ℤ t)
+      three (term-bound m d t s) in
+    let most : (magnitude a + magnitude b + magnitude c + magnitude d) * m ≤ w * m = mul-le-mul_right m sums in
+    omega (all, most)
+
+-- How far the numbers of each row of a matrix are from 0, together.
+abbrev pub reach : (a : List ℤ) (row : ℕ) → ℕ
+reach a i = magnitude (entry a i 0) + magnitude (entry a i 1) + magnitude (entry a i 2) + magnitude (entry a i 3)
+
+pub product-within : (m w : ℕ) (a x : List ℤ) → reach a 0 ≤ w → reach a 1 ≤ w → reach a 2 ≤ w → reach a 3 ≤ w
+    → TransformWithin m x → TransformWithin (w * m) (product a x)
+product-within m w a x r0 r1 r2 r3 p =
+    let at : (i : ℕ) → magnitude (get_or x i (pos 0)) ≤ m = λ i. within-get m x i p in
+    let e : (i j : ℕ) → reach a i ≤ w → magnitude (entry a i 0 *ℤ entry x 0 j +ℤ entry a i 1 *ℤ entry x 1 j +ℤ entry a i 2 *ℤ entry x 2 j +ℤ entry a i 3 *ℤ entry x 3 j) ≤ w * m =
+      λ i j r. dot-bound m w (entry a i 0) (entry a i 1) (entry a i 2) (entry a i 3) (entry x 0 j) (entry x 1 j) (entry x 2 j) (entry x 3 j) r
+        (at (4 * 0 + j)) (at (4 * 1 + j)) (at (4 * 2 + j)) (at (4 * 3 + j)) in
+    (e 0 0 r0, (e 0 1 r0, (e 0 2 r0, (e 0 3 r0, (e 1 0 r1, (e 1 1 r1, (e 1 2 r1, (e 1 3 r1, (e 2 0 r2, (e 2 1 r2, (e 2 2 r2, (e 2 3 r2, (e 3 0 r3, (e 3 1 r3, (e 3 2 r3, (e 3 3 r3, tt))))))))))))))))
+
+-- A transform of the rows, and then of the columns, from the left alone.
+pub each-row-within : (m w : ℕ) (a x : List ℤ) → reach a 0 ≤ w → reach a 1 ≤ w → reach a 2 ≤ w → reach a 3 ≤ w
+    → TransformWithin m x → TransformWithin (w * m) (each_row a x)
+each-row-within m w a x r0 r1 r2 r3 p =
+    transposed-within (w * m) (product a (transposed x))
+      (product-within m w a (transposed x) r0 r1 r2 r3 (transposed-within m x p))

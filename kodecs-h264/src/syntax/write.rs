@@ -842,7 +842,14 @@ impl<'a> PpsBuilder<'a> {
 
 	/// The PPS, as the parser reads it back against its SPS, or the error it reports.
 	pub fn build(self) -> Result<Pps, Error> {
-		Pps::parse(&pps_rbsp(&self.pps)?, self.sps)
+		let mut parser = crate::api::Parser::new(usize::MAX);
+		let sps = nal_bytes(0x67, &sps_rbsp(self.sps)?);
+		let pps = nal_bytes(0x68, &pps_rbsp(&self.pps)?);
+		parser.parse(&sps)?;
+		match parser.parse(&pps)? {
+			crate::api::Unit::Pps { pps, .. } => Ok(pps),
+			_ => Err(Error::Unsupported),
+		}
 	}
 }
 
@@ -941,8 +948,26 @@ impl<'a> SliceHeaderBuilder<'a> {
 		let mut w = slice_bits(&self.header, nal, self.sps, self.pps)?;
 		// The parser requires slice data after the header: one set bit stands in for it.
 		w.bit(true);
-		SliceHeader::parse(&w.trailing(), nal, self.sps, self.pps)
+		let mut parser = crate::api::Parser::new(usize::MAX);
+		let sps = nal_bytes(0x67, &sps_rbsp(self.sps)?);
+		let pps = nal_bytes(0x68, &pps_rbsp(self.pps)?);
+		parser.parse(&sps)?;
+		parser.parse(&pps)?;
+		let first = (nal.ref_idc << 5) | nal.type_.value();
+		let slice = nal_bytes(first, &w.trailing());
+		match parser.parse(&slice)? {
+			crate::api::Unit::Slice { header, .. } => Ok(header),
+			_ => Err(Error::Unsupported),
+		}
 	}
+}
+
+/// Builds one unframed NAL unit from its header and RBSP for the generated parser.
+fn nal_bytes(header: u8, rbsp: &[u8]) -> Vec<u8> {
+	let mut nal = Vec::with_capacity(rbsp.len() + 1);
+	nal.push(header);
+	escape(rbsp, &mut nal);
+	nal
 }
 
 #[cfg(test)]

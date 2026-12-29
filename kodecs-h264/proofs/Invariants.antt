@@ -10,6 +10,13 @@ from native.List use get_elem?, get_or, length
 from std.Bool use Bool
 from std.List use List, [], ◌++◌
 from std.Path use ◌≡◌
+from Rattle.rbsp.specs use Reads, left
+from RattleIntegers.Integer use ℤ
+from Rattle.kodecs_h264.crate.given use transform_scalar-quant-given
+from Rattle.kodecs_h264.specs use level, nonzero, zigzag
+
+abbrev pub nal-data_follows {𝓁} : given.nal-data_follows-given {𝓁, _}
+nal-data_follows = record { bytes = λ now. now.zeros ≤ 2; bytes-measure = λ now. length now.payload - now.i }
 
 -- What a loop over rows keeps: both slices have the rows that are left.
 abbrev pub Rows : (width more : ℕ) (dst before src : List ℕ) (dst_stride src_stride to from left height : ℕ) → Type 0
@@ -201,7 +208,7 @@ dpb-impl-Core-flush = record {
 
 abbrev pub dpb-impl-Core-room {𝓁} : given.dpb-impl-Core-room-given {𝓁, _}
 dpb-impl-Core-room = record {
-  room = λ now. specs.Sound now.self.old × specs.Within now.self.old.frames now.args.self.old.frames
+  room = λ now. specs.Sound now.self.old × specs.DpbWithin now.self.old.frames now.args.self.old.frames
     × (now.self.old.long_limit ≡ now.args.self.old.long_limit)
     × (now.referenced ≡ false → now.self.old.tolerant ≡ false → specs.is_late now.poc now.self.old.last ≡ false);
   room-measure = λ now. specs.waiting now.self.frames;
@@ -247,6 +254,63 @@ dpb-impl-Core-list = record {
     × (now.index ≤ length now.modifications.now)
     × (pos 0 ≤ℤ now.number) × (now.number <ℤ pos 4294967296);
   commands-measure = λ now. length now.modifications - now.index;
+}
+
+-- Ported SyntaxInvariants invariants.
+
+-- ---- NAL units
+
+abbrev pub nal-impl-Nalu-a-next {𝓁} : given.nal-impl-Nalu-a-next-given {𝓁, _}
+nal-impl-Nalu-a-next = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
+
+abbrev pub parser-impl-Parser-next {𝓁} : given.parser-impl-Parser-next-given {𝓁, _}
+parser-impl-Parser-next = record {
+  units = λ now. length now.stream.now ≤ length now.args.stream.now;
+  units-measure = λ now. length now.stream;
+}
+
+abbrev pub syntax_cases-stream_cases {𝓁} : given.syntax_cases-stream_cases-given {𝓁, _}
+syntax_cases-stream_cases = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
+
+-- ---- Parameter sets
+
+abbrev pub vui-impl-Hrd-optional {𝓁} : given.vui-impl-Hrd-optional-given {𝓁, _}
+vui-impl-Hrd-optional = record { cpbs = λ now. Reads now.r.old × (length now.cpbs ≡ now.i) }
+
+abbrev pub sps-impl-PicOrderCnt-read {𝓁} : given.sps-impl-PicOrderCnt-read-given {𝓁, _}
+sps-impl-PicOrderCnt-read = record { offsets = λ now. Reads now.r.old × (length now.offset_for_ref_frame ≡ now.i) }
+
+abbrev pub scaling-impl-Matrix-read {𝓁} : given.scaling-impl-Matrix-read-given {𝓁, _}
+scaling-impl-Matrix-read = record {
+  small = λ now. Reads now.r.old × (length now.lists_4x4 ≡ 16 * now.i);
+  large = λ now. Reads now.r.old × (length now.lists_4x4 ≡ 96) × (length now.lists_8x8 ≡ 64 * now.i);
+}
+
+-- ---- Slices
+
+abbrev pub slice-modifications {𝓁} : given.slice-modifications-given {𝓁, _}
+slice-modifications = record { operations = λ now. Reads now.r.old × (length now.ops ≡ now.i) }
+
+abbrev pub slice-impl-Weight-read_all {𝓁} : given.slice-impl-Weight-read_all-given {𝓁, _}
+slice-impl-Weight-read_all = record { weights = λ now. Reads now.r.old × (length now.all ≡ now.i) }
+
+abbrev pub slice-impl-Marking-read {𝓁} : given.slice-impl-Marking-read-given {𝓁, _}
+slice-impl-Marking-read = record { operations = λ now. Reads now.r.old × (length now.ops ≡ now.i) }
+
+-- Ported TransformInvariants invariants.
+
+-- The levels up to here are done, and the rest are still 0.
+abbrev pub Filled : (raster : List ℤ) (qp first i : ℕ) (levels : List ℤ) → Type 0
+Filled raster qp first i levels =
+    ((k : ℕ) → first + k < i → get_or levels k (pos 0) ≡ level raster qp (get_or zigzag (first + k) 0))
+    × ((k : ℕ) → i ≤ first + k → get_or levels k (pos 0) ≡ pos 0)
+
+abbrev pub transform_scalar-quant {𝓁} : transform_scalar-quant-given {𝓁, _}
+transform_scalar-quant = record {
+  scan = λ now.
+    (now.first ≤ now.i) × (now.i ≤ 16) × (now.count ≤ now.i) × (now.count ≡ nonzero now.levels)
+    × Filled now.args.coefficients.now.raster now.args.qp.value now.first now.i now.levels;
+  scan-measure = λ now. 16 - now.i;
 }
 
 abbrev pub encode_cabac-impl-States-count {𝓁} : given.encode_cabac-impl-States-count-given {𝓁, _}

@@ -1,0 +1,244 @@
+-- What the matrices say of the lanes of a strip, for each of its four blocks.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformStrip ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use cells, half0, half1, half2, half3
+from Rattle.kodecs_h264.crate.proofs.TransformSatd use any-order, fours, halves, larger, row
+from Rattle.kodecs_h264.specs use Each, TransformWithin, block, blocks, core, differences, hadamard, hadamard_by_halves, has_strip, magnitudes, product,
+    quad, rows, split, split_rows, sums, transform, transposed
+from RattleIntegers.Integer use magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from native.List use drop, drop-drop, get_or, length, length-drop, take
+from std.Bool use true
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub at : (row : List ℤ) (lane : ℕ) → ℤ
+at row lane = get_or row lane (pos 0)
+
+-- The same bound for the lanes of each vector and for those of each block.
+pub quads : (m : ℕ) (a b c d : List ℤ) → TransformWithin m (a ++ (b ++ (c ++ d))) → TransformWithin m a × TransformWithin m b × TransformWithin m c × TransformWithin m d
+quads m a b c d p =
+    let (pa, rest) = Exact.split m a (b ++ (c ++ d)) p in
+    let (pb, last) = Exact.split m b (c ++ d) rest in
+    let (pc, pd) = Exact.split m c d last in
+    (pa, pb, pc, pd)
+
+mod _ (m : ℕ) (row : List ℤ) (long : length row ≡ 16) where
+  pub gather : TransformWithin m (quad (pos 0) row 0) → TransformWithin m (quad (pos 0) row 4) → TransformWithin m (quad (pos 0) row 8) → TransformWithin m (quad (pos 0) row 12)
+      → TransformWithin m row
+  gather p q r s = subst (TransformWithin m) (sym (Exact.listed16 (pos 0) row long))
+      (Exact.joined m (quad (pos 0) row 0) (quad (pos 0) row 4 ++ (quad (pos 0) row 8 ++ quad (pos 0) row 12)) p (Exact.joined m (quad (pos 0) row 4) (quad (pos 0) row 8 ++ quad (pos 0) row 12) q (Exact.joined m (quad (pos 0) row 8) (quad (pos 0) row 12) r s)))
+
+mod _ (m : ℕ) (a b c d : List ℤ) (a16 : length a ≡ 16) (b16 : length b ≡ 16) (c16 : length c ≡ 16) (d16 : length d ≡ 16) where
+  pub by-vectors : Each (TransformWithin m) (split (pos 0) a b c d) → TransformWithin m a × TransformWithin m b × TransformWithin m c × TransformWithin m d
+  by-vectors (p, (q, (r, (s, _)))) =
+      let (p0, p1, p2, p3) = quads m (quad (pos 0) a 0) (quad (pos 0) b 0) (quad (pos 0) c 0) (quad (pos 0) d 0) p in
+      let (q0, q1, q2, q3) = quads m (quad (pos 0) a 4) (quad (pos 0) b 4) (quad (pos 0) c 4) (quad (pos 0) d 4) q in
+      let (r0, r1, r2, r3) = quads m (quad (pos 0) a 8) (quad (pos 0) b 8) (quad (pos 0) c 8) (quad (pos 0) d 8) r in
+      let (s0, s1, s2, s3) = quads m (quad (pos 0) a 12) (quad (pos 0) b 12) (quad (pos 0) c 12) (quad (pos 0) d 12) s in
+      (gather m a a16 p0 q0 r0 s0, gather m b b16 p1 q1 r1 s1, gather m c c16 p2 q2 r2 s2, gather m d d16 p3 q3 r3 s3)
+
+  pub by-blocks : TransformWithin m a → TransformWithin m b → TransformWithin m c → TransformWithin m d → Each (TransformWithin m) (split (pos 0) a b c d)
+  by-blocks p q r s =
+      let (a0, a1, a2, a3) = spread a a16 p in let (b0, b1, b2, b3) = spread b b16 q in
+      let (c0, c1, c2, c3) = spread c c16 r in let (d0, d1, d2, d3) = spread d d16 s in
+      (block 0 a0 b0 c0 d0, (block 4 a1 b1 c1 d1, (block 8 a2 b2 c2 d2, (block 12 a3 b3 c3 d3, tt))))
+    where
+      spread : (row : List ℤ) → length row ≡ 16 → TransformWithin m row
+          → TransformWithin m (quad (pos 0) row 0) × TransformWithin m (quad (pos 0) row 4) × TransformWithin m (quad (pos 0) row 8) × TransformWithin m (quad (pos 0) row 12)
+      spread row long p = quads m (quad (pos 0) row 0) (quad (pos 0) row 4) (quad (pos 0) row 8) (quad (pos 0) row 12)
+          (subst (TransformWithin m) (Exact.listed16 (pos 0) row long) p)
+
+      block : (n : ℕ) → TransformWithin m (quad (pos 0) a n) → TransformWithin m (quad (pos 0) b n) → TransformWithin m (quad (pos 0) c n) → TransformWithin m (quad (pos 0) d n)
+          → TransformWithin m (quad (pos 0) a n ++ (quad (pos 0) b n ++ (quad (pos 0) c n ++ quad (pos 0) d n)))
+      block n p q r s = Exact.joined m (quad (pos 0) a n) (quad (pos 0) b n ++ (quad (pos 0) c n ++ quad (pos 0) d n)) p
+          (Exact.joined m (quad (pos 0) b n) (quad (pos 0) c n ++ quad (pos 0) d n) q (Exact.joined m (quad (pos 0) c n) (quad (pos 0) d n) r s))
+
+pub each-map : {A B : Type 0} {P : A → Type 0} {Q : B → Type 0} (f : A → B) → ((x : A) → P x → Q (f x))
+    → (xs : List A) → Each P xs → Each Q (map f xs)
+unfolding map
+each-map f all [] _ = tt
+each-map f all (x ∷ xs) (p, ps) = (all x p, each-map f all xs ps)
+
+pub weaker : (m n : ℕ) → m ≤ n → (xs : List ℤ) → TransformWithin m xs → TransformWithin n xs
+weaker m n le [] _ = tt
+weaker m n le (x ∷ xs) (p, ps) = (omega (p, le), weaker m n le xs ps)
+
+-- ---- Butterflies
+
+unfoldable lanes : (row : List ℤ) → List ℤ
+lanes row = [ at row 0, at row 1, at row 2, at row 3, at row 4, at row 5, at row 6, at row 7, at row 8, at row 9, at row 10, at row 11, at row 12, at row 13, at row 14, at row 15 ]
+
+unfoldable pub hadamard-rows : (a b c d : List ℤ) → List (List ℤ)
+hadamard-rows a b c d =
+    let s = zip_with ◌+ℤ◌ a c in let t = zip_with ◌+ℤ◌ b d in
+    let u = zip_with ◌-ℤ◌ a c in let v = zip_with ◌-ℤ◌ b d in
+    split (pos 0) (zip_with ◌+ℤ◌ s t) (zip_with ◌+ℤ◌ u v) (zip_with ◌-ℤ◌ s t) (zip_with ◌-ℤ◌ u v)
+
+unfoldable pub core-rows : (a b c d : List ℤ) → List (List ℤ)
+core-rows a b c d =
+    let s = zip_with ◌+ℤ◌ a d in let t = zip_with ◌+ℤ◌ b c in
+    let u = zip_with ◌-ℤ◌ a d in let v = zip_with ◌-ℤ◌ b c in
+    split (pos 0) (zip_with ◌+ℤ◌ s t) (zip_with ◌+ℤ◌ (zip_with ◌+ℤ◌ u u) v) (zip_with ◌-ℤ◌ s t) (zip_with ◌-ℤ◌ u (zip_with ◌+ℤ◌ v v))
+
+core0 : (a b c d : ℤ) → (a +ℤ d) +ℤ (b +ℤ c) ≡ pos 1 *ℤ a +ℤ pos 1 *ℤ b +ℤ pos 1 *ℤ c +ℤ pos 1 *ℤ d
+core0 a b c d = grind
+
+core1 : (a b c d : ℤ) → ((a -ℤ d) +ℤ (a -ℤ d)) +ℤ (b -ℤ c) ≡ pos 2 *ℤ a +ℤ pos 1 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ negsuc 1 *ℤ d
+core1 a b c d = grind
+
+core2 : (a b c d : ℤ) → (a +ℤ d) -ℤ (b +ℤ c) ≡ pos 1 *ℤ a +ℤ negsuc 0 *ℤ b +ℤ negsuc 0 *ℤ c +ℤ pos 1 *ℤ d
+core2 a b c d = grind
+
+core3 : (a b c d : ℤ) → (a -ℤ d) -ℤ ((b -ℤ c) +ℤ (b -ℤ c)) ≡ pos 1 *ℤ a +ℤ negsuc 1 *ℤ b +ℤ pos 2 *ℤ c +ℤ negsuc 0 *ℤ d
+core3 a b c d = grind
+
+-- A block whose rows these are.
+abbrev block-of : (f g h k : ℕ → ℤ) (n : ℕ) → List ℤ
+block-of f g h k n = [
+    f n, f (n + 1), f (n + 2), f (n + 3), g n, g (n + 1), g (n + 2), g (n + 3),
+    h n, h (n + 1), h (n + 2), h (n + 3), k n, k (n + 1), k (n + 2), k (n + 3)
+  ]
+
+mod _ (a b c d : List ℤ) (a16 : length a ≡ 16) (b16 : length b ≡ 16) (c16 : length c ≡ 16) (d16 : length d ≡ 16) where
+  -- As its lanes, so that they compute.
+  listed : (P : (a b c d : List ℤ) → List (List ℤ))
+      → P a b c d ≡ P (lanes a) (lanes b) (lanes c) (lanes d)
+  unfolding lanes
+  listed P = λ i. P (Exact.listed16 (pos 0) a a16 i) (Exact.listed16 (pos 0) b b16 i) (Exact.listed16 (pos 0) c c16 i) (Exact.listed16 (pos 0) d d16 i)
+
+  pub hadamard-is : hadamard-rows a b c d ≡ map (product hadamard_by_halves) (split (pos 0) a b c d)
+  unfolding hadamard-rows map zip_with lanes
+  hadamard-is = listed hadamard-rows ∙ λ i. [ one 0 i, one 4 i, one 8 i, one 12 i ]
+    where
+      one : (n : ℕ) → block-of (λ k. (at a k +ℤ at c k) +ℤ (at b k +ℤ at d k))
+          (λ k. (at a k -ℤ at c k) +ℤ (at b k -ℤ at d k))
+          (λ k. (at a k +ℤ at c k) -ℤ (at b k +ℤ at d k))
+          (λ k. (at a k -ℤ at c k) -ℤ (at b k -ℤ at d k)) n
+        ≡ product hadamard_by_halves (quad (pos 0) a n ++ quad (pos 0) b n ++ quad (pos 0) c n ++ quad (pos 0) d n)
+      one n = cells (half0 (at a n) (at b n) (at c n) (at d n)) (half0 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (half0 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (half0 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3))) (half1 (at a n) (at b n) (at c n) (at d n)) (half1 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (half1 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (half1 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3))) (half2 (at a n) (at b n) (at c n) (at d n)) (half2 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (half2 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (half2 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3))) (half3 (at a n) (at b n) (at c n) (at d n)) (half3 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (half3 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (half3 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3)))
+
+  pub core-is : core-rows a b c d ≡ map (product core) (split (pos 0) a b c d)
+  unfolding core-rows map zip_with lanes
+  core-is = listed core-rows ∙ λ i. [ one 0 i, one 4 i, one 8 i, one 12 i ]
+    where
+      one : (n : ℕ) → block-of (λ k. (at a k +ℤ at d k) +ℤ (at b k +ℤ at c k))
+          (λ k. ((at a k -ℤ at d k) +ℤ (at a k -ℤ at d k)) +ℤ (at b k -ℤ at c k))
+          (λ k. (at a k +ℤ at d k) -ℤ (at b k +ℤ at c k))
+          (λ k. (at a k -ℤ at d k) -ℤ ((at b k -ℤ at c k) +ℤ (at b k -ℤ at c k))) n
+        ≡ product core (quad (pos 0) a n ++ quad (pos 0) b n ++ quad (pos 0) c n ++ quad (pos 0) d n)
+      one n = cells (core0 (at a n) (at b n) (at c n) (at d n)) (core0 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (core0 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (core0 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3))) (core1 (at a n) (at b n) (at c n) (at d n)) (core1 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (core1 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (core1 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3))) (core2 (at a n) (at b n) (at c n) (at d n)) (core2 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (core2 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (core2 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3))) (core3 (at a n) (at b n) (at c n) (at d n)) (core3 (at a (n + 1)) (at b (n + 1)) (at c (n + 1)) (at d (n + 1))) (core3 (at a (n + 2)) (at b (n + 2)) (at c (n + 2)) (at d (n + 2))) (core3 (at a (n + 3)) (at b (n + 3)) (at c (n + 3)) (at d (n + 3)))
+
+-- ---- Differences
+
+unfoldable pub difference-rows : (s0 s1 s2 s3 p0 p1 p2 p3 : List ℕ) → List (List ℤ)
+difference-rows s0 s1 s2 s3 p0 p1 p2 p3 =
+    split (pos 0) (differences s0 p0) (differences s1 p1) (differences s2 p2) (differences s3 p3)
+
+mod _ (s0 s1 s2 s3 p0 p1 p2 p3 : List ℕ) where
+  pub differences-are : length s0 ≡ 16 → length s1 ≡ 16 → length s2 ≡ 16 → length s3 ≡ 16
+      → length p0 ≡ 16 → length p1 ≡ 16 → length p2 ≡ 16 → length p3 ≡ 16
+      → difference-rows s0 s1 s2 s3 p0 p1 p2 p3 ≡ zip_with differences (split 0 s0 s1 s2 s3) (split 0 p0 p1 p2 p3)
+  unfolding difference-rows zip_with
+  differences-are a b c d e f g h = λ i. difference-rows (Exact.listed16 0 s0 a i) (Exact.listed16 0 s1 b i) (Exact.listed16 0 s2 c i)
+      (Exact.listed16 0 s3 d i) (Exact.listed16 0 p0 e i) (Exact.listed16 0 p1 f i) (Exact.listed16 0 p2 g i) (Exact.listed16 0 p3 h i)
+
+-- ---- The sum of the magnitudes
+
+-- What the lanes of a block add up to, from the columns of the first transform.
+unfoldable pub half : (columns : List ℤ) → ℕ
+half t =
+    let lane : ℕ → ℕ = λ j. larger (magnitude (at t j +ℤ at t (8 + j))) (magnitude (at t (4 + j) +ℤ at t (12 + j)))
+      + larger (magnitude (at t j -ℤ at t (8 + j))) (magnitude (at t (4 + j) -ℤ at t (12 + j))) in
+    lane 0 + lane 1 + lane 2 + lane 3
+
+unfoldable pub half-rows : (a b c d : List ℤ) → List ℤ
+half-rows a b c d = zip_with ◌+ℤ◌ (map pos (halves (zip_with ◌+ℤ◌ a c) (zip_with ◌+ℤ◌ b d)))
+    (map pos (halves (zip_with ◌-ℤ◌ a c) (zip_with ◌-ℤ◌ b d)))
+
+mod _ (a b c d : List ℤ) (a16 : length a ≡ 16) (b16 : length b ≡ 16) (c16 : length c ≡ 16) (d16 : length d ≡ 16) where
+  pub sums-are : sums (half-rows a b c d) ≡ map (λ t. pos (half t)) (split (pos 0) a b c d)
+  unfolding half-rows half halves map zip_with
+  sums-are = λ i. sums (half-rows (Exact.listed16 (pos 0) a a16 i) (Exact.listed16 (pos 0) b b16 i) (Exact.listed16 (pos 0) c c16 i) (Exact.listed16 (pos 0) d d16 i))
+
+four-rows : (a b c d e f g h : ℕ) {r0 r1 r2 r3 : ℕ}
+    → 2 * a + 2 * b ≡ r0 → 2 * c + 2 * d ≡ r1 → 2 * e + 2 * f ≡ r2 → 2 * g + 2 * h ≡ r3
+    → 2 * (a + b + (c + d) + (e + f) + (g + h)) ≡ r0 + (r1 + (r2 + r3))
+four-rows a b c d e f g h p q r s = omega
+
+halved : (n m : ℕ) → 2 * n ≡ m → n ≡ (m + 1) / 2
+halved n m is = omega
+
+pub half-is : (d : List ℤ) → half (transposed (product hadamard_by_halves d)) ≡ (magnitudes (transform hadamard d) + 1) / 2
+unfolding half
+half-is d =
+    let x = product hadamard_by_halves d in
+    let line : (i : ℕ) → _ = λ i. row (get_or x (4 * i) (pos 0)) (get_or x (4 * i + 1) (pos 0)) (get_or x (4 * i + 2) (pos 0)) (get_or x (4 * i + 3) (pos 0)) in
+    halved _ _ (four-rows _ _ _ _ _ _ _ _ (line 0) (line 1) (line 2) (line 3) ∙ fours _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ∙ any-order d)
+
+pub halves-within : (m : ℕ) (a b : List ℤ) → TransformWithin m a → TransformWithin m b → TransformWithin m (map pos (halves a b))
+unfolding halves map zip_with
+halves-within m [] _ _ _ = tt
+halves-within m (x ∷ a) [] _ _ = tt
+halves-within m (x ∷ a) (y ∷ b) (p, ps) (q, qs) = (grind only (p, q), halves-within m a b ps qs)
+
+regroup : (a b c d : ℤ) → (a +ℤ b) +ℤ (c +ℤ d) ≡ a +ℤ b +ℤ c +ℤ d
+regroup a b c d = grind
+
+abbrev pub neighbors : List ℕ
+neighbors = [ 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14 ]
+
+abbrev pub next_pairs : List ℕ
+next_pairs = [ 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13 ]
+
+unfoldable pub added : (m : List ℤ) → List ℤ
+added m = let pairs = zip_with ◌+ℤ◌ m (Exact.shuffled neighbors m m) in zip_with ◌+ℤ◌ pairs (Exact.shuffled next_pairs pairs pairs)
+
+pub added-are : (m : List ℤ) → length m ≡ 16 → [ at (added m) 0, at (added m) 4, at (added m) 8, at (added m) 12 ] ≡ sums m
+unfolding added Exact.shuffled map zip_with
+added-are m long = (λ i. let m = Exact.listed16 (pos 0) m long i in [ at (added m) 0, at (added m) 4, at (added m) 8, at (added m) 12 ])
+    ∙ λ i. [ one 0 i, one 4 i, one 8 i, one 12 i ]
+  where
+    one : (n : ℕ) → (at m n +ℤ at m (n + 1)) +ℤ (at m (n + 2) +ℤ at m (n + 3)) ≡ at m n +ℤ at m (n + 1) +ℤ at m (n + 2) +ℤ at m (n + 3)
+    one n = regroup (at m n) (at m (n + 1)) (at m (n + 2)) (at m (n + 3))
+
+-- ---- Rows of a slice
+
+commuted : (m n : ℕ) (xs : List ℕ) → drop m (drop n xs) ≡ drop n (drop m xs)
+commuted m n xs = drop-drop m n xs ∙ ap (λ k. drop k xs) omega ∙ sym (drop-drop n m xs)
+
+quad-is : (n count : ℕ) (xs : List ℕ) → n + 4 ≤ count → count ≤ length xs → quad 0 (take count xs) n ≡ take 4 (drop n xs)
+unfolding get_or take drop length
+quad-is zero (suc (suc (suc (suc count)))) (a ∷ b ∷ c ∷ d ∷ xs) _ _ = refl
+quad-is zero (suc (suc (suc (suc count)))) (a ∷ b ∷ c ∷ []) _ long = absurd (omega long)
+quad-is zero (suc (suc (suc (suc count)))) (a ∷ b ∷ []) _ long = absurd (omega long)
+quad-is zero (suc (suc (suc (suc count)))) (a ∷ []) _ long = absurd (omega long)
+quad-is zero (suc (suc (suc (suc count)))) [] _ long = absurd (omega long)
+quad-is zero (suc (suc (suc zero))) xs low _ = absurd (omega low)
+quad-is zero (suc (suc zero)) xs low _ = absurd (omega low)
+quad-is zero (suc zero) xs low _ = absurd (omega low)
+quad-is zero zero xs low _ = absurd (omega low)
+quad-is (suc n) zero xs low _ = absurd (omega low)
+quad-is (suc n) (suc count) [] _ long = absurd (omega long)
+quad-is (suc n) (suc count) (x ∷ xs) low long =
+    let next : (k : ℕ) → get_or (x ∷ take count xs) (suc n + k) 0 ≡ get_or (take count xs) (n + k) 0 =
+      λ k. ap (λ i. get_or (x ∷ take count xs) i 0) {x = suc n + k} {y = suc (n + k)} omega in
+    (λ i. [ get_or (take count xs) n 0, next 1 i, next 2 i, next 3 i ]) ∙ quad-is n count xs (omega low) (omega long)
+
+pub transform_blocks-are : (samples : List ℕ) (stride : ℕ) → has_strip samples stride ≡ true → split_rows (rows 16 samples stride) ≡ blocks samples stride
+transform_blocks-are samples stride is = λ i. [ one 0 omega i, one 4 omega i, one 8 omega i, one 12 omega i ]
+  where
+    long : 3 * stride + 16 ≤ length samples
+    long = grind only is
+
+    line : (k n : ℕ) → k ≤ 3 * stride → n + 4 ≤ 16 → quad 0 (take 16 (drop k samples)) n ≡ take 4 (drop k (drop n samples))
+    line k n far low = quad-is n 16 (drop k samples) low (grind only (length-drop, far, long)) ∙ ap (take 4) (commuted n k samples)
+
+    one : (n : ℕ) → n + 4 ≤ 16
+        → quad 0 (take 16 samples) n ++ (quad 0 (take 16 (drop stride samples)) n
+            ++ (quad 0 (take 16 (drop (2 * stride) samples)) n ++ quad 0 (take 16 (drop (3 * stride) samples)) n))
+          ≡ block (drop n samples) stride
+    one n low = λ i. line 0 n omega low i ++ (line stride n omega low i ++ (line (2 * stride) n omega low i ++ (line (3 * stride) n omega low
+        ∙ sym (Exact.append-nil (take 4 (drop (3 * stride) (drop n samples))))) i))

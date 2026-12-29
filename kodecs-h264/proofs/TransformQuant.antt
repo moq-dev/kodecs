@@ -1,0 +1,131 @@
+-- One lane of a quantizer, and the scan that shuffles make.
+from RattleGenerated.Prelude use ThisTarget
+mod TransformQuant ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from Rattle.core.specs.Numbers.Simd use select_lanes
+from Rattle.kodecs_h264.crate.needs use transform_vectors-quantized-returns-goal, transform_vectors-quantized_round-returns-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.specs use AtMost, TransformWithin, quantize, quantize_round, quantized, quantized_round, scaled, scaled_round
+use Rattle.kodecs_h264.specs as specs
+from RattleIntegers.Integer use ltb_ℤ, magnitude, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.Bits use two-pow-le-two-pow
+from native.List use get_or, length, replicate
+from native.Nat use div-le_of_le-mul, mod-eq_of_lt
+from std.Bool use Bool, cond
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bounded : (m weight : ℕ) → m ≤ 9180 → weight ≤ 13107 → m * weight ≤ 120322260
+bounded m weight p q = grind
+
+-- No level is over 9180 * 13107 / 2 ^ 15 + 1.
+pub small-level : (weight shift m : ℕ) → m ≤ 9180 → weight ≤ 13107 → 15 ≤ shift → scaled weight shift m ≤ 4000
+small-level weight shift m p q r = div-le_of_le-mul (2 ^ shift) (omega (bounded m weight p q, two-pow-le-two-pow 15 shift r))
+
+lane : (weight shift : ℕ) (x : ℤ) → magnitude x ≤ 9180 → weight ≤ 13107 → 15 ≤ shift → shift < 24
+    → let m = modulo (Simd.i16.abs x) (2 ^ 32) in
+      let level = wrap IntTy.i16 (pos (((m * weight % 2 ^ 32) + 2 ^ shift / 3) % 2 ^ 32 / 2 ^ (shift % 32))) in
+      cond (ltb_ℤ x (pos 0)) (Simd.i16.sub (pos 0) level) level ≡ quantize weight shift x
+lane weight shift x p q r s =
+    let big : 2 ^ shift ≤ 8388608 = two-pow-le-two-pow shift 23 (omega s) in
+    let product : magnitude x * weight ≤ 120322260 = bounded (magnitude x) weight p q in
+    let small = small-level weight shift (magnitude x) p q r in
+    let fits : (magnitude x * weight + 2 ^ shift / 3) % 2 ^ 32 ≡ magnitude x * weight + 2 ^ shift / 3 = mod-eq_of_lt (omega (product, big)) in
+    let below : shift % 32 ≡ shift = mod-eq_of_lt (omega s) in
+    let abs : modulo (Simd.i16.abs x) (2 ^ 32) ≡ magnitude x =
+      ap (λ x. modulo x (2 ^ 32)) (Exact.wrap16 (pos (magnitude x)) (omega p)) ∙ mod-eq_of_lt (omega p) in
+    let level : wrap IntTy.i16 (pos (((modulo (Simd.i16.abs x) (2 ^ 32) * weight % 2 ^ 32) + 2 ^ shift / 3) % 2 ^ 32 / 2 ^ (shift % 32)))
+        ≡ pos (scaled weight shift (magnitude x)) =
+      ap (λ m. wrap IntTy.i16 (pos (((m * weight % 2 ^ 32) + 2 ^ shift / 3) % 2 ^ 32 / 2 ^ (shift % 32)))) abs
+      ∙ ap (λ n. wrap IntTy.i16 (pos ((n + 2 ^ shift / 3) % 2 ^ 32 / 2 ^ (shift % 32)))) (mod-eq_of_lt (omega (product, big)))
+      ∙ ap₂ (λ n shift. wrap IntTy.i16 (pos (n / 2 ^ shift))) fits below
+      ∙ Exact.wrap16 _ (omega small) in
+    ap (λ level. cond (ltb_ℤ x (pos 0)) (Simd.i16.sub (pos 0) level) level) level
+    ∙ ap (λ negative. cond (ltb_ℤ x (pos 0)) negative (pos (scaled weight shift (magnitude x)))) (Exact.wrap16 _ (grind only small))
+
+-- The selectable rounding term is bounded by one full step, so the level still fits i16.
+small-level-round : (weight shift round m : ℕ) → m ≤ 9180 → weight ≤ 13107 → 15 ≤ shift → round ≤ 2 ^ shift
+    → scaled_round weight shift round m ≤ 4000
+small-level-round weight shift round m p q r s = div-le_of_le-mul (2 ^ shift)
+    (omega (bounded m weight p q, two-pow-le-two-pow 15 shift r, s))
+
+lane-round : (weight shift round : ℕ) (x : ℤ) → magnitude x ≤ 9180 → weight ≤ 13107 → 15 ≤ shift → shift < 24 → round ≤ 2 ^ shift
+    → let m = modulo (Simd.i16.abs x) (2 ^ 32) in
+      let level = wrap IntTy.i16 (pos (((m * weight % 2 ^ 32) + round) % 2 ^ 32 / 2 ^ (shift % 32))) in
+      cond (ltb_ℤ x (pos 0)) (Simd.i16.sub (pos 0) level) level ≡ quantize_round weight shift round x
+lane-round weight shift round x p q r s t =
+    let big : 2 ^ shift ≤ 8388608 = two-pow-le-two-pow shift 23 (omega s) in
+    let product : magnitude x * weight ≤ 120322260 = bounded (magnitude x) weight p q in
+    let small = small-level-round weight shift round (magnitude x) p q r t in
+    let fits : (magnitude x * weight + round) % 2 ^ 32 ≡ magnitude x * weight + round = mod-eq_of_lt (omega (product, big, t)) in
+    let below : shift % 32 ≡ shift = mod-eq_of_lt (omega s) in
+    let abs : modulo (Simd.i16.abs x) (2 ^ 32) ≡ magnitude x =
+      ap (λ x. modulo x (2 ^ 32)) (Exact.wrap16 (pos (magnitude x)) (omega p)) ∙ mod-eq_of_lt (omega p) in
+    let level : wrap IntTy.i16 (pos (((modulo (Simd.i16.abs x) (2 ^ 32) * weight % 2 ^ 32) + round) % 2 ^ 32 / 2 ^ (shift % 32)))
+        ≡ pos (scaled_round weight shift round (magnitude x)) =
+      ap (λ m. wrap IntTy.i16 (pos (((m * weight % 2 ^ 32) + round) % 2 ^ 32 / 2 ^ (shift % 32)))) abs
+      ∙ ap (λ n. wrap IntTy.i16 (pos ((n + round) % 2 ^ 32 / 2 ^ (shift % 32)))) (mod-eq_of_lt (omega (product, big, t)))
+      ∙ ap₂ (λ n shift. wrap IntTy.i16 (pos (n / 2 ^ shift))) fits below
+      ∙ Exact.wrap16 _ (omega small) in
+    ap (λ level. cond (ltb_ℤ x (pos 0)) (Simd.i16.sub (pos 0) level) level) level
+    ∙ ap (λ negative. cond (ltb_ℤ x (pos 0)) negative (pos (scaled_round weight shift round (magnitude x))))
+      (Exact.wrap16 _ (grind only small))
+
+unfoldable lanes : (shift third : ℕ) (xs : List ℤ) (weights : List ℕ) → List ℤ
+lanes shift third xs weights =
+    let m = map (λ x. modulo x (2 ^ 32)) (map Simd.i16.abs xs) in
+    let n = zip_with Simd.u32.add (zip_with Simd.u32.mul m weights) (replicate 16 third) in
+    let levels = map (λ n. wrap IntTy.i16 (pos n)) (zip_with Simd.u32.shr n (replicate 16 shift)) in
+    select_lanes (zip_with ltb_ℤ xs (replicate 16 (pos 0))) (map (Simd.i16.sub (pos 0)) levels) levels
+
+lanes-are : (shift : ℕ) (xs : List ℤ) (weights : List ℕ) → 15 ≤ shift → shift < 24 → length xs ≡ 16 → length weights ≡ 16
+    → TransformWithin 9180 xs → AtMost 13107 weights → lanes shift (2 ^ shift / 3) xs weights ≡ quantized shift xs weights
+unfolding lanes map zip_with select_lanes replicate
+lanes-are shift xs weights r s x16 w16 = Exact.on16 (pos 0)
+    (λ xs. TransformWithin 9180 xs → AtMost 13107 weights → lanes shift (2 ^ shift / 3) xs weights ≡ quantized shift xs weights)
+    (λ x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15. Exact.on16 0
+      (λ weights. let xs = [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ] in
+        TransformWithin 9180 xs → AtMost 13107 weights → lanes shift (2 ^ shift / 3) xs weights ≡ quantized shift xs weights)
+      (λ w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 (p0, (p1, (p2, (p3, (p4, (p5, (p6, (p7, (p8, (p9, (p10, (p11, (p12, (p13, (p14, (p15, _)))))))))))))))) (q0, (q1, (q2, (q3, (q4, (q5, (q6, (q7, (q8, (q9, (q10, (q11, (q12, (q13, (q14, (q15, _)))))))))))))))).
+        λ i. [ lane w0 shift x0 p0 q0 r s i, lane w1 shift x1 p1 q1 r s i, lane w2 shift x2 p2 q2 r s i, lane w3 shift x3 p3 q3 r s i, lane w4 shift x4 p4 q4 r s i, lane w5 shift x5 p5 q5 r s i, lane w6 shift x6 p6 q6 r s i, lane w7 shift x7 p7 q7 r s i, lane w8 shift x8 p8 q8 r s i, lane w9 shift x9 p9 q9 r s i, lane w10 shift x10 p10 q10 r s i, lane w11 shift x11 p11 q11 r s i, lane w12 shift x12 p12 q12 r s i, lane w13 shift x13 p13 q13 r s i, lane w14 shift x14 p14 q14 r s i, lane w15 shift x15 p15 q15 r s i ])
+      weights w16) xs x16
+
+lanes-round-are : (shift round : ℕ) (xs : List ℤ) (weights : List ℕ) → 15 ≤ shift → shift < 24 → round ≤ 2 ^ shift
+    → length xs ≡ 16 → length weights ≡ 16 → TransformWithin 9180 xs → AtMost 13107 weights
+    → lanes shift round xs weights ≡ quantized_round shift round xs weights
+unfolding lanes map zip_with select_lanes replicate
+lanes-round-are shift round xs weights r s t x16 w16 = Exact.on16 (pos 0)
+    (λ xs. TransformWithin 9180 xs → AtMost 13107 weights → lanes shift round xs weights ≡ quantized_round shift round xs weights)
+    (λ x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15. Exact.on16 0
+      (λ weights. let xs = [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ] in
+        TransformWithin 9180 xs → AtMost 13107 weights → lanes shift round xs weights ≡ quantized_round shift round xs weights)
+      (λ w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 (p0, (p1, (p2, (p3, (p4, (p5, (p6, (p7, (p8, (p9, (p10, (p11, (p12, (p13, (p14, (p15, _)))))))))))))))) (q0, (q1, (q2, (q3, (q4, (q5, (q6, (q7, (q8, (q9, (q10, (q11, (q12, (q13, (q14, (q15, _)))))))))))))))).
+        λ i. [ lane-round w0 shift round x0 p0 q0 r s t i, lane-round w1 shift round x1 p1 q1 r s t i, lane-round w2 shift round x2 p2 q2 r s t i, lane-round w3 shift round x3 p3 q3 r s t i, lane-round w4 shift round x4 p4 q4 r s t i, lane-round w5 shift round x5 p5 q5 r s t i, lane-round w6 shift round x6 p6 q6 r s t i, lane-round w7 shift round x7 p7 q7 r s t i, lane-round w8 shift round x8 p8 q8 r s t i, lane-round w9 shift round x9 p9 q9 r s t i, lane-round w10 shift round x10 p10 q10 r s t i, lane-round w11 shift round x11 p11 q11 r s t i, lane-round w12 shift round x12 p12 q12 r s t i, lane-round w13 shift round x13 p13 q13 r s t i, lane-round w14 shift round x14 p14 q14 r s t i, lane-round w15 shift round x15 p15 q15 r s t i ])
+      weights w16) xs x16
+
+pub transform_vectors-quantized-returns {𝓁} : transform_vectors-quantized-returns-goal {𝓁}
+unfolding lanes
+transform_vectors-quantized-returns known =
+    let xs = known.args.coefficients in
+    let is : known.select.result ≡ lanes known.args.shift known.args.third xs known.args.weights =
+      known.select.ensures.value ∙ cc (known.abs.ensures.value, known.cast-magnitudes.ensures.value,
+        known.mul.ensures.value, known.splat.ensures.value, known.add.ensures.value, known.splat-2.ensures.value, known.shr.ensures.value,
+        known.cast-levels.ensures.value, known.splat-3.ensures.value, known.simd_lt.ensures.value, known.neg.ensures.value) in
+    is ∙ ap (λ third. lanes known.args.shift third xs known.args.weights) known.requires.rounds.2
+    ∙ lanes-are known.args.shift xs known.args.weights known.requires.rounds.0 known.requires.rounds.1
+      known.requires.counts.0 known.requires.counts.1 known.requires.small.0 known.requires.small.1
+
+pub transform_vectors-quantized_round-returns {𝓁} : transform_vectors-quantized_round-returns-goal {𝓁}
+unfolding lanes
+transform_vectors-quantized_round-returns known =
+    let xs = known.args.coefficients in
+    let is : known.select.result ≡ lanes known.args.shift known.args.round xs known.args.weights =
+      known.select.ensures.value ∙ cc (known.abs.ensures.value, known.cast-magnitudes.ensures.value,
+        known.mul.ensures.value, known.splat.ensures.value, known.add.ensures.value, known.splat-2.ensures.value, known.shr.ensures.value,
+        known.cast-levels.ensures.value, known.splat-3.ensures.value, known.simd_lt.ensures.value, known.neg.ensures.value) in
+    is ∙ lanes-round-are known.args.shift known.args.round xs known.args.weights known.requires.rounds.0 known.requires.rounds.1
+      known.requires.rounds.2 known.requires.counts.0 known.requires.counts.1 known.requires.small.0 known.requires.small.1

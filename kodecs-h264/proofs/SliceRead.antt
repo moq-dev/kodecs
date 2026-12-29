@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod SliceRead ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_h264.crate.needs use slice-impl-SliceHeader-read-returns-clause-within-goal
+from Rattle.kodecs_h264.crate.needs use slice-impl-SliceHeader-read_from-returns-clause-within-goal
+
+pub slice-impl-SliceHeader-read-returns-clause-within {𝓁} : slice-impl-SliceHeader-read-returns-clause-within-goal {𝓁}
+slice-impl-SliceHeader-read-returns-clause-within known = grind
+
+pub slice-impl-SliceHeader-read_from-returns-clause-within {𝓁} : slice-impl-SliceHeader-read_from-returns-clause-within-goal {𝓁}
+slice-impl-SliceHeader-read_from-returns-clause-within known = grind

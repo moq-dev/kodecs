@@ -1,0 +1,271 @@
+//! Inverse residual transforms from H.264 8.5.12.2 and 8.5.13.2.
+//!
+//! The two passes stay in Rattle's SIMD kernels instead of falling back to a scalar `i64`
+//! implementation. Coefficients are bounded to `i16`
+//! by the Rust scaling wrapper, so the `i32` lanes hold every intermediate of both equations.
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{num::*, prelude::*};
+
+#[inline(always)]
+fn inverse4_row(d0: i32x4, d1: i32x4, d2: i32x4, d3: i32x4) -> (i32x4, i32x4, i32x4, i32x4) {
+    let e0 = d0 + d2;
+    let e1 = d0 - d2;
+    let e2 = (d1 >> i32x4::splat(1)) - d3;
+    let e3 = d1 + (d3 >> i32x4::splat(1));
+    (e0 + e3, e1 + e2, e1 - e2, e0 - e3)
+}
+
+#[inline(always)]
+fn transpose4(a: i32x4, b: i32x4, c: i32x4, d: i32x4) -> (i32x4, i32x4, i32x4, i32x4) {
+    let (ab0, ab1) = (a.shuffle(b, [0, 4, 1, 5]), a.shuffle(b, [2, 6, 3, 7]));
+    let (cd0, cd1) = (c.shuffle(d, [0, 4, 1, 5]), c.shuffle(d, [2, 6, 3, 7]));
+    (
+        ab0.shuffle(cd0, [0, 1, 4, 5]),
+        ab0.shuffle(cd0, [2, 3, 6, 7]),
+        ab1.shuffle(cd1, [0, 1, 4, 5]),
+        ab1.shuffle(cd1, [2, 3, 6, 7]),
+    )
+}
+
+#[inline(always)]
+fn inverse8_row(
+    d0: i32x8,
+    d1: i32x8,
+    d2: i32x8,
+    d3: i32x8,
+    d4: i32x8,
+    d5: i32x8,
+    d6: i32x8,
+    d7: i32x8,
+) -> (i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8, i32x8) {
+    let e0 = d0 + d4;
+    let e1 = -d3 + d5 - d7 - (d7 >> i32x8::splat(1));
+    let e2 = d0 - d4;
+    let e3 = d1 + d7 - d3 - (d3 >> i32x8::splat(1));
+    let e4 = (d2 >> i32x8::splat(1)) - d6;
+    let e5 = -d1 + d7 + d5 + (d5 >> i32x8::splat(1));
+    let e6 = d2 + (d6 >> i32x8::splat(1));
+    let e7 = d3 + d5 + d1 + (d1 >> i32x8::splat(1));
+    let f0 = e0 + e6;
+    let f1 = e1 + (e7 >> i32x8::splat(2));
+    let f2 = e2 + e4;
+    let f3 = e3 + (e5 >> i32x8::splat(2));
+    let f4 = e2 - e4;
+    let f5 = (e3 >> i32x8::splat(2)) - e5;
+    let f6 = e0 - e6;
+    let f7 = e7 - (e1 >> i32x8::splat(2));
+    (
+        f0 + f7,
+        f2 + f5,
+        f4 + f3,
+        f6 + f1,
+        f6 - f1,
+        f4 - f3,
+        f2 - f5,
+        f0 - f7,
+    )
+}
+
+#[inline(always)]
+fn transpose8(columns: [i32x8; 8]) -> [i32x8; 8] {
+    let [a, b, c, d, e, f, g, h] = columns;
+    let (ab0, ab1) = (a.shuffle(b, [0, 8, 1, 9, 2, 10, 3, 11]), a.shuffle(b, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (cd0, cd1) = (c.shuffle(d, [0, 8, 1, 9, 2, 10, 3, 11]), c.shuffle(d, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (ef0, ef1) = (e.shuffle(f, [0, 8, 1, 9, 2, 10, 3, 11]), e.shuffle(f, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (gh0, gh1) = (g.shuffle(h, [0, 8, 1, 9, 2, 10, 3, 11]), g.shuffle(h, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let rows = [
+        ab0.shuffle(cd0, [0, 1, 8, 9, 2, 3, 10, 11]),
+        ab0.shuffle(cd0, [4, 5, 12, 13, 6, 7, 14, 15]),
+        ab1.shuffle(cd1, [0, 1, 8, 9, 2, 3, 10, 11]),
+        ab1.shuffle(cd1, [4, 5, 12, 13, 6, 7, 14, 15]),
+    ];
+    let rest = [
+        ef0.shuffle(gh0, [0, 1, 8, 9, 2, 3, 10, 11]),
+        ef0.shuffle(gh0, [4, 5, 12, 13, 6, 7, 14, 15]),
+        ef1.shuffle(gh1, [0, 1, 8, 9, 2, 3, 10, 11]),
+        ef1.shuffle(gh1, [4, 5, 12, 13, 6, 7, 14, 15]),
+    ];
+    [
+        rows[0].shuffle(rest[0], [0, 1, 2, 3, 8, 9, 10, 11]),
+        rows[0].shuffle(rest[0], [4, 5, 6, 7, 12, 13, 14, 15]),
+        rows[1].shuffle(rest[1], [0, 1, 2, 3, 8, 9, 10, 11]),
+        rows[1].shuffle(rest[1], [4, 5, 6, 7, 12, 13, 14, 15]),
+        rows[2].shuffle(rest[2], [0, 1, 2, 3, 8, 9, 10, 11]),
+        rows[2].shuffle(rest[2], [4, 5, 6, 7, 12, 13, 14, 15]),
+        rows[3].shuffle(rest[3], [0, 1, 2, 3, 8, 9, 10, 11]),
+        rows[3].shuffle(rest[3], [4, 5, 6, 7, 12, 13, 14, 15]),
+    ]
+}
+
+#[inline(always)]
+fn load4(coefficients: &[i16], column: usize) -> i32x4
+    requires { (column < 4) × (16 ≤ length coefficients.now) }
+{
+    i32x4::from_array([
+        coefficients[column] as i32,
+        coefficients[4 + column] as i32,
+        coefficients[8 + column] as i32,
+        coefficients[12 + column] as i32,
+    ])
+}
+
+#[inline(always)]
+fn load8(coefficients: &[i16], column: usize) -> i32x8
+    requires { (column < 8) × (64 ≤ length coefficients.now) }
+{
+    i32x8::from_array([
+        coefficients[column] as i32,
+        coefficients[8 + column] as i32,
+        coefficients[16 + column] as i32,
+        coefficients[24 + column] as i32,
+        coefficients[32 + column] as i32,
+        coefficients[40 + column] as i32,
+        coefficients[48 + column] as i32,
+        coefficients[56 + column] as i32,
+    ])
+}
+
+#[inline(always)]
+fn clip4(dst: &mut [u8], stride: usize, row: usize, residual: i32x4)
+    requires { (4 ≤ stride) × (row * stride + 4 ≤ length dst.old) }
+{
+    let current = u8x4::from_array(copy_chunk_at(dst, row * stride)).cast::<i32>();
+    let value = (current + ((residual + i32x4::splat(32)) >> i32x4::splat(6)))
+        .simd_max(i32x4::splat(0))
+        .simd_min(i32x4::splat(255))
+        .cast::<u8>()
+        .to_array();
+    *chunk_at_mut::<u8, 4>(dst, row * stride) = value;
+}
+
+#[inline(always)]
+fn clip8(dst: &mut [u8], stride: usize, row: usize, residual: i32x8)
+    requires { (8 ≤ stride) × (row * stride + 8 ≤ length dst.old) }
+{
+    let current = u8x8::from_array(copy_chunk_at(dst, row * stride)).cast::<i32>();
+    let value = (current + ((residual + i32x8::splat(32)) >> i32x8::splat(6)))
+        .simd_max(i32x8::splat(0))
+        .simd_min(i32x8::splat(255))
+        .cast::<u8>()
+        .to_array();
+    *chunk_at_mut::<u8, 8>(dst, row * stride) = value;
+}
+
+/// Scales one raster-order 4x4 coefficient block by its normalization factors.
+///
+/// The caller keeps coefficients in the 16-bit range. A `None` result means a
+/// scaled lane did not fit the decoder's 16-bit residual contract.
+#[inline(always)]
+fn scale4(values: i32x4, factors: i32x4, shift: i32) -> Option<i32x4> {
+    if shift < -6 || shift > 4 { return None }
+    let product = values * factors;
+    let scaled = if shift >= 0 {
+        let valid = product.simd_ge(i32x4::splat(-32768 >> shift)) & product.simd_le(i32x4::splat(32767 >> shift));
+        if valid.to_bitmask() != 15 { return None }
+        product << i32x4::splat(shift)
+    } else {
+        (product + i32x4::splat(1 << (-shift - 1))) >> i32x4::splat(-shift)
+    };
+    let valid = scaled.simd_ge(i32x4::splat(-32768)) & scaled.simd_le(i32x4::splat(32767));
+    if valid.to_bitmask() != 15 { return None }
+    Some(scaled)
+}
+
+pub fn scale4x4(levels: &[i16], factors: &[i32], shift: i32) -> Option<[i32; 16]>
+{
+    if levels.len() < 16 || factors.len() < 16 { return None }
+    if shift < -4 || shift > 4 { return None }
+    let mut out = [0i32; 16];
+    for row in 0..4usize {
+        let at = 4 * row;
+        let values = i32x4::from_array([
+            i32::from(levels[at]),
+            i32::from(levels[at + 1]),
+            i32::from(levels[at + 2]),
+            i32::from(levels[at + 3]),
+        ]);
+        let weights = i32x4::from_array([factors[at], factors[at + 1], factors[at + 2], factors[at + 3]]);
+        let values = scale4(values, weights, shift)?.to_array();
+        out[at] = values[0] as i32;
+        out[at + 1] = values[1] as i32;
+        out[at + 2] = values[2] as i32;
+        out[at + 3] = values[3] as i32;
+    }
+    Some(out)
+}
+
+/// Scales one raster-order 8x8 coefficient block by its normalization factors.
+pub fn scale8x8(levels: &[i16], factors: &[i32], shift: i32) -> Option<[i32; 64]> {
+    if levels.len() < 64 || factors.len() < 64 { return None }
+    let mut out = [0i32; 64];
+    for row in 0..16usize {
+        let at = 4 * row;
+        let values = i32x4::from_array([
+            i32::from(levels[at]),
+            i32::from(levels[at + 1]),
+            i32::from(levels[at + 2]),
+            i32::from(levels[at + 3]),
+        ]);
+        let factors = i32x4::from_array([factors[at], factors[at + 1], factors[at + 2], factors[at + 3]]);
+        let values = scale4(values, factors, shift)?.to_array();
+        out[at] = values[0];
+        out[at + 1] = values[1];
+        out[at + 2] = values[2];
+        out[at + 3] = values[3];
+    }
+    Some(out)
+}
+
+/// Inverse-transforms and adds a 4x4 residual to `dst`, returning `false`
+/// without writing when the destination or coefficients are outside the
+/// bounded kernel contract.
+pub fn inverse4x4(dst: &mut [u8], stride: usize, coefficients: &[i16]) -> bool
+    ensures { result ≡ false → dst.new ≡ dst.old }
+{
+    let Some(end) = stride.checked_mul(3).and_then(|it| it.checked_add(4)) else { return false };
+    if stride < 4 || dst.len() < end || coefficients.len() < 16 {
+        return false;
+    }
+    let (h0, h1, h2, h3) = inverse4_row(load4(coefficients, 0), load4(coefficients, 1), load4(coefficients, 2), load4(coefficients, 3));
+    let (r0, r1, r2, r3) = transpose4(h0, h1, h2, h3);
+    let (v0, v1, v2, v3) = inverse4_row(r0, r1, r2, r3);
+    clip4(dst, stride, 0, v0);
+    clip4(dst, stride, 1, v1);
+    clip4(dst, stride, 2, v2);
+    clip4(dst, stride, 3, v3);
+    true
+}
+
+/// Inverse-transforms and adds an 8x8 residual to `dst`, returning `false`
+/// without writing when the destination is outside the bounded kernel
+/// contract.
+pub fn inverse8x8(dst: &mut [u8], stride: usize, coefficients: &[i16]) -> bool
+    ensures { result ≡ false → dst.new ≡ dst.old }
+{
+    let Some(end) = stride.checked_mul(7).and_then(|it| it.checked_add(8)) else { return false };
+    if stride < 8 || dst.len() < end || coefficients.len() < 64 {
+        return false;
+    }
+    let (h0, h1, h2, h3, h4, h5, h6, h7) = inverse8_row(
+        load8(coefficients, 0),
+        load8(coefficients, 1),
+        load8(coefficients, 2),
+        load8(coefficients, 3),
+        load8(coefficients, 4),
+        load8(coefficients, 5),
+        load8(coefficients, 6),
+        load8(coefficients, 7),
+    );
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = transpose8([h0, h1, h2, h3, h4, h5, h6, h7]);
+    let (v0, v1, v2, v3, v4, v5, v6, v7) = inverse8_row(r0, r1, r2, r3, r4, r5, r6, r7);
+    clip8(dst, stride, 0, v0);
+    clip8(dst, stride, 1, v1);
+    clip8(dst, stride, 2, v2);
+    clip8(dst, stride, 3, v3);
+    clip8(dst, stride, 4, v4);
+    clip8(dst, stride, 5, v5);
+    clip8(dst, stride, 6, v6);
+    clip8(dst, stride, 7, v7);
+    true
+}

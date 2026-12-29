@@ -1,0 +1,121 @@
+//! Scaling matrices (7.3.2.1.1.1), with the default lists (Tables 7-3 and 7-4) and the fall-back rules (Table 7-2).
+
+use rbsp::bits::BitReader;
+
+use crate::error::Error;
+
+/// `Default_4x4_Intra`, in zig-zag scan order (Table 7-3).
+const DEFAULT_4X4_INTRA: [u8; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42];
+/// `Default_4x4_Inter`, in zig-zag scan order (Table 7-3).
+const DEFAULT_4X4_INTER: [u8; 16] = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34];
+/// `Default_8x8_Intra`, in 8x8 zig-zag scan order (Table 7-4).
+const DEFAULT_8X8_INTRA: [u8; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, 23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27,
+    27, 27, 27, 27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31, 31, 33, 33, 33, 33, 33, 36, 36, 36, 36,
+    38, 38, 38, 40, 40, 42,
+];
+/// `Default_8x8_Inter`, in 8x8 zig-zag scan order (Table 7-4).
+const DEFAULT_8X8_INTER: [u8; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24,
+    24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 30, 30, 30, 30,
+    32, 32, 32, 33, 33, 35,
+];
+
+/// The scaling lists: six 4x4, and two 8x8 or, in 4:4:4, six, each in scan order.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Matrix {
+    /// Lists 0 to 5, 16 entries each, concatenated.
+    pub lists_4x4: Vec<u8>,
+    /// Lists 6 and 7, or 6 to 11 in 4:4:4 (`chroma_format_idc` 3), 64 entries each,
+    /// concatenated.
+    pub lists_8x8: Vec<u8>,
+}
+
+
+/// Reads one `scaling_list()` of `N` entries, or gives none for `useDefaultScalingMatrixFlag` (7.3.2.1.1.1).
+fn list<const N: usize>(r: &mut BitReader<'_>) -> Result<Option<[u8; N]>, Error> {
+    let mut read = [0; N];
+    let mut last: u8 = 8;
+    let mut next: u8 = 8;
+    'entries: for i in 0..N {
+        if next != 0 {
+            // It wraps around at 256.
+            next = last.wrapping_add_signed(r.signed8(-128, 127)?);
+            if i == 0 && next == 0 {
+                return Ok(None);
+            }
+        }
+        if next != 0 {
+            last = next;
+        }
+        read[i] = last;
+    }
+    Ok(Some(read))
+}
+
+/// Reads one list or takes what stands for it: `default` if the stream asks for that, and `absent` if it has no list.
+fn append<const N: usize>(
+    r: &mut BitReader<'_>,
+    coded: bool,
+    default: &[u8; N],
+    absent: [u8; N],
+    out: &mut Vec<u8>,
+) -> Result<(), Error>
+    ensures longer { result ≡ Ok _ → length out.new ≡ length out.old + N }
+{
+    let read = if coded && r.flag()? { list::<N>(r)?.unwrap_or(*default) } else { absent };
+    out.extend_from_slice(&read);
+    Ok(())
+}
+
+/// `N` entries from `start` on.
+fn part<const N: usize>(lists: &[u8], start: usize) -> [u8; N]
+    requires { start + N ≤ length lists.now }
+{
+    let mut out = [0; N];
+    out.copy_from_slice(&lists[start..start + N]);
+    out
+}
+
+impl Matrix {
+    /// Reads `count` present-flagged scaling lists (8 or 12 for an SPS; 6, 8, or 12 for a PPS), resolving absent and default
+    /// ones by fall-back rule A without `fallback` (an SPS's) or rule B with it (a PPS's, falling back to its SPS's lists). The
+    /// matrix holds six 8x8 lists when `chroma_444`, else two.
+    pub fn read(
+        r: &mut BitReader<'_>,
+        count: usize,
+        chroma_444: bool,
+        fallback: Option<&Matrix>,
+    ) -> Result<Matrix, Error>
+        requires whole { (it : _) → fallback ≡ Some it → specs.SyntaxFits it.now chroma_444 }
+        ensures fits { (it : _) → result ≡ Ok it → specs.SyntaxFits it chroma_444 }
+    {
+        let mut lists_4x4 = Vec::new();
+        'small: for i in 0..6_usize {
+            let default = if i < 3 { &DEFAULT_4X4_INTRA } else { &DEFAULT_4X4_INTER };
+            let absent = if i != 0 && i != 3 {
+                part(&lists_4x4, 16 * i - 16)
+            } else if let Some(it) = fallback {
+                part(&it.lists_4x4, 16 * i)
+            } else {
+                *default
+            };
+            append(r, i < count, default, absent, &mut lists_4x4)?;
+        }
+        let mut lists_8x8 = Vec::new();
+        'large: for i in 0..if chroma_444 { 6 } else { 2_usize } {
+            // Intra and inter lists take turns (Table 7-2).
+            let default = if i % 2 == 0 { &DEFAULT_8X8_INTRA } else { &DEFAULT_8X8_INTER };
+            // A chroma 8x8 list falls back to the list of its kind before it, under either rule.
+            let absent = if i >= 2 {
+                part(&lists_8x8, 64 * i - 128)
+            } else if let Some(it) = fallback {
+                part(&it.lists_8x8, 64 * i)
+            } else {
+                *default
+            };
+            append(r, 6 + i < count, default, absent, &mut lists_8x8)?;
+        }
+        Ok(Matrix { lists_4x4, lists_8x8 })
+    }
+}

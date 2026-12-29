@@ -598,6 +598,28 @@ fn units_report_the_picture_they_cut_off() {
 	assert_eq!(decoder.flush(), None);
 }
 
+#[test]
+fn incremental_slice_header_matches_whole_unit() {
+	fn decode(incremental: bool) -> (Result<(), decode::Error>, Option<u64>) {
+		let source = Source::new();
+		let [sps, pps] = source.sets();
+		let mut decoder = Decoder::new();
+		decoder.unit(0).finish_with(&sps).unwrap();
+		decoder.unit(0).finish_with(&pps).unwrap();
+		decoder.unit(0).finish_with(&source.slice(I, 0, 0)).unwrap();
+		let nal = [0x65, 0xb8, 0x40, 0x80];
+		let mut unit = decoder.unit(1);
+		let result = if incremental {
+			unit.push(&nal).and_then(|()| unit.finish())
+		} else {
+			unit.finish_with(&nal)
+		};
+		(result, decoder.flush())
+	}
+
+	assert_eq!(decode(true), decode(false));
+}
+
 /// Each error names what it is about, and its cause as its source, once.
 #[test]
 fn errors_name_their_cause() {

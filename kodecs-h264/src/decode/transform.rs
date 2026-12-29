@@ -39,6 +39,14 @@ fn scaled(product: i64, shift: i32) -> Result<i32, Error> {
 	})
 }
 
+fn narrow<const N: usize>(values: &[i32; N]) -> Option<[i16; N]> {
+	let mut narrowed = [0i16; N];
+	for (out, &value) in narrowed.iter_mut().zip(values) {
+		*out = i16::try_from(value).ok()?;
+	}
+	Some(narrowed)
+}
+
 /// What a block of `ROWS` by 4 coefficients scales by, for every block of a macroblock that shares
 /// its list and QP.
 pub struct Factors<const ROWS: usize> {
@@ -111,38 +119,39 @@ impl Factors4x4 {
 	/// the DC coefficient coded and scaled apart, they start from scan position 1.
 	#[cfg(any(test, feature = "encode"))]
 	pub fn scale(&self, levels: &[i32; 16], dc: Option<i32>) -> Result<[i32; 16], Error> {
-		#[cfg(any(
-			all(target_arch = "aarch64", target_feature = "neon"),
-			all(target_arch = "x86_64", target_feature = "sse2")
-		))]
-		// SAFETY: the target has the feature, by the `cfg`.
-		if let Some(d) = unsafe { simd::scale4x4(levels, self, dc) } {
-			return Ok(d);
-		}
 		self.scale_each(levels, dc)
 	}
 
 	/// [`scale`](Self::scale) a coefficient at a time.
 	fn scale_each(&self, levels: &[i32; 16], dc: Option<i32>) -> Result<[i32; 16], Error> {
-		let d = match dc {
-			None => self.apply(|at| levels[SCAN[at]], 0),
-			Some(dc) => self.apply(|at| if at == 0 { 0 } else { levels[SCAN[at] - 1] }, dc),
-		};
+		let mut raster = [0i32; 16];
+		for (at, out) in raster.iter_mut().enumerate() {
+			*out = match dc {
+				None => levels[SCAN[at]],
+				Some(_) if at == 0 => 0,
+				Some(_) => levels[SCAN[at] - 1],
+			};
+		}
+		if let Some(levels16) = narrow(&raster)
+			&& let Some(mut d) = crate::api::scale4x4(&levels16, self.rows.as_flattened(), self.shift)
+		{
+			if let Some(dc) = dc {
+				d[0] += dc;
+			}
+			return Ok(d);
+		}
+		let d = self.apply(|at| raster[at], dc.unwrap_or(0));
 		Ok(*d?.as_flattened().first_chunk().expect("16 coefficients"))
 	}
 
 	/// Scales a block's levels as [`scale`](Self::scale) does and adds their residual to the prediction
 	/// in `dst` as [`add4x4`] does, or leaves it as it is where they are refused.
 	pub fn add(&self, levels: &[i32; 16], dc: Option<i32>, dst: &mut [u8], stride: usize) -> Result<(), Error> {
-		#[cfg(any(
-			all(target_arch = "aarch64", target_feature = "neon"),
-			all(target_arch = "x86_64", target_feature = "sse2")
-		))]
-		// SAFETY: the target has the feature, by the `cfg`.
-		if unsafe { simd::add_scaled4x4(levels, self, dc, dst, stride) }.is_some() {
-			return Ok(());
+		let d = self.scale_each(levels, dc)?;
+		let d16 = narrow(&d).ok_or(Error::Range)?;
+		if !crate::api::inverse4x4(dst, stride, &d16) {
+			return Err(Error::Range);
 		}
-		add4x4(&self.scale_each(levels, dc)?, dst, stride);
 		Ok(())
 	}
 }
@@ -156,16 +165,18 @@ impl Factors8x8 {
 	/// Scales a block's levels, in raster order (8.5.7, 8.5.13.1), and adds their residual to the
 	/// prediction in `dst` as [`add8x8`] does, or leaves it as it is where they are refused.
 	pub fn add(&self, levels: &[i32; 64], dst: &mut [u8], stride: usize) -> Result<(), Error> {
-		#[cfg(any(
-			all(target_arch = "aarch64", target_feature = "neon"),
-			all(target_arch = "x86_64", target_feature = "sse2")
-		))]
-		// SAFETY: the target has the feature, by the `cfg`.
-		if unsafe { simd::add_scaled8x8(levels, self, dst, stride) }.is_some() {
-			return Ok(());
+		let d = narrow(levels)
+			.and_then(|levels| crate::api::scale8x8(&levels, self.rows.as_flattened(), self.shift))
+			.or_else(|| {
+				self.apply(|at| levels[at], 0)
+					.ok()
+					.map(|d| *d.as_flattened().first_chunk().expect("64 coefficients"))
+			})
+			.ok_or(Error::Range)?;
+		let d16 = narrow(&d).ok_or(Error::Range)?;
+		if !crate::api::inverse8x8(dst, stride, &d16) {
+			return Err(Error::Range);
 		}
-		let d = self.apply(|at| levels[at], 0)?;
-		add8x8(d.as_flattened().first_chunk().expect("64 coefficients"), dst, stride);
 		Ok(())
 	}
 }
@@ -208,19 +219,13 @@ pub fn add_dc<const N: usize>(dc: &[i32; N], dst: &mut [u8], stride: usize) {
 
 /// The 4x4 inverse transform (8.5.12.2), adding the residual to the prediction in `dst`, 4
 /// samples of each of 4 rows `stride` apart, clipped to 8 bits.
+#[cfg(any(test, feature = "encode"))]
 pub fn add4x4(d: &[i32; 16], dst: &mut [u8], stride: usize) {
-	#[cfg(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	))]
-	// SAFETY: the target has the feature, by the `cfg`.
-	unsafe {
-		simd::add4x4(d, dst, stride)
+	if let Some(d16) = narrow(d)
+		&& crate::api::inverse4x4(dst, stride, &d16)
+	{
+		return;
 	}
-	#[cfg(not(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	)))]
 	scalar::add4x4(d, dst, stride)
 }
 
@@ -314,33 +319,21 @@ const NORM_8X8: [[[i32; 4]; 16]; 6] = {
 
 /// The 8x8 inverse transform (8.5.13.2), adding the residual to the prediction in `dst`, 8
 /// samples of each of 8 rows `stride` apart, clipped to 8 bits.
+#[cfg(any(test, feature = "internals"))]
 pub fn add8x8(d: &[i32; 64], dst: &mut [u8], stride: usize) {
-	#[cfg(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	))]
-	// SAFETY: the target has the feature, by the `cfg`.
-	unsafe {
-		simd::add8x8(d, dst, stride)
+	if let Some(d16) = narrow(d)
+		&& crate::api::inverse8x8(dst, stride, &d16)
+	{
+		return;
 	}
-	#[cfg(not(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	)))]
 	scalar::add8x8(d, dst, stride)
 }
 
-/// The transforms written from the spec's equations: the twins the tests hold [`simd`] to, and what
-/// a target without vectors runs.
-#[cfg(any(
-	test,
-	not(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	))
-))]
+/// The scalar transforms written from the spec's equations. The generated Rattle inverse kernels
+/// are used in production when their bounded contracts accept the input.
 mod scalar {
 	/// [`add4x4`](super::add4x4), a row and a column at a time.
+	#[cfg(any(test, feature = "encode"))]
 	pub fn add4x4(d: &[i32; 16], dst: &mut [u8], stride: usize) {
 		let mut f = [0i32; 16];
 		for i in 0..4 {
@@ -363,6 +356,7 @@ mod scalar {
 	}
 
 	/// A row or column of the 8x8 inverse transform (8-358 to 8-381).
+	#[cfg(any(test, feature = "internals"))]
 	fn inverse8([d0, d1, d2, d3, d4, d5, d6, d7]: [i32; 8]) -> [i32; 8] {
 		let e0 = d0 + d4;
 		let e1 = -d3 + d5 - d7 - (d7 >> 1);
@@ -384,6 +378,7 @@ mod scalar {
 	}
 
 	/// [`add8x8`](super::add8x8), a row and a column at a time.
+	#[cfg(any(test, feature = "internals"))]
 	pub fn add8x8(d: &[i32; 64], dst: &mut [u8], stride: usize) {
 		let rows = d.as_chunks::<8>().0;
 		let horizontal: [[i32; 8]; 8] = std::array::from_fn(|i| inverse8(rows[i]));
@@ -396,12 +391,6 @@ mod scalar {
 		}
 	}
 }
-
-#[cfg(any(
-	all(target_arch = "aarch64", target_feature = "neon"),
-	all(target_arch = "x86_64", target_feature = "sse2")
-))]
-mod simd;
 
 #[cfg(test)]
 mod test;

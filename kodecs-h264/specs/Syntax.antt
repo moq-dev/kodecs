@@ -1,0 +1,110 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kodecs_h264.types use
+    level-Limits, parser-Parser, parser-StoredPps, parser-StoredSps, parser-Unit, pps-Pps, scaling-Matrix, slice-SliceHeader, sps-Crop, sps-PicOrderCnt, sps-Sps, vui-Hrd, vui-Vui
+pub from Rattle.kodecs_h264.types use Adaptive, Cycle, Lsb, Pps, Slice, Sps
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use entries, lookup
+from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.Logic use ◌⊎◌
+from RattleGenerated.Prelude use Some
+from std.Path use ◌≡◌
+
+-- ---- What a decoder relies on in what the parser gives it
+
+-- Each level's limits are within those of level 6.2 (Table A-1).
+abbrev pub LimitsWithin : level-Limits → Type 0
+LimitsWithin it = (0 < it.max_fs) × (it.max_fs ≤ 139264) × (it.max_fs ≤ it.max_dpb_mbs) × (it.max_dpb_mbs ≤ 696320)
+
+abbrev pub DepthWithin : ℕ → Type 0
+DepthWithin depth = (8 ≤ depth) × (depth ≤ 14)
+
+-- That a number is from `-low` to `high`.
+abbrev pub Within : ℕ → ℕ → ℤ → Type 0
+Within low high it = (pos 0 ≤ℤ it +ℤ pos low) × (it ≤ℤ pos high)
+
+-- Each list is whole, and there are as many as pictures with or without 4:4:4 have.
+abbrev pub SyntaxFits : scaling-Matrix → Bool → Type 0
+SyntaxFits it chroma_444 =
+    (length it.lists_4x4 ≡ 96) × (chroma_444 ≡ true → length it.lists_8x8 ≡ 384)
+    × (chroma_444 ≡ false → length it.lists_8x8 ≡ 128)
+
+abbrev pub SyntaxFitsFormat : scaling-Matrix → ℕ → Type 0
+SyntaxFitsFormat it chroma_format_idc = SyntaxFits it (eqb chroma_format_idc 3)
+
+abbrev pub HrdWithin : vui-Hrd → Type 0
+HrdWithin it = (1 ≤ length it.cpbs) × (length it.cpbs ≤ 32)
+
+abbrev pub VuiWithin : vui-Vui → Type 0
+VuiWithin it =
+    ((hrd : _) → it.nal_hrd ≡ Some hrd → HrdWithin hrd)
+    × ((hrd : _) → it.vcl_hrd ≡ Some hrd → HrdWithin hrd)
+    × ((limits : _) → it.restriction ≡ Some limits
+        → (limits.max_num_reorder_frames ≤ limits.max_dec_frame_buffering) × (limits.max_dec_frame_buffering ≤ 16))
+
+abbrev pub OrderWithin : sps-PicOrderCnt → Type 0
+OrderWithin it =
+    ((bits : _) → it ≡ Lsb bits → (4 ≤ bits) × (bits ≤ 16))
+    × ((zero first second offsets : _) → it ≡ Cycle zero first second offsets → length offsets ≤ 255)
+
+-- Something is left of a frame of so many macroblocks.
+abbrev pub CropWithin : sps-Crop → ℕ → ℕ → Type 0
+CropWithin it width height = (it.left + it.right < 16 * width) × (it.top + it.bottom < 16 * height)
+
+abbrev pub SpsWithin : sps-Sps → Type 0
+SpsWithin it =
+    (it.id ≤ 31) × (it.chroma_format_idc ≤ 3) × DepthWithin it.bit_depth_luma × DepthWithin it.bit_depth_chroma
+    × (4 ≤ it.log2_max_frame_num) × (it.log2_max_frame_num ≤ 16) × OrderWithin it.pic_order_cnt
+    × (1 ≤ it.width_mbs) × (it.width_mbs ≤ 1055) × (1 ≤ it.height_mbs) × (it.height_mbs ≤ 1055)
+    × (it.frame_mbs_only ≡ false → it.height_mbs % 2 ≡ 0)
+    × ((crop : _) → it.crop ≡ Some crop → CropWithin crop it.width_mbs it.height_mbs)
+    -- The frame fits its level, and so does the decoded picture buffer.
+    × LimitsWithin it.limits × (it.width_mbs * it.height_mbs ≤ it.limits.max_fs)
+    × (1 ≤ it.max_dpb_frames) × (it.max_dpb_frames ≤ 16)
+    × (it.max_dpb_frames * (it.width_mbs * it.height_mbs) ≤ it.limits.max_dpb_mbs)
+    × (it.max_num_ref_frames ≤ 16)
+    × ((matrix : _) → it.scaling ≡ Some matrix → SyntaxFitsFormat matrix it.chroma_format_idc)
+    × ((vui : _) → it.vui ≡ Some vui → VuiWithin vui)
+    × ((vui limits : _) → it.vui ≡ Some vui → vui.restriction ≡ Some limits
+        → it.max_num_ref_frames ≤ limits.max_dec_frame_buffering)
+
+abbrev pub PpsWithin : pps-Pps → Type 0
+PpsWithin it =
+    (it.sps_id ≤ 31)
+    × (1 ≤ it.num_ref_idx_l0_default_active) × (it.num_ref_idx_l0_default_active ≤ 32)
+    × (1 ≤ it.num_ref_idx_l1_default_active) × (it.num_ref_idx_l1_default_active ≤ 32)
+    × (it.weighted_bipred_idc ≤ 2)
+    × Within 36 51 it.pic_init_qp
+    × Within 0 51 it.pic_init_qs
+    × Within 12 12 it.chroma_qp_index_offset
+    × Within 12 12 it.second_chroma_qp_index_offset
+    × ((matrix : _) → it.scaling ≡ Some matrix → (length matrix.lists_4x4 ≡ 96) × ((length matrix.lists_8x8 ≡ 128) ⊎ (length matrix.lists_8x8 ≡ 384)))
+
+-- A slice of a picture of this SPS.
+abbrev pub HeaderWithin : sps-Sps → slice-SliceHeader → Type 0
+HeaderWithin sps it =
+    (it.first_mb_in_slice < sps.width_mbs * sps.height_mbs)
+    × (it.num_ref_idx_l0_active ≤ 32) × (it.num_ref_idx_l1_active ≤ 32)
+    × ((all : _) → it.modification_l0 ≡ Some all → length all ≤ it.num_ref_idx_l0_active)
+    × ((all : _) → it.modification_l1 ≡ Some all → length all ≤ it.num_ref_idx_l1_active)
+    × ((table : _) → it.weights ≡ Some table
+        → (length table.l0 ≡ it.num_ref_idx_l0_active) × (length table.l1 ≡ it.num_ref_idx_l1_active))
+    × ((ops : _) → it.marking ≡ Some (Adaptive ops) → length ops ≤ 4 * sps.max_num_ref_frames + 3)
+    × Within 36 51 it.slice_qp
+
+-- That a slice's header is within the limits of the SPS that the parser has for it: the one that the PPS of its id names.
+abbrev pub SliceWithin : parser-Parser → slice-SliceHeader → Type 0
+SliceWithin parser it =
+    (named : parser-StoredPps) × (pps : pps-Pps) × (stored : parser-StoredSps)
+    × (lookup (nat_cmp it.pps_id) (entries parser.pps) ≡ Some named) × (named.parsed ≡ Some pps)
+    × (lookup (nat_cmp pps.sps_id) (entries parser.sps) ≡ Some stored)
+    × HeaderWithin stored.sps it
+
+-- What a unit holds is within the limits, given the parser as it is after that unit.
+abbrev pub UnitWithin : parser-Parser → parser-Unit → Type 0
+UnitWithin parser it =
+    ((sps raw : _) → it ≡ Sps sps raw → SpsWithin sps)
+    × ((pps raw : _) → it ≡ Pps pps raw → PpsWithin pps)
+    × ((nal header sps pps raw : _) → it ≡ Slice nal header sps pps raw → SliceWithin parser header)
