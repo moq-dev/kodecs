@@ -1,16 +1,30 @@
 #![forbid(unsafe_code)]
 use kodecs_yuv::*;
 
+fn size(width: usize, height: usize) -> Size {
+	Size { width, height }
+}
+fn plane<B>(data: B, stride: usize) -> Plane<B> {
+	Plane { data, stride }
+}
+
 #[test]
 fn rejects_invalid_layout_without_writing() {
 	let mut output = [9u8; 16];
 	let before = output;
 	let result = to_rgb(
-		Size(3, 2),
-		Yuv::I420(Plane(&[0; 6][..], 3), Plane(&[128; 2][..], 1), Plane(&[128; 2][..], 1)),
-		Plane(&mut output, 12),
+		size(3, 2),
+		Yuv::I420(I420 {
+			y: plane(&[0; 6][..], 3),
+			cb: plane(&[128; 2][..], 1),
+			cr: plane(&[128; 2][..], 1),
+		}),
+		plane(&mut output, 12),
 		Packed::Rgba,
-		Color(Matrix::Bt601, Range::Limited),
+		Color {
+			matrix: Matrix::Bt601,
+			range: Range::Limited,
+		},
 	);
 	assert_eq!(result, Err(Error::Dimensions));
 	assert_eq!(output, before);
@@ -22,10 +36,17 @@ fn i420_nv12_interleave_with_padding() {
 	let u = [90, 100];
 	let v = [140, 150];
 	let mut uv = [0; 6];
-	repack(
-		Size(4, 2),
-		Yuv::I420(Plane(&y[..], 4), Plane(&u[..], 2), Plane(&v[..], 2)),
-		Yuv::Nv12(Plane(&mut [0; 8], 4), Plane(&mut uv, 6)),
+	i420_to_nv12(
+		size(4, 2),
+		I420 {
+			y: plane(&y[..], 4),
+			cb: plane(&u[..], 2),
+			cr: plane(&v[..], 2),
+		},
+		Nv12 {
+			y: plane(&mut [0; 8], 4),
+			uv: plane(&mut uv, 6),
+		},
 	)
 	.unwrap();
 	assert_eq!(&uv[..4], &[90, 140, 100, 150]);
@@ -35,11 +56,18 @@ fn i420_nv12_interleave_with_padding() {
 fn conversion_matches_f64_for_neutral() {
 	let mut rgba = [0u8; 16];
 	to_rgb(
-		Size(2, 2),
-		Yuv::I420(Plane(&[128; 4][..], 2), Plane(&[128][..], 1), Plane(&[128][..], 1)),
-		Plane(&mut rgba, 8),
+		size(2, 2),
+		Yuv::I420(I420 {
+			y: plane(&[128; 4][..], 2),
+			cb: plane(&[128][..], 1),
+			cr: plane(&[128][..], 1),
+		}),
+		plane(&mut rgba, 8),
 		Packed::Rgba,
-		Color(Matrix::Bt709, Range::Full),
+		Color {
+			matrix: Matrix::Bt709,
+			range: Range::Full,
+		},
 	)
 	.unwrap();
 	assert_eq!(&rgba[..4], &[128, 128, 128, 255]);
@@ -47,23 +75,30 @@ fn conversion_matches_f64_for_neutral() {
 
 #[test]
 fn validate_all_planes_before_writing() {
-	let color = Color(Matrix::Bt709, Range::Limited);
+	let color = Color {
+		matrix: Matrix::Bt709,
+		range: Range::Limited,
+	};
 	let mut y = [5; 4];
 	let mut u = [6];
 	let mut v = [7];
-	for (size, stride, len, expected) in [
-		(Size(2, 2), 5, 1, Error::Stride),
-		(Size(2, 2), usize::MAX, 1, Error::Buffer),
-		(Size(2, 2), 6, 0, Error::Buffer),
-		(Size(2, 1), 6, 1, Error::Dimensions),
-		(Size(0, 2), 6, 1, Error::Dimensions),
+	for (s, stride, len, expected) in [
+		(size(2, 2), 5, 1, Error::Stride),
+		(size(2, 2), usize::MAX, 1, Error::Buffer),
+		(size(2, 2), 6, 0, Error::Buffer),
+		(size(2, 1), 6, 1, Error::Dimensions),
+		(size(0, 2), 6, 1, Error::Dimensions),
 	] {
 		assert_eq!(
 			from_rgb(
-				size,
-				Plane(&[0; 12], stride),
+				s,
+				plane(&[0; 12], stride),
 				Packed::Rgb,
-				Yuv::I420(Plane(&mut y, 2), Plane(&mut u, 1), Plane(&mut v[..len], 1)),
+				Yuv::I420(I420 {
+					y: plane(&mut y, 2),
+					cb: plane(&mut u, 1),
+					cr: plane(&mut v[..len], 1)
+				}),
 				color
 			),
 			Err(expected)
@@ -75,38 +110,64 @@ fn validate_all_planes_before_writing() {
 #[test]
 fn scaler_validates_before_writing() {
 	let filter = Filter::Bilinear;
-	for bad in [Size(0, 2), Size(2, 0), Size((1 << 24) + 1, 2), Size(2, usize::MAX)] {
-		assert_eq!(Scaler::new(bad, Size(2, 2), filter).err(), Some(Error::Dimensions));
-		assert_eq!(Scaler::new(Size(2, 2), bad, filter).err(), Some(Error::Dimensions));
+	for bad in [
+		size(0, 2),
+		size(2, 0),
+		size((1 << 24) + 2, 2),
+		size(2, usize::MAX),
+		size(3, 2),
+	] {
+		assert_eq!(YuvScaler::new(bad, size(2, 2), filter).err(), Some(Error::Dimensions));
+		assert_eq!(YuvScaler::new(size(2, 2), bad, filter).err(), Some(Error::Dimensions));
 	}
-	let mut scaler = Scaler::new(Size(2, 2), Size(2, 2), filter).unwrap();
-	let (mut y, mut u, mut v, mut uv) = ([5; 4], [6], [7], [8; 2]);
-	let input = Yuv::Nv12(Plane(&[16; 4][..], 2), Plane(&[128; 2][..], 2));
-	let planar = Yuv::I420(Plane(&mut y[..], 2), Plane(&mut u, 1), Plane(&mut v, 1));
-	assert_eq!(scaler.scale(input, planar), Err(Error::Format));
-	let short = Yuv::Nv12(Plane(&mut y[..], 2), Plane(&mut uv[..1], 2));
-	assert_eq!(scaler.scale(input, short), Err(Error::Buffer));
+	let mut scaler = YuvScaler::new(size(2, 2), size(2, 2), filter).unwrap();
+	let input = Nv12 {
+		y: plane(&[16; 4][..], 2),
+		uv: plane(&[128; 2][..], 2),
+	};
+	let (mut y, mut uv) = ([5; 4], [8; 2]);
+	scaler
+		.scale_nv12(
+			input,
+			Nv12 {
+				y: plane(&mut y, 2),
+				uv: plane(&mut uv, 2),
+			},
+		)
+		.unwrap();
+	let mut short_scaler = YuvScaler::new(size(2, 2), size(2, 2), filter).unwrap();
 	assert_eq!(
-		scaler.scale_packed(Plane(&[1; 16], 8), Plane(&mut y, 8), Packed::Rgba),
+		short_scaler.scale_nv12(
+			input,
+			Nv12 {
+				y: plane(&mut y, 2),
+				uv: plane(&mut uv[..1], 2)
+			}
+		),
 		Err(Error::Buffer)
 	);
-	// 4:2:0 has no odd sides, though packed pixels do.
-	let mut odd = Scaler::new(Size(3, 2), Size(1, 1), filter).unwrap();
-	let output = Yuv::Nv12(Plane(&mut y[..], 2), Plane(&mut uv, 2));
-	assert_eq!(odd.scale(input, output), Err(Error::Dimensions));
-	assert_eq!((y, u, v, uv), ([5; 4], [6], [7], [8; 2]));
+	assert_eq!(y, [16, 16, 16, 16]);
+	assert_eq!(
+		PackedScaler::new(size((1 << 24) + 2, 1), size(2, 2), filter).err(),
+		Some(Error::Dimensions)
+	);
+	let mut packed = PackedScaler::new(size(2, 2), size(2, 2), filter).unwrap();
+	assert_eq!(
+		packed.scale(plane(&[1; 16], 8), plane(&mut y, 8), Packed::Rgba),
+		Err(Error::Buffer)
+	);
+	let mut odd = PackedScaler::new(size(3, 2), size(1, 1), filter).unwrap();
 	let mut pixel = [0; 3];
-	odd.scale_packed(Plane(&[9; 18], 9), Plane(&mut pixel, 3), Packed::Rgb)
+	odd.scale(plane(&[9; 18], 9), plane(&mut pixel, 3), Packed::Rgb)
 		.unwrap();
 	assert_eq!(pixel, [9; 3]);
-
+	let mut packed = PackedScaler::new(size(1, 1), size(1, 1), filter).unwrap();
 	// A one-row image may have an arbitrary stride. Do not multiply it by the band size.
 	let mut pixel = [0; 3];
-	let mut scaler = Scaler::new(Size(1, 1), Size(1, 1), filter).unwrap();
-	scaler
-		.scale_packed(
-			Plane(&[4, 17, 36], usize::MAX),
-			Plane(&mut pixel, usize::MAX),
+	packed
+		.scale(
+			plane(&[4, 17, 36], usize::MAX),
+			plane(&mut pixel, usize::MAX),
 			Packed::Rgb,
 		)
 		.unwrap();
@@ -115,31 +176,39 @@ fn scaler_validates_before_writing() {
 
 #[test]
 fn yuyv_allows_odd_height_and_averages_vertical_pairs() {
-	let src = Yuv::Yuyv(Plane(&[16, 0, 17, 255, 55, 18, 1, 19, 252][..], 5));
+	let src = Yuyv {
+		plane: plane(&[16, 0, 17, 255, 55, 18, 1, 19, 252][..], 5),
+	};
 	let mut y = [0; 4];
 	let mut u = [0];
 	let mut v = [0];
 	let mut rgb = [0; 6];
-	let color = Color(Matrix::Bt601, Range::Full);
-	to_rgb(Size(2, 1), src, Plane(&mut rgb, 6), Packed::Rgb, color).unwrap();
+	let color = Color {
+		matrix: Matrix::Bt601,
+		range: Range::Full,
+	};
+	to_rgb(size(2, 1), Yuv::Yuyv(src), plane(&mut rgb, 6), Packed::Rgb, color).unwrap();
 	assert_eq!(
-		to_rgb(Size(1, 2), src, Plane(&mut rgb, 6), Packed::Rgb, color),
+		to_rgb(size(1, 2), Yuv::Yuyv(src), plane(&mut rgb, 6), Packed::Rgb, color),
 		Err(Error::Dimensions)
 	);
-	repack(
-		Size(2, 2),
+	yuyv_to_i420(
+		size(2, 2),
 		src,
-		Yuv::I420(Plane(&mut y, 2), Plane(&mut u, 1), Plane(&mut v, 1)),
+		I420 {
+			y: plane(&mut y, 2),
+			cb: plane(&mut u, 1),
+			cr: plane(&mut v, 1),
+		},
 	)
 	.unwrap();
 	assert_eq!((y, u, v), ([16, 17, 18, 19], [1], [254]));
 }
 
-/// Compares the kernels with plain loops at widths around their block of 32 pixels.
 #[test]
 fn repack_matches_scalar() {
 	for width in [2, 14, 30, 32, 34, 62, 64, 66, 130] {
-		let size = Size(width, 4);
+		let s = size(width, 4);
 		let half = width / 2;
 		let byte = |i: usize| (i * 151 + i / 7 * 31) as u8;
 		let y: Vec<u8> = (0..4 * width).map(byte).collect();
@@ -152,15 +221,35 @@ fn repack_matches_scalar() {
 			vec![0; 2 * half],
 			vec![0; 2 * width],
 		);
-		let i420 = Yuv::I420(Plane(&y[..], width), Plane(&u, half), Plane(&v, half));
-		repack(size, i420, Yuv::Nv12(Plane(&mut a, width), Plane(&mut d, width))).unwrap();
+		i420_to_nv12(
+			s,
+			I420 {
+				y: plane(&y, width),
+				cb: plane(&u, half),
+				cr: plane(&v, half),
+			},
+			Nv12 {
+				y: plane(&mut a, width),
+				uv: plane(&mut d, width),
+			},
+		)
+		.unwrap();
 		assert_eq!((&a, &d), (&y, &uv));
 		a.fill(0);
-		let nv12 = Yuv::Nv12(Plane(&y[..], width), Plane(&uv, width));
-		let planar = Yuv::I420(Plane(&mut a[..], width), Plane(&mut b, half), Plane(&mut c, half));
-		repack(size, nv12, planar).unwrap();
+		nv12_to_i420(
+			s,
+			Nv12 {
+				y: plane(&y, width),
+				uv: plane(&uv, width),
+			},
+			I420 {
+				y: plane(&mut a, width),
+				cb: plane(&mut b, half),
+				cr: plane(&mut c, half),
+			},
+		)
+		.unwrap();
 		assert_eq!((&a, &b, &c), (&y, &u, &v));
-
 		let yuyv: Vec<u8> = (0..8 * width).map(byte).collect();
 		let luma: Vec<u8> = yuyv.iter().copied().step_by(2).collect();
 		let chroma: Vec<u8> = (0..2 * width)
@@ -169,12 +258,31 @@ fn repack_matches_scalar() {
 				u8::midpoint(yuyv[at], yuyv[at + 2 * width]) + (yuyv[at] ^ yuyv[at + 2 * width]) % 2
 			})
 			.collect();
-		let packed = Yuv::Yuyv(Plane(&yuyv[..], 2 * width));
-		let planar = Yuv::I420(Plane(&mut a[..], width), Plane(&mut b, half), Plane(&mut c, half));
-		repack(size, packed, planar).unwrap();
+		yuyv_to_i420(
+			s,
+			Yuyv {
+				plane: plane(&yuyv, 2 * width),
+			},
+			I420 {
+				y: plane(&mut a, width),
+				cb: plane(&mut b, half),
+				cr: plane(&mut c, half),
+			},
+		)
+		.unwrap();
 		let pairs: Vec<u8> = b.iter().zip(&c).flat_map(|(&u, &v)| [u, v]).collect();
 		assert_eq!((&a, &pairs), (&luma, &chroma));
-		repack(size, packed, Yuv::Nv12(Plane(&mut a, width), Plane(&mut d, width))).unwrap();
+		yuyv_to_nv12(
+			s,
+			Yuyv {
+				plane: plane(&yuyv, 2 * width),
+			},
+			Nv12 {
+				y: plane(&mut a, width),
+				uv: plane(&mut d, width),
+			},
+		)
+		.unwrap();
 		assert_eq!((&a, &d), (&luma, &chroma));
 	}
 }

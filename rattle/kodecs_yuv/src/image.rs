@@ -3,19 +3,46 @@ use core::fmt;
 
 /// Visible dimensions in luma pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Size(pub usize, pub usize);
+pub struct Size {
+	pub width: usize,
+	pub height: usize,
+}
 
 /// One plane. The distance between consecutive row starts is in bytes.
 #[derive(Clone, Copy, Debug)]
-pub struct Plane<B>(pub B, pub usize);
+pub struct Plane<B> {
+	pub data: B,
+	pub stride: usize,
+}
+
+/// Planar 4:2:0 pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct I420<B> {
+	pub y: Plane<B>,
+	pub cb: Plane<B>,
+	pub cr: Plane<B>,
+}
+
+/// Semi-planar 4:2:0 pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Nv12<B> {
+	pub y: Plane<B>,
+	pub uv: Plane<B>,
+}
+
+/// Packed 4:2:2 pixels in YUYV byte order.
+#[derive(Clone, Copy, Debug)]
+pub struct Yuyv<B> {
+	pub plane: Plane<B>,
+}
 
 /// Plane order follows the name of the pixel format.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Yuv<B> {
-	I420(Plane<B>, Plane<B>, Plane<B>),
-	Nv12(Plane<B>, Plane<B>),
-	Yuyv(Plane<B>),
+	I420(I420<B>),
+	Nv12(Nv12<B>),
+	Yuyv(Yuyv<B>),
 }
 
 /// RGB byte order. Alpha is ignored on input and set to 255 on output.
@@ -46,7 +73,10 @@ pub enum Range {
 
 /// Matrix and quantization range for a conversion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Color(pub Matrix, pub Range);
+pub struct Color {
+	pub matrix: Matrix,
+	pub range: Range,
+}
 
 /// An invalid layout. No destination plane is written on error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,7 +85,6 @@ pub enum Error {
 	Dimensions,
 	Stride,
 	Buffer,
-	Format,
 }
 
 impl fmt::Display for Error {
@@ -64,7 +93,6 @@ impl fmt::Display for Error {
 			Self::Dimensions => "invalid or unrepresentable subsampled dimensions",
 			Self::Stride => "row stride is smaller than the visible width",
 			Self::Buffer => "plane ends before the last visible sample",
-			Self::Format => "unsupported layout pair",
 		})
 	}
 }
@@ -72,7 +100,11 @@ impl std::error::Error for Error {}
 
 impl Size {
 	pub(crate) fn check(self, planar: bool) -> Result<(), Error> {
-		if self.0 == 0 || self.1 == 0 || !self.0.is_multiple_of(2) || (planar && !self.1.is_multiple_of(2)) {
+		if self.width == 0
+			|| self.height == 0
+			|| !self.width.is_multiple_of(2)
+			|| (planar && !self.height.is_multiple_of(2))
+		{
 			return Err(Error::Dimensions);
 		}
 		Ok(())
@@ -80,15 +112,15 @@ impl Size {
 }
 
 impl<B: AsRef<[u8]>> Plane<B> {
-	pub(crate) fn check(&self, Size(w, h): Size, bytes: usize) -> Result<(), Error> {
-		let width = w.checked_mul(bytes).ok_or(Error::Dimensions)?;
-		if self.1 < width {
+	pub(crate) fn check(&self, size: Size, bytes: usize) -> Result<(), Error> {
+		let width = size.width.checked_mul(bytes).ok_or(Error::Dimensions)?;
+		if self.stride < width {
 			return Err(Error::Stride);
 		}
-		if (h - 1)
-			.checked_mul(self.1)
+		if (size.height - 1)
+			.checked_mul(self.stride)
 			.and_then(|n| n.checked_add(width))
-			.is_none_or(|n| n > self.0.as_ref().len())
+			.is_none_or(|n| n > self.data.as_ref().len())
 		{
 			return Err(Error::Buffer);
 		}
@@ -96,40 +128,63 @@ impl<B: AsRef<[u8]>> Plane<B> {
 	}
 }
 
+impl<B: AsRef<[u8]>> I420<B> {
+	pub(crate) fn check(&self, size: Size) -> Result<(), Error> {
+		size.check(true)?;
+		let half = Size {
+			width: size.width / 2,
+			height: size.height / 2,
+		};
+		self.y.check(size, 1)?;
+		self.cb.check(half, 1)?;
+		self.cr.check(half, 1)
+	}
+}
+
+impl<B: AsRef<[u8]>> Nv12<B> {
+	pub(crate) fn check(&self, size: Size) -> Result<(), Error> {
+		size.check(true)?;
+		let half = Size {
+			width: size.width / 2,
+			height: size.height / 2,
+		};
+		self.y.check(size, 1)?;
+		self.uv.check(half, 2)
+	}
+}
+
+impl<B: AsRef<[u8]>> Yuyv<B> {
+	pub(crate) fn check(&self, size: Size) -> Result<(), Error> {
+		size.check(false)?;
+		self.plane.check(size, 2)
+	}
+}
+
 impl<B: AsRef<[u8]>> Yuv<B> {
 	pub(crate) fn check(&self, size: Size) -> Result<(), Error> {
-		size.check(!matches!(self, Self::Yuyv(_)))?;
-		let half = Size(size.0 / 2, size.1 / 2);
 		match self {
-			Self::I420(y, u, v) => {
-				y.check(size, 1)?;
-				u.check(half, 1)?;
-				v.check(half, 1)
-			}
-			Self::Nv12(y, uv) => {
-				y.check(size, 1)?;
-				uv.check(half, 2)
-			}
-			Self::Yuyv(p) => p.check(size, 2),
+			Self::I420(image) => image.check(size),
+			Self::Nv12(image) => image.check(size),
+			Self::Yuyv(image) => image.check(size),
 		}
 	}
 }
 
 impl<'a> Plane<&'a [u8]> {
 	pub(crate) fn row(&self, y: usize, width: usize) -> &'a [u8] {
-		&self.0[y * self.1..][..width]
+		&self.data[y * self.stride..][..width]
 	}
 }
 
 impl Plane<&mut [u8]> {
 	/// Rows `y` and `y + 1`.
 	fn pair(&mut self, y: usize, width: usize) -> (&mut [u8], &mut [u8]) {
-		let (top, bottom) = self.0[y * self.1..].split_at_mut(self.1);
+		let (top, bottom) = self.data[y * self.stride..].split_at_mut(self.stride);
 		(&mut top[..width], &mut bottom[..width])
 	}
 
 	fn row_mut(&mut self, y: usize, width: usize) -> &mut [u8] {
-		&mut self.0[y * self.1..][..width]
+		&mut self.data[y * self.stride..][..width]
 	}
 }
 
@@ -139,14 +194,24 @@ struct Rows<B>(B, B, B, B);
 impl<'a> Yuv<&'a [u8]> {
 	fn rows(&self, y: usize, width: usize) -> Rows<&'a [u8]> {
 		match self {
-			Self::I420(p, u, v) => Rows(
-				p.row(y, width),
-				p.row(y + 1, width),
-				u.row(y / 2, width / 2),
-				v.row(y / 2, width / 2),
+			Self::I420(image) => Rows(
+				image.y.row(y, width),
+				image.y.row(y + 1, width),
+				image.cb.row(y / 2, width / 2),
+				image.cr.row(y / 2, width / 2),
 			),
-			Self::Nv12(p, uv) => Rows(p.row(y, width), p.row(y + 1, width), uv.row(y / 2, width), &[]),
-			Self::Yuyv(p) => Rows(p.row(y, 2 * width), p.row(y + 1, 2 * width), &[], &[]),
+			Self::Nv12(image) => Rows(
+				image.y.row(y, width),
+				image.y.row(y + 1, width),
+				image.uv.row(y / 2, width),
+				&[],
+			),
+			Self::Yuyv(image) => Rows(
+				image.plane.row(y, 2 * width),
+				image.plane.row(y + 1, 2 * width),
+				&[],
+				&[],
+			),
 		}
 	}
 }
@@ -154,15 +219,20 @@ impl<'a> Yuv<&'a [u8]> {
 impl Yuv<&mut [u8]> {
 	fn rows_mut(&mut self, y: usize, width: usize) -> Rows<&mut [u8]> {
 		match self {
-			Self::I420(p, u, v) => {
-				let (top, bottom) = p.pair(y, width);
-				Rows(top, bottom, u.row_mut(y / 2, width / 2), v.row_mut(y / 2, width / 2))
+			Self::I420(image) => {
+				let (top, bottom) = image.y.pair(y, width);
+				Rows(
+					top,
+					bottom,
+					image.cb.row_mut(y / 2, width / 2),
+					image.cr.row_mut(y / 2, width / 2),
+				)
 			}
-			Self::Nv12(p, uv) => {
-				let (top, bottom) = p.pair(y, width);
-				Rows(top, bottom, uv.row_mut(y / 2, width), &mut [])
+			Self::Nv12(image) => {
+				let (top, bottom) = image.y.pair(y, width);
+				Rows(top, bottom, image.uv.row_mut(y / 2, width), &mut [])
 			}
-			Self::Yuyv(p) => Rows(p.row_mut(y, 2 * width), &mut [], &mut [], &mut []),
+			Self::Yuyv(image) => Rows(image.plane.row_mut(y, 2 * width), &mut [], &mut [], &mut []),
 		}
 	}
 }
@@ -171,8 +241,8 @@ impl<B> Yuv<B> {
 	/// As the kernels number them.
 	fn format(&self) -> u8 {
 		match self {
-			Self::I420(..) => 0,
-			Self::Nv12(..) => 1,
+			Self::I420(_) => 0,
+			Self::Nv12(_) => 1,
 			Self::Yuyv(_) => 2,
 		}
 	}
@@ -185,7 +255,7 @@ impl Packed {
 }
 impl Color {
 	fn code(self) -> u8 {
-		2 * self.0 as u8 + self.1 as u8
+		2 * self.matrix as u8 + self.range as u8
 	}
 }
 
@@ -202,10 +272,10 @@ pub fn from_rgb(
 	src.check(size, bytes)?;
 	let format = dst.format();
 	let step = if format == 2 { 1 } else { 2 };
-	for y in (0..size.1).step_by(step) {
-		let top = src.row(y, size.0 * bytes);
-		let bottom = src.row(y + step - 1, size.0 * bytes);
-		let Rows(luma, below, u, v) = dst.rows_mut(y, size.0);
+	for y in (0..size.height).step_by(step) {
+		let top = src.row(y, size.width * bytes);
+		let bottom = src.row(y + step - 1, size.width * bytes);
+		let Rows(luma, below, u, v) = dst.rows_mut(y, size.width);
 		api::encode(
 			top,
 			bottom,
@@ -233,18 +303,22 @@ pub fn to_rgb(
 	src.check(size)?;
 	let bytes = layout.bytes();
 	dst.check(size, bytes)?;
-	let half = size.0 / 2;
-	for y in 0..size.1 {
-		let (luma, u, v): (_, _, &[u8]) = match src {
-			Yuv::I420(p, u, v) => (p.row(y, size.0), u.row(y / 2, half), v.row(y / 2, half)),
-			Yuv::Nv12(p, uv) => (p.row(y, size.0), uv.row(y / 2, size.0), &[]),
-			Yuv::Yuyv(p) => (p.row(y, 2 * size.0), &[], &[]),
+	let half = size.width / 2;
+	for y in 0..size.height {
+		let (luma, u, v): (_, _, &[u8]) = match &src {
+			Yuv::I420(image) => (
+				image.y.row(y, size.width),
+				image.cb.row(y / 2, half),
+				image.cr.row(y / 2, half),
+			),
+			Yuv::Nv12(image) => (image.y.row(y, size.width), image.uv.row(y / 2, size.width), &[]),
+			Yuv::Yuyv(image) => (image.plane.row(y, 2 * size.width), &[], &[]),
 		};
 		api::decode(
 			luma,
 			u,
 			v,
-			dst.row_mut(y, size.0 * bytes),
+			dst.row_mut(y, size.width * bytes),
 			bytes,
 			layout == Packed::Bgra,
 			src.format(),
@@ -254,19 +328,36 @@ pub fn to_rgb(
 	Ok(())
 }
 
-/// Losslessly convert between I420 and NV12, or average each two rows of YUYV chroma to either.
-pub fn repack(size: Size, src: Yuv<&[u8]>, mut dst: Yuv<&mut [u8]>) -> Result<(), Error> {
+fn repack_impl(size: Size, src: Yuv<&[u8]>, mut dst: Yuv<&mut [u8]>) -> Result<(), Error> {
 	src.check(size)?;
 	dst.check(size)?;
 	let (from, to) = (src.format(), dst.format());
-	if from == to || to == 2 {
-		return Err(Error::Format);
-	}
-	// 4:2:0 has checked that the height is even.
-	for y in (0..size.1).step_by(2) {
-		let Rows(luma, below, u, v) = src.rows(y, size.0);
-		let Rows(to_luma, to_below, to_u, to_v) = dst.rows_mut(y, size.0);
+	for y in (0..size.height).step_by(2) {
+		let Rows(luma, below, u, v) = src.rows(y, size.width);
+		let Rows(to_luma, to_below, to_u, to_v) = dst.rows_mut(y, size.width);
 		api::repack(luma, below, u, v, to_luma, to_below, to_u, to_v, from, to);
 	}
 	Ok(())
+}
+
+/// Losslessly convert I420 to NV12.
+pub fn i420_to_nv12(size: Size, src: I420<&[u8]>, dst: Nv12<&mut [u8]>) -> Result<(), Error> {
+	repack_impl(size, Yuv::I420(src), Yuv::Nv12(dst))
+}
+
+/// Losslessly convert NV12 to I420.
+pub fn nv12_to_i420(size: Size, src: Nv12<&[u8]>, dst: I420<&mut [u8]>) -> Result<(), Error> {
+	repack_impl(size, Yuv::Nv12(src), Yuv::I420(dst))
+}
+
+/// Convert packed YUYV to I420 by averaging each two-row chroma block.
+/// The height must be even.
+pub fn yuyv_to_i420(size: Size, src: Yuyv<&[u8]>, dst: I420<&mut [u8]>) -> Result<(), Error> {
+	repack_impl(size, Yuv::Yuyv(src), Yuv::I420(dst))
+}
+
+/// Convert packed YUYV to NV12 by averaging each two-row chroma block.
+/// The height must be even.
+pub fn yuyv_to_nv12(size: Size, src: Yuyv<&[u8]>, dst: Nv12<&mut [u8]>) -> Result<(), Error> {
+	repack_impl(size, Yuv::Yuyv(src), Yuv::Nv12(dst))
 }

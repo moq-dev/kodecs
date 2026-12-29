@@ -4,7 +4,7 @@
 
 ## Software codecs
 
-- [kodecs-yuv](rattle/kodecs_yuv/README.md) — 8-bit I420/NV12/YUYV color conversion and CPU scaling (`to_rgb`, `from_rgb`, `repack`, `Scaler`).
+- [kodecs-yuv](rattle/kodecs_yuv/README.md) — 8-bit I420/NV12/YUYV color conversion and CPU scaling (`to_rgb`, `from_rgb`, typed repack conversions, `YuvScaler`, `PackedScaler`).
 - [kodecs-aac](kodecs-aac/README.md) — AAC-LC and HE-AAC v1/v2 decoding, AAC-LC encoding. Use `Decoder::new(asc)` for raw access units. For ADTS, use `AdtsDecoder::new(AdtsConfig::parse(first_frame)?)` and decode every frame including the first. Size PCM from `config().channels` and `frame_len()` (raw) or `packet_len(frame)?` (ADTS). Numbered layouts output WAVE speaker order. This matches FFmpeg channel layouts, with configuration 7 using 7.1 front while FFmpeg defaults to ordinary 7.1. `Layout::Program` preserves PCE order. `Encoder::new(SampleRate::try_from(hz)?, layout, bitrate)` takes 1024 WAVE-order samples per channel and gives raw access units, with `config()` as their ASC.
 - [kodecs-aec](kodecs-aec/README.md) — echo cancellation, noise suppression, gain control and limiting. [Pipeline example](kodecs-aec/examples/pipeline.rs). Choose mono or stereo per stream and set stages once with `Config::render(...).capture(...)`. For each 10 ms of planar `f32`, pass playback to `process_render` and microphone audio to `process_capture` in place. Standalone `NoiseSuppressor` takes `BandsMut` from `BandSplitter::split`.
 - [kodecs-h264](kodecs-h264/README.md) — AVC syntax, decode through High, encode Constrained Baseline (default) or Main (`encode::Profile::Main`). [Streaming I420 example](kodecs-h264/examples/roundtrip.rs).

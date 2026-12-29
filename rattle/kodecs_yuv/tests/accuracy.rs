@@ -2,6 +2,10 @@
 
 use kodecs_yuv::*;
 
+fn plane<B>(data: B, stride: usize) -> Plane<B> {
+	Plane { data, stride }
+}
+
 #[derive(Default)]
 struct Errors {
 	max: [u8; 3],
@@ -51,7 +55,7 @@ fn color() {
 		(Matrix::Bt2020, 0.2627, 0.0593),
 	] {
 		for (range, black, ys, cs) in [(Range::Limited, 16., 219., 224.), (Range::Full, 0., 255., 255.)] {
-			let color = Color(matrix, range);
+			let color = Color { matrix, range };
 			let kg = 1. - kr - kb;
 			let mut enc = Errors::default();
 			let mut dec = Errors::default();
@@ -60,7 +64,7 @@ fn color() {
 					for format in 0..3 {
 						let rows = if format == 2 { 1 } else { 2 };
 						let h = if rows == 1 { 17 } else { 18 };
-						let size = Size(w, h);
+						let size = Size { width: w, height: h };
 						let stride = w * bpp + 3;
 						let bytes = pixels(stride * h - 3, 129 + w as u32);
 						let mut y = vec![77; (w + 1) * h - 1];
@@ -69,11 +73,20 @@ fn color() {
 						let mut uv = vec![77; (w + 3) * (h / rows) - 3];
 						let mut packed = vec![77; (2 * w + 1) * h - 1];
 						let dst: Yuv<&mut [u8]> = match format {
-							0 => Yuv::I420(Plane(&mut y, w + 1), Plane(&mut u, w / 2 + 2), Plane(&mut v, w / 2 + 4)),
-							1 => Yuv::Nv12(Plane(&mut y, w + 1), Plane(&mut uv, w + 3)),
-							_ => Yuv::Yuyv(Plane(&mut packed, 2 * w + 1)),
+							0 => Yuv::I420(I420 {
+								y: plane(&mut y, w + 1),
+								cb: plane(&mut u, w / 2 + 2),
+								cr: plane(&mut v, w / 2 + 4),
+							}),
+							1 => Yuv::Nv12(Nv12 {
+								y: plane(&mut y, w + 1),
+								uv: plane(&mut uv, w + 3),
+							}),
+							_ => Yuv::Yuyv(Yuyv {
+								plane: plane(&mut packed, 2 * w + 1),
+							}),
 						};
-						from_rgb(size, Plane(&bytes, stride), order, dst, color).unwrap();
+						from_rgb(size, plane(&bytes, stride), order, dst, color).unwrap();
 						padding(&y, w, w + 1);
 						padding(&u, w / 2, w / 2 + 2);
 						padding(&v, w / 2, w / 2 + 4);
@@ -81,11 +94,20 @@ fn color() {
 						padding(&packed, 2 * w, 2 * w + 1);
 						let mut back = vec![77; bytes.len()];
 						let src: Yuv<&[u8]> = match format {
-							0 => Yuv::I420(Plane(&y, w + 1), Plane(&u, w / 2 + 2), Plane(&v, w / 2 + 4)),
-							1 => Yuv::Nv12(Plane(&y, w + 1), Plane(&uv, w + 3)),
-							_ => Yuv::Yuyv(Plane(&packed, 2 * w + 1)),
+							0 => Yuv::I420(I420 {
+								y: plane(&y, w + 1),
+								cb: plane(&u, w / 2 + 2),
+								cr: plane(&v, w / 2 + 4),
+							}),
+							1 => Yuv::Nv12(Nv12 {
+								y: plane(&y, w + 1),
+								uv: plane(&uv, w + 3),
+							}),
+							_ => Yuv::Yuyv(Yuyv {
+								plane: plane(&packed, 2 * w + 1),
+							}),
 						};
-						to_rgb(size, src, Plane(&mut back, stride), order, color).unwrap();
+						to_rgb(size, src, plane(&mut back, stride), order, color).unwrap();
 						padding(&back, w * bpp, stride);
 						for j in (0..h).step_by(rows) {
 							for i in (0..w).step_by(2) {
@@ -166,12 +188,12 @@ fn check_plane(
 	channels: usize,
 	filter: Filter,
 ) {
-	padding(dst, dst_size.0 * channels, dst_stride);
-	let across: Vec<_> = (0..dst_size.0)
-		.map(|x| weights(x, src_size.0, dst_size.0, filter))
+	padding(dst, dst_size.width * channels, dst_stride);
+	let across: Vec<_> = (0..dst_size.width)
+		.map(|x| weights(x, src_size.width, dst_size.width, filter))
 		.collect();
-	for y in 0..dst_size.1 {
-		let down = weights(y, src_size.1, dst_size.1, filter);
+	for y in 0..dst_size.height {
+		let down = weights(y, src_size.height, dst_size.height, filter);
 		for (x, across) in across.iter().enumerate() {
 			for channel in 0..channels {
 				let mut sum = 0.;
@@ -192,18 +214,27 @@ fn planar_filters() {
 	for filter in [Filter::Bilinear, Filter::CatmullRom] {
 		let mut errors = Errors::default();
 		for (input, output) in [
-			(Size(2, 2), Size(14, 10)),
-			(Size(26, 14), Size(26, 36)),
-			(Size(38, 24), Size(14, 24)),
-			(Size(26, 24), Size(6, 8)),
-			(Size(52, 26), Size(44, 42)),
-			(Size(66, 98), Size(34, 32)),
-			(Size(18, 10), Size(2, 2)),
-			(Size(320, 180), Size(64, 36)),
-			(Size(22, 34), Size(22, 34)),
+			(Size { width: 2, height: 2 }, Size { width: 14, height: 10 }),
+			(Size { width: 26, height: 14 }, Size { width: 26, height: 36 }),
+			(Size { width: 38, height: 24 }, Size { width: 14, height: 24 }),
+			(Size { width: 26, height: 24 }, Size { width: 6, height: 8 }),
+			(Size { width: 52, height: 26 }, Size { width: 44, height: 42 }),
+			(Size { width: 66, height: 98 }, Size { width: 34, height: 32 }),
+			(Size { width: 18, height: 10 }, Size { width: 2, height: 2 }),
+			(
+				Size {
+					width: 320,
+					height: 180,
+				},
+				Size { width: 64, height: 36 },
+			),
+			(Size { width: 22, height: 34 }, Size { width: 22, height: 34 }),
 		] {
-			let (Size(sw, sh), Size(dw, dh)) = (input, output);
-			let half = |Size(w, h): Size| Size(w / 2, h / 2);
+			let (Size { width: sw, height: sh }, Size { width: dw, height: dh }) = (input, output);
+			let half = |Size { width: w, height: h }: Size| Size {
+				width: w / 2,
+				height: h / 2,
+			};
 			let y = pixels((sw + 3) * sh - 3, 125);
 			let uv = pixels((sw + 1) * sh / 2 - 1, 43);
 			let every_other = |from: usize| -> Vec<u8> {
@@ -212,14 +243,20 @@ fn planar_filters() {
 					.collect()
 			};
 			let (u, v) = (every_other(0), every_other(1));
-			let mut scaler = Scaler::new(input, output, filter).unwrap();
+			let mut scaler = YuvScaler::new(input, output, filter).unwrap();
 
 			let mut luma = vec![77; (dw + 3) * dh - 3];
 			let mut chroma = vec![77; (dw + 5) * dh / 2 - 5];
 			scaler
-				.scale(
-					Yuv::Nv12(Plane(&y, sw + 3), Plane(&uv, sw + 1)),
-					Yuv::Nv12(Plane(&mut luma, dw + 3), Plane(&mut chroma, dw + 5)),
+				.scale_nv12(
+					Nv12 {
+						y: plane(&y, sw + 3),
+						uv: plane(&uv, sw + 1),
+					},
+					Nv12 {
+						y: plane(&mut luma, dw + 3),
+						uv: plane(&mut chroma, dw + 5),
+					},
 				)
 				.unwrap();
 			check_plane(&mut errors, (&y, input, sw + 3), (&luma, output, dw + 3), 1, filter);
@@ -237,13 +274,17 @@ fn planar_filters() {
 			let mut a = vec![77; (dw / 2 + 1) * dh / 2 - 1];
 			let mut b = a.clone();
 			scaler
-				.scale(
-					Yuv::I420(Plane(&y, sw + 3), Plane(&u, sw / 2), Plane(&v, sw / 2)),
-					Yuv::I420(
-						Plane(&mut same, dw + 3),
-						Plane(&mut a, dw / 2 + 1),
-						Plane(&mut b, dw / 2 + 1),
-					),
+				.scale_i420(
+					I420 {
+						y: plane(&y, sw + 3),
+						cb: plane(&u, sw / 2),
+						cr: plane(&v, sw / 2),
+					},
+					I420 {
+						y: plane(&mut same, dw + 3),
+						cb: plane(&mut a, dw / 2 + 1),
+						cr: plane(&mut b, dw / 2 + 1),
+					},
 				)
 				.unwrap();
 			assert_eq!(same, luma);
@@ -268,20 +309,20 @@ fn packed_filters() {
 	for filter in [Filter::Bilinear, Filter::CatmullRom] {
 		let mut errors = Errors::default();
 		for (input, output) in [
-			(Size(1, 1), Size(3, 5)),
-			(Size(31, 7), Size(1, 1)),
-			(Size(47, 33), Size(17, 19)),
-			(Size(133, 65), Size(37, 21)),
-			(Size(16, 9), Size(33, 47)),
+			(Size { width: 1, height: 1 }, Size { width: 3, height: 5 }),
+			(Size { width: 31, height: 7 }, Size { width: 1, height: 1 }),
+			(Size { width: 47, height: 33 }, Size { width: 17, height: 19 }),
+			(Size { width: 133, height: 65 }, Size { width: 37, height: 21 }),
+			(Size { width: 16, height: 9 }, Size { width: 33, height: 47 }),
 		] {
-			let mut scaler = Scaler::new(input, output, filter).unwrap();
+			let mut scaler = PackedScaler::new(input, output, filter).unwrap();
 			for layout in [Packed::Rgb, Packed::Rgba, Packed::Bgra] {
 				let channels = if layout == Packed::Rgb { 3 } else { 4 };
-				let strides = (input.0 * channels + 5, output.0 * channels + 3);
-				let src = pixels(strides.0 * input.1 - 5, 77 + input.0 as u32);
-				let mut dst = vec![77; strides.1 * output.1 - 3];
+				let strides = (input.width * channels + 5, output.width * channels + 3);
+				let src = pixels(strides.0 * input.height - 5, 77 + input.width as u32);
+				let mut dst = vec![77; strides.1 * output.height - 3];
 				scaler
-					.scale_packed(Plane(&src, strides.0), Plane(&mut dst, strides.1), layout)
+					.scale(plane(&src, strides.0), plane(&mut dst, strides.1), layout)
 					.unwrap();
 				check_plane(
 					&mut errors,
@@ -299,9 +340,15 @@ fn packed_filters() {
 /// A pattern finer than the output can show has to come out as its mean, and not as whichever lines the centres hit.
 #[test]
 fn reduction_does_not_alias() {
-	let (input, output) = (Size(192, 192), Size(64, 64));
+	let (input, output) = (
+		Size {
+			width: 192,
+			height: 192,
+		},
+		Size { width: 64, height: 64 },
+	);
 	for filter in [Filter::Bilinear, Filter::CatmullRom] {
-		let mut scaler = Scaler::new(input, output, filter).unwrap();
+		let mut scaler = YuvScaler::new(input, output, filter).unwrap();
 		for is_vertical in [false, true] {
 			let src: Vec<u8> = (0..192 * 192)
 				.map(|i| {
@@ -318,9 +365,17 @@ fn reduction_does_not_alias() {
 			let [u, v] = &mut chroma;
 			let grey = vec![128; 96 * 96];
 			scaler
-				.scale(
-					Yuv::I420(Plane(&src, 192), Plane(&grey, 96), Plane(&grey, 96)),
-					Yuv::I420(Plane(&mut dst, 64), Plane(u, 32), Plane(v, 32)),
+				.scale_i420(
+					I420 {
+						y: plane(&src, 192),
+						cb: plane(&grey, 96),
+						cr: plane(&grey, 96),
+					},
+					I420 {
+						y: plane(&mut dst, 64),
+						cb: plane(u, 32),
+						cr: plane(v, 32),
+					},
 				)
 				.unwrap();
 			check_plane(&mut errors, (&src, input, 192), (&dst, output, 64), 1, filter);

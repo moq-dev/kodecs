@@ -6,11 +6,11 @@ its last visible byte. Width must be positive and even. Height must be positive
 and even for I420 and NV12. YUYV also accepts an odd height.
 
 ```rust
-use kodecs_yuv::{Color, Matrix, Packed, Plane, Range, Size, Yuv, to_rgb};
-let src = Yuv::Nv12(Plane(&[16; 4][..], 2), Plane(&[128, 128][..], 2));
+use kodecs_yuv::{Color, Matrix, Nv12, Packed, Plane, Range, Size, Yuv, to_rgb};
+let src = Yuv::Nv12(Nv12 { y: Plane { data: &[16; 4][..], stride: 2 }, uv: Plane { data: &[128, 128][..], stride: 2 } });
 let mut rgba = [0; 16];
-to_rgb(Size(2, 2), src, Plane(&mut rgba, 8), Packed::Rgba,
-       Color(Matrix::Bt709, Range::Limited))?;
+to_rgb(Size { width: 2, height: 2 }, src, Plane { data: &mut rgba, stride: 8 }, Packed::Rgba,
+       Color { matrix: Matrix::Bt709, range: Range::Limited })?;
 assert_eq!(rgba, [0, 0, 0, 255].repeat(4).as_slice());
 # Ok::<_, kodecs_yuv::Error>(())
 ```
@@ -19,12 +19,10 @@ assert_eq!(rgba, [0, 0, 0, 255].repeat(4).as_slice());
 non-constant-luminance matrix to gamma-encoded samples. No transfer function
 or primaries conversion is applied. Chroma is box averaged before rounding
 and shared across each block on reconstruction. Alpha is ignored and
-written opaque. `repack` also converts between I420 and NV12 without
-rounding and vertically averages YUYV chroma when targeting I420.
+written opaque. Typed conversion functions convert between I420 and NV12 without rounding and vertically average YUYV chroma when targeting a 4:2:0 format. These conversions require an even height.
 
-A `Scaler` resizes I420, NV12 or packed pixels between two fixed sizes. It
-computes its weights once and keeps its scratch, so later frames of the same
-kind allocate nothing. Both filters are centred on output pixels and widen
+`YuvScaler` resizes I420 and NV12 between two fixed even sizes. `PackedScaler` resizes packed pixels between any two fixed sizes. They
+compute their weights once and keep scratch, so later frames of the same kind allocate nothing. Both filters are centred on output pixels and widen
 with the reduction, so fine patterns turn into their mean and do not alias.
 Bilinear is a triangle and Catmull-Rom a sharper cubic that costs up to twice as
 much. Each filter is cut off at the borders and made to add up to one. Every
@@ -32,10 +30,10 @@ channel is filtered by itself: premultiply colours that have partly
 transparent alpha, and undo it afterwards.
 
 ```rust
-use kodecs_yuv::{Filter, Packed, Plane, Scaler, Size};
-let mut scaler = Scaler::new(Size(3, 1), Size(1, 1), Filter::Bilinear)?;
+use kodecs_yuv::{Filter, Packed, PackedScaler, Plane, Size};
+let mut scaler = PackedScaler::new(Size { width: 3, height: 1 }, Size { width: 1, height: 1 }, Filter::Bilinear)?;
 let mut grey = [0; 3];
-scaler.scale_packed(Plane(&[0, 0, 0, 255, 255, 255, 0, 0, 0], 9), Plane(&mut grey, 3), Packed::Rgb)?;
+scaler.scale(Plane { data: &[0, 0, 0, 255, 255, 255, 0, 0, 0], stride: 9 }, Plane { data: &mut grey, stride: 3 }, Packed::Rgb)?;
 assert_eq!(grey, [109; 3]);
 # Ok::<_, kodecs_yuv::Error>(())
 ```

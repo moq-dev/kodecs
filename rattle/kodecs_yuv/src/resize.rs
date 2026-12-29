@@ -1,4 +1,4 @@
-use crate::{Error, Packed, Plane, Size, Yuv, api};
+use crate::{Error, I420, Nv12, Packed, Plane, Size, api};
 
 /// Pixel-centred convolution. The footprint grows with the reduction, so that no source sample is skipped, and is cut off at
 /// the borders.
@@ -53,13 +53,13 @@ impl Resample {
 		Self {
 			src,
 			dst,
-			x: Axis::new(src.0, dst.0, filter),
-			y: Axis::new(src.1, dst.1, filter),
+			x: Axis::new(src.width, dst.width, filter),
+			y: Axis::new(src.height, dst.height, filter),
 		}
 	}
 
 	fn run(&self, src: Plane<&[u8]>, dst: Plane<&mut [u8]>, channels: usize, scratch: &mut Scratch) {
-		let (width, out) = (self.src.0 * channels, self.dst.0 * channels);
+		let (width, out) = (self.src.width * channels, self.dst.width * channels);
 		let (columns, room) = (width.next_multiple_of(32), out.next_multiple_of(ROWS));
 		// These only grow, so a scaler allocates nothing once it has done each kind of image.
 		let grow = |len: usize, need: usize| len.max(need);
@@ -74,9 +74,9 @@ impl Resample {
 			.starts
 			.chunks(ROWS)
 			.zip(self.y.weights.chunks(ROWS * self.y.taps));
-		let mut dst_rows = dst.0.chunks_mut(dst.1);
+		let mut dst_rows = dst.data.chunks_mut(dst.stride);
 		for (starts, weights) in steps {
-			api::vertical(src.0, src.1, width, starts, weights, self.y.taps, columns, band);
+			api::vertical(src.data, src.stride, width, starts, weights, self.y.taps, columns, band);
 			api::horizontal(
 				band,
 				on_side,
@@ -95,54 +95,113 @@ impl Resample {
 	}
 }
 
-/// Resizes images from one size to another. It keeps its weights and scratch, so use one again for each frame of a stream.
+fn validate_size(size: Size, even: bool) -> Result<(), Error> {
+	if [size.width, size.height].iter().any(|n| !(1..=1 << 24).contains(n))
+		|| (even && (!size.width.is_multiple_of(2) || !size.height.is_multiple_of(2)))
+	{
+		return Err(Error::Dimensions);
+	}
+	Ok(())
+}
+
+/// Resizes 4:2:0 images from one even size to another.
 #[derive(Clone, Debug)]
-pub struct Scaler {
+pub struct YuvScaler {
 	full: Resample,
-	/// The chroma planes of 4:2:0, unless a dimension is odd.
-	half: Option<Resample>,
+	half: Resample,
 	scratch: Scratch,
 }
 
-impl Scaler {
-	/// Compute the weights. No side may be zero or above 2^24.
+impl YuvScaler {
+	/// Compute the weights. Both sides must be nonzero, even, and no larger than 2^24.
 	pub fn new(src: Size, dst: Size, filter: Filter) -> Result<Self, Error> {
-		if [src.0, src.1, dst.0, dst.1].iter().any(|n| !(1..=1 << 24).contains(n)) {
-			return Err(Error::Dimensions);
-		}
-		let half = |Size(w, h): Size| Size(w / 2, h / 2);
-		let is_even = src.check(true).and(dst.check(true)).is_ok();
+		validate_size(src, true)?;
+		validate_size(dst, true)?;
+		let half = |size: Size| Size {
+			width: size.width / 2,
+			height: size.height / 2,
+		};
 		Ok(Self {
 			full: Resample::new(src, dst, filter),
-			half: is_even.then(|| Resample::new(half(src), half(dst), filter)),
+			half: Resample::new(half(src), half(dst), filter),
 			scratch: Scratch::default(),
 		})
 	}
 
-	/// Resize I420 to I420 or NV12 to NV12.
-	pub fn scale(&mut self, src: Yuv<&[u8]>, dst: Yuv<&mut [u8]>) -> Result<(), Error> {
-		let (full, scratch) = (&self.full, &mut self.scratch);
-		let half = self.half.as_ref().ok_or(Error::Dimensions)?;
-		src.check(full.src)?;
-		dst.check(full.dst)?;
-		match (src, dst) {
-			(Yuv::I420(y, u, v), Yuv::I420(a, b, c)) => {
-				full.run(y, a, 1, scratch);
-				half.run(u, b, 1, scratch);
-				half.run(v, c, 1, scratch);
-			}
-			(Yuv::Nv12(y, uv), Yuv::Nv12(a, b)) => {
-				full.run(y, a, 1, scratch);
-				half.run(uv, b, 2, scratch);
-			}
-			_ => return Err(Error::Format),
-		}
+	/// Resize I420 to I420.
+	///
+	/// ```compile_fail,E0308
+	/// # use kodecs_yuv::{I420, Nv12, Plane, Size, YuvScaler, Filter};
+	/// let mut scaler = YuvScaler::new(Size { width: 2, height: 2 }, Size { width: 2, height: 2 }, Filter::Bilinear).unwrap();
+	/// let image = I420 { y: Plane { data: &[][..], stride: 2 }, cb: Plane { data: &[][..], stride: 1 }, cr: Plane { data: &[][..], stride: 1 } };
+	/// let output = Nv12 { y: Plane { data: &mut [][..], stride: 2 }, uv: Plane { data: &mut [][..], stride: 2 } };
+	/// scaler.scale_i420(image, output);
+	/// ```
+	///
+	/// ```
+	/// # use kodecs_yuv::{I420, Plane, Size, YuvScaler, Filter};
+	/// let mut scaler = YuvScaler::new(Size { width: 2, height: 2 }, Size { width: 2, height: 2 }, Filter::Bilinear).unwrap();
+	/// let image = I420 { y: Plane { data: &[][..], stride: 2 }, cb: Plane { data: &[][..], stride: 1 }, cr: Plane { data: &[][..], stride: 1 } };
+	/// let output = I420 { y: Plane { data: &mut [][..], stride: 2 }, cb: Plane { data: &mut [][..], stride: 1 }, cr: Plane { data: &mut [][..], stride: 1 } };
+	/// let _ = scaler.scale_i420(image, output);
+	/// ```
+	pub fn scale_i420(&mut self, src: I420<&[u8]>, dst: I420<&mut [u8]>) -> Result<(), Error> {
+		src.check(self.full.src)?;
+		dst.check(self.full.dst)?;
+		let (full, half, scratch) = (&self.full, &self.half, &mut self.scratch);
+		full.run(src.y, dst.y, 1, scratch);
+		half.run(src.cb, dst.cb, 1, scratch);
+		half.run(src.cr, dst.cr, 1, scratch);
 		Ok(())
 	}
 
-	/// Resize packed pixels of any dimensions. Each channel is filtered by itself, so colour behind partly transparent alpha
-	/// has to be premultiplied.
-	pub fn scale_packed(&mut self, src: Plane<&[u8]>, dst: Plane<&mut [u8]>, layout: Packed) -> Result<(), Error> {
+	/// Resize NV12 to NV12.
+	///
+	/// ```compile_fail,E0308
+	/// # use kodecs_yuv::{Nv12, Plane, Size, Yuyv, YuvScaler, Filter};
+	/// let mut scaler = YuvScaler::new(Size { width: 2, height: 2 }, Size { width: 2, height: 2 }, Filter::Bilinear).unwrap();
+	/// let image = Nv12 { y: Plane { data: &[][..], stride: 2 }, uv: Plane { data: &[][..], stride: 2 } };
+	/// let output = Yuyv { plane: Plane { data: &mut [][..], stride: 4 } };
+	/// scaler.scale_nv12(image, output);
+	/// ```
+	///
+	/// ```
+	/// # use kodecs_yuv::{Nv12, Plane, Size, YuvScaler, Filter};
+	/// let mut scaler = YuvScaler::new(Size { width: 2, height: 2 }, Size { width: 2, height: 2 }, Filter::Bilinear).unwrap();
+	/// let image = Nv12 { y: Plane { data: &[][..], stride: 2 }, uv: Plane { data: &[][..], stride: 2 } };
+	/// let output = Nv12 { y: Plane { data: &mut [][..], stride: 2 }, uv: Plane { data: &mut [][..], stride: 2 } };
+	/// let _ = scaler.scale_nv12(image, output);
+	/// ```
+	pub fn scale_nv12(&mut self, src: Nv12<&[u8]>, dst: Nv12<&mut [u8]>) -> Result<(), Error> {
+		src.check(self.full.src)?;
+		dst.check(self.full.dst)?;
+		let (full, half, scratch) = (&self.full, &self.half, &mut self.scratch);
+		full.run(src.y, dst.y, 1, scratch);
+		half.run(src.uv, dst.uv, 2, scratch);
+		Ok(())
+	}
+}
+
+/// Resizes packed RGB pixels from any nonzero size to another.
+#[derive(Clone, Debug)]
+pub struct PackedScaler {
+	full: Resample,
+	scratch: Scratch,
+}
+
+impl PackedScaler {
+	/// Compute the weights. No side may be zero or above 2^24.
+	pub fn new(src: Size, dst: Size, filter: Filter) -> Result<Self, Error> {
+		validate_size(src, false)?;
+		validate_size(dst, false)?;
+		Ok(Self {
+			full: Resample::new(src, dst, filter),
+			scratch: Scratch::default(),
+		})
+	}
+
+	/// Resize packed pixels. Each channel is filtered by itself, so colour behind partly transparent alpha has to be premultiplied.
+	pub fn scale(&mut self, src: Plane<&[u8]>, dst: Plane<&mut [u8]>, layout: Packed) -> Result<(), Error> {
 		src.check(self.full.src, layout.bytes())?;
 		dst.check(self.full.dst, layout.bytes())?;
 		self.full.run(src, dst, layout.bytes(), &mut self.scratch);
