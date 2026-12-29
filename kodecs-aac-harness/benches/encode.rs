@@ -1,7 +1,7 @@
 //! Run with swole bench -- -p kodecs-aac-harness --bench encode.
 #![forbid(unsafe_code)]
 
-use kodecs_aac::{ChannelLayout, Encoder};
+use kodecs_aac::{ChannelLayout, Encoder, SampleRate};
 use kodecs_aac_harness::fixtures::{clicks, music, speech, stereo};
 use swole::bench;
 
@@ -29,7 +29,7 @@ fn setup(channels: usize) -> Input {
 				.collect()
 		}
 	};
-	let encoder = Encoder::new(RATE, layout, 64_000 * channels as u32).unwrap();
+	let encoder = Encoder::new(SampleRate::try_from(RATE).unwrap(), layout, 64_000 * channels as u32).unwrap();
 	let unit = vec![0; encoder.max_packet_len()];
 	Input { encoder, samples, unit }
 }

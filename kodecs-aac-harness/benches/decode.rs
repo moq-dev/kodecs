@@ -1,20 +1,20 @@
 //! Run with swole sim --report report.json -- -p kodecs-aac-harness --bench decode.
 #![forbid(unsafe_code)]
 
-use kodecs_aac::{Decoder, parse_adts};
+use kodecs_aac::{AdtsConfig, AdtsDecoder, parse_adts};
 use swole::bench;
 
 const ADTS: &[u8] = include_bytes!("../../kodecs-aac/tests/data/tones.aac");
 
 struct Input {
-	decoder: Decoder,
+	decoder: AdtsDecoder,
 	samples: [f32; 2048],
 	planar: bool,
 }
 
 fn setup(planar: bool) -> Input {
 	Input {
-		decoder: Decoder::from_adts(ADTS).unwrap(),
+		decoder: AdtsDecoder::new(AdtsConfig::parse(ADTS).unwrap()),
 		samples: [0.0; 2048],
 		planar,
 	}

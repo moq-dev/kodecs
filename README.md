@@ -82,7 +82,7 @@ The tables describe the workspace. Releases on crates.io are versioned independe
 
 | Crate | Capability | Platform | Safety and verification | License |
 | --- | --- | --- | --- | --- |
-| [kodecs-aac](kodecs-aac) [↗](https://crates.io/crates/kodecs-aac "crates.io") | Decode AAC-LC and HE-AAC v1/v2, raw and ADTS; encode raw AAC-LC, mono to 7.1 | Rust, WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
+| [kodecs-aac](kodecs-aac) [↗](https://crates.io/crates/kodecs-aac "crates.io") | Separate raw and ADTS decoders for AAC-LC and HE-AAC v1/v2, AAC-LC encoding, WAVE order for numbered layouts | Rust, WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
 | [kodecs-aec](kodecs-aec) [↗](https://crates.io/crates/kodecs-aec "crates.io") | Cancel echo, suppress noise, level speech and limit peaks in 10 ms frames, 16 to 48 kHz | Rust, WebAssembly | Rattle MIR proofs, synthetic room tests, fuzz replay | BSD-3-Clause |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust, WebAssembly | Rattle MIR proofs, Verus parser bounds, conformance, SIMD vs scalar tests | MIT or Apache-2.0 |
 | [kodecs-h265](rattle/kodecs_h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers, and manage a generic proven DPB | Rust, WebAssembly | Rattle MIR proofs, differential fuzzing against FFmpeg | BSD-3-Clause and MIT |

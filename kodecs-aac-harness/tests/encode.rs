@@ -1,7 +1,7 @@
 //! What the encoder writes, read back by `kodecs-aac` and by FFmpeg 9.0.
 #![forbid(unsafe_code)]
 
-use kodecs_aac::{ChannelLayout, Decoder, Encoder, parse_adts};
+use kodecs_aac::{AdtsConfig, AdtsDecoder, ChannelLayout, Decoder, Encoder, SampleRate, parse_adts};
 use kodecs_aac_harness::{
 	fixtures::{clicks, music, onsets, speech, stereo},
 	loas,
@@ -17,15 +17,14 @@ const RATES: [u32; 12] = [
 	8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
 ];
 
-/// Each with where FFmpeg's speaker order finds the channels of the stream.
-const LAYOUTS: [(ChannelLayout, &[usize]); 7] = [
-	(ChannelLayout::Mono, &[0]),
-	(ChannelLayout::Stereo, &[0, 1]),
-	(ChannelLayout::Surround30, &[1, 2, 0]),
-	(ChannelLayout::Surround40, &[1, 2, 0, 3]),
-	(ChannelLayout::Surround50, &[1, 2, 0, 3, 4]),
-	(ChannelLayout::Surround51, &[1, 2, 0, 5, 3, 4]),
-	(ChannelLayout::Surround71, &[1, 2, 0, 7, 5, 6, 3, 4]),
+const LAYOUTS: [ChannelLayout; 7] = [
+	ChannelLayout::Mono,
+	ChannelLayout::Stereo,
+	ChannelLayout::Surround30,
+	ChannelLayout::Surround40,
+	ChannelLayout::Surround50,
+	ChannelLayout::Surround51,
+	ChannelLayout::Surround71,
 ];
 
 /// The channels that count towards the bits a decoder has to buffer.
@@ -47,7 +46,7 @@ struct Stream {
 
 impl Stream {
 	fn new(rate: u32, layout: ChannelLayout, bitrate: u32) -> Self {
-		let encoder = Encoder::new(rate, layout, bitrate).unwrap();
+		let encoder = Encoder::new(SampleRate::try_from(rate).unwrap(), layout, bitrate).unwrap();
 		assert_eq!(encoder.max_packet_len(), full(layout) * 6144 / 8);
 		Self {
 			encoder,
@@ -80,20 +79,16 @@ impl Stream {
 	/// What `kodecs-aac` makes of it, in the order of the input, from the first unit on.
 	fn decode(&self) -> Vec<f32> {
 		let channels = self.encoder.layout().channels();
-		let map = LAYOUTS.iter().find(|it| it.0 == self.encoder.layout()).unwrap().1;
 		let mut decoder = Decoder::new(&self.encoder.config()).unwrap();
 		let config = decoder.config();
 		assert_eq!(
 			(config.rate, usize::from(config.channels)),
 			(self.encoder.sample_rate(), channels)
 		);
-		let mut frame = vec![0.0; 1024 * channels];
-		let mut out = Vec::new();
-		for unit in &self.units {
-			assert_eq!(decoder.decode_interleaved(unit, &mut frame), Ok(1024));
-			for samples in frame.chunks(channels) {
-				out.extend(map.iter().map(|&it| samples[it]));
-			}
+		let size = decoder.frame_len() * channels;
+		let mut out = vec![0.0; size * self.units.len()];
+		for (unit, frame) in self.units.iter().zip(out.chunks_exact_mut(size)) {
+			assert_eq!(decoder.decode_interleaved(unit, frame), Ok(1024));
 		}
 		out
 	}
@@ -122,13 +117,14 @@ fn tones(rate: u32, layout: ChannelLayout, frames: usize) -> Vec<f32> {
 
 #[test]
 fn every_layout_at_every_rate() {
-	for (layout, _) in LAYOUTS {
+	for layout in LAYOUTS {
 		let channels = layout.channels();
 		for rate in RATES {
 			let pcm = tones(rate, layout, 10);
 			let mut stream = Stream::new(rate, layout, 2 * rate * full(layout) as u32);
 			stream.all(&pcm);
-			let mut planar = Encoder::new(rate, layout, stream.encoder.bitrate()).unwrap();
+			let mut planar =
+				Encoder::new(SampleRate::try_from(rate).unwrap(), layout, stream.encoder.bitrate()).unwrap();
 			for (frame, unit) in pcm.chunks(1024 * channels).zip(&stream.units) {
 				let planes: Vec<_> = (0..channels).map(|it| channel(frame, channels, it)).collect();
 				let planes: Vec<_> = planes.iter().map(Vec::as_slice).collect();
@@ -168,9 +164,9 @@ fn the_loudest_noise_stays_under_the_cap_and_uses_it() {
 			if seed >> 31 == 0 { 1.0 } else { -1.0 }
 		})
 		.collect();
-	for (layout, _) in LAYOUTS {
+	for layout in LAYOUTS {
 		for rate in RATES {
-			let (_, most) = Encoder::bitrates(rate, layout).unwrap().into_inner();
+			let (_, most) = Encoder::bitrates(SampleRate::try_from(rate).unwrap(), layout).into_inner();
 			let mut stream = Stream::new(rate, layout, most);
 			for frame in pcm.chunks_exact(1024 * layout.channels()).take(5) {
 				// `Encoder` writes nothing past the size that `Stream` checks.
@@ -206,9 +202,9 @@ fn attacks_that_follow_each_other() {
 
 #[test]
 fn attacks_at_the_lowest_bitrate() {
-	for (layout, _) in LAYOUTS {
+	for layout in LAYOUTS {
 		for rate in RATES {
-			let (least, _) = Encoder::bitrates(rate, layout).unwrap().into_inner();
+			let (least, _) = Encoder::bitrates(SampleRate::try_from(rate).unwrap(), layout).into_inner();
 			let mut stream = Stream::new(rate, layout, least);
 			for frame in 0..40 {
 				// Short windows follow a frame whose second half gets loud.
@@ -230,7 +226,7 @@ fn the_bitrate_moves_while_the_stream_runs() {
 	let period = 25;
 	let frames = 2 * period;
 	let layout = ChannelLayout::Stereo;
-	let (least, most) = Encoder::bitrates(rate, layout).unwrap().into_inner();
+	let (least, most) = Encoder::bitrates(SampleRate::try_from(rate).unwrap(), layout).into_inner();
 	let sweep = [
 		128_000, 24_000, 256_000, 48_000, most, 64_000, least, 96_000, 192_000, 32_000,
 	];
@@ -459,7 +455,7 @@ fn compare_decoders(stream: &Stream, name: &str) {
 #[test]
 #[ignore = "requires FFmpeg 9.0, run vectors.sh"]
 fn ffmpeg_reads_every_layout_and_rate() {
-	for (layout, _) in LAYOUTS {
+	for layout in LAYOUTS {
 		let channels = layout.channels();
 		for rate in RATES {
 			let mut pcm = tones(rate, layout, 24);
@@ -470,7 +466,7 @@ fn ffmpeg_reads_every_layout_and_rate() {
 			}
 			let mut stream = Stream::new(rate, layout, 2 * rate * full(layout) as u32);
 			for (i, frame) in pcm.chunks(1024 * channels).enumerate() {
-				let (least, most) = Encoder::bitrates(rate, layout).unwrap().into_inner();
+				let (least, most) = Encoder::bitrates(SampleRate::try_from(rate).unwrap(), layout).into_inner();
 				let bitrate = [2 * rate * channels as u32, most, rate * channels as u32 / 2, least][i / 6];
 				stream.encoder.set_bitrate(bitrate.min(most)).unwrap();
 				stream.push(frame);
@@ -521,7 +517,7 @@ fn ffmpeg_reads_the_fixtures_and_codes_them_no_better() {
 #[test]
 fn speech_right_after_the_start() {
 	let mut adts = &include_bytes!("../data/speech.aac")[..];
-	let mut decoder = Decoder::from_adts(adts).unwrap();
+	let mut decoder = AdtsDecoder::new(AdtsConfig::parse(adts).unwrap());
 	let mut pcm = Vec::new();
 	while !adts.is_empty() {
 		let (unit, rest) = adts.split_at(usize::from(parse_adts(adts).unwrap().frame_bytes));

@@ -1,5 +1,5 @@
 //! The same conformance checks run on native Rust and bare WebAssembly.
-use kodecs_aac::{Decoder, parse_adts};
+use kodecs_aac::{AdtsConfig, AdtsDecoder, Decoder, Layout, parse_adts};
 
 pub struct Accuracy {
 	pub frames: usize,
@@ -48,11 +48,21 @@ pub fn check(stream: &[u8], floats: &[u8], quantized: &[u8], kind: Stream) -> Ac
 	let mut reference = Decoder::new(sync).unwrap();
 	let mut raw: Vec<_> = extra.iter().map(|asc| Decoder::new(asc).unwrap()).collect();
 	// ADTS cannot signal single-rate SBR at a 48 kHz core rate.
-	let mut adts = (!single).then(|| Decoder::from_adts(stream).unwrap());
-	for decoder in raw.iter().chain(&adts).chain([&reference]) {
-		let config = decoder.config();
+	let mut adts = (!single).then(|| AdtsDecoder::new(AdtsConfig::parse(stream).unwrap()));
+	for decoder in raw.iter().chain([&reference]) {
 		assert_eq!(
-			(config.rate, usize::from(config.channels), decoder.frame_len()),
+			matches!(decoder.config().layout, Layout::Program(_)),
+			matches!(kind, Stream::Surround)
+		);
+	}
+	let formats = raw
+		.iter()
+		.chain([&reference])
+		.map(|d| (d.config(), d.frame_len()))
+		.chain(adts.iter().map(|d| (d.config(), d.frame_len())));
+	for (config, frame_len) in formats {
+		assert_eq!(
+			(config.rate, usize::from(config.channels), frame_len),
 			(rate, channels, samples)
 		);
 	}

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-use kodecs_aac::{Channel, Decoder, Error, Position, Signal, parse_adts, parse_config};
+use kodecs_aac::{
+	AdtsChannelConfig, AdtsConfig, AdtsDecoder, Channel, Decoder, Error, Layout, Position, Signal, SpeakerLayout,
+	parse_adts, parse_config,
+};
 
 // Two independent tones at 723 and 1904 Hz, 44.1 kHz stereo, encoded
 // by FFmpeg 9.0 with PNS off. Recipe in the harness README.
@@ -22,7 +25,10 @@ fn frames() -> Vec<&'static [u8]> {
 #[test]
 fn framing_and_planes_match_across_window_changes() {
 	let mut raw = Decoder::new(STEREO).unwrap();
-	let mut adts = Decoder::from_adts(TONES).unwrap();
+	let config = AdtsConfig::parse(frames()[0]).unwrap();
+	assert_eq!(config.config(), raw.config());
+	let mut adts = AdtsDecoder::new(config);
+	assert_eq!(adts.config(), config.config());
 	let mut pcm = [0.0; 2049];
 	pcm[2048] = f32::NAN;
 	let (mut l, mut r) = ([0.0; 1024], [0.0; 1024]);
@@ -40,36 +46,48 @@ fn framing_and_planes_match_across_window_changes() {
 }
 
 #[test]
-fn core_channels_follow_mpeg_element_order() {
-	use Channel::{Pair, Single};
-	use Position::{Back, Front, Lfe, Side};
-
-	let center = Single(Front);
-	let front = Pair(Front);
-	let side = Pair(Side);
-	let back = Pair(Back);
-	let lfe = Single(Lfe);
-	for (number, channels) in [
-		(1, &[center][..]),
-		(2, &[front, front]),
-		(3, &[center, front, front]),
-		(4, &[center, front, front, Single(Back)]),
-		(5, &[center, front, front, back, back]),
-		(6, &[center, front, front, back, back, lfe]),
-		(7, &[center, front, front, front, front, back, back, lfe]),
-		(11, &[center, front, front, back, back, Single(Back), lfe]),
-		(12, &[center, front, front, side, side, back, back, lfe]),
+fn numbered_layouts_and_adts_indices() {
+	use SpeakerLayout::*;
+	for (number, layout, channels) in [
+		(1, Mono, 1),
+		(2, Stereo, 2),
+		(3, Surround30, 3),
+		(4, Surround40, 4),
+		(5, Surround50, 5),
+		(6, Surround51, 6),
+		(7, Surround71Front, 8),
+		(11, Surround61, 7),
+		(12, Surround71, 8),
 	] {
 		let asc = [0x12, number << 3];
 		let config = parse_config(&asc).unwrap();
-		assert_eq!(config.layout.channels(), channels);
+		assert_eq!(config.layout, Layout::Standard(layout));
+		assert_eq!(layout.channels(), usize::from(channels));
+		assert_eq!(config.channels, channels);
 		assert_eq!(Decoder::new(&asc).unwrap().config(), config);
+		if number <= 7 {
+			let mut bytes = TONES[..7].to_vec();
+			bytes[2] = (bytes[2] & !1) | (number >> 2);
+			bytes[3] = (bytes[3] & 0x3f) | (number << 6);
+			let header = parse_adts(&bytes).unwrap();
+			assert_eq!(header.channel_config, AdtsChannelConfig::Standard(layout));
+			assert_eq!(header.config(), Ok(config));
+		}
 	}
-	let header = parse_adts(TONES).unwrap();
-	assert_eq!(header.config(), parse_config(STEREO));
 	let ps = parse_config(&[0xeb, 0x8a, 0x08]).unwrap();
 	assert_eq!(ps.channels, 2);
-	assert_eq!(ps.layout.channels(), &[center]);
+	assert_eq!(ps.layout, Layout::Standard(Mono));
+}
+
+#[test]
+fn wrong_framing_is_rejected_before_writing() {
+	let first = frames()[0];
+	let mut raw = Decoder::new(STEREO).unwrap();
+	let mut adts = AdtsDecoder::new(AdtsConfig::parse(first).unwrap());
+	let mut pcm = [1.0; 2048];
+	assert!(raw.decode_interleaved(first, &mut pcm).is_err());
+	assert!(adts.decode_interleaved(&first[7..], &mut pcm).is_err());
+	assert_eq!(pcm, [1.0; 2048]);
 }
 
 fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
@@ -100,7 +118,7 @@ fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
 #[test]
 fn adts_one_through_four_blocks() {
 	let frames = frames();
-	let mut single = Decoder::from_adts(TONES).unwrap();
+	let mut single = AdtsDecoder::new(AdtsConfig::parse(TONES).unwrap());
 	let mut expected = [0.0; 8192];
 	for n in 1..=4 {
 		single
@@ -108,7 +126,7 @@ fn adts_one_through_four_blocks() {
 			.unwrap();
 		for crc in [true, false] {
 			let packet = grouped(&frames[..n], crc);
-			let mut decoder = Decoder::from_adts(&packet).unwrap();
+			let mut decoder = AdtsDecoder::new(AdtsConfig::parse(&packet).unwrap());
 			let mut out = [0.0; 8192];
 			assert_eq!(decoder.packet_len(&packet), Ok(n * 1024));
 			assert_eq!(decoder.decode_interleaved(&packet, &mut out), Ok(n * 1024));
@@ -119,8 +137,9 @@ fn adts_one_through_four_blocks() {
 
 #[test]
 fn errors_leave_history_and_output_untouched() {
-	let mut a = Decoder::from_adts(TONES).unwrap();
-	let mut b = Decoder::from_adts(TONES).unwrap();
+	let config = AdtsConfig::parse(TONES).unwrap();
+	let mut a = AdtsDecoder::new(config);
+	let mut b = AdtsDecoder::new(config);
 	let frames = frames();
 	let (mut out, mut expected) = ([0.0; 4096], [0.0; 4096]);
 	a.decode_interleaved(frames[0], &mut out).unwrap();
@@ -210,8 +229,11 @@ fn program_pairs_are_distinct_from_singles_and_lfe() {
 	let config = parse_config(&asc).unwrap();
 	use Channel::{Pair, Single};
 	use Position::{Back, Front, Lfe, Side};
+	let Layout::Program(program) = config.layout else {
+		panic!("expected a program")
+	};
 	assert_eq!(
-		config.layout.channels(),
+		program.channels(),
 		&[
 			Pair(Front),
 			Pair(Front),
@@ -244,10 +266,10 @@ fn program_tags_route_independent_of_element_order() {
 	asc.extend(packed(&pce));
 	asc.push(0);
 	let mut decoder = Decoder::new(&asc).unwrap();
-	assert_eq!(
-		decoder.config().layout.channels(),
-		&[Channel::Single(Position::Front); 2]
-	);
+	let Layout::Program(program) = decoder.config().layout else {
+		panic!("expected a program")
+	};
+	assert_eq!(program.channels(), &[Channel::Single(Position::Front); 2]);
 	let mut pcm = [0.0; 2048];
 	// Tag 7 has noise in the lowest band. Tag 3 is silent.
 	let frame = packed(&[
@@ -266,6 +288,23 @@ fn program_tags_route_independent_of_element_order() {
 	assert!(pcm.as_chunks::<2>().0.iter().all(|s| s[0] == 0.0));
 	assert!(pcm.as_chunks::<2>().0.iter().any(|s| s[1] != 0.0));
 	pce.insert(0, (5, 3));
+	let mut adts = vec![0xff, 0xf1, 0x50, 0, 0, 0x1f, 0xfc];
+	adts.extend(packed(&pce));
+	adts.push(0);
+	adts.extend_from_slice(&frame);
+	let adts = grouped(&[&adts], false);
+	let header = parse_adts(&adts).unwrap();
+	assert_eq!(header.channel_config, AdtsChannelConfig::Program);
+	assert_eq!(header.config(), Err(Error::Unsupported));
+	assert_eq!(AdtsConfig::parse(&adts[..7]), Err(Error::Truncated));
+	let config = AdtsConfig::parse(&adts).unwrap();
+	assert_eq!(config.config(), decoder.config());
+	let mut from_adts = [0.0; 2048];
+	AdtsDecoder::new(config)
+		.decode_interleaved(&adts, &mut from_adts)
+		.unwrap();
+	assert_eq!(pcm, from_adts);
+
 	*pce.last_mut().unwrap() = (6, 5);
 	let mut changed = packed(&pce);
 	changed.push(0);
@@ -416,34 +455,68 @@ fn numbered_layout_accepts_redundant_program_metadata() {
 }
 
 #[test]
-fn configuration_eleven_places_the_rear_center_after_the_surround_pair() {
-	// SCE (C), CPE (L/R), CPE (Ls/Rs), SCE (Cs), LFE. Only Cs carries
-	// a pulse. FFmpeg 9.0 also accepts this order for ASC 12 58.
-	let mut fields = vec![(0, 7), (0, 22)];
-	for tag in 0..2 {
-		fields.extend([(1, 3), (tag, 4), (0, 1), (0, 22), (0, 22)]);
-	}
-	fields.extend([
-		(1, 7),
-		(150, 8),
-		(2, 11),
-		(1, 4),
-		(1, 5),
-		(0, 1),
-		(1, 1),
-		(0, 13),
-		(4, 4),
-		(0, 3),
-		(3, 3),
-		(0, 4),
-		(0, 22),
-		(7, 3),
-	]);
-	let mut pcm = [0.0; 7 * 1024];
-	let mut decoder = Decoder::new(&[0x12, 0x58]).unwrap();
-	decoder.decode_interleaved(&packed(&fields), &mut pcm).unwrap();
-	for ch in 0..7 {
-		assert_eq!(pcm[ch..].iter().step_by(7).any(|&x| x != 0.0), ch == 5);
+fn surround_speakers_land_in_wave_order() {
+	// Activate one core channel at a time. Each row names the elements in
+	// bitstream order and their destinations in WAVE order. In configuration
+	// 7 the first CPE is the left/right center pair (FFmpeg -strict strict).
+	let single = 0;
+	let pair = 1;
+	let lfe = 3;
+	for (number, elements, destinations) in [
+		(6, &[single, pair, pair, lfe][..], &[2, 0, 1, 4, 5, 3][..]),
+		(7, &[single, pair, pair, pair, lfe], &[2, 6, 7, 0, 1, 4, 5, 3]),
+		(11, &[single, pair, pair, single, lfe], &[2, 0, 1, 4, 5, 6, 3]),
+		(12, &[single, pair, pair, pair, lfe], &[2, 0, 1, 6, 7, 4, 5, 3]),
+	] {
+		let channels = destinations.len();
+		for (active, &speaker) in destinations.iter().enumerate() {
+			let mut fields = Vec::new();
+			let mut tags = [0; 4];
+			let mut core = 0;
+			for &kind in elements {
+				fields.extend([(kind, 3), (tags[kind], 4)]);
+				tags[kind] += 1;
+				if kind == pair {
+					fields.push((0, 1)); // independent windows
+				}
+				for _ in 0..=usize::from(kind == pair) {
+					if core == active {
+						// One pulse in an otherwise zero codebook-1 quad.
+						fields.extend([
+							(150, 8),
+							(2, 11),
+							(1, 4),
+							(1, 5),
+							(0, 1),
+							(1, 1),
+							(0, 13),
+							(4, 4),
+							(0, 3),
+						]);
+					} else {
+						fields.push((0, 22));
+					}
+					core += 1;
+				}
+			}
+			fields.push((7, 3));
+			let unit = packed(&fields);
+			let asc = [0x12, number << 3];
+			let mut pcm = vec![0.0; channels * 1024];
+			let mut planes = vec![vec![0.0; 1025]; channels];
+			let mut slices: Vec<_> = planes.iter_mut().map(Vec::as_mut_slice).collect();
+			Decoder::new(&asc).unwrap().decode_interleaved(&unit, &mut pcm).unwrap();
+			Decoder::new(&asc).unwrap().decode_planar(&unit, &mut slices).unwrap();
+			for (ch, plane) in planes.iter().enumerate() {
+				assert_eq!(plane[1024], 0.0);
+				assert!(plane[..1024].iter().eq(pcm[ch..].iter().step_by(channels)));
+				assert_eq!(
+					plane.iter().any(|&x| x != 0.0),
+					ch == speaker,
+					"configuration {number}, core {active}, output {ch}"
+				);
+			}
+		}
 	}
 }
 
@@ -629,8 +702,9 @@ fn he_aac_extension_bounds_and_atomic_adts() {
 	// and both ID_END markers still parse.
 	let at = bad.len() - 5;
 	bad[at] ^= 0xff;
-	let mut a = Decoder::from_adts(&first).unwrap();
-	let mut b = Decoder::from_adts(&first).unwrap();
+	let config = AdtsConfig::parse(&first).unwrap();
+	let mut a = AdtsDecoder::new(config);
+	let mut b = AdtsDecoder::new(config);
 	let mut out = [0.0; 8192];
 	let mut expected = [0.0; 8192];
 	a.decode_interleaved(&first, &mut out).unwrap();

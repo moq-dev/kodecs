@@ -1,4 +1,5 @@
 use crate::api::{self, Error, High, Matrix, QmfScratch, SbrFrame, Scratch, Signal, Stereo};
+use crate::{AdtsConfig, Layout};
 use std::fmt;
 
 impl fmt::Display for Error {
@@ -20,11 +21,10 @@ struct History {
 	overlap: [f32; 1024],
 }
 
-/// An AAC-LC and HE-AAC decoder. Construction allocates all scratch and fixes the
-/// output shape. Each call consumes exactly one packet in the chosen framing.
-pub struct Decoder {
+/// Shared decoder state. Public wrappers select raw or ADTS framing at construction.
+struct CoreDecoder<const ADTS: bool> {
 	config: api::Config,
-	adts: bool,
+	order: &'static [usize],
 	seed: u32,
 	history: Vec<History>,
 	windows: Vec<u8>,
@@ -35,42 +35,24 @@ pub struct Decoder {
 	he: Option<Extension>,
 }
 
-impl Decoder {
-	/// RFC 6381 codec strings for AAC-LC, HE-AAC and HE-AAC v2.
-	pub fn supports(codec: &str) -> bool {
-		[
-			"mp4a.40.2",
-			"mp4a.40.02",
-			"mp4a.67",
-			"mp4a.40.5",
-			"mp4a.40.05",
-			"mp4a.40.29",
-		]
-		.iter()
-		.any(|s| s.eq_ignore_ascii_case(codec))
-	}
-
-	/// Raw access units described by an MPEG-4 AudioSpecificConfig.
-	pub fn new(asc: &[u8]) -> Result<Self, Error> {
-		Ok(Self::open(api::parse_config(asc)?, false))
-	}
-
-	/// ADTS input. Peek at the first frame without consuming it.
-	pub fn from_adts(first: &[u8]) -> Result<Self, Error> {
-		Ok(Self::open(api::adts_config(first)?, true))
-	}
-
-	fn open(config: api::Config, adts: bool) -> Self {
+impl<const ADTS: bool> CoreDecoder<ADTS> {
+	fn open(config: api::Config) -> Self {
 		let l = config.layout;
 		let n = usize::from(l.front + l.side + l.back + l.lfe);
 		let doubled = config.rate != config.core_rate;
 		// number_of_raw_data_blocks_in_frame is two bits.
-		let blocks = if adts { 4 } else { 1 };
+		let blocks = if ADTS { 4 } else { 1 };
 		let slots = blocks * n;
 		let channels = usize::from(config.channels);
+		let order = match crate::Config::new(config).layout {
+			Layout::Standard(layout) if n == channels => layout.wave_from_mpeg(),
+			// PCE channels are already routed by tag. PS produces left then right.
+			_ => &[0, 1, 2, 3, 4, 5, 6, 7][..channels],
+		};
+		debug_assert_eq!(order.len(), channels);
 		Self {
 			config,
-			adts,
+			order,
 			// Arbitrary. 4.6.13.3 leaves the noise sequence open.
 			seed: 0x5a3c9e17,
 			history: (0..n)
@@ -88,13 +70,11 @@ impl Decoder {
 		}
 	}
 
-	/// Rate, channels and signalling determined at construction.
-	pub fn config(&self) -> crate::Config {
+	fn config(&self) -> crate::Config {
 		crate::Config::new(self.config)
 	}
 
-	/// Samples per output channel in one access unit.
-	pub fn frame_len(&self) -> usize {
+	fn frame_len(&self) -> usize {
 		if self.config.rate != self.config.core_rate {
 			2048
 		} else {
@@ -102,33 +82,19 @@ impl Decoder {
 		}
 	}
 
-	/// Samples per channel for a packet. ADTS groups one to four blocks.
-	pub fn packet_len(&self, packet: &[u8]) -> Result<usize, Error> {
-		let blocks = if self.adts {
-			usize::from(api::parse_adts(packet)?.blocks)
-		} else {
-			1
-		};
-		Ok(blocks * self.frame_len())
-	}
-
-	/// Write to one buffer per channel in MPEG order. Returns the number
-	/// of samples written per channel. A longer buffer keeps its tail.
-	pub fn decode_planar(&mut self, packet: &[u8], planes: &mut [&mut [f32]]) -> Result<usize, Error> {
-		let n = self.packet_len(packet)?;
-		if planes.len() != usize::from(self.config.channels) || planes.iter().any(|p| p.len() < n) {
+	fn decode_planar(&mut self, packet: &[u8], n: usize, planes: &mut [&mut [f32]]) -> Result<usize, Error> {
+		let channels = usize::from(self.config.channels);
+		if planes.len() != channels || planes.iter().any(|p| p.len() < n) {
 			return Err(Error::Invalid);
 		}
 		self.render(packet, n)?;
-		for (dst, src) in planes.iter_mut().zip(self.pcm.chunks_exact(n)) {
-			dst[..n].copy_from_slice(src);
+		for (plane, &source) in planes.iter_mut().zip(self.order) {
+			plane[..n].copy_from_slice(&self.pcm[source * n..(source + 1) * n]);
 		}
 		Ok(n)
 	}
 
-	/// Write sample frames in MPEG channel order. Returns samples per channel.
-	pub fn decode_interleaved(&mut self, packet: &[u8], output: &mut [f32]) -> Result<usize, Error> {
-		let n = self.packet_len(packet)?;
+	fn decode_interleaved(&mut self, packet: &[u8], n: usize, output: &mut [f32]) -> Result<usize, Error> {
 		let channels = usize::from(self.config.channels);
 		let dst = output.get_mut(..channels * n).ok_or(Error::Invalid)?;
 		self.render(packet, n)?;
@@ -137,8 +103,12 @@ impl Decoder {
 		} else if channels == 2 && n == 1024 && self.history.len() == 2 {
 			api::interleave(&self.pcm[..n], &self.pcm[n..2 * n], dst).map_err(|_| Error::Invalid)?;
 		} else {
-			for (ch, src) in self.pcm.chunks_exact(n).take(channels).enumerate() {
-				for (sample, value) in dst[ch..].iter_mut().step_by(channels).zip(src) {
+			for (dst_channel, &source) in self.order.iter().enumerate() {
+				for (sample, value) in dst[dst_channel..]
+					.iter_mut()
+					.step_by(channels)
+					.zip(&self.pcm[source * n..(source + 1) * n])
+				{
 					*sample = *value;
 				}
 			}
@@ -153,7 +123,7 @@ impl Decoder {
 		let seed = api::packet(
 			packet,
 			&mut self.fills[..slots],
-			self.adts,
+			ADTS,
 			self.config,
 			self.seed,
 			&mut self.windows[..slots],
@@ -235,6 +205,104 @@ impl Decoder {
 		}
 		self.seed = seed;
 		Ok(())
+	}
+}
+
+/// An AAC-LC and HE-AAC decoder for raw MPEG-4 access units.
+///
+/// Construction fixes the output shape from an AudioSpecificConfig. Each call consumes exactly
+/// one raw access unit and writes one frame of samples per channel in [`Layout`] order.
+pub struct Decoder {
+	inner: CoreDecoder<false>,
+}
+
+impl Decoder {
+	/// RFC 6381 codec strings for AAC-LC, HE-AAC and HE-AAC v2.
+	pub fn supports(codec: &str) -> bool {
+		[
+			"mp4a.40.2",
+			"mp4a.40.02",
+			"mp4a.67",
+			"mp4a.40.5",
+			"mp4a.40.05",
+			"mp4a.40.29",
+		]
+		.iter()
+		.any(|s| s.eq_ignore_ascii_case(codec))
+	}
+
+	/// Construct a raw-access-unit decoder from an MPEG-4 AudioSpecificConfig.
+	pub fn new(asc: &[u8]) -> Result<Self, Error> {
+		Ok(Self {
+			inner: CoreDecoder::open(api::parse_config(asc)?),
+		})
+	}
+
+	/// Rate, channels and signalling determined at construction.
+	pub fn config(&self) -> crate::Config {
+		self.inner.config()
+	}
+
+	/// Samples per output channel in one raw access unit.
+	pub fn frame_len(&self) -> usize {
+		self.inner.frame_len()
+	}
+
+	/// Write one raw access unit to one buffer per channel in [`Layout`] order.
+	pub fn decode_planar(&mut self, packet: &[u8], planes: &mut [&mut [f32]]) -> Result<usize, Error> {
+		let n = self.frame_len();
+		self.inner.decode_planar(packet, n, planes)
+	}
+
+	/// Write one raw access unit as interleaved samples in [`Layout`] order.
+	pub fn decode_interleaved(&mut self, packet: &[u8], output: &mut [f32]) -> Result<usize, Error> {
+		let n = self.frame_len();
+		self.inner.decode_interleaved(packet, n, output)
+	}
+}
+
+/// An AAC-LC or HE-AAC decoder for ADTS frames.
+///
+/// Parse the first frame with [`AdtsConfig::parse`], then pass the resulting configuration here.
+/// The first frame remains available to the caller and must be passed to `decode_*` normally.
+pub struct AdtsDecoder {
+	inner: CoreDecoder<true>,
+}
+
+impl AdtsDecoder {
+	/// Construct an ADTS decoder. The framing configuration was already inspected by
+	/// [`AdtsConfig::parse`].
+	pub fn new(config: AdtsConfig) -> Self {
+		Self {
+			inner: CoreDecoder::open(config.0),
+		}
+	}
+
+	/// Rate, channels and signalling determined by the first ADTS frame.
+	pub fn config(&self) -> crate::Config {
+		self.inner.config()
+	}
+
+	/// Samples per output channel in one ADTS raw data block.
+	pub fn frame_len(&self) -> usize {
+		self.inner.frame_len()
+	}
+
+	/// Samples per output channel in an ADTS frame, which may contain one to four blocks.
+	pub fn packet_len(&self, packet: &[u8]) -> Result<usize, Error> {
+		Ok(usize::from(api::parse_adts(packet)?.blocks) * self.frame_len())
+	}
+
+	/// Decode one ADTS frame to one buffer per channel in [`Layout`] order.
+	pub fn decode_planar(&mut self, packet: &[u8], planes: &mut [&mut [f32]]) -> Result<usize, Error> {
+		let n = self.packet_len(packet)?;
+		self.inner.decode_planar(packet, n, planes)
+	}
+
+	/// Decode one ADTS frame to interleaved samples in [`Layout`] order.
+	pub fn decode_interleaved(&mut self, packet: &[u8], output: &mut [f32]) -> Result<usize, Error> {
+		let n = self.packet_len(packet)?;
+		self.inner.decode_interleaved(packet, n, output)
 	}
 }
 

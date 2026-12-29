@@ -1,6 +1,6 @@
 //! Coding allocates nothing once an encoder or decoder is there, and both fit a small stack.
 
-use kodecs_aac::{ChannelLayout, Decoder, Encoder};
+use kodecs_aac::{ChannelLayout, Decoder, Encoder, SampleRate};
 use std::{
 	alloc::{GlobalAlloc, Layout, System},
 	cell::Cell,
@@ -31,7 +31,7 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 fn run() {
-	let mut encoder = Encoder::new(48000, ChannelLayout::Surround71, 512_000).unwrap();
+	let mut encoder = Encoder::new(SampleRate::Hz48000, ChannelLayout::Surround71, 512_000).unwrap();
 	let mut decoder = Decoder::new(&encoder.config()).unwrap();
 	let mut samples = vec![0.0; 8 * 1024];
 	let mut planar = vec![0.0; 8 * 1024];

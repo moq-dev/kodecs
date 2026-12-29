@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use kodecs_aac::{ChannelLayout, EncodeError, Encoder, Signal, parse_config};
+use kodecs_aac::{
+	ChannelLayout, ChannelLayoutError, EncodeError, Encoder, SampleRate, SampleRateError, Signal, parse_config,
+};
 
 const FRAME: usize = Encoder::FRAME_LEN;
 
@@ -20,26 +22,29 @@ fn encode(encoder: &mut Encoder, samples: &[f32]) -> Vec<u8> {
 #[test]
 fn settings_that_do_not_exist() {
 	for rate in [0, 7350, 8001, 22000, 44000, 192_000, u32::MAX] {
-		assert_eq!(Encoder::bitrates(rate, ChannelLayout::Stereo), Err(EncodeError::Rate));
-		assert_eq!(
-			Encoder::new(rate, ChannelLayout::Stereo, 128_000).err(),
-			Some(EncodeError::Rate)
-		);
+		assert_eq!(SampleRate::try_from(rate), Err(SampleRateError(rate)));
 	}
 	// Seven channels are 6.1.
 	for channels in [0, 7, 9, 257, usize::MAX] {
-		assert_eq!(ChannelLayout::try_from(channels), Err(EncodeError::Channels));
+		assert_eq!(ChannelLayout::try_from(channels), Err(ChannelLayoutError(channels)));
 	}
 	for channels in [1, 2, 3, 4, 5, 6, 8] {
 		let layout = ChannelLayout::try_from(channels).unwrap();
 		assert_eq!(layout.channels(), channels);
-		for rate in [8000, 44100, 96000] {
-			let (least, most) = Encoder::bitrates(rate, layout).unwrap().into_inner();
-			assert!(Encoder::new(rate, layout, most).is_ok());
+		for rate in [
+			8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
+		] {
+			let sample_rate = SampleRate::try_from(rate).unwrap();
+			assert_eq!(sample_rate.hz(), rate);
+			let (least, most) = Encoder::bitrates(sample_rate, layout).into_inner();
+			assert!(Encoder::new(sample_rate, layout, most).is_ok());
 			for bitrate in [0, least - 1, most + 1, u32::MAX] {
-				assert_eq!(Encoder::new(rate, layout, bitrate).err(), Some(EncodeError::Bitrate));
+				assert_eq!(
+					Encoder::new(sample_rate, layout, bitrate).err(),
+					Some(EncodeError::Bitrate)
+				);
 			}
-			let mut encoder = Encoder::new(rate, layout, least).unwrap();
+			let mut encoder = Encoder::new(sample_rate, layout, least).unwrap();
 			assert_eq!(encoder.set_bitrate(most + 1), Err(EncodeError::Bitrate));
 			assert_eq!(encoder.bitrate(), least);
 			let full = channels - usize::from(channels >= 6);
@@ -59,8 +64,9 @@ fn the_config_says_what_the_stream_is() {
 		(96000, ChannelLayout::Surround51, [0x10, 0x30]),
 		(48000, ChannelLayout::Surround71, [0x11, 0xe0]),
 	] {
-		let (least, _) = Encoder::bitrates(rate, layout).unwrap().into_inner();
-		let encoder = Encoder::new(rate, layout, least).unwrap();
+		let sample_rate = SampleRate::try_from(rate).unwrap();
+		let (least, _) = Encoder::bitrates(sample_rate, layout).into_inner();
+		let encoder = Encoder::new(sample_rate, layout, least).unwrap();
 		assert_eq!(encoder.config(), [config[0], config[1], 0x56, 0xe5, 0]);
 		let parsed = parse_config(&encoder.config()).unwrap();
 		assert_eq!((parsed.rate, parsed.core_rate), (rate, rate));
@@ -72,8 +78,8 @@ fn the_config_says_what_the_stream_is() {
 #[test]
 fn an_error_leaves_the_stream_as_it_was() {
 	let layout = ChannelLayout::Surround51;
-	let mut encoder = Encoder::new(48000, layout, 320_000).unwrap();
-	let mut other = Encoder::new(48000, layout, 320_000).unwrap();
+	let mut encoder = Encoder::new(SampleRate::Hz48000, layout, 320_000).unwrap();
+	let mut other = Encoder::new(SampleRate::Hz48000, layout, 320_000).unwrap();
 	let mut unit = vec![0xaa; encoder.max_packet_len()];
 	for index in 0..12 {
 		let samples = frame(index, 6);
@@ -118,7 +124,7 @@ fn an_error_leaves_the_stream_as_it_was() {
 
 #[test]
 fn nothing_past_the_unit_is_written() {
-	let mut encoder = Encoder::new(44100, ChannelLayout::Stereo, 128_000).unwrap();
+	let mut encoder = Encoder::new(SampleRate::Hz44100, ChannelLayout::Stereo, 128_000).unwrap();
 	let mut unit = vec![0xaa; encoder.max_packet_len() + 100];
 	for index in 0..10 {
 		unit.fill(0xaa);
@@ -129,7 +135,7 @@ fn nothing_past_the_unit_is_written() {
 
 #[test]
 fn a_reset_starts_over() {
-	let mut encoder = Encoder::new(32000, ChannelLayout::Stereo, 96_000).unwrap();
+	let mut encoder = Encoder::new(SampleRate::Hz32000, ChannelLayout::Stereo, 96_000).unwrap();
 	let run = |encoder: &mut Encoder| (0..6).map(|it| encode(encoder, &frame(it, 2))).collect::<Vec<_>>();
 	let first = run(&mut encoder);
 	assert_ne!(run(&mut encoder), first);

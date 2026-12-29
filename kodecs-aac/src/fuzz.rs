@@ -1,5 +1,5 @@
 //! Stable replay and libFuzzer use the same targets.
-use crate::{ChannelLayout, Decoder, Encoder, api, parse_adts, parse_config};
+use crate::{AdtsConfig, AdtsDecoder, ChannelLayout, Decoder, Encoder, SampleRate, api, parse_adts, parse_config};
 
 #[path = "../tests/data/he.rs"]
 mod he;
@@ -38,7 +38,9 @@ pub fn aac_adts(bytes: &[u8]) {
 	if let Ok(header) = parse_adts(bytes) {
 		assert!(usize::from(header.header_bytes) <= bytes.len());
 		assert!(u16::from(header.header_bytes) <= header.frame_bytes);
-		if let Ok(mut decoder) = Decoder::from_adts(bytes) {
+		if let Ok(config) = AdtsConfig::parse(bytes) {
+			let mut decoder = AdtsDecoder::new(config);
+			assert_eq!(decoder.config(), config.config());
 			let mut pcm = vec![0.0; usize::from(header.blocks) * 8 * 2048];
 			if let Some(frame) = bytes.get(..usize::from(header.frame_bytes))
 				&& decoder.decode_interleaved(frame, &mut pcm).is_ok()
@@ -82,9 +84,10 @@ pub fn aac_encode(bytes: &[u8]) {
 		return;
 	};
 	let channels = layout.channels();
-	let (least, most) = Encoder::bitrates(rate, layout).unwrap().into_inner();
+	let sample_rate = SampleRate::try_from(rate).unwrap();
+	let (least, most) = Encoder::bitrates(sample_rate, layout).into_inner();
 	let bits = |it: u8| least + ((u64::from(most - least) * u64::from(it).pow(2)) / 255u64.pow(2)) as u32;
-	let mut encoder = Encoder::new(rate, layout, bits(bitrate)).unwrap();
+	let mut encoder = Encoder::new(sample_rate, layout, bits(bitrate)).unwrap();
 	let mut decoder = Decoder::new(&encoder.config()).unwrap();
 	let config = decoder.config();
 	assert_eq!((usize::from(config.channels), config.rate), (channels, rate));

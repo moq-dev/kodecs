@@ -54,7 +54,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 ## Related
 
 - [kodecs-opus](/quest/m2/anti-misuse-apis/kodecs-opus.md)
-- [kodecs-aac](/quest/m2/anti-misuse-apis/kodecs-aac.md)
 - [kodecs-flv](/quest/m2/anti-misuse-apis/kodecs-flv.md)
 - [kodecs-rtsp](/quest/m2/anti-misuse-apis/kodecs-rtsp.md)
 - [kodecs-mp4](/quest/m2/anti-misuse-apis/kodecs-mp4.md)

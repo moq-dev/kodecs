@@ -1,18 +1,17 @@
 //! Decode AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (PS), and encode AAC-LC.
 //!
-//! Pass the MPEG-4 AudioSpecificConfig to [`Decoder::new`] or the first ADTS
-//! frame to [`Decoder::from_adts`]. [`Decoder::config`] fixes the rate and
-//! channel count before the first packet. [`Encoder::config`] supplies the
-//! complete configuration for raw access units. Account for [`Encoder::PRIMING`]
-//! samples per channel when aligning the decoded audio.
+//! Use [`Decoder::new`] with an AudioSpecificConfig for raw access units. For ADTS,
+//! inspect the first frame with [`AdtsConfig::parse`], construct an [`AdtsDecoder`]
+//! and decode every frame including the first. [`Config::channels`] counts output
+//! channels, including any parametric stereo expansion.
 //!
-//! The decoder writes channels in MPEG element order. Reorder multichannel
-//! PCM for the encoder, WAVE or FFmpeg. For 5.1 the decoder gives center,
-//! left, right, left surround, right surround, LFE. For 7.1, configuration
-//! 7 puts a left/right center pair before the main front pair. Configuration
-//! 12 puts side speakers after the main front pair and before the back pair.
-//! See [`Layout::channels`] for the core elements and [`ChannelLayout`] for
-//! encoder input order.
+//! Both decoders write numbered configurations in WAVE speaker order, matching
+//! [`Encoder`] and FFmpeg channel layouts. Configuration 7 follows 7.1 front,
+//! while FFmpeg defaults to ordinary 7.1 unless strict channel-layout handling
+//! is selected. [`Layout::Program`] preserves the explicit program order.
+//! [`Encoder::new`] takes a [`SampleRate`] and a [`ChannelLayout`]. Its [`Encoder::config`]
+//! supplies the raw decoder's configuration. Allow for [`Encoder::PRIMING`] samples
+//! per channel when aligning the decoded audio.
 //!
 //! Rattle proves bounds, integer overflow freedom and termination on the
 //! core's MIR with 64-bit `core` and `alloc`, checking AAC `usize` bounds at
@@ -40,8 +39,6 @@ mod generated {
 }
 use generated::{api, mir, rt, simd};
 
-/// Invalid encoder settings, samples or buffer dimensions.
-pub use api::EncodeError;
 /// A decoding, framing or configuration error.
 pub use api::Error;
 /// Whether the configuration requires, permits or rules out an extension.
@@ -49,7 +46,10 @@ pub use api::Signal;
 
 #[forbid(unsafe_code)]
 mod config;
-pub use config::{Channel, Config, Header, Layout, Position, parse_adts, parse_config};
+pub use config::{
+	AdtsChannelConfig, AdtsConfig, Channel, Config, Header, Layout, Position, ProgramLayout, SpeakerLayout, parse_adts,
+	parse_config,
+};
 
 #[cfg(feature = "internals")]
 #[doc(hidden)]
@@ -61,11 +61,11 @@ pub mod internals {
 
 #[forbid(unsafe_code)]
 mod decoder;
-pub use decoder::Decoder;
+pub use decoder::{AdtsDecoder, Decoder};
 
 #[forbid(unsafe_code)]
 mod encoder;
-pub use encoder::{ChannelLayout, Encoder};
+pub use encoder::{ChannelLayout, ChannelLayoutError, EncodeError, Encoder, SampleRate, SampleRateError};
 
 #[cfg(feature = "fuzz")]
 #[doc(hidden)]

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use kodecs_aac::internals::{Scratch, Shape, analyze, packet as spectra};
-use kodecs_aac::{Decoder, Error, parse_adts};
+use kodecs_aac::{AdtsConfig, AdtsDecoder, Error, Layout, parse_adts};
 use kodecs_aac_harness::{Cosines, SEQUENCES, synthesis, windows};
 use std::{fs, path::Path};
 
@@ -106,9 +106,10 @@ fn compare(dir: &Path, name: &str) {
 		.iter()
 		.map(|&it| f32::from_le_bytes(it))
 		.collect();
-	let mut decoder = Decoder::from_adts(&stream).unwrap();
+	let mut decoder = AdtsDecoder::new(AdtsConfig::parse(&stream).unwrap());
 	let config = kodecs_aac::internals::adts_config(&stream).unwrap();
-	// Map MPEG element order to FFmpeg's native speaker order.
+	// The internal spectra always use element order. These fixtures use the
+	// following mappings from each core channel to the FFmpeg and ISO references.
 	let map: &[usize] = match decoder.config().channels {
 		1 => &[0],
 		2 => &[0, 1],
@@ -117,6 +118,8 @@ fn compare(dir: &Path, name: &str) {
 		8 => &[2, 0, 1, 6, 7, 4, 5, 3],
 		_ => panic!("unexpected layout"),
 	};
+	// A program retains core order. Numbered layouts already match the references.
+	let program = matches!(decoder.config().layout, Layout::Program(_));
 	let s16: Option<Vec<_>> = name.starts_with("al").then(|| {
 		let suffix = if name == "al06_44" { "_reorder" } else { "" };
 		let bytes = fs::read(dir.join(format!("{name}{suffix}.s16"))).unwrap();
@@ -129,7 +132,7 @@ fn compare(dir: &Path, name: &str) {
 	let mut spectrum = vec![0.0; pcm.len()];
 	let mut fills = vec![0; map.len()];
 	let mut codes = vec![0u8; map.len()];
-	let mut seed = 0x5a3c9e17; // The same as `Decoder::open`.
+	let mut seed = 0x5a3c9e17; // The same as `CoreDecoder::open`.
 	// Noise makes up every line of the first, and some of the second. None of the others has any.
 	let noise = ["al18_44", "speech"].contains(&name);
 	let mut frames = Vec::new();
@@ -161,13 +164,14 @@ fn compare(dir: &Path, name: &str) {
 			let cosines = Cosines::new(window[0].1.len());
 			let direct = synthesis(&spectrum[ch * 1024..][..1024], &window, &cosines, &mut overlap[ch]);
 			previous[ch] = shape;
-			for (&sample, other) in pcm[ch..].iter().step_by(map.len()).zip(direct) {
+			let output = if program { ch } else { map[ch] };
+			for (&sample, other) in pcm[output..].iter().step_by(map.len()).zip(direct) {
 				exact.add(sample, other);
 			}
 		}
 		for samples in pcm.chunks_exact(map.len()) {
-			for (&sample, &ch) in samples.iter().zip(map) {
-				let index = offset + ch;
+			for (ch, &sample) in samples.iter().enumerate() {
+				let index = offset + if program { map[ch] } else { ch };
 				ffmpeg.add(sample, f64::from(reference[index]));
 				if let Some(s16) = &s16 {
 					rounded.add(sample, f64::from(s16[index]));
@@ -206,7 +210,7 @@ fn conformance() {
 	let dir = std::env::var_os("AAC_VECTORS").expect("run vectors.sh");
 	let dir = Path::new(&dir);
 	let coupled = fs::read(dir.join("al07_96.aac")).unwrap();
-	assert!(matches!(Decoder::from_adts(&coupled), Err(Error::Unsupported)));
+	assert!(matches!(AdtsConfig::parse(&coupled), Err(Error::Unsupported)));
 	for name in [
 		"al04_44", "al05_44", "al06_44", "al17_44", "al18_44", "speech", "5.1", "7.1",
 	] {

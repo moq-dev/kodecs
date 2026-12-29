@@ -1,11 +1,11 @@
 //! Encode a 440 Hz tone, transmit its AudioSpecificConfig once, then decode each raw packet.
 #![forbid(unsafe_code)]
 
-use kodecs_aac::{ChannelLayout, Decoder, Encoder, parse_config};
+use kodecs_aac::{ChannelLayout, Decoder, Encoder, SampleRate, parse_config};
 use std::f32::consts::TAU;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let mut encoder = Encoder::new(48_000, ChannelLayout::Mono, 64_000)?;
+	let mut encoder = Encoder::new(SampleRate::Hz48000, ChannelLayout::Mono, 64_000)?;
 	let asc = encoder.config();
 	let config = parse_config(&asc)?;
 	let mut decoder = Decoder::new(&asc)?;

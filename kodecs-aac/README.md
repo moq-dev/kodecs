@@ -44,39 +44,68 @@ fn play(asc: &[u8], access_units: &[&[u8]]) -> Result<(), kodecs_aac::Error> {
 # Ok::<(), kodecs_aac::Error>(())
 ```
 
-For ADTS, call `Decoder::from_adts` with the first frame and pass it again
-to decode. `parse_adts` reads the frame length from a stream prefix.
-A zero channel configuration requires a leading program configuration element
-(PCE) in the first frame. `packet_len` includes all one to four blocks.
-Block positions are checked. The decoder skips ADTS CRC fields and verifies
-the 10-bit checksum when present on an SBR payload.
+For ADTS, inspect the first frame with `AdtsConfig::parse` and construct
+`AdtsDecoder` from the result. Probing reads only the configuration. Decode
+every frame, starting with the first. `parse_adts` reads the frame length
+from a stream prefix. `AdtsDecoder::packet_len` counts samples per channel
+across all one to four blocks in the frame.
 
-The decoder writes unclipped `f32` PCM at unit full scale in MPEG element
-order. **Reorder multichannel audio** before sending it to the encoder,
-a WAVE writer or FFmpeg. For example, to convert 5.1 to WAVE order, read
-each decoded sample frame at zero-based indices `[1, 2, 0, 5, 3, 4]`.
+```rust
+use kodecs_aac::{AdtsConfig, AdtsDecoder, Error};
 
-The table shows decoder output order for each numbered configuration.
+fn play_adts(frames: &[&[u8]]) -> Result<(), Error> {
+    let first = frames.first().ok_or(Error::Truncated)?;
+    let probe = AdtsConfig::parse(first)?;
+    let channels = usize::from(probe.config().channels);
+    let mut decoder = AdtsDecoder::new(probe);
+    let mut pcm = Vec::new();
+    for frame in frames {
+        let samples = decoder.packet_len(frame)?;
+        pcm.resize(samples * channels, 0.0);
+        let written = decoder.decode_interleaved(frame, &mut pcm)?;
+        assert_eq!(written, samples);
+    }
+    Ok(())
+}
+# play_adts(&[&[0xff, 0xf1, 0x50, 0x40, 1, 0x7f, 0xfc, 0, 0, 0, 7]])?;
+# Ok::<(), Error>(())
+```
 
-| Configuration | Channels |
-| --- | --- |
-| 1 | center |
-| 2 | left, right |
-| 3 (3.0) | center, left, right |
-| 4 (4.0) | center, left, right, back center |
-| 5 (5.0) | center, left, right, left surround, right surround |
-| 6 (5.1) | center, left, right, left surround, right surround, LFE |
-| 7 (7.1 front) | center, left center, right center, left, right, left surround, right surround, LFE |
-| 11 (6.1) | center, left, right, left surround, right surround, back center, LFE |
-| 12 (7.1) | center, left, right, left side, right side, left back, right back, LFE |
+`Header::channel_config` distinguishes a numbered `AdtsChannelConfig::Standard`
+from `AdtsChannelConfig::Program`, which requires a leading program
+configuration element (PCE) in the first frame. The decoder checks block
+positions, skips ADTS CRC fields and verifies the 10-bit checksum when
+present on an SBR payload.
 
-Use `config.layout.channels()` for the core channels in this order.
-`Channel::Single(position)` identifies one channel and `Channel::Pair(position)`
-appears twice for a pair, left then right. A program configuration element
-(PCE) can, for example, specify two independent front singles. Its elements
-are grouped by position (front, side, back, LFE) and matched by type and tag.
-Parametric stereo can expand one core channel into two output channels.
-Use `config.channels` for the output count.
+### Speaker order
+
+Both decoders write unclipped `f32` PCM at unit full scale. For
+`Layout::Standard`, the output follows WAVE speaker order. You can pass
+it directly to the encoder for the same layout. **Remove any previous
+MPEG-to-WAVE reordering** when migrating.
+
+| ISO configuration | SpeakerLayout | WAVE output |
+| --- | --- | --- |
+| 1 | `Mono` | center |
+| 2 | `Stereo` | left, right |
+| 3 | `Surround30` | left, right, center |
+| 4 | `Surround40` | left, right, center, back center |
+| 5 | `Surround50` | left, right, center, left surround, right surround |
+| 6 | `Surround51` | left, right, center, LFE, left surround, right surround |
+| 7 | `Surround71Front` | left, right, center, LFE, left back, right back, left center, right center |
+| 11 | `Surround61` | left, right, center, LFE, left back, right back, back center |
+| 12 | `Surround71` | left, right, center, LFE, left back, right back, left side, right side |
+
+Configuration 7 has eight channels. Its extra pair is in front, as in
+FFmpeg with `-strict strict`. By default FFmpeg interprets 7 as ordinary
+7.1. Configuration 12 explicitly signals ordinary 7.1.
+
+For `Layout::Program(program)`, output follows the PCE declaration.
+`program.channels()` lists the core channels grouped by position (front,
+side, back, LFE) and matched by type and tag. `Channel::Single(position)`
+identifies one channel. `Channel::Pair(position)` appears twice for a
+pair, left then right. Parametric stereo can expand a mono core to left
+and right. Use `config.channels` for the output count.
 
 For planar output, pass one mutable slice per channel to `decode_planar`.
 Both decode methods return samples per channel and allocate nothing during
@@ -86,11 +115,11 @@ After lost packets, pass the next intact one. Nothing needs a reset.
 ## Encoding
 
 ```rust
-use kodecs_aac::{ChannelLayout, EncodeError, Encoder};
+use kodecs_aac::{ChannelLayout, EncodeError, Encoder, SampleRate};
 
 /// Interleaved samples to raw access units, and the `AudioSpecificConfig` for them.
 fn encode(pcm: &[f32]) -> Result<([u8; 5], Vec<Vec<u8>>), EncodeError> {
-    let mut encoder = Encoder::new(48000, ChannelLayout::Stereo, 128_000)?;
+    let mut encoder = Encoder::new(SampleRate::Hz48000, ChannelLayout::Stereo, 128_000)?;
     let mut buffer = vec![0; encoder.max_packet_len()];
     let mut units = Vec::new();
     let mut frame = [0.0; Encoder::FRAME_LEN * 2];
@@ -107,24 +136,16 @@ fn encode(pcm: &[f32]) -> Result<([u8; 5], Vec<Vec<u8>>), EncodeError> {
 # Ok::<(), EncodeError>(())
 ```
 
-The encoder takes the twelve standard rates from 8 to 96 kHz, and `f32`
-samples in one slice for each channel or interleaved. The channels are in the
-order of WAVE and FFmpeg. 7.1 with side speakers is
-`channelConfiguration` 12, as 7 has its extra pair in front. ADTS can't carry 12.
+Use `SampleRate::try_from(hz)` for a rate in hertz. The encoder accepts the
+twelve standard rates from 8 to 96 kHz. It takes `f32` samples interleaved
+or in one slice per channel, in the WAVE order above. `ChannelLayout`
+covers configurations 1 through 6 and 12. Its `Surround71` has side
+speakers. ADTS cannot carry configuration 12.
 
-| Layout | Channels | Configuration |
-| --- | --- | --- |
-| `Mono` | center | 1 |
-| `Stereo` | left, right | 2 |
-| `Surround30` | left, right, center | 3 |
-| `Surround40` | left, right, center, back center | 4 |
-| `Surround50` | left, right, center, left surround, right surround | 5 |
-| `Surround51` | left, right, center, LFE, left surround, right surround | 6 |
-| `Surround71` | left, right, center, LFE, left back, right back, left side, right side | 12 |
-
-There is no 6.1. An unknown rate, a bitrate outside `Encoder::bitrates`, a
-sample that isn't finite or is over 65536 times full scale, and a slice of the
-wrong size are errors, and leave the stream as it was.
+`Encoder::bitrates(rate, layout)` returns the inclusive bitrate range.
+A bitrate outside this range, a non-finite sample or one over 65536 times
+full scale, or a slice of the wrong size returns an error and leaves the
+stream as it was.
 
 - A decoder gives `Encoder::PRIMING` samples, 1024 per channel, before the
   first one of the input. The encoder holds back nothing else.
