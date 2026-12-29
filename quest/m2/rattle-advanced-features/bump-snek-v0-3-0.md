@@ -11,7 +11,7 @@ deleting the `mir2rs` workarounds `snek-v0.3.0` makes obsolete.
 
 Non-goals: bumping `snek` before `snek-v0.3.0` is published with attested
 platform archives; or rewriting `just/rattle.py` gate concurrency (owned by
-[rattle-gate-and-packaging](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md)).
+rattle-gate-and-packaging).
 
 ## Plan
 
@@ -62,4 +62,3 @@ platform archives; or rewriting `just/rattle.py` gate concurrency (owned by
 
 - [dsp-floats-and-opus-simd](/quest/m2/rattle-advanced-features/dsp-floats-and-opus-simd.md) - benefits from per-function AVX2 dispatch
 - [kixel-ai/snek#629](https://github.com/kixel-ai/snek/issues/629) - borrowed `&T` views for `rattle/kodecs_h265/src/parser.rs` deduplication
-- [rattle-gate-and-packaging](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md) - sibling `just/rattle.py` plumbing

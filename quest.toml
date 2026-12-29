@@ -53,7 +53,15 @@ paths = [
     "just/rattle.just",
     "just/rattle.py",
 ]
-run = "just rattle-check && just rattle-package"
+run = "just rattle-check"
+
+# Packaging chooses crates from QUEST_BASE, which isn't part of a non-workspace cache key.
+[tests.rattle-package]
+tier = "gate"
+phase = "main"
+cache = false
+paths = ["rattle/**", "kodecs-*/", "inputs/", "**/snek.toml", "just/rattle.just", "just/rattle.py"]
+run = "just rattle-package"
 
 [tests.lint]
 tier = "gate"

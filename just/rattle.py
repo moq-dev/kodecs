@@ -1,5 +1,6 @@
 """Run the pinned snek on standalone Rattle crates and ports inside Cargo crates."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,32 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+
+try:
+    from fcntl import FICLONE, ioctl
+except ImportError:  # Linux with Python 3.12+ exposes FICLONE.
+    FICLONE = None
+
+
+def reflink_copy(source, destination):
+    """Copy a regular file with copy-on-write storage when the filesystem supports it."""
+    # Never hardlink. snek prove --write must leave the original MIR untouched
+    # until every proof succeeds and update_records copies the records back.
+    with destination.open("xb") as dst:
+        if FICLONE is not None:
+            with source.open("rb") as src:
+                try:
+                    ioctl(dst.fileno(), FICLONE, src.fileno())
+                except OSError as error:
+                    if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL):
+                        raise
+                else:
+                    shutil.copystat(source, destination)
+                    return
+    destination.unlink(missing_ok=True)
+    shutil.copy2(source, destination)
 
 
 def discover():
@@ -99,6 +125,13 @@ def reach(start, edges):
     return reached
 
 
+def rattle_dependencies(crates):
+    return {
+        name(crate): manifest.get("deps", []) + manifest.get("program-deps", [])
+        for crate, manifest in crates.items()
+    }
+
+
 def built_crates(crates):
     """Pick the crates this change's Cargo tasks build, or that use a library it touches."""
     changed = changed_paths()
@@ -127,9 +160,9 @@ def built_crates(crates):
     if Path("kodecs-rbsp-harness").resolve() in built:
         built.add(Path("rattle/rbsp").resolve())
     rattle_users = {}
-    for crate, manifest in crates.items():
-        for dep in manifest.get("deps", []) + manifest.get("program-deps", []):
-            rattle_users.setdefault(dep, []).append(name(crate))
+    for program, deps in rattle_dependencies(crates).items():
+        for dep in deps:
+            rattle_users.setdefault(dep, []).append(program)
     affected = reach(libraries, rattle_users)
     return [crate for crate in crates
             if package_dir(crate).resolve() in built or name(crate) in affected]
@@ -147,20 +180,32 @@ def name(crate):
     return location(crate).relative_to("rattle").as_posix()
 
 
-def workspace(files, crates, cleanup):
+def workspace(files, crates, cleanup, program=None):
     # Preserve the native rattle/ paths (and therefore their source hashes).
     # Only mixed layouts need a temporary Git tree for snek's git ls-files.
     ports = {p.parts[0] for p in crates if p.parts[0] != "rattle"}
-    if not ports:
+    if not ports and program is None:
         return Path(".")
     root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
     subprocess.run(["git", "init", "--quiet", root], check=True)
-    shutil.copyfile("snek.toml", root / "snek.toml")
+    reflink_copy(Path("snek.toml"), root / "snek.toml")
     for port in ports:
         if location(Path(port)).exists():
             sys.exit(f"{port} conflicts with {location(Path(port))}")
+    if program is not None:
+        deps = rattle_dependencies(crates)
+        if program not in deps:
+            sys.exit(f"unknown Rattle program: {program}")
+        # Leave external dependencies and missing dependency errors to snek.
+        required = reach([program], deps)
+        selected = {crate for crate in crates if name(crate) in required}
     for path in files:
-        if path.parts[0] != "rattle" and path.parts[0] not in ports:
+        if program is not None:
+            # A nested crate owns its files even when its parent is also a crate.
+            owner = next((p for p in path.parents if p in crates), None)
+            if owner not in selected:
+                continue
+        elif path.parts[0] != "rattle" and path.parts[0] not in ports:
             continue
         if path.parts[0] != "rattle":
             # Keep Rust-only fixtures and manifests out of the MIR source
@@ -177,8 +222,7 @@ def workspace(files, crates, cleanup):
         if path.is_file():
             dest = root / location(path)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open("xb") as out, path.open("rb") as src:
-                shutil.copyfileobj(src, out)
+            reflink_copy(path, dest)
     return root
 
 
@@ -261,10 +305,20 @@ def verify(packages, tested):
         # Resolve siblings from the unpacked archives only. No overrides in
         # the checkout or the package, and no snek or MIR cache during tests.
         config = temp / "siblings.toml"
-        config.write_text("[patch.crates-io]\n" + "".join(
-            f'{member["name"]}.path = {json.dumps(str(roots[path]))}\n'
-            for path, member in selected.items()
-        ))
+        profile = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+        optimized = {
+            name for name, settings in profile.get("profile", {}).get("dev", {}).get("package", {}).items()
+            if settings.get("opt-level") == 3
+        }
+        config.write_text(
+            "[patch.crates-io]\n"
+            + "".join(
+                f'{member["name"]}.path = {json.dumps(str(roots[path]))}\n'
+                for path, member in selected.items()
+            )
+            + "\n[profile.dev.package]\n"
+            + "".join(f"{name}.opt-level = 3\n" for name in sorted(optimized))
+        )
         blocked = temp / "bin"
         blocked.mkdir()
         shim = blocked / "snek"
@@ -274,39 +328,30 @@ def verify(packages, tested):
         env = dict(os.environ, PATH=search, XDG_CACHE_HOME=str(temp / "cache"),
                    CARGO_TARGET_DIR=str(temp / "target"), RUSTC_WRAPPER="")
         for path in tested:
-            for args in [["fetch"], ["check", "--offline"], ["test", "--offline"]]:
+            for args in [["fetch"], ["test", "--offline"]]:
                 subprocess.run(["cargo", "--config", config, *args], cwd=roots[path], env=env, check=True)
 
 
 def copy_worktree(destination):
-    """Overlay the current working tree on a temporary detached worktree."""
-    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", destination, "HEAD"], check=True)
+    """Populate a detached worktree once, including local edits and new files."""
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", "--no-checkout",
+                    destination, "HEAD"], check=True)
+    # Cargo and snek consult the index. Don't write HEAD's files just to replace them.
+    subprocess.run(["git", "read-tree", "HEAD"], cwd=destination, check=True)
     paths = subprocess.check_output(
         ["git", "ls-files", "-coz", "--exclude-standard"]
     ).split(b"\0")
     for raw in paths:
         if not raw:
             continue
-        relative = Path(os.fsdecode(raw))
-        source = relative
-        target = destination / relative
-        if not source.exists():
-            target.unlink(missing_ok=True)
-            continue
-        if source.is_dir():
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
+        source = Path(os.fsdecode(raw))
+        target = destination / source
         if source.is_symlink():
-            target.unlink(missing_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(os.readlink(source))
-        else:
-            shutil.copy2(source, target)
-    deleted = subprocess.check_output(
-        ["git", "diff", "--name-only", "--diff-filter=D", "-z"]
-    ).split(b"\0")
-    for raw in deleted:
-        if raw:
-            (destination / os.fsdecode(raw)).unlink(missing_ok=True)
+        elif source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            reflink_copy(source, target)
 
 
 def package_in_copy(crates):
@@ -346,8 +391,8 @@ def run(action, args, cleanup):
         if tested:
             package_in_copy(tested)
         return
-    # Stage every crate, since a crate proves and builds with those it depends on.
-    root = workspace(files, crates, cleanup)
+
+    root = workspace(files, crates, cleanup, args[0] if action == "emit" else None)
 
     def snek(*args, **kwargs):
         subprocess.run(["snek", *args], cwd=root, check=True, **kwargs)
@@ -363,16 +408,27 @@ def run(action, args, cleanup):
         # only the changed ones', but prove only those that this change's Cargo tasks build. Only
         # an unpublished digest is a cache miss. Authentication, network, stale source records
         # and corrupt objects must all fail.
+        programs = [crate for crate, manifest in crates.items() if "rs" in manifest]
+
+        def fetch(crate):
+            return subprocess.run(["snek", "fetch", name(crate)], cwd=root, capture_output=True, text=True)
+
+        # Honor Quest's share of the host. Standalone runs use Python's bounded pool.
         unproven = []
-        for crate, manifest in crates.items():
-            if "rs" not in manifest:
-                continue
-            result = subprocess.run(["snek", "fetch", name(crate)], cwd=root, stderr=subprocess.PIPE, text=True)
-            if result.returncode:
-                if not re.search(r"\b404\b", result.stderr):
-                    sys.exit(result.stderr)
-                print(f"{crate}'s MIR has not been published yet.", file=sys.stderr)
-                unproven.append(crate)
+        if programs:
+            workers = min(
+                len(programs), max(1, int(os.environ.get("QUEST_WORKERS", "8")))
+            )
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                # map preserves discovery order even when requests finish out of order.
+                for crate, result in zip(programs, pool.map(fetch, programs)):
+                    sys.stdout.write(result.stdout)
+                    if not result.returncode:
+                        continue
+                    if not re.search(r"\b404\b", result.stderr):
+                        sys.exit(f"{crate}: {result.stderr or f'snek fetch exited with {result.returncode}'}")
+                    print(f"{crate}'s MIR has not been published yet.", file=sys.stderr)
+                    unproven.append(crate)
         if unproven:
             built = built_crates(crates)
             unproven = [crate for crate in unproven if crate in built]

@@ -19,7 +19,7 @@ applicable).
 The child quests are independent and designed to land in parallel with
 minimal file overlap:
 
-- [rattle-gate-and-packaging.md](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md)
+- rattle-gate-and-packaging.md
   (`quest.toml`, `just/rattle.py`, `just/rattle.just`) — move `rattle-package`
   out of `phase = "fast"`, make packaging checks optimized and properly keyed,
   parallelize `snek fetch`, and avoid staging all 13 Rattle crates on every
@@ -34,5 +34,4 @@ minimal file overlap:
 ## Related
 
 - [Stop Cloudflare edge-caching 404s on mir.moq.dev](/quest/m0/mir-404-no-cache.md) - eliminates `Release` workflow retry loops caused by cached 404s
-- [rattle-gate-and-packaging.md](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md)
 - [ci-workflows-cache-and-scoping.md](/quest/m1/ci-concurrency/ci-workflows-cache-and-scoping.md)

@@ -104,4 +104,3 @@ Audit findings (2026-12-28):
 ## Related
 
 - [Stop Cloudflare edge-caching 404s on mir.moq.dev](/quest/m0/mir-404-no-cache.md) - stops `release.yml` `just mir verify` from failing on edge-cached 404s
-- [rattle-gate-and-packaging.md](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md) - speeds up `just rattle-package` itself
