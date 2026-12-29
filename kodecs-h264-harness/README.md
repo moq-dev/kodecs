@@ -54,7 +54,8 @@ own decoder behind it, and `tests/conformance.rs` checks that it matches every c
 stream, each of which keeps to its tools (`in_scope`).
 
 OpenH264 and FFmpeg, the reference decoders, live in
-[`kodecs-h264-reference`](../kodecs-h264-reference), which the merge queue only lints, never testing.
+[`kodecs-h264-reference`](../kodecs-h264-reference), which the merge queue
+tests with `just reference` when a codec it compares changes.
 
 ## Encoders
 

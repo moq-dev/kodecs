@@ -10,8 +10,8 @@
 //! `tests/encode.rs` checks every encoder's streams against its reconstruction in every decoder,
 //! `benches/encode.rs` measures their latency and speed, and `examples/compression.rs` their
 //! BD-rates, each over the [`lineup`]. The crate sits outside
-//! the workspace's default members, so `just ci` only lints it, on Linux, never loading OpenH264 or
-//! linking libavcodec, x264, or libvmaf; `just reference` checks and tests it.
+//! the workspace's default members, as it loads OpenH264 and links libavcodec, x264, and libvmaf;
+//! `just reference` checks and tests it, as `just ci` does on Linux when a codec it compares changes.
 
 pub mod ffmpeg;
 pub mod fuzz;

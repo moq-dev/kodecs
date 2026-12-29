@@ -253,8 +253,8 @@ jobs:
             exit 1
           fi
 
-      # kodecs-h264-reference binds OpenH264 and libavcodec, so the merge queue only
-      # lints it; this is where a change that breaks its tests shows up.
+      # The merge queue runs this only when a codec it compares changes, and may reuse
+      # a recorded pass, so run it whole here as a backstop.
       - name: Test
         run: exec nix develop .#just --command just reference
 

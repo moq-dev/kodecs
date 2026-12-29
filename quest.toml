@@ -86,11 +86,14 @@ kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "
 kodecs-opus-harness = ["inputs/opus.txt"]
 kodecs-rbsp-harness = ["rattle/rbsp/"]
 
-# Only kodecs-h264-reference needs the reference libraries and bindgen.
-[tests.clippy-reference]
+# Lint kodecs-h264-reference and check the codecs against OpenH264, FFmpeg, and x264. Only it needs
+# the reference libraries and bindgen.
+[tests.reference]
 tier = "gate"
 os = ["linux"]
-dev_shell = "reference-build"
+dev_shell = "reference"
+# The codecs and the reference libraries pick their SIMD kernels by the host's CPU.
+cpu_features = true
 paths = [
     "kodecs-h264-reference/",
     "kodecs-h264/",
@@ -104,7 +107,7 @@ inputs = [
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
 ]
-run = "just clippy-reference"
+run = "just reference"
 
 [tests.test]
 tier = "gate"

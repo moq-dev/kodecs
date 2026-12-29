@@ -167,7 +167,7 @@ nix develop --command just rattle-prove    # refresh tracked mir/ records on x86
 nix develop --command just rattle-package  # test materialized crates.io archives offline with plain Cargo
 
 # Reference, fuzzing, benchmarks and semver
-nix develop --command just reference       # test kodecs-h264-reference on Linux, where just ci only lints it
+nix develop --command just reference       # check H.264 and H.265 against reference codecs on Linux, as just ci does when they change
 nix develop --command just bench           # run swole benchmarks (pass a commit to compare against a baseline)
 nix develop --command just fuzz <target>   # run libFuzzer on a target (--minimize to shrink its corpus)
 nix develop --command just semver          # check every released crate against crates.io

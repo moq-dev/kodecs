@@ -7,9 +7,10 @@ reference encoders behind its `Encoder` trait, with libvmaf to score them. x264 
 nixpkgs' builds, bound with bindgen and linked from the `.#reference` shell.
 FFmpeg also supplies the reference HEVC parser for kodecs-h265.
 
-This unpublished crate sits outside the workspace's default members. On Linux, `just ci`
-lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly runs
-`just reference` to lint and test it with OpenH264.
+This unpublished crate sits outside the workspace's default members. `just reference`
+lints and tests it. On Linux, `just ci` and so the merge queue run that when a codec it compares
+changes, and Nightly runs it every day. `just check` only lints it, in the `.#reference-build`
+shell, which leaves out OpenH264.
 
 - `tests/conformance.rs` checks both H.264 reference decoders against every conformance stream, each with the exact
   list of streams it fails, so one that starts passing fails the test too. Its `ffmpeg` test

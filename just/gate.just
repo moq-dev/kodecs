@@ -102,8 +102,8 @@ fetch-tests *crates:
 
 # Lint, format-check, and compile every crate; elsewhere than Windows, `just test` lints the test,
 # bench, and example targets in its own build. kodecs-h264-reference compiles on Linux alone, in the
-# flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
-# quest.toml task, which `just ci` skips when its inputs match a recorded pass.
+# flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each other part
+# is a quest.toml task, which `just ci` skips when its inputs match a recorded pass.
 [doc("Lint, format-check and compile the workspace.")]
 check: quest-check rattle-check lint clippy clippy-reference
 
@@ -314,8 +314,9 @@ clippy *crates:
 	fi
 	RUSTDOCFLAGS="-D warnings" just test-cargo doc "${packages[@]}" --no-deps --all-features --locked
 
-# Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
-# Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
+# Lint its tests and benches for `just check`, without building OpenH264. `just ci` runs
+# `just reference` instead, which lints them too. Windows has no Nix for the C libraries it binds,
+# and the Linux merge queue covers it.
 [private]
 clippy-reference:
 	#!/usr/bin/env bash
@@ -329,6 +330,29 @@ clippy-reference:
 	else
 		echo "just check: skipped kodecs-h264-reference, as it needs Nix's FFmpeg, x264, and libvmaf on Linux" >&2
 	fi
+
+# Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
+# libvmaf: it checks both decoders against the conformance streams, cross-checks them on the
+# benchmark clips, replays the differential and h265_differential fuzz targets' corpora, and
+# checks every reference encoder's streams on the raw sources against its reconstruction, in the
+# flake's .#reference shell, which alone builds OpenH264. The Linux merge queue runs it when a
+# codec it compares changes, and the Nightly always.
+[doc("Check codecs against reference implementations.")]
+reference:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cat inputs/h264-*.txt | just fetch -
+	# Quest shares the host's cores between the tasks it runs at once.
+	if [ -n "${QUEST_WORKERS:-}" ]; then export RUST_TEST_THREADS=$QUEST_WORKERS; fi
+	shell=()
+	if [ -z "${KODECS_OPENH264:-}" ] || ! pkg-config --exists libavcodec x264 libvmaf; then
+		shell=(nix develop .#reference --command)
+	fi
+	exec "${shell[@]}" bash -euo pipefail -c '
+		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
+		cargo test -p kodecs-h264-reference --all-targets --all-features --locked
+	'
 
 # Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`), or just
 # those of the crates named: `just test kodecs-rtmp kodecs-srt`.

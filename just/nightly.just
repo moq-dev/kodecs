@@ -18,22 +18,6 @@ fetch-bench base="": fetch-decoders
 		bash .github/inputs-cache.sh manifest "$1" | awk '!/^source-/' | just fetch -
 	fi
 
-# Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
-# libvmaf, so the merge queue only compiles it and leaves its tests to this recipe and the
-# nightly: it checks both decoders against the conformance streams, cross-checks them on the
-# benchmark clips, replays the differential and h265_differential fuzz targets' corpora, and
-# checks every reference encoder's streams on the raw sources against its reconstruction, in the
-# flake's .#reference shell, which alone builds OpenH264.
-[doc("Check codecs against reference implementations.")]
-reference: fetch
-	#!/usr/bin/env bash
-	set -euo pipefail
-	nix develop .#reference --command bash -euo pipefail -c '
-		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
-		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
-		cargo test -p kodecs-h264-reference --all-targets --all-features --locked
-	'
-
 # Print each encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every raw source,
 # live at a bitrate and at fixed QPs, and every picture intra, which swole would recompute in each
 # of its passes as `just bench` setup. `just compression live-qp camera` prints one mode on the
