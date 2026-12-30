@@ -1,0 +1,295 @@
+//! The samples of a picture's coding tree units, before the loop filters: PCM samples, and intra prediction with its residual (8.4.4,
+//! 8.6). It takes no unit that predicts from other pictures yet.
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+
+use crate::error::{ensure, ParseError};
+use crate::pps::Pps;
+use crate::sps::Sps;
+
+use super::ctu::{CodingUnit, Ctu, Mode, TransformUnit};
+use super::intra::{self, Line};
+use super::layout::{zeros, Grid, Planes};
+use super::params::Params;
+use super::transform::{chroma_qp, Block, Factors, Kind};
+
+/// What a block of 4x4 luma samples has so far. A block is available (6.4.1) once it has samples, if it is in the same slice and tile.
+const NOTHING: u8 = 0;
+const INTRA: u8 = 1;
+
+/// For Rust, which can only give its snapshots of parameter sets by value.
+pub fn start_reconstruction(sps: Sps, pps: Pps) -> Result<Reconstruction, ParseError> {
+    Reconstruction::new(&sps, &pps)
+}
+
+/// A block of samples of a component, whose place is in those.
+#[derive(Clone, Copy, Drop)]
+struct Target {
+    component: u8,
+    x: u32,
+    y: u32,
+    log2_size: u32,
+    ghost placed: { (x < 16896) × (y < 16896) × (2 ≤ log2_size) × (log2_size ≤ 5) },
+}
+
+/// The samples of a picture, as its coding tree units come in decoding order.
+#[derive(Drop)]
+pub struct Reconstruction {
+    grid: Grid,
+    planes: Planes,
+    /// For each 4x4 luma samples, by row.
+    blocks: Vec<u8>,
+    /// The slice and the tile of each coding tree block, by row.
+    owners: Vec<(u32, u16)>,
+    factors: Option<Factors>,
+    /// `constrained_intra_pred_flag`.
+    constrained: bool,
+    /// `strong_intra_smoothing_enabled_flag`.
+    strong: bool,
+    block: Block,
+}
+
+impl Reconstruction {
+    /// Starts a picture without samples. It fails for one that the decoder doesn't take.
+    pub fn new(sps: &Sps, pps: &Pps) -> Result<Reconstruction, ParseError> {
+        let grid = Params::new(sps, pps)?.grid;
+        let blocks = grid.width().div_ceil(4) as usize * grid.height().div_ceil(4) as usize;
+        Ok(Reconstruction {
+            grid,
+            planes: Planes::new(&grid)?,
+            blocks: zeros(blocks)?,
+            owners: zeros(grid.len() as usize)?,
+            factors: match pps.scaling_lists(sps) {
+                Some(lists) => Some(Factors::new(lists)),
+                None => None,
+            },
+            constrained: pps.constrained_intra_pred_flag,
+            strong: sps.strong_intra_smoothing_enabled_flag,
+            block: Block::new(),
+        })
+    }
+
+    pub fn planes(&self) -> &Planes { &self.planes }
+
+    /// How far apart the rows of a component start.
+    pub fn stride(&self, component: u8) -> usize { self.planes.layout(component != 0).stride() as usize }
+
+    /// The samples of a component from the first shown one on: Y, Cb and then Cr. No others have any.
+    pub fn samples(&self, component: u8) -> &[u8] {
+        let plane = self.planes.plane(component);
+        match self.planes.layout(component != 0).at(0, 0) {
+            Some(start) if start < plane.len() => &plane[start..],
+            _ => &[],
+        }
+    }
+
+    /// Adds the samples of the next unit. After an error the picture has only some of them.
+    pub fn unit(&mut self, ctu: &Ctu) -> Result<(), ParseError> {
+        ensure(ctu.column < self.grid.columns() && ctu.row < self.grid.rows(), "slice_segment_address")?;
+        let owner = ctu.row as usize * self.grid.columns() as usize + ctu.column as usize;
+        ensure(owner < self.owners.len(), "slice_segment_address")?;
+        self.owners[owner] = (ctu.slice, ctu.tile);
+        let (units, transform_units) = (ctu.coding_units(), ctu.transform_units());
+        'units: for i in 0..units.len() {
+            let unit = units[i];
+            match unit.mode {
+                Mode::Pcm => self.pcm(ctu, unit)?,
+                Mode::Inter | Mode::Skip => return Err(ParseError::Unsupported("inter prediction")),
+                Mode::Intra => {
+                    let end = if i + 1 < units.len() { units[i + 1].transform_units as usize } else { transform_units.len() };
+                    'transforms: for at in unit.transform_units as usize..end.min(transform_units.len()) {
+                        self.transform_unit(ctu, unit, transform_units[at])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a unit's place in its coding tree block is in the picture.
+    fn place(&self, ctu: &Ctu, x: u8, y: u8) -> Result<(u32, u32), ParseError>
+        ensures { (it : _) → result ≡ Ok it → (it.0 < 16888) × (it.1 < 16888) }
+    {
+        let log2_size = self.grid.log2_size();
+        let x = (ctu.column.min(2047) << log2_size) + x as u32;
+        let y = (ctu.row.min(2047) << log2_size) + y as u32;
+        ensure(x < self.grid.width() && y < self.grid.height(), "slice_segment_address")?;
+        Ok((x, y))
+    }
+
+    /// Marks blocks of luma as having samples.
+    fn finish(&mut self, x: u32, y: u32, log2_size: u32, what: u8)
+        requires { (x < 16888) × (y < 16888) × (log2_size ≤ 6) }
+    {
+        let stride = self.grid.width().div_ceil(4) as usize;
+        let count = (1usize << log2_size) / 4;
+        'rows: for i in 0..count {
+            let at = (y as usize / 4 + i) * stride + x as usize / 4;
+            if at < self.blocks.len() && count <= self.blocks.len() - at {
+                self.blocks[at..at + count].fill(what);
+            }
+        }
+    }
+
+    /// The samples of a PCM unit (8.4.4.1).
+    fn pcm(&mut self, ctu: &Ctu, unit: CodingUnit) -> Result<(), ParseError> {
+        let (x, y) = self.place(ctu, unit.x, unit.y)?;
+        let log2_size = (unit.log2_size as u32).max(3).min(5);
+        let mut from = unit.samples as usize;
+        let samples = ctu.samples();
+        'components: for component in 0..3u8 {
+            let shift = (component != 0) as u32;
+            let size = 1usize << (log2_size - shift);
+            let layout = self.planes.layout(component != 0);
+            let Some(start) = layout.at((x >> shift) as i32, (y >> shift) as i32) else { return Err(ParseError::Budget) };
+            let stride = layout.stride() as usize;
+            let plane = self.planes.plane_mut(component);
+            'rows: for row in 0..size {
+                let at = start + row * stride;
+                ensure(from <= samples.len() && size <= samples.len() - from, "pcm_sample")?;
+                ensure(at <= plane.len() && size <= plane.len() - at, "pcm_sample")?;
+                plane[at..at + size].copy_from_slice(&samples[from..from + size]);
+                from += size;
+            }
+        }
+        self.finish(x, y, log2_size, INTRA);
+        Ok(())
+    }
+
+    /// Predicts the blocks of an intra transform unit, each with its residual before the next.
+    fn transform_unit(&mut self, ctu: &Ctu, unit: CodingUnit, it: TransformUnit) -> Result<(), ParseError> {
+        let (x, y) = self.place(ctu, it.x, it.y)?;
+        let log2_size = (it.log2_size as u32).max(2).min(5);
+        let half = 1u32 << (unit.log2_size.max(1).min(6) - 1) as u32;
+        let quarter = (it.x as u32 >= unit.x as u32 + half) as usize + 2 * (it.y as u32 >= unit.y as u32 + half) as usize;
+        let mut from = it.levels as usize;
+        'components: for component in 0..3u8 {
+            let i = component as usize;
+            let count = it.counts[i] as usize;
+            let (target, mode, qp, kind) = if component == 0 {
+                let kind = if log2_size == 2 { Kind::Sine } else { Kind::Cosine };
+                (Target { component, x, y, log2_size }, unit.luma_modes[quarter], unit.qp.max(0) as u8, kind)
+            } else {
+                // The last of 4 units with 4 luma samples has the chroma of all, from the first's position.
+                let (x, y) = if log2_size == 2 { (x & !7, y & !7) } else { (x, y) };
+                let target = Target { component, x: x / 2, y: y / 2, log2_size: if log2_size == 2 { 2 } else { log2_size - 1 } };
+                (target, unit.chroma_mode, chroma_qp(unit.qp as i32 + ctu.qp_offsets[i - 1] as i32), Kind::Cosine)
+            };
+            let kind = if unit.bypass { Kind::Bypass } else if it.skip[i] { Kind::Skip } else { kind };
+            self.predict(target, mode)?;
+            if count > 0 {
+                self.residual(ctu, target, from, count, qp, kind)?;
+            }
+            from = from.saturating_add(count);
+            if component == 0 {
+                self.finish(x, y, log2_size, INTRA);
+                if !it.chroma {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether intra prediction may read the 4 neighbours that start at a sample of a component (6.4.1, 8.4.4.2.2).
+    fn available(&self, x: i32, y: i32, chroma: bool, owner: (u32, u16)) -> bool {
+        if x < 0 || y < 0 || x > 16888 || y > 16888 {
+            return false;
+        }
+        let shift = chroma as u32;
+        let (x, y) = ((x as u32) << shift, (y as u32) << shift);
+        if x >= self.grid.width() || y >= self.grid.height() {
+            return false;
+        }
+        let at = (y / 4) as usize * self.grid.width().div_ceil(4) as usize + (x / 4) as usize;
+        if at >= self.blocks.len() {
+            return false;
+        }
+        let what = self.blocks[at];
+        what != NOTHING && (what == INTRA || !self.constrained) && self.owner(x, y) == Some(owner)
+    }
+
+    /// The slice and the tile of a luma sample.
+    fn owner(&self, x: u32, y: u32) -> Option<(u32, u16)>
+        requires { (x < 33792) × (y < 33792) }
+    {
+        let log2_size = self.grid.log2_size();
+        let at = (y >> log2_size) as usize * self.grid.columns() as usize + (x >> log2_size) as usize;
+        if at < self.owners.len() { Some(self.owners[at]) } else { None }
+    }
+
+    /// Predicts a block from its neighbours.
+    fn predict(&mut self, target: Target, mode: u8) -> Result<(), ParseError> {
+        let Target { component, x, y, log2_size } = target;
+        let chroma = component != 0;
+        let n = 1usize << log2_size;
+        let Some(owner) = self.owner(x << chroma as u32, y << chroma as u32) else { return Err(ParseError::Budget) };
+        let (left, top) = (x as i32 - 1, y as i32 - 1);
+        let layout = self.planes.layout(chroma);
+        let stride = layout.stride() as usize;
+        let Some(corner) = layout.at(left, top) else { return Err(ParseError::Budget) };
+        let mut line: Line = [0; 136];
+        let mut available = 0u64;
+        let plane = self.planes.plane(component);
+        // The padding has room for all of them.
+        ensure(corner < plane.len() && 2 * n * stride + n < plane.len() - corner, "a block outside of its picture")?;
+        'left: for unit in 0..n / 2 {
+            // It has the 4 rows that end here.
+            let last = 2 * n - 4 * unit;
+            if self.available(left, top + last as i32 - 3, chroma, owner) {
+                available |= 1u64 << unit as u32;
+                'samples: for i in 0..4usize {
+                    let at = corner + (last - i) * stride;
+                    ensure(at < plane.len(), "a block outside of its picture")?;
+                    line[4 * unit + i] = plane[at];
+                }
+            }
+        }
+        if self.available(left, top, chroma, owner) {
+            available |= 1u64 << (n / 2) as u32;
+            line[2 * n] = plane[corner];
+        }
+        'above: for unit in 0..n / 2 {
+            if self.available(x as i32 + 4 * unit as i32, top, chroma, owner) {
+                available |= 1u64 << (n / 2 + 1 + unit) as u32;
+                let at = corner + 1 + 4 * unit;
+                ensure(at + 4 <= plane.len(), "a block outside of its picture")?;
+                *chunk_at_mut::<u8, 4>(&mut line, 2 * n + 1 + 4 * unit) = copy_chunk_at(plane, at);
+            }
+        }
+        let start = corner + stride + 1;
+        let plane = self.planes.plane_mut(component);
+        ensure(start < plane.len(), "a block outside of its picture")?;
+        let done = intra::predict(&mut plane[start..], stride, &line, available, log2_size, mode, !chroma, self.strong);
+        ensure(done, "a block outside of its picture")
+    }
+
+    /// Adds the residual of some of the unit's levels to a block's prediction.
+    fn residual(&mut self, ctu: &Ctu, target: Target, from: usize, count: usize, qp: u8, kind: Kind) -> Result<(), ParseError> {
+        let Target { component, x, y, log2_size } = target;
+        let levels = ctu.levels();
+        ensure(from <= levels.len() && count <= levels.len() - from, "coeff_abs_level_remaining")?;
+        let block = &mut self.block;
+        block.start(log2_size);
+        'levels: for i in 0..count {
+            let level = levels[from + i];
+            if kind == Kind::Bypass {
+                block.set(level.at, level.value);
+                continue;
+            }
+            let factor = match &self.factors {
+                // Larger blocks that skip the transform have none.
+                Some(factors) if kind != Kind::Skip || log2_size == 2 => factors.at(log2_size, component as usize, level.at),
+                _ => 16,
+            };
+            block.scale(level.at, level.value, factor, qp);
+        }
+        block.invert(kind);
+        let layout = self.planes.layout(component != 0);
+        let Some(start) = layout.at(x as i32, y as i32) else { return Err(ParseError::Budget) };
+        let plane = self.planes.plane_mut(component);
+        ensure(start < plane.len(), "a block outside of its picture")?;
+        let done = block.add(&mut plane[start..], layout.stride() as usize);
+        ensure(done, "a block outside of its picture")
+    }
+}

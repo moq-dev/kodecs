@@ -612,6 +612,131 @@ fn damaged_streams() {
 	}
 }
 
+/// The translated vectors, on each of this CPU's instruction sets.
+fn each_vectors(check: impl Fn()) {
+	check();
+	// Without AVX2 that was all.
+	if crate::simd::allow_avx2(true) {
+		assert!(!crate::simd::allow_avx2(false));
+		check();
+		crate::simd::allow_avx2(true);
+	}
+}
+
+/// The kernels agree with their scalar twins for each size and mode, of luma and chroma, with and without the strong filter,
+/// with each kind of residual and each QP, whichever neighbours there are.
+#[test]
+fn kernels_match_scalar() {
+	each_vectors(|| {
+		let mut random = Random(911);
+		for index in 0..4 * 35 * 256_u32 {
+			let (size, mode, flags) = (index % 4, index / 4 % 35, index / 140);
+			let mut data = vec![size as u8, mode as u8, flags as u8, random.below(52) as u8];
+			let available = match random.below(4) {
+				0 => random.next(),
+				1 => random.next() | random.next(),
+				_ => u64::MAX,
+			};
+			data.extend(&available.to_le_bytes()[..5]);
+			// Neighbours that are close to a line take the strong filter, and extreme ones reach every limit.
+			let base = random.below(200) as u8;
+			let spread = random.below(3);
+			data.extend((0..LINE).map(|_| match spread {
+				0 => base + random.below(5) as u8,
+				1 => [0, 255][random.below(2) as usize],
+				_ => random.next() as u8,
+			}));
+			let (count, inner, quiet) = (
+				[0, 1, 4, 40, 1100][random.below(5) as usize],
+				random.below(6),
+				random.below(16),
+			);
+			for _ in 0..count {
+				let level = if quiet == 0 {
+					[i16::MIN, i16::MAX][random.below(2) as usize]
+				} else {
+					random.next() as i16 >> quiet
+				};
+				data.extend([random.below(1 << inner) as u8, random.below(1 << inner) as u8]);
+				data.extend(level.to_le_bytes());
+			}
+			crate::fuzz::kernels(&data);
+		}
+	});
+}
+
+/// A block leaves nothing for those after it, whichever sizes and kinds they have.
+#[test]
+fn residuals_leave_nothing() {
+	let mut random = Random(150);
+	let mut reused = Residual::new();
+	for _ in 0..20_000 {
+		let log2_size = 2 + random.below(4);
+		let kind = match random.below(4) {
+			0 if log2_size == 2 => Kind::Sine,
+			1 => Kind::Skip,
+			2 => Kind::Bypass,
+			_ => Kind::Cosine,
+		};
+		let mut fresh = Residual::new();
+		reused.start(log2_size);
+		fresh.start(log2_size);
+		for _ in 0..random.below(8) {
+			// Some are outside of the block, which takes none of those.
+			let (at, value) = (random.below(1024) as u16, random.next() as i16);
+			reused.set(at, value);
+			fresh.set(at, value);
+		}
+		let mut samples = [[128; 1024]; 2];
+		for (residual, samples) in [&mut reused, &mut fresh].into_iter().zip(&mut samples) {
+			residual.invert(kind);
+			assert!(residual.add(samples, 1 << log2_size));
+		}
+		assert_eq!(samples[0], samples[1], "{kind:?} of 2^{log2_size}");
+	}
+}
+
+/// `QpC` is that of table 8-10, and the offsets can't leave it.
+#[test]
+fn chroma_qps() {
+	let table = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
+	for sum in -70..70 {
+		let expected = match sum {
+			..0 => 0,
+			0..30 => sum,
+			30..44 => table[sum as usize - 30],
+			44..58 => sum - 6,
+			_ => 51,
+		};
+		assert_eq!(i32::from(chroma_qp(sum)), expected);
+	}
+}
+
+/// The kernels refuse what no block has, and leave the samples alone.
+#[test]
+fn kernels_refuse() {
+	let line = [9; LINE];
+	let mut samples = [1; 64];
+	for (length, stride, log2_size, mode) in [
+		(63, 8, 3, 0),
+		(64, 7, 3, 0),
+		(64, usize::MAX, 3, 0),
+		(64, 8, 3, 35),
+		(64, 8, 1, 0),
+		(64, 8, 6, 0),
+	] {
+		let samples = &mut samples[..length];
+		assert!(!predict(samples, stride, &line, 0, log2_size, mode, true, false));
+	}
+	let mut residual = Residual::new();
+	residual.start(3);
+	residual.set(0, 100);
+	assert!(!residual.add(&mut samples[..63], 8));
+	assert!(!residual.add(&mut samples, 7));
+	assert!(!residual.add(&mut samples, usize::MAX));
+	assert_eq!(samples, [1; 64]);
+}
+
 /// The scope is progressive 8-bit 4:2:0 Main within its level.
 #[test]
 fn scope() {

@@ -1,12 +1,16 @@
-//! The software decoder: what the slice data of a picture says, before anything predicts or transforms.
+//! The software decoder: what the slice data of a picture says, and the samples of its intra units.
 
 pub mod cabac;
 pub mod contexts;
 pub mod ctu;
+pub mod intra;
+mod lanes;
 pub mod layout;
 pub mod params;
+pub mod reconstruct;
 mod residual;
 mod scans;
 pub mod scope;
 pub mod slice;
 mod syntax;
+pub mod transform;

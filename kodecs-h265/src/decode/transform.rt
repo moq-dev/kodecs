@@ -1,0 +1,337 @@
+//! The residual of a transform block (8.6.2): its scaled levels (8.6.3), and their inverse transforms (8.6.4).
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
+
+use crate::scaling::ScalingLists;
+
+use super::lanes::transposed;
+use super::scans;
+
+/// The left half of `transMatrix` (8.6.4.2). The right half mirrors it, with the signs of the odd rows changed. A smaller transform
+/// has every second, fourth or eighth of the rows.
+const COSINES: [[i32; 16]; 32] = [
+    [64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64],
+    [90, 90, 88, 85, 82, 78, 73, 67, 61, 54, 46, 38, 31, 22, 13, 4],
+    [90, 87, 80, 70, 57, 43, 25, 9, -9, -25, -43, -57, -70, -80, -87, -90],
+    [90, 82, 67, 46, 22, -4, -31, -54, -73, -85, -90, -88, -78, -61, -38, -13],
+    [89, 75, 50, 18, -18, -50, -75, -89, -89, -75, -50, -18, 18, 50, 75, 89],
+    [88, 67, 31, -13, -54, -82, -90, -78, -46, -4, 38, 73, 90, 85, 61, 22],
+    [87, 57, 9, -43, -80, -90, -70, -25, 25, 70, 90, 80, 43, -9, -57, -87],
+    [85, 46, -13, -67, -90, -73, -22, 38, 82, 88, 54, -4, -61, -90, -78, -31],
+    [83, 36, -36, -83, -83, -36, 36, 83, 83, 36, -36, -83, -83, -36, 36, 83],
+    [82, 22, -54, -90, -61, 13, 78, 85, 31, -46, -90, -67, 4, 73, 88, 38],
+    [80, 9, -70, -87, -25, 57, 90, 43, -43, -90, -57, 25, 87, 70, -9, -80],
+    [78, -4, -82, -73, 13, 85, 67, -22, -88, -61, 31, 90, 54, -38, -90, -46],
+    [75, -18, -89, -50, 50, 89, 18, -75, -75, 18, 89, 50, -50, -89, -18, 75],
+    [73, -31, -90, -22, 78, 67, -38, -90, -13, 82, 61, -46, -88, -4, 85, 54],
+    [70, -43, -87, 9, 90, 25, -80, -57, 57, 80, -25, -90, -9, 87, 43, -70],
+    [67, -54, -78, 38, 85, -22, -90, 4, 90, 13, -88, -31, 82, 46, -73, -61],
+    [64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64],
+    [61, -73, -46, 82, 31, -88, -13, 90, -4, -90, 22, 85, -38, -78, 54, 67],
+    [57, -80, -25, 90, -9, -87, 43, 70, -70, -43, 87, 9, -90, 25, 80, -57],
+    [54, -85, -4, 88, -46, -61, 82, 13, -90, 38, 67, -78, -22, 90, -31, -73],
+    [50, -89, 18, 75, -75, -18, 89, -50, -50, 89, -18, -75, 75, 18, -89, 50],
+    [46, -90, 38, 54, -90, 31, 61, -88, 22, 67, -85, 13, 73, -82, 4, 78],
+    [43, -90, 57, 25, -87, 70, 9, -80, 80, -9, -70, 87, -25, -57, 90, -43],
+    [38, -88, 73, -4, -67, 90, -46, -31, 85, -78, 13, 61, -90, 54, 22, -82],
+    [36, -83, 83, -36, -36, 83, -83, 36, 36, -83, 83, -36, -36, 83, -83, 36],
+    [31, -78, 90, -61, 4, 54, -88, 82, -38, -22, 73, -90, 67, -13, -46, 85],
+    [25, -70, 90, -80, 43, 9, -57, 87, -87, 57, -9, -43, 80, -90, 70, -25],
+    [22, -61, 85, -90, 73, -38, -4, 46, -78, 90, -82, 54, -13, -31, 67, -88],
+    [18, -50, 75, -89, 89, -75, 50, -18, -18, 50, -75, 89, -89, 75, -50, 18],
+    [13, -38, 61, -78, 88, -90, 85, -73, 54, -31, 4, 22, -46, 67, -82, 90],
+    [9, -25, 43, -57, 70, -80, 87, -90, 90, -87, 80, -70, 57, -43, 25, -9],
+    [4, -13, 22, -31, 38, -46, 54, -61, 67, -73, 78, -82, 85, -88, 90, -90],
+];
+
+/// The matrix of (8-314).
+const SINES: [[i32; 4]; 4] = [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]];
+
+/// `levelScale`.
+const LEVELS: [i64; 6] = [40, 45, 51, 57, 64, 72];
+
+/// `ScalingFactor` (7.4.5), or what stands for it.
+#[derive(Clone, Copy, Drop)]
+pub struct Factors {
+    lists: [[[u8; 64]; 6]; 4],
+    /// Those of the first coefficient, by size and matrix.
+    first: [[u8; 6]; 4],
+}
+
+impl Factors {
+    pub fn new(lists: ScalingLists) -> Factors {
+        let mut out = Factors { lists: [[[16; 64]; 6]; 4], first: [[16; 6]; 4] };
+        'matrices: for i in 0..6usize {
+            'small: for at in 0..16usize {
+                out.lists[0][i][at] = lists.scaling_list_4x4[i][at];
+            }
+            out.lists[1][i] = lists.scaling_list_8x8[i];
+            out.lists[2][i] = lists.scaling_list_16x16[i];
+            out.lists[3][i] = lists.scaling_list_32x32[i];
+            out.first[0][i] = lists.scaling_list_4x4[i][0];
+            out.first[1][i] = lists.scaling_list_8x8[i][0];
+            out.first[2][i] = lists.scaling_list_dc_coef_minus8_16x16[i].saturating_add(8).max(1).min(255) as u8;
+            out.first[3][i] = lists.scaling_list_dc_coef_minus8_32x32[i].saturating_add(8).max(1).min(255) as u8;
+        }
+        out
+    }
+
+    /// That of the coefficient at `y << 5 | x`. The matrix is the component, plus 3 for an inter unit.
+    #[inline]
+    pub fn at(&self, log2_size: u32, matrix: usize, at: u16) -> u8 {
+        let size = (log2_size.max(2).min(5) - 2) as usize;
+        let matrix = matrix.min(5);
+        if at == 0 {
+            return self.first[size][matrix];
+        }
+        let (x, y) = ((at & 31) as usize, (at >> 5 & 31) as usize);
+        let place = match size {
+            0 => scans::COEFFICIENT_AT[0][(y & 3) << 2 | x & 3],
+            1 => scans::BLOCK_AT[3][(y & 7) << 3 | x & 7],
+            2 => scans::BLOCK_AT[3][(y >> 1 & 7) << 3 | x >> 1 & 7],
+            _ => scans::BLOCK_AT[3][(y >> 2 & 7) << 3 | x >> 2 & 7],
+        };
+        self.lists[size][matrix][(place & 63) as usize]
+    }
+}
+
+/// `QpC` of 4:2:0 (table 8-10), of the sum of `QpY` and the offsets (8-287).
+pub fn chroma_qp(sum: i32) -> u8
+    ensures { result ≤ 51 }
+{
+    let index = sum.max(0).min(57) as u8;
+    match index {
+        0..=29 => index,
+        30 => 29,
+        31 => 30,
+        32 => 31,
+        33 => 32,
+        34 | 35 => 33,
+        36 | 37 => 34,
+        38 | 39 => 35,
+        40 | 41 => 36,
+        42 | 43 => 37,
+        _ => index - 6,
+    }
+}
+
+/// How a block's coefficients become its residual.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Cosine,
+    /// That of 4x4 luma of an intra unit.
+    Sine,
+    /// `transform_skip_flag`.
+    Skip,
+    /// `cu_transquant_bypass_flag`.
+    Bypass,
+}
+
+/// A transform block. One is made for a picture and then holds each block in turn.
+#[derive(Drop)]
+pub struct Block {
+    /// The coefficients, and then the residual. The rest is 0.
+    rows: [[i16; 32]; 32],
+    log2_size: u32,
+    /// Where the coefficients end.
+    across: usize,
+    down: usize,
+    ghost sized: { (2 ≤ log2_size) × (log2_size ≤ 5) },
+}
+
+impl Block {
+    pub fn new() -> Block {
+        Block { rows: [[0; 32]; 32], log2_size: 2, across: 0, down: 0 }
+    }
+
+    /// Starts a block of `2^log2_size` samples, from 4 to 32, without coefficients.
+    pub fn start(&mut self, log2_size: u32) {
+        'rows: for y in 0..1usize << self.log2_size {
+            self.rows[y] = [0; 32];
+        }
+        self.log2_size = log2_size.max(2).min(5);
+        self.across = 0;
+        self.down = 0;
+    }
+
+    /// Sets the coefficient at `y << 5 | x`, or the residual of a bypassed unit.
+    #[inline]
+    pub fn set(&mut self, at: u16, value: i16) {
+        let (x, y) = ((at & 31) as usize, (at >> 5 & 31) as usize);
+        // The parser gives none outside of its block.
+        if x >> self.log2_size != 0 || y >> self.log2_size != 0 {
+            return;
+        }
+        self.rows[y][x] = value;
+        self.across = self.across.max(x + 1);
+        self.down = self.down.max(y + 1);
+    }
+
+    /// Scales a level (8-309) and sets its coefficient. `qp` is `qP`, and `factor` is 16 without scaling lists.
+    #[inline]
+    pub fn scale(&mut self, at: u16, level: i16, factor: u8, qp: u8) {
+        let qp = qp.min(51);
+        let scale = LEVELS[(qp % 6) as usize] << (qp / 6) as u32;
+        let shift = self.log2_size + 3;
+        let scaled = (level as i64).wrapping_mul(factor as i64).wrapping_mul(scale).wrapping_add(1i64 << (shift - 1)) >> shift;
+        self.set(at, scaled.max(-32768).min(32767) as i16);
+    }
+
+    /// Makes the residual of the coefficients.
+    pub fn invert(&mut self, kind: Kind) {
+        match kind {
+            Kind::Bypass => {}
+            Kind::Skip => self.skip(),
+            Kind::Sine => self.transform::<4, 4>(true),
+            Kind::Cosine => match self.log2_size {
+                2 => self.transform::<4, 4>(false),
+                3 => self.transform::<8, 8>(false),
+                4 => self.transform::<16, 8>(false),
+                _ => self.transform::<32, 8>(false),
+            },
+        }
+    }
+
+    /// (8-298) with a `tsShift` of 7, and `bdShift`.
+    fn skip(&mut self) {
+        'rows: for y in 0..self.down.min(32) {
+            let row = Simd::<i16, 32>::from_array(self.rows[y]).cast::<i32>();
+            self.rows[y] = ((row + Simd::splat(16)) >> Simd::splat(5)).cast::<i16>().to_array();
+        }
+    }
+
+    #[inline(always)]
+    fn transform<const N: usize, const L: usize>(&mut self, sine: bool)
+    where
+        LaneCount<N>: SupportedLaneCount,
+        LaneCount<L>: SupportedLaneCount,
+        requires { ((N ≡ 4) × (L ≡ 4)) ⊎ (((N ≡ 8) × (L ≡ 8)) ⊎ (((N ≡ 16) × (L ≡ 8)) ⊎ ((N ≡ 32) × (L ≡ 8)))) }
+    {
+        let mut rows = [[0i16; N]; N];
+        'load: for y in 0..N {
+            rows[y] = copy_chunk_at::<i16, N>(&self.rows[y], 0);
+        }
+        let columns = pass::<N, L>(&rows, self.across, self.down, sine, 7);
+        // The second transform is of the rows, of which a column was 0 if it had no coefficient.
+        let turned = pass::<N, L>(&transposed(&columns), N, self.across, sine, 12);
+        let rows = transposed(&turned);
+        'store: for y in 0..N {
+            *chunk_at_mut::<i16, N>(&mut self.rows[y], 0) = rows[y];
+        }
+    }
+
+    /// Adds the residual to the prediction, which the first row of `samples` starts (8.6.7). It is `false` if they don't have the block,
+    /// and then changes nothing.
+    pub fn add(&self, samples: &mut [u8], stride: usize) -> bool
+        ensures { result ≡ false → samples.new ≡ samples.old }
+    {
+        match self.log2_size {
+            2 => self.add_rows::<4>(samples, stride),
+            3 => self.add_rows::<8>(samples, stride),
+            4 => self.add_rows::<16>(samples, stride),
+            _ => self.add_rows::<32>(samples, stride),
+        }
+    }
+
+    #[inline(always)]
+    fn add_rows<const N: usize>(&self, samples: &mut [u8], stride: usize) -> bool
+    where
+        LaneCount<N>: SupportedLaneCount,
+        requires { (4 ≤ N) × (N ≤ 32) }
+        ensures { result ≡ false → samples.new ≡ samples.old }
+    {
+        if stride < N || stride > 65535 || samples.len() < (N - 1) * stride + N {
+            return false;
+        }
+        'rows: for y in 0..N {
+            let residual = Simd::<i16, N>::from_array(copy_chunk_at(&self.rows[y], 0));
+            let predicted = Simd::<u8, N>::from_array(copy_chunk_at(samples, y * stride)).cast::<i16>();
+            let sum = predicted.saturating_add(residual).simd_max(Simd::splat(0)).simd_min(Simd::splat(255));
+            *chunk_at_mut::<u8, N>(samples, y * stride) = sum.cast::<u8>().to_array();
+        }
+        true
+    }
+}
+
+/// Transforms each column (8.6.4.2), rounds, and shifts to 16 bits. The coefficients are in the first `across` columns and `down` rows.
+#[inline(always)]
+fn pass<const N: usize, const L: usize>(from: &[[i16; N]; N], across: usize, down: usize, sine: bool, shift: i32) -> [[i16; N]; N]
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { ((N ≡ 4) × (L ≡ 4)) ⊎ (((N ≡ 8) × (L ≡ 8)) ⊎ (((N ≡ 16) × (L ≡ 8)) ⊎ ((N ≡ 32) × (L ≡ 8)))) }
+    requires { (pos 1 ≤ℤ shift) × (shift ≤ℤ pos 12) }
+{
+    let mut out = [[0i16; N]; N];
+    let round = Simd::<i32, L>::splat(1i32 << (shift - 1));
+    let shift = Simd::<i32, L>::splat(shift);
+    'groups: for group in 0..N / L {
+        let at = group * L;
+        if at >= across {
+            break;
+        }
+        let mut rows = [Simd::<i32, L>::splat(0); N];
+        'load: for y in 0..down.min(N) {
+            rows[y] = Simd::from_array(copy_chunk_at::<i16, L>(&from[y], at)).cast();
+        }
+        let sums = if sine { sines(&rows) } else { cosines(&rows, down) };
+        'store: for y in 0..N {
+            // No sum leaves 32 bits: it has at most 32 products of 16 and 7 bits.
+            let value = (sums[y] + round) >> shift;
+            let value = value.simd_max(Simd::splat(-32768)).simd_min(Simd::splat(32767));
+            *chunk_at_mut::<i16, L>(&mut out[y], at) = value.cast::<i16>().to_array();
+        }
+    }
+    out
+}
+
+/// The inverse DST-VII of 4 rows.
+#[inline(always)]
+fn sines<const N: usize, const L: usize>(rows: &[Simd<i32, L>; N]) -> [Simd<i32, L>; N]
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { 4 ≤ N }
+{
+    let mut out = [Simd::<i32, L>::splat(0); N];
+    'columns: for x in 0..4usize {
+        out[x] = rows[0] * Simd::splat(SINES[0][x])
+            + rows[1] * Simd::splat(SINES[1][x])
+            + rows[2] * Simd::splat(SINES[2][x])
+            + rows[3] * Simd::splat(SINES[3][x]);
+    }
+    out
+}
+
+/// The inverse DCT of `N` rows, of which only the first `down` aren't 0. The even rows of a transform are one of half the size, which the
+/// odd ones add to on the left and subtract from on the right.
+#[inline(always)]
+fn cosines<const N: usize, const L: usize>(rows: &[Simd<i32, L>; N], down: usize) -> [Simd<i32, L>; N]
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+{
+    let mut out = [Simd::<i32, L>::splat(0); N];
+    let (first, middle) = (rows[0] * Simd::splat(64), rows[N / 2] * Simd::splat(64));
+    out[0] = first + middle;
+    out[1] = first - middle;
+    'halves: for log2_half in 1..5u32 {
+        let half = 1usize << log2_half;
+        if half >= N {
+            break;
+        }
+        let even = out;
+        'columns: for x in 0..half {
+            let mut odd = Simd::<i32, L>::splat(0);
+            'rows: for i in 0..half {
+                let y = (2 * i + 1) * (N / 2 >> log2_half);
+                if y >= down || y >= N {
+                    break;
+                }
+                odd = odd + rows[y] * Simd::splat(COSINES[(2 * i + 1) * (16 >> log2_half) & 31][x & 15]);
+            }
+            out[x] = even[x] + odd;
+            out[2 * half - 1 - x] = even[x] - odd;
+        }
+    }
+    out
+}

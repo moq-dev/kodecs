@@ -55,7 +55,6 @@ with `Error::Unsupported`); software HEVC encoding.
 
 ## Required
 
-- [transforms-and-intra](/quest/m2/h265-software-decoder/transforms-and-intra.md) - supplies HEVC inverse transforms and 35-mode intra prediction
 - [inter-mc-and-mvp](/quest/m2/h265-software-decoder/inter-mc-and-mvp.md) - supplies HEVC inter MC, AMVP/merge, and DPB integration
 
 ## Related

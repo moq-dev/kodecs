@@ -24,8 +24,11 @@ code while preserving `UnwindSafe` and `RefUnwindSafe` for the handle container.
   extension syntax.
 - The opt-in `decode` feature builds internal plumbing for a software decoder in
   progress: a proven CABAC engine that reads the slice data of progressive 8-bit
-  4:2:0 Main pictures into coding tree units. It reconstructs no samples, and its
-  module is hidden from the docs because it is not yet a stable public API.
+  4:2:0 Main pictures into coding tree units, and proven SIMD kernels for intra
+  prediction and residuals that reconstruct pictures with only intra units, before
+  the loop filters. The proofs cover termination, panics, bounds and allocation.
+  That the samples are right is tested, against scalar twins and FFmpeg. Its module
+  is hidden from the docs because it is not yet a stable public API.
 - `PocTracker` derives each picture's order count and output flags, and changes
   only when you `commit` the update of a picture you kept. `au_boundary` says
   whether a NAL unit can open a picture and whether it is a slice. A new access

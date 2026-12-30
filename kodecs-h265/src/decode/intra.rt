@@ -1,0 +1,259 @@
+//! Intra prediction of a transform block (8.4.4.2).
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
+
+use super::lanes::transposed;
+
+/// The neighbours of a block of `n` samples in one line: the `2 * n` to its left from the bottom, the corner, and the `2 * n` above from
+/// the left. What follows is room for vectors.
+pub type Line = [u8; 136];
+
+/// `intraPredAngle` (table 8-5) of the modes from 2 on.
+const ANGLES: [i8; 33] = [
+    32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+];
+
+/// `invAngle` (table 8-6) of the modes from 11 to 25, without its sign.
+const INVERSES: [u16; 15] = [4096, 1638, 910, 630, 482, 390, 315, 256, 315, 390, 482, 630, 910, 1638, 4096];
+
+/// What `available` says of a block of `n` samples whose neighbours are all there.
+#[inline]
+pub(crate) fn all(n: usize) -> u64
+    requires { n ≤ 32 }
+{
+    (1u64 << (n + 1) as u32) - 1
+}
+
+/// Predicts a block of `2^log2_size` samples, from 4 to 32, which the first row of `samples` starts. Bit `i` of `available` is that of the
+/// next 4 neighbours in the `Line`, or of the corner alone. The others can be anything. It is `false` for what no block has, and then
+/// changes nothing.
+pub fn predict(samples: &mut [u8], stride: usize, line: &[u8], available: u64, log2_size: u32, mode: u8, luma: bool, strong: bool) -> bool
+    ensures { result ≡ false → samples.new ≡ samples.old }
+{
+    if line.len() != 136 {
+        return false;
+    }
+    let line = &copy_chunk_at::<u8, 136>(line, 0);
+    match log2_size {
+        2 => block::<4>(samples, stride, line, available, mode, luma, strong),
+        3 => block::<8>(samples, stride, line, available, mode, luma, strong),
+        4 => block::<16>(samples, stride, line, available, mode, luma, strong),
+        5 => block::<32>(samples, stride, line, available, mode, luma, strong),
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn block<const N: usize>(samples: &mut [u8], stride: usize, line: &Line, available: u64, mode: u8, luma: bool, strong: bool) -> bool
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+    ensures { result ≡ false → samples.new ≡ samples.old }
+{
+    if mode > 34 || stride < N || stride > 65535 || samples.len() < (N - 1) * stride + N {
+        return false;
+    }
+    let mut line = substituted(line, available, N);
+    if luma && smooths(N, mode) {
+        line = smoothed(&line, N, strong);
+    }
+    let rows = match mode {
+        0 => planar::<N>(&line),
+        1 => mean::<N>(&line, luma),
+        _ => angular::<N>(&line, mode, luma),
+    };
+    'rows: for y in 0..N {
+        *chunk_at_mut::<u8, N>(samples, y * stride) = rows[y];
+    }
+    true
+}
+
+/// Gives each neighbour that isn't available the sample before it in the line, and those before the first that one (8.4.4.2.2).
+fn substituted(line: &Line, available: u64, n: usize) -> Line
+    requires { (4 ≤ n) × (n ≤ 32) }
+{
+    let available = available & all(n);
+    if available == all(n) {
+        return *line;
+    }
+    if available == 0 {
+        return [128; 136];
+    }
+    let corner = n / 2;
+    let first = available.trailing_zeros() as usize & 63;
+    let mut last = line[if first <= corner { 4 * first } else { 4 * first - 3 }.min(128)];
+    let mut out = *line;
+    'units: for unit in 0..n + 1 {
+        let at = if unit <= corner { 4 * unit } else { 4 * unit - 3 };
+        if available >> unit as u32 & 1 != 0 {
+            last = line[if unit == corner { at } else { at + 3 }];
+        } else if unit == corner {
+            out[at] = last;
+        } else {
+            *chunk_at_mut::<u8, 4>(&mut out, at) = [last; 4];
+        }
+    }
+    out
+}
+
+/// `filterFlag` (8.4.4.2.3).
+fn smooths(n: usize, mode: u8) -> bool {
+    let distance = mode.abs_diff(26).min(mode.abs_diff(10));
+    match n {
+        8 => mode != 1 && distance > 7,
+        16 => mode != 1 && distance > 1,
+        32 => mode != 1 && distance > 0,
+        _ => false,
+    }
+}
+
+/// The filtered neighbours (8.4.4.2.3).
+fn smoothed(line: &Line, n: usize, strong: bool) -> Line
+    requires { (4 ≤ n) × (n ≤ 32) }
+{
+    if strong && n == 32 && flat(line, 0, 32) && flat(line, 128, 96) {
+        return ramps(line);
+    }
+    let mut out = *line;
+    let two = u16x16::splat(2);
+    'vectors: for i in 0..n / 4 {
+        let at = 16 * i;
+        let a = u8x16::from_array(copy_chunk_at(line, at)).cast::<u16>();
+        let b = u8x16::from_array(copy_chunk_at(line, at + 1)).cast::<u16>();
+        let c = u8x16::from_array(copy_chunk_at(line, at + 2)).cast::<u16>();
+        *chunk_at_mut::<u8, 16>(&mut out, at + 1) = ((a + b + b + c + two) >> two).cast::<u8>().to_array();
+    }
+    out[4 * n] = line[4 * n];
+    out
+}
+
+/// Whether the middle of a side of 64 neighbours is close to a line between its ends (8-41, 8-42).
+fn flat(line: &Line, end: usize, middle: usize) -> bool
+    requires { (end ≤ 128) × (middle ≤ 128) }
+{
+    let ends = line[64] as i32 + line[end] as i32;
+    (ends - 2 * line[middle] as i32).abs() < 8
+}
+
+/// The strong filter: a line from the corner to each end.
+fn ramps(line: &Line) -> Line {
+    let mut out = *line;
+    let (corner, left, above) = (u16x16::splat(line[64] as u16), u16x16::splat(line[0] as u16), u16x16::splat(line[128] as u16));
+    let steps = u16x16::from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let (full, round, shift) = (u16x16::splat(64), u16x16::splat(32), u16x16::splat(6));
+    'vectors: for i in 0..4usize {
+        let near = steps + u16x16::splat(16 * i as u16);
+        let far = full - near;
+        *chunk_at_mut::<u8, 16>(&mut out, 16 * i) = ((near * corner + far * left + round) >> shift).cast::<u8>().to_array();
+        *chunk_at_mut::<u8, 16>(&mut out, 64 + 16 * i) = ((far * corner + near * above + round) >> shift).cast::<u8>().to_array();
+    }
+    out
+}
+
+/// The neighbours with the left ones and those above exchanged.
+fn mirrored(line: &Line, n: usize) -> Line
+    requires { (4 ≤ n) × (n ≤ 32) }
+{
+    let mut out = [0u8; 136];
+    'vectors: for i in 0..n / 4 {
+        let part = u8x16::from_array(copy_chunk_at(line, 16 * i)).reverse();
+        *chunk_at_mut::<u8, 16>(&mut out, 4 * n - 16 * i - 15) = part.to_array();
+    }
+    out[0] = line[4 * n];
+    out
+}
+
+/// `INTRA_PLANAR` (8.4.4.2.4).
+#[inline(always)]
+fn planar<const N: usize>(line: &Line) -> [[u8; N]; N]
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+{
+    let numbers: [u16; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    ];
+    let right = Simd::<u16, N>::from_array(copy_chunk_at(&numbers, 0));
+    let left = Simd::<u16, N>::splat(N as u16) - right;
+    let above = Simd::<u8, N>::from_array(copy_chunk_at(line, 2 * N + 1)).cast::<u16>();
+    // What doesn't depend on the row.
+    let fixed = right * Simd::splat(line[3 * N + 1] as u16) + Simd::splat(N as u16);
+    let below = line[N - 1] as u16;
+    let shift = Simd::<u16, N>::splat(match N { 4 => 3, 8 => 4, 16 => 5, _ => 6 });
+    let mut out = [[0u8; N]; N];
+    'rows: for y in 0..N {
+        let row = fixed
+            + left * Simd::splat(line[2 * N - 1 - y] as u16)
+            + above * Simd::splat((N - 1 - y) as u16)
+            + Simd::splat((y as u16 + 1) * below);
+        out[y] = (row >> shift).cast::<u8>().to_array();
+    }
+    out
+}
+
+/// `INTRA_DC` (8.4.4.2.5).
+#[inline(always)]
+fn mean<const N: usize>(line: &Line, luma: bool) -> [[u8; N]; N]
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+{
+    let left = Simd::<u8, N>::from_array(copy_chunk_at(line, N)).cast::<u16>();
+    let above = Simd::<u8, N>::from_array(copy_chunk_at(line, 2 * N + 1)).cast::<u16>();
+    let sum = left.reduce_sum() as u32 + above.reduce_sum() as u32;
+    let mean = ((sum + N as u32) / (2 * N as u32)) as u16 & 255;
+    let mut out = [[mean as u8; N]; N];
+    if luma && N < 32 {
+        let (weighted, two) = (Simd::<u16, N>::splat(3 * mean + 2), Simd::<u16, N>::splat(2));
+        out[0] = ((above + weighted) >> two).cast::<u8>().to_array();
+        'left: for y in 1..N {
+            out[y][0] = ((line[2 * N - 1 - y] as u16 + 3 * mean + 2) >> 2) as u8;
+        }
+        out[0][0] = ((line[2 * N - 1] as u16 + 2 * mean + line[2 * N + 1] as u16 + 2) >> 2) as u8;
+    }
+    out
+}
+
+/// The modes from 2 on (8.4.4.2.6). The horizontal ones, up to 17, are vertical ones with the axes exchanged.
+#[inline(always)]
+fn angular<const N: usize>(line: &Line, mode: u8, luma: bool) -> [[u8; N]; N]
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+    requires { (2 ≤ mode) × (mode ≤ 34) }
+{
+    let vertical = mode >= 18;
+    let line = if vertical { *line } else { mirrored(line, N) };
+    let corner = 2 * N;
+    let angle = ANGLES[(mode - 2) as usize] as i32;
+    // `ref`, from -32 on.
+    let mut reference = [0u8; 136];
+    *chunk_at_mut::<u8, 64>(&mut reference, 32) = copy_chunk_at(&line, corner);
+    reference[96] = line[corner + 64];
+    if mode >= 11 && mode <= 25 {
+        let inverse = INVERSES[(mode - 11) as usize] as usize;
+        'extend: for i in 1..N + 1 {
+            reference[32 - i] = line[corner - ((i * inverse + 128) >> 8).min(corner)];
+        }
+    }
+    let mut out = [[0u8; N]; N];
+    let mut position = 0i32;
+    'rows: for y in 0..N {
+        position = position.wrapping_add(angle);
+        // It is from 1 to 65.
+        let at = (position >> 5).wrapping_add(33).max(0).min(96) as usize;
+        let part = (position & 31) as u16;
+        let first = Simd::<u8, N>::from_array(copy_chunk_at(&reference, at)).cast::<u16>();
+        let second = Simd::<u8, N>::from_array(copy_chunk_at(&reference, at + 1)).cast::<u16>();
+        let sum = first * Simd::splat(32 - part) + second * Simd::splat(part) + Simd::splat(16);
+        out[y] = (sum >> Simd::splat(5)).cast::<u8>().to_array();
+    }
+    if angle == 0 && luma && N < 32 {
+        'edge: for y in 0..N {
+            let slope = line[corner - 1 - y] as i32 - line[corner] as i32;
+            out[y][0] = (line[corner + 1] as i32 + (slope >> 1)).max(0).min(255) as u8;
+        }
+    }
+    if vertical { out } else { transposed(&out) }
+}

@@ -6,12 +6,17 @@ headers and checks what the parses must agree on. Its body is
 
 `h265_decode` reads the slice data of each picture into coding tree units, and
 checks that each unit covers its block and that its levels fit their transform
-blocks. Its body is `kodecs_h265::fuzz::decode`, and the crate's tests run it
+blocks, and that nothing but inter prediction stops their reconstruction. Its body is `kodecs_h265::fuzz::decode`, and the crate's tests run it
 over `tests/data` too, damaged and whole.
+
+`h265_kernels` predicts an intra block and adds a residual to it, and compares both
+with their scalar twins. Its body is `kodecs_h265::fuzz::kernels`, and the crate's
+tests run it over every mode and size.
 
 ```bash
 just fuzz h265 -- -max_total_time=300
 just fuzz h265_decode -- -max_total_time=300
+just fuzz h265_kernels -- -max_total_time=300
 ```
 
 `tests/data` seeds the corpus with libx265 streams and a camera's; libFuzzer

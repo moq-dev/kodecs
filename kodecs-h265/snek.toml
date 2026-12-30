@@ -79,7 +79,22 @@ exports = [
   "kodecs_h265::decode::ctu::impl-Ctu::level",
   "kodecs_h265::decode::ctu::impl-Ctu::samples",
   "kodecs_h265::decode::scope::check_scope",
+  "kodecs_h265::decode::intra::predict",
+  "kodecs_h265::decode::transform::chroma_qp",
+  "kodecs_h265::decode::transform::impl-Factors::new",
+  "kodecs_h265::decode::transform::impl-Factors::at",
+  "kodecs_h265::decode::transform::impl-Block::new",
+  "kodecs_h265::decode::transform::impl-Block::start",
+  "kodecs_h265::decode::transform::impl-Block::set",
+  "kodecs_h265::decode::transform::impl-Block::scale",
+  "kodecs_h265::decode::transform::impl-Block::invert",
+  "kodecs_h265::decode::transform::impl-Block::add",
+  "kodecs_h265::decode::reconstruct::start_reconstruction",
+  "kodecs_h265::decode::reconstruct::impl-Reconstruction::unit",
+  "kodecs_h265::decode::reconstruct::impl-Reconstruction::stride",
+  "kodecs_h265::decode::reconstruct::impl-Reconstruction::samples",
   "kodecs_h265::cases::decode_cases",
+  "kodecs_h265::cases::kernel_cases",
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.
@@ -88,4 +103,5 @@ interpreted = [
   "kodecs_h265::cases::write_cases",
   "kodecs_h265::cases::dpb_cases",
   "kodecs_h265::cases::decode_cases",
+  "kodecs_h265::cases::kernel_cases",
 ]

@@ -1,0 +1,23 @@
+//! Square blocks of lanes.
+
+use std::simd::{LaneCount, Lanes, SimdElement, SupportedLaneCount, prelude::*};
+
+/// The block with its rows as its columns. Each round interleaves the rows of its halves, which moves the bits of a place by one.
+#[inline(always)]
+pub(crate) fn transposed<T: SimdElement + Lanes<N> + Copy + Drop, const N: usize>(rows: &[[T; N]; N]) -> [[T; N]; N]
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+{
+    let mut out = *rows;
+    let rounds = match N { 4 => 2, 8 => 3, 16 => 4, _ => 5u32 };
+    'rounds: for _i in 0..rounds {
+        let from = out;
+        'pairs: for i in 0..N / 2 {
+            let (low, high) = Simd::from_array(from[i]).interleave(Simd::from_array(from[N / 2 + i]));
+            out[2 * i] = low.to_array();
+            out[2 * i + 1] = high.to_array();
+        }
+    }
+    out
+}

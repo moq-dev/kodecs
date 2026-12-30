@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::{decode_cases, write_cases};
+use crate::api::{decode_cases, kernel_cases, write_cases};
 use std::{
 	hash::{Hash, Hasher},
 	sync::Arc,
@@ -11,11 +11,12 @@ fn translation_matches_the_interpreter() {
 	let mut compared = 0;
 	let mut writer_compared = 0;
 	let mut decode_compared = 0;
+	let mut kernel_compared = 0;
 	for (index, line) in include_str!("../mir/cases.txt").lines().enumerate() {
 		let fields: Vec<_> = line.split(' ').collect();
 		let (program, hex, expected) = match fields.as_slice() {
 			[
-				program @ ("stream_cases" | "write_cases" | "decode_cases"),
+				program @ ("stream_cases" | "write_cases" | "decode_cases" | "kernel_cases"),
 				hex,
 				expected,
 			]
@@ -32,17 +33,20 @@ fn translation_matches_the_interpreter() {
 			"stream_cases" => stream_cases(&input),
 			"write_cases" => write_cases(&input),
 			"decode_cases" => decode_cases(&input),
+			"kernel_cases" => kernel_cases(&input),
 			_ => unreachable!(),
 		};
 		assert_eq!(actual, expected.parse::<u64>().unwrap(), "line {}", index + 1);
 		match program {
 			"stream_cases" => compared += 1,
 			"write_cases" => writer_compared += 1,
+			"kernel_cases" => kernel_compared += 1,
 			_ => decode_compared += 1,
 		}
 	}
 	assert_eq!(compared, 181);
 	assert_eq!(decode_compared, 3);
+	assert_eq!(kernel_compared, 32);
 	assert!(writer_compared > 0);
 }
 
@@ -69,7 +73,7 @@ fn translation_matches_dpb_cases() {
 		let (hex, expected) = match fields.as_slice() {
 			["dpb_cases", hex, expected] | ["dpb_cases", hex, expected, "miri"] => (*hex, *expected),
 			["stream_cases", ..] => continue,
-			["write_cases" | "decode_cases", ..] => continue,
+			["write_cases" | "decode_cases" | "kernel_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
 		};
 		let input: Vec<_> = (0..hex.len())
@@ -170,7 +174,7 @@ fn rust_parser_replays_all_recorded_streams() {
 		let fields: Vec<_> = line.split(' ').collect();
 		let hex = match fields.as_slice() {
 			["stream_cases", hex, ..] => *hex,
-			["write_cases" | "dpb_cases" | "decode_cases", ..] => continue,
+			["write_cases" | "dpb_cases" | "decode_cases" | "kernel_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
 		};
 		let input: Vec<_> = (0..hex.len())

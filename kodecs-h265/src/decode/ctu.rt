@@ -188,6 +188,11 @@ impl<T: Copy + Drop> List<T> {
 pub struct Ctu {
     pub(crate) column: u32,
     pub(crate) row: u32,
+    /// `SliceAddrRs`, and the number of its tile in the picture.
+    pub(crate) slice: u32,
+    pub(crate) tile: u16,
+    /// What the parameter set and the slice add to `QpY` for Cb and Cr.
+    pub(crate) qp_offsets: [i8; 2],
     pub(crate) sao: Sao,
     coding_units: List<CodingUnit>,
     prediction_units: List<PredictionUnit>,
@@ -217,6 +222,9 @@ impl Ctu {
         Ok(Ctu {
             column: 0,
             row: 0,
+            slice: 0,
+            tile: 0,
+            qp_offsets: [0; 2],
             sao: Sao::NONE,
             coding_units: List::new(MAX_CODING_UNITS, coding_unit)?,
             prediction_units: List::new(MAX_PREDICTION_UNITS, prediction_unit)?,
@@ -258,6 +266,9 @@ impl Ctu {
     pub(crate) fn record<H: Hasher>(&self, hash: &mut H) {
         self.column.hash(hash);
         self.row.hash(hash);
+        self.slice.hash(hash);
+        self.tile.hash(hash);
+        self.qp_offsets.hash(hash);
         self.sao.hash(hash);
         self.coding_units().hash(hash);
         self.prediction_units().hash(hash);

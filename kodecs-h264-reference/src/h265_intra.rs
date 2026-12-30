@@ -1,26 +1,29 @@
 //! kodecs-h265's coding tree units against FFmpeg's samples.
 //!
-//! kodecs-h265 parses slice data but doesn't reconstruct pictures yet, and FFmpeg doesn't export
-//! what it parses, so the two meet at the samples of intra coding units: this predicts each of their
-//! blocks from FFmpeg's own samples around it (8.4.4.2), adds the residual of the levels
-//! kodecs-h265 read (8.6), and compares the result with FFmpeg's block. A wrong mode, split,
-//! level, QP, transform skip, bypass or PCM sample shows in the block that has it, and nowhere
-//! else. FFmpeg leaves out the in-loop filters, whose output intra prediction never reads.
+//! kodecs-h265 doesn't predict from other pictures yet, and FFmpeg doesn't export what it parses, so
+//! the two meet at the samples of intra coding units, twice:
+//!
+//! - Each of their blocks is predicted from FFmpeg's own samples around it (8.4.4.2) with the residual
+//!   of the levels kodecs-h265 read (8.6), and compared with FFmpeg's block. A wrong mode, split, level,
+//!   QP, transform skip, bypass or PCM sample shows in the block that has it, and nowhere else. The
+//!   kernels are kodecs-h265's, and which neighbours are available is worked out here.
+//! - A picture with only intra units is also decoded by kodecs-h265 alone, and compared whole.
+//!
+//! FFmpeg leaves out the in-loop filters, whose output intra prediction never reads.
 //!
 //! It says nothing of what inter coding units predict from, of their residual, or of sample
 //! adaptive offsets, where a wrong value only shows if it desynchronizes the arithmetic decoder and
 //! fails the slice. kodecs-h265's own tests write those with an encoder and read them back.
-//!
-//! The reconstruction is written from the specification for clarity, with the names it uses.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kodecs_h264_harness::{Decoder as _, Picture as Frame};
 use kodecs_h265::decode::{
-	CodingTreeUnit, CodingUnit, Coefficient, Mode, Partition, Picture, SliceData, TransformUnit,
+	CodingTreeUnit, CodingUnit, Coefficient, Factors, Kind, LINE, Mode, Partition, Picture, Reconstruction, Residual,
+	SliceData, TransformUnit, chroma_qp, predict,
 };
-use kodecs_h265::{Parser, Pps, ScalingLists, Sps, Unit, Units};
+use kodecs_h265::{Parser, Pps, Sps, Unit, Units};
 
 use crate::ffmpeg::Ffmpeg;
 
@@ -34,6 +37,14 @@ pub struct Compared {
 	pub pictures: usize,
 	/// Pictures FFmpeg output, whose intra blocks were compared.
 	pub compared: usize,
+	/// Those of them with only intra units, which were also decoded and compared whole.
+	pub whole: usize,
+	/// Of the blocks and units below, those in whole pictures that skip the transform, are PCM, or are scaled by lists.
+	pub whole_skipped: usize,
+	/// See [`Self::whole_skipped`].
+	pub whole_pcm: usize,
+	/// See [`Self::whole_skipped`].
+	pub whole_scaled: usize,
 	/// Intra transform blocks predicted, of any component.
 	pub blocks: usize,
 	/// Those with a residual.
@@ -54,6 +65,10 @@ impl std::ops::AddAssign for Compared {
 	fn add_assign(&mut self, other: Self) {
 		self.pictures += other.pictures;
 		self.compared += other.compared;
+		self.whole += other.whole;
+		self.whole_skipped += other.whole_skipped;
+		self.whole_pcm += other.whole_pcm;
+		self.whole_scaled += other.whole_scaled;
 		self.blocks += other.blocks;
 		self.residuals += other.residuals;
 		self.skipped += other.skipped;
@@ -169,6 +184,8 @@ struct Parsed {
 	sps: Arc<Sps>,
 	pps: Arc<Pps>,
 	trees: Vec<Tree>,
+	/// Its samples, unless it has inter units.
+	samples: Option<Reconstruction>,
 }
 
 /// Parses an access unit, which holds at most one picture.
@@ -187,7 +204,16 @@ fn parse(parser: &mut Parser, access_unit: &[u8]) -> Result<Option<Parsed>, Stri
 		if header.first_slice_segment_in_pic_flag {
 			let picture = Picture::new(&sps, &pps).map_err(|err| err.to_string())?;
 			let trees = Vec::new();
-			current = Some((picture, Parsed { sps, pps, trees }));
+			let samples = Some(Reconstruction::new(&sps, &pps).map_err(|err| err.to_string())?);
+			current = Some((
+				picture,
+				Parsed {
+					sps,
+					pps,
+					trees,
+					samples,
+				},
+			));
 		}
 		let (picture, parsed) = current.as_mut().ok_or("a picture without its first slice segment")?;
 		if !header.dependent_slice_segment_flag {
@@ -201,6 +227,17 @@ fn parse(parser: &mut Parser, access_unit: &[u8]) -> Result<Option<Parsed>, Stri
 			.read(&mut unit)
 			.map_err(|err| format!("unit {} of the picture: {err}", parsed.trees.len()))?
 		{
+			if unit
+				.coding_units()
+				.any(|it| matches!(it.mode, Mode::Inter | Mode::Skip))
+			{
+				parsed.samples = None;
+			}
+			if let Some(samples) = &mut parsed.samples {
+				samples
+					.unit(&unit)
+					.map_err(|err| format!("samples of unit {} of the picture: {err}", parsed.trees.len()))?;
+			}
 			parsed.trees.push(Tree {
 				x: unit.column() as usize * size,
 				y: unit.row() as usize * size,
@@ -233,9 +270,10 @@ struct Block {
 	intra: bool,
 }
 
-struct Reconstruction<'a> {
+struct Blocks<'a> {
 	frame: &'a Frame<'a>,
-	lists: Option<ScalingLists>,
+	factors: Option<Factors>,
+	residual: Residual,
 	constrained: bool,
 	strong: bool,
 	stride: usize,
@@ -244,6 +282,7 @@ struct Reconstruction<'a> {
 
 impl Parsed {
 	fn compare(&self, frame: &Frame<'_>, compared: &mut Compared) -> Result<(), String> {
+		let before = *compared;
 		let (sps, pps) = (&*self.sps, &*self.pps);
 		let (width, height) = (
 			usize::from(sps.pic_width_in_luma_samples),
@@ -285,9 +324,10 @@ impl Parsed {
 		if blocks.iter().any(|block| block.order == usize::MAX) {
 			return Err("the coding units don't cover the picture".into());
 		}
-		let it = Reconstruction {
+		let mut it = Blocks {
 			frame,
-			lists: pps.scaling_lists(sps),
+			factors: pps.scaling_lists(sps).as_ref().map(Factors::new),
+			residual: Residual::new(),
 			constrained: pps.constrained_intra_pred_flag,
 			strong: sps.strong_intra_smoothing_enabled_flag,
 			stride,
@@ -315,6 +355,26 @@ impl Parsed {
 								compared,
 							)?;
 						}
+					}
+				}
+			}
+		}
+		if let Some(samples) = &self.samples {
+			compared.whole += 1;
+			compared.whole_skipped += compared.skipped - before.skipped;
+			compared.whole_pcm += compared.pcm - before.pcm;
+			compared.whole_scaled += compared.scaled - before.scaled;
+			for (component, theirs) in frame.planes.iter().enumerate() {
+				let (data, stride) = samples.plane(component as u8);
+				let shift = usize::from(component != 0);
+				let (width, height) = (width >> shift, height >> shift);
+				let rows = data.chunks(stride).zip(theirs.data.chunks(theirs.stride));
+				for (y, (ours, theirs)) in rows.take(height).enumerate() {
+					if let Some(x) = (0..width).find(|&x| ours[x] != theirs[x]) {
+						return Err(format!(
+							"component {component} of the whole picture differs at {x}, {y}: {}, but FFmpeg has {}",
+							ours[x], theirs[x]
+						));
 					}
 				}
 			}
@@ -370,12 +430,10 @@ struct Target {
 	mode: u8,
 }
 
-impl Reconstruction<'_> {
+impl Blocks<'_> {
 	fn pcm(&self, tree: &Tree, unit: &CodingUnit, compared: &mut Compared) -> Result<(), String> {
 		compared.pcm += 1;
-		let mut samples = tree.samples[usize::from(unit.samples)..]
-			.iter()
-			.map(|&it| i32::from(it));
+		let mut samples = tree.samples[usize::from(unit.samples)..].iter().copied();
 		for component in 0..3 {
 			let shift = usize::from(component != 0);
 			let target = Target {
@@ -385,14 +443,14 @@ impl Reconstruction<'_> {
 				size: (1 << unit.log2_size) >> shift,
 				mode: 0,
 			};
-			let block: Vec<i32> = samples.by_ref().take(target.size * target.size).collect();
+			let block: Vec<u8> = samples.by_ref().take(target.size * target.size).collect();
 			self.check(&target, &block, "PCM")?;
 		}
 		Ok(())
 	}
 
 	fn transform_unit(
-		&self,
+		&mut self,
 		tree: &Tree,
 		unit: &CodingUnit,
 		transform_unit: &TransformUnit,
@@ -432,22 +490,28 @@ impl Reconstruction<'_> {
 					mode: unit.chroma_mode,
 				}
 			};
-			let mut block = self.predict(&target);
+			let mut block = self.predict(&target)?;
 			let skip = transform_unit.skip[component];
 			compared.blocks += 1;
 			compared.residuals += usize::from(!levels.is_empty());
 			compared.skipped += usize::from(skip);
 			compared.bypassed += usize::from(unit.bypass);
-			compared.scaled += usize::from(self.lists.is_some() && !unit.bypass && !levels.is_empty());
+			compared.scaled += usize::from(self.factors.is_some() && !unit.bypass && !levels.is_empty());
 			if !levels.is_empty() {
 				let qp = match component {
-					0 => i32::from(unit.qp),
+					0 => unit.qp as u8,
 					_ => chroma_qp(i32::from(unit.qp) + pps_offsets[component - 1] + tree.qp_offsets[component - 1]),
 				};
-				let residual = self.residual(&target, levels, qp, skip, unit.bypass);
-				for (sample, residual) in block.iter_mut().zip(residual) {
-					*sample = (*sample + residual).clamp(0, 255);
-				}
+				let kind = if unit.bypass {
+					Kind::Bypass
+				} else if skip {
+					Kind::Skip
+				} else if component == 0 && target.size == 4 {
+					Kind::Sine
+				} else {
+					Kind::Cosine
+				};
+				self.add_residual(&target, &mut block, levels, qp, kind)?;
 			}
 			let what = format!("unit {unit:?}, {transform_unit:?}, mode {}", target.mode);
 			self.check(&target, &block, &what)?;
@@ -455,12 +519,12 @@ impl Reconstruction<'_> {
 		Ok(())
 	}
 
-	fn sample(&self, component: usize, x: usize, y: usize) -> i32 {
+	fn sample(&self, component: usize, x: usize, y: usize) -> u8 {
 		let plane = &self.frame.planes[component];
-		plane.data[y * plane.stride + x].into()
+		plane.data[y * plane.stride + x]
 	}
 
-	fn check(&self, target: &Target, block: &[i32], what: &str) -> Result<(), String> {
+	fn check(&self, target: &Target, block: &[u8], what: &str) -> Result<(), String> {
 		for (index, &sample) in block.iter().enumerate() {
 			let (x, y) = (target.x + index % target.size, target.y + index / target.size);
 			let theirs = self.sample(target.component, x, y);
@@ -475,7 +539,7 @@ impl Reconstruction<'_> {
 	}
 
 	/// The neighbouring sample at an offset from the block, if intra prediction may read it.
-	fn neighbour(&self, target: &Target, dx: isize, dy: isize) -> Option<i32> {
+	fn neighbour(&self, target: &Target, dx: isize, dy: isize) -> Option<u8> {
 		let shift = usize::from(target.component != 0);
 		let (x, y) = (target.x.checked_add_signed(dx)?, target.y.checked_add_signed(dy)?);
 		if x << shift >= self.frame.width || y << shift >= self.frame.height {
@@ -490,251 +554,68 @@ impl Reconstruction<'_> {
 	}
 
 	/// Predicts a block (8.4.4.2).
-	fn predict(&self, target: &Target) -> Vec<i32> {
-		let (n, mode, luma) = (target.size, target.mode, target.component == 0);
-		// All neighbours in one line, from the bottom of the left column to the right of the row above, with
-		// the corner at 2n.
-		let line: Vec<Option<i32>> = (0..=4 * n as isize)
-			.map(|at| {
-				let at = at - 2 * n as isize;
-				if at < 0 {
-					self.neighbour(target, -1, -at - 1)
-				} else {
-					self.neighbour(target, at - 1, -1)
-				}
-			})
-			.collect();
-		// Each that is missing takes the one before it, and those before the first take that (8.4.4.2.2).
-		let mut last = line.iter().copied().find_map(|it| it).unwrap_or(128);
-		let mut p: Vec<i32> = line
-			.into_iter()
-			.map(|it| {
-				last = it.unwrap_or(last);
-				last
-			})
-			.collect();
-		let corner = 2 * n;
-		let distance = i32::from(mode).abs_diff(26).min(i32::from(mode).abs_diff(10));
-		let threshold = match n {
-			8 => 7,
-			16 => 1,
-			_ => 0,
-		};
-		// 8.4.4.2.3. Planar is far from both.
-		if luma && mode != 1 && n != 4 && distance > threshold {
-			let flat = |end: usize, middle: usize| (p[corner] + p[end] - 2 * p[middle]).abs() < 8;
-			p = if self.strong && n == 32 && flat(4 * n, 3 * n) && flat(0, n) {
-				(0..=4 * n)
-					.map(|at| {
-						let (end, away) = if at < corner {
-							(0, corner - at)
-						} else {
-							(4 * n, at - corner)
-						};
-						let away = away as i32;
-						((64 - away) * p[corner] + away * p[end] + 32) >> 6
-					})
-					.collect()
-			} else {
-				(0..=4 * n)
-					.map(|at| {
-						if at == 0 || at == 4 * n {
-							p[at]
-						} else {
-							(p[at - 1] + 2 * p[at] + p[at + 1] + 2) >> 2
-						}
-					})
-					.collect()
-			};
-		}
-		let left = |y: usize| p[corner - 1 - y];
-		let above = |x: usize| p[corner + 1 + x];
-		let mut out = vec![0; n * n];
-		let log2 = n.trailing_zeros();
-		match mode {
-			0 => {
-				for (index, out) in out.iter_mut().enumerate() {
-					let (x, y) = (index % n, index / n);
-					let sum = (n - 1 - x) as i32 * left(y)
-						+ (x + 1) as i32 * above(n)
-						+ (n - 1 - y) as i32 * above(x)
-						+ (y + 1) as i32 * left(n);
-					*out = (sum + n as i32) >> (log2 + 1);
-				}
-			}
-			1 => {
-				let sum: i32 = (0..n).map(|at| left(at) + above(at)).sum();
-				let dc = (sum + n as i32) >> (log2 + 1);
-				out.fill(dc);
-				if luma && n < 32 {
-					for at in 1..n {
-						out[at] = (above(at) + 3 * dc + 2) >> 2;
-						out[at * n] = (left(at) + 3 * dc + 2) >> 2;
-					}
-					out[0] = (left(0) + 2 * dc + above(0) + 2) >> 2;
-				}
-			}
-			_ => {
-				// The horizontal modes are the vertical ones with the axes swapped.
-				let vertical = mode >= 18;
-				let away = if vertical {
-					i32::from(mode) - 26
-				} else {
-					10 - i32::from(mode)
-				};
-				let angle = away.signum() * [0, 2, 5, 9, 13, 17, 21, 26, 32][away.unsigned_abs() as usize];
-				let (main, side): (&dyn Fn(usize) -> i32, &dyn Fn(usize) -> i32) =
-					if vertical { (&above, &left) } else { (&left, &above) };
-				let reference = |at: i32| -> i32 {
-					match at {
-						0 => p[corner],
-						1.. => main(at as usize - 1),
-						// 8-54 and 8-62, by table 8-6.
-						_ => {
-							let inverse = match angle {
-								-2 => -4096,
-								-5 => -1638,
-								-9 => -910,
-								-13 => -630,
-								-17 => -482,
-								-21 => -390,
-								-26 => -315,
-								_ => -256,
-							};
-							side((((at * inverse + 128) >> 8) - 1) as usize)
-						}
-					}
-				};
-				for along in 0..n {
-					let position = (along as i32 + 1) * angle;
-					let (whole, part) = (position >> 5, position & 31);
-					for across in 0..n {
-						let at = across as i32 + whole + 1;
-						let mut sample = reference(at);
-						if part != 0 {
-							sample = ((32 - part) * sample + part * reference(at + 1) + 16) >> 5;
-						}
-						if angle == 0 && luma && n < 32 && across == 0 {
-							sample = (main(0) + ((side(along) - p[corner]) >> 1)).clamp(0, 255);
-						}
-						out[if vertical {
-							along * n + across
-						} else {
-							across * n + along
-						}] = sample;
-					}
-				}
-			}
-		}
-		out
-	}
-
-	/// The residual of an intra block's levels (8.6.2).
-	fn residual(&self, target: &Target, levels: &[Coefficient], qp: i32, skip: bool, bypass: bool) -> Vec<i32> {
+	fn predict(&self, target: &Target) -> Result<Vec<u8>, String> {
 		let n = target.size;
-		let log2 = n.trailing_zeros();
-		let mut d = vec![0; n * n];
-		for level in levels {
-			let (x, y) = (usize::from(level.at & 31), usize::from(level.at >> 5));
-			d[y * n + x] = level.value.into();
-		}
-		if bypass {
-			return d;
-		}
-		let shift = log2 + 3;
-		let scale = [40_i64, 45, 51, 57, 64, 72][qp as usize % 6] << (qp / 6);
-		for (index, d) in d.iter_mut().enumerate().filter(|(_, d)| **d != 0) {
-			let factor = match &self.lists {
-				Some(lists) if !(skip && n > 4) => scaling_factor(lists, target, index % n, index / n),
-				_ => 16,
+		let (mut line, mut available) = ([0; LINE], 0);
+		// From the bottom of the left column to the right of the row above, with the corner at 2n.
+		for (at, slot) in line.iter_mut().enumerate().take(4 * n + 1) {
+			let away = at as isize - 2 * n as isize;
+			let neighbour = if away < 0 {
+				self.neighbour(target, -1, -away - 1)
+			} else {
+				self.neighbour(target, away - 1, -1)
 			};
-			let scaled = (i64::from(*d) * factor * scale + (1 << (shift - 1))) >> shift;
-			*d = scaled.clamp(-32768, 32767) as i32;
-		}
-		if skip {
-			for d in &mut d {
-				*d <<= 7;
+			let unit = if at <= 2 * n { at / 4 } else { at.div_ceil(4) };
+			if let Some(sample) = neighbour {
+				*slot = sample;
+				available |= 1 << unit;
+			} else if available >> unit & 1 != 0 {
+				return Err("only some of 4 neighbours are available".into());
 			}
-		} else {
-			let sine = target.component == 0 && n == 4;
-			let columns: Vec<i32> = (0..n * n)
-				.map(|index| {
-					let (x, y) = (index % n, index / n);
-					let sum: i32 = (0..n).map(|at| basis(n, sine, at, y) * d[at * n + x]).sum();
-					((sum + 64) >> 7).clamp(-32768, 32767)
-				})
-				.collect();
-			d = (0..n * n)
-				.map(|index| {
-					let (x, y) = (index % n, index / n);
-					(0..n).map(|at| basis(n, sine, at, x) * columns[y * n + at]).sum()
-				})
-				.collect();
 		}
-		d.iter().map(|&it| (it + (1 << 11)) >> 12).collect()
+		let mut out = vec![0; n * n];
+		let luma = target.component == 0;
+		if !predict(
+			&mut out,
+			n,
+			&line,
+			available,
+			n.trailing_zeros(),
+			target.mode,
+			luma,
+			self.strong,
+		) {
+			return Err(format!("kodecs-h265 refuses mode {} of {n}", target.mode));
+		}
+		Ok(out)
 	}
-}
 
-/// `transMatrix` (8.6.4.2) of a frequency at a sample.
-fn basis(n: usize, sine: bool, frequency: usize, at: usize) -> i32 {
-	if sine {
-		return [
-			[29, 55, 74, 84],
-			[74, 74, 0, -74],
-			[84, -29, -74, 55],
-			[55, -84, 74, -29],
-		][frequency][at];
-	}
-	/// The cosines of a quarter turn in 32 steps, as the first column of the matrix rounds them.
-	const COSINES: [i32; 33] = [
-		64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22,
-		18, 13, 9, 4, 0,
-	];
-	let angle = (2 * at + 1) * frequency * (32 / n) % 128;
-	let angle = if angle > 64 { 128 - angle } else { angle };
-	if angle > 32 {
-		-COSINES[64 - angle]
-	} else {
-		COSINES[angle]
-	}
-}
-
-/// `ScalingFactor` of an intra block (7.4.5).
-fn scaling_factor(lists: &ScalingLists, target: &Target, x: usize, y: usize) -> i64 {
-	let matrix = target.component;
-	let (list, dc, ratio): (&[u8], _, _) = match target.size {
-		4 => (&lists.scaling_list_4x4[matrix], None, 1),
-		8 => (&lists.scaling_list_8x8[matrix], None, 1),
-		16 => (
-			&lists.scaling_list_16x16[matrix],
-			Some(lists.scaling_list_dc_coef_minus8_16x16[matrix]),
-			2,
-		),
-		_ => (
-			&lists.scaling_list_32x32[matrix],
-			Some(lists.scaling_list_dc_coef_minus8_32x32[matrix]),
-			4,
-		),
-	};
-	if let (0, 0, Some(dc)) = (x, y, dc) {
-		return i64::from(dc) + 8;
-	}
-	let (x, y, n) = (x / ratio, y / ratio, target.size / ratio);
-	// The place in the up-right diagonal scan (6.5.3): after all shorter diagonals, from the bottom left.
-	let place = (0..n * n)
-		.filter(|at| {
-			let (other_x, other_y) = (at % n, at / n);
-			(other_x + other_y, other_x) < (x + y, x)
-		})
-		.count();
-	list[place].into()
-}
-
-/// `QpC` of 4:2:0 (table 8-10), with `qPi` clipped as 8-285 does.
-fn chroma_qp(index: i32) -> i32 {
-	match index.clamp(0, 57) {
-		index @ ..30 => index,
-		index @ 30..=43 => [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37][index as usize - 30],
-		index => index - 6,
+	/// Adds the residual of an intra block's levels (8.6.2).
+	fn add_residual(
+		&mut self,
+		target: &Target,
+		block: &mut [u8],
+		levels: &[Coefficient],
+		qp: u8,
+		kind: Kind,
+	) -> Result<(), String> {
+		let log2_size = target.size.trailing_zeros();
+		self.residual.start(log2_size);
+		for &level in levels {
+			if kind == Kind::Bypass {
+				self.residual.set(level.at, level.value);
+				continue;
+			}
+			let factor = match &self.factors {
+				Some(factors) => factors.at(log2_size, target.component, level.at),
+				None => 16,
+			};
+			self.residual.scale(level, factor, qp);
+		}
+		self.residual.invert(kind);
+		if !self.residual.add(block, target.size) {
+			return Err(format!("kodecs-h265 refuses a residual of {}", target.size));
+		}
+		Ok(())
 	}
 }

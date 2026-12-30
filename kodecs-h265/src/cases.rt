@@ -4,14 +4,17 @@
 use std::hash::{Hash, Hasher};
 
 use crate::decode::ctu::Ctu;
+use crate::decode::intra;
 use crate::decode::layout::Layout;
 use crate::decode::slice::{Picture, SliceData};
+use crate::decode::transform::{chroma_qp, Block, Factors, Kind};
 use crate::dpb::{Core, Sequence};
 use crate::error::ParseError;
 use crate::nal::{self, Nalu, Units};
 use crate::parser::CaseParser;
 use crate::poc::{au_boundary, PocTracker};
 use crate::record;
+use crate::scaling::ScalingLists;
 use crate::slice::SliceHeader;
 use crate::sps::{Sps, SpsMetadata};
 use crate::vps::Vps;
@@ -323,6 +326,42 @@ pub fn decode_cases(bytes: &[u8]) -> u64 {
             }
         }
     }
+    hash.finish()
+}
+
+/// A hash of an intra block, and of its residual. The bytes are its size, mode, flags and which neighbours it has, and then a seed.
+pub fn kernel_cases(bytes: &[u8]) -> u64 {
+    let byte = |at: usize| -> u8 { if at < bytes.len() { bytes[at] } else { 0 } };
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let (log2_size, mode, flags) = (2 + byte(0) as u32 % 4, byte(1), byte(2));
+    let available = byte(3) as u64 | (byte(4) as u64) << 8 | (byte(5) as u64) << 16 | (byte(6) as u64) << 24 | (byte(7) as u64) << 32;
+    let mut random = Fnv(byte(8) as u64);
+    let mut line = [0u8; 136];
+    'line: for i in 0..136usize {
+        random.write(&[i as u8]);
+        // Flat neighbours go through the strong filter.
+        line[i] = if flags & 4 != 0 { 100 + (random.0 >> 20 & 3) as u8 } else { (random.0 >> 20 & 0xff) as u8 };
+    }
+    let mut samples = [0u8; 1024];
+    let n = 1usize << log2_size;
+    intra::predict(&mut samples, n, &line, available, log2_size, mode, flags & 1 != 0, flags & 2 != 0).hash(&mut hash);
+    samples.hash(&mut hash);
+    let mut block = Block::new();
+    block.start(log2_size);
+    let factors = Factors::new(ScalingLists::inferred());
+    'levels: for i in 0..byte(9) % 64 {
+        random.write(&[i]);
+        let at = (random.0 >> 24 & 0x3ff) as u16 & (n as u16 - 1) * 33;
+        let level = ((random.0 >> 40 & 0xffff) as i32 - 0x8000) as i16 >> (byte(10) % 16) as u32;
+        if flags & 8 != 0 {
+            block.set(at, level);
+        } else {
+            block.scale(at, level, factors.at(log2_size, i as usize % 6, at), chroma_qp(byte(11) as i32));
+        }
+    }
+    block.invert(match flags >> 4 & 3 { 0 => Kind::Cosine, 1 => Kind::Sine, 2 => Kind::Skip, _ => Kind::Bypass });
+    block.add(&mut samples, n).hash(&mut hash);
+    samples.hash(&mut hash);
     hash.finish()
 }
 

@@ -10,8 +10,7 @@ management wired onto `kodecs-h265`'s existing proven `Dpb<H>` and
 `PocTracker`, enabling bit-exact P- and B-slice decoding (with loop filters
 disabled) verified against FFmpeg.
 
-Non-goals: transforms and intra prediction (parallel sibling
-[transforms-and-intra](/quest/m2/h265-software-decoder/transforms-and-intra.md));
+Non-goals: transforms and intra prediction (landed in `decode/reconstruct.rt`);
 deblocking and SAO filters
 ([loop-filters-and-conformance](/quest/m2/h265-software-decoder/loop-filters-and-conformance.md)).
 
@@ -50,4 +49,3 @@ deblocking and SAO filters
 ## Related
 
 - [h265-software-decoder](/quest/m2/h265-software-decoder/README.md)
-- [transforms-and-intra](/quest/m2/h265-software-decoder/transforms-and-intra.md) - parallel Wave 2 sibling

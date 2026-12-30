@@ -25,5 +25,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "h265_kernels"
+path = "fuzz_targets/h265_kernels.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace: it builds on nightly, apart from the crates.
 [workspace]

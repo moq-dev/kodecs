@@ -296,7 +296,7 @@ clippy *crates:
 			selected "$crate" || continue
 			wasm+=(--package="$crate")
 			case $crate in
-				kodecs-aac | kodecs-aec | kodecs-h264 | kodecs-opus | kodecs-yuv) simd+=(--package="$crate") ;;
+				kodecs-aac | kodecs-aec | kodecs-h264 | kodecs-h265 | kodecs-opus | kodecs-yuv) simd+=(--package="$crate") ;;
 			esac
 		done
 		if [ ${#wasm[@]} -gt 0 ]; then
@@ -313,6 +313,7 @@ clippy *crates:
 		fi
 		if selected kodecs-h265; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --no-default-features --features decode --locked
+			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --no-default-features --features decode --locked
 		fi
 	fi
 	RUSTDOCFLAGS="-D warnings" just test-cargo doc "${packages[@]}" --no-deps --all-features --locked
@@ -437,6 +438,9 @@ test-sandboxed *crates:
 		if [[ " ${crates[*]} " == *" kodecs-h264"?(-harness)" "* ]]; then
 			just parity kodecs-h264-harness
 		fi
+		if [[ " ${crates[*]} " == *" kodecs-h265 "* ]]; then
+			just parity kodecs-h265 --features decode
+		fi
 		if [[ " ${crates[*]} " == *" kodecs-opus"?(-harness)" "* ]]; then
 			./kodecs-opus-harness/parity.sh
 		fi
@@ -471,11 +475,11 @@ test-sandboxed *crates:
 # +simd128 kernels. `swole test` runs the same assertions natively. A failed one traps inside wasm.
 # It is a recipe since snek reads any shell script in a Rattle crate as one of its proof's sources.
 [private]
-parity crate:
+parity crate *flags:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	for flags in '--cfg mir2rs_scalar' '-C target-feature=+simd128'; do
-		RUSTFLAGS="$flags" cargo build --locked --release -p {{ crate }} --example parity --target wasm32-unknown-unknown
+		RUSTFLAGS="$flags" cargo build --locked --release -p {{ crate }} {{ flags }} --example parity --target wasm32-unknown-unknown
 		node -e '
 			const wasm = require("node:fs").readFileSync(process.argv[1]);
 			const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm));

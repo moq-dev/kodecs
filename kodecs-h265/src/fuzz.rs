@@ -61,12 +61,13 @@ pub fn stream(data: &[u8]) {
 /// Reads the slice data of every picture of an Annex B stream, checking that what parses holds together.
 #[cfg(feature = "decode")]
 pub fn decode(data: &[u8]) {
-	use crate::decode::{CodingTreeUnit, Mode, Picture, SliceData};
+	use crate::decode::{CodingTreeUnit, Mode, Picture, Reconstruction, SliceData};
 
 	let mut parser = Parser::new(MAX_BYTES);
 	let mut units = Units::new(data);
 	let mut unit = CodingTreeUnit::new().expect("memory for a coding tree unit");
 	let mut picture = None;
+	let mut samples = None;
 	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
 		let Ok(crate::Unit::Slice { nalu, header, sps, pps }) = parser.parse_unit(nalu, nalu.data().len()) else {
 			continue;
@@ -74,6 +75,8 @@ pub fn decode(data: &[u8]) {
 		if header.first_slice_segment_in_pic_flag {
 			picture = Picture::new(&sps, &pps).ok();
 			assert!(picture.is_none() || sps.check_decoder_scope().is_ok());
+			samples = Reconstruction::new(&sps, &pps).ok();
+			assert_eq!(picture.is_some(), samples.is_some());
 		}
 		let Some(picture) = &mut picture else { continue };
 		let Ok(data) = SliceData::new(&nalu, &header) else {
@@ -83,6 +86,13 @@ pub fn decode(data: &[u8]) {
 			continue;
 		};
 		while let Ok(true) = segment.read(&mut unit) {
+			if let Some(samples) = &mut samples {
+				// What parses is in its picture, so nothing but inter prediction stops it.
+				let inter = unit
+					.coding_units()
+					.any(|it| matches!(it.mode, Mode::Inter | Mode::Skip));
+				assert_eq!(samples.unit(&unit).is_err(), inter);
+			}
 			let size = sps.ctb_size_y;
 			let (left, top) = (unit.column() * size, unit.row() * size);
 			let (width, height) = (
@@ -124,6 +134,97 @@ pub fn decode(data: &[u8]) {
 	}
 }
 
+/// Predicts a block and adds a residual to it with the kernels, checking both against their scalar twins.
+///
+/// The first bytes choose the block, the next its neighbours and the rest its levels.
+#[cfg(feature = "decode")]
+pub fn kernels(data: &[u8]) {
+	use crate::ScalingLists;
+	use crate::decode::{Coefficient, Factors, Kind, LINE, Residual, predict, scalar};
+
+	let Some((&[size, mode, flags, qp, a, b, c, d, e], rest)) = data.split_first_chunk() else {
+		return;
+	};
+	let log2_size = 2 + u32::from(size % 4);
+	let (n, mode, qp) = (1 << log2_size, mode % 35, qp % 52);
+	let (luma, strong, listed) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+	let available = u64::from_le_bytes([a, b, c, d, e, 0, 0, 0]);
+	let mut line = [0; LINE];
+	let (neighbours, levels) = rest.split_at(rest.len().min(LINE));
+	line[..neighbours.len()].copy_from_slice(neighbours);
+
+	// What surrounds the block must stay.
+	let stride = n + 3;
+	let mut samples = vec![7; stride * n];
+	assert!(predict(
+		&mut samples,
+		stride,
+		&line,
+		available,
+		log2_size,
+		mode,
+		luma,
+		strong
+	));
+	let known: Vec<_> = (0..=4 * n)
+		.map(|at| {
+			// The corner is a unit of its own between the others.
+			let unit = if at <= 2 * n { at / 4 } else { at.div_ceil(4) };
+			(available >> unit & 1 != 0).then_some(line[at])
+		})
+		.collect();
+	let mut expected = scalar::predict(&known, mode, luma, strong);
+	let compare = |samples: &[u8], expected: &[u8], what: &str| {
+		for (row, expected) in samples.chunks(stride).zip(expected.chunks(n)) {
+			assert_eq!(
+				&row[..n],
+				expected,
+				"{what} of {n}, mode {mode}, flags {flags}, qp {qp}"
+			);
+			assert_eq!(row[n..], [7; 3]);
+		}
+	};
+	compare(&samples, &expected, "prediction");
+
+	let kind = match flags >> 3 & 3 {
+		1 if n == 4 => Kind::Sine,
+		2 => Kind::Skip,
+		3 => Kind::Bypass,
+		_ => Kind::Cosine,
+	};
+	let matrix = usize::from(flags >> 5) % 6;
+	let lists = ScalingLists::inferred();
+	let factors = Factors::new(&lists);
+	let mut residual = Residual::new();
+	// A block before this one leaves nothing.
+	residual.start(5);
+	residual.set(33, 1000);
+	residual.start(log2_size);
+	let mut coefficients = vec![0; n * n];
+	for level in levels.as_chunks::<4>().0 {
+		let (x, y) = (usize::from(level[0]) % n, usize::from(level[1]) % n);
+		let at = (y << 5 | x) as u16;
+		let value = i16::from_le_bytes([level[2], level[3]]);
+		coefficients[y * n + x] = if kind == Kind::Bypass {
+			residual.set(at, value);
+			value
+		} else {
+			let factor = if listed { factors.at(log2_size, matrix, at) } else { 16 };
+			if listed {
+				assert_eq!(factor, scalar::factor(&lists, n, matrix, x, y));
+			}
+			residual.scale(Coefficient { at, value }, factor, qp);
+			scalar::scaled(value, factor, qp, log2_size)
+		};
+	}
+	residual.invert(kind);
+	assert!(residual.add(&mut samples, stride));
+	for (sample, residual) in expected.iter_mut().zip(scalar::residual(&coefficients, n, kind)) {
+		*sample = (i32::from(*sample) + residual).clamp(0, 255) as u8;
+	}
+	compare(&samples, &expected, "residual");
+}
+
 #[cfg(test)]
 mod tests {
 	/// The fuzz body's checks hold over every fixture.
@@ -143,6 +244,8 @@ mod tests {
 		regression("h265", super::stream);
 		#[cfg(feature = "decode")]
 		regression("h265_decode", super::decode);
+		#[cfg(feature = "decode")]
+		regression("h265_kernels", super::kernels);
 	}
 
 	fn regression(target: &str, run: fn(&[u8])) {

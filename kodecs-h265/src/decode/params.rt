@@ -46,6 +46,8 @@ pub struct Params {
     /// `Log2MinCuQpDeltaSize`.
     pub(crate) qp_group: u32,
     pub(crate) init_qp: i32,
+    /// `pps_cb_qp_offset` and `pps_cr_qp_offset`.
+    pub(crate) qp_offsets: [i8; 2],
     pub(crate) pcm: Option<Pcm>,
     pub(crate) qp_delta: bool,
     pub(crate) amp: bool,
@@ -161,6 +163,7 @@ impl Params {
             intra_depth,
             qp_group: grid.log2_size() - depth,
             init_qp,
+            qp_offsets: [pps.cb_qp_offset, pps.cr_qp_offset],
             pcm,
             qp_delta: pps.diff_cu_qp_delta_depth.is_some(),
             amp: sps.amp_enabled_flag,
@@ -183,6 +186,8 @@ pub struct Slice {
     pub(crate) init_type: u8,
     /// `SliceQpY`.
     pub(crate) qp: i32,
+    /// `qp_offsets` of the picture with `slice_cb_qp_offset` and `slice_cr_qp_offset`.
+    pub(crate) qp_offsets: [i8; 2],
     /// Whether it has blocks that predict from other pictures, and from two of them.
     pub(crate) inter: bool,
     pub(crate) bi: bool,
@@ -202,6 +207,10 @@ impl Slice {
     pub(crate) fn new(params: &Params, header: &SliceHeader) -> Result<Slice, ParseError> {
         let qp = params.init_qp + header.qp_delta as i32;
         ensure(qp >= 0 && qp <= 51, "slice_qp_delta")?;
+        let cb = params.qp_offsets[0] as i32 + header.cb_qp_offset as i32;
+        let cr = params.qp_offsets[1] as i32 + header.cr_qp_offset as i32;
+        ensure(cb >= -12 && cb <= 12, "slice_cb_qp_offset")?;
+        ensure(cr >= -12 && cr <= 12, "slice_cr_qp_offset")?;
         let (inter, bi) = match header.type_ {
             SliceType::I => (false, false),
             SliceType::P => (true, false),
@@ -214,6 +223,7 @@ impl Slice {
             address: header.segment_address,
             init_type: if !inter { 0 } else if bi != header.cabac_init_flag { 2 } else { 1 },
             qp,
+            qp_offsets: [cb as i8, cr as i8],
             inter,
             bi,
             sao_luma: params.sao && header.sao_luma_flag,

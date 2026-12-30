@@ -1,19 +1,24 @@
 //! The slice data of H.265 Main pictures: their coding tree units, parsed (7.3.8, 9.3).
 //!
 //! A [`Picture`] takes the slice segments of a coded picture in decoding order, without any missing, and each [`Segment`] reads
-//! its coding tree units into a [`CodingTreeUnit`]. This is what a software decoder predicts and transforms from; it does
-//! neither yet. The Rattle core proves that no input makes it panic, overflow or recurse without end, and that no unit
-//! allocates.
+//! its coding tree units into a [`CodingTreeUnit`]. A [`Reconstruction`] makes the samples of those units before the loop
+//! filters, for pictures with only intra units so far. [`predict`] and [`Residual`] are the kernels that it runs. The Rattle
+//! core proves that no input makes it panic, overflow or recurse without end, and that no unit allocates.
 //!
 //! This is internal plumbing for that decoder, with no semver promise until it ships.
 
 use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
-use crate::{Nalu, ParseError, Pps, SliceHeader, Sps, api};
+use crate::{Nalu, ParseError, Pps, ScalingLists, SliceHeader, Sps, api};
 
-pub use api::{CodingUnit, Coefficient, ListMotion, Mode, Motion, Mvd, Partition, PredictionUnit, Sao, TransformUnit};
+pub use api::{
+	CodingUnit, Coefficient, Kind, ListMotion, Mode, Motion, Mvd, Partition, PredictionUnit, Sao, TransformUnit,
+	chroma_qp,
+};
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod scalar;
 #[cfg(test)]
 mod test;
 
@@ -118,6 +123,106 @@ impl Segment<'_, '_> {
 	}
 }
 
+/// The samples of a picture whose coding tree units come in decoding order, before the loop filters.
+pub struct Reconstruction(api::Reconstruction);
+
+impl Reconstruction {
+	/// Starts a picture that [`Picture::new`] takes.
+	pub fn new(sps: &Sps, pps: &Pps) -> Result<Self, ParseError> {
+		api::start_reconstruction(sps.clone(), pps.clone()).map(Self)
+	}
+
+	/// Adds the samples of the unit that a [`Segment`] of the same picture read last. It is [`ParseError::Unsupported`]
+	/// for one with inter prediction, and after an error the picture has only some samples of the unit.
+	pub fn unit(&mut self, ctu: &CodingTreeUnit) -> Result<(), ParseError> {
+		self.0.unit(&ctu.0)
+	}
+
+	/// The samples of Y, Cb or Cr from the first one on, and how far apart their rows start.
+	pub fn plane(&self, component: u8) -> (&[u8], usize) {
+		(self.0.samples(component), self.0.stride(component))
+	}
+}
+
+/// How many samples a [`predict`] line has room for.
+pub const LINE: usize = 136;
+
+/// Predicts a block of `2^log2_size` samples, which the first row of `samples` starts (8.4.4.2).
+///
+/// `line` has the block's neighbours: with `n` the block's size, the `2 * n` to its left from the bottom, the corner, and
+/// the `2 * n` above from the left. Bit `i` of `available` is that of the next 4 of those, or of the corner alone. The
+/// others can be anything. It is `false` for what no block has, and then changes nothing.
+#[expect(clippy::too_many_arguments, reason = "what the specification's process takes")]
+pub fn predict(
+	samples: &mut [u8],
+	stride: usize,
+	line: &[u8; LINE],
+	available: u64,
+	log2_size: u32,
+	mode: u8,
+	luma: bool,
+	strong: bool,
+) -> bool {
+	api::predict(samples, stride, line, available, log2_size, mode, luma, strong)
+}
+
+/// `ScalingFactor` of each size and matrix (7.4.5).
+pub struct Factors(api::Factors);
+
+impl Factors {
+	/// Those of a picture's lists.
+	pub fn new(lists: &ScalingLists) -> Self {
+		Self(api::Factors::new(*lists))
+	}
+
+	/// That of the coefficient at [`Coefficient::at`]. `matrix` is the component, plus 3 for an inter unit.
+	pub fn at(&self, log2_size: u32, matrix: usize, at: u16) -> u8 {
+		self.0.at(log2_size, matrix, at)
+	}
+}
+
+/// The residual of one transform block after another (8.6.2).
+pub struct Residual(api::Block);
+
+impl Residual {
+	/// One without a block.
+	pub fn new() -> Self {
+		Self(api::Block::new())
+	}
+
+	/// Starts a block of `2^log2_size` samples, from 4 to 32, without coefficients.
+	pub fn start(&mut self, log2_size: u32) {
+		self.0.start(log2_size);
+	}
+
+	/// Sets a coefficient, or a residual of [`Kind::Bypass`], at [`Coefficient::at`].
+	pub fn set(&mut self, at: u16, value: i16) {
+		self.0.set(at, value);
+	}
+
+	/// Scales a level into its coefficient (8.6.3). `factor` is 16 without scaling lists.
+	pub fn scale(&mut self, level: Coefficient, factor: u8, qp: u8) {
+		self.0.scale(level.at, level.value, factor, qp);
+	}
+
+	/// Makes the residual of the coefficients (8.6.4).
+	pub fn invert(&mut self, kind: Kind) {
+		self.0.invert(kind);
+	}
+
+	/// Adds the residual to the prediction, which the first row of `samples` starts. It is `false` if they don't have the
+	/// block, and then changes nothing.
+	pub fn add(&self, samples: &mut [u8], stride: usize) -> bool {
+		self.0.add(samples, stride)
+	}
+}
+
+impl Default for Residual {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 // The translated handles hold raw cells, but change only through `&mut self`, and their code never panics.
 macro_rules! unwind_safe {
 	($($name:ty),*) => {
@@ -134,7 +239,15 @@ macro_rules! unwind_safe {
 	};
 }
 
-unwind_safe!(SliceData, CodingTreeUnit, Picture, Segment<'_, '_>);
+unwind_safe!(
+	SliceData,
+	CodingTreeUnit,
+	Picture,
+	Segment<'_, '_>,
+	Reconstruction,
+	Factors,
+	Residual
+);
 
 impl Sps {
 	/// Whether the software decoder takes this SPS's pictures: progressive 8-bit 4:2:0 of the Main

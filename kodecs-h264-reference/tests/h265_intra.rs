@@ -48,6 +48,10 @@ fn conformance() {
 	println!("{all:?}");
 	// The streams have some of all that the comparison covers.
 	for (what, count) in [
+		("a whole picture", all.whole),
+		("transform skip in a whole picture", all.whole_skipped),
+		("PCM in a whole picture", all.whole_pcm),
+		("scaling lists in a whole picture", all.whole_scaled),
 		("residual", all.residuals),
 		("transform skip", all.skipped),
 		("bypass", all.bypassed),
