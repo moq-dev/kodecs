@@ -1,7 +1,8 @@
 name: VA-API
 
-# Keep manual until public-vaapi admits this workflow on main.
 on:
+  schedule:
+    - cron: "27 10 * * *"
   workflow_dispatch:
 
 permissions:

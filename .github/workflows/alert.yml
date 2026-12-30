@@ -9,6 +9,7 @@ on:
       - Fuzz
       - Nightly
       - NVIDIA
+      - VA-API
       - Release
       - nix-cache
       - Site
