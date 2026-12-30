@@ -1,0 +1,164 @@
+"""Check AGENTS.md's invariants over the source tree, as `just lint` does.
+
+Each allowlist only shrinks: an entry that no longer needs its exception fails, so prune it in the
+change that retires it.
+"""
+
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+# Rattle crates that quests have yet to certify with specs/Allows.antt.
+UNCERTIFIED = {
+    # /quest/m2/rattle-advanced-features/srt-fallible-alloc.md
+    "kodecs-srt",
+}
+
+# Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
+# `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.
+UNSAFE = {
+    # A counting allocator, compiled only for tests and fuzzing.
+    "kodecs-rtmp/src/amf0/allocation.rs",
+}
+
+# Hardware driver crates, which wrap C, and harnesses, which link reference codecs.
+FFI = re.compile(
+    r"kodecs-(alsa|mediacodec|mediafoundation|nvenc|pipewire|v4l|vaapi|videotoolbox|vkvideo"
+    r"|.*-harness|.*-reference)"
+)
+
+# A `cfg_attr` condition that holds only under Miri.
+MIRI = re.compile(r"\s*(miri|all\s*\([^()]*\bmiri\b[^()]*\))\s*")
+
+MOQ = re.compile(r"moq([-_].*)?|hang.*")
+
+# Comments and literals. A quote that starts no character literal starts a lifetime.
+OPAQUE = re.compile(
+    r"""(?P<line>//[^\n]*)
+    |(?P<block>/\*)
+    |\b(?:b|c)?r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes)
+    |"(?P<string>(?:[^"\\]|\\.)*)"
+    |'(?P<char>\\.[^'\n]*|[^'\\\n])'""",
+    re.DOTALL | re.VERBOSE,
+)
+
+# `#[ignore]`, or one under a `cfg_attr`, whose condition is captured.
+IGNORE = re.compile(
+    r"\#!?\s*\[\s*(?:cfg_attr\s*\((?P<condition>[^\]]*?),\s*)?ignore\b(?P<reason>\s*=\s*[^\"\]]*\")?"
+)
+
+
+def mask(source):
+    """Blank comments and literals' contents, keeping quotes and every offset."""
+    out = []
+    at = 0
+    while match := OPAQUE.search(source, at):
+        start, end = match.span()
+        if match["block"]:
+            # Rust nests block comments.
+            depth = 1
+            while depth:
+                edge = re.compile(r"/\*|\*/").search(source, end)
+                if not edge:
+                    raise ValueError("unterminated block comment")
+                depth += 1 if edge[0] == "/*" else -1
+                end = edge.end()
+        elif not match["line"]:
+            group = next(name for name in ("raw", "string", "char") if match[name] is not None)
+            start, end = match.span(group)
+        out += [source[at:start], re.sub(r"[^\n]", " ", source[start:end])]
+        at = end
+        if match["line"] is None and match["block"] is None:
+            # Keep the closing quote, so the search does not take it for an opening one.
+            out.append(source[at : match.end()])
+            at = match.end()
+    return "".join(out) + source[at:]
+
+
+def dependencies(table):
+    """Each dependency in a manifest, by its key and by the package it renames."""
+    for key, value in table.items():
+        if key in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, spec in value.items():
+                yield name
+                if isinstance(spec, dict) and "package" in spec:
+                    yield spec["package"]
+        elif key in ("workspace", "target"):
+            nested = value.values() if key == "target" else [value]
+            for inner in nested:
+                yield from dependencies(inner)
+
+
+def check(root):
+    """Every violation in the checkout at `root`, untracked files included."""
+    listing = subprocess.check_output(
+        ["git", "-C", root, "ls-files", "-coz", "--exclude-standard"], text=True, encoding="utf-8"
+    )
+    # An unstaged deletion is still listed.
+    files = sorted(path for path in set(listing.split("\0")) if path and (root / path).is_file())
+    read = lambda path: (root / path).read_text(encoding="utf-8")
+    errors = []
+
+    crates = [path.removesuffix("/snek.toml") for path in files if path.endswith("/snek.toml")]
+    for crate in crates:
+        entries = [f"{crate}/src/{name}.rt" for name in ("main", "lib")]
+        entries = [entry for entry in entries if entry in files]
+        if not entries:
+            errors.append(f"{crate}: has a snek.toml but no src/main.rt or src/lib.rt")
+        for entry in entries:
+            for attribute in ("#![total]", "#![never_panics]"):
+                if attribute not in read(entry).splitlines():
+                    errors.append(f"{entry}: declare {attribute}")
+        if f"{crate}/specs/Allows.antt" in files:
+            if crate in UNCERTIFIED:
+                errors.append(f"{crate}: has specs/Allows.antt, so drop it from UNCERTIFIED")
+        elif crate not in UNCERTIFIED:
+            errors.append(f"{crate}: add specs/Allows.antt")
+    for crate in sorted(UNCERTIFIED - set(crates)):
+        errors.append(f"{crate}: is no Rattle crate, so drop it from UNCERTIFIED")
+
+    allowed = set()
+    for path in files:
+        if path.endswith(".rt"):
+            # Comments too, which keeps this free of a Rattle lexer.
+            for number, line in enumerate(read(path).splitlines(), 1):
+                if re.search(r"\bunsafe\b", line):
+                    errors.append(f"{path}:{number}: Rattle sources take no unsafe")
+        elif path.endswith(".rs"):
+            source = read(path)
+            try:
+                code = mask(source)
+            except ValueError as error:
+                errors.append(f"{path}: {error}")
+                continue
+            number = lambda offset: code.count("\n", 0, offset) + 1
+            for match in IGNORE.finditer(code):
+                # Miri runs what it can of a suite that otherwise runs in full.
+                if MIRI.fullmatch(match["condition"] or ""):
+                    continue
+                if not match["reason"] or not source.startswith("requires ", match.end()):
+                    errors.append(f'{path}:{number(match.start())}: write #[ignore = "requires ..."]')
+            crate, src, _ = path.partition("/src/")
+            if not src or FFI.fullmatch(crate) or not crate.startswith(("kodecs-", "rattle/")):
+                continue
+            for match in re.finditer(r"\bunsafe\b", code):
+                if path in UNSAFE:
+                    allowed.add(path)
+                    break
+                errors.append(f"{path}:{number(match.start())}: pure crates take no handwritten unsafe")
+        elif path.rpartition("/")[2] == "Cargo.toml":
+            for name in dependencies(tomllib.loads(read(path))):
+                if MOQ.fullmatch(name):
+                    errors.append(f"{path}: depends on {name}, but no crate here takes a MoQ crate")
+    for path in sorted(UNSAFE - allowed):
+        errors.append(f"{path}: has no unsafe, so drop it from UNSAFE")
+    return errors
+
+
+if __name__ == "__main__":
+    found = check(pathlib.Path.cwd())
+    for error in found:
+        print(f"just lint: {error}", file=sys.stderr)
+    sys.exit(bool(found))

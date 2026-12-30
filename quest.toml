@@ -70,7 +70,8 @@ tier = "gate"
 phase = "fast"
 paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml", "site/", "scripts/size-budgets.json"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
-inputs = [".github/", ".release-plz.toml"]
+# just/invariants.py also reads every manifest and Rust source, the demo's included.
+inputs = [".github/", ".release-plz.toml", "demo/", "just/invariants.py", "just/invariants_test.py"]
 run = "just lint"
 
 [tests.clippy]
@@ -144,6 +145,16 @@ run = "just doctest $QUEST_UNITS"
 kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 kodecs-opus-harness = ["inputs/opus.txt"]
 kodecs-rbsp-harness = ["rattle/rbsp/"]
+
+# Never cached: it reads the baselines from crates.io, and Git's tags, history, and merge base.
+[tests.semver]
+tier = "gate"
+os = ["linux"]
+dev_shell = "release"
+workspace = "cargo"
+exclude_units = ["kodecs-h264-reference"]
+cache = false
+run = "just semver $QUEST_UNITS"
 
 # Include all sources so new modules imported by the proof crate also trigger verification.
 [tests.verify]

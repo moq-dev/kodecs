@@ -115,6 +115,8 @@ quest-check:
 lint:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	python -B just/invariants_test.py
+	python just/invariants.py
 	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
 	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.
 	found=0
@@ -525,6 +527,149 @@ doctest *crates: (fetch-builds crates)
 	fi
 	packages=("${crates[@]/#/--package=}")
 	just test-cargo test --doc "${packages[@]}" --all-features --locked
+
+# Check every crate release-plz publishes, or just those of the crates named, against its last
+# release on crates.io, by its default features and any other set its `semver_check_features` in
+# .release-plz.toml lists, such as kodecs-webrtc's `session` (the rest, such as kodecs-h264's
+# `internals`, carry no semver promise). A breaking change fails it unless a breaking commit (`!` or a
+# `BREAKING CHANGE` footer) since that release announces one, when it only warns.
+# The gate names the crates a change reaches. There, a crate whose break is already in the merge
+# base only warns too, so an unrelated change can land; the Nightly names none and still fails.
+# It needs crates.io, and fails without it rather than pass unchecked.
+[positional-arguments]
+[doc("Check public APIs against the latest crates.io releases.")]
+semver *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if ! command -v cargo-semver-checks > /dev/null; then
+		exec nix develop .#release --command just semver "$@"
+	fi
+	# release-plz has not published these yet, so they have no baseline.
+	unreleased=$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { gsub(/"/, "", $3); name = $3 }
+		/^release = false/ { print name }' .release-plz.toml)
+	# Each line is a package and the features of one set beyond the default.
+	sets=$(python -c '
+	import tomllib
+	with open(".release-plz.toml", "rb") as stream:
+		for package in tomllib.load(stream).get("package", []):
+			for features in package.get("semver_check_features", []):
+				if features != ["default"]:
+					print(package["name"], ",".join(features))
+	')
+	# Assigned apart from the loop, so a failure stops the recipe.
+	metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+	for crate in "$@"; do
+		jq -e --arg crate "$crate" 'any(.packages[]; .name == $crate)' <<< "$metadata" > /dev/null ||
+			{ echo "just semver: no workspace crate is named $crate" >&2; exit 2; }
+	done
+	crates=$(jq -r --args '.workspace_root as $root | .packages[]
+		| select(.publish != [])
+		| select(($ARGS.positional | length) == 0 or (.name | IN($ARGS.positional[])))
+		| "\(.name) \(.version) \(.manifest_path | rtrimstr("/Cargo.toml") | ltrimstr($root + "/"))"' \
+		-- "$@" <<< "$metadata")
+	names=()
+	declare -A announced
+	while read -r name version dir; do
+		if [[ -z $name ]] || grep -qxF "$name" <<< "$unreleased"; then
+			continue
+		fi
+		names+=("$name")
+		tag=$name-v$version
+		# A version published by hand, as a crate's first is, has no tag to scan from.
+		if ! git rev-parse --quiet --verify "$tag^{commit}" > /dev/null; then
+			echo "just semver: no tag $tag, so any breaking change in $name fails" >&2
+			continue
+		fi
+		# A crate moved since its release has breaking commits under its old directory too.
+		dirs=("$dir")
+		if ! git cat-file -e "$tag:$dir/Cargo.toml" 2> /dev/null; then
+			manifest=$(git grep -l "^name = \"$name\"\$" "$tag" -- '*Cargo.toml') ||
+				{ echo "just semver: $tag has no manifest for $name" >&2; exit 1; }
+			manifest=${manifest#"$tag:"}
+			dirs+=("${manifest%/Cargo.toml}")
+		fi
+		if [[ -n $(git log -1 -E --format=%h --grep='^[a-z]+(\([^)]*\))?!:' --grep='^BREAKING[ -]CHANGE:' \
+			"$tag..HEAD" -- "${dirs[@]}") ]]; then
+			announced[$name]=1
+		fi
+	done <<< "$crates"
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	# Check one crate's every set despite a breaking change in one, but stop at an error.
+	# cargo-semver-checks exits 100 on a breaking change, and otherwise on an error.
+	check_sets() {
+		local crate=$1 status=0 result name features
+		shift
+		cargo semver-checks check-release --default-features --package "$crate" "$@" || status=$?
+		[[ $status -eq 0 || $status -eq 100 ]] || return "$status"
+		while read -r name features; do
+			[[ $name == "$crate" ]] || continue
+			result=0
+			cargo semver-checks check-release --only-explicit-features --features "$features" \
+				--package "$crate" "$@" < /dev/null || result=$?
+			[[ $result -eq 0 || $result -eq 100 ]] || return "$result"
+			[[ $result -eq 0 ]] || status=$result
+		done <<< "$sets"
+		return "$status"
+	}
+	# Check the crates named in parallel, each apart so its status is its own, and print each
+	# result whole. Leaves the crates that break in `broken`, and fails on any other error.
+	check() {
+		local options=() name status failed=0
+		while [[ $1 != -- ]]; do options+=("$1"); shift; done
+		shift
+		for name in "$@"; do
+			while (( $(jobs -rp | wc -l) >= ${QUEST_WORKERS:-6} )); do wait -n || true; done
+			(
+				status=0
+				check_sets "$name" "${options[@]}" > "$tmp/$name.log" 2>&1 || status=$?
+				echo "$status" > "$tmp/$name.status"
+			) &
+		done
+		wait
+		broken=()
+		for name in "$@"; do
+			cat "$tmp/$name.log" >&2
+			status=$(< "$tmp/$name.status")
+			case $status in
+				0) ;;
+				100) broken+=("$name") ;;
+				*) echo "just semver: could not check $name (exit $status)" >&2; failed=1 ;;
+			esac
+		done
+		return "$failed"
+	}
+	warn() {
+		if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::warning::just semver: $1"; else echo "just semver: warning: $1" >&2; fi
+	}
+	check -- "${names[@]}"
+	strict=()
+	for name in "${broken[@]}"; do
+		if [[ -n ${announced[$name]:-} ]]; then
+			warn "$name breaks its API above, as a breaking commit since its release announces"
+		else
+			strict+=("$name")
+		fi
+	done
+	if [[ ${#strict[@]} -gt 0 && $# -gt 0 ]]; then
+		base=$(git merge-base "${QUEST_BASE:-origin/main}" HEAD)
+		mkdir "$tmp/base"
+		git archive "$base" | tar -x -C "$tmp/base"
+		# The Rattle crates' build scripts list their sources with Git.
+		git init -q "$tmp/base"
+		echo "just semver: checking ${strict[*]} against the merge base $base" >&2
+		candidates=("${strict[@]}")
+		check --baseline-root "$tmp/base" -- "${candidates[@]}"
+		strict=("${broken[@]}")
+		for name in "${candidates[@]}"; do
+			[[ " ${strict[*]} " == *" $name "* ]] ||
+				warn "$name breaks its API since its release, but already did at the merge base"
+		done
+	fi
+	if [[ ${#strict[@]} -gt 0 ]]; then
+		echo "just semver: unannounced breaking changes in ${strict[*]}: fix them, or announce them with a \`!\` commit" >&2
+		exit 1
+	fi
 
 # Interpret the FFI crates' offline tests under Miri, at once, in the flake's .#nightly shell, to
 # catch the undefined behavior in their unsafe code that a native run misses: `just miri
