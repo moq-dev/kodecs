@@ -74,7 +74,7 @@ Shared rules for every child quest:
   `just rattle-package` without `snek` on `PATH`.
 - Several quests touch overlapping crates (`kodecs-opus`, `kodecs-aac`,
   `kodecs-aec`, `kodecs-flv`, `kodecs-mp4`, `kodecs-rtmp`, `kodecs-rtsp`,
-  `kodecs-srt`, `kodecs-h264`, `rattle/kodecs_h265`, `rattle/kodecs_yuv`,
+  `kodecs-srt`, `kodecs-h264`, `kodecs-h265`, `kodecs-yuv`,
   `rattle/rbsp`) and therefore rewrite those crates' `mir/` digests; when a
   parallel sibling lands first, merge `origin/main` cleanly and rerun
   `just rattle-prove` on Linux rather than resolving `mir/` digests by hand.

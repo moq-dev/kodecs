@@ -43,8 +43,8 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
      matching `kodecs-h264/src/error.rt:2` which proves `mir2rs` preserves
      `#[non_exhaustive]` on `.rt` enums.
    - `kodecs-h265`: add `#[non_exhaustive]` to `ParseError`
-     (`rattle/kodecs_h265/src/error.rt:3`, or `kodecs-h265/` if unified first)
-     and `WriteError` (`rattle/kodecs_h265/src/write.rs:86`), updating
+     (`kodecs-h265/src/error.rt:3`)
+     and `WriteError` (`kodecs-h265/src/write.rs:86`), updating
      `MIGRATE.md` with the breaking note (note `kodecs-h265` already has an
      unreleased breaking commit `#870` on `main`).
    - `kodecs-rtsp`: add `#[non_exhaustive]` to `Error`
@@ -55,7 +55,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
    - Update any in-workspace exhaustive `match` arms over those enums (if any)
      and add a compile-fail doctest or test note where helpful.
 2. **Hide `kodecs-h265::decode`'s pre-decoder CTU AST until `Decoder` ships**:
-   - In `rattle/kodecs_h265/src/lib.rs:51-53`, mark `pub mod decode;` as
+   - In `kodecs-h265/src/lib.rs:51-53`, mark `pub mod decode;` as
      `#[doc(hidden)]` (still gated on `#[cfg(feature = "decode")]`) and remove
      the premature public doc-example advertising `decode::CodingTreeUnit`,
      `decode::Picture`, and `decode::SliceData` as stable public API (note in
@@ -105,4 +105,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
 - [mechanical-lints-and-semver-gate](/quest/m1/mechanical-lints-and-semver-gate.md) - adds diff-scoped semver checks to `just ci` (open PR `#863`)
 - [delete-compat-crutches](/quest/m2/delete-compat-crutches.md) - also makes a breaking `kodecs-h265` API cleanup (`NonZeroU32` framerate, `Tools::FALLBACK`)
 - [loop-filters-and-conformance](/quest/m2/h265-software-decoder/loop-filters-and-conformance.md) - exposes the stable public `kodecs_h265::Decoder` API
-- [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) - may move `rattle/kodecs_h265` to `kodecs-h265/`

@@ -64,4 +64,3 @@ Shared rules for every child quest:
 - [transforms-and-intra](/quest/m2/h265-software-decoder/transforms-and-intra.md)
 - [inter-mc-and-mvp](/quest/m2/h265-software-decoder/inter-mc-and-mvp.md)
 - [loop-filters-and-conformance](/quest/m2/h265-software-decoder/loop-filters-and-conformance.md)
-- [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) - may move `rattle/kodecs_h265` to `kodecs-h265/`

@@ -73,7 +73,7 @@ semver-compatible patch release across affected crates.
      soundness comment and a compile-time auto-trait assertion in each crate's
      tests (matching `kodecs-rtmp/src/lib.rs:104`,
      `kodecs-mpegts/src/demux/test.rs:5`, and
-     `rattle/kodecs_h265/src/dpb/test.rs:426`).
+     `kodecs-h265/src/dpb/test.rs:426`).
 4. **Verification**:
    - Run `nix develop --command just ci`, `just rattle-package`, and
      `just semver` on Linux, confirming all auto-trait tests pass and no

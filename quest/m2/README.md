@@ -6,8 +6,7 @@ Finish the native Rattle port of `kodecs-h264` and retire Verus completely
 (`rattle-port/kodecs-h264/`), complete advanced Rattle and AnTT adoption
 (`rattle-advanced-features/` — zero-alloc/OOM-free `Allows.antt`, verified
 SIMD/SWAR/CRC scanning, proof hygiene, and the `snek-v0.3.0` pin bump), prune
-dual Rattle layouts (`unify-rattle-crate-layout.md`) and legacy compat crutches
-(`delete-compat-crutches.md`), refresh `BENCHMARKS.md`
+legacy compat crutches (`delete-compat-crutches.md`), refresh `BENCHMARKS.md`
 (`refresh-benchmarks-report.md`), own the remaining platform and cross-vendor
 hardware video backends (`platform-hw-backends/`), push the post-Rattle codec
 frontier (`h264-beat-x264-live/`, `h265-software-decoder/`,

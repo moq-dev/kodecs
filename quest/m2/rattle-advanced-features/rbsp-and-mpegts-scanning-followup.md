@@ -58,7 +58,7 @@ Decided 2026-12-29 (maintainer, `/quest-plan` audit of `#827`):
      or handle escaped stop-bit scanning cleanly if cheap to prove.
    - Evaluate replacing `BitReader::ebsp`'s eager full-slice byte-by-byte
      prescan (`rattle/rbsp/src/bits.rt:49-82`) with lazy on-demand streaming so
-     callers (now including both `rattle/kodecs_h265/src/parser.rt` and
+     callers (now including both `kodecs-h265/src/parser.rt` and
      `kodecs-h264/src/parser.rt:223-234`, which landed in PR `#766` with a
      4096-byte prefix cap) cannot accidentally trigger an O(NAL_size) scalar
      scan over a full coded slice. If proving lazy `ebsp` is disproportionate

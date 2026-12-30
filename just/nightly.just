@@ -108,8 +108,18 @@ semver:
 		if ! git rev-parse --quiet --verify "$tag^{commit}" > /dev/null; then
 			echo "just semver: no tag $tag, so any breaking change in $name fails" >&2
 			strict+=(--package "$name")
-		elif [[ -n $(git log -1 -E --format=%h --grep='^[a-z]+(\([^)]*\))?!:' --grep='^BREAKING[ -]CHANGE:' \
-			"$tag..HEAD" -- "$dir") ]]; then
+			continue
+		fi
+		# A crate moved since its release has breaking commits under its old directory too.
+		dirs=("$dir")
+		if ! git cat-file -e "$tag:$dir/Cargo.toml" 2> /dev/null; then
+			manifest=$(git grep -l "^name = \"$name\"\$" "$tag" -- '*Cargo.toml') ||
+				{ echo "just semver: $tag has no manifest for $name" >&2; exit 1; }
+			manifest=${manifest#"$tag:"}
+			dirs+=("${manifest%/Cargo.toml}")
+		fi
+		if [[ -n $(git log -1 -E --format=%h --grep='^[a-z]+(\([^)]*\))?!:' --grep='^BREAKING[ -]CHANGE:' \
+			"$tag..HEAD" -- "${dirs[@]}") ]]; then
 			announced+=(--package "$name")
 		else
 			strict+=(--package "$name")

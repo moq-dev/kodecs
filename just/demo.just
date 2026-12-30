@@ -29,8 +29,8 @@ demo-build:
 	mkdir -p demo/dist/pkg
 	cp -a demo/web/. site/public/favicon.svg demo/dist/
 	bun install --cwd demo --frozen-lockfile
-	cp rattle/kodecs_h265/LICENSE demo/dist/assets/kodecs-h265.txt
-	cp rattle/kodecs_h265/LICENSE-rbsp-MIT demo/dist/assets/kodecs-h265-rbsp.txt
+	cp kodecs-h265/LICENSE demo/dist/assets/kodecs-h265.txt
+	cp kodecs-h265/LICENSE-rbsp-MIT demo/dist/assets/kodecs-h265-rbsp.txt
 	cp kodecs-mp4/LICENSE-MIT demo/dist/assets/kodecs-mp4.txt
 	cp kodecs-opus/LICENSE demo/dist/assets/kodecs-opus.txt
 	cp LICENSE-MIT demo/dist/assets/kodecs.txt

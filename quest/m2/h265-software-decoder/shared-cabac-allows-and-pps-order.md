@@ -61,14 +61,14 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
      Rattle decoder modules import `rbsp`'s CABAC engine directly.
    - Delete the duplicated `kodecs-h264/src/engine.rt` +
      `kodecs-h264/proofs/{Registers,States,Decision,Steps,Bins}.antt` and
-     `rattle/kodecs_h265/src/decode/engine.rt` +
-     `rattle/kodecs_h265/proofs/Decode/{Registers,States,Decision,Steps,Bins}.antt`,
+     `kodecs-h265/src/decode/engine.rt` +
+     `kodecs-h265/proofs/Decode/{Registers,States,Decision,Steps,Bins}.antt`,
      keeping codec-specific context tables, initialization, and binarizations
      in each codec.
    - Preserve `kodecs-h264` 99/99 ITU-T H.264.1 conformance, H.264 CABAC decode
      benchmarks (zero regression), and `kodecs-h265` CABAC/CTU syntax tests.
 2. **Tighten `kodecs-h265/specs/Allows.antt` off crate-root infallible `allocations`**:
-   - Currently `rattle/kodecs_h265/specs/Allows.antt` is 98 lines long and
+   - Currently `kodecs-h265/specs/Allows.antt` is 98 lines long and
      still defaults to `("", allocations)` with 3 more explicit infallible
      `allocations` holes (`parser::parse_slice`, `decode::ctu::impl-Ctu::record`,
      `decode::scope::check_scope`) — allowing any new `.rt` function to
@@ -83,7 +83,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
      and `dpb` strictly `no_more`, and collapse redundant per-derived-method
      lines where module-level `no_more` already covers them).
 3. **Support PPS arriving before its SPS (`#878`)**:
-   - In `kodecs-h265`'s `Parser` (`rattle/kodecs_h265/src/parser.rs` and
+   - In `kodecs-h265`'s `Parser` (`kodecs-h265/src/parser.rs` and
      `parser.rt`), when `parse_pps` sees a PPS whose referenced `sps_id` is not
      yet present, retain its validated unescaped syntax bytes (`pps_syntax`
      already checks escape sequences and reads `(pps_id, sps_id)`) as a pending
@@ -106,7 +106,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
        the commit breaking (`!:` / `BREAKING CHANGE:`) and update `MIGRATE.md`
        (landing while `kodecs-h265` already carries an unreleased `0.6 -> 0.7`
        breaking bump). Update `parameter_sets_bind` in
-       `rattle/kodecs_h265/src/tests.rs` and audit every exhaustive `Unit` /
+       `kodecs-h265/src/tests.rs` and audit every exhaustive `Unit` /
        `MissingSps` caller across the workspace and demo: `kodecs-mpegts`,
        `kodecs-h264-reference`, `kodecs-vaapi/src/decode/h265.rs:223-227`, and
        `demo/wasm/src/lib.rs:118-146` (verify with `just demo-build`).
@@ -140,4 +140,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
 - [h265-software-decoder](/quest/m2/h265-software-decoder/README.md)
 - [decoder-core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - Wave 3 H.264 slice decoder; imports the shared `rattle/rbsp` CABAC engine once this lands
 - [prerelease-api-and-semver-hardening](/quest/m1/prerelease-api-and-semver-hardening.md) - hides `kodecs-h265::decode` and marks `ParseError` `#[non_exhaustive]`
-- [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) - may move `rattle/kodecs_h265` to `kodecs-h265/`

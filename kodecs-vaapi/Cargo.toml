@@ -28,7 +28,7 @@ fuzz = []
 [target.'cfg(target_os = "linux")'.dependencies]
 bitflags = "2"
 kodecs-h264 = { path = "../kodecs-h264", version = "0.9.0", default-features = false, features = ["dpb"] }
-kodecs-h265 = { path = "../rattle/kodecs_h265", version = "0.6.0" }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.6.0" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
 thiserror = "2"

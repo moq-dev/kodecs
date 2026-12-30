@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-kodecs-yuv = { path = "../../rattle/kodecs_yuv" }
+kodecs-yuv = { path = ".." }
 
 [[bin]]
 name = "yuv_convert"

@@ -1,5 +1,4 @@
 [workspace]
-# Native Rattle crates live under rattle/ with the module names snek expects.
 members = [
     "kodecs-aac",
     "kodecs-aac-harness",
@@ -10,6 +9,7 @@ members = [
     "kodecs-h264",
     "kodecs-h264-harness",
     "kodecs-h264-reference",
+    "kodecs-h265",
     "kodecs-mp4",
     "kodecs-mpegts",
     "kodecs-nvenc",
@@ -24,8 +24,7 @@ members = [
     "kodecs-vaapi",
     "kodecs-videotoolbox",
     "kodecs-webrtc",
-    "rattle/kodecs_h265",
-    "rattle/kodecs_yuv",
+    "kodecs-yuv",
 ]
 # What `just ci` builds and tests: every member but kodecs-h264-reference, which loads OpenH264 and
 # binds libavcodec, so `just ci` tests it apart on Linux, with `just reference`.
@@ -38,6 +37,7 @@ default-members = [
     "kodecs-flv",
     "kodecs-h264",
     "kodecs-h264-harness",
+    "kodecs-h265",
     "kodecs-mp4",
     "kodecs-mpegts",
     "kodecs-nvenc",
@@ -52,8 +52,7 @@ default-members = [
     "kodecs-vaapi",
     "kodecs-videotoolbox",
     "kodecs-webrtc",
-    "rattle/kodecs_h265",
-    "rattle/kodecs_yuv",
+    "kodecs-yuv",
 ]
 resolver = "3"
 

@@ -69,12 +69,12 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      adoption is tracked in
      [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md).
 2. **Delete obsolete `mir2rs` workarounds unlocked by `snek-v0.3.0`**:
-   - **`rattle/kodecs_yuv/src/color.rt:77-86`** (`lower` & `stack`): delete
+   - **`kodecs-yuv/src/color.rt:77-86`** (`lower` & `stack`): delete
      the `u16x16 -> u32x8` bitcast-shift-mask workaround now that uniform SIMD
      shifts lower to scalar runtime calls (`kixel-ai/snek` `2b6f03a385`), and
      verify native + `wasm32 +simd128` speed and accuracy tests.
    - **Per-function AVX2 + SSSE3/SSE4.1 lowering (`kixel-ai/snek` `a42d37caae`)**:
-     verify `kodecs-h264`, `kodecs-aac`, `kodecs-aec`, `rattle/kodecs_yuv`,
+     verify `kodecs-h264`, `kodecs-aac`, `kodecs-aec`, `kodecs-yuv`,
      and `rattle/rbsp` SIMD parity tests and binary sizes improve without
      regressions, and re-evaluate per-function AVX2 on `kodecs-opus`'s four
      lane-vectorized kernels (using kebab-case `avx2-roots` per
@@ -89,7 +89,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `snek-v0.3.0`)**: delete the manually duplicated Rust reimplementations of
      `Sps::visible_rectangle`, `Sps::max_dpb_size`,
      `SpsMetadata::visible_rectangle`, and `Pps::scaling_lists` in
-     `rattle/kodecs_h265/src/parser.rs:365-466` once `&self` methods on
+     `kodecs-h265/src/parser.rs:365-466` once `&self` methods on
      `Vec`-containing `Value` structs are accepted across the `mir2rs`
      boundary (otherwise leave a follow-up note pointing to `kixel-ai/snek#629`).
    - **Automatic `RefUnwindSafe` on opaque `mir2rs` handles
@@ -112,9 +112,8 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `kodecs-flv/build.rs`, `kodecs-h264/build.rs`, `kodecs-mp4/build.rs`,
      `kodecs-mpegts/build.rs`, `kodecs-opus/build.rs`, `kodecs-rtmp/build.rs`,
      `kodecs-rtsp/build.rs`, `kodecs-srt/build.rs`, `kodecs-webrtc/build.rs`,
-     `rattle/kodecs_h265/build.rs:86`, `rattle/kodecs_yuv/build.rs`; note
-     `rattle/kodecs_h265` and `rattle/kodecs_yuv` may move to top-level via
-     PR #894, and PR #889 adds `mir2rs_scalar` across the remaining crates),
+     `kodecs-h265/build.rs:86`, `kodecs-yuv/build.rs`; note PR #889 adds
+     `mir2rs_scalar` across the remaining crates),
      dropping stale `unexpected_cfgs` suppressions where no longer needed. Keep per-crate
      `build.rs` declarations so standalone crates.io tarballs build
      warning-free, and add them to `Cargo.toml:70` if workspace harnesses
@@ -168,7 +167,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `kixel-ai/snek#675`'s tightened dispatch cfg.
    - Keep in-crate `#[cfg(test)]` `allow_avx2` callers (`kodecs-h264`,
      `kodecs-aec/src/test.rs:72-77`,
-     `kodecs-rbsp-harness/src/test.rs:7,12`, `rattle/kodecs_yuv/src/test.rs:93-95`)
+     `kodecs-rbsp-harness/src/test.rs:7,12`, `kodecs-yuv/src/test.rs:93-95`)
      functional under `cfg(test)`.
 4. **Verification**:
    - Run `nix develop --command just ci`, `just rattle-package`,
@@ -204,7 +203,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 
 ## Related
 
-- [kixel-ai/snek#629](https://github.com/kixel-ai/snek/issues/629) - borrowed `&T` views for `rattle/kodecs_h265/src/parser.rs` deduplication
+- [kixel-ai/snek#629](https://github.com/kixel-ai/snek/issues/629) - borrowed `&T` views for `kodecs-h265/src/parser.rs` deduplication
 - [kixel-ai/snek#675](https://github.com/kixel-ai/snek/pull/675) - private SIMD test overrides and removed `unexpected_cfgs` suppression
 - [kixel-ai/snek#702](https://github.com/kixel-ai/snek/pull/702) - unified strict kebab-case `snek.toml` manifest parsing
 - [kixel-ai/snek#705](https://github.com/kixel-ai/snek/pull/705) - `rpkg` schema v2, exact `From`/`TryFrom`, callback refusals, and `needs_64bit` 32-bit guards

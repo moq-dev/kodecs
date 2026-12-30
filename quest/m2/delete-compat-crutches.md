@@ -39,8 +39,7 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
    - Document the removal in `kodecs-mp4/MIGRATE.md`.
 2. **Make `kodecs-h265` framerate misuse-proof and remove `Tools::FALLBACK` (breaking `0.6 -> 0.7`)**:
    - Change `VpsBuilder::framerate` and `SpsBuilder::framerate` in
-     `kodecs-h265` (`rattle/kodecs_h265/src/write.rs` or `kodecs-h265/src/write.rs`
-     if unified first) from `u32` to `NonZeroU32`, deleting the silent
+     `kodecs-h265` (`kodecs-h265/src/write.rs`) from `u32` to `NonZeroU32`, deleting the silent
      `framerate(0) -> time_scale = 1` fallback.
    - Delete `Tools::FALLBACK` and any tests/docs referencing it.
    - Update workspace callers (`kodecs-vaapi/src/encode/h265.rs`, which `#847`
@@ -61,7 +60,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 ## Required
 
 - [h265-writer-and-mp4-poison-fixes](/quest/m1/h265-writer-and-mp4-poison-fixes.md) - lands the `kodecs-vaapi` `.max(1)` migration and `SpsBuilder` validation fixes first (open PR `#847`)
-
-## Related
-
-- [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) - may move `rattle/kodecs_h265` to `kodecs-h265/`

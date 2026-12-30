@@ -41,7 +41,7 @@ than its level allows is `ParseError::Level`.
 The parser reports malformed syntax as a `ParseError`, never a panic. `Parser` reads the
 base layer. NAL units of a higher layer, and the multilayer and 3D extensions
 only they use, are `ParseError::Unsupported`. The
-[fuzz targets](https://github.com/moq-dev/kodecs/tree/main/rattle/kodecs_h265/fuzz)
+[fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h265/fuzz)
 exercise parsing and decoding whole streams. [Migration notes](MIGRATE.md) cover each breaking release.
 
 The bit reader refuses unescaped payloads over 256 MiB with `ParseError::Budget`

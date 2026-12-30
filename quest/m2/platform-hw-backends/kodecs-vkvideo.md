@@ -29,8 +29,7 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
   `StdVideoH264`/`StdVideoH265` parameter-set math; combining encode and
   stateless decode into one `[L]` PR).
 - ✅ Gate `kodecs-vkvideo` behind finishing the `kodecs-h264` native Rattle
-  port (including Verus retirement) and
-  [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) so agents
+  port (including Verus retirement) so agents
   converge on finishing core codec infrastructure before opening a 4th new
   hardware backend crate (rejected: keeping `kodecs-vkvideo` unblocked right
   now; dropping `kodecs-vkvideo` completely).
@@ -76,7 +75,6 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
 - [decoder-core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - converge on finishing `kodecs-h264`'s Rattle port before opening another HW backend crate
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - converge on finishing `kodecs-h264`'s Rattle port before opening another HW backend crate
 - [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md) - finish retiring Verus before opening another HW backend crate
-- [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) - land unified top-level `kodecs-h265/` layout before another crate depends on it
 
 ## Related
 

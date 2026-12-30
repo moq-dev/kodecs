@@ -37,7 +37,7 @@ contract):
   `0.6.x` patch; taking an immediate breaking `0.6 -> 0.7` bump right after
   `#791`; dropping the fixes).
 
-1. **`kodecs-h265` header writer (`rattle/kodecs_h265/src/{write.rs,write.rt}`) and `kodecs-vaapi`**:
+1. **`kodecs-h265` header writer (`kodecs-h265/src/{write.rs,write.rt}`) and `kodecs-vaapi`**:
    - **Preserve `0.6.x` `framerate(0)` compatibility while eliminating the silent surprise**:
      - `kodecs_vaapi::encode::Config::framerate` (`kodecs-vaapi/src/encode.rs:176-177`)
        documents `"0 when unknown"` and passes `config.framerate` straight to
@@ -99,8 +99,8 @@ contract):
    - Update `kodecs-mp4/README.md:56`, rustdoc comments, `kodecs-mp4/src/fuzz.rs:111-112`,
      and unit tests to expect `Error::State` on post-error reuse.
 3. **Verification**:
-   - Run `just rattle-prove` on Linux for `rattle/kodecs_h265` and commit
-     refreshed `rattle/kodecs_h265/mir/` records.
+   - Run `just rattle-prove` on Linux for `kodecs-h265` and commit
+     refreshed `kodecs-h265/mir/` records.
    - Run `nix develop --command just ci`, `just rattle-package`, and
      `just semver` confirming `kodecs-h265`, `kodecs-vaapi`, and `kodecs-mp4`
      remain API-compatible with `0.6.0`, `0.11.0`, and `0.2.0`.

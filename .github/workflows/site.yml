@@ -13,7 +13,6 @@ on:
       - just/site.just
       - llms.txt
       - kodecs-*/Cargo.toml
-      - rattle/*/Cargo.toml
       - .github/workflows/site.yml
 
 permissions:

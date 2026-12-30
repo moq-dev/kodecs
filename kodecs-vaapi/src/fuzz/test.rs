@@ -5,7 +5,7 @@ use super::*;
 /// bookkeeping, which the DPB models check.
 const MIRI_STREAMS: [&str; 2] = [
 	"kodecs-h264/tests/data/main_64x64_yellow_5f.h264",
-	"rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265",
+	"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
 ];
 
 /// Picture-aligned seeds reach the DPB and the driver. Whole-stream seeds also

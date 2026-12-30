@@ -31,7 +31,7 @@ deblocking and SAO filters
      (with boundary filter), and Angular modes 2..34 (with 1/32-pel
      interpolation and post-filtering for modes 10 and 26) across 4x4 to 32x32
      TBs, consuming the derived luma/chroma intra modes from
-     `kodecs_h265::decode` (`rattle/kodecs_h265/src/decode/`).
+     `kodecs_h265::decode` (`kodecs-h265/src/decode/`).
    - Verify SIMD vs scalar bit-exactness across every mode and block size.
 3. **End-to-end intra-only decode verification and scalar-kernel retirement**:
    - Wire transforms + intra prediction onto the coding tree units of

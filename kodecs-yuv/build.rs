@@ -23,13 +23,13 @@ fn main() {
 		println!("cargo::rerun-if-changed=src/generated");
 		here.join("src/generated")
 	} else {
-		for path in ["../../snek.toml", "../../just/rattle.py", "proofs", "specs"] {
+		for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs"] {
 			println!("cargo::rerun-if-changed={path}");
 		}
 		watch_rattle_sources("src");
 		let dir = out.join("generated");
 		let status = Command::new("python")
-			.current_dir(here.join("../.."))
+			.current_dir(here.join(".."))
 			.args(["just/rattle.py", "emit", "kodecs_yuv"])
 			.arg(&dir)
 			.status()

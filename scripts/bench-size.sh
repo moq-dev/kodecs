@@ -45,9 +45,7 @@ finish() {
 
 # Print a path dependency on a workspace crate with the given features.
 dependency() {
-	local path=$1
-	if [[ $path == kodecs-yuv ]]; then path=rattle/kodecs_yuv; fi
-	echo "$1 = { path = \"$root/$path\", default-features = false, features = [$2] }"
+	echo "$1 = { path = \"$root/$1\", default-features = false, features = [$2] }"
 }
 
 build_native() {

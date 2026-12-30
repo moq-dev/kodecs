@@ -80,7 +80,7 @@ fn caps_h265_pictures_started_in_one_access_unit() {
 		mock::{Mock, State},
 		Codec,
 	};
-	let stream = data("rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
 	let (display, mock) = Mock::open(State::default());
 	probe(&display, Codec::H265, None).unwrap();
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
@@ -330,7 +330,7 @@ fn an_sps_change_forgets_the_previous_order_count() {
 
 /// `main_64x64_bframes_10f.h265`: its parameter sets, then its pictures in decoding order.
 fn h265_pictures() -> (Vec<u8>, Vec<Vec<u8>>) {
-	let stream = data("rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
 	let starts: Vec<_> = (0..stream.len() - 3)
 		.filter(|&at| stream[at..].starts_with(&[0, 0, 1]))
 		.collect();

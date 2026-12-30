@@ -118,11 +118,7 @@ lint:
 	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
 	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.
 	found=0
-	doc_dirs=(kodecs-*/)
-	shopt -s nullglob
-	doc_dirs+=(rattle/*/src/)
-	shopt -u nullglob
-	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' "${doc_dirs[@]}" || found=$?
+	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' kodecs-*/ || found=$?
 	if [ "$found" -ne 1 ]; then
 		echo 'use no_run, not ignore, for a doc example that cannot run here' >&2
 		exit 1
@@ -167,7 +163,6 @@ lint:
 		fi
 	done
 	# Each published crate has a README link. Check every inline local link, including examples.
-	# Manifest paths are workspace-relative because native Rattle crates live under rattle/.
 	crates=$(cargo metadata --no-deps --format-version 1 --locked |
 		python -c '
 	import json, pathlib, sys, tomllib
@@ -197,7 +192,7 @@ lint:
 	done <<< "$links"
 	python site/check.py
 
-# Cargo package names can differ from their directories under rattle/.
+# The packages `just check` and `just test` cover when none are named.
 [private]
 default-crates:
 	#!/usr/bin/env bash

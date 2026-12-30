@@ -10,5 +10,4 @@ result
 vgcore.*
 
 # snek materializes Rust only while packaging.
-/rattle/**/src/generated/
 /kodecs-*/**/src/generated/

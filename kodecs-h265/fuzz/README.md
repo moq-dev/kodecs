@@ -17,7 +17,3 @@ just fuzz h265_decode -- -max_total_time=300
 `tests/data` seeds the corpus with libx265 streams and a camera's; libFuzzer
 writes what it discovers to `corpus/<target>/`, which `.gitignore` keeps out of git.
 A crashing input, once fixed, goes in `regressions/<target>/` (empty until the first), which `just test` replays.
-
-Snek includes the fuzz manifest and regression inputs in the source hashes.
-After changing either, run `just rattle-prove` on x86-64 or ARM64 Linux and commit
-the refreshed `mir/` records with the change.

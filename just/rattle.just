@@ -1,4 +1,4 @@
-# Both layouts share discovery with release. With no Rattle sources or manifests,
+# Checks share crate discovery with release. With no Rattle sources or manifests,
 # these recipes return before even looking for the toolchain or its sandbox.
 [doc("Fetch verified MIR, proving unpublished changes locally on x86-64 or ARM64 Linux.")]
 rattle-check:

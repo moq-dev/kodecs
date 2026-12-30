@@ -214,8 +214,9 @@ def workspace(files, crates, cleanup, program=None):
     subprocess.run(["git", "init", "--quiet", root], check=True)
     reflink_copy(Path("snek.toml"), root / "snek.toml")
     for port in ports:
-        if location(Path(port)).exists():
-            sys.exit(f"{port} conflicts with {location(Path(port))}")
+        # Fuzzing output that Git ignored stays behind when a crate moves out of rattle/.
+        if (old := location(Path(port))).exists():
+            sys.exit(f"{old} conflicts with {port}. If it is left over from before the crate moved, delete it.")
     if program is not None:
         deps = rattle_dependencies(crates)
         if program not in deps:

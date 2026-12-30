@@ -49,8 +49,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      - `kodecs-h264/Cargo.toml:14-28`
      - `kodecs-opus/Cargo.toml:3-17`
      - `kodecs-rtmp/Cargo.toml:10-26`
-     - `rattle/kodecs_h265/Cargo.toml:9-21` (or `kodecs-h265/Cargo.toml` if
-       PR #894 lands first)
+     - `kodecs-h265/Cargo.toml:9-21`
    - Add missing `/specs/**` and `/proofs/**` entries so each packaged `.crate`
      contains all of its own `.rt`/`.antt` files listed under its
      `rattle/<crate>/` prefix in `mir/sources.sha256` (matching
@@ -58,11 +57,11 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      - Missing both `/specs/**` and `/proofs/**`: `kodecs-flv/Cargo.toml`,
        `kodecs-rtsp/Cargo.toml`, `kodecs-webrtc/Cargo.toml`
      - Missing `/specs/**`: `kodecs-mp4/Cargo.toml`, `kodecs-mpegts/Cargo.toml`,
-       `rattle/kodecs_yuv/Cargo.toml` (or `kodecs-yuv/Cargo.toml` after PR #894)
+       `kodecs-yuv/Cargo.toml`
    - Preserve `mir/cases.txt` wherever packaged crate tests read it via
      `include_str!` (`kodecs-h264/src/decode/cases.rs:22`,
      `kodecs-opus/src/safe/test/range.rs:5`, `kodecs-rtmp/src/test.rs:9`,
-     `rattle/kodecs_h265/src/tests.rs:14,67,169`, `kodecs-aac/src/fuzz.rs:154`,
+     `kodecs-h265/src/tests.rs:14,67,169`, `kodecs-aac/src/fuzz.rs:154`,
      `kodecs-aec/src/test.rs:6`) — verify every crate's tests before narrowing
      any `/mir/**` glob.
 3. **`just/rattle.py` centralized SHA-256 verification and scoped release env**:
@@ -101,20 +100,20 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `kodecs-h264/build.rs:76` `simd_runtime` if still present,
      `kodecs-mp4/build.rs:57-71` / `kodecs-aec/build.rs:86-89` /
      `kodecs-opus/build.rs:67-72` `pub use api::*;` stripping,
-     `rattle/kodecs_yuv/build.rs:44-54` `isolate_lowest_one` patch if still
+     `kodecs-yuv/build.rs:44-54` `isolate_lowest_one` patch if still
      present) — do not copy `snek/tests/consumer/build.rs`'s ~250-line
      pure-std SHA-256 verifier into 13 `build.rs` files.
    - Update all 13 published Rattle `build.rs` scripts (`kodecs-aac`,
      `kodecs-aec`, `kodecs-flv`, `kodecs-h264`, `kodecs-mp4`, `kodecs-mpegts`,
      `kodecs-opus`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`, `kodecs-webrtc`,
-     `rattle/kodecs_h265`, `rattle/kodecs_yuv`) with lightweight zero-hasher
+     `kodecs-h265`, `kodecs-yuv`) with lightweight zero-hasher
      guards:
      - Fix the 3 existing packaged-mode guard bugs so every crate gates
        strictly on `Cargo.toml.orig`: `kodecs-aac/build.rs:24` (currently
        checks `generated.exists()` instead of `Cargo.toml.orig`),
-       `rattle/kodecs_h265/build.rs:24` (currently falls through to `emit` if
+       `kodecs-h265/build.rs:24` (currently falls through to `emit` if
        `src/generated/lib.rs` is missing in an archive), and
-       `rattle/kodecs_yuv/build.rs:22-25` (currently skips packaged validation
+       `kodecs-yuv/build.rs:22-25` (currently skips packaged validation
        altogether).
      - In packaged mode (`Cargo.toml.orig` present): assert
        `src/generated/lib.rs`, `src/generated/manifest.sha256`,

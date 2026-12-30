@@ -6,7 +6,7 @@ Close the two largest verification gaps in our Rattle translation layer—which
 sits outside Rattle's 64-bit MIR proof—by extending `just miri` and `quest.toml`
 to run Miri over `--cfg mir2rs_scalar` smoke/parity tests across our Rattle
 crates and enabling `test-32bit = true` across the remaining 12 `snek.toml`
-manifests (currently set only on `rattle/kodecs_yuv` and `rattle/rbsp`) so
+manifests (currently set only on `kodecs-yuv` and `rattle/rbsp`) so
 32-bit `usize`/`NonZero` and `unsafe` runtime bugs like
 [kixel-ai/snek#719](https://github.com/kixel-ai/snek/issues/719) are caught
 mechanically before shipping to `wasm32` or `armv7`.
@@ -28,12 +28,12 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
   Rattle crates without 32-bit target tests after `kixel-ai/snek#719`).
 
 1. **Enable `test-32bit = true` across all Rattle `snek.toml` manifests**:
-   - Currently only `rattle/kodecs_yuv/snek.toml:4` and `rattle/rbsp/snek.toml:5`
+   - Currently only `kodecs-yuv/snek.toml:4` and `rattle/rbsp/snek.toml:5`
      set `test-32bit = true`.
    - Enable `test-32bit = true` in the other 12 crate `snek.toml` files
      (`kodecs-aac`, `kodecs-aec`, `kodecs-flv`, `kodecs-h264`, `kodecs-mp4`,
      `kodecs-mpegts`, `kodecs-opus`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`,
-     `kodecs-webrtc`, `rattle/kodecs_h265`).
+     `kodecs-webrtc`, `kodecs-h265`).
    - Run `just rattle-prove` on Linux and verify every crate's 32-bit
      translation passes; if any crate hits an upstream 32-bit `mir2rs` bug
      (such as `kixel-ai/snek#719` or `kixel-ai/snek#681`), file/append a

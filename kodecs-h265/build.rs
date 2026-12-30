@@ -45,9 +45,9 @@ fn main() {
 	}
 
 	for path in [
-		"../../snek.toml",
-		"../../just/rattle.py",
-		"../rbsp",
+		"../snek.toml",
+		"../just/rattle.py",
+		"../rattle/rbsp",
 		"proofs",
 		"specs",
 		"mir",
@@ -60,7 +60,7 @@ fn main() {
 	// even when a Git dependency is built without running the workspace recipes.
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("generated");
 	let mut emit = Command::new("python");
-	emit.current_dir("../..")
+	emit.current_dir("..")
 		.args(["just/rattle.py", "emit", "kodecs_h265"])
 		.arg(&out);
 	if matches!(env::var("OPT_LEVEL").unwrap().as_str(), "s" | "z") {

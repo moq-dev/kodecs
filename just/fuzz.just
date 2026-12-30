@@ -16,7 +16,7 @@ fuzz *args:
 	shift
 
 	shopt -s nullglob
-	shims=(./*/fuzz/fuzz_targets/"$target".rs ./rattle/*/fuzz/fuzz_targets/"$target".rs)
+	shims=(./*/fuzz/fuzz_targets/"$target".rs)
 	shopt -u nullglob
 	if [[ ${#shims[@]} -ne 1 ]]; then
 		echo "expected one fuzz target named $target, found ${#shims[@]}: ${shims[*]}" >&2
@@ -24,10 +24,9 @@ fuzz *args:
 	fi
 	crate_root=$(dirname "$(dirname "$(dirname "${shims[0]}")")")
 	crate=$(basename "$crate_root")
-	package=${crate//_/-}
 	dir=$crate_root/fuzz
 
-	if [[ $package == kodecs-opus-harness ]]; then
+	if [[ $crate == kodecs-opus-harness ]]; then
 		just fetch-builds
 	fi
 
@@ -35,9 +34,9 @@ fuzz *args:
 		# Regenerate the seeds, so the corpus follows the code rather than a stale run.
 		# On Unix, run under .#fuzz so callers like fuzz.yml need only .#just, not stable .#ci.
 		if command -v cygpath > /dev/null; then
-			cargo run --locked -q -p "$package" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+			cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
 		else
-			nix develop .#fuzz --command cargo run --locked -q -p "$package" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+			nix develop .#fuzz --command cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
 		fi
 	fi
 	mkdir -p "$dir"/corpus/"$target"

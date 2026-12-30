@@ -16,7 +16,7 @@ x64=(
 x64_only=(kernels)
 
 targets=()
-for shim in kodecs-*/fuzz/fuzz_targets/*.rs rattle/*/fuzz/fuzz_targets/*.rs; do
+for shim in kodecs-*/fuzz/fuzz_targets/*.rs; do
 	name=${shim##*/}
 	targets+=("${name%.rs}")
 done

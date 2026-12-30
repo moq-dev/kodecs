@@ -5,8 +5,7 @@ use crate::decode::{Decoder as VaDecoder, Inner};
 use crate::mock::{Mock, State, SurfaceStatus};
 use crate::VAEntrypoint;
 
-pub(super) const STREAM: &[u8] =
-	include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
+pub(super) const STREAM: &[u8] = include_bytes!("../../../../kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
 
 /// Pick NAL units in order, skipping intervening pictures and SEI.
 fn unit(stream: &[u8], kinds: &[u8]) -> Vec<u8> {
@@ -78,7 +77,7 @@ fn rejected_trailing_pictures_preserve_the_references_and_output_order() {
 
 #[test]
 fn dependent_segments_require_the_same_sequence() {
-	let stream = include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let stream = include_bytes!("../../../../kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265");
 	let mut pps = unit(stream, &[34]);
 	pps[5] |= 0x20; // dependent_slice_segments_enabled_flag after two zero ids.
 	let mut sps = unit(stream, &[33]);
@@ -254,7 +253,7 @@ fn rejected_sequence_change_restores_the_active_context_and_pending_output() {
 	let sequence = h265(&decoder).sequence.clone().unwrap();
 
 	// The 200x130 parameter sets and the first P slice, without its IDR.
-	let other = include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let other = include_bytes!("../../../../kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265");
 	let change = unit(other, &[33, 34, 1]);
 	let error = decoder.submit(&change, 99).unwrap_err();
 	assert_eq!(error.kind, DecodeErrorKind::MissingReference);
@@ -331,7 +330,7 @@ fn a_skipped_rasl_picture_keeps_the_active_sequence() {
 	let (mut decoder, mock) = decoder();
 	decoder.submit(&unit(STREAM, &[21]), 0).unwrap();
 	let sequence = h265(&decoder).sequence.clone().unwrap();
-	let other = include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let other = include_bytes!("../../../../kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265");
 	let mut rasl = unit(other, &[1]);
 	rasl[3] = 9 << 1;
 	let change = [unit(other, &[33, 34]), rasl].concat();

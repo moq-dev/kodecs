@@ -100,7 +100,7 @@ paths = [
     "kodecs-h264/",
     "kodecs-h264-harness/",
     "rattle/rbsp/",
-    "rattle/kodecs_h265/",
+    "kodecs-h265/",
 ]
 inputs = [
     "clippy.toml",
@@ -181,7 +181,7 @@ inputs = [
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
     "kodecs-h264/tests/data/",
-    "rattle/kodecs_h265/",
+    "kodecs-h265/",
     "rattle/rbsp/",
 ]
 run = "just miri kodecs-vaapi"
@@ -206,7 +206,7 @@ inputs = [
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
     "kodecs-h264/tests/data/",
-    "rattle/kodecs_h265/",
+    "kodecs-h265/",
     "rattle/rbsp/",
 ]
 run = "just miri kodecs-nvenc"

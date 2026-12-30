@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 kodecs-h264 = { path = "../../kodecs-h264" }
-kodecs-yuv = { path = "../../rattle/kodecs_yuv" }
+kodecs-yuv = { path = "../../kodecs-yuv" }
 wasm-bindgen = "=0.2.130"
 
 [profile.release]
