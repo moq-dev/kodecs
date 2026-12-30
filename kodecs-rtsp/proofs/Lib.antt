@@ -12,10 +12,7 @@ from Rattle.kodecs_rtsp.crate.needs use
   video-impl-Video-complete_one-invariant_of-self-2-goal,
   video-impl-Video-complete-loop-self-init-goal,
   video-impl-Video-complete-loop-self-preserved-goal,
-  video-impl-Video-complete-loop-self-smaller-goal,
-  video-start_code-loop-found-init-goal,
-  video-start_code-index-requires-goal,
-  video-start_code-loop-found-preserved-goal
+  video-impl-Video-complete-loop-self-smaller-goal
 
 pub extended : (n m : ℕ) (xs : List rtp-Parameter) → Fits n xs → n ≤ m → Fits m xs
 extended n m xs all more i d below = grind (all i d below)
@@ -49,10 +46,3 @@ pub video-impl-Video-complete-loop-self-preserved {𝓁} : video-impl-Video-comp
 video-impl-Video-complete-loop-self-preserved known = grind_qf
 pub video-impl-Video-complete-loop-self-smaller {𝓁} : video-impl-Video-complete-loop-self-smaller-goal {𝓁}
 video-impl-Video-complete-loop-self-smaller known = grind_qf
-
-pub video-start_code-loop-found-init {𝓁} : video-start_code-loop-found-init-goal {𝓁}
-video-start_code-loop-found-init known = grind_qf
-pub video-start_code-index-requires {𝓁} : video-start_code-index-requires-goal {𝓁}
-video-start_code-index-requires known = grind
-pub video-start_code-loop-found-preserved {𝓁} : video-start_code-loop-found-preserved-goal {𝓁}
-video-start_code-loop-found-preserved known = grind_qf

@@ -2,7 +2,6 @@
 //! Decode order only. A packet boundary never implicitly completes a NAL or AU.
 use crate::rtp::{Kind, Parameter, Unit};
 use crate::wire::Error;
-use core::slice::words::find_byte;
 
 #[derive(Drop)]
 pub struct Video {
@@ -63,18 +62,8 @@ fn recovery(body: &[u8]) -> bool {
 // Return the first Annex-B delimiter, preferring the four-byte form so its
 // leading zero does not remain attached to the preceding NAL.
 fn start_code(data: &[u8]) -> Option<(usize, usize)> {
-    let mut from = 0;
-    while let Some(found) = find_byte(0, &data[from..]) {
-        let Some(offset) = from.checked_add(found) else { break };
-        if offset > data.len() { break; }
-        let Some(rest) = data.get(offset..) else { break };
-        if let &[0,0,0,1,..] = rest { return Some((offset, 4)); }
-        if let &[0,0,1,..] = rest { return Some((offset, 3)); }
-        let Some(next) = offset.checked_add(1) else { break };
-        if next > data.len() { break; }
-        from = next;
-    }
-    None
+    let offset = rbsp::start_code::find(data)?;
+    if offset > 0 && data[offset - 1] == 0 { Some((offset - 1, 4)) } else { Some((offset, 3)) }
 }
 
 impl Video {

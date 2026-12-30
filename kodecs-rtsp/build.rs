@@ -68,7 +68,7 @@ mod {name};
 }
 
 fn emit(out: &Path) {
-	for path in ["../snek.toml", "../just/rattle.py", "proofs", "mir"] {
+	for path in ["../snek.toml", "../just/rattle.py", "../rattle/rbsp", "proofs", "mir"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
 	watch_rattle_sources("src");

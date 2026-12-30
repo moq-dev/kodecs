@@ -1,7 +1,6 @@
 //! Annex B access-unit assembly. The shell searches for the common 00 00 01
 //! suffix, calls each codec's boundary parser, and moves the bytes we select.
 use crate::spans::Spans;
-use core::slice::words::find_byte;
 
 #[derive(Clone, Copy, Drop)]
 pub struct Stamp {
@@ -13,17 +12,7 @@ const EMPTY: Stamp = Stamp { pts: None, reorder: None };
 
 /// The first Annex-B delimiter, used by the shell for acquisition and steady-state scans.
 pub fn find_start_code(data: &[u8]) -> Option<usize> {
-    let mut from = 0;
-    while let Some(found) = find_byte(0, &data[from..]) {
-        let Some(at) = from.checked_add(found) else { break };
-        if at > data.len() { break; }
-        let Some(rest) = data.get(at..) else { break };
-        if let &[0, 0, 1, ..] = rest { return Some(at); }
-        let Some(next) = at.checked_add(1) else { break };
-        if next > data.len() { break; }
-        from = next;
-    }
-    None
+    rbsp::start_code::find(data)
 }
 
 // The delay is modulo the 33-bit field. Keep the existing two-second

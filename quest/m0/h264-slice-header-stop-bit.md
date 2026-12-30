@@ -137,4 +137,3 @@ Decided 2026-12-30 (triage, `/quest-import` of
 - [#918](https://github.com/moq-dev/kodecs/issues/918) - live `report-run.sh` Fuzz tracker that auto-closes on green Fuzz
 - [#919](https://github.com/moq-dev/kodecs/issues/919) - closed duplicate Fuzz alert
 - [#851](https://github.com/moq-dev/kodecs/pull/851) - open PR editing `rattle/rbsp/src/bits.rt`
-- [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - sibling quest for `#851`

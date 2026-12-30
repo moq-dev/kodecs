@@ -7,12 +7,6 @@ use Rattle.kodecs_mpegts.specs as specs
 abbrev pub packet-frame {𝓁} : given.packet-frame-given {𝓁, _}
 packet-frame = record { candidates = λ _. ⊤; candidates-measure = λ now. length now.data - now.i }
 
-abbrev pub video-find_start_code {𝓁} : given.video-find_start_code-given {𝓁, _}
-video-find_start_code = record {
-  loop-found = λ now. now.from ≤ length now.data.now;
-  loop-found-measure = λ now. length now.data - now.from;
-}
-
 abbrev pub psi-crc32 {𝓁} : given.psi-crc32-given {𝓁, _}
 psi-crc32 = record {
   loop-byte = λ now. specs.crc32 now.bytes.now ≡ specs.crc32_from

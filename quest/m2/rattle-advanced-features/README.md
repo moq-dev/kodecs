@@ -86,7 +86,6 @@ Shared rules for every child quest:
 - [opus-box-no-more](/quest/m2/rattle-advanced-features/opus-box-no-more.md) - Opus `no_more` proof directly over `Box`, waiting on [rattle#144](https://github.com/kixel-ai/rattle/issues/144)
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
-- [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
 - [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness once `kixel-ai/snek#691` ships
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure

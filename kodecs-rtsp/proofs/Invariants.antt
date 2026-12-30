@@ -1,19 +1,12 @@
-from RattleGenerated.Prelude use ThisTarget, length, ⊤, ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use ThisTarget, length, ⊤, ◌-◌
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kodecs_rtsp.crate.given use video-impl-Video-complete-given
-from Rattle.kodecs_rtsp.crate.given use video-start_code-given
 from Rattle.kodecs_rtsp.crate.given use session-impl-Driver-receive-given
 abbrev pub video-impl-Video-complete {𝓁} : video-impl-Video-complete-given {𝓁, _}
 video-impl-Video-complete = record {
   loop-self = λ now. ⊤;
   loop-self-measure = λ now. now.end - now.search;
-}
-
-abbrev pub video-start_code {𝓁} : video-start_code-given {𝓁, _}
-video-start_code = record {
-  loop-found = λ now. now.from ≤ length now.data.now;
-  loop-found-measure = λ now. length now.data - now.from;
 }
 
 abbrev pub session-impl-Driver-receive {𝓁} : session-impl-Driver-receive-given {𝓁, _}

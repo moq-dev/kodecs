@@ -45,7 +45,11 @@ impl<'a> BitReader<'a> {
         })
     }
 
-    /// The bits of an escaped NAL payload, without materializing its RBSP.
+    /// The bits of a bounded escaped NAL prefix, without materializing its RBSP.
+    ///
+    /// This constructor validates and counts the supplied prefix eagerly. Callers
+    /// parsing a header must cap the slice to the syntax prefix they need instead
+    /// of passing an entire coded slice.
     pub fn ebsp(data: &'a [u8]) -> Result<BitReader<'a>, Error> {
         if data.len() > MAX_BYTES { return Err(Error::Budget); }
         let mut logical: usize = 0;
@@ -465,6 +469,16 @@ impl<'a> BitReader<'a> {
 
     /// As [`BitReader::finish`], after data that nobody can read yet. So the last bit that is set ends the unit.
     pub fn finish_extension(self) -> Result<(), Error> {
+        if self.escaped {
+            // An extension may consume everything up to the last logical one.
+            // has_more skips the next bit, so check that bit separately.
+            let mut next = self;
+            return if self.valid && (next.flag().unwrap_or(false) || self.has_more()) {
+                Ok(())
+            } else {
+                Err(Error::NoStopBit)
+            };
+        }
         match stop_bit(self.data) {
             Some(stop) if self.position <= stop => Ok(()),
             _ => Err(Error::NoStopBit),

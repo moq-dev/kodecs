@@ -5,9 +5,6 @@ from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.kodecs_mpegts.crate.contracts {𝓁} use psi-CRC32_TABLE-value
 use Rattle.kodecs_mpegts.specs as specs
 from Rattle.kodecs_mpegts.crate.needs use
-    video-find_start_code-loop-found-init-goal,
-    video-find_start_code-index-requires-goal,
-    video-find_start_code-loop-found-preserved-goal,
     psi-crc32-loop-byte-preserved-goal,
     psi-crc32-returns-goal
 from Prim.Native.Nat use bit_xor, suc, zero, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌
@@ -67,15 +64,6 @@ crc_byte_exact crc byte =
     rw (split_crc, crc_steps_xor, low)
 
 pub ruleset default_tactic = (auto)
-
-pub video-find_start_code-loop-found-init : video-find_start_code-loop-found-init-goal {𝓁}
-video-find_start_code-loop-found-init known = grind_qf
-
-pub video-find_start_code-index-requires : video-find_start_code-index-requires-goal {𝓁}
-video-find_start_code-index-requires known = grind
-
-pub video-find_start_code-loop-found-preserved : video-find_start_code-loop-found-preserved-goal {𝓁}
-video-find_start_code-loop-found-preserved known = grind_qf
 
 pub psi-crc32-loop-byte-preserved : psi-crc32-loop-byte-preserved-goal {𝓁}
 unfolding specs.crc32 specs.crc32_from

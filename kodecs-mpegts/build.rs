@@ -40,7 +40,7 @@ fn main() {
 		return;
 	}
 
-	for path in ["../snek.toml", "../just/rattle.py", "mir", "proofs"] {
+	for path in ["../snek.toml", "../just/rattle.py", "../rattle/rbsp", "mir", "proofs"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
 	watch_rattle_sources("src");
