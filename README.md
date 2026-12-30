@@ -114,6 +114,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, Rattle DPBs, fuzz replay, GPU tests | BSD-3-Clause |
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, model tests, Miri, fuzz replay, GPU tests | MIT |
 | [kodecs-mediacodec](kodecs-mediacodec) | Android MediaCodec H.264/H.265 encode and decode, with AHardwareBuffer-backed output | Android API 26+ | Unconditional sans-IO state tests, Android device tests | MIT OR Apache-2.0 |
+| [kodecs-mediafoundation](kodecs-mediafoundation) | Encode and decode AVC/HEVC from memory or Direct3D 11 textures | Windows | Portable policy tests, live hardware tests | MIT or Apache-2.0 |
 | [kodecs-videotoolbox](kodecs-videotoolbox) | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing/config tests, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
 
 ## Browser lab

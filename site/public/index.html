@@ -131,6 +131,7 @@
 			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-vaapi">kodecs-vaapi</a></th><td>Encode and decode H.264 and H.265, and encode AV1, on Intel and AMD GPUs.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-vaapi">Copy cargo add</button></td></tr>
 			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-nvenc">kodecs-nvenc</a></th><td>Encode and decode H.264 and H.265, and decode AV1, on NVIDIA GPUs.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-nvenc">Copy cargo add</button></td></tr>
 			<tr><th scope="row"><a href="https://github.com/moq-dev/kodecs/tree/main/kodecs-mediacodec">kodecs-mediacodec</a></th><td>Encode and decode H.264 and H.265 on Android hardware.</td><td>Android</td><td><span class="soon">Not released yet</span></td></tr>
+			<tr><th scope="row"><a href="https://github.com/moq-dev/kodecs/tree/main/kodecs-mediafoundation">kodecs-mediafoundation</a></th><td>Encode and decode H.264 and H.265 on Windows GPUs.</td><td>Windows</td><td><span class="soon">Not released yet</span></td></tr>
 			<tr><th scope="row"><a href="https://github.com/moq-dev/kodecs/tree/main/kodecs-videotoolbox">kodecs-videotoolbox</a></th><td>Encode and decode H.264 and H.265 on Apple hardware.</td><td>macOS, iOS</td><td><span class="soon">Not released yet</span></td></tr>
 		</tbody></table>
 	</div>
@@ -140,7 +141,7 @@
 	<div class="wrap split">
 		<h2>When to use something else.</h2>
 		<dl>
-			<div><dt>You need AV1, VP9 or H.265 in software.</dt><dd>We don’t decode those on a CPU. The VA-API, NVIDIA and VideoToolbox crates do H.265 in hardware.</dd></div>
+			<div><dt>You need AV1, VP9 or H.265 in software.</dt><dd>We don’t decode those on a CPU. The VA-API, NVIDIA, Media Foundation and VideoToolbox crates do H.265 in hardware.</dd></div>
 			<div><dt>You’re encoding a film.</dt><dd>We encode for live video, with no B-frames and no lookahead. x264 will give you a smaller file.</dd></div>
 			<div><dt>Your video is interlaced, 10-bit or 4:4:4.</dt><dd>The H.264 decoder returns an error instead of a guess.</dd></div>
 		</dl>

@@ -1,0 +1,174 @@
+//! Decisions that need no Windows API.
+use crate::{Codec, Error, FrameRate, Mode, Nv12Frame, RateControl, nv12_len};
+use std::{collections::VecDeque, num::NonZeroU32};
+
+/// Frames of the bitrate the rate controller may buffer. A second of buffer
+/// would let a busy second after a still one run that far over the bitrate.
+const BUFFER_FRAMES: u32 = 3;
+
+/// Whether an Annex B access unit holds an AVC IDR or HEVC IRAP picture. Reads
+/// only NAL headers, and fails without exactly framed NAL units and a slice.
+pub(crate) fn is_keyframe(codec: Codec, mut bytes: &[u8]) -> Result<bool, Error> {
+	const INVALID: Error = Error::Driver("encoder output is not an Annex B picture");
+	let mut key = None;
+	while !bytes.is_empty() {
+		bytes = bytes
+			.strip_prefix(&[0, 0, 0, 1])
+			.or_else(|| bytes.strip_prefix(&[0, 0, 1]))
+			.ok_or(INVALID)?;
+		let end = (0..bytes.len())
+			.find(|&at| bytes[at..].starts_with(&[0, 0, 1]) || bytes[at..].starts_with(&[0, 0, 0, 1]))
+			.unwrap_or(bytes.len());
+		let (nal, rest) = bytes.split_at(end);
+		bytes = rest;
+		let &header = nal.first().ok_or(INVALID)?;
+		if header & 0x80 != 0 {
+			return Err(INVALID);
+		}
+		let slice = match codec {
+			Codec::H264 => match header & 31 {
+				5 => Some(true),
+				1..=4 => Some(false),
+				_ => None,
+			},
+			Codec::H265 => match (header >> 1) & 63 {
+				16..=21 => Some(true),
+				0..=9 => Some(false),
+				_ => None,
+			},
+		};
+		if let Some(slice) = slice {
+			key = Some(key.unwrap_or(false) || slice);
+		}
+	}
+	key.ok_or(INVALID)
+}
+
+/// Rate-control modes the MFT lists.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Modes {
+	pub peak_constrained_vbr: bool,
+	pub cbr: bool,
+}
+
+/// Pick the mode from what the MFT lists rather than from whether setting it
+/// succeeds: Microsoft's H.265 MFT runs CBR when asked for a mode it lacks.
+/// Listing is optional, so an MFT that lists nothing gets CBR.
+pub(crate) fn select_mode(request: RateControl, listed: Option<Modes>) -> Result<Mode, Error> {
+	match (request, listed) {
+		(RateControl::Capped(_), Some(modes)) if modes.peak_constrained_vbr => Ok(Mode::PeakConstrainedVbr),
+		(_, Some(modes)) if !modes.cbr => Err(Error::Unsupported("the MFT lists no usable rate-control mode")),
+		_ => Ok(Mode::Cbr),
+	}
+}
+
+/// [`BUFFER_FRAMES`] of `bitrate` in bytes.
+pub(crate) fn buffer_bytes(bitrate: NonZeroU32, rate: FrameRate) -> NonZeroU32 {
+	let bits = u128::from(bitrate.get()) * u128::from(BUFFER_FRAMES) * u128::from(rate.denominator.get());
+	let bytes = bits / (8 * u128::from(rate.numerator.get()));
+	NonZeroU32::new(u32::try_from(bytes).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
+}
+
+/// Refuse a requested QP bound outside the range the MFT advertises.
+pub(crate) fn check_qp(qp: u8, range: Option<(u32, u32)>) -> Result<(), Error> {
+	match range {
+		Some((min, max)) if !(min..=max).contains(&u32::from(qp)) => {
+			Err(Error::Unsupported("QP bound outside the range the MFT accepts"))
+		}
+		_ => Ok(()),
+	}
+}
+
+/// Copy a validated picture's rows into `out`, which holds exactly the packed picture.
+pub(crate) fn pack_nv12(frame: Nv12Frame<'_>, out: &mut [u8]) {
+	let width = frame.width.get() as usize;
+	for (to, from) in out.chunks_exact_mut(width).zip(frame.data.chunks(frame.stride)) {
+		to.copy_from_slice(&from[..width]);
+	}
+}
+
+/// The visible part of a decoder's coded picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Crop {
+	pub coded: (u32, u32),
+	pub x: u32,
+	pub y: u32,
+	pub width: NonZeroU32,
+	pub height: NonZeroU32,
+}
+
+/// Crop the coded size to the `(x, y, width, height)` display aperture, if the
+/// stream has one. The stream is untrusted, and copying a region outside the
+/// texture reports nothing, so a bad aperture fails here.
+pub(crate) fn crop(coded: (u32, u32), aperture: Option<(i64, i64, i64, i64)>) -> Result<Crop, Error> {
+	const INVALID: Error = Error::Driver("decoder reported an unusable picture size");
+	let (x, y, width, height) = aperture.unwrap_or((0, 0, coded.0.into(), coded.1.into()));
+	let [x, y, width, height] = [x, y, width, height].map(|value| u32::try_from(value).map_err(|_| INVALID));
+	let (x, y, width, height) = (x?, y?, width?, height?);
+	let fits = |at: u32, len: u32, limit: u32| at.checked_add(len).is_some_and(|end| end <= limit);
+	if !fits(x, width, coded.0) || !fits(y, height, coded.1) {
+		return Err(INVALID);
+	}
+	if [x, y, width, height].iter().any(|value| value % 2 != 0) {
+		return Err(Error::Unsupported("NV12 cannot crop to odd edges"));
+	}
+	Ok(Crop {
+		coded,
+		x,
+		y,
+		width: NonZeroU32::new(width).ok_or(INVALID)?,
+		height: NonZeroU32::new(height).ok_or(INVALID)?,
+	})
+}
+
+impl Crop {
+	/// Copy the visible picture out of contiguous coded NV12.
+	pub fn pack(&self, coded: &[u8]) -> Result<Vec<u8>, Error> {
+		let (stride, rows) = (self.coded.0 as usize, self.coded.1 as usize);
+		if nv12_len(self.coded.0, self.coded.1)? != coded.len() {
+			return Err(Error::Driver("decoded picture has an unexpected size"));
+		}
+		let (x, y) = (self.x as usize, self.y as usize);
+		let (width, height) = (self.width.get() as usize, self.height.get() as usize);
+		// UV rows are as wide as Y rows and half as many, below all coded Y rows.
+		let luma = y..y + height;
+		let chroma = rows + y / 2..rows + (y + height) / 2;
+		Ok(luma
+			.chain(chroma)
+			.flat_map(|row| &coded[row * stride + x..][..width])
+			.copied()
+			.collect())
+	}
+}
+
+/// Pairs the sample times an MFT echoes with the caller's timestamps.
+#[derive(Debug, Default)]
+pub(crate) struct Timestamps(VecDeque<(i64, i64)>);
+
+impl Timestamps {
+	/// An access unit that yields no picture never leaves on its own. AVC and HEVC
+	/// let a decoder hold at most 16 pictures, so an entry this far back is one of those.
+	const LIMIT: usize = 256;
+
+	pub fn submit(&mut self, sample_time: i64, timestamp: i64) {
+		if self.0.len() == Self::LIMIT {
+			self.0.pop_front();
+		}
+		self.0.push_back((sample_time, timestamp));
+	}
+
+	pub fn contains(&self, sample_time: i64) -> bool {
+		self.0.iter().any(|&(time, _)| time == sample_time)
+	}
+
+	/// Remove and return the timestamp submitted with `sample_time`, or the oldest
+	/// if the MFT echoed no known time.
+	pub fn take(&mut self, sample_time: Option<i64>) -> Option<i64> {
+		let known = sample_time.and_then(|sample| self.0.iter().position(|&(time, _)| time == sample));
+		self.0.remove(known.unwrap_or(0)).map(|(_, timestamp)| timestamp)
+	}
+
+	pub fn clear(&mut self) {
+		self.0.clear();
+	}
+}

@@ -29,6 +29,10 @@ name = "kodecs-mediacodec"
 release = false
 
 [[package]]
+name = "kodecs-mediafoundation"
+release = false
+
+[[package]]
 name = "kodecs-videotoolbox"
 release = false
 
