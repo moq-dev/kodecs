@@ -11,9 +11,7 @@ TR 101 290 `continuity_count_error` (`#892`).
 
 Non-goals: relaxing payload continuity-counter verification (a genuinely lost
 payload packet must still report `Continuation::Broken` on the very next
-payload packet); porting the remaining `kodecs-mpegts` scheduler queues to
-Rattle (owned by [kodecs-mpegts](/quest/m2/shrink-rust-shells/kodecs-mpegts.md));
-changing `moq-dev/moq` (separate downstream PR after release).
+payload packet); changing `moq-dev/moq` (separate downstream PR after release).
 
 ## Plan
 
@@ -115,7 +113,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
 
 - [#890](https://github.com/moq-dev/kodecs/issues/890)
 - [#892](https://github.com/moq-dev/kodecs/issues/892)
-
-## Related
-
-- [kodecs-mpegts](/quest/m2/shrink-rust-shells/kodecs-mpegts.md) - open PR `#888` moves `mux_rate` and `health::Continuity` into `.rt`

@@ -1,0 +1,1133 @@
+//! What a schedule has queued on each PID, and how it passes through the receiver's buffers. The shell
+//! keeps the bytes, by the sequence number of their unit or the version of their tables.
+use crate::heap::{Heap, Item};
+use crate::schedule::{
+    Full, Line, Pes, Phase, Release, Rx, System, before, blocked, capacity, copies_within, demanded, drains, duration, next_slot,
+    opens_at, passes, positions_within, release_slot, slot_at, starts, tables_within, takes_over, through, waits,
+};
+use crate::units::{Kind, PAYLOAD, Packed, Packet, Queue, Table, Unit, hurry, longest, read, soonest, taken};
+
+pub const SLOT: u128 = 25_000_000;
+/// How many empty slots to lay at most before the next packets, which is one second's worth.
+pub const BACKFILL: u128 = 40;
+/// The slots after the one that the first program tables finish in, before what a reader places on the
+/// program clock may go.
+pub const OPENING: u128 = 2;
+/// How long a receiver holds the data of most streams, in nanoseconds.
+const HOLD: u128 = 1_000_000_000;
+/// The slot of the longest `Duration`.
+pub const LAST: u128 = 18_446_744_073_709_551_615 * 40 + 39;
+/// A clock packet a slot, and a PAT and a PMT of one packet each every 500 ms.
+const MIN_RATE: u64 = 66_176;
+const MAX_RATE: u64 = 1_000_000_000;
+
+/// Why something can't be queued or laid. Times are in nanoseconds.
+#[derive(Clone, Copy, Drop)]
+pub enum Refused {
+    /// There is no memory.
+    Full,
+    Skip,
+    Packets,
+    MuxRate(u64),
+    Buffer(u16),
+    FrameRange(u16),
+    Frame { pid: u16, largest: usize, size: usize },
+    Unit { pid: u16, elementary: usize, bytes: usize, size: usize },
+    /// `reach` is the slots that its decoder buffer holds it for.
+    Late { pid: u16, rate: u64, needed: u128, reach: u128 },
+    Rate { pid: u16, rate: u64, needed: u128 },
+    Hold { pid: u16, hold: u128, limit: u128 },
+    Blocked(u16),
+    Shared(u16),
+}
+
+pub fn full(_: Full) -> Refused { Refused::Full }
+
+/// A PID's buffers in a receiver.
+#[derive(Clone, Copy, Drop)]
+pub struct Buffer {
+    pub rx: Rx,
+    /// The decoder buffer in bytes, if it bounds the PID's units.
+    pub size: Option<usize>,
+    /// How many slots ahead of its decode time that holds a unit.
+    pub reach: u128,
+}
+
+/// The program tables' (ISO 13818-1 2.4.2.3, Rxsys).
+const SYSTEM: Buffer = Buffer { rx: Rx { rate: 1_000_000, leak: None, transport: 512 }, size: None, reach: 0 };
+
+fn system(buffer: Buffer) -> bool {
+    buffer.rx.rate == 1_000_000 && buffer.rx.leak.is_none() && buffer.rx.transport == 512 && buffer.size.is_none()
+        && buffer.reach == 0
+}
+
+/// How many slots ahead of its due slot a unit may go out, within a `window` of slots. That is as far as
+/// its decoder buffer reaches, or only the slot before its own where none bounds it.
+pub fn reaches(buffer: Option<Buffer>, window: u128) -> u128 {
+    match buffer {
+        Some(Buffer { size: Some(_), reach, .. }) => window.min(reach),
+        _ => 1,
+    }
+}
+
+/// How long packets with `elementary` bytes past their PES headers take to pass through `buffer`, or
+/// through the multiplex at `rate` without one.
+fn takes(buffer: Option<Buffer>, rate: Option<u64>, packets: u64, elementary: u64) -> u128 {
+    match buffer {
+        Some(buffer) => through(packets, elementary, Some(buffer.rx.rate), buffer.rx.leak),
+        None => through(packets, elementary, rate, None),
+    }
+}
+
+/// All that rides a PID, or the PAT's for the program tables, and what the receiver's buffers do with it.
+#[derive(Drop)]
+pub struct Lane {
+    pub pid: u16,
+    pub queue: Queue,
+    /// Its own, where it carries no program tables.
+    pub own: Option<Buffer>,
+    /// It carries program tables that are in force or still to go out. They all share TBsys.
+    pub tables: bool,
+    /// When every unit pushed has been released.
+    released: u128,
+    /// When the last is due.
+    by: u128,
+    /// When the last has gone through, were nothing else in its way, and what comes next fits.
+    opens: u128,
+    /// The packets pushed, and the bytes in them past the PES headers.
+    pushed: (u64, u64),
+    /// What the decoder buffer holds by then, by decode time, and all of its bytes.
+    expected: Heap,
+    filled: usize,
+    /// Its transport buffer.
+    pub line: Option<Line>,
+    /// When MB finishes passing its last payload on.
+    pub mb: Option<i128>,
+    /// What is sent of units that are out whole, until it decodes.
+    pub leaves: Vec<Packed>,
+    /// Of the slot being laid: the bytes in the decoder buffer, the packets carried, how long the clock's
+    /// packet stays in the transport buffer, and the last unit that has to go out now.
+    pub occupancy: usize,
+    pub carried: usize,
+    pub clock: Option<i128>,
+    pub waiting: Option<u64>,
+}
+
+impl Lane {
+    fn new(pid: u16) -> Self {
+        Self { pid, queue: Queue::new(), own: None, tables: false, released: 0, by: 0, opens: 0, pushed: (0, 0),
+               expected: Heap::new(), filled: 0, line: None, mb: None, leaves: Vec::new(), occupancy: 0, carried: 0,
+               clock: None, waiting: None }
+    }
+
+    /// What its packets are held to.
+    pub fn buffer(&self) -> Option<Buffer> { if self.tables { Some(SYSTEM) } else { self.own } }
+
+    /// Whether its packets enter TBsys. Besides the tables, those are the other reserved system PIDs (CAT,
+    /// TSDT, IPMP) if they are held to the system buffer.
+    pub fn shares(&self) -> bool { self.tables || (self.pid <= 3 && self.own.is_some_and(|own| system(own))) }
+
+    fn media(&self) -> bool {
+        'units: for unit in self.queue.live() { if unit.media() { return true; } }
+        false
+    }
+
+    pub fn si(&self, id: u8) -> bool {
+        'units: for unit in self.queue.live() {
+            if unit.si() && unit.table.id == id && unit.sent == 0 { return true; }
+        }
+        false
+    }
+
+    /// When the decoder buffer has `room` for more, however much is on its way there by `now`.
+    fn room(&mut self, now: u128, room: usize) -> u128 {
+        let size = self.buffer().and_then(|buffer| buffer.size);
+        'leave: for _ in 0..self.expected.len() {
+            let Some(next) = self.expected.peek() else { break };
+            let decode = next.key.max(0) as u128;
+            if !size.is_some_and(|size| self.filled > size.saturating_sub(room)) && decode > now { break; }
+            self.expected.pop();
+            self.filled = self.filled.saturating_sub(next.of);
+            self.opens = self.opens.max(decode);
+        }
+        self.opens
+    }
+
+    fn reset(&mut self) {
+        self.queue.clear();
+        self.tables = false;
+        self.released = 0;
+        self.by = 0;
+        self.opens = 0;
+        self.pushed = (0, 0);
+        self.expected.clear();
+        self.filled = 0;
+        self.line = None;
+        self.mb = None;
+        self.leaves.clear();
+    }
+}
+
+/// One version of the program tables, or of an SI table.
+#[derive(Drop)]
+struct Version {
+    id: u64,
+    same: u64,
+    clock: u16,
+    pids: Vec<u16>,
+    holds: Vec<Stay>,
+    packets: Vec<Packet>,
+    /// The same tables, flagging a break, if they have such packets.
+    flagged: Vec<Packet>,
+    live: bool,
+}
+
+/// How long a receiver holds the data of the stream on a PID.
+#[derive(Clone, Copy, Drop)]
+pub struct Stay { pub secs: u64, pub nanos: u32, pub pid: u16 }
+
+/// A frame of a PES that packs several, by its decode time.
+#[derive(Clone, Copy, Drop)]
+pub struct Framed { pub secs: u64, pub bytes: usize, pub nanos: u32 }
+
+/// The program tables ahead of the next unit pushed.
+#[derive(Clone, Copy, Drop)]
+struct Lead { version: u64, rate: Option<u64> }
+
+/// Where an SI table stands on the wire. The versions to follow it are each from a slot on.
+#[derive(Drop)]
+pub struct Si {
+    pub pid: u16,
+    pub id: u8,
+    /// In slots, `None` for a table sent once.
+    pub period: Option<u128>,
+    pub wire: Option<u64>,
+    pub next: Vec<(u128, u64)>,
+    /// The slot that the last copy of the version in force began in.
+    pub began: Option<u128>,
+}
+
+impl Si {
+    /// Takes the first `count` versions that follow, and gives the last of them.
+    pub fn pass(&mut self, count: usize) -> Option<u64> {
+        let last = self.next.get(count.checked_sub(1)?).map(|next| next.1);
+        self.next.drain(..count.min(self.next.len()));
+        last
+    }
+
+    /// How many versions are in force by slot `index`.
+    pub fn due(&self, index: u128) -> usize {
+        let mut count: usize = 0;
+        'versions: for next in self.next.as_slice() {
+            if next.0 > index { break; }
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    fn latest(&self) -> Option<u64> { match self.next.last() { Some(next) => Some(next.1), None => self.wire } }
+}
+
+/// A unit to queue, with times in nanoseconds.
+#[derive(Clone, Copy, Drop)]
+pub struct Arrival {
+    pub pid: u16,
+    /// When its last packet has to enter the transport buffer.
+    pub by: u128,
+    pub decode: u128,
+    /// When its first byte goes out, if it is placed.
+    pub place: Option<u128>,
+    /// The payload ahead of that byte.
+    pub prefix: usize,
+    pub keyframe: bool,
+}
+
+/// The most that the PESs of a PID ask of a padded multiplex, as the next `cycle` of the list says.
+#[derive(Clone, Copy, Drop)]
+pub struct Asked { pub slots: u64, pub cycle: usize, pub pid: u16 }
+
+#[derive(Drop)]
+pub struct Planner {
+    /// By PID. The first is the PAT's once a slot is laid.
+    pub lanes: Vec<Lane>,
+    /// By ID.
+    versions: Vec<Version>,
+    /// How many of them there may be before those that nothing needs go.
+    limit: usize,
+    named: u64,
+    /// By PID and table ID.
+    pub si: Vec<Si>,
+    pub window: u128,
+    origin: u128,
+    pub pace: Option<Phase>,
+    /// The rate that the tables finished in the slot being laid put in force from the next.
+    pub changed: Option<Option<u64>>,
+    /// Full padded slots at this rate since one had a null.
+    pub busy: u128,
+    pub next: Option<u128>,
+    pub skipped: bool,
+    horizon: Option<u128>,
+    last: Option<u128>,
+    pub clock: Option<u16>,
+    pub system: System,
+    pub ended: bool,
+    seq: u64,
+    /// The program tables in force.
+    pub wire: Option<u64>,
+    /// The last led. Another copy of them flags no break.
+    led: Option<u64>,
+    /// The slot that the last copy began in.
+    pub began: Option<u128>,
+    /// The repeat period of the last copy.
+    pub period: Option<u128>,
+    /// The last version to go out whole and unflagged, and until when the receiver holds it.
+    pub kept: Option<(Table, i128)>,
+    /// Whether the grid repeats the program tables.
+    pub grid: bool,
+    lead: Option<Lead>,
+    /// The PIDs that the tables to lead list for the first time.
+    added: Vec<u16>,
+    pub opening: bool,
+    pub clocked: u128,
+    /// The steps of the loops that a peer's bytes drive.
+    pub steps: usize,
+}
+
+fn check_rate(rate: Option<u64>) -> Result<(), Refused> {
+    match rate {
+        Some(rate) if rate < MIN_RATE || rate > MAX_RATE => Err(Refused::MuxRate(rate)),
+        _ => Ok(()),
+    }
+}
+
+pub fn note(list: &mut Vec<u16>, pid: u16) -> Result<(), Full> {
+    if list.contains(&pid) { return Ok(()); }
+    list.try_push(pid).map_err(|_| Full {})
+}
+
+/// Where to look next in a list in order.
+pub fn middle(low: usize, high: usize) -> usize
+    ensures { low < high → (low ≤ result) × (result < high) }
+{
+    low.saturating_add(high.saturating_sub(low) / 2)
+}
+
+fn no_table() -> Table {
+    Table { version: 0, same: 0, clock: 0, id: 0, flagged: false, rate: None, from: 0 }
+}
+
+impl Planner {
+    /// `window` is in slots. The timeline is `origin` ahead of the media's.
+    pub fn new(window: u128, origin: u128) -> Self {
+        Self {
+            lanes: Vec::new(), versions: Vec::new(), limit: 16, named: 0, si: Vec::new(), window, origin, pace: None,
+            changed: None, busy: 0, next: None, skipped: false, horizon: None, last: None, clock: None,
+            system: System::new(), ended: false, seq: 0, wire: None, led: None, began: None, period: None, kept: None,
+            grid: true, lead: None, added: Vec::new(), opening: false, clocked: 0, steps: 0,
+        }
+    }
+
+    pub fn open(&mut self) { self.opening = true; }
+    pub fn end(&mut self, ended: bool) { self.ended = ended; }
+    pub fn ended(&self) -> bool { self.ended }
+    pub fn upcoming(&self) -> Option<u128> { self.next }
+    pub fn phase(&self) -> Option<Phase> { self.pace }
+    pub fn ride(&mut self, pid: u16) { self.clock = Some(pid); }
+    /// How many steps its loops have taken.
+    pub fn steps(&self) -> usize { self.steps }
+    /// Whether the grid repeats tables, which only a test turns off.
+    pub fn repeats(&mut self, grid: bool) { self.grid = grid; }
+
+    fn search(&self, pid: u16) -> (usize, bool) {
+        let mut low: usize = 0;
+        let mut high = self.lanes.len();
+        'search: while low < high {
+            let at = middle(low, high);
+            let Some(lane) = self.lanes.get(at) else { break };
+            if lane.pid == pid { return (at, true); }
+            if lane.pid < pid { low = at + 1; } else { high = at; }
+        }
+        (low, false)
+    }
+
+    pub fn find(&self, pid: u16) -> Option<usize> {
+        match self.search(pid) { (at, true) => Some(at), _ => None }
+    }
+
+    fn lane(&self, pid: u16) -> Option<&Lane> { self.lanes.get(self.find(pid)?) }
+
+    /// The lane of `pid`, which it starts if there is none.
+    pub fn enter_lane(&mut self, pid: u16) -> Result<usize, Full> {
+        let (at, found) = self.search(pid);
+        if !found { self.lanes.try_insert(at.min(self.lanes.len()), Lane::new(pid)).map_err(|_| Full {})?; }
+        Ok(at)
+    }
+
+    /// The copies of the program tables still to go out.
+    pub fn copies(&self) -> &[Unit] {
+        match self.lanes.first() { Some(lane) if lane.pid == 0 => lane.queue.live(), _ => &[] }
+    }
+
+    fn version(&self, id: u64) -> Option<usize> {
+        let mut low: usize = 0;
+        let mut high = self.versions.len();
+        'search: while low < high {
+            let at = middle(low, high);
+            let Some(version) = self.versions.get(at) else { break };
+            if version.id == id { return Some(at); }
+            if version.id < id { low = at + 1; } else { high = at; }
+        }
+        None
+    }
+
+    /// Whether anything may still need the bytes of a version.
+    pub fn knows(&self, id: u64) -> bool { self.version(id).is_some() }
+
+    /// How many versions it knows, fewer than it was given once some have gone.
+    pub fn versions(&self) -> usize { self.versions.len() }
+
+    /// The PIDs of a version.
+    pub fn pids(&self, id: u64) -> &[u16] {
+        match self.version(id).and_then(|at| self.versions.get(at)) {
+            Some(version) => version.pids.as_slice(),
+            None => &[],
+        }
+    }
+
+    fn need(&mut self, id: Option<u64>) {
+        let Some(id) = id else { return };
+        let Some(at) = self.version(id) else { return };
+        if let Some(version) = self.versions.get_mut(at) { version.live = true; }
+    }
+
+    // Forgets the versions that nothing names.
+    fn sweep(&mut self) {
+        'clear: for version in self.versions.as_mut_slice() { version.live = false; }
+        self.need(self.wire);
+        self.need(self.led);
+        self.need(self.lead.map(|lead| lead.version));
+        self.need(self.kept.map(|kept| kept.0.version));
+        'tables: for i in 0..self.si.len() {
+            self.need(self.si.get(i).and_then(|si| si.wire));
+            let count = match self.si.get(i) { Some(si) => si.next.len(), None => 0 };
+            'next: for k in 0..count {
+                self.need(self.si.get(i).and_then(|si| si.next.get(k)).map(|next| next.1));
+            }
+        }
+        'lanes: for i in 0..self.lanes.len() {
+            let (head, end) = match self.lanes.get(i) { Some(lane) => (lane.queue.head(), lane.queue.end()), None => (0, 0) };
+            'units: for at in head..end {
+                let named = match self.lanes.get(i).and_then(|lane| lane.queue.get(at)) {
+                    Some(unit) if !unit.media() => Some(unit.table.version),
+                    _ => None,
+                };
+                self.need(named);
+            }
+        }
+        self.versions.retain(|version| version.live);
+        self.limit = self.versions.len().saturating_mul(2).saturating_add(16);
+    }
+
+    fn keep(&mut self, same: Option<u64>, clock: u16, pids: Vec<u16>, holds: Vec<Stay>, packets: Vec<Packet>,
+            flagged: Vec<Packet>) -> Result<u64, Full> {
+        if self.versions.len() >= self.limit { self.sweep(); }
+        let id = self.named;
+        self.named = self.named.saturating_add(1);
+        // It is the same as one it knows, or as none.
+        let same = match same.and_then(|same| self.version(same)).and_then(|at| self.versions.get(at)) {
+            Some(version) => version.same,
+            None => id,
+        };
+        self.versions.try_push(Version { id, same, clock, pids, holds, packets, flagged, live: true })
+            .map_err(|_| Full {})?;
+        Ok(id)
+    }
+
+    /// Takes a version of the program tables, and gives its name. It may be the `same` as another one.
+    /// `holds` has the PIDs whose data a receiver holds for longer than most.
+    pub fn name(&mut self, same: Option<u64>, clock: u16, packets: &[u8], flagged: &[u8], holds: &[Stay])
+        -> Result<u64, Refused>
+    {
+        let mut all = Vec::new();
+        read(packets, None, &mut all)?;
+        let mut breaks = Vec::new();
+        read(flagged, None, &mut breaks)?;
+        let mut pids = Vec::new();
+        'packets: for packet in all.as_slice() { note(&mut pids, packet.pid).map_err(full)?; }
+        let mut stays = Vec::new();
+        stays.try_extend_from_copies(holds).map_err(|_| Refused::Full)?;
+        self.keep(same, clock, pids, stays, all, breaks).map_err(full)
+    }
+
+    pub fn rate(&self) -> Option<u64> { self.pace.map(|pace| pace.rate) }
+
+    /// Pads to `rate` from the next slot on, or stops. A rate that takes over from another once slots have
+    /// gone out counts on from its last byte.
+    pub fn set_rate(&mut self, rate: Option<u64>) -> Result<(), Refused> {
+        check_rate(rate)?;
+        self.apply_rate(rate);
+        Ok(())
+    }
+
+    pub fn apply_rate(&mut self, rate: Option<u64>) {
+        if self.rate() == rate { return; }
+        self.busy = 0;
+        self.pace = match rate {
+            Some(rate) => Some(match (self.pace, self.next) {
+                (Some(pace), Some(next)) => takes_over(pace, rate, next),
+                _ => starts(rate, self.origin),
+            }),
+            None => None,
+        };
+    }
+
+    /// Pads to at least `rate`, and keeps tables still to go out from putting a slower one in force.
+    pub fn raise_rate(&mut self, rate: u64) -> Result<(), Refused> {
+        check_rate(Some(rate))?;
+        if self.rate().is_some_and(|current| current < rate) { self.apply_rate(Some(rate)); }
+        if let Some(lane) = self.lanes.first_mut() {
+            'units: for unit in lane.queue.live_mut() {
+                if unit.led() { unit.table.rate = unit.table.rate.map(|carried| carried.max(rate)); }
+            }
+        }
+        if let Some(lead) = &mut self.lead { lead.rate = lead.rate.map(|carried| carried.max(rate)); }
+        Ok(())
+    }
+
+    /// Holds a PID to its buffers.
+    pub fn set_buffer(&mut self, pid: u16, buffer: Buffer) -> Result<(), Refused> {
+        if self.carries_si(pid) { return Err(Refused::Shared(pid)); }
+        if buffer.rx.rate == 0 || buffer.rx.leak == Some(0) || capacity(buffer.rx) <= passes(buffer.rx) {
+            return Err(Refused::Buffer(pid));
+        }
+        self.hold_to(pid, buffer).map_err(full)
+    }
+
+    fn hold_to(&mut self, pid: u16, buffer: Buffer) -> Result<(), Full> {
+        let at = self.enter_lane(pid)?;
+        if let Some(lane) = self.lanes.get_mut(at) { lane.own = Some(buffer); }
+        Ok(())
+    }
+
+    /// What a PID's packets are held to.
+    pub fn buffer(&self, pid: u16) -> Option<Buffer> { self.lane(pid)?.buffer() }
+
+    /// Forgets the buffers of a PID, unless an SI table rides it.
+    pub fn forget(&mut self, pid: u16) {
+        if self.carries_si(pid) { return; }
+        let Some(at) = self.find(pid) else { return };
+        if let Some(lane) = self.lanes.get_mut(at) { lane.own = None; }
+    }
+
+    fn carries_si(&self, pid: u16) -> bool {
+        'tables: for si in self.si.as_slice() { if si.pid == pid { return true; } }
+        false
+    }
+
+    fn carries_tables(&self, pid: u16) -> bool { self.lane(pid).is_some_and(|lane| lane.tables) }
+
+    /// Whether a unit on `pid` is still to go out.
+    pub fn holds(&self, pid: u16) -> bool { self.lane(pid).is_some_and(|lane| lane.media()) }
+
+    // Where the SI table is, or would be.
+    fn si_at(&self, pid: u16, id: u8) -> (usize, bool) {
+        let mut at: usize = 0;
+        'tables: for si in self.si.as_slice() {
+            if si.pid == pid && si.id == id { return (at, true); }
+            if si.pid > pid || (si.pid == pid && si.id > id) { break; }
+            at = at.saturating_add(1);
+        }
+        (at, false)
+    }
+
+    /// The last version set of an SI table.
+    pub fn si_latest(&self, pid: u16, id: u8) -> Option<u64> {
+        match self.si_at(pid, id) { (at, true) => self.si.get(at)?.latest(), _ => None }
+    }
+
+    /// How many versions of an SI table are to follow the one in force.
+    pub fn si_following(&self, pid: u16, id: u8) -> usize {
+        match self.si_at(pid, id) {
+            (at, true) => match self.si.get(at) { Some(si) => si.next.len(), None => 0 },
+            _ => 0,
+        }
+    }
+
+    /// Sets an SI table from `at` on, and gives the name of its version if it is `fresh`.
+    pub fn set_si(&mut self, pid: u16, id: u8, packets: &[u8], fresh: bool, period: Option<u128>, at: u128)
+        -> Result<Option<u64>, Refused>
+    {
+        let mut all = Vec::new();
+        read(packets, Some(pid), &mut all)?;
+        if all.is_empty() { return Err(Refused::Packets); }
+        if pid == 0 || self.carries_tables(pid) || self.holds(pid) { return Err(Refused::Shared(pid)); }
+        self.hold_to(pid, SYSTEM).map_err(full)?;
+        let idle = !self.queued();
+        let reach = self.window.saturating_add(BACKFILL);
+        let version = if fresh {
+            let mut pids = Vec::new();
+            note(&mut pids, pid).map_err(full)?;
+            Some(self.keep(None, 0, pids, Vec::new(), all, Vec::new()).map_err(full)?)
+        } else { None };
+        let (place, found) = self.si_at(pid, id);
+        if !found {
+            let si = Si { pid, id, period, wire: None, next: Vec::new(), began: None };
+            self.si.try_insert(place.min(self.si.len()), si).map_err(|_| Refused::Full)?;
+        }
+        let Some(si) = self.si.get_mut(place) else { return Ok(version) };
+        si.period = period;
+        if let Some(version) = version {
+            let from = at.div_ceil(SLOT).saturating_add(1);
+            // One that takes over at once leaves the version before it no slot of its own.
+            let kept = match from.checked_sub(1) { Some(last) => si.due(last), None => 0 };
+            si.next.truncate(kept);
+            si.next.try_push((from, version)).map_err(|_| Refused::Full)?;
+            if idle {
+                let passed = match from.checked_sub(reach) { Some(last) => si.due(last), None => 0 };
+                si.pass(passed.saturating_sub(1));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Changes how often an SI table repeats.
+    pub fn retime_si(&mut self, pid: u16, id: u8, period: u128) {
+        let (at, found) = self.si_at(pid, id);
+        if !found { return; }
+        if let Some(si) = self.si.get_mut(at) { si.period = Some(period); }
+    }
+
+    /// Stops sending an SI table.
+    pub fn forget_si(&mut self, pid: u16, id: u8) {
+        let (at, found) = self.si_at(pid, id);
+        if found && at < self.si.len() { self.si.remove(at); }
+        self.drop_si(pid, id);
+    }
+
+    /// Drops the copy queued of an SI table, unless it is part-way out.
+    pub fn drop_si(&mut self, pid: u16, id: u8) {
+        let Some(at) = self.find(pid) else { return };
+        if let Some(lane) = self.lanes.get_mut(at) { lane.queue.drop_si(id); }
+    }
+
+    /// Sends program tables ahead of the next unit pushed. They replace those that no unit has followed
+    /// yet, and take over the streams that those add.
+    pub fn lead(&mut self, version: u64, rate: Option<u64>, added: &[u16]) -> Result<(), Full> {
+        if self.lead.is_none() { self.added.clear(); }
+        'added: for &pid in added { note(&mut self.added, pid)?; }
+        self.lead = Some(Lead { version, rate });
+        Ok(())
+    }
+
+    /// Queues tables of a program with no streams left on the running clock, if it runs.
+    pub fn clock_only(&mut self, version: u64) -> Result<(), Refused> {
+        self.free(version, None)?;
+        let Some(next) = self.next else { return Ok(()) };
+        // They follow the tables already queued, so they carry the rate that those leave in force.
+        let mut rate = self.rate();
+        'copies: for copy in self.copies() { if copy.led() { rate = copy.table.rate; } }
+        self.queue_tables(version, rate, Vec::new(), None, next.saturating_mul(SLOT)).map_err(full)
+    }
+
+    // Checks that nothing but tables rides the PIDs of a version, with a unit on another.
+    fn free(&self, version: u64, with: Option<u16>) -> Result<(), Refused> {
+        'pids: for &pid in self.pids(version) {
+            if with == Some(pid) || (pid != 0 && self.holds(pid)) || self.carries_si(pid) {
+                return Err(Refused::Shared(pid));
+            }
+        }
+        Ok(())
+    }
+
+    // Queues tables ahead of the unit on `leads`, or as soon as they can go.
+    fn queue_tables(&mut self, version: u64, rate: Option<u64>, added: Vec<u16>, leads: Option<u16>, by: u128)
+        -> Result<(), Full>
+    {
+        let due = slot_at(by);
+        let late = leads.is_none() || self.next.is_some_and(|next| due < next);
+        let from = match leads {
+            Some(pid) if !late => {
+                due.saturating_sub(reaches(self.buffer(pid), self.window)).min(self.start(due))
+            }
+            _ => 0,
+        };
+        let mut holds = added;
+        if let Some(pid) = leads { note(&mut holds, pid)?; }
+        let Some(named) = self.version(version) else { return Ok(()) };
+        'lanes: for i in 0..self.pids(version).len() {
+            let Some(&pid) = self.pids(version).get(i) else { break };
+            let lane = self.enter_lane(pid)?;
+            if let Some(lane) = self.lanes.get_mut(lane) { lane.tables = true; }
+        }
+        let known = self.led == Some(version);
+        let mut packets = Vec::new();
+        let Some(tables) = self.versions.get(named) else { return Ok(()) };
+        let flagged = !known && !tables.flagged.is_empty();
+        packets.try_extend_from_copies(if flagged { tables.flagged.as_slice() } else { tables.packets.as_slice() })
+            .map_err(|_| Full {})?;
+        let table = Table { version, same: tables.same, clock: tables.clock, id: 0, flagged, rate, from };
+        self.led = Some(version);
+        let mut copy = self.stage(Kind::Led, table, by, by, packets);
+        copy.holds = holds;
+        let lane = self.enter_lane(0)?;
+        let Some(lane) = self.lanes.get_mut(lane) else { return Ok(()) };
+        // Another copy of the same tables may pass one that waits for a later unit.
+        let mut after: usize = 0;
+        let count = lane.queue.live().len();
+        'passed: for i in 0..count {
+            let Some(queued) = lane.queue.live().get(count.saturating_sub(1).saturating_sub(i)) else { break };
+            let passes = queued.sent == 0 && queued.led() && queued.table.same == table.same
+                && queued.table.rate == rate && !queued.table.flagged && queued.table.from > from
+                && leads.is_some_and(|pid| !queued.holds.contains(&pid));
+            if !passes { break; }
+            after = after.saturating_add(1);
+        }
+        let at = count.saturating_sub(after);
+        // It goes out in time for those that it stands ahead of.
+        copy.behind = match lane.queue.live().get(at..) { Some(units) => soonest(units), None => u128::MAX };
+        let by = by.min(copy.behind);
+        if let Some(units) = lane.queue.live_mut().get_mut(..at) { hurry(units, from, by); }
+        lane.queue.insert(after, copy)
+    }
+
+    /// Finds the program tables' PIDs again, once some have gone out or been dropped.
+    pub fn remap(&mut self) {
+        'clear: for lane in self.lanes.as_mut_slice() { lane.tables = false; }
+        if let Some(wire) = self.wire { self.mark(wire); }
+        let mut last = None;
+        'copies: for i in 0..self.copies().len() {
+            let Some(copy) = self.copies().get(i) else { break };
+            let version = copy.table.version;
+            if last == Some(version) { continue; }
+            last = Some(version);
+            self.mark(version);
+        }
+    }
+
+    fn mark(&mut self, version: u64) {
+        'pids: for i in 0..self.pids(version).len() {
+            let Some(&pid) = self.pids(version).get(i) else { break };
+            let Some(at) = self.find(pid) else { continue };
+            if let Some(lane) = self.lanes.get_mut(at) { lane.tables = true; }
+        }
+    }
+
+    /// Queues a unit behind any tables that lead it, and gives its name, unless it has no packets. `packed`
+    /// has its frames, if it packs several.
+    pub fn push(&mut self, unit: Arrival, packets: &[u8], packed: &[Framed]) -> Result<Option<u64>, Refused> {
+        let Arrival { pid, by, decode, place, prefix, keyframe } = unit;
+        if place.is_none() && prefix > 0 { return Err(Refused::FrameRange(pid)); }
+        let mut all = Vec::new();
+        read(packets, Some(pid), &mut all)?;
+        if pid == 0 || self.carries_tables(pid) || self.carries_si(pid) { return Err(Refused::Shared(pid)); }
+        if let Some(lead) = self.lead {
+            check_rate(lead.rate)?;
+            self.free(lead.version, Some(pid))?;
+        }
+        let mut listed: usize = 0;
+        let mut sorted = true;
+        let mut last = decode;
+        let mut frames = Vec::new();
+        frames.try_reserve(packed.len()).map_err(|_| Refused::Full)?;
+        'listed: for &Framed { secs, bytes, nanos } in packed {
+            let at = duration(secs, nanos);
+            listed = listed.saturating_add(bytes);
+            sorted = sorted && if frames.is_empty() { at == decode } else { at >= last };
+            last = at;
+            frames.try_push(Packed { decode: at, bytes }).map_err(|_| Refused::Full)?;
+        }
+        if listed > packets.len() || !sorted || (place.is_some() && prefix > PAYLOAD) {
+            return Err(Refused::FrameRange(pid));
+        }
+        // One frame leaves the decoder buffer with the unit.
+        if frames.len() < 2 { frames.clear(); }
+        let mut bytes: usize = 0;
+        let mut body: usize = 0;
+        let mut headers: usize = 0;
+        'packets: for &packet in all.as_slice() {
+            bytes = bytes.saturating_add(packet.bytes());
+            body = body.saturating_add(packet.elementary());
+            if packet.payload >= 9 { headers = headers.saturating_add(packet.header as usize); }
+        }
+        // An ended source relaxes deadlines, never buffer sizes. Such a unit never fits.
+        let size = self.lane(pid).and_then(|lane| lane.own).and_then(|own| own.size);
+        if let Some(size) = size {
+            // The PES header leaves the decoder buffer with the first frame after it.
+            if let Some(first) = frames.first_mut() {
+                first.bytes = first.bytes.saturating_add(bytes.saturating_sub(body));
+            }
+            // A placed PES's frames leave the buffer one by one as it streams in, so only each has to
+            // fit. Any other unit is whole by its first frame's decode time.
+            if place.is_some() && !frames.is_empty() {
+                let mut largest: usize = 0;
+                'frames: for frame in frames.as_slice() { largest = largest.max(frame.bytes); }
+                if largest > size { return Err(Refused::Frame { pid, largest, size }); }
+            } else if bytes > size {
+                return Err(Refused::Unit { pid, elementary: bytes.saturating_sub(headers), bytes, size });
+            }
+        }
+        let hold = longest(place.unwrap_or(by), decode, frames.as_slice(), size);
+        let limit = self.stay(pid);
+        if hold > limit { return Err(Refused::Hold { pid, hold, limit }); }
+        let late = self.next.is_some_and(|next| slot_at(by) < next);
+        // A receiver holds most data for no longer than a second, so by then it is late for any decode
+        // time that it could have had.
+        let wait = self.window.saturating_mul(SLOT).max(HOLD);
+        let now = self.now();
+        let from = place.unwrap_or(now).max(now);
+        // Late media on a PID without a buffer passes at the multiplex rate, which bounds it instead.
+        let rate = if late && place.is_none() { self.rate() } else { None };
+        let (released, opens) = self.opens(pid, by, rate);
+        if blocked(place.is_some() || late, self.pace.is_some(), opens, from, wait, released, by) && !all.is_empty() {
+            return Err(Refused::Blocked(pid));
+        }
+        // The whole unit is valid, so commit the tables that lead it. They go out ahead of the first byte
+        // of a placed unit. A decode time well past that would let them hold the lane past later tables.
+        if let Some(lead) = self.lead.take() {
+            let added = taken(&mut self.added);
+            self.queue_tables(lead.version, lead.rate, added, Some(pid), place.unwrap_or(by).min(by)).map_err(full)?;
+        }
+        if all.is_empty() { return Ok(None); }
+        // The grid goes on until the last decoder removal, even if transport has to finish sooner.
+        let ends = match frames.last() { Some(frame) => frame.decode, None => decode };
+        let horizon = by.max(ends).div_ceil(SLOT);
+        self.horizon = Some(match self.horizon { Some(last) => last.max(horizon), None => horizon });
+        let count = all.len() as u64;
+        let mut unit = self.stage(Kind::Media, no_table(), by, decode, all);
+        let seq = unit.seq;
+        self.last = Some(unit.due);
+        unit.keyframe = keyframe;
+        unit.place = place.map(|place| (place, prefix));
+        unit.frames = frames;
+        unit.refresh();
+        // What its own PID takes is not for the multiplex to make up.
+        if place.is_some() { unit.begin = from.max(opens).saturating_add(wait); }
+        let buffer = self.buffer(pid);
+        let from = self.release(&unit, reaches(buffer, self.window));
+        // The tables that it waits for go out in time for it, and those ahead of them.
+        self.hurry_tables(pid, from, place.unwrap_or(by));
+        let at = self.enter_lane(pid).map_err(full)?;
+        let Some(lane) = self.lanes.get_mut(at) else { return Err(Refused::Full) };
+        lane.released = lane.released.max(from.saturating_sub(1).saturating_mul(SLOT));
+        lane.by = by;
+        if size.is_some() {
+            if unit.frames.is_empty() { expect(lane, decode, bytes)?; }
+            'expected: for i in 0..unit.frames.len() {
+                let Some(&frame) = unit.frames.get(i) else { break };
+                expect(lane, frame.decode, frame.bytes.min(bytes))?;
+            }
+        }
+        let begins = opens.max(lane.released).max(lane.room(now, 0));
+        lane.opens = begins.saturating_add(takes(buffer, rate, count, body as u64));
+        lane.pushed = (lane.pushed.0.saturating_add(count), lane.pushed.1.saturating_add(body as u64));
+        unit.through = lane.pushed;
+        hurry(lane.queue.live_mut(), from, by.min(unit.begin));
+        lane.queue.push(unit).map_err(full)?;
+        Ok(Some(seq))
+    }
+
+    fn hurry_tables(&mut self, pid: u16, from: u128, by: u128) {
+        let Some(lane) = self.lanes.first_mut() else { return };
+        if lane.pid != 0 { return; }
+        let units = lane.queue.live_mut();
+        let count = units.len();
+        'waits: for i in 0..count {
+            let end = count.saturating_sub(i);
+            let Some(copy) = units.get(end.saturating_sub(1)) else { break };
+            if copy.led() && copy.holds.contains(&pid) {
+                if let Some(earlier) = units.get_mut(..end) { hurry(earlier, from, by); }
+                break;
+            }
+        }
+    }
+
+    /// When the next slot opens.
+    fn now(&self) -> u128 { self.next.unwrap_or(0).saturating_sub(1).saturating_mul(SLOT) }
+
+    // When the units pushed on `pid` have all been released, and when one due `by` then could begin behind
+    // them with the multiplex to itself. By then each has passed through the receiver's transport buffer,
+    // and MB for video, or at `rate` without one, and its decoder buffer has room.
+    fn opens(&mut self, pid: u16, by: u128, rate: Option<u64>) -> (u128, u128) {
+        let now = self.now();
+        let padded = self.pace.is_some();
+        let Some(at) = self.find(pid) else { return (now, now) };
+        let Some(lane) = self.lanes.get_mut(at) else { return (now, now) };
+        let mut opens = now;
+        'units: for unit in lane.queue.live() {
+            if !unit.media() { continue; }
+            let left = unit.remaining() as u64;
+            let packets = lane.pushed.0.saturating_sub(unit.through.0).saturating_add(left);
+            let elementary = lane.pushed.1.saturating_sub(unit.through.1).saturating_add(left.saturating_mul(PAYLOAD as u64));
+            opens = opens.saturating_add(takes(lane.buffer(), rate, packets, elementary));
+            break;
+        }
+        opens = opens.max(lane.opens);
+        opens = opens.max(lane.room(now, PAYLOAD));
+        let released = lane.released.max(now);
+        // Without a rate, what is due goes out whatever the buffers hold, with those ahead of it.
+        if !padded { opens = opens.min(released.max(by.min(lane.by))); }
+        (released, opens)
+    }
+
+    // The longest that a receiver may hold data on `pid`, by the tables that its next unit goes out under.
+    fn stay(&self, pid: u16) -> u128 {
+        let named = match self.lead { Some(lead) => Some(lead.version), None => self.led };
+        let Some(version) = named.and_then(|id| self.version(id)).and_then(|at| self.versions.get(at)) else { return HOLD };
+        let mut most = None;
+        'holds: for &stay in version.holds.as_slice() {
+            if stay.pid == pid { most = Some(duration(stay.secs, stay.nanos).max(most.unwrap_or(0))); }
+        }
+        most.unwrap_or(HOLD)
+    }
+
+    /// Packets that go out by a time, after all queued before.
+    pub fn stage(&mut self, kind: Kind, table: Table, by: u128, decode: u128, packets: Vec<Packet>) -> Unit {
+        let due = slot_at(by);
+        let seq = self.seq;
+        self.seq = self.seq.saturating_add(1);
+        Unit {
+            seq, kind, table, holds: Vec::new(), due, by, decode, behind: u128::MAX, start: self.start(due), packets,
+            sent: 0, passed: 0, frame: 0, framed: 0, keyframe: false, late: self.next.is_some_and(|next| due < next),
+            place: None, begin: u128::MAX, through: (0, 0), held: 0, frames: Vec::new(),
+        }
+    }
+
+    /// A copy of a version that the grid sends, due in slot `index`.
+    pub fn repeated(&mut self, kind: Kind, version: u64, id: u8, index: u128) -> Result<Option<Unit>, Full> {
+        let Some(named) = self.version(version).and_then(|at| self.versions.get(at)) else { return Ok(None) };
+        let table = Table { version, same: named.same, clock: named.clock, id, flagged: false, rate: None, from: 0 };
+        let mut packets = Vec::new();
+        packets.try_extend_from_copies(named.packets.as_slice()).map_err(|_| Full {})?;
+        let by = index.saturating_add(1).saturating_mul(SLOT);
+        Ok(Some(self.stage(kind, table, by, by, packets)))
+    }
+
+    /// Whether two versions have the same bytes.
+    pub fn same(&self, version: u64) -> Option<u64> { Some(self.versions.get(self.version(version)?)?.same) }
+
+    fn idle(&self) -> bool {
+        'lanes: for lane in self.lanes.as_slice() {
+            'units: for unit in lane.queue.live() { if !unit.idle() { return false; } }
+        }
+        true
+    }
+
+    /// Whether a unit, or tables that a caller led, are still to go out.
+    pub fn queued(&self) -> bool { !self.idle() }
+
+    /// Whether nothing is left to lay out: every unit sent, the clock past its decode time, and every SI
+    /// version that took over by then sent, though an opening held it back.
+    pub fn is_empty(&self) -> bool {
+        if !self.idle() { return false; }
+        let Some(horizon) = self.horizon else { return true };
+        !self.si_from().is_some_and(|from| from <= horizon.max(self.clocked)) && self.next.is_some_and(|next| next > horizon)
+    }
+
+    // The first slot that an SI version may go out in, of which none has.
+    fn si_from(&self) -> Option<u128> {
+        if self.opening { return None; }
+        let mut least: Option<u128> = None;
+        'tables: for si in self.si.as_slice() {
+            let from = if si.began.is_none() && si.wire.is_some() { Some(0) } else { si.next.first().map(|next| next.0) };
+            if let Some(from) = from { least = Some(least.unwrap_or(from).min(from)); }
+        }
+        least.map(|from| from.max(self.clocked))
+    }
+
+    /// The PIDs whose next packet goes on with a PES or section that is already on the wire.
+    pub fn interrupted(&self, pids: &mut Vec<u16>) -> Result<(), Full> {
+        'lanes: for lane in self.lanes.as_slice() {
+            'units: for unit in lane.queue.live() {
+                if unit.sent == 0 { continue; }
+                let Some(packet) = unit.packets.get(unit.sent) else { continue };
+                if !packet.start { pids.try_push(packet.pid).map_err(|_| Full {})?; }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops all that is queued and starts the grid afresh. The program tables have to be led again, and
+    /// the last version of each SI table stands.
+    pub fn clear(&mut self) {
+        'lanes: for lane in self.lanes.as_mut_slice() { lane.reset(); }
+        self.lanes.retain(|lane| lane.own.is_some());
+        self.system = System::new();
+        self.next = None;
+        self.skipped = false;
+        // A new timeline counts its rate from slot zero, as one set before any slot went out.
+        self.pace = match self.pace { Some(pace) => Some(starts(pace.rate, self.origin)), None => None };
+        self.changed = None;
+        self.busy = 0;
+        self.horizon = None;
+        self.last = None;
+        self.ended = false;
+        self.lead = None;
+        self.led = self.wire.take();
+        self.began = None;
+        self.period = None;
+        self.kept = None;
+        'tables: for si in self.si.as_mut_slice() {
+            if let Some(latest) = si.next.last().map(|next| next.1) {
+                si.wire = Some(latest);
+                si.began = None;
+                si.next.clear();
+            }
+            if si.period.is_some() { si.began = None; }
+        }
+        // An opening still pending stays. Its tables never went out, so the reader has no clock for the
+        // next timeline to go on with.
+        self.clocked = 0;
+    }
+
+    /// The first slot a unit may go out in, up to `ahead` of its due slot. That is never before the slot
+    /// after the unit pushed ahead of it needs. At a rate, a placed one goes in the slot that spans its
+    /// placement, and otherwise in the first that opens at or after it.
+    pub fn release(&self, unit: &Unit, ahead: u128) -> u128 {
+        release_slot(Release {
+            place: match unit.place { Some(place) => Some(place.0), None => None },
+            padded: self.pace.is_some(),
+            clocked: self.clocked,
+            started: unit.sent > 0,
+            led: if unit.led() { Some(unit.table.from) } else { None },
+            immediate: unit.late || !unit.media(),
+            due: unit.due,
+            ahead,
+            start: unit.start,
+        })
+    }
+
+    // The slot to lay next, if `known` settles as many as there are.
+    fn index(&self, known: Option<u128>) -> Option<u128> {
+        let mut first: Option<u128> = None;
+        'lanes: for lane in self.lanes.as_slice() {
+            'units: for unit in lane.queue.live() {
+                if unit.idle() { continue; }
+                let from = self.release(unit, reaches(lane.buffer(), self.window));
+                first = Some(first.unwrap_or(from).min(from));
+                break;
+            }
+        }
+        next_slot(self.next, first, known, self.si_from(), BACKFILL)
+    }
+
+    /// The slot to lay next, whether or not it is settled.
+    pub fn following(&self, known: Option<u128>, continuous: bool) -> Option<u128> {
+        if continuous && self.next.is_some() { return self.next; }
+        self.index(known)
+    }
+
+    /// The slot to lay next, if it is settled.
+    pub fn settled(&self, known: Option<u128>, continuous: bool) -> Option<u128> {
+        if known.is_none() && self.is_empty() { return None; }
+        let index = self.following(known, continuous)?;
+        if known.is_some_and(|known| index >= known) { return None; }
+        Some(index)
+    }
+
+    /// The first slot for tables that lead the next unit.
+    pub fn tables_slot(&self, due: u128, buffer: Option<Buffer>) -> u128 {
+        due.saturating_sub(reaches(buffer, self.window)).min(self.start(due)).max(self.next.unwrap_or(0))
+    }
+
+    // The first slot of the backfill before a unit due in slot `due`.
+    fn start(&self, due: u128) -> u128 {
+        let Some(last) = self.last else { return due };
+        // A long silence can't let resumed media precede its own send-ahead.
+        if due.saturating_sub(last) > BACKFILL { return due; }
+        last.saturating_add(1).min(due)
+    }
+
+    /// Skips slots of an empty grid.
+    pub fn skip_empty(&mut self, index: u128) -> Result<(), Refused> {
+        if !self.is_empty() || index > LAST || self.next.is_some_and(|next| index < next) { return Err(Refused::Skip); }
+        self.skipped = self.skipped || self.next.is_some_and(|next| next < index);
+        self.next = Some(index);
+        Ok(())
+    }
+
+    /// What is still to go out on the PIDs up to `last`: how many units and copies, the most PIDs that one
+    /// holds back, and whether any has nothing left to send.
+    pub fn backlog(&self, last: u16) -> (usize, usize, bool) {
+        let mut count: usize = 0;
+        let mut most: usize = 0;
+        let mut spent = false;
+        'lanes: for lane in self.lanes.as_slice() {
+            if lane.pid > last { break; }
+            'units: for unit in lane.queue.live() {
+                count = count.saturating_add(1);
+                most = most.max(unit.holds.len());
+                spent = spent || unit.remaining() == 0;
+            }
+        }
+        (count, most, spent)
+    }
+
+    // The most packets of the tables that are led or in force.
+    fn largest(&self) -> Option<u128> {
+        let mut most: Option<u128> = None;
+        'versions: for id in [self.lead.map(|lead| lead.version), self.led, self.wire] {
+            let Some(version) = id.and_then(|id| self.version(id)).and_then(|at| self.versions.get(at)) else { continue };
+            most = Some(most.unwrap_or(0).max(version.packets.len() as u128));
+        }
+        most
+    }
+
+    fn size(&self, id: u64) -> u128 {
+        match self.version(id).and_then(|at| self.versions.get(at)) {
+            Some(version) => version.packets.len() as u128,
+            None => 0,
+        }
+    }
+
+    // The packets of the PESs within `count` slots, and all the positions that they take with their clocks
+    // and waits. Each has only one slot if they are `urgent`.
+    fn media(&self, rate: u64, count: u128, asked: &[Asked], cycles: &[Pes], clocked: bool, urgent: bool) -> (u128, u128) {
+        let positions = positions_within(count, rate);
+        let mut packets: u128 = 0;
+        let mut wait: u128 = 0;
+        let mut at: usize = 0;
+        'asked: for &ask in asked {
+            let end = at.saturating_add(ask.cycle);
+            let cycle = match cycles.get(at..end) { Some(cycle) => cycle, None => &[] };
+            at = end;
+            let sent = demanded(cycle, count, if urgent { 1 } else { ask.slots as u128 }, positions);
+            packets = packets.saturating_add(sent);
+            // Its own packets go no faster than its buffers pass them on, while others' may.
+            let drained = match self.buffer(ask.pid) { Some(buffer) => drains(buffer.rx), None => rate as u128 };
+            wait = wait.max(waits(sent, rate, drained));
+        }
+        // A packet opens one slot at most, and every other needs a clock of its own.
+        let clocks = if clocked { count.saturating_sub(packets) } else { count };
+        (packets, packets.saturating_add(wait).saturating_add(clocks))
+    }
+
+    /// Whether a multiplex padded to `rate` carries all that is asked, beside the clock and the tables. The
+    /// earliest deadline goes first, so a PES is late only if, within some run of full slots, the packets
+    /// due outnumber the positions. A run ends once all that is released in it has gone out.
+    pub fn fits(&self, rate: u64, asked: &[Asked], cycles: &[Pes], clocked: bool) -> bool {
+        if check_rate(Some(rate)).is_err() { return false; }
+        'slotless: for ask in asked { if ask.slots == 0 && ask.cycle > 0 { return false; } }
+        let Some(tables) = self.largest() else { return false };
+        'periods: for si in self.si.as_slice() { if si.period.is_none() { return false; } }
+        'counts: for count in 1..=BACKFILL {
+            let mut system = tables_within(tables, count, rate);
+            'tables: for si in self.si.as_slice() {
+                let mut most: u128 = match si.wire { Some(wire) => self.size(wire), None => 0 };
+                'versions: for next in si.next.as_slice() { most = most.max(self.size(next.1)); }
+                system = system.saturating_add(most.saturating_mul(copies_within(si.period.unwrap_or(1), count)));
+            }
+            let positions = positions_within(count, rate);
+            let (due, taken) = self.media(rate, count, asked, cycles, clocked, false);
+            // Where nothing is due, tables that outnumber the positions only trail.
+            if due > 0 && taken.saturating_add(system) > positions { return false; }
+            let (_, taken) = self.media(rate, count, asked, cycles, clocked, true);
+            if taken.saturating_add(system) <= positions { return true; }
+        }
+        false
+    }
+}
+
+fn expect(lane: &mut Lane, decode: u128, bytes: usize) -> Result<(), Refused> {
+    lane.filled = lane.filled.saturating_add(bytes);
+    lane.expected.push(Item { key: decode.min(i128::MAX as u128) as i128, tie: bytes as u64, of: bytes }).map_err(full)
+}

@@ -3,6 +3,41 @@ use std::collections::HashMap;
 use proptest::prelude::*;
 
 use super::*;
+use crate::engine::grid_pcr;
+
+/// How many slots after the one its first program tables finish in a timeline that opens holds what a
+/// reader places on the program clock.
+const OPENING: u128 = 2;
+
+/// How many slots a gap is backfilled by at most.
+const BACKFILL: u128 = 40;
+
+impl Pace {
+	/// `rate` counted from the start of a timeline `origin` ahead of the media's.
+	fn new(rate: u64, origin: Duration) -> Self {
+		Self(engine::starts(rate, origin.as_nanos()))
+	}
+
+	fn pcr(&self, index: u128) -> u128 {
+		let before = engine::before(index, self.0.from, self.0.at, self.0.rate);
+		engine::paced_pcr(before, self.0.at, self.0.rate)
+	}
+}
+
+/// `packets` rewritten so the first carries the PCR `ticks`, if they are the export's own.
+fn with_pcr(packets: &[u8], ticks: u64) -> Option<Vec<u8>> {
+	let mut out = Vec::new();
+	engine::with_pcr(packets, ticks, &mut out).ok()?.then_some(out)
+}
+
+fn payload(packet: &[u8]) -> &[u8] {
+	&packet[engine::body(packet)..]
+}
+
+/// The bytes of a packet that the multiplex buffer passes into the elementary buffer.
+fn elementary(packet: &[u8]) -> &[u8] {
+	&packet[engine::elementary(packet)..]
+}
 
 /// How often the grid repeats the tables, in slots.
 const REPEAT_SLOTS: u128 = TABLE_REPEAT.as_nanos() / PCR_INTERVAL.as_nanos();
@@ -77,7 +112,7 @@ fn drain(schedule: &mut Schedule) -> Vec<(u128, HashMap<Pid, usize>, usize)> {
 /// and count the packets' worth of payload PID 1 sent.
 fn checked_transport(schedule: &mut Schedule, clock: u8) -> usize {
 	let rate = schedule.rate().unwrap();
-	let rx = schedule.buffers[&Pid(1)].rate;
+	let rx = schedule.core.buffer(1).unwrap().rx.rate;
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
 	let (mut fill, mut previous, mut sent) = (0.0f64, None::<f64>, 0);
@@ -481,7 +516,7 @@ fn repeats_cost_no_deadline() {
 	let run = |case: &Case, grid: bool| {
 		let (buffer, step, size) = case.media;
 		let mut schedule = Schedule::<()>::new(case.delay);
-		schedule.grid = grid;
+		schedule.core.repeats(grid);
 		schedule.set_rate(Some(RATE)).unwrap();
 		schedule.set_clock(Pid(1));
 		schedule.set_buffer(Pid(1), buffer).unwrap();
@@ -1424,7 +1459,11 @@ fn si_without_media_holds_no_backlog() {
 		let si = Si::new(packets.clone(), ms(500));
 		schedule.set_si(key, si, ms(25) * at).unwrap();
 	}
-	assert!(schedule.si[&key].next.len() <= 62, "{}", schedule.si[&key].next.len());
+	assert!(
+		schedule.core.si_following(0x11, 0x42) <= 62,
+		"{}",
+		schedule.core.si_following(0x11, 0x42)
+	);
 	schedule.push(Unit::new(Pid(1), timing(250_000), unit(1, 1))).unwrap();
 	let slots = drain(&mut schedule);
 	assert!(slots.iter().any(|(_, pids, _)| pids.contains_key(&key.0)));
@@ -1446,15 +1485,10 @@ fn tables_revised_faster_than_they_go_out_hold_no_backlog() {
 		while let Some(slot) = schedule.next(Some(slot(place))).unwrap() {
 			laid.extend(table_marks(&slot));
 		}
-		let queued = schedule.copies().count();
+		let (queued, holds, _) = schedule.core.backlog(0);
 		// One part-way out, one waiting, and those of the slots still open.
 		assert!(queued <= 60, "{queued} at {at}");
-		let holds = schedule
-			.copies()
-			.filter_map(Queued::led)
-			.map(|led| led.holds.len())
-			.max();
-		assert!(holds <= Some(1), "{holds:?} at {at}");
+		assert!(holds <= 1, "{holds} at {at}");
 	}
 	while let Some(slot) = schedule.next(None).unwrap() {
 		laid.extend(table_marks(&slot));
@@ -1474,7 +1508,7 @@ fn si_keeps_to_the_system_buffer() {
 		let si = Si::new(unit(0x11, 1), ms(500));
 		schedule.set_si((Pid(0x11), 0x42), si, Duration::ZERO).unwrap();
 		schedule.forget(Pid(0x11));
-		assert_eq!(schedule.buffer(Pid(0x11)), Some(&Buffer::SYSTEM));
+		assert_eq!(schedule.core.buffer(0x11), Some(Buffer::SYSTEM.held()));
 		assert!(matches!(schedule.set_buffer(Pid(0x11), tiny), Err(Error::Shared(_))));
 		schedule.push(Unit::new(Pid(1), timing(100), unit(1, 1))).unwrap();
 		let laid = (0..100).map_while(|_| schedule.next(None).unwrap()).count();
@@ -2276,7 +2310,11 @@ fn audio_between_video_packets_leaves_the_leak_running() {
 /// alone.
 #[test]
 fn unpadded_video_takes_the_lesser_of_rx_and_rbx() {
-	let second = |buffer: Buffer| (0..40).map(|index| buffer.per_slot(index, true)).sum::<usize>();
+	let second = |buffer: Buffer| {
+		(0..40)
+			.map(|index| engine::per_slot(index, true, buffer.rate, buffer.leak))
+			.sum::<u64>()
+	};
 	// Rbx binds: 24 Mb/s of 184-byte payloads, 16,304.3 a second.
 	let leak = Buffer {
 		rate: 28_800_000,
@@ -2806,7 +2844,6 @@ fn a_full_slot_keeps_video_within_its_transport_buffer() {
 		clock: None,
 		tables: None,
 		system: Vec::new(),
-		tables_seq: None,
 		completions: Vec::<(usize, Vec<()>)>::new(),
 	};
 	let mut null = unit(0, 1);
@@ -2851,7 +2888,6 @@ fn the_tables_lead_every_packet_muxed_after_them() {
 		clock: None,
 		tables: None,
 		system: vec![0, 100],
-		tables_seq: None,
 		completions: vec![(2, vec![2]), (3, vec![3])],
 	};
 	let mut null = unit(0, 1);
@@ -3483,7 +3519,7 @@ fn a_program_without_streams_announces_its_tables() {
 			.unwrap();
 		drain(&mut schedule);
 		schedule.clock_only(psi).unwrap();
-		let next = schedule.next.unwrap();
+		let next = schedule.core.upcoming().unwrap();
 		let slots = drain(&mut schedule);
 		assert_eq!(slots[0].0, next, "rate {rate:?}");
 		let sent = |pid| {
@@ -3555,7 +3591,7 @@ fn an_error_ends_the_timeline_until_cleared() {
 		}
 	};
 	assert!(matches!(error, Error::Rate { pid: Pid(1), .. }));
-	assert!(schedule.units().any(|unit| unit.remaining() == 0));
+	assert!(schedule.core.backlog(8192).2);
 	schedule
 		.push(Unit::new(Pid(1), timing(2_000), unit(1, 1)).with_keyframe(true))
 		.unwrap();
@@ -3658,7 +3694,7 @@ fn placed_units_past_the_rate_do_not_queue_without_bound() {
 			if error.is_some() {
 				break;
 			}
-			most = most.max(schedule.units().count());
+			most = most.max(schedule.core.backlog(8192).0);
 		}
 		assert_eq!(
 			matches!(error, Some(Error::Rate { pid: Pid(5), .. })),
@@ -3796,7 +3832,7 @@ fn a_flood_with_nothing_due_soon_is_bounded() {
 				if error.is_some() {
 					break;
 				}
-				most = most.max(schedule.units().count());
+				most = most.max(schedule.core.backlog(8192).0);
 			}
 			let case = format!("late {late}, window {window}, {buffer:?}");
 			assert_eq!(
@@ -3938,7 +3974,7 @@ fn late_floods_share_one_rate() {
 			}
 		}
 		while schedule.next(Some(slot(ms(1_000 + index * 10)))).unwrap().is_some() {}
-		most = most.max(schedule.units().count());
+		most = most.max(schedule.core.backlog(8192).0);
 	}
 	// A second of the multiplex rate on each.
 	assert!((200..=280).contains(&most), "{most} units queued");
@@ -3959,7 +3995,7 @@ fn a_unit_behind_one_released_after_it_is_due_is_refused() {
 		schedule.push(due(59_900)).unwrap();
 		assert_eq!(schedule.push(due(59_700)).is_ok(), rate.is_none());
 		schedule.push(Unit::new(Pid(2), timing(1_000), unit(2, 1))).unwrap();
-		assert_eq!(schedule.units().count(), if rate.is_none() { 4 } else { 3 });
+		assert_eq!(schedule.core.backlog(8192).0, if rate.is_none() { 4 } else { 3 });
 	}
 }
 
@@ -4151,7 +4187,7 @@ fn a_blocked_pid_leaves_the_others_running() {
 					.filter(|packet| pid(*packet) == Pid(1))
 					.count();
 			}
-			most = most.max(schedule.units().count());
+			most = most.max(schedule.core.backlog(8192).0);
 		}
 		assert!(sent > 1_900, "{rate:?}, far {far}: {sent} packets of the other stream");
 		assert!(most < 100, "{rate:?}, far {far}: {most} units queued");

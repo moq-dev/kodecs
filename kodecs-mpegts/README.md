@@ -12,12 +12,12 @@ Rattle proves termination and panic freedom on the 64-bit `core` and `alloc`
 MIR. This includes the packet cursor, PAT and PMT routing, access-unit
 boundaries and PES timestamp ownership, conversion from picture order counts to
 presentation time, continuity verdicts and TR 101 290 timers, section and
-descriptor layout, and the slot lattice, transport buffers and Bsys behind the
-schedule. `specs/Allows.antt` holds the header, clock and scheduling cores to no
-allocation and the rest to fallible allocation.
+descriptor layout, and the schedule: its slot lattice, transport buffers and Bsys, what
+waits on each PID, and which packets each slot takes. `specs/Allows.antt` holds the
+header, clock and slot arithmetic to no allocation and the rest to fallible allocation.
 
-The Rust shells forbid `unsafe`. They retain the `bytes::Bytes` buffers,
-`std::time::Instant` arrivals and public APIs, search for Annex B start codes,
+The Rust shells forbid `unsafe`. They retain the `bytes::Bytes` buffers, the
+data attached to units, `std::time::Instant` arrivals and public APIs, search for Annex B start codes,
 and call `kodecs-h264` and `kodecs-h265` for NAL classification, parameter
 sets and picture order. The generated `mir2rs` runtime contains isolated
 `unsafe` code. Rust tests, property tests, conformance checks, fuzz replay and

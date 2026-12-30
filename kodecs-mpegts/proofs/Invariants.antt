@@ -55,3 +55,82 @@ schedule-with_pcr = record {
   write = λ _. ⊤;
   write-measure = λ now. length now.whole - now.at;
 }
+
+abbrev pub heap-impl-Heap-push {𝓁} : given.heap-impl-Heap-push-given {𝓁, _}
+heap-impl-Heap-push = record {
+  rise = λ _. ⊤;
+  rise-measure = λ now. now.at;
+}
+
+abbrev pub heap-impl-Heap-pop {𝓁} : given.heap-impl-Heap-pop-given {𝓁, _}
+heap-impl-Heap-pop = record {
+  sink = λ _. ⊤;
+  sink-measure = λ now. length now.items - now.at;
+}
+
+abbrev pub units-reflow {𝓁} : given.units-reflow-given {𝓁, _}
+units-reflow = record {
+  read = λ _. ⊤;
+  write = λ _. ⊤;
+  write-measure = λ now. now.left;
+}
+
+abbrev pub units-impl-Unit-refresh {𝓁} : given.units-impl-Unit-refresh-given {𝓁, _}
+units-impl-Unit-refresh = record {
+  frames = λ _. ⊤;
+  frames-measure = λ now. length now.self.frames - now.self.frame;
+}
+
+abbrev pub units-longest {𝓁} : given.units-longest-given {𝓁, _}
+units-longest = record {
+  frames = λ _. ⊤;
+  leave = λ _. ⊤;
+  leave-measure = λ now. length now.frames - now.first;
+}
+
+abbrev pub planner-impl-Planner-search {𝓁} : given.planner-impl-Planner-search-given {𝓁, _}
+planner-impl-Planner-search = record {
+  search = λ _. ⊤;
+  search-measure = λ now. now.high - now.low;
+}
+
+abbrev pub planner-impl-Planner-version {𝓁} : given.planner-impl-Planner-version-given {𝓁, _}
+planner-impl-Planner-version = record {
+  search = λ _. ⊤;
+  search-measure = λ now. now.high - now.low;
+}
+
+abbrev pub admit-lower {𝓁} : given.admit-lower-given {𝓁, _}
+admit-lower = record {
+  search = λ _. ⊤;
+  search-measure = λ now. now.high - now.low;
+}
+
+abbrev pub admit-holds_back {𝓁} : given.admit-holds_back-given {𝓁, _}
+admit-holds_back = record {
+  holds = λ _. ⊤;
+  holds-measure = λ now. length now.args.state.holds - now.head.hold;
+}
+
+abbrev pub admit-impl-Planner-remove {𝓁} : given.admit-impl-Planner-remove-given {𝓁, _}
+admit-impl-Planner-remove = record {
+  removals = λ _. ⊤;
+  removals-measure = λ now. length now.state.removals - now.state.removed;
+}
+
+abbrev pub admit-impl-Planner-supersede {𝓁} : given.admit-impl-Planner-supersede-given {𝓁, _}
+admit-impl-Planner-supersede = record {
+  copies = λ _. ⊤;
+  fold = λ _. ⊤;
+  fold-measure = λ now. now.kept;
+  holds = λ _. ⊤;
+}
+
+abbrev pub admit-impl-Planner-padded {𝓁} : given.admit-impl-Planner-padded-given {𝓁, _}
+admit-impl-Planner-padded = record {
+  moves = λ _. ⊤;
+  heads = λ _. ⊤;
+  positions = λ _. ⊤;
+  positions-measure = λ now. now.count - now.position;
+  wake = λ _. ⊤;
+}

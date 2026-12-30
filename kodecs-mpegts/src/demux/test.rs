@@ -6,6 +6,7 @@ fn stream_state_keeps_its_auto_traits() {
 	check::<super::Demux>();
 	check::<crate::video::Clock>();
 	check::<crate::video::Assembly>();
+	check::<crate::schedule::Schedule>();
 }
 
 /// Input that never frames a packet keeps no arrival record once drained.

@@ -1,0 +1,376 @@
+//! What the schedule knows of the packets it queues. Their bytes stay in the shell.
+use crate::packet::adaptation_valid;
+use crate::planner::Refused;
+use crate::schedule::{Full, body, flags, slot_at};
+use core::mem;
+
+/// The most payload of a packet: everything after its 4-byte header.
+pub const PAYLOAD: usize = 184;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Packet {
+    pub pid: u16,
+    /// The length of the PES header that starts here, or zero without one. The header may go on into
+    /// the packets after.
+    pub header: u16,
+    pub payload: u8,
+    /// It starts a PES or section.
+    pub start: bool,
+    /// The flags of its adaptation field, if a PCR may move its payload on.
+    pub flags: Option<u8>,
+}
+
+impl Packet {
+    pub fn bytes(self) -> usize { self.payload as usize }
+
+    /// The bytes that MB passes on, which are those behind the PES header.
+    pub fn elementary(self) -> usize {
+        // Fewer bytes than that don't say how long the header is.
+        if self.payload < 9 { return self.payload as usize; }
+        (self.payload as usize).saturating_sub(self.header as usize)
+    }
+}
+
+fn whole(packets: &[u8], at: usize) -> Option<&[u8; 188]> {
+    packets.get(at.checked_mul(188)?..)?.first_chunk::<188>()
+}
+
+// The length of the PES header that starts in packet `at`, from the first nine bytes of payload up to
+// the next start.
+fn declared(packets: &[u8], at: usize) -> u16 {
+    let mut head = [0u8; 9];
+    let mut have: usize = 0;
+    'packets: for i in at..packets.len() / 188 {
+        let Some(p) = whole(packets, i) else { break };
+        if i != at && p[1] & 0x40 != 0 { break; }
+        let Some(payload) = p.get(body(p)..) else { break };
+        'bytes: for &byte in payload {
+            let Some(to) = head.get_mut(have) else { break };
+            *to = byte;
+            have += 1;
+        }
+        if have >= 9 { break; }
+    }
+    if have < 9 || head[0] != 0 || head[1] != 0 || head[2] != 1 { return 0; }
+    9 + head[8] as u16
+}
+
+/// Reads whole packets, which all have to be on the PID `only`, if any.
+pub fn read(packets: &[u8], only: Option<u16>, out: &mut Vec<Packet>) -> Result<(), Refused> {
+    let count = packets.len() / 188;
+    if packets.len() % 188 != 0 { return Err(Refused::Packets); }
+    out.try_reserve(count).map_err(|_| Refused::Full)?;
+    'packets: for i in 0..count {
+        let Some(p) = whole(packets, i) else { return Err(Refused::Packets) };
+        if p[0] != 0x47 || !adaptation_valid(p) { return Err(Refused::Packets); }
+        let pid = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
+        if only.is_some_and(|only| only != pid) { return Err(Refused::Packets); }
+        let start = p[1] & 0x40 != 0;
+        let packet = Packet {
+            pid,
+            header: if start { declared(packets, i) } else { 0 },
+            payload: 188usize.saturating_sub(body(p)).min(PAYLOAD) as u8,
+            start,
+            flags: flags(p),
+        };
+        out.try_push(packet).map_err(|_| Refused::Full)?;
+    }
+    Ok(())
+}
+
+/// What [`crate::schedule::with_pcr`] makes of the rest of a PES, or `false` where that leaves it alone.
+pub fn reflow(rest: &[Packet], out: &mut Vec<Packet>) -> Result<bool, Full> {
+    out.clear();
+    let Some(&first) = rest.first() else { return Ok(false) };
+    let mut left: usize = 0;
+    'read: for i in 0..rest.len() {
+        let p = rest[i];
+        if p.pid != first.pid || (i != 0 && p.start) || p.flags.is_none() { return Ok(false); }
+        left = left.saturating_add(p.bytes());
+    }
+    if left == 0 { return Ok(false); }
+    out.try_reserve(rest.len().saturating_add(1)).map_err(|_| Full {})?;
+    let mut k: usize = 0;
+    'write: while left > 0 {
+        let flag = rest.get(k).and_then(|p| p.flags).unwrap_or(0);
+        let room: usize = if k == 0 { 176 } else if flag != 0 { 182 } else { PAYLOAD };
+        let take = room.min(left);
+        let packet = Packet {
+            pid: first.pid,
+            header: if k == 0 { first.header } else { 0 },
+            payload: take as u8,
+            start: k == 0 && first.start,
+            flags: if k == 0 { None } else if take < 183 { Some(flag) } else { Some(0) },
+        };
+        out.try_push(packet).map_err(|_| Full {})?;
+        left -= take;
+        k = k.saturating_add(1);
+    }
+    Ok(true)
+}
+
+/// A frame of a PES that packs several, which leaves the decoder buffer on its own.
+#[derive(Clone, Copy, Drop)]
+pub struct Packed { pub decode: u128, pub bytes: usize }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Kind {
+    /// An access unit, PES or section of the caller's.
+    Media,
+    /// The program tables, ahead of what waits for them.
+    Led,
+    /// The program tables in force, which the grid repeats.
+    Grid,
+    /// The SI table in force.
+    Si,
+}
+
+/// The version of tables that a unit is a copy of.
+#[derive(Clone, Copy, Drop)]
+pub struct Table {
+    pub version: u64,
+    /// The same for all versions with the same bytes.
+    pub same: u64,
+    pub clock: u16,
+    /// Of an SI table.
+    pub id: u8,
+    /// These are the packets that flag a break.
+    pub flagged: bool,
+    /// The multiplex rate from the slot after them.
+    pub rate: Option<u64>,
+    /// The first slot they may go out in, which is that of the unit they lead, or of one behind them.
+    pub from: u128,
+}
+
+/// Whole packets still to go out.
+#[derive(Drop)]
+pub struct Unit {
+    /// Counts up with each one queued. The shell knows the bytes by it.
+    pub seq: u64,
+    pub kind: Kind,
+    pub table: Table,
+    /// The PIDs whose units, pushed after these tables, wait for them.
+    pub holds: Vec<u16>,
+    /// The coarse deadline of release windows and unpadded admission.
+    pub due: u128,
+    /// When the last packet has to be in the transport buffer.
+    pub by: u128,
+    pub decode: u128,
+    /// The soonest deadline of those that wait for it, which it goes out by too.
+    pub behind: u128,
+    /// The slot after the unit pushed before it. It may go out from there even without a window, since
+    /// nothing pushed later can be due sooner.
+    pub start: u128,
+    pub packets: Vec<Packet>,
+    pub sent: usize,
+    /// The payload of the packets sent.
+    pub passed: usize,
+    /// The frame that the next packet starts in, and the bytes of those before it.
+    pub frame: usize,
+    pub framed: usize,
+    pub keyframe: bool,
+    /// It was pushed after its due slot went out, so it goes out as soon as it can.
+    pub late: bool,
+    /// When the first byte goes out, behind so many bytes of payload.
+    pub place: Option<(u128, usize)>,
+    /// When it has to have begun, if it is placed.
+    pub begin: u128,
+    /// The packets pushed on its PID through it, and the bytes in them past the PES headers.
+    pub through: (u64, u64),
+    /// Its bytes in the decoder buffer.
+    pub held: usize,
+    /// Empty for a PES of one frame.
+    pub frames: Vec<Packed>,
+}
+
+impl Unit {
+    /// A copy not yet begun, which goes out in whichever slot is laid next. So it keeps no slot going.
+    pub fn idle(&self) -> bool {
+        self.sent == 0 && match self.kind { Kind::Grid | Kind::Si => true, Kind::Media | Kind::Led => false }
+    }
+
+    pub fn media(&self) -> bool {
+        match self.kind { Kind::Media => true, Kind::Led | Kind::Grid | Kind::Si => false }
+    }
+
+    pub fn led(&self) -> bool {
+        match self.kind { Kind::Led => true, Kind::Media | Kind::Grid | Kind::Si => false }
+    }
+
+    pub fn si(&self) -> bool {
+        match self.kind { Kind::Si => true, Kind::Media | Kind::Led | Kind::Grid => false }
+    }
+
+    /// Whether it is a copy of the program tables.
+    pub fn tables(&self) -> bool {
+        match self.kind { Kind::Led | Kind::Grid => true, Kind::Media | Kind::Si => false }
+    }
+
+    /// The slot it goes out by, sooner than its own where something due sooner waits for it.
+    pub fn needed(&self) -> u128 { self.due.min(slot_at(self.behind)) }
+
+    pub fn remaining(&self) -> usize { self.packets.len().saturating_sub(self.sent) }
+
+    /// When its last bytes leave the decoder buffer.
+    pub fn last_decode(&self) -> u128 {
+        match self.frames.last() { Some(frame) => frame.decode, None => self.decode }
+    }
+
+    /// When the frame decodes that the next packet starts in. A frame needs only its own bytes by
+    /// then, so a PES that packs several isn't due whole by the first.
+    pub fn decode_next(&self) -> u128 {
+        match self.frames.get(self.frame) { Some(frame) => frame.decode, None => self.last_decode() }
+    }
+
+    /// When the next packet has to be in the transport buffer.
+    pub fn by_next(&self) -> u128 {
+        self.by.saturating_add(self.decode_next().saturating_sub(self.decode))
+    }
+
+    /// When its next packet is due among those of other lanes. Tables begun finish first, or a backlog
+    /// due sooner would come between a PAT and its PMT.
+    pub fn turn(&self) -> i128 {
+        if self.tables() && self.sent > 0 { return 0; }
+        let begin = if self.sent == 0 { self.begin } else { u128::MAX };
+        self.by_next().min(self.behind).min(begin).min(i128::MAX as u128) as i128
+    }
+
+    /// Whether it has a deadline to miss. Tables have none, but a unit that waits for them has.
+    pub fn bound(&self) -> bool { !self.late && self.place.is_none() && self.media() }
+
+    /// Moves on to the frame that the next packet starts in.
+    pub fn refresh(&mut self) {
+        'frames: while let Some(&frame) = self.frames.get(self.frame) {
+            let end = self.framed.saturating_add(frame.bytes);
+            if self.passed < end { break; }
+            self.framed = end;
+            self.frame += 1;
+        }
+    }
+
+    /// Counts the next `count` packets as sent.
+    pub fn send(&mut self, count: usize) {
+        'packets: for _ in 0..count {
+            let Some(packet) = self.packets.get(self.sent) else { break };
+            self.passed = self.passed.saturating_add(packet.bytes());
+            self.sent = self.sent.saturating_add(1);
+        }
+        self.refresh();
+    }
+}
+
+/// Have the last of `earlier` on, back to front, go out in time for what waits for them. That may go out
+/// from slot `from`, and is due by `by`.
+pub fn hurry(earlier: &mut [Unit], from: u128, by: u128) {
+    let count = earlier.len();
+    'units: for i in 0..count {
+        let Some(unit) = earlier.get_mut(count.saturating_sub(1).saturating_sub(i)) else { break };
+        // Those before it already go out in time for it.
+        if unit.behind <= by && (!unit.led() || unit.table.from <= from) { break; }
+        unit.behind = unit.behind.min(by);
+        if unit.led() { unit.table.from = unit.table.from.min(from); }
+    }
+}
+
+/// The soonest deadline of `units`, and of what waits for them.
+pub fn soonest(units: &[Unit]) -> u128 {
+    let mut least = u128::MAX;
+    'units: for unit in units { least = least.min(unit.by).min(unit.behind); }
+    least
+}
+
+/// The longest that a decoder buffer of `size` holds any byte of a unit that arrives `from` a time on and
+/// decodes at `decode`, or packs `frames`. Those that the buffer has no room for yet arrive only as the
+/// ones before them leave it.
+pub fn longest(from: u128, decode: u128, frames: &[Packed], size: Option<usize>) -> u128 {
+    let mut longest = decode.saturating_sub(from);
+    let mut arrived = from;
+    let mut first: usize = 0;
+    let mut held: usize = 0;
+    'frames: for &frame in frames {
+        held = held.saturating_add(frame.bytes);
+        'leave: while size.is_some_and(|size| held > size) {
+            let Some(&gone) = frames.get(first) else { break };
+            held = held.saturating_sub(gone.bytes);
+            arrived = arrived.max(gone.decode);
+            first += 1;
+        }
+        longest = longest.max(frame.decode.saturating_sub(arrived));
+    }
+    longest
+}
+
+/// Units in order. Those before `head` are gone. A `Vec`, since only that reports a failed allocation.
+#[derive(Drop)]
+pub struct Queue { units: Vec<Unit>, head: usize }
+
+impl Queue {
+    pub fn new() -> Self { Self { units: Vec::new(), head: 0 } }
+
+    /// Where the first is, for [`Self::get`].
+    pub fn head(&self) -> usize { self.head }
+
+    /// One past the last.
+    pub fn end(&self) -> usize { self.units.len() }
+
+    pub fn is_empty(&self) -> bool { self.head >= self.units.len() }
+
+    pub fn live(&self) -> &[Unit] {
+        match self.units.get(self.head..) { Some(units) => units, None => &[] }
+    }
+
+    pub fn live_mut(&mut self) -> &mut [Unit] {
+        match self.units.get_mut(self.head..) { Some(units) => units, None => &mut [] }
+    }
+
+    pub fn front(&self) -> Option<&Unit> { self.units.get(self.head) }
+
+    pub fn get(&self, at: usize) -> Option<&Unit> { self.units.get(at) }
+
+    pub fn get_mut(&mut self, at: usize) -> Option<&mut Unit> { self.units.get_mut(at) }
+
+    pub fn push(&mut self, unit: Unit) -> Result<(), Full> { self.units.try_push(unit).map_err(|_| Full {}) }
+
+    /// Inserts one ahead of the last `after`.
+    pub fn insert(&mut self, after: usize, unit: Unit) -> Result<(), Full> {
+        let at = self.units.len().saturating_sub(after).max(self.head).min(self.units.len());
+        self.units.try_insert(at, unit).map_err(|_| Full {})
+    }
+
+    /// Drops the first `count`, but moves the others only once no more than that many are left.
+    pub fn retire(&mut self, count: usize) {
+        'spent: for _ in 0..count {
+            let Some(unit) = self.units.get_mut(self.head) else { break };
+            unit.packets = Vec::new();
+            unit.frames = Vec::new();
+            unit.holds = Vec::new();
+            self.head = self.head.saturating_add(1);
+        }
+        let len = self.units.len();
+        if self.head >= len {
+            self.units.clear();
+            self.head = 0;
+        } else if self.head >= len - self.head {
+            let head = self.head;
+            self.units.drain(..head);
+            self.head = 0;
+        }
+    }
+
+    /// Drops the last until `count` are left.
+    pub fn truncate(&mut self, count: usize) { self.units.truncate(self.head.saturating_add(count)); }
+
+    /// Drops the copies of SI table `id`, but for one part-way out.
+    pub fn drop_si(&mut self, id: u8) {
+        // Those that are gone have sent something.
+        self.units.retain(|unit| unit.sent > 0 || !unit.si() || unit.table.id != id);
+    }
+
+    pub fn clear(&mut self) {
+        self.units.clear();
+        self.head = 0;
+    }
+}
+
+/// Takes what is in `list`.
+pub fn taken<T>(list: &mut Vec<T>) -> Vec<T> { mem::replace(list, Vec::new()) }

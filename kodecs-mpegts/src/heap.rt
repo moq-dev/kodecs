@@ -1,0 +1,67 @@
+//! A binary heap, the least first. It is a `Vec`, since only that reports a failed allocation.
+use crate::schedule::Full;
+
+/// Goes by `key`, then `tie`, then `of`, which says what it is.
+#[derive(Clone, Copy, Drop)]
+pub struct Item { pub key: i128, pub tie: u64, pub of: usize }
+
+fn before(a: Item, b: Item) -> bool {
+    a.key < b.key || (a.key == b.key && (a.tie < b.tie || (a.tie == b.tie && a.of < b.of)))
+}
+
+fn put(items: &mut [Item], at: usize, item: Item)
+    ensures { length items.new ≡ length items.old }
+{
+    if let Some(place) = items.get_mut(at) { *place = item; }
+}
+
+#[derive(Drop)]
+pub struct Heap { items: Vec<Item> }
+
+impl Heap {
+    pub fn new() -> Self { Self { items: Vec::new() } }
+
+    pub fn len(&self) -> usize { self.items.len() }
+
+    pub fn clear(&mut self) { self.items.clear(); }
+
+    pub fn peek(&self) -> Option<Item> { self.items.first().copied() }
+
+    pub fn push(&mut self, item: Item) -> Result<(), Full> {
+        let mut at = self.items.len();
+        self.items.try_push(item).map_err(|_| Full {})?;
+        let items = self.items.as_mut_slice();
+        'rise: while at > 0 {
+            let parent = (at - 1) / 2;
+            let Some(&above) = items.get(parent) else { break };
+            if !before(item, above) { break; }
+            put(items, at, above);
+            at = parent;
+        }
+        put(items, at, item);
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<Item> {
+        let last = self.items.pop()?;
+        let items = self.items.as_mut_slice();
+        let Some(&top) = items.first() else { return Some(last) };
+        let mut at: usize = 0;
+        'sink: while at < items.len() {
+            let mut child = at.saturating_mul(2).saturating_add(1);
+            let Some(&left) = items.get(child) else { break };
+            let mut least = left;
+            if let Some(&right) = items.get(child.saturating_add(1)) {
+                if before(right, least) {
+                    child = child.saturating_add(1);
+                    least = right;
+                }
+            }
+            if !before(least, last) { break; }
+            put(items, at, least);
+            at = child;
+        }
+        put(items, at, last);
+        Some(top)
+    }
+}

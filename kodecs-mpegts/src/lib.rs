@@ -60,6 +60,7 @@ use engine::runtime::{mir, rt, simd};
 impl std::panic::RefUnwindSafe for engine::Input {}
 impl std::panic::RefUnwindSafe for engine::Routes {}
 impl std::panic::RefUnwindSafe for engine::Pictures {}
+impl std::panic::RefUnwindSafe for engine::Planner {}
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

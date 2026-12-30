@@ -1,6 +1,7 @@
-//! ISO/IEC 13818-1 T-STD. The shell owns packet bytes, PID queues and
-//! completions. All times are nanoseconds, including signed times before
-//! the grid origin. Pace retains the fractional phase across slot changes.
+//! ISO/IEC 13818-1 T-STD. `planner` keeps what waits on each PID and `admit`
+//! lays it out, while the shell owns packet bytes and completions. All times
+//! are nanoseconds, including signed times before the grid origin. Pace retains
+//! the fractional phase across slot changes.
 const SLOT: u128 = 25_000_000;
 const PACKET: u128 = 1504_000_000_000;
 const WRAP: u128 = 2576980377600;
@@ -495,7 +496,10 @@ pub fn copies_within(period: u128, count: u128) -> u128 {
 #[derive(Clone, Copy, Drop)]
 pub struct Pes { pub packets: u64, pub secs: u64, pub nanos: u32 }
 
-fn until(pes: Pes) -> u128 { pes.secs as u128 * SECOND + pes.nanos as u128 }
+/// A `Duration` in nanoseconds.
+pub fn duration(secs: u64, nanos: u32) -> u128 { secs as u128 * SECOND + nanos as u128 }
+
+fn until(pes: Pes) -> u128 { duration(pes.secs, pes.nanos) }
 
 fn takes(pes: Pes) -> u128 { pes.packets.max(1) as u128 }
 
@@ -676,7 +680,7 @@ pub fn pcr_field(ticks: u64) -> [u8; 6] {
 
 // The flags of a packet that the export could have written: nothing but flags and stuffing in the
 // adaptation field, and a payload.
-fn flags(p: &[u8]) -> Option<u8> {
+pub fn flags(p: &[u8]) -> Option<u8> {
     let p: &[u8; 188] = p.first_chunk()?;
     if p[3] & 0x10 == 0 { return None; }
     if p[3] & 0x20 == 0 || p[4] == 0 { return Some(0); }

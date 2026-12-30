@@ -1,0 +1,938 @@
+//! Which packets go in each slot, and where.
+use crate::heap::{Heap, Item};
+use crate::planner::{BACKFILL, Buffer, LAST, OPENING, Planner, Refused, SLOT, full, middle, note, reaches};
+use crate::schedule::{
+    Entry, Full, Lattice, Phase, System, before, can_admit, enter, grid_pcr, in_time, needed_rate, opening, paced_pcr, passes,
+    per_slot, placed_at, repeat_period, si_missing, yields,
+};
+use crate::units::{Kind, PAYLOAD, Packed, Packet, Queue, Unit, reflow, taken};
+
+/// Packets of a unit in a row.
+#[derive(Clone, Copy, Drop)]
+pub struct Run {
+    pub seq: u64,
+    /// The version of tables that it is a copy of, if it is one.
+    pub version: u64,
+    /// The first packet of the unit, and how many.
+    pub from: usize,
+    pub count: usize,
+    pub copy: bool,
+    /// These are the packets that flag a break.
+    pub flagged: bool,
+    /// The unit is out whole.
+    pub last: bool,
+}
+
+/// A slot of the grid.
+#[derive(Clone, Copy, Drop)]
+pub struct Laid {
+    pub index: u128,
+    pub pace: Option<Phase>,
+    pub discontinuity: bool,
+    pub pcr: u64,
+    pub nulls: usize,
+    pub keyframe: bool,
+    /// The first packet carries the PCR, so the rest of its unit is as [`crate::schedule::with_pcr`] has it.
+    pub clocked: bool,
+    pub clock: Option<u16>,
+    /// The version of the program tables that it puts in force.
+    pub tables: Option<u64>,
+}
+
+/// What a slot takes, in the order that the packets go.
+#[derive(Drop)]
+struct Plan {
+    laid: Laid,
+    runs: Vec<Run>,
+    /// Where each packet goes in a padded slot, with the clock counted.
+    positions: Vec<usize>,
+    /// The PID of each unit that begins.
+    units: Vec<u16>,
+    /// The PIDs of the program tables carried.
+    system: Vec<u16>,
+    /// For an unpadded slot, what puts each run in order.
+    order: Vec<u128>,
+    /// Where the first copy of the program tables done stood.
+    first: Option<u64>,
+}
+
+/// Where the slot has reached in a lane. The unit at `at` is its next.
+#[derive(Clone, Copy, Drop)]
+struct Head {
+    lane: usize,
+    at: usize,
+    buffer: Option<Buffer>,
+    /// The lane whose transport buffer its packets enter.
+    transport: usize,
+    order: u128,
+    /// The first of the holds that are still to count for its unit, and the place in the lane of the
+    /// tables that those before it wait for.
+    hold: usize,
+    through: usize,
+}
+
+/// A PID that program tables still to go out hold back: those named `seq`, before `end` in their lane.
+#[derive(Clone, Copy, Drop)]
+struct Hold { pid: u16, seq: u64, end: usize }
+
+/// Bytes that leave a decoder buffer, which are those of a unit already gone, or up to as many as the one
+/// at `unit` has there. Without `bytes` that is all.
+#[derive(Clone, Copy, Drop)]
+struct Removal { decode: u128, lane: usize, unit: Option<usize>, bytes: Option<usize> }
+
+/// How far the slot has come.
+#[derive(Drop)]
+struct State {
+    heads: Vec<Head>,
+    holds: Vec<Hold>,
+    /// The first copy of the tables that isn't done.
+    tables: usize,
+    ready: Heap,
+    waiting: Heap,
+    /// Those that can't use this position.
+    passed: Vec<Item>,
+    removals: Vec<Removal>,
+    /// How many of them are done.
+    removed: usize,
+    /// The rest of a unit, moved on by a PCR.
+    moved: Vec<Packet>,
+}
+
+/// The padded slot.
+#[derive(Clone, Copy, Drop)]
+struct Frame {
+    lattice: Lattice,
+    count: usize,
+    rate: u64,
+    index: u128,
+    /// The PID of the clock, if it has a buffer, with the lane of its transport buffer and how long its
+    /// packet stays there.
+    clock: Option<(u16, usize, i128)>,
+}
+
+/// What became of a position, or of a lane at one.
+#[derive(Clone, Copy, Drop)]
+enum Went { Nothing, Covered, Packet }
+
+fn signed(nanos: u128) -> i128 { nanos.min(i128::MAX as u128) as i128 }
+
+fn holds_back(state: &mut State, of: usize, pid: u16, seq: u64) -> bool {
+    let Some(head) = state.heads.get_mut(of) else { return false };
+    'holds: while let Some(&hold) = state.holds.get(head.hold) {
+        if hold.pid != pid || hold.seq >= seq { break; }
+        head.through = head.through.max(hold.end);
+        head.hold += 1;
+    }
+    state.tables < head.through
+}
+
+impl Planner {
+    /// Lays the next slot if it is settled. An error leaves it part-way.
+    pub fn lay(&mut self, known: Option<u128>, continuous: bool, runs: &mut Vec<Run>, positions: &mut Vec<usize>,
+               units: &mut Vec<u16>, system: &mut Vec<u16>) -> Result<Option<Laid>, Refused> {
+        let Some(index) = self.settled(known, continuous) else { return Ok(None) };
+        if index > LAST { return Err(Refused::Skip); }
+        // Later the first lane is that of the program tables.
+        self.enter_lane(0).map_err(full)?;
+        self.steps = self.steps.saturating_add(self.lanes.len());
+        // The first tables finish in the first slot unless their buffers hold them back, and a placed unit
+        // beside them there would go out ahead of its clock.
+        if self.opening && self.next.is_none() { self.clocked = index.saturating_add(OPENING); }
+        let mut left = self.supersede(index).map_err(full)?;
+        self.repeat(index).map_err(full)?;
+        self.repeat_si(index).map_err(full)?;
+        let pcr = match self.pace {
+            Some(pace) => paced_pcr(before(index, pace.from, pace.at, pace.rate), pace.at, pace.rate),
+            None => grid_pcr(index),
+        };
+        let mut plan = Plan {
+            laid: Laid {
+                index, pace: self.pace,
+                // A long outage jumps to the start of its backfill. Flag that first PCR, not a slot still
+                // queued on the old clock, nor the media after the backfill.
+                discontinuity: self.skipped || self.next.is_some_and(|next| index > next),
+                pcr: pcr as u64, nulls: 0, keyframe: false, clocked: false, clock: self.clock, tables: None,
+            },
+            runs: taken(runs), positions: taken(positions), units: taken(units), system: taken(system),
+            order: Vec::new(), first: None,
+        };
+        plan.runs.clear();
+        plan.positions.clear();
+        plan.units.clear();
+        plan.system.clear();
+        self.skipped = false;
+        self.next = Some(index.saturating_add(1));
+        let opens = match self.pace {
+            Some(pace) => Lattice::new(pace, index).time(0).saturating_add(1),
+            None => index.saturating_sub(1).saturating_mul(SLOT) as i128,
+        };
+        let mut state = self.start_slot(opens).map_err(full)?;
+        match self.pace {
+            Some(pace) => self.padded(pace, &mut state, &mut plan)?,
+            None => self.unpadded(opens, &mut state, &mut plan).map_err(full)?,
+        }
+        // Each unit that is out whole is in its decoder buffer.
+        'lanes: for lane in self.lanes.as_mut_slice() {
+            let mut sent: usize = 0;
+            'units: for unit in lane.queue.live() {
+                if unit.remaining() > 0 { break; }
+                sent = sent.saturating_add(1);
+                left = left || unit.tables();
+                leave(unit, &mut lane.leaves).map_err(full)?;
+            }
+            lane.queue.retire(sent);
+        }
+        if left { self.remap(); }
+        if let Some(rate) = self.changed.take() { self.apply_rate(rate); }
+        *runs = plan.runs;
+        *positions = plan.positions;
+        *units = plan.units;
+        *system = plan.system;
+        Ok(Some(plan.laid))
+    }
+
+    /// Folds each version of the program tables not begun by slot `index` into the next, where that is due
+    /// too. They come faster than Bsys passes them on, and only the last tells a reader anything. What
+    /// waited for either waits for that one. One that flags a break goes out unless the next does too, so
+    /// at most two ever wait past their slot. Returns whether it dropped any.
+    fn supersede(&mut self, index: u128) -> Result<bool, Full> {
+        let Some(lane) = self.lanes.first_mut() else { return Ok(false) };
+        let units = lane.queue.live_mut();
+        let count = units.len();
+        let mut kept: usize = 0;
+        'copies: for at in 0..count {
+            'fold: while kept > 0 {
+                let old = kept - 1;
+                let (Some(before), Some(unit)) = (units.get(old), units.get(at)) else { break };
+                let due = before.sent == 0 && before.needed() <= index && unit.sent == 0 && unit.needed() <= index;
+                if !due || !before.led() || !unit.led() || (before.table.flagged && !unit.table.flagged) { break; }
+                let (from, by, seq) = (before.table.from, before.by.min(before.behind), before.seq);
+                let holds = match units.get_mut(old) { Some(before) => taken(&mut before.holds), None => Vec::new() };
+                if let Some(unit) = units.get_mut(at) {
+                    'holds: for &pid in holds.as_slice() { note(&mut unit.holds, pid)?; }
+                    unit.table.from = unit.table.from.min(from);
+                    unit.behind = unit.behind.min(by);
+                    unit.seq = unit.seq.min(seq);
+                }
+                kept = old;
+            }
+            if kept != at && kept < units.len() && at < units.len() { units.swap(kept, at); }
+            kept = kept.saturating_add(1);
+        }
+        lane.queue.truncate(kept);
+        Ok(kept < count)
+    }
+
+    /// Queues a copy of the tables in force as slot `index` opens a repeat period, unless one went out
+    /// within it. Periods are absolute on the grid, so two exporters of a broadcast that saw the same rate
+    /// history repeat in the same slots. The copy goes out as soon as TBsys and Bsys take it, ahead of any
+    /// led but not begun. It gives way to one that changes the tables or the rate and is due soon enough,
+    /// or free to go already, as repeating what that replaces would only hold it up.
+    fn repeat(&mut self, index: u128) -> Result<(), Full> {
+        let Some(wire) = self.wire else { return Ok(()) };
+        let Some(same) = self.same(wire) else { return Ok(()) };
+        if !self.grid || self.period.is_some_and(|last| repeat_period(index) <= last) || !self.flowing() { return Ok(()); }
+        // One begun finishes first, and one repeat waits at a time. Tables too large for Bsys to take each
+        // period repeat as fast as it takes them.
+        if self.copies().first().is_some_and(|copy| copy.sent > 0 || copy.idle()) { return Ok(()); }
+        let rate = self.rate();
+        'copies: for copy in self.copies() {
+            if !copy.led() || (copy.table.same == same && copy.table.rate == rate) { continue; }
+            if yields(index, self.began.unwrap_or(0), copy.needed(), copy.table.from) { return Ok(()); }
+            break;
+        }
+        let Some(mut copy) = self.repeated(Kind::Grid, wire, 0, index)? else { return Ok(()) };
+        let Some(lane) = self.lanes.first_mut() else { return Ok(()) };
+        // It goes out in time for those that it stands ahead of.
+        copy.behind = crate::units::soonest(lane.queue.live());
+        let count = lane.queue.live().len();
+        lane.queue.insert(count, copy)
+    }
+
+    /// Whether media is still to go out. Tables repeat only around it, as a clock that runs on without it,
+    /// through a stall or as a tail ahead of a switch, carries only the clock.
+    fn flowing(&self) -> bool {
+        'lanes: for lane in self.lanes.as_slice() {
+            if lane.queue.front().is_some_and(|unit| unit.media()) { return true; }
+        }
+        false
+    }
+
+    /// Puts each SI version due by slot `index` in force, and queues a copy of each table that has none in
+    /// its period, or whose version none has gone out of. A version that takes over drops the copy of the
+    /// one before it unless that is part-way out, which it then follows.
+    fn repeat_si(&mut self, index: u128) -> Result<(), Full> {
+        let open = !self.opening && index >= self.clocked;
+        let flowing = self.flowing();
+        'tables: for i in 0..self.si.len() {
+            let Some(si) = self.si.get_mut(i) else { break };
+            let due = si.due(index);
+            let revised = due > 0;
+            if let Some(version) = si.pass(due) {
+                si.wire = Some(version);
+                si.began = None;
+            }
+            let (pid, id) = (si.pid, si.id);
+            // Only repeats wait for media. Each version goes out as it takes over.
+            let send = open && si_missing(index, si.began, si.period) && (flowing || si.began.is_none());
+            let wire = si.wire;
+            if revised { self.drop_si(pid, id); }
+            let Some(wire) = wire else { continue };
+            if !send { continue; }
+            let at = self.enter_lane(pid)?;
+            if self.lanes.get(at).is_some_and(|lane| lane.si(id)) { continue; }
+            let Some(copy) = self.repeated(Kind::Si, wire, id, index)? else { continue };
+            if let Some(lane) = self.lanes.get_mut(at) { lane.queue.push(copy)?; }
+        }
+        Ok(())
+    }
+
+    /// The lanes as the slot opens, in the order that equal deadlines go out: SI, then as pushed. `opens`
+    /// is when what decodes before is out of its buffer.
+    fn start_slot(&mut self, opens: i128) -> Result<State, Full> {
+        let mut holds: Vec<Hold> = Vec::new();
+        let mut sorted = true;
+        let mut last: u128 = 0;
+        let first = match self.lanes.first() { Some(lane) => lane.queue.head(), None => 0 };
+        let mut end = first;
+        'copies: for copy in self.copies() {
+            end = end.saturating_add(1);
+            'pids: for &pid in copy.holds.as_slice() {
+                // They are in order themselves.
+                if pid == 0 { continue; }
+                let hold = Hold { pid, seq: copy.seq, end };
+                sorted = sorted && last <= rank(hold);
+                last = rank(hold);
+                holds.try_push(hold).map_err(|_| Full {})?;
+            }
+        }
+        if !sorted { holds.sort_unstable_by_key(|&hold| rank(hold)); }
+        let mut heads: Vec<Head> = Vec::new();
+        'lanes: for i in 0..self.lanes.len() {
+            let Some(lane) = self.lanes.get_mut(i) else { break };
+            lane.carried = 0;
+            lane.clock = None;
+            lane.waiting = None;
+            lane.leaves.retain(|leave| signed(leave.decode) >= opens);
+            let mut occupancy: usize = 0;
+            'leaves: for leave in lane.leaves.as_slice() { occupancy = occupancy.saturating_add(leave.bytes); }
+            lane.occupancy = occupancy;
+            let transport = if lane.shares() { 0 } else { i };
+            let (buffer, at) = (lane.buffer(), lane.queue.head());
+            let Some(unit) = lane.queue.front() else { continue };
+            if signed(unit.last_decode()) >= opens { lane.occupancy = occupancy.saturating_add(unit.held); }
+            let order = (if unit.si() { 0 } else { 1u128 << 64 }) + unit.seq as u128;
+            let hold = lower(holds.as_slice(), lane.pid);
+            heads.try_push(Head { lane: i, at, buffer, transport, order, hold, through: 0 }).map_err(|_| Full {})?;
+        }
+        heads.sort_unstable_by_key(|head| head.order);
+        Ok(State { heads, holds, tables: first, ready: Heap::new(), waiting: Heap::new(), passed: Vec::new(),
+                   removals: Vec::new(), removed: 0, moved: Vec::new() })
+    }
+
+    /// The next unit of a head, if it may go out in slot `index`.
+    fn released(&self, head: Head, index: u128) -> Option<&Unit> {
+        let unit = self.lanes.get(head.lane)?.queue.get(head.at)?;
+        if self.release(unit, reaches(head.buffer, self.window)) > index { return None; }
+        Some(unit)
+    }
+
+    /// Whether the receiver still holds these tables at `now`, with the same clock and rate. Another copy
+    /// adds nothing, so it is done where it stands.
+    fn covered(&self, unit: &Unit, now: i128) -> bool {
+        if !self.grid || unit.sent > 0 || self.opening || !unit.tables() { return false; }
+        if unit.led() && (unit.table.flagged || Some(unit.table.clock) != self.clock
+            || unit.table.rate != self.changed.unwrap_or(self.rate())) { return false; }
+        let Some((kept, until)) = self.kept else { return false };
+        kept.same == unit.table.same && now < until
+    }
+
+    /// Notes what begins with a head's unit.
+    fn begin(&mut self, head: Head, plan: &mut Plan) -> Result<(), Full> {
+        let index = plan.laid.index;
+        let Some(unit) = self.lanes.get(head.lane).and_then(|lane| lane.queue.get(head.at)) else { return Ok(()) };
+        if unit.sent > 0 { return Ok(()); }
+        plan.laid.keyframe = plan.laid.keyframe || unit.keyframe;
+        match unit.kind {
+            Kind::Media => {
+                let Some(lane) = self.lanes.get(head.lane) else { return Ok(()) };
+                'frames: for _ in 0..unit.frames.len().max(1) { plan.units.try_push(lane.pid).map_err(|_| Full {})?; }
+            }
+            Kind::Si => {
+                let Some(lane) = self.lanes.get(head.lane) else { return Ok(()) };
+                let (pid, id) = (lane.pid, unit.table.id);
+                'tables: for si in self.si.as_mut_slice() {
+                    if si.pid == pid && si.id == id { si.began = Some(index); break; }
+                }
+            }
+            Kind::Led | Kind::Grid => { self.began = Some(index); }
+        }
+        Ok(())
+    }
+
+    /// Moves a head past its unit, all sent, or past tables that the receiver already holds. Led tables put
+    /// themselves in force from the next slot on. The receiver holds a copy sent whole `until` then.
+    /// Returns whether units may have waited for them.
+    fn finish(&mut self, of: usize, until: Option<i128>, state: &mut State, plan: &mut Plan) -> bool {
+        let Some(head) = state.heads.get_mut(of) else { return false };
+        let Some(unit) = self.lanes.get_mut(head.lane).and_then(|lane| lane.queue.get_mut(head.at)) else { return false };
+        head.at = head.at.saturating_add(1);
+        if !unit.tables() { return false; }
+        state.tables = head.at;
+        // Done where it stands, if covered.
+        unit.sent = unit.packets.len();
+        let (table, led) = (unit.table, unit.led());
+        plan.first = Some(plan.first.unwrap_or(unit.seq).min(unit.seq));
+        let period = repeat_period(plan.laid.index);
+        self.period = Some(self.period.unwrap_or(period).max(period));
+        if let Some(until) = until { if !table.flagged { self.kept = Some((table, until)); } }
+        if !led { return false; }
+        self.clock = Some(table.clock);
+        self.changed = Some(table.rate);
+        if self.opening {
+            self.opening = false;
+            self.clocked = self.clocked.max(plan.laid.index.saturating_add(OPENING));
+        }
+        self.wire = Some(table.version);
+        plan.laid.tables = Some(table.version);
+        true
+    }
+
+    /// Takes the next packets of a head's unit into an unpadded slot, which counts the payload of each as
+    /// whole.
+    fn take(&mut self, head: Head, count: usize, plan: &mut Plan) -> Result<(), Full> {
+        self.begin(head, plan)?;
+        let Some(unit) = self.lanes.get_mut(head.lane).and_then(|lane| lane.queue.get_mut(head.at)) else { return Ok(()) };
+        if bounded(unit, head.buffer).is_some() { unit.held = unit.held.saturating_add(count.saturating_mul(PAYLOAD)); }
+        let from = unit.sent;
+        unit.send(count);
+        let run = run_of(unit, from, count);
+        // SI goes first, then all as pushed.
+        let order = (if unit.si() { 0 } else { 1u128 << 64 }) + unit.seq as u128;
+        plan.runs.try_push(run).map_err(|_| Full {})?;
+        plan.order.try_push(order).map_err(|_| Full {})?;
+        if unit.tables() {
+            let version = unit.table.version;
+            'pids: for &pid in self.pids(version) { note(&mut plan.system, pid)?; }
+        }
+        Ok(())
+    }
+
+    /// How many packets of a unit fit an unpadded slot, by what the PID's buffers pass on.
+    fn fitting(&mut self, head: Head, index: u128, clock: Option<u16>) -> usize {
+        let Some(unit) = self.lanes.get(head.lane).and_then(|lane| lane.queue.get(head.at)) else { return 0 };
+        let size = bounded(unit, head.buffer);
+        let tables = unit.tables();
+        let (from, remaining) = (unit.sent, unit.remaining());
+        let mut count: usize = 0;
+        let mut quota: Option<(u16, u64, usize)> = None;
+        'packets: for i in 0..remaining {
+            let Some(packet) = self.lanes.get(head.lane).and_then(|lane| lane.queue.get(head.at))
+                .and_then(|unit| unit.packets.get(from.saturating_add(i))) else { break };
+            let pid = packet.pid;
+            // Tables change PIDs part-way.
+            let (cap, at) = match quota {
+                Some((of, cap, at)) if of == pid => (cap, at),
+                _ => {
+                    let cap = match head.buffer {
+                        Some(buffer) => per_slot(index, clock == Some(pid), buffer.rx.rate, buffer.rx.leak),
+                        None => u64::MAX,
+                    };
+                    let at = if tables { self.find(pid).unwrap_or(head.lane) } else { head.lane };
+                    (cap, at)
+                }
+            };
+            quota = Some((pid, cap, at));
+            let Some(lane) = self.lanes.get_mut(at) else { break };
+            if lane.carried as u64 >= cap { break; }
+            if let Some(size) = size {
+                if !can_admit(lane.occupancy, PAYLOAD, size) { break; }
+                lane.occupancy = lane.occupancy.saturating_add(PAYLOAD);
+            }
+            lane.carried = lane.carried.saturating_add(1);
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    /// Lays a slot without a multiplex rate. The earliest deadline goes first across lanes. A lane whose
+    /// unit stops short takes nothing more, so each keeps its own order. What is due by then goes out whole
+    /// whatever the buffers hold, with all it follows or waits for.
+    ///
+    /// The slot has no exact packet clock until it is assembled. So it keeps units until their decode time
+    /// is behind the opening grid point, and lays copies of tables back to back.
+    fn unpadded(&mut self, opens: i128, state: &mut State, plan: &mut Plan) -> Result<(), Full> {
+        let index = plan.laid.index;
+        let clock = plan.laid.clock;
+        let until = Some(opens.saturating_add(SLOT as i128));
+        'heads: for of in 0..state.heads.len() { self.turn(of, state)?; }
+        let mut units: usize = 0;
+        'count: for head in state.heads.as_slice() {
+            if let Some(lane) = self.lanes.get(head.lane) { units = units.saturating_add(lane.queue.live().len()); }
+        }
+        // Each round finishes one.
+        'finishing: for _ in 0..units {
+            let mut done = false;
+            'ready: for _ in 0..state.ready.len() {
+                let Some(item) = state.ready.pop() else { break };
+                self.steps = self.steps.saturating_add(1);
+                let Some(&head) = state.heads.get(item.of) else { continue };
+                let Some(unit) = self.released(head, index) else { continue };
+                let (seq, covered) = (unit.seq, self.covered(unit, opens));
+                let Some(pid) = self.lanes.get(head.lane).map(|lane| lane.pid) else { continue };
+                if holds_back(state, item.of, pid, seq) {
+                    state.passed.try_push(item).map_err(|_| Full {})?;
+                    continue;
+                }
+                let mut held = None;
+                if !covered {
+                    let remaining = unit.remaining();
+                    let count = self.fitting(head, index, clock);
+                    if count > 0 { self.take(head, count, plan)?; }
+                    if count < remaining { continue; }
+                    held = until;
+                }
+                if self.finish(item.of, held, state, plan) { again(state)?; }
+                self.turn(item.of, state)?;
+                done = true;
+                break;
+            }
+            if !done { break; }
+        }
+        self.overdue(opens, until, state, plan)?;
+        arrange_runs(plan)
+    }
+
+    /// Puts a head's next unit among those ready for an unpadded slot.
+    fn turn(&mut self, of: usize, state: &mut State) -> Result<(), Full> {
+        let Some(&head) = state.heads.get(of) else { return Ok(()) };
+        let Some(unit) = self.lanes.get(head.lane).and_then(|lane| lane.queue.get(head.at)) else { return Ok(()) };
+        let key = signed(unit.needed()).min(1i128 << 100) + if unit.si() { 0 } else { 1i128 << 101 };
+        state.ready.push(Item { key, tie: unit.seq, of })
+    }
+
+    /// Takes what is due by the slot, whatever the buffers hold. A unit due takes those ahead of it on its
+    /// lane along, or waits for one not yet released, and the tables that any of them waits for.
+    fn overdue(&mut self, opens: i128, until: Option<i128>, state: &mut State, plan: &mut Plan) -> Result<(), Full> {
+        let index = plan.laid.index;
+        let mut ends: Vec<usize> = Vec::new();
+        ends.try_resize(state.heads.len(), 0).map_err(|_| Full {})?;
+        'due: for of in 0..state.heads.len() {
+            let Some(&head) = state.heads.get(of) else { break };
+            if head.lane == 0 { continue; }
+            let mut found = None;
+            let end = match self.lanes.get(head.lane) { Some(lane) => lane.queue.end(), None => 0 };
+            'units: for at in head.at..end {
+                let Some(unit) = self.released(Head { at, ..head }, index) else { break };
+                if !unit.media() || unit.needed() > index { break; }
+                if unit.due <= index { found = Some((at, unit.seq)); }
+            }
+            let Some((at, seq)) = found else { continue };
+            if let Some(end) = ends.get_mut(of) { *end = at.saturating_add(1); }
+            if let Some(lane) = self.lanes.get_mut(head.lane) { lane.waiting = Some(seq); }
+        }
+        let mut tables: usize = 0;
+        let mut at = match self.lanes.first() { Some(lane) => lane.queue.head(), None => 0 };
+        'copies: for copy in self.copies() {
+            at = at.saturating_add(1);
+            if !copy.led() { continue; }
+            let mut due = copy.needed() <= index && copy.table.from <= index;
+            'holds: for &pid in copy.holds.as_slice() {
+                if due { break; }
+                let waiting = self.find(pid).and_then(|lane| self.lanes.get(lane)).and_then(|lane| lane.waiting);
+                due = waiting.is_some_and(|seq| copy.seq < seq);
+            }
+            if due { tables = at; }
+        }
+        'heads: for of in 0..state.heads.len() {
+            let Some(&head) = state.heads.get(of) else { break };
+            let end = if head.lane == 0 { tables } else { ends.get(of).copied().unwrap_or(0) };
+            'units: for at in head.at..end {
+                let head = Head { at, ..head };
+                let Some(unit) = self.lanes.get(head.lane).and_then(|lane| lane.queue.get(at)) else { break };
+                let mut held = None;
+                if !self.covered(unit, opens) {
+                    let count = unit.remaining();
+                    self.take(head, count, plan)?;
+                    held = until;
+                }
+                self.finish(of, held, state, plan);
+            }
+        }
+        Ok(())
+    }
+
+    /// Plans the packets and nulls of a padded slot together, against the clock of the transport. Decoder
+    /// removal and the deadline stay exact even between PCR grid points.
+    fn padded(&mut self, pace: Phase, state: &mut State, plan: &mut Plan) -> Result<(), Refused> {
+        let index = plan.laid.index;
+        let rate = pace.rate;
+        let lattice = Lattice::new(pace, index);
+        let count = lattice.count();
+        let (start, end) = (lattice.time(0), lattice.time(count));
+        plan.laid.nulls = count.saturating_sub(1);
+        // A new rate changes Rsys from this slot on, and Bsys keeps the bytes that it holds.
+        self.system.open(rate, start);
+        // Tables that finish in this slot move the clock from the next one on, so what goes out around them
+        // leaves room on the PID that they name too.
+        'moves: for i in 0..self.copies().len() {
+            let Some(copy) = self.copies().get(i) else { break };
+            if copy.led() { let clock = copy.table.clock; self.rides(clock); }
+        }
+        let clock = match self.clock { Some(pid) => self.rides(pid), None => None };
+        let frame = Frame { lattice, count, rate, index, clock };
+        self.leaving(start, end, state).map_err(full)?;
+        'heads: for of in 0..state.heads.len() { self.ready(of, index, state).map_err(full)?; }
+        let mut position: usize = 0;
+        'positions: while position < count {
+            let now = lattice.time(position);
+            self.remove(now, state);
+            'wake: for _ in 0..state.waiting.len() {
+                if !state.waiting.peek().is_some_and(|item| item.key <= now) { break; }
+                let Some(item) = state.waiting.pop() else { break };
+                self.ready(item.of, index, state).map_err(full)?;
+            }
+            let went = self.admit(frame, position, now, state, plan)?;
+            again(state).map_err(full)?;
+            // Nothing can use the nulls in between, so jump to the first packet at the receiver's next event.
+            let following = position + 1;
+            position = match (went, position, state.waiting.peek()) {
+                (Went::Packet, _, _) => following,
+                (_, 0, _) => { self.own_clock(frame); following }
+                (_, _, Some(next)) => lattice.position(next.key, position).max(following),
+                _ => count,
+            };
+        }
+        // The next slot starts there, even if the nulls jump past it.
+        self.remove(end, state);
+        self.punctual(index, rate, start, end)?;
+        self.busy = if plan.laid.nulls > 0 { 0 } else { self.busy.saturating_add(1) };
+        Ok(())
+    }
+
+    /// Notes how long the packet of a clock on `pid` stays in its transport buffer. Each later slot's PCR
+    /// may add that to a busy stretch, without the chance to wait.
+    fn rides(&mut self, pid: u16) -> Option<(u16, usize, i128)> {
+        let at = self.find(pid)?;
+        let lane = self.lanes.get(at)?;
+        let stays = signed(passes(lane.buffer()?.rx));
+        let transport = if lane.shares() { 0 } else { at };
+        if let Some(lane) = self.lanes.get_mut(transport) { lane.clock = Some(stays); }
+        Some((pid, transport, stays))
+    }
+
+    /// Lists the frames that decode within the slot, which free their decoder buffer part-way.
+    fn leaving(&mut self, start: i128, end: i128, state: &mut State) -> Result<(), Full> {
+        let within = |decode: u128| signed(decode) > start && signed(decode) <= end;
+        'lanes: for i in 0..self.lanes.len() {
+            let Some(lane) = self.lanes.get(i) else { break };
+            'leaves: for leave in lane.leaves.as_slice() {
+                if !within(leave.decode) { continue; }
+                let removal = Removal { decode: leave.decode, lane: i, unit: None, bytes: Some(leave.bytes) };
+                state.removals.try_push(removal).map_err(|_| Full {})?;
+            }
+            'units: for at in lane.queue.head()..lane.queue.end() {
+                let Some(unit) = lane.queue.get(at) else { break };
+                if signed(unit.decode) > end { break; }
+                if unit.frames.is_empty() && within(unit.decode) {
+                    let removal = Removal { decode: unit.decode, lane: i, unit: Some(at), bytes: None };
+                    state.removals.try_push(removal).map_err(|_| Full {})?;
+                }
+                'frames: for frame in unit.frames.as_slice() {
+                    if !within(frame.decode) { continue; }
+                    let removal = Removal { decode: frame.decode, lane: i, unit: Some(at), bytes: Some(frame.bytes) };
+                    state.removals.try_push(removal).map_err(|_| Full {})?;
+                }
+            }
+        }
+        state.removals.sort_unstable_by_key(|removal| removal.decode);
+        Ok(())
+    }
+
+    /// Frees what has decoded by `now`.
+    fn remove(&mut self, now: i128, state: &mut State) {
+        'removals: while let Some(&removal) = state.removals.get(state.removed) {
+            if signed(removal.decode) > now { break; }
+            state.removed += 1;
+            let Some(lane) = self.lanes.get_mut(removal.lane) else { continue };
+            let mut bytes = removal.bytes.unwrap_or(0);
+            if let Some(at) = removal.unit {
+                let Some(unit) = lane.queue.get_mut(at) else { continue };
+                bytes = removal.bytes.unwrap_or(unit.held).min(unit.held);
+                unit.held = unit.held.saturating_sub(bytes);
+            }
+            lane.occupancy = lane.occupancy.saturating_sub(bytes);
+        }
+    }
+
+    /// Puts a head's next unit among those ready for a padded slot, if it may go out by then.
+    fn ready(&mut self, of: usize, index: u128, state: &mut State) -> Result<(), Full> {
+        let Some(&head) = state.heads.get(of) else { return Ok(()) };
+        let Some(unit) = self.released(head, index) else { return Ok(()) };
+        state.ready.push(Item { key: unit.turn(), tie: of as u64, of })
+    }
+
+    /// Sends the packet that goes at `position`, if one can.
+    fn admit(&mut self, frame: Frame, position: usize, now: i128, state: &mut State, plan: &mut Plan)
+        -> Result<Went, Refused>
+    {
+        let copies = match self.lanes.first() { Some(lane) => lane.queue.end().saturating_sub(state.tables), None => 0 };
+        // Each round but the last finishes a copy of tables that is covered.
+        'covered: for _ in 0..=copies {
+            let mut covered = false;
+            'ready: for _ in 0..state.ready.len() {
+                let Some(item) = state.ready.pop() else { break };
+                self.steps = self.steps.saturating_add(1);
+                match self.send(item, frame, position, now, state, plan)? {
+                    Went::Nothing => {}
+                    Went::Covered => {
+                        self.finish(item.of, None, state, plan);
+                        self.ready(item.of, frame.index, state).map_err(full)?;
+                        // What it held back may go at this position.
+                        again(state).map_err(full)?;
+                        covered = true;
+                        break;
+                    }
+                    Went::Packet => {
+                        self.ready(item.of, frame.index, state).map_err(full)?;
+                        return Ok(Went::Packet);
+                    }
+                }
+            }
+            if !covered { break; }
+        }
+        Ok(Went::Nothing)
+    }
+
+    /// Sends the next packet of a lane at `position` if the receiver's buffers admit it. The PCR opens the
+    /// slot. The next packet of its PID carries it there if that can go at once, which spares the slot a
+    /// clock packet, and the other PIDs wait a position.
+    fn send(&mut self, item: Item, frame: Frame, position: usize, now: i128, state: &mut State, plan: &mut Plan)
+        -> Result<Went, Refused>
+    {
+        let Some(&head) = state.heads.get(item.of) else { return Err(Refused::Packets) };
+        let Some(lane) = self.lanes.get(head.lane) else { return Err(Refused::Packets) };
+        let Some(unit) = lane.queue.get(head.at) else { return Err(Refused::Packets) };
+        // First tables that finish past the first slot hold back what was released beside them.
+        if holds_back(state, item.of, lane.pid, unit.seq) || self.released(head, frame.index).is_none() {
+            state.passed.try_push(item).map_err(|_| Refused::Full)?;
+            return Ok(Went::Nothing);
+        }
+        if self.covered(unit, now) { return Ok(Went::Covered); }
+        let Some(&next) = unit.packets.get(unit.sent) else { return Err(Refused::Packets) };
+        let mut packet = next;
+        if position == 0 {
+            let clock = frame.clock.is_some_and(|clock| clock.0 == next.pid);
+            let rest = match unit.packets.get(unit.sent..) { Some(rest) => rest, None => &[] };
+            if clock { self.steps = self.steps.saturating_add(rest.len()); }
+            if !clock || !reflow(rest, &mut state.moved).map_err(full)? {
+                state.passed.try_push(item).map_err(|_| Refused::Full)?;
+                return Ok(Went::Nothing);
+            }
+            let Some(&first) = state.moved.first() else { return Err(Refused::Packets) };
+            packet = first;
+        }
+        // The first PES or section byte waits, with its TS header and pointer just before it.
+        if let Some((place, prefix)) = unit.place {
+            if packet.start {
+                let header = 188usize.saturating_sub(packet.bytes()).saturating_add(prefix);
+                let at = placed_at(place, header, frame.rate);
+                if now < at { return wait(state, at, item.of); }
+            }
+        }
+        let shared = self.lanes.get(head.transport);
+        let entered = match enter(
+            &frame.lattice, position, head.buffer.map(|buffer| buffer.rx), shared.and_then(|lane| lane.line), lane.mb,
+            packet.elementary(), shared.and_then(|lane| lane.clock), head.transport == 0, self.system,
+        ) {
+            Entry::Wait(ready) => return wait(state, ready, item.of),
+            Entry::Skip => return Ok(Went::Nothing),
+            Entry::Enter(entered) => entered,
+        };
+        let size = bounded(unit, head.buffer);
+        let bytes = if size.is_some() { packet.bytes() } else { 0 };
+        if size.is_some_and(|size| !can_admit(lane.occupancy, bytes, size)) {
+            let Some(&removal) = state.removals.get(state.removed) else { return Ok(Went::Nothing) };
+            return wait(state, signed(removal.decode), item.of);
+        }
+        if !self.ended && unit.bound() && !in_time(entered.done, signed(unit.decode_next())) {
+            return Err(self.missed(unit, lane.pid, frame.index, frame.rate));
+        }
+        self.system = entered.system;
+        if let Some(lane) = self.lanes.get_mut(head.transport) { lane.line = Some(entered.line); }
+        self.begin(head, plan).map_err(full)?;
+        let Some(lane) = self.lanes.get_mut(head.lane) else { return Err(Refused::Packets) };
+        if entered.leaked.is_some() { lane.mb = entered.leaked; }
+        let Some(unit) = lane.queue.get_mut(head.at) else { return Err(Refused::Packets) };
+        let from = unit.sent;
+        // A packet that carries the PCR takes the clock packet's position, any other a null's.
+        if position == 0 {
+            unit.packets.truncate(from);
+            unit.packets.try_extend_from_copies(state.moved.as_slice()).map_err(|_| Refused::Full)?;
+            plan.laid.clocked = true;
+        } else {
+            plan.laid.nulls = plan.laid.nulls.saturating_sub(1);
+        }
+        unit.send(1);
+        if signed(unit.last_decode()) > now {
+            unit.held = unit.held.saturating_add(bytes);
+            lane.occupancy = lane.occupancy.saturating_add(bytes);
+        }
+        let run = run_of(unit, from, 1);
+        plan.positions.try_push(position).map_err(|_| Refused::Full)?;
+        extend(&mut plan.runs, run).map_err(full)?;
+        if run.last { self.finish(item.of, self.system.empty(), state, plan); }
+        Ok(Went::Packet)
+    }
+
+    /// A clock packet of its own opens the slot, and its PID's transport buffer takes it first. From TBsys
+    /// it goes on into Bsys, as a table would.
+    fn own_clock(&mut self, frame: Frame) {
+        let Some((_, transport, stays)) = frame.clock else { return };
+        let Some(lane) = self.lanes.get_mut(transport) else { return };
+        let (line, start) = opening(&frame.lattice, lane.line, stays);
+        lane.line = Some(line);
+        if transport == 0 { self.system.clock(start); }
+    }
+
+    /// Checks that no unit misses its deadline by the `end` of a slot, or is still to begin past it.
+    fn punctual(&self, index: u128, rate: u64, start: i128, end: i128) -> Result<(), Refused> {
+        if self.ended { return Ok(()); }
+        let opens = start.max(0) as u128;
+        let mut missed: Option<(u64, usize, usize)> = None;
+        let mut trails: Option<(u64, usize, usize)> = None;
+        'lanes: for i in 0..self.lanes.len() {
+            let Some(lane) = self.lanes.get(i) else { break };
+            'units: for at in lane.queue.head()..lane.queue.end() {
+                let Some(unit) = lane.queue.get(at) else { break };
+                if unit.needed() > index.saturating_add(1) { break; }
+                if unit.bound() && unit.remaining() > 0 && signed(unit.by_next()) <= end {
+                    if !missed.is_some_and(|least| least.0 <= unit.seq) { missed = Some((unit.seq, i, at)); }
+                }
+            }
+            // The first of a lane still to begin trails the furthest.
+            'waiting: for at in lane.queue.head()..lane.queue.end() {
+                let Some(unit) = lane.queue.get(at) else { break };
+                if unit.sent > 0 { continue; }
+                if unit.begin <= opens && !trails.is_some_and(|least| least.0 <= unit.seq) {
+                    trails = Some((unit.seq, i, at));
+                }
+                break;
+            }
+        }
+        let Some((_, lane, at)) = missed.or(trails) else { return Ok(()) };
+        let Some(lane) = self.lanes.get(lane) else { return Ok(()) };
+        let Some(unit) = lane.queue.get(at) else { return Ok(()) };
+        Err(self.missed(unit, lane.pid, index, rate))
+    }
+
+    /// Why a unit misses its deadline: the window cut short how far ahead its decoder buffer holds it, or
+    /// else the multiplex is too slow. No delay sends a placed unit sooner.
+    fn missed(&self, unit: &Unit, pid: u16, index: u128, rate: u64) -> Refused {
+        // Every slot since the last null went out full, so the packets released by now and still unsent built
+        // up over that stretch alone. Units not yet released are the delay's lookahead.
+        let mut backlog: u128 = 0;
+        'lanes: for lane in self.lanes.as_slice() {
+            let ahead = reaches(lane.buffer(), self.window);
+            'units: for unit in lane.queue.live() {
+                if self.release(unit, ahead) <= index { backlog = backlog.saturating_add(unit.remaining() as u128); }
+            }
+        }
+        let needed = needed_rate(rate, backlog, self.busy.saturating_add(1));
+        if let Some(buffer) = self.buffer(pid) {
+            if buffer.size.is_some() && unit.place.is_none() && buffer.reach > self.window {
+                return Refused::Late { pid, rate, needed, reach: buffer.reach };
+            }
+        }
+        Refused::Rate { pid, rate, needed }
+    }
+}
+
+fn rank(hold: Hold) -> u128 { (hold.pid as u128) << 64 | hold.seq as u128 }
+
+// The first hold on `pid`, or past it.
+fn lower(holds: &[Hold], pid: u16) -> usize {
+    let mut low: usize = 0;
+    let mut high = holds.len();
+    'search: while low < high {
+        let at = middle(low, high);
+        let Some(hold) = holds.get(at) else { break };
+        if hold.pid < pid { low = at + 1; } else { high = at; }
+    }
+    low
+}
+
+fn wait(state: &mut State, until: i128, of: usize) -> Result<Went, Refused> {
+    state.waiting.push(Item { key: until, tie: of as u64, of }).map_err(full)?;
+    Ok(Went::Nothing)
+}
+
+// Those passed over may go again.
+fn again(state: &mut State) -> Result<(), Full> {
+    'passed: for i in 0..state.passed.len() {
+        if let Some(&item) = state.passed.get(i) { state.ready.push(item)?; }
+    }
+    state.passed.clear();
+    Ok(())
+}
+
+// The decoder buffer that a unit fills. Tables fill none: the rest of an SI copy may still go out on a PID
+// that a stream takes over.
+fn bounded(unit: &Unit, buffer: Option<Buffer>) -> Option<usize> { if unit.media() { buffer?.size } else { None } }
+
+fn run_of(unit: &Unit, from: usize, count: usize) -> Run {
+    Run { seq: unit.seq, version: unit.table.version, from, count, copy: !unit.media(), flagged: unit.table.flagged, last: unit.remaining() == 0 }
+}
+
+fn extend(runs: &mut Vec<Run>, run: Run) -> Result<(), Full> {
+    if let Some(last) = runs.last_mut() {
+        if last.seq == run.seq && last.from.saturating_add(last.count) == run.from {
+            last.count = last.count.saturating_add(run.count);
+            last.last = run.last;
+            return Ok(());
+        }
+    }
+    runs.try_push(run).map_err(|_| Full {})
+}
+
+// What is left of a unit in its decoder buffer once it is sent: the bytes that it holds, of which the
+// frames decoded already have taken the first.
+fn leave(unit: &Unit, leaves: &mut Vec<Packed>) -> Result<(), Full> {
+    let mut held = unit.held;
+    if held == 0 { return Ok(()); }
+    if unit.frames.is_empty() {
+        return leaves.try_push(Packed { decode: unit.decode, bytes: held }).map_err(|_| Full {});
+    }
+    let count = unit.frames.len();
+    'frames: for i in 0..count {
+        let Some(&frame) = unit.frames.get(count.saturating_sub(1).saturating_sub(i)) else { break };
+        let bytes = frame.bytes.min(held);
+        held = held.saturating_sub(bytes);
+        if bytes > 0 { leaves.try_push(Packed { decode: frame.decode, bytes }).map_err(|_| Full {})?; }
+    }
+    Ok(())
+}
+
+// Runs go as they were pushed, SI first and the program tables together where the first of them stood, sent
+// or covered.
+fn arrange_runs(plan: &mut Plan) -> Result<(), Full> {
+    let mut keys: Vec<(u128, usize)> = Vec::new();
+    keys.try_reserve(plan.runs.len()).map_err(|_| Full {})?;
+    'keys: for i in 0..plan.runs.len() {
+        let (Some(run), Some(&order)) = (plan.runs.get(i), plan.order.get(i)) else { break };
+        // Only the program tables are copies among those that aren't SI.
+        let place = 1u128 << 64;
+        let key = if run.copy && order >= place {
+            order.min(place + plan.first.unwrap_or(u64::MAX) as u128)
+        } else { order };
+        keys.try_push((key, i)).map_err(|_| Full {})?;
+    }
+    keys.sort_unstable();
+    let mut runs: Vec<Run> = Vec::new();
+    runs.try_reserve(keys.len()).map_err(|_| Full {})?;
+    'runs: for key in keys.as_slice() {
+        if let Some(&run) = plan.runs.get(key.1) { runs.try_push(run).map_err(|_| Full {})?; }
+    }
+    plan.runs = runs;
+    Ok(())
+}
