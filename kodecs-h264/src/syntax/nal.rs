@@ -5,7 +5,18 @@ pub use crate::api::{NaluHeader, NaluType};
 use super::bits::Error;
 
 /// A borrowed NAL unit without its Annex B start code or transport padding.
+///
+/// ```compile_fail,E0639
+/// use kodecs_h264::{Nalu, NaluHeader, NaluType};
+///
+/// let _ = Nalu {
+///     header: NaluHeader { ref_idc: 0, type_: NaluType::Slice },
+///     payload: &[],
+///     raw: &[],
+/// };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Nalu<'a> {
 	/// The reference indication and unit type from the first byte.
 	pub header: NaluHeader,

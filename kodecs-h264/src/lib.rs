@@ -48,6 +48,131 @@
 //! assert_eq!(sps.vui.and_then(|vui| vui.timing).map(|t| t.time_scale), Some(60));
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
+/// Mechanical compile-fail guards for the public non-exhaustive enums.
+#[cfg(doctest)]
+#[doc(hidden)]
+mod __non_exhaustive_doctests {
+	/// An external caller must include a wildcard when matching [`Error`](crate::Error).
+	///
+	/// ```compile_fail,E0004
+	/// use kodecs_h264::Error;
+	///
+	/// fn inspect(error: Error) {
+	///     match error {
+	///         Error::Eof => {},
+	///         Error::NoStopBit => {},
+	///         Error::Golomb => {},
+	///         Error::Range => {},
+	///         Error::Budget => {},
+	///         Error::Level => {},
+	///         Error::Unsupported => {},
+	///         Error::Missing => {},
+	///         Error::Reference => {},
+	///         Error::Incomplete => {},
+	///         Error::Order => {},
+	///         Error::MaxLevel => {},
+	///         Error::NoStartCode => {},
+	///         Error::SecondPicture => {},
+	///     }
+	/// }
+	/// ```
+	pub fn error() {}
+
+	/// The same applies to [`Profile`](crate::Profile).
+	///
+	/// ```compile_fail,E0004
+	/// use kodecs_h264::Profile;
+	///
+	/// fn inspect(profile: Profile) {
+	///     match profile {
+	///         Profile::Baseline => {},
+	///         Profile::Main => {},
+	///         Profile::Extended => {},
+	///         Profile::High => {},
+	///         Profile::High10 => {},
+	///         Profile::High422P => {},
+	///         Profile::High444P => {},
+	///         Profile::Cavlc444Intra => {},
+	///         Profile::ScalableBaseline => {},
+	///         Profile::ScalableHigh => {},
+	///         Profile::MultiviewHigh => {},
+	///         Profile::StereoHigh => {},
+	///         Profile::MfcHigh => {},
+	///         Profile::MfcDepthHigh => {},
+	///         Profile::MultiviewDepthHigh => {},
+	///         Profile::EnhancedMultiviewDepthHigh => {},
+	///         Profile::Unknown(_) => {},
+	///     }
+	/// }
+	/// ```
+	pub fn profile() {}
+
+	/// It also applies to [`Level`](crate::Level).
+	///
+	/// ```compile_fail,E0004
+	/// use kodecs_h264::Level;
+	///
+	/// fn inspect(level: Level) {
+	///     match level {
+	///         Level::L1B => {},
+	///         Level::L1 => {},
+	///         Level::L1_1 => {},
+	///         Level::L1_2 => {},
+	///         Level::L1_3 => {},
+	///         Level::L2 => {},
+	///         Level::L2_1 => {},
+	///         Level::L2_2 => {},
+	///         Level::L3 => {},
+	///         Level::L3_1 => {},
+	///         Level::L3_2 => {},
+	///         Level::L4 => {},
+	///         Level::L4_1 => {},
+	///         Level::L4_2 => {},
+	///         Level::L5 => {},
+	///         Level::L5_1 => {},
+	///         Level::L5_2 => {},
+	///         Level::L6 => {},
+	///         Level::L6_1 => {},
+	///         Level::L6_2 => {},
+	///         Level::Unknown(_) => {},
+	///     }
+	/// }
+	/// ```
+	pub fn level() {}
+
+	/// And to [`NaluType`](crate::NaluType).
+	///
+	/// ```compile_fail,E0004
+	/// use kodecs_h264::NaluType;
+	///
+	/// fn inspect(kind: NaluType) {
+	///     match kind {
+	///         NaluType::Slice => {},
+	///         NaluType::SliceDpa => {},
+	///         NaluType::SliceDpb => {},
+	///         NaluType::SliceDpc => {},
+	///         NaluType::SliceIdr => {},
+	///         NaluType::Sei => {},
+	///         NaluType::Sps => {},
+	///         NaluType::Pps => {},
+	///         NaluType::AuDelimiter => {},
+	///         NaluType::SeqEnd => {},
+	///         NaluType::StreamEnd => {},
+	///         NaluType::FillerData => {},
+	///         NaluType::SpsExt => {},
+	///         NaluType::PrefixUnit => {},
+	///         NaluType::SubsetSps => {},
+	///         NaluType::DepthSps => {},
+	///         NaluType::SliceAux => {},
+	///         NaluType::SliceExt => {},
+	///         NaluType::SliceDepth => {},
+	///         NaluType::Reserved(_) => {},
+	///         NaluType::Unspecified(_) => {},
+	///     }
+	/// }
+	/// ```
+	pub fn nalu_type() {}
+}
 
 // The generated runtime and its unsafe code stay private. Only safe wrappers call them.
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));

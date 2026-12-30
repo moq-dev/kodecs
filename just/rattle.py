@@ -269,15 +269,8 @@ def update_records(root, crates, files):
             shutil.copytree(records, dest, dirs_exist_ok=True)
 
 
-# mir2rs drops these attributes: https://github.com/kixel-ai/snek/issues/783
-# kodecs-h264 was published without them, so restoring its own is a breaking change: https://github.com/moq-dev/kodecs/issues/908
-EXHAUSTIVE = {"kodecs_h264"}
-
-
 def restore_non_exhaustive(crate, generated):
-    """mir2rs drops `#[non_exhaustive]` from the public enums it translates, so put it back."""
-    if name(crate) in EXHAUSTIVE:
-        return
+    """mir2rs drops `#[non_exhaustive]` from public types it translates, so put it back."""
     api = generated / "api.rs"
     text = api.read_text(encoding="utf-8")
     if "#[non_exhaustive]" in text:
@@ -286,20 +279,24 @@ def restore_non_exhaustive(crate, generated):
     for path in sorted(source.rglob("*.rt")):
         code = path.read_text(encoding="utf-8")
         attributes = code.count("#[non_exhaustive]")
-        enums = re.findall(r"^#\[non_exhaustive\]\n(?:#\[.*\]\n)*pub enum (\w+)", code, re.MULTILINE)
-        if len(enums) != attributes:
-            sys.exit(f"{path}: put #[non_exhaustive] first among the attributes of a public enum")
+        types = re.findall(
+            r"^#\[non_exhaustive\]\n(?:#\[.*\]\n)*pub (enum|struct) (\w+)(?=[ \t\r\n{<(;])",
+            code,
+            re.MULTILINE,
+        )
+        if len(types) != attributes:
+            sys.exit(f"{path}: put #[non_exhaustive] first among the attributes of a public enum or struct")
         module = "::".join([name(crate), *path.relative_to(source).with_suffix("").parts])
-        for enum in enums:
+        for kind, type_name in types:
             # mir2rs names the source of each type in the last line of its docs.
             text, count = re.subn(
-                rf"^(/// `{module}::{enum}`\..*\n)((?:#\[.*\]\n)*pub enum {enum} )",
+                rf"^(/// `{module}::{type_name}`\..*\n)((?:#\[.*\]\n)*pub {kind} {type_name}(?=[ \t\r\n{{<(;]))",
                 r"\1#[non_exhaustive]\n\2",
                 text,
                 flags=re.MULTILINE,
             )
             if count != 1:
-                sys.exit(f"{api}: expected one enum from {module}::{enum}, found {count}")
+                sys.exit(f"{api}: expected one {kind} from {module}::{type_name}, found {count}")
     api.write_text(text, encoding="utf-8", newline="\n")
 
 

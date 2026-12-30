@@ -116,6 +116,7 @@ lint:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	python -B just/invariants_test.py
+	python -B just/rattle_test.py
 	python just/invariants.py
 	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
 	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.

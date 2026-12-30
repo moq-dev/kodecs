@@ -29,7 +29,6 @@ fn kind(codec: Codec, raw: &[u8]) -> Result<Kind, Error> {
 	let k = match codec {
 		Codec::H264 => {
 			let n = kodecs_h264::Nalu::new(raw, raw.len()).map_err(|_| bad)?;
-			#[expect(unreachable_patterns, reason = "crate releases may add AVC NAL variants")]
 			match n.header.type_ {
 				NaluType::Sps => Kind::Set(Set::Sps),
 				NaluType::Pps => Kind::Set(Set::Pps),
