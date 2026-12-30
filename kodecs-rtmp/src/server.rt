@@ -2,8 +2,17 @@
 //! current stream alone. Only a close of that exact stream is terminal.
 use crate::amf0::{Value, Values, Amf0Error};
 use crate::capabilities::{exact_u32, seconds};
+use crate::chunk::Decoder;
+use crate::link::{Link, Reply};
+use crate::messages::{AUDIO, VIDEO, route, Bandwidth, Control, Fault, Route};
 
+/// The one message stream that a connection can create.
 const STREAM: u32 = 1;
+
+// What a server announces, which no client has needed changed.
+const CHUNK_SIZE: u32 = 4096;
+const WINDOW: u32 = 1_073_741_824;
+const BANDWIDTH: u32 = 2_500_000;
 
 #[derive(Clone, Copy, Drop)]
 enum Phase { Handshake, Started, Connected, Created, Requested, Closed }
@@ -18,7 +27,7 @@ pub enum Mode { Live, Append, Record }
 pub enum Start { Either, Live, Recorded(u32) }
 
 #[derive(Clone, Copy, Drop)]
-pub enum ServerAction<'a> {
+enum ServerAction<'a> {
     Ignore,
     RepeatedConnect,
     Connect,
@@ -27,6 +36,22 @@ pub enum ServerAction<'a> {
     Publish(&'a str, Mode),
     Play(&'a str, Start, Option<u32>, bool),
     End,
+}
+
+/// What a message is for the application.
+#[derive(Clone, Copy, Drop)]
+pub enum ServerEvent<'a> {
+    Nothing,
+    /// The peer aborted the message at this [`crate::chunk::Run::index`], whose header promised this length.
+    Dropped(usize, usize),
+    Audio,
+    Video,
+    Data,
+    End,
+    /// To be answered with the application's own properties.
+    Connect(u64, Value<'a>),
+    Publish(&'a str, Mode),
+    Play(&'a str, Start, Option<u32>, bool),
 }
 
 fn ascii(name: &[u8], lower: &[u8]) -> bool {
@@ -54,7 +79,56 @@ fn duration(value: Option<Value<'_>>) -> Option<u32> {
 impl ServerSession {
     pub fn new() -> ServerSession { ServerSession { phase: Phase::Handshake } }
 
-    pub fn greet(&mut self) -> bool {
+    /// Once, appends what a server announces after the handshake: at time 0 and with whole headers.
+    pub fn open(&mut self, link: &mut Link) -> Result<(), Fault> {
+        if !self.greet() { return Ok(()); }
+        link.send(Reply::Control(Control::Chunk(CHUNK_SIZE)), 0, 0, true)?;
+        link.send(Reply::Control(Control::Window(WINDOW)), 0, 0, true)?;
+        link.send(Reply::Control(Control::Begin(0)), 0, 0, true)?;
+        link.send(Reply::Control(Control::Peer(BANDWIDTH, Bandwidth::Dynamic)), 0, 0, true)?;
+        link.send(Reply::Bandwidth, 0, 0, true)
+    }
+
+    /// Does what a message asks, and appends the answer.
+    pub fn receive<'a>(&mut self, link: &mut Link, decoder: &mut Decoder, kind: u8, stream: u32, data: &'a [u8], now: u32) -> Result<ServerEvent<'a>, Fault>
+    {
+        // Media means nothing before the request and after the close.
+        let streaming = self.streaming(stream);
+        match kind {
+            AUDIO if streaming => return Ok(ServerEvent::Audio),
+            VIDEO if streaming => return Ok(ServerEvent::Video),
+            _ => {}
+        }
+        Ok(match route(kind, data)? {
+            Route::Data if streaming => ServerEvent::Data,
+            Route::Control(control) => match link.control(decoder, control, now)? {
+                Some((index, length)) => ServerEvent::Dropped(index, length),
+                None => ServerEvent::Nothing,
+            },
+            Route::Command(name, id, object, args) => {
+                match self.handle(stream, name, id, args).map_err(|error| Fault::Amf0(error))? {
+                    ServerAction::Ignore => ServerEvent::Nothing,
+                    ServerAction::RepeatedConnect => return Err(Fault::RepeatedConnect),
+                    ServerAction::Connect => ServerEvent::Connect(id, object),
+                    ServerAction::Created => {
+                        // Flash clients read the result only on stream 0.
+                        link.send(Reply::Created(id, STREAM), now, 0, false)?;
+                        ServerEvent::Nothing
+                    }
+                    ServerAction::Refuse(code, description, id, stream) => {
+                        link.send(Reply::Refused(id, code, description), now, stream, false)?;
+                        ServerEvent::Nothing
+                    }
+                    ServerAction::Publish(key, mode) => ServerEvent::Publish(key, mode),
+                    ServerAction::Play(key, start, length, reset) => ServerEvent::Play(key, start, length, reset),
+                    ServerAction::End => ServerEvent::End,
+                }
+            }
+            _ => ServerEvent::Nothing,
+        })
+    }
+
+    fn greet(&mut self) -> bool {
         if let Phase::Handshake = self.phase {
             self.phase = Phase::Started;
             return true;
@@ -62,13 +136,16 @@ impl ServerSession {
         false
     }
 
+    /// The message stream of all media.
+    pub fn stream(&self) -> u32 { STREAM }
+
     pub fn closed(&self) -> bool { matches!(self.phase, Phase::Closed) }
 
-    pub fn streaming(&self, stream: u32) -> bool {
+    fn streaming(&self, stream: u32) -> bool {
         stream == STREAM && matches!(self.phase, Phase::Requested)
     }
 
-    pub fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
+    fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
         -> Result<ServerAction<'a>, Amf0Error>
     {
         let key = name.as_bytes();
@@ -145,17 +222,35 @@ impl ServerSession {
     }
 }
 
-// Fixed protocol descriptions never interpolate an untrusted app or key.
-// Even a maximal AMF0 string leaves the reply length unchanged.
-#[derive(Clone, Copy, Drop)]
-pub enum Status { Connect, Publish, Reset, Play, Complete }
+// Fixed protocol descriptions never interpolate an untrusted app or key, so even the longest AMF0 string leaves the
+// length of a reply as it is.
 
-pub fn status(which: Status) -> (&'static str, &'static str) {
-    match which {
-        Status::Connect => ("NetConnection.Connect.Success", "Connection succeeded."),
-        Status::Publish => ("NetStream.Publish.Start", "Publishing started."),
-        Status::Reset => ("NetStream.Play.Reset", "Reset stream"),
-        Status::Play => ("NetStream.Play.Start", "Playback started."),
-        Status::Complete => ("NetStream.Play.Complete", "Playback completed."),
-    }
+// The stream begins before its first status, and user control goes to message stream 0 (RTMP 6.2 and 7.2.2.1).
+fn begin(link: &mut Link, now: u32) -> Result<(), Fault> {
+    link.send(Reply::Control(Control::Begin(STREAM)), now, 0, false)
+}
+
+/// Appends the answer that lets a client publish.
+pub fn accept_publish(link: &mut Link, now: u32) -> Result<(), Fault> {
+    begin(link, now)?;
+    link.send(Reply::Status("NetStream.Publish.Start", "Publishing started."), now, STREAM, false)
+}
+
+/// Appends the answer that lets a client play.
+pub fn accept_play(link: &mut Link, now: u32) -> Result<(), Fault> {
+    begin(link, now)?;
+    link.send(Reply::Status("NetStream.Play.Reset", "Reset stream"), now, STREAM, false)?;
+    link.send(Reply::Status("NetStream.Play.Start", "Playback started."), now, STREAM, false)?;
+    link.send(Reply::Access, now, STREAM, false)?;
+    link.send(Reply::Started, now, STREAM, false)
+}
+
+/// Appends that there is no more to play.
+pub fn complete_play(link: &mut Link, now: u32) -> Result<(), Fault> {
+    link.send(Reply::Status("NetStream.Play.Complete", "Playback completed."), now, STREAM, false)
+}
+
+/// Appends the application's refusal of the request.
+pub fn refuse(link: &mut Link, code: &str, description: &str, now: u32) -> Result<(), Fault> {
+    link.send(Reply::Refused(0, code, description), now, STREAM, false)
 }

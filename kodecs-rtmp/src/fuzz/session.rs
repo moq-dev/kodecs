@@ -7,7 +7,6 @@ use crate::client::{self, Client};
 use crate::drive::client::{Seen as ClientSeen, drive as dial};
 use crate::drive::server::{Answer, Seen as ServerSeen, drive as serve};
 use crate::drive::{Outcome, Replies, SEED};
-use crate::handshake::Handshake;
 use crate::messages::{PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
 use crate::server::{self, Server};
 use crate::time::RtmpTimestamp;
@@ -323,7 +322,7 @@ fn server(publish: bool) -> Vec<u8> {
 
 /// A peer's bytes: its handshake, a larger chunk size, then each message on its message stream.
 fn connection(_client: bool, messages: Vec<(RtmpMessage, u32)>) -> Vec<u8> {
-	let (_, mut bytes) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
+	let mut bytes = crate::drive::opening(1);
 	// Packet 2 goes unverified, so any packet completes the handshake.
 	bytes.extend_from_slice(&[0; 1536]);
 	let mut serializer = ChunkSerializer::new();

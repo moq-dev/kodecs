@@ -1,11 +1,30 @@
+//! Flow control and aborts on a whole connection.
+
 use super::*;
-use crate::drive::Replies;
-use crate::messages::MessagePayload;
+use crate::api::Control;
+use crate::chunk_io::ChunkSerializer;
+use crate::drive::{Replies, flush};
+use crate::messages::RtmpMessage;
 
-const NOW: RtmpTimestamp = RtmpTimestamp { value: 3 };
+const NOW: u32 = 3;
 
-fn sent(replies: &mut Replies, bytes: Option<Vec<u8>>) -> Vec<RtmpMessage> {
-	replies.receive(&bytes.unwrap_or_default());
+/// Applies a control message, and returns what it was answered with.
+fn control(io: &mut Io, message: Control) -> Vec<u8> {
+	if let Some((index, length)) = io.respond(|link, decoder| link.control(decoder, message, NOW)).unwrap() {
+		io.dropped(index, length);
+	}
+	flush(io)
+}
+
+/// The counts that `io` acknowledges now, which `replies` decodes.
+fn acknowledged(io: &mut Io, replies: &mut Replies) -> Vec<u32> {
+	io.respond(|link, _| link.acknowledge(NOW)).unwrap();
+	replies.receive(&flush(io));
+	std::mem::take(&mut replies.acks)
+}
+
+fn sent(replies: &mut Replies, bytes: &[u8]) -> Vec<RtmpMessage> {
+	replies.receive(bytes);
 	replies.messages.drain(..).map(|(_, _, message)| message).collect()
 }
 
@@ -15,10 +34,11 @@ fn sent(replies: &mut Replies, bytes: Option<Vec<u8>>) -> Vec<RtmpMessage> {
 #[test]
 fn a_bandwidth_limit_announces_changed_windows() {
 	use crate::messages::PeerBandwidthLimitType::{Dynamic, Hard, Soft};
-	let mut connection = Connection::default();
+	let mut io = Io::greeted();
 	let mut replies = Replies::default();
-	let configured = connection.window_acknowledgement(2500, NOW, false).unwrap();
-	sent(&mut replies, Some(configured));
+	io.respond(|link, _| link.send(api::Reply::Control(Control::Window(2500)), NOW, 0, false))
+		.unwrap();
+	sent(&mut replies, &flush(&mut io));
 	// Each limit and the window it announces.
 	for (size, limit_type, announced) in [
 		(1000, Dynamic, None),
@@ -33,12 +53,12 @@ fn a_bandwidth_limit_announces_changed_windows() {
 	] {
 		let case = format!("{size} {limit_type:?}");
 		let limit = RtmpMessage::SetPeerBandwidth { size, limit_type };
-		let answer = connection.control(limit.control().unwrap(), NOW).unwrap();
+		let answer = control(&mut io, limit.control().unwrap());
 		let expected: Vec<_> = announced
 			.map(|size| RtmpMessage::WindowAcknowledgement { size })
 			.into_iter()
 			.collect();
-		assert_eq!(sent(&mut replies, answer), expected, "{case}");
+		assert_eq!(sent(&mut replies, &answer), expected, "{case}");
 	}
 }
 
@@ -46,28 +66,28 @@ fn a_bandwidth_limit_announces_changed_windows() {
 /// the cumulative count modulo 2^32.
 #[test]
 fn a_maximal_window_acknowledges_the_cumulative_count() {
-	let mut connection = Connection::default();
-	connection.control(Control::Window(8), NOW).unwrap();
-	connection.flow.receive(8);
-	assert_eq!(connection.flow.acknowledge(), Some(8));
-	connection.flow.receive(u32::MAX - 1);
-	assert_eq!(connection.control(Control::Window(u32::MAX), NOW).unwrap(), None);
-	assert_eq!(connection.acknowledge(NOW).unwrap(), None);
-	connection.flow.receive(1);
+	let mut io = Io::greeted();
 	let mut replies = Replies::default();
-	replies.receive(&connection.acknowledge(NOW).unwrap().expect("the window is due"));
-	assert_eq!(replies.acks, [7]);
-	assert_eq!(connection.acknowledge(NOW).unwrap(), None);
+	assert!(control(&mut io, Control::Window(8)).is_empty());
+	io.link.receive(8);
+	assert_eq!(acknowledged(&mut io, &mut replies), [8]);
+	io.link.receive(u32::MAX - 1);
+	assert!(control(&mut io, Control::Window(u32::MAX)).is_empty());
+	assert!(acknowledged(&mut io, &mut replies).is_empty());
+	io.link.receive(1);
+	assert_eq!(acknowledged(&mut io, &mut replies), [7]);
+	assert!(acknowledged(&mut io, &mut replies).is_empty());
 }
 
 /// A zero window would acknowledge every read, so it disables them.
 #[test]
 fn a_zero_window_acknowledges_nothing() {
-	let mut connection = Connection::default();
-	for (size, acknowledged) in [(1, true), (0, false)] {
-		connection.control(Control::Window(size), NOW).unwrap();
-		connection.flow.receive(100);
-		assert_eq!(connection.acknowledge(NOW).unwrap().is_some(), acknowledged);
+	let mut io = Io::greeted();
+	let mut replies = Replies::default();
+	for (size, due) in [(1, true), (0, false)] {
+		control(&mut io, Control::Window(size));
+		io.link.receive(100);
+		assert_eq!(!acknowledged(&mut io, &mut replies).is_empty(), due);
 	}
 }
 
@@ -77,7 +97,7 @@ fn an_abort_drops_only_the_named_message() {
 	let mut peer = ChunkSerializer::default();
 	let mut payload = |type_id, byte| {
 		let payload = MessagePayload {
-			timestamp: NOW,
+			timestamp: RtmpTimestamp::new(NOW),
 			type_id,
 			message_stream_id: 1,
 			data: vec![byte; 200].into(),
@@ -90,14 +110,14 @@ fn an_abort_drops_only_the_named_message() {
 	// Each message's full header and first 128-byte chunk.
 	let first = 12 + 128;
 
-	let mut connection = Connection::default();
+	let mut io = Io::greeted();
 	for bytes in [&dropped[..first], &kept[..first]] {
-		assert_eq!(connection.deserializer.get_next_message(bytes).unwrap(), None);
+		assert_eq!(io.deserializer.get_next_message(bytes).unwrap(), None);
 	}
 	// The low six bits of a chunk's first byte name its chunk stream.
 	let stream_id = u32::from(dropped[0] & 0x3f);
-	assert_eq!(connection.control(Control::Abort(stream_id), NOW).unwrap(), None);
+	assert!(control(&mut io, Control::Abort(stream_id)).is_empty());
 	for (bytes, payload) in [(&replacement[..], replacement_payload), (&kept[first..], kept_payload)] {
-		assert_eq!(connection.deserializer.get_next_message(bytes).unwrap(), Some(payload));
+		assert_eq!(io.deserializer.get_next_message(bytes).unwrap(), Some(payload));
 	}
 }

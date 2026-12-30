@@ -1,28 +1,17 @@
 use super::{Config, Connect, Message, PlayOptions, PlayStart};
-use crate::amf0::Amf0Value;
-use crate::api::{self, ServerAction, ServerSession};
-use crate::io::Media;
-use crate::messages::{Command, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
+use crate::amf0::{Amf0SerializationError, Amf0Value, serialize_value};
+use crate::api::{self, ServerEvent, ServerSession};
+use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
 use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
 
-/// The chunk size and windows a server announces, which no client has needed changed.
-const CHUNK_SIZE: u32 = 4096;
-const WINDOW_ACK_SIZE: u32 = 1_073_741_824;
-const PEER_BANDWIDTH: u32 = 2_500_000;
-/// The bandwidth `onBWDone` reports, which some clients wait for before going on.
-const BW_DONE: f64 = 8192.0;
-
-/// The one message stream a connection may create.
-pub(super) const STREAM: u32 = 1;
-
 /// The server's side of the protocol, which every role drives and answers through.
 pub(super) struct Session {
 	pub(super) io: Io,
-	core: ServerSession,
+	pub(super) core: ServerSession,
 	config: Config,
 	connect: Option<Connect>,
 }
@@ -77,9 +66,7 @@ impl Session {
 		if !self.io.poll_handshake()? {
 			return Ok(None);
 		}
-		if self.core.greet() {
-			self.greet()?;
-		}
+		self.io.respond(|link, _| self.core.open(link))?;
 		let timestamp = RtmpTimestamp::from_elapsed(now);
 		while let Some(payload) = self.io.next(now)? {
 			if let Some(event) = self.handle(payload, timestamp)? {
@@ -89,126 +76,46 @@ impl Session {
 		Ok(None)
 	}
 
-	/// Announces our settings, stamped zero in full chunk headers.
-	fn greet(&mut self) -> Result<(), Error> {
-		let zero = RtmpTimestamp::new(0);
-		let connection = &mut self.io.connection;
-		let setup = [
-			connection.serializer.set_max_chunk_size(CHUNK_SIZE, zero)?,
-			connection.window_acknowledgement(WINDOW_ACK_SIZE, zero, true)?,
-			connection.send(
-				RtmpMessage::UserControl(UserControlEvent::StreamBegin(0)),
-				zero,
-				0,
-				true,
-			)?,
-			connection.send(
-				RtmpMessage::SetPeerBandwidth {
-					size: PEER_BANDWIDTH,
-					limit_type: PeerBandwidthLimitType::Dynamic,
-				},
-				zero,
-				0,
-				true,
-			)?,
-			connection.send(
-				RtmpMessage::command("onBWDone", 0.0, Amf0Value::Null, vec![Amf0Value::Number(BW_DONE)]),
-				zero,
-				0,
-				true,
-			)?,
-		];
-		setup.into_iter().try_for_each(|packet| self.io.queue_reply(packet))
-	}
-
-	/// Queues an `onStatus` on the stream.
-	pub(super) fn status(&mut self, which: api::Status, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		let (code, description) = api::status(which);
-		let status = Amf0Value::Object(status_object("status", code, description));
-		self.io.reply(
-			RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, vec![status]),
-			timestamp,
-			STREAM,
-		)
-	}
-
 	/// Refuses the request the role holds and ends the connection, saying nothing to a client
 	/// that already withdrew it.
 	pub(super) fn reject(mut self, code: &str, description: &str, now: Duration) -> Result<Io, Error> {
 		if !self.closed() {
-			self.refuse(code, description, 0.0, STREAM, RtmpTimestamp::from_elapsed(now))?;
+			let now = RtmpTimestamp::from_elapsed(now).value;
+			self.io.respond(|link, _| api::refuse(link, code, description, now))?;
 			self.io.end();
 		}
 		Ok(self.io)
 	}
 
-	fn handle(&mut self, payload: MessagePayload, timestamp: RtmpTimestamp) -> Result<Option<Event>, Error> {
-		let streaming = self.core.streaming(payload.message_stream_id);
-		match payload.type_id {
-			// Raised undecoded, so a marker this crate cannot parse ends nothing.
-			18 => {
-				return Ok(streaming.then_some(Event::Message(Message::Data {
-					data: payload.data,
-					timestamp: payload.timestamp,
-				})));
-			}
-			// An AMF0 decode cannot tell this type's payload from AMF3.
-			15 => return Ok(None),
-			_ => {}
-		}
-		if let Some(command) = payload.command()? {
-			return self.command(payload.message_stream_id, command, timestamp);
-		}
-		let sent = payload.timestamp;
-		let message = match self.io.media(&payload, timestamp)? {
-			Some(Media::Audio(data)) => Message::Audio { data, timestamp: sent },
-			Some(Media::Video(data)) => Message::Video { data, timestamp: sent },
-			None => return Ok(None),
-		};
-		Ok(streaming.then_some(Event::Message(message)))
-	}
-
-	fn command(
-		&mut self,
-		stream_id: u32,
-		command: Command<'_>,
-		timestamp: RtmpTimestamp,
-	) -> Result<Option<Event>, Error> {
-		let action = self
-			.core
-			.handle(
-				stream_id,
-				command.name,
-				command.transaction_id.to_bits(),
-				command.arguments.wire(),
-			)
-			.expect("validated command arguments");
-		let (key, kind) = match action {
-			ServerAction::Ignore => return Ok(None),
-			ServerAction::RepeatedConnect => return Err(Error::RepeatedConnect),
-			ServerAction::Connect => {
-				self.connect(command, timestamp)?;
+	fn handle(&mut self, payload: MessagePayload, now: RtmpTimestamp) -> Result<Option<Event>, Error> {
+		let MessagePayload {
+			timestamp,
+			type_id,
+			message_stream_id,
+			data,
+		} = payload;
+		let event = self.io.answer(&data, |link, decoder| {
+			self.core
+				.receive(link, decoder, type_id, message_stream_id, &data, now.value)
+		})?;
+		let (key, kind) = match event {
+			ServerEvent::Nothing => return Ok(None),
+			ServerEvent::Dropped(index, length) => {
+				self.io.dropped(index, length);
 				return Ok(None);
 			}
-			ServerAction::Created => {
-				// Flash clients read the result only on stream zero.
-				let id = vec![Amf0Value::Number(f64::from(STREAM))];
-				self.io.reply(
-					RtmpMessage::command("_result", command.transaction_id, Amf0Value::Null, id),
-					timestamp,
-					0,
-				)?;
+			ServerEvent::Connect(id, object) => {
+				self.connect(id, object, now)?;
 				return Ok(None);
 			}
-			ServerAction::Refuse(code, description, id, stream) => {
-				self.refuse(code, description, f64::from_bits(id), stream, timestamp)?;
-				return Ok(None);
-			}
-			ServerAction::End => {
+			ServerEvent::Audio => return Ok(Some(Event::Message(Message::Audio { data, timestamp }))),
+			ServerEvent::Video => return Ok(Some(Event::Message(Message::Video { data, timestamp }))),
+			ServerEvent::Data => return Ok(Some(Event::Message(Message::Data { data, timestamp }))),
+			ServerEvent::End => {
 				self.io.end();
 				return Ok(Some(Event::Message(Message::End)));
 			}
-			ServerAction::Publish(key, mode) => (
+			ServerEvent::Publish(key, mode) => (
 				key,
 				Kind::Publish(match mode {
 					api::Mode::Live => PublishMode::Live,
@@ -216,7 +123,7 @@ impl Session {
 					api::Mode::Record => PublishMode::Record,
 				}),
 			),
-			ServerAction::Play(key, start, duration, reset) => {
+			ServerEvent::Play(key, start, duration, reset) => {
 				let seconds = |n: u32| Duration::from_secs(n.into());
 				(
 					key,
@@ -240,48 +147,22 @@ impl Session {
 		})))
 	}
 
-	fn connect(&mut self, connect: Command<'_>, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		let transaction_id = connect.transaction_id;
-		let connect = Connect::parse(connect.object)
-			.map_err(|error| match error {
-				crate::api::Amf0Error::OutOfMemory => Error::OutOfMemory,
-				_ => unreachable!("validated AMF0 capability value"),
-			})?
+	/// Accepts `connect` with the application's own properties.
+	fn connect(&mut self, id: u64, object: api::Value<'_>, now: RtmpTimestamp) -> Result<(), Error> {
+		let connect = Connect::parse(object)
+			.map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?
 			.ok_or(Error::NoAppName)?;
 		let mut properties = HashMap::from([
 			("fmsVer".to_owned(), Amf0Value::Utf8String("FMS/3,0,1,1233".to_owned())),
 			("capabilities".to_owned(), Amf0Value::Number(31.0)),
 		]);
 		properties.extend(mem::take(&mut self.config.connect_properties));
-		let (code, description) = api::status(api::Status::Connect);
-		let mut status = status_object("status", code, description);
-		status.insert("objectEncoding".to_owned(), Amf0Value::Number(connect.object_encoding));
+		let mut result = Vec::new();
+		api::begin_command("_result", id, &mut result).map_err(Amf0SerializationError::encode)?;
+		serialize_value(&Amf0Value::Object(properties), &mut result)?;
+		api::connect_status(connect.object_encoding.to_bits(), &mut result).map_err(Amf0SerializationError::encode)?;
 		self.connect = Some(connect);
-		let result = RtmpMessage::command(
-			"_result",
-			transaction_id,
-			Amf0Value::Object(properties),
-			vec![Amf0Value::Object(status)],
-		);
-		self.io.reply(result, timestamp, 0)
+		self.io
+			.respond(|link, _| link.send(api::Reply::Command(&result), now.value, 0, false))
 	}
-
-	fn refuse(
-		&mut self,
-		code: &str,
-		description: &str,
-		transaction_id: f64,
-		stream_id: u32,
-		timestamp: RtmpTimestamp,
-	) -> Result<(), Error> {
-		let status = Amf0Value::Object(status_object("error", code, description));
-		let error = RtmpMessage::command("_error", transaction_id, Amf0Value::Null, vec![status]);
-		self.io.reply(error, timestamp, stream_id)
-	}
-}
-
-fn status_object(level: &str, code: &str, description: &str) -> HashMap<String, Amf0Value> {
-	[("level", level), ("code", code), ("description", description)]
-		.map(|(name, value)| (name.to_owned(), Amf0Value::Utf8String(value.to_owned())))
-		.into()
 }

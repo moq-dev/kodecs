@@ -1,4 +1,4 @@
-use crate::api::{ChunkError, Decoder, Run};
+use crate::api::{ChunkError, Decoder, Pool, Run};
 use crate::chunk_io::ChunkDeserializationError;
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
@@ -8,49 +8,49 @@ use std::mem;
 #[cfg(any(test, feature = "fuzz"))]
 const MAX_CHUNK_STREAMS: usize = 256;
 // Four maximal 24-bit messages fit. The decoder charges declared lengths against the same budget.
+#[cfg(any(test, feature = "fuzz"))]
 const MAX_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(any(test, feature = "fuzz"))]
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Keep one released frame per power-of-two size class. The 24-bit message
-/// length bounds the largest index at 24. Smaller frames cannot evict a
-/// keyframe, and a slightly larger or smaller keyframe can reuse its storage.
-#[derive(Default)]
+/// The released frames that Rattle's pool counts, one per power-of-two size. Smaller frames
+/// cannot evict a keyframe, and a slightly larger or smaller keyframe can reuse its storage.
 struct Slabs {
 	idle: Vec<Bytes>,
-	/// Idle capacity plus the part of active slabs above their declared lengths.
-	extra: usize,
+	pool: Pool,
+}
+
+impl Default for Slabs {
+	fn default() -> Self {
+		Self {
+			idle: Vec::new(),
+			pool: Pool::new(),
+		}
+	}
 }
 
 impl Slabs {
 	fn take(&mut self, length: usize) -> BytesMut {
-		let size = length.next_power_of_two();
-		let Some(idle) = self.idle.get_mut(size.ilog2() as usize).filter(|b| !b.is_empty()) else {
+		let Some(size) = self.pool.take(length) else {
 			return BytesMut::new();
 		};
-		self.extra -= size;
 		// A caller or a downstream viewer may still hold the previous frame.
-		let Ok(mut slab) = mem::take(idle).try_into_mut() else {
+		let Ok(mut slab) = mem::take(&mut self.idle[size.ilog2() as usize]).try_into_mut() else {
 			return BytesMut::new();
 		};
 		debug_assert_eq!(slab.capacity(), size);
-		self.extra += size - length;
+		self.pool.hold(size, length);
 		slab.clear();
 		slab
 	}
 
 	fn finish(&mut self, data: BytesMut) -> Bytes {
 		let size = data.capacity();
-		self.extra -= size - data.len();
 		let data = data.freeze();
-		// At the memory limit we may have had room only for an exact fit.
-		if size.is_power_of_two() {
+		if self.pool.finish(size, data.len()) {
 			let index = size.ilog2() as usize;
 			if self.idle.len() <= index {
 				self.idle.resize_with(index + 1, Bytes::new);
-			}
-			if self.idle[index].is_empty() {
-				self.extra += size;
 			}
 			self.idle[index] = data.clone();
 		}
@@ -61,7 +61,7 @@ impl Slabs {
 /// Rattle owns chunk history, reservations and where each payload lies in the input.
 /// Rust owns the bytes, so payloads can share them with the caller.
 pub(crate) struct ChunkDeserializer {
-	decoder: Decoder,
+	pub(crate) decoder: Decoder,
 	/// Unread input. Dropped on a fatal error, which refuses any more.
 	buffer: Option<BytesMut>,
 	/// What came of each chunk stream's incomplete message, by [`Run::index`].
@@ -130,20 +130,22 @@ impl ChunkDeserializer {
 				if self.assemblies[index].is_empty() {
 					// The declaration fits. Discard cached capacity before it could
 					// deny a legitimate reservation.
-					if self.slabs.extra > MAX_ASSEMBLY_BYTES - reserved {
-						self.slabs = Slabs::default();
-						trim(&self.decoder, &mut self.assemblies);
+					if self.slabs.pool.crowded(reserved) {
+						self.slabs.idle.clear();
+						self.slabs.pool.clear();
+						trim(&self.decoder, &self.slabs.pool, &mut self.assemblies);
 					}
 					self.assemblies[index] = self.slabs.take(run.length());
 				}
 				let data = &mut self.assemblies[index];
-				append(
-					data,
-					&run,
-					&buffer[run.start()..end],
-					&mut self.slabs,
-					MAX_ASSEMBLY_BYTES - reserved,
-				);
+				if let Some(capacity) = self
+					.slabs
+					.pool
+					.grow(data.capacity(), run.received(), run.length(), reserved)
+				{
+					*data = moved(data, capacity);
+				}
+				append(data, &run, &buffer[run.start()..end]);
 				buffer.advance(end);
 				if !run.is_complete() {
 					continue;
@@ -160,6 +162,7 @@ impl ChunkDeserializer {
 		Ok(None)
 	}
 
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn set_max_chunk_size(&mut self, chunk_size: usize) -> Result<(), ChunkDeserializationError> {
 		self.decoder
 			.set_max_chunk(chunk_size)
@@ -167,13 +170,17 @@ impl ChunkDeserializer {
 			.ok_or(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size })
 	}
 
+	/// Discard the bytes of the message the decoder aborted, by its [`Run::index`] and declared length.
+	pub(crate) fn dropped(&mut self, index: usize, length: usize) {
+		let data = mem::take(&mut self.assemblies[index]);
+		self.slabs.pool.release(data.capacity(), length);
+	}
+
 	/// Discard an incomplete payload but retain header history.
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn abort(&mut self, csid: u32) {
-		let charged = self.decoder.charged();
-		if let Some(index) = self.decoder.abort(csid) {
-			let length = charged - self.decoder.charged();
-			let data = mem::take(&mut self.assemblies[index]);
-			self.slabs.extra -= data.capacity().saturating_sub(length);
+		if let Some((index, length)) = self.decoder.abort(csid) {
+			self.dropped(index, length);
 		}
 	}
 
@@ -214,55 +221,32 @@ impl ChunkDeserializer {
 			extra += data.capacity().saturating_sub(length);
 		}
 		assert_eq!(charged, self.decoder.charged(), "assemblies disagree with their charge");
-		assert_eq!(extra, self.slabs.extra);
+		assert_eq!(extra, self.slabs.pool.extra());
 		assert!(charged + extra <= MAX_ASSEMBLY_BYTES);
 	}
 }
 
-/// Make room for declared lengths even when other streams borrowed
-/// oversized slabs. Only copy bytes that peers actually sent.
-fn trim(decoder: &Decoder, assemblies: &mut [BytesMut]) {
+/// Make room for declared lengths even when other streams borrowed oversized slabs.
+fn trim(decoder: &Decoder, pool: &Pool, assemblies: &mut [BytesMut]) {
 	for (index, data) in assemblies.iter_mut().enumerate().filter(|(_, data)| !data.is_empty()) {
 		let (_, length, _) = decoder.stream_info(index).expect("an assembly has a chunk stream");
-		if data.capacity() > length {
-			// A slab grown from input is already more than half full. Give
-			// it its exact charge so the next chunk cannot trigger another
-			// growth and trim. A recycled slab may hold only one chunk.
-			// In that case require twice as much input before growing again.
-			let mut tight = BytesMut::with_capacity(length.min(2 * data.len()));
-			tight.extend_from_slice(data);
-			*data = tight;
+		if let Some(capacity) = pool.trim(data.capacity(), length, data.len()) {
+			*data = moved(data, capacity);
 		}
 	}
 }
 
+/// The same bytes in storage of another size. Only copies what peers actually sent.
+fn moved(data: &[u8], capacity: usize) -> BytesMut {
+	let mut slab = BytesMut::with_capacity(capacity);
+	slab.extend_from_slice(data);
+	slab
+}
+
 /// Copy a run's payload without the headers between its chunks.
-fn append(data: &mut BytesMut, run: &Run, bytes: &[u8], slabs: &mut Slabs, available: usize) {
-	let (size, gap, length) = (run.size(), run.gap(), run.length());
-	let mut rest = bytes;
-	loop {
-		let (chunk, after) = rest.split_at(rest.len().min(size));
-		let needed = data.len() + chunk.len();
-		if needed > data.capacity() {
-			// Grow from received bytes only. Charge any rounding past the
-			// declaration, falling back to its exact size under pressure.
-			let rounded = needed.next_power_of_two();
-			let extra = rounded.saturating_sub(length);
-			let capacity = if extra <= available - slabs.extra {
-				slabs.extra += extra;
-				rounded
-			} else {
-				length
-			};
-			let mut slab = BytesMut::with_capacity(capacity);
-			slab.extend_from_slice(data);
-			*data = slab;
-		}
-		data.extend_from_slice(chunk);
-		if after.is_empty() {
-			break;
-		}
-		rest = &after[gap..];
+fn append(data: &mut BytesMut, run: &Run, bytes: &[u8]) {
+	for chunk in bytes.chunks(run.size() + run.gap()) {
+		data.extend_from_slice(&chunk[..chunk.len().min(run.size())]);
 	}
 }
 

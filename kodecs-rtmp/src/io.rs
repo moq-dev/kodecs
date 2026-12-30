@@ -1,7 +1,5 @@
-use crate::chunk_io::Headers;
-use crate::connection::Connection;
-use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep};
-use crate::messages::{MessagePayload, RtmpMessage};
+use crate::chunk_io::ChunkDeserializer;
+use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, api};
 use bytes::Bytes;
@@ -29,10 +27,11 @@ const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// A peer that never reads the replies it asks for therefore stalls instead of growing memory.
 pub struct Io {
 	/// `None` once the handshake completed.
-	handshake: Option<Handshaking>,
+	handshake: Option<api::Handshake>,
 	/// Handshake bytes `read` took since the last poll.
 	greeting: Vec<u8>,
-	pub(crate) connection: Connection,
+	deserializer: ChunkDeserializer,
+	link: api::Link,
 	outgoing: VecDeque<Packet>,
 	cursor: api::Cursor,
 }
@@ -50,51 +49,30 @@ impl Error {
 
 enum Packet {
 	Reply(Vec<u8>),
-	Media(Headers, Bytes),
+	Media(api::Headers, Bytes),
 }
 
 impl Packet {
 	fn len(&self) -> usize {
 		match self {
 			Self::Reply(bytes) => bytes.len(),
-			Self::Media(headers, _) => headers.wire_len,
+			Self::Media(headers, _) => headers.wire_len(),
 		}
 	}
-
-	fn slice(&self, offset: usize) -> &[u8] {
-		match self {
-			Self::Reply(bytes) => &bytes[offset..],
-			Self::Media(headers, data) => headers.slice(data, offset),
-		}
-	}
-}
-
-/// The body of an FLV tag.
-pub(crate) enum Media {
-	Audio(Bytes),
-	Video(Bytes),
-}
-
-#[expect(
-	clippy::large_enum_variant,
-	reason = "the I/O state machine keeps one handshake state at a time"
-)]
-enum Handshaking {
-	Initial(Handshake),
-	InProgress(HandshakeInProgress),
 }
 
 impl Io {
 	/// The server's side of a new connection.
 	pub(crate) fn server(seed: [u8; 32]) -> Self {
-		let handshake = Handshake::from_seed(seed);
-		Self::new(Some(Handshaking::Initial(handshake)))
+		Self::new(Some(api::Handshake::seeded(seed)))
 	}
 
 	/// The client's side of a new connection, which opens the handshake.
 	pub(crate) fn client(seed: [u8; 32]) -> Self {
-		let (handshake, opening) = Handshake::from_seed(seed).generate_outbound_p0_and_p1();
-		let mut io = Self::new(Some(Handshaking::InProgress(handshake)));
+		let mut handshake = api::Handshake::seeded(seed);
+		let mut opening = Vec::new();
+		handshake.start(&mut opening).expect("room for the handshake's opening");
+		let mut io = Self::new(Some(handshake));
 		io.queue_reply(opening).expect("the handshake fits an empty queue");
 		io
 	}
@@ -105,11 +83,12 @@ impl Io {
 		Self::new(None)
 	}
 
-	fn new(handshake: Option<Handshaking>) -> Self {
+	fn new(handshake: Option<api::Handshake>) -> Self {
 		Self {
 			handshake,
 			greeting: Vec::new(),
-			connection: Connection::default(),
+			deserializer: ChunkDeserializer::new(),
+			link: api::Link::new(),
 			outgoing: VecDeque::new(),
 			cursor: api::Cursor::new(),
 		}
@@ -165,9 +144,20 @@ impl Io {
 		let mut filled = 0;
 		let mut offset = self.cursor.offset();
 		for packet in &self.outgoing {
-			while offset < packet.len() {
+			let (headers, data) = match packet {
+				Packet::Reply(bytes) => {
+					let Some(slot) = dst.get_mut(filled) else { return filled };
+					*slot = IoSlice::new(&bytes[offset..]);
+					filled += 1;
+					offset = 0;
+					continue;
+				}
+				Packet::Media(headers, data) => (headers, data),
+			};
+			let mut place = headers.locate(offset);
+			while offset < headers.wire_len() {
 				let Some(slot) = dst.get_mut(filled) else { return filled };
-				let bytes = packet.slice(offset);
+				let bytes = headers.next(data, &mut place);
 				*slot = IoSlice::new(bytes);
 				offset += bytes.len();
 				filled += 1;
@@ -203,10 +193,10 @@ impl Io {
 	/// Panics if the connection holds more of the peer's input than its limits allow.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self) {
-		if let Some(Handshaking::InProgress(handshake)) = &self.handshake {
-			handshake.assert_bounded();
+		if let Some(handshake) = &self.handshake {
+			assert!(handshake.remaining().len() < 1536, "a whole packet stayed buffered");
 		}
-		self.connection.deserializer.assert_bounded();
+		self.deserializer.assert_bounded();
 		assert!(self.cursor.replies().1 <= MAX_REPLY_BYTES);
 		assert!(self.cursor.replies().0 <= self.cursor.queued());
 		assert_eq!(
@@ -225,41 +215,28 @@ impl Io {
 		if self.cursor.ended() {
 			return Err(Error::Ended);
 		}
-		let Some(handshake) = self.handshake.take() else {
+		let Some(handshake) = &mut self.handshake else {
 			return Ok(true);
 		};
 		if self.greeting.is_empty() {
-			self.handshake = Some(handshake);
 			return Ok(false);
 		}
-		let greeting = std::mem::take(&mut self.greeting);
-		let step = match handshake {
-			Handshaking::Initial(handshake) => handshake.process_bytes(&greeting),
-			Handshaking::InProgress(handshake) => handshake.process_bytes(&greeting),
+		let mut answer = Vec::new();
+		let done = handshake
+			.process(&std::mem::take(&mut self.greeting), &mut answer)
+			.map_err(|error| match error {
+				api::HandshakeError::BadVersion => Error::Version,
+				api::HandshakeError::OutOfMemory => Error::OutOfMemory,
+				api::HandshakeError::Finished => unreachable!("completion and errors end the handshake"),
+			})?;
+		self.queue_reply(answer)?;
+		if done {
+			let handshake = self.handshake.take().expect("the handshake just completed");
+			self.receive(handshake.remaining())?;
+		} else {
+			self.cursor.exhausted();
 		}
-		.map_err(|error| match error {
-			HandshakeError::BadVersionId => Error::Version,
-			HandshakeError::OutOfMemory => Error::OutOfMemory,
-		})?;
-		match step {
-			HandshakeStep::InProgress {
-				handshake,
-				response_bytes,
-			} => {
-				self.queue_reply(response_bytes)?;
-				self.handshake = Some(Handshaking::InProgress(handshake));
-				self.cursor.exhausted();
-				Ok(false)
-			}
-			HandshakeStep::Completed {
-				response_bytes,
-				remaining_bytes,
-			} => {
-				self.queue_reply(response_bytes)?;
-				self.receive(&remaining_bytes)?;
-				Ok(true)
-			}
-		}
+		Ok(done)
 	}
 
 	/// The next whole message after the handshake. `None` once what was read is exhausted,
@@ -268,41 +245,39 @@ impl Io {
 		if self.cursor.ended() {
 			return Err(Error::Ended);
 		}
-		let message = self.connection.deserializer.get_next_message(&[])?;
-		if message.is_none()
-			&& self.cursor.exhausted()
-			&& let Some(ack) = self.connection.acknowledge(RtmpTimestamp::from_elapsed(now))?
-		{
-			self.queue_reply(ack)?;
+		let message = self.deserializer.get_next_message(&[])?;
+		if message.is_none() && self.cursor.exhausted() {
+			self.respond(|link, _| link.acknowledge(RtmpTimestamp::from_elapsed(now).value))?;
 		}
 		Ok(message)
 	}
 
-	/// Returns the media `payload` holds, or applies any other message to the connection, queueing
-	/// its answer. Fails on AMF0, which [`MessagePayload::command`] reads.
-	pub(crate) fn media(&mut self, payload: &MessagePayload, timestamp: RtmpTimestamp) -> Result<Option<Media>, Error> {
-		match payload.body()? {
-			api::Body::Audio => return Ok(Some(Media::Audio(payload.data.clone()))),
-			api::Body::Video => return Ok(Some(Media::Video(payload.data.clone()))),
-			api::Body::Unknown => {}
-			api::Body::Control(message) => {
-				if let Some(answer) = self.connection.control(message, timestamp)? {
-					self.queue_reply(answer)?;
-				}
-			}
-		}
-		Ok(None)
+	/// Queues what `write` answers the peer with, all of it or nothing.
+	pub(crate) fn respond<T>(
+		&mut self,
+		write: impl FnOnce(&mut api::Link, &mut api::Decoder) -> Result<T, api::Fault>,
+	) -> Result<T, Error> {
+		self.answer(&[], write)
 	}
 
-	/// Queues a message the peer waits for.
-	pub(crate) fn reply(
+	/// Queues the answer to the message that holds `data`, which a failure to read it cites.
+	pub(crate) fn answer<T>(
 		&mut self,
-		message: RtmpMessage,
-		timestamp: RtmpTimestamp,
-		stream_id: u32,
-	) -> Result<(), Error> {
-		let packet = self.connection.send(message, timestamp, stream_id, false)?;
-		self.queue_reply(packet)
+		data: &[u8],
+		write: impl FnOnce(&mut api::Link, &mut api::Decoder) -> Result<T, api::Fault>,
+	) -> Result<T, Error> {
+		let result = write(&mut self.link, &mut self.deserializer.decoder);
+		let reply = self.link.take();
+		let result = result.map_err(|fault| Error::fault(fault, data))?;
+		if let Some(reply) = reply {
+			self.queue_reply(reply)?;
+		}
+		Ok(result)
+	}
+
+	/// Drops the bytes of a message its peer aborted.
+	pub(crate) fn dropped(&mut self, index: usize, length: usize) {
+		self.deserializer.dropped(index, length);
 	}
 
 	/// Queues a reply or another packet the connection's progress depends on.
@@ -319,18 +294,29 @@ impl Io {
 		if self.cursor.ended() {
 			return Err(Error::Ended);
 		}
-		let headers = self.connection.serializer.headers(&message, false)?;
-		self.cursor.queue(headers.wire_len, false).map_err(Error::blocked)?;
+		let size = message.data.len();
+		let headers = self
+			.link
+			.media(
+				message.timestamp.value,
+				message.type_id,
+				message.message_stream_id,
+				size,
+			)
+			.ok_or(Error::MessageTooLong { size })?;
+		self.cursor.queue(headers.wire_len(), false).map_err(Error::blocked)?;
 		self.outgoing.push_back(Packet::Media(headers, message.data));
 		Ok(())
 	}
 
 	fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
-		self.connection.deserializer.push(bytes)?;
-		self.connection.flow.receive(bytes.len() as u32);
+		self.deserializer.push(bytes)?;
+		self.link.receive(bytes.len() as u32);
 		Ok(())
 	}
 }
 
+#[cfg(test)]
+mod flow;
 #[cfg(test)]
 mod test;

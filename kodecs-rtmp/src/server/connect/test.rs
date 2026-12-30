@@ -24,7 +24,7 @@ fn value(value: Amf0Value) -> Vec<u8> {
 
 fn parse(properties: &[(&str, Vec<u8>)]) -> Option<Connect> {
 	let encoded = object(properties);
-	Connect::parse(Values::decode(&encoded).unwrap().next().unwrap()).unwrap()
+	Connect::parse(Values::decode(&encoded).unwrap().next().unwrap().wire()).unwrap()
 }
 
 /// The application is reported as sent, and an absent or empty one is refused.
@@ -38,7 +38,7 @@ fn the_app_is_reported_as_sent() {
 	assert_eq!(parse(&[("app", value(Number(1.0)))]), None);
 	let null = value(Amf0Value::Null);
 	assert_eq!(
-		Connect::parse(Values::decode(&null).unwrap().next().unwrap()).unwrap(),
+		Connect::parse(Values::decode(&null).unwrap().next().unwrap().wire()).unwrap(),
 		None
 	);
 }

@@ -2,8 +2,7 @@ use super::*;
 use crate::chunk_io::ChunkSerializer;
 use crate::drive::client::{Seen, drive};
 use crate::drive::{FRAME, HANDSHAKE, NOW, Outcome, SEED, flush};
-use crate::handshake::Handshake;
-use crate::messages::{PeerBandwidthLimitType, UserControlEvent};
+use crate::messages::{PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
 use crate::server::test::reads;
 use crate::server::{self, PlayOptions, PlayStart, Request};
 use crate::{FourCcSupport, PublishMode, Server, Unsupported, amf0};
@@ -15,7 +14,7 @@ const URL: &str = "rtmp://localhost/live";
 
 /// The server's S0, S1, and S2. Nothing checks S2, so any 1536 bytes complete the handshake.
 fn greeting() -> Vec<u8> {
-	let (_, mut bytes) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
+	let mut bytes = crate::drive::opening(1);
 	bytes.extend([0; 1536]);
 	bytes
 }

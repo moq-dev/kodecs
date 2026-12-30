@@ -2,7 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kodecs_rtmp.crate.given use server-ascii-given, client-contains-given
-from Rattle.kodecs_rtmp.crate.given use capabilities-object-given, capabilities-text-given, capabilities-fourcc-given
+from Rattle.kodecs_rtmp.crate.given use capabilities-object-given, capabilities-text-given, capabilities-fourcc-given, capabilities-insert-given
+from Rattle.kodecs_rtmp.crate.given use link-frame-given
 
 from Rattle.kodecs_rtmp.crate.given use
     amf0-encode-size-type, amf0-encode_array-given, amf0-encode_array-size-type, amf0-encode_object-given,
@@ -12,7 +13,7 @@ from Rattle.kodecs_rtmp.crate.given use
     cases-amf0_encoded-given, cases-decode_chunks-given, cases-handshake-given, cases-put_properties-given,
     cases-put_properties-size-type, cases-put_value-size-type, cases-put_values-given, cases-put_values-size-type,
     cases-serializer-given,
-    chunk-follow-given, cases-unchunk-given, cases-put_message-given
+    chunk-follow-given, cases-unchunk-given
 from Rattle.kodecs_rtmp.specs use Sound
 from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
 
@@ -112,8 +113,8 @@ cases-decode_chunks = record {
 abbrev pub cases-unchunk {𝓁} : cases-unchunk-given {𝓁, _}
 cases-unchunk = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
 
-abbrev pub cases-put_message {𝓁} : cases-put_message-given {𝓁, _}
-cases-put_message = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
+abbrev pub link-frame {𝓁} : link-frame-given {𝓁, _}
+link-frame = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
 
 abbrev pub cases-serializer {𝓁} : cases-serializer-given {𝓁, _}
 cases-serializer = record { steps = λ _. ⊤; steps-measure = λ now. length now.rest; fill = λ _. ⊤ }
@@ -127,6 +128,9 @@ capabilities-object = record {
   later = λ _. ⊤;
   later-measure = λ now. length now.entries - now.j;
 }
+
+abbrev pub capabilities-insert {𝓁} : capabilities-insert-given {𝓁, _}
+capabilities-insert = record { codes = λ _. ⊤; codes-measure = λ now. length now.list - now.i }
 
 abbrev pub capabilities-text {𝓁} : capabilities-text-given {𝓁, _}
 capabilities-text = record { parts = λ _. ⊤; parts-measure = λ now. length now.bytes - now.i }

@@ -1,6 +1,9 @@
 //! RTMP protocol and user controls, and the AMF0 command envelope.
-use crate::amf0::{Amf0Error, Value, Values};
+use crate::amf0::{Amf0Error, EncodeError, Value, Values};
 use crate::header::MAX_CHUNK;
+
+pub const AUDIO: u8 = 8;
+pub const VIDEO: u8 = 9;
 
 #[derive(Clone, Copy, Drop)]
 pub enum Bandwidth { Hard, Soft, Dynamic }
@@ -62,8 +65,8 @@ pub fn decode_body(kind: u8, data: &[u8]) -> Result<Body, MessageError> {
                 _ => return Err(MessageError::Invalid),
             })
         }
-        8 => return Ok(Body::Audio),
-        9 => return Ok(Body::Video),
+        AUDIO => return Ok(Body::Audio),
+        VIDEO => return Ok(Body::Video),
         15 | 17 | 18 | 20 => return Err(MessageError::Invalid),
         _ => return Ok(Body::Unknown),
     }))
@@ -101,6 +104,59 @@ pub fn encode_control(control: Control, out: &mut Vec<u8>) -> Result<(), Message
         Control::Ready(id) => event(out, 32, id)?,
     }
     Ok(())
+}
+
+pub fn control_kind(control: Control) -> u8 {
+    match control {
+        Control::Chunk(_) => 1,
+        Control::Abort(_) => 2,
+        Control::Ack(_) => 3,
+        Control::Window(_) => 5,
+        Control::Peer(_, _) => 6,
+        _ => 4,
+    }
+}
+
+/// Why a session can't go on, or a reply has no bytes.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    Amf0(Amf0Error),
+    Message(MessageError),
+    Encode(EncodeError),
+    /// More than the 24 bits of a header.
+    MessageTooLong(usize),
+    RepeatedConnect,
+    NoStreamId,
+    NoStatusCode,
+}
+
+/// What a message is for either side of a connection.
+#[derive(Clone, Copy, Drop)]
+pub enum Route<'a> {
+    /// AMF3 data, which AMF0 can't be told from, and what we don't know.
+    Skip,
+    /// Script data stays undecoded, so a value that we can't read ends nothing.
+    Data,
+    Control(Control),
+    Command(&'a str, u64, Value<'a>, Values<'a>),
+}
+
+pub fn route<'a>(kind: u8, data: &'a [u8]) -> Result<Route<'a>, Fault> {
+    if kind == 15 { return Ok(Route::Skip); }
+    if kind == 18 { return Ok(Route::Data); }
+    if let Some(body) = command_body(kind, data) {
+        return match command(body) {
+            Ok(Some((name, id, object, args))) => Ok(Route::Command(name, id, object, args)),
+            Ok(None) => Err(Fault::Message(MessageError::Invalid)),
+            Err(error) => Err(Fault::Amf0(error)),
+        };
+    }
+    match decode_body(kind, data) {
+        Ok(Body::Control(control)) => Ok(Route::Control(control)),
+        // Sessions take media before they route.
+        Ok(_) => Ok(Route::Skip),
+        Err(error) => Err(Fault::Message(error)),
+    }
 }
 
 pub fn command_body(kind: u8, data: &[u8]) -> Option<&[u8]> {

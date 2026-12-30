@@ -15,7 +15,7 @@ pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationEr
 	Ok(bytes)
 }
 
-fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
+pub(crate) fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
 	let scalar = match value {
 		Amf0Value::Boolean(value) => api::Value::Boolean(*value),
 		Amf0Value::Null => api::Value::Null,
@@ -23,30 +23,32 @@ fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0Ser
 		Amf0Value::Number(value) => api::Value::Number(value.to_bits()),
 		Amf0Value::Utf8String(value) => api::Value::Utf8String(value),
 		Amf0Value::Object(properties) => {
-			api::begin_object(bytes).map_err(encode_error)?;
+			api::begin_object(bytes).map_err(Amf0SerializationError::encode)?;
 			for (name, value) in properties {
-				api::encode_string(name, bytes).map_err(encode_error)?;
+				api::encode_string(name, bytes).map_err(Amf0SerializationError::encode)?;
 				serialize_value(value, bytes)?;
 			}
-			api::end_object(bytes).map_err(encode_error)?;
+			api::end_object(bytes).map_err(Amf0SerializationError::encode)?;
 			return Ok(());
 		}
 		Amf0Value::StrictArray(values) => {
-			api::begin_array(values.len() as u32, bytes).map_err(encode_error)?;
+			api::begin_array(values.len() as u32, bytes).map_err(Amf0SerializationError::encode)?;
 			for value in values {
 				serialize_value(value, bytes)?;
 			}
 			return Ok(());
 		}
 	};
-	api::encode(scalar, 0, bytes).map_err(encode_error)
+	api::encode(scalar, 0, bytes).map_err(Amf0SerializationError::encode)
 }
 
-fn encode_error(error: api::EncodeError) -> Amf0SerializationError {
-	match error {
-		api::EncodeError::StringTooLong => Amf0SerializationError::NormalStringTooLong,
-		api::EncodeError::OutOfMemory => Amf0SerializationError::OutOfMemory,
-		api::EncodeError::Invalid(_) => unreachable!("only scalars and names cross the owned encoder boundary"),
+impl Amf0SerializationError {
+	pub(crate) fn encode(error: api::EncodeError) -> Self {
+		match error {
+			api::EncodeError::StringTooLong => Self::NormalStringTooLong,
+			api::EncodeError::OutOfMemory => Self::OutOfMemory,
+			api::EncodeError::Invalid(_) => unreachable!("only scalars and names cross the owned encoder boundary"),
+		}
 	}
 }
 

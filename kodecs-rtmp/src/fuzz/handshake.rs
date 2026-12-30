@@ -1,7 +1,8 @@
 //! The `rtmp_handshake` target: either side of the handshake against hostile bytes or a real peer.
 
 use super::{CAPTURES, Seed, Splits, reads};
-use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep};
+use crate::api::{Handshake, HandshakeError};
+use crate::drive::opening;
 
 /// A packet 1 or 2.
 const PACKET_LENGTH: usize = 1536;
@@ -15,28 +16,13 @@ enum Role {
 	Client,
 }
 
-/// A handshake driven read by read, from either its first stage or a later one.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "the fuzz target keeps one handshake state at a time"
-)]
-pub(super) enum Stage {
-	Initial(Handshake),
-	InProgress(HandshakeInProgress),
-}
-
-impl Stage {
-	/// Feed one read, checking that an unfinished handshake holds less than a packet.
-	pub(super) fn feed(self, read: &[u8]) -> Result<HandshakeStep, HandshakeError> {
-		let step = match self {
-			Stage::Initial(handshake) => handshake.process_bytes(read),
-			Stage::InProgress(handshake) => handshake.process_bytes(read),
-		}?;
-		if let HandshakeStep::InProgress { handshake, .. } = &step {
-			handshake.assert_bounded();
-		}
-		Ok(step)
-	}
+/// Feed one read and return the response, and whether the handshake completed. An unfinished one
+/// holds less than a packet.
+fn feed(handshake: &mut Handshake, read: &[u8]) -> Result<(Vec<u8>, bool), HandshakeError> {
+	let mut response = Vec::new();
+	let done = handshake.process(read, &mut response)?;
+	assert!(done || handshake.remaining().len() < PACKET_LENGTH);
+	Ok((response, done))
 }
 
 /// Either side of the handshake, fed a hostile peer's bytes or a real peer's.
@@ -103,23 +89,14 @@ fn with_peer(peer_type: Role, seed: u64, split: u8, tail: &[u8]) -> bool {
 		}
 		if !to_peer.is_empty() {
 			let read: Vec<u8> = to_peer.drain(..splits.length(to_peer.len())).collect();
-			let stage = peer.take().expect("sent bytes after the handshake");
-			match stage.feed(&read).expect("the peer refused our handshake") {
-				HandshakeStep::InProgress {
-					handshake,
-					response_bytes,
-				} => {
-					to_checked.extend(response_bytes);
-					peer = Some(Stage::InProgress(handshake));
-				}
-				HandshakeStep::Completed {
-					response_bytes,
-					remaining_bytes,
-				} => {
-					assert!(remaining_bytes.is_empty(), "sent bytes after the handshake");
-					to_checked.extend(response_bytes);
-					to_checked.extend_from_slice(tail);
-				}
+			let mut stage = peer.take().expect("sent bytes after the handshake");
+			let (response, done) = feed(&mut stage, &read).expect("the peer refused our handshake");
+			to_checked.extend(response);
+			if done {
+				assert!(stage.remaining().is_empty(), "sent bytes after the handshake");
+				to_checked.extend_from_slice(tail);
+			} else {
+				peer = Some(stage);
 			}
 		}
 	}
@@ -131,21 +108,19 @@ fn with_peer(peer_type: Role, seed: u64, split: u8, tail: &[u8]) -> bool {
 
 /// A seeded handshake of `peer_type` and the bytes it sends first: a client opens with packets
 /// 0 and 1, and a server answers the client's.
-fn start(peer_type: Role, seed: u64) -> (Stage, Vec<u8>) {
-	let handshake = Handshake::with_seed(seed);
-	match peer_type {
-		Role::Server => (Stage::Initial(handshake), Vec::new()),
-		Role::Client => {
-			let (handshake, bytes) = handshake.generate_outbound_p0_and_p1();
-			(Stage::InProgress(handshake), bytes)
-		}
+fn start(peer_type: Role, seed: u64) -> (Handshake, Vec<u8>) {
+	let mut handshake = Handshake::seeded(crate::drive::seed(seed));
+	let mut bytes = Vec::new();
+	if let Role::Client = peer_type {
+		handshake.start(&mut bytes).unwrap();
 	}
+	(handshake, bytes)
 }
 
 /// The side under test, checked after every read against everything its peer sent so far.
 struct Checked {
 	/// The handshake, or `None` once it completed.
-	stage: Option<Stage>,
+	stage: Option<Handshake>,
 	/// The peer's bytes through the read that completed the handshake.
 	received: Vec<u8>,
 	/// How many bytes this side has sent.
@@ -171,13 +146,13 @@ impl Checked {
 	/// foreign version, completes exactly when the peer's three packets have arrived, hands
 	/// back every byte after them, and sends each of its own packets once.
 	fn feed(mut self, read: &[u8]) -> Result<(Self, Vec<u8>), HandshakeError> {
-		let Some(stage) = self.stage.take() else {
+		let Some(mut stage) = self.stage.take() else {
 			self.after.extend_from_slice(read);
 			return Ok((self, Vec::new()));
 		};
 		let first = self.received.is_empty();
 		self.received.extend_from_slice(read);
-		let step = match stage.feed(read) {
+		let (response, done) = match feed(&mut stage, read) {
 			Ok(step) => step,
 			Err(error) => {
 				assert!(
@@ -193,38 +168,23 @@ impl Checked {
 			"accepted a handshake that opened with a foreign version"
 		);
 
-		let response = match step {
-			HandshakeStep::InProgress {
-				handshake,
-				response_bytes,
-			} => {
-				assert!(
-					self.received.len() < HANDSHAKE_LENGTH,
-					"{} bytes did not complete the handshake",
-					self.received.len()
-				);
-				self.stage = Some(Stage::InProgress(handshake));
-				response_bytes
-			}
-			HandshakeStep::Completed {
-				response_bytes,
-				remaining_bytes,
-			} => {
-				// The previous read left the handshake in progress, so it held fewer bytes.
-				assert!(
-					self.received.len() >= HANDSHAKE_LENGTH,
-					"completed after {} bytes",
-					self.received.len()
-				);
-				assert_eq!(
-					remaining_bytes,
-					self.received[HANDSHAKE_LENGTH..],
-					"kept or invented bytes past the handshake"
-				);
-				self.after = remaining_bytes;
-				response_bytes
-			}
-		};
+		// The previous read left the handshake in progress, so it held fewer bytes.
+		assert_eq!(
+			done,
+			self.received.len() >= HANDSHAKE_LENGTH,
+			"completed or not after {} bytes",
+			self.received.len()
+		);
+		if done {
+			self.after = stage.remaining().to_vec();
+			assert_eq!(
+				self.after,
+				self.received[HANDSHAKE_LENGTH..],
+				"kept or invented bytes past the handshake"
+			);
+		} else {
+			self.stage = Some(stage);
+		}
 		self.sent += response.len();
 		// Packets 0 and 1 go out by the first read, and packet 2 once the peer's packet 1 is in.
 		let packet_2 = if self.received.len() > PACKET_LENGTH {
@@ -257,7 +217,7 @@ pub(super) fn seeds() -> Vec<Seed> {
 	let tail = b"after the handshake";
 
 	for side in [0, 1] {
-		let (_, mut bytes) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
+		let mut bytes = opening(1);
 		// Packet 2 goes unverified, so any packet completes the handshake.
 		bytes.extend_from_slice(&[0; PACKET_LENGTH]);
 		bytes.extend_from_slice(tail);

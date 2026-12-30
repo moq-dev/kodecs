@@ -1,6 +1,7 @@
-use crate::amf0::Amf0SerializationError;
-use crate::chunk_io::{ChunkDeserializationError, ChunkSerializationError};
-use crate::messages::{MessageDeserializationError, MessageSerializationError};
+use crate::amf0::{Amf0SerializationError, Values};
+use crate::api;
+use crate::chunk_io::ChunkDeserializationError;
+use crate::messages::MessageDeserializationError;
 
 /// Why an RTMP connection or a call on it failed.
 ///
@@ -132,6 +133,7 @@ impl From<ChunkDeserializationError> for Error {
 impl From<MessageDeserializationError> for Error {
 	fn from(error: MessageDeserializationError) -> Self {
 		match error {
+			#[cfg(any(test, feature = "fuzz"))]
 			MessageDeserializationError::OutOfMemory => Self::OutOfMemory,
 			MessageDeserializationError::Amf0DeserializationError(
 				crate::amf0::Amf0DeserializationError::UnknownMarker {
@@ -149,21 +151,22 @@ impl From<MessageDeserializationError> for Error {
 	}
 }
 
-impl From<ChunkSerializationError> for Error {
-	fn from(error: ChunkSerializationError) -> Self {
-		match error {
-			ChunkSerializationError::MessageTooLong { size } => Self::MessageTooLong { size },
-			ChunkSerializationError::InvalidMaxChunkSize { .. } => unreachable!("our chunk size is a valid constant"),
-		}
-	}
-}
-
-impl From<MessageSerializationError> for Error {
-	fn from(error: MessageSerializationError) -> Self {
-		match error {
-			MessageSerializationError::OutOfMemory => Self::OutOfMemory,
-			MessageSerializationError::Amf0SerializationError(error) => Self::Amf0(error),
-			MessageSerializationError::InvalidChunkSize => unreachable!("our chunk size is a valid constant"),
+impl Error {
+	/// Why Rattle could not read or answer the message that holds `data`.
+	pub(crate) fn fault(fault: api::Fault, data: &[u8]) -> Self {
+		use api::MessageError;
+		match fault {
+			api::Fault::Amf0(error) => MessageDeserializationError::from(Values::error(data, error)).into(),
+			api::Fault::Message(MessageError::OutOfMemory) => Self::OutOfMemory,
+			api::Fault::Message(MessageError::Invalid) => MessageDeserializationError::InvalidMessageFormat.into(),
+			api::Fault::Message(MessageError::Truncated) => {
+				MessageDeserializationError::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).into()
+			}
+			api::Fault::Encode(error) => Self::Amf0(Amf0SerializationError::encode(error)),
+			api::Fault::MessageTooLong(size) => Self::MessageTooLong { size },
+			api::Fault::RepeatedConnect => Self::RepeatedConnect,
+			api::Fault::NoStreamId => Self::NoStreamId,
+			api::Fault::NoStatusCode => Self::NoStatusCode,
 		}
 	}
 }

@@ -16,9 +16,11 @@ pub struct Headers {
     continuation: [u8; 5],
     continuation_len: usize,
     size: usize,
+    /// Of the whole message with all of its headers.
+    wire_len: usize,
     ghost first_fits: { first_len ≤ 16 },
     ghost continuation_fits: { continuation_len ≤ 5 },
-    ghost chunk: { 1 ≤ size },
+    ghost chunk: { (1 ≤ size) × (size < 2 ^ 31) },
 }
 
 impl Headers {
@@ -36,6 +38,60 @@ impl Headers {
     {
         self.size
     }
+
+    /// The bytes that the message takes with all of its headers.
+    #[inline]
+    pub fn wire_len(&self) -> usize {
+        self.wire_len
+    }
+
+    /// Where to go on after `offset` bytes of the message, such as after a short write, without a walk over the chunks before.
+    #[inline]
+    pub fn locate(&self, offset: usize) -> Place {
+        if offset < self.first_len {
+            return Place { data: 0, skip: offset, header: true };
+        }
+        let offset = offset - self.first_len;
+        // Most messages fit one chunk, which needs no division.
+        if offset < self.size {
+            return Place { data: 0, skip: offset, header: false };
+        }
+        let stride = self.size + self.continuation_len;
+        let within = offset % stride;
+        let data = offset - within - offset / stride * self.continuation_len;
+        if within < self.size {
+            return Place { data, skip: within, header: false };
+        }
+        Place { data: data.saturating_add(self.size), skip: within - self.size, header: true }
+    }
+
+    /// The slice of a header or of a chunk of `data` at this place, which then moves past it. Slices that are not empty come
+    /// until [`Headers::wire_len`].
+    #[inline]
+    pub fn next<'a>(&'a self, data: &'a [u8], place: &mut Place) -> &'a [u8] {
+        let skip = place.skip;
+        place.skip = 0;
+        if place.header {
+            place.header = false;
+            if place.data == 0 { return &self.first[skip.min(self.first_len)..self.first_len]; }
+            return &self.continuation[skip.min(self.continuation_len)..self.continuation_len];
+        }
+        place.header = true;
+        let start = place.data.saturating_add(skip);
+        let end = data.len().min(place.data.saturating_add(self.size));
+        place.data = end;
+        &data[start.min(end)..end]
+    }
+}
+
+/// A position in a message with its headers.
+#[derive(Clone, Copy, Drop)]
+pub struct Place {
+    /// How much of the data is in chunks before this. Only the first header has none before it.
+    pub data: usize,
+    /// How much of the header or chunk here is already sent.
+    pub skip: usize,
+    pub header: bool,
 }
 
 #[derive(Drop)]
@@ -51,6 +107,14 @@ impl Encoder {
         Encoder { max_chunk: 128, previous: [None; 5] }
     }
 
+    /// How many bytes a message of this length can take at most with its headers. `None` if it is too long.
+    pub fn room(&self, length: usize) -> Option<usize> {
+        if length > MAX_MESSAGE {
+            return None;
+        }
+        Some(16 + length + length / self.max_chunk * 5)
+    }
+
     /// Gives the headers of the message that tells the peer of a new size, which has to be sent, and then uses it. Its
     /// data is the size in 4 bytes with the most significant first. `None` if no chunk can have this size.
     pub fn set_max_chunk(&mut self, size: u32, timestamp: u32) -> Option<Headers> {
@@ -64,6 +128,7 @@ impl Encoder {
 
     /// Gives the headers of a message of `length` bytes, which has to be sent. `uncompressed` writes all of the first
     /// header, which some peers need. `None` if it is longer than [`MAX_MESSAGE`], and then nothing changes.
+    #[inline]
     pub fn encode(&mut self, timestamp: u32, kind: u8, stream: u32, length: usize, uncompressed: bool) -> Option<Headers> {
         if length > MAX_MESSAGE {
             return None;
@@ -80,7 +145,7 @@ impl Encoder {
     /// Compress against the previous message on this chunk stream.
     fn compress(&self, slot: usize, full: Header) -> (u8, Header)
         requires { slot < 5 }
-        ensures { result.0 ≤ 3 }
+        ensures { (result.0 ≤ 3) × (result.1.length ≡ full.length) }
     {
         let Some((format, previous)) = self.previous[slot] else { return (FULL, full) };
         if full.stream != previous.stream || full.timestamp < previous.timestamp {
@@ -103,9 +168,10 @@ impl Encoder {
     }
 }
 
+#[inline]
 fn write(format: u8, csid: u8, header: Header, size: usize) -> Headers
     requires { (format ≤ 3) × (csid < 64) }
-    requires { 1 ≤ size }
+    requires { (1 ≤ size) × (size < 2 ^ 31) × (header.length < 2 ^ 24) }
 {
     let [_, f2, f1, f0] = header.field.min(MARKER).to_be_bytes();
     let [_, l2, l1, l0] = header.length.to_be_bytes();
@@ -129,7 +195,9 @@ fn write(format: u8, csid: u8, header: Header, size: usize) -> Headers
         first_len += 4;
         continuation_len = 5;
     }
-    Headers { first, first_len, continuation, continuation_len, size }
+    let length = header.length as usize;
+    let wire_len = first_len + length + length.saturating_sub(1) / size * continuation_len;
+    Headers { first, first_len, continuation, continuation_len, size, wire_len }
 }
 
 /// Kinds of messages that alternate have chunk streams of their own, so that their headers stay short.

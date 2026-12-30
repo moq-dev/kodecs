@@ -44,6 +44,5 @@ Shared rules for every child quest:
 
 - [kodecs-mpegts](/quest/m2/shrink-rust-shells/kodecs-mpegts.md)
 - [kodecs-srt](/quest/m2/shrink-rust-shells/kodecs-srt.md)
-- [kodecs-rtmp](/quest/m2/shrink-rust-shells/kodecs-rtmp.md)
 - [klaw-models](/quest/m2/shrink-rust-shells/klaw-models.md)
 - [srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md)

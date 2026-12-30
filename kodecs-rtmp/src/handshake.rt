@@ -18,6 +18,37 @@ pub enum HandshakeError {
     OutOfMemory,
 }
 
+/// Padding, which the protocol never checks. It is no cipher: it only has to differ between connections.
+#[derive(Drop)]
+struct Random { lanes: [u64; 4] }
+
+impl Random {
+    fn new(seed: [u8; 32]) -> Random {
+        let mut lanes = [0; 4];
+        for i in 0..4 {
+            let at = i * 8;
+            let lane = u64::from_le_bytes([
+                seed[at], seed[at + 1], seed[at + 2], seed[at + 3],
+                seed[at + 4], seed[at + 5], seed[at + 6], seed[at + 7],
+            ]);
+            lanes[i] = lane ^ 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(i as u64 + 1);
+        }
+        Random { lanes }
+    }
+
+    // Mix the next lane before the xorshift. The lanes rotate, so each output depends on all of them in the end, and a
+    // zero lane can't stay zero while another one is live.
+    fn next(&mut self) -> [u8; 8] {
+        let [a, b, c, d] = self.lanes;
+        let mut x = a ^ b.rotate_left(17);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.lanes = [b, c, d, a ^ x];
+        x.to_le_bytes()
+    }
+}
+
 #[derive(Clone, Copy, Drop)]
 enum Stage {
     Start,
@@ -45,6 +76,19 @@ impl Handshake {
         let mut own = [0; RANDOM];
         own.copy_from_slice(random);
         Some(Handshake { stage: Stage::Start, input: Vec::new(), random: own })
+    }
+
+    /// Creates a handshake whose random bytes derive from `seed`.
+    pub fn seeded(seed: [u8; 32]) -> Handshake {
+        let mut source = Random::new(seed);
+        let mut random = [0; RANDOM];
+        for i in 0..RANDOM / 8 {
+            let word = source.next();
+            for j in 0..8 {
+                random[i * 8 + j] = word[j];
+            }
+        }
+        Handshake { stage: Stage::Start, input: Vec::new(), random }
     }
 
     /// Appends our version and packet 1 once. A client calls this first.

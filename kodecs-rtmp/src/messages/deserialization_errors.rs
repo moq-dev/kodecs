@@ -9,6 +9,7 @@ use std::io;
 #[derive(Debug, Error)]
 pub(crate) enum MessageDeserializationError {
 	/// A bounded message buffer could not grow without aborting.
+	#[cfg(any(test, feature = "fuzz"))]
 	#[error("RTMP message input ran out of memory")]
 	OutOfMemory,
 

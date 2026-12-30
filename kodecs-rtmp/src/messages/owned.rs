@@ -1,19 +1,14 @@
-/*!
-This module contains all the RTMP message types as well as functionality for serializing
-and deserializing these messages into payloads.
+//! Messages that own their fields, for tests to write as a peer and to read what we sent. A
+//! connection never makes one: Rattle writes each reply, which these check a second way.
 
-`MessagePayload`s have auxiliary data about an RTMP message, such as what message stream it is
-meant for, the timestamp for the message and what type of message it is.
-*/
-
-mod deserialization_errors;
-mod message_payload;
-mod serialization_errors;
+mod errors;
+mod payload;
 mod types;
 
-pub(crate) use self::deserialization_errors::MessageDeserializationError;
-pub(crate) use self::message_payload::{Command, MessagePayload};
-pub(crate) use self::serialization_errors::MessageSerializationError;
+pub(crate) use self::errors::MessageSerializationError;
+#[cfg(test)]
+pub(crate) use self::payload::Command;
+use super::MessagePayload;
 use crate::amf0::Amf0Value;
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
@@ -151,6 +146,7 @@ pub(crate) enum RtmpMessage {
 
 impl RtmpMessage {
 	/// An AMF0 command.
+	#[cfg(test)]
 	pub(crate) fn command(
 		name: &str,
 		transaction_id: f64,

@@ -1,19 +1,13 @@
 use super::{Command, Config, Connected, Message, Refusal, Status};
-use crate::amf0::Amf0Value;
-use crate::api::{self, ClientAction, ClientSession};
-use crate::io::Media;
-use crate::messages::{MessagePayload, RtmpMessage, UserControlEvent};
+use crate::amf0::{Amf0SerializationError, Amf0Value, serialize_value};
+use crate::api::{self, ClientEvent, ClientSession};
+use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
 use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
 
-/// The chunk size and window a client announces, which no server has needed changed.
-const CHUNK_SIZE: u32 = 4096;
-const WINDOW_ACK_SIZE: u32 = 2_500_000;
-/// How much media a server may send ahead of a player, in milliseconds.
-const BUFFER_LENGTH: u32 = 2000;
 const FLASH_VERSION: &str = "WIN 23,0,0,207";
 
 /// The client's side of the protocol until the server answers its request.
@@ -74,42 +68,16 @@ impl Opening {
 		}
 		let timestamp = RtmpTimestamp::from_elapsed(now);
 		if self.core.greet() {
-			let properties = Amf0Value::Object(mem::take(&mut self.properties));
-			self.send(Command::Connect, properties, vec![], timestamp, 0)?;
+			let mut connect = Vec::new();
+			api::begin_connect(&mut connect).map_err(Amf0SerializationError::encode)?;
+			serialize_value(&Amf0Value::Object(mem::take(&mut self.properties)), &mut connect)?;
+			self.io
+				.respond(|link, _| link.send(api::Reply::Command(&connect), timestamp.value, 0, false))?;
 		}
 		while let Some(payload) = self.io.next(now)? {
-			match input(&mut self.core, &mut self.io, payload, timestamp)? {
+			match input(&mut self.core, &mut self.io, &self.stream_key, payload, timestamp)? {
 				Input::Ignore => {}
-				Input::Create(connected) => {
-					self.connected = connected;
-					let connection = &mut self.io.connection;
-					if connection.announced_window().is_none() {
-						let window = connection.window_acknowledgement(WINDOW_ACK_SIZE, timestamp, false)?;
-						self.io.queue_reply(window)?;
-					}
-					let size = self
-						.io
-						.connection
-						.serializer
-						.set_max_chunk_size(CHUNK_SIZE, RtmpTimestamp::new(0))?;
-					self.io.queue_reply(size)?;
-					self.send(Command::CreateStream, Amf0Value::Null, vec![], timestamp, 0)?;
-				}
-				Input::Request(stream_id, play) => {
-					let mut args = vec![Amf0Value::Utf8String(mem::take(&mut self.stream_key))];
-					let command = if play {
-						let buffer = RtmpMessage::UserControl(UserControlEvent::SetBufferLength {
-							stream_id,
-							buffer_length: BUFFER_LENGTH,
-						});
-						self.io.reply(buffer, timestamp, 0)?;
-						Command::Play
-					} else {
-						args.push(Amf0Value::Utf8String("live".to_owned()));
-						Command::Publish
-					};
-					self.send(command, Amf0Value::Null, args, timestamp, stream_id)?;
-				}
+				Input::Connected(connected) => self.connected = connected,
 				Input::Refused(refusal) => return Ok(Some(Outcome::Refused(refusal))),
 				input_event @ (Input::Accepted | Input::Message(_)) => {
 					let early = if let Input::Message(message) = input_event {
@@ -126,28 +94,6 @@ impl Opening {
 			}
 		}
 		Ok(None)
-	}
-
-	fn send(
-		&mut self,
-		command: Command,
-		object: Amf0Value,
-		arguments: Vec<Amf0Value>,
-		timestamp: RtmpTimestamp,
-		stream_id: u32,
-	) -> Result<(), Error> {
-		let message = RtmpMessage::command(&command.to_string(), transaction(command), object, arguments);
-		self.io.reply(message, timestamp, stream_id)
-	}
-}
-
-/// The transaction ID a command carries, and its answer echoes. RTMP gives `publish` and `play`
-/// none of their own.
-fn transaction(command: Command) -> f64 {
-	match command {
-		Command::Connect => 1.0,
-		Command::CreateStream => 2.0,
-		Command::Publish | Command::Play => 0.0,
 	}
 }
 
@@ -174,17 +120,12 @@ impl Stream {
 	}
 
 	pub(super) fn poll(&mut self, now: Duration) -> Result<Option<Message>, Error> {
-		if self.core.completed() {
-			return Ok(None);
-		}
 		let result = match self.early.take() {
 			Some(message) => Ok(Some(message)),
+			None if self.core.completed() => return Ok(None),
 			None => self.advance(now),
 		};
-		if matches!(result, Ok(Some(Message::End))) {
-			self.core.finish();
-			self.io.end();
-		} else if result.is_err() {
+		if matches!(result, Ok(Some(Message::End)) | Err(_)) {
 			self.io.end();
 		}
 		result
@@ -193,7 +134,7 @@ impl Stream {
 	fn advance(&mut self, now: Duration) -> Result<Option<Message>, Error> {
 		let timestamp = RtmpTimestamp::from_elapsed(now);
 		while let Some(payload) = self.io.next(now)? {
-			match input(&mut self.core, &mut self.io, payload, timestamp)? {
+			match input(&mut self.core, &mut self.io, "", payload, timestamp)? {
 				Input::Message(message) => return Ok(Some(message)),
 				Input::Ignore => {}
 				_ => unreachable!("established streams cannot reopen"),
@@ -205,8 +146,7 @@ impl Stream {
 
 enum Input {
 	Ignore,
-	Create(Connected),
-	Request(u32, bool),
+	Connected(Connected),
 	Refused(Refusal),
 	Accepted,
 	Message(Message),
@@ -218,70 +158,51 @@ impl From<Status> for Error {
 	}
 }
 
-fn input(core: &mut ClientSession, io: &mut Io, payload: MessagePayload, now: RtmpTimestamp) -> Result<Input, Error> {
-	let timestamp = payload.timestamp;
-	let stream = payload.message_stream_id;
-	if payload.type_id == 15 {
-		return Ok(Input::Ignore);
-	}
-	if payload.type_id == 18 {
-		if !core.media(stream) {
-			return Ok(Input::Ignore);
-		}
-		return Ok(Input::Message(if api::playback_end(&payload.data) {
-			Message::End
-		} else {
-			Message::Data {
-				data: payload.data,
-				timestamp,
-			}
-		}));
-	}
-	if let Some(cmd) = payload.command()? {
-		let action = core
-			.handle(stream, cmd.name, cmd.transaction_id.to_bits(), cmd.arguments.wire())
-			.expect("validated command arguments");
-		return Ok(match action {
-			ClientAction::Ignore => Input::Ignore,
-			ClientAction::Create => Input::Create(Connected::parse(cmd.object).map_err(|error| match error {
-				crate::api::Amf0Error::OutOfMemory => Error::OutOfMemory,
-				_ => unreachable!("validated AMF0 capability value"),
-			})?),
-			ClientAction::NoStreamId => return Err(Error::NoStreamId),
-			ClientAction::NoStatusCode => return Err(Error::NoStatusCode),
-			ClientAction::Request(id, play) => Input::Request(id, play),
-			ClientAction::Accepted => Input::Accepted,
-			ClientAction::Refused(call, code, description) => Input::Refused(Refusal {
-				command: match call {
-					api::Call::Connect => Command::Connect,
-					api::Call::Create => Command::CreateStream,
-					api::Call::Publish => Command::Publish,
-					api::Call::Play => Command::Play,
-				},
-				code: code.to_owned(),
-				description: description.to_owned(),
-			}),
-			ClientAction::Failed(code, description) => {
-				return Err(Error::Status {
-					code: code.to_owned(),
-					description: description.to_owned(),
-				});
-			}
-			ClientAction::Status(code, description) => Input::Message(Message::Status(Status {
-				code: code.to_owned(),
-				description: description.to_owned(),
-			})),
-			ClientAction::End => Input::Message(Message::End),
-		});
-	}
-	let Some(media) = io.media(&payload, now)? else {
-		return Ok(Input::Ignore);
+fn input(
+	core: &mut ClientSession,
+	io: &mut Io,
+	stream_key: &str,
+	payload: MessagePayload,
+	now: RtmpTimestamp,
+) -> Result<Input, Error> {
+	let MessagePayload {
+		timestamp,
+		type_id,
+		message_stream_id,
+		data,
+	} = payload;
+	let event = io.answer(&data, |link, decoder| {
+		core.receive(link, decoder, stream_key, type_id, message_stream_id, &data, now.value)
+	})?;
+	let status = |code: &str, description: &str| Status {
+		code: code.to_owned(),
+		description: description.to_owned(),
 	};
-	if !core.media(stream) {
-		return Ok(Input::Ignore);
-	}
-	Ok(Input::Message(match media {
-		Media::Audio(data) => Message::Audio { data, timestamp },
-		Media::Video(data) => Message::Video { data, timestamp },
-	}))
+	Ok(match event {
+		ClientEvent::Nothing => Input::Ignore,
+		ClientEvent::Dropped(index, length) => {
+			io.dropped(index, length);
+			Input::Ignore
+		}
+		ClientEvent::Connected(object) => {
+			Input::Connected(Connected::parse(object).map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?)
+		}
+		ClientEvent::Accepted => Input::Accepted,
+		ClientEvent::Refused(call, code, description) => Input::Refused(Refusal {
+			command: match call {
+				api::Call::Connect => Command::Connect,
+				api::Call::Create => Command::CreateStream,
+				api::Call::Publish => Command::Publish,
+				api::Call::Play => Command::Play,
+			},
+			code: code.to_owned(),
+			description: description.to_owned(),
+		}),
+		ClientEvent::Failed(code, description) => return Err(status(code, description).into()),
+		ClientEvent::Status(code, description) => Input::Message(Message::Status(status(code, description))),
+		ClientEvent::Audio => Input::Message(Message::Audio { data, timestamp }),
+		ClientEvent::Video => Input::Message(Message::Video { data, timestamp }),
+		ClientEvent::Data => Input::Message(Message::Data { data, timestamp }),
+		ClientEvent::End => Input::Message(Message::End),
+	})
 }

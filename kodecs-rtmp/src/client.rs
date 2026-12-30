@@ -101,7 +101,8 @@ pub use self::connected::Connected;
 
 use self::session::{Accepted, Opening, Outcome, Stream};
 use crate::amf0::Amf0Value;
-use crate::messages::{MessagePayload, RtmpMessage};
+use crate::api;
+use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
 use bytes::Bytes;
@@ -345,8 +346,8 @@ impl Publisher {
 	/// reply limit.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
 		let id = self.stream.core.stream();
-		let delete = RtmpMessage::command("deleteStream", 0.0, Amf0Value::Null, vec![Amf0Value::Number(id.into())]);
-		self.stream.io.reply(delete, RtmpTimestamp::from_elapsed(now), id)?;
+		let now = RtmpTimestamp::from_elapsed(now).value;
+		self.stream.io.respond(|link, _| api::close(link, id, now))?;
 		self.stream.io.end();
 		Ok(self.stream.io)
 	}

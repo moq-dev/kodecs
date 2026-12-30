@@ -3,6 +3,7 @@
 use crate::amf0::{self, Amf0Error, EncodeError, Properties, Value, Values, MAX_DEPTH};
 use crate::chunk::{ChunkError, Decoder};
 use crate::handshake::{Handshake, HandshakeError, RANDOM};
+use crate::link::frame;
 use crate::serializer::{Encoder, Headers};
 use core::mem;
 
@@ -301,7 +302,7 @@ fn follow(decoder: &mut Decoder, kind: u8, data: &[u8], out: &mut Vec<u8>) -> Op
         if kind == 1 {
             let _ = out.try_push(if decoder.set_max_chunk(number as usize) { 1 } else { 0 });
         } else if kind == 2 {
-            return decoder.abort(number);
+            return Some(decoder.abort(number)?.0);
         }
     }
     None
@@ -366,17 +367,7 @@ pub fn serializer(bytes: &[u8]) -> Trace {
 /// Appends a message's chunks, and gives 1 if there are any.
 fn put_message(headers: Option<Headers>, data: &[u8], wire: &mut Vec<u8>) -> u8 {
     let Some(headers) = headers else { return 0 };
-    let _ = wire.try_extend_from_slice(headers.first());
-    let mut rest = data;
-    'chunks: loop {
-        let (chunk, after) = rest.split_at(rest.len().min(headers.size()));
-        let _ = wire.try_extend_from_slice(chunk);
-        rest = after;
-        if rest.is_empty() {
-            break;
-        }
-    let _ = wire.try_extend_from_slice(headers.continuation());
-    }
+    if frame(&headers, data, wire).is_err() { return 0; }
     1
 }
 

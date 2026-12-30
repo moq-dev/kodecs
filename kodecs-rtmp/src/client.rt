@@ -1,7 +1,20 @@
 //! The client has one outstanding transaction, then one active stream.
-use crate::amf0::{Amf0Error, Value, Values, Properties};
-use crate::capabilities::exact_u32;
+use crate::amf0::{Amf0Error, EncodeError, Value, Values, Properties};
+use crate::capabilities::{exact_u32, number};
+use crate::chunk::Decoder;
+use crate::link::{begin_command, Link, Reply};
+use crate::messages::{AUDIO, VIDEO, route, Control, Fault, Route};
 use core::slice::words::find_byte;
+
+// What a client announces, which no server has needed changed.
+const CHUNK_SIZE: u32 = 4096;
+const WINDOW: u32 = 2_500_000;
+/// How much media a server may send ahead of a player, in milliseconds.
+const BUFFER: u32 = 2000;
+
+// The transactions of the two commands that have a result. RTMP gives `publish` and `play` none.
+const CONNECT: u32 = 1;
+const CREATE: u32 = 2;
 
 #[derive(Clone, Copy, Drop)]
 enum Phase { Handshake, Connecting, Creating, Requesting, Active, Complete }
@@ -17,10 +30,29 @@ pub struct ClientSession {
 }
 
 #[derive(Clone, Copy, Drop)]
-pub enum ClientAction<'a> {
+enum ClientAction<'a> {
     Ignore, Create, NoStreamId, Request(u32, bool), Accepted,
     Refused(Call, &'a str, &'a str), Failed(&'a str, &'a str),
     NoStatusCode, Status(&'a str, &'a str), End,
+}
+
+/// What a message is for the application.
+#[derive(Clone, Copy, Drop)]
+pub enum ClientEvent<'a> {
+    Nothing,
+    /// The peer aborted the message at this [`crate::chunk::Run::index`], whose header promised this length.
+    Dropped(usize, usize),
+    Audio,
+    Video,
+    Data,
+    End,
+    /// What the server said about itself.
+    Connected(Value<'a>),
+    Accepted,
+    Refused(Call, &'a str, &'a str),
+    /// The server ended what it had accepted.
+    Failed(&'a str, &'a str),
+    Status(&'a str, &'a str),
 }
 
 fn contains(code: &[u8], word: &[u8]) -> bool {
@@ -86,18 +118,60 @@ impl ClientSession {
     }
 
     // Media may be the first evidence that play was accepted.
-    pub fn media(&mut self, stream: u32) -> bool {
+    fn media(&mut self, stream: u32) -> bool {
         if !self.play || stream != self.stream { return false; }
         if let Phase::Requesting = self.phase { self.phase = Phase::Active; }
         matches!(self.phase, Phase::Active)
     }
 
-    pub fn finish(&mut self) { self.phase = Phase::Complete; }
+    /// Does what a message asks, and appends the answer or the next command. `key` names the stream to ask for.
+    pub fn receive<'a>(&mut self, link: &mut Link, decoder: &mut Decoder, key: &str, kind: u8, stream: u32, data: &'a [u8],
+        now: u32) -> Result<ClientEvent<'a>, Fault>
+    {
+        match kind {
+            AUDIO if self.media(stream) => return Ok(ClientEvent::Audio),
+            VIDEO if self.media(stream) => return Ok(ClientEvent::Video),
+            _ => {}
+        }
+        Ok(match route(kind, data)? {
+            Route::Data if self.media(stream) => if playback_end(data) { self.end() } else { ClientEvent::Data },
+            Route::Control(control) => match link.control(decoder, control, now)? {
+                Some((index, length)) => ClientEvent::Dropped(index, length),
+                None => ClientEvent::Nothing,
+            },
+            Route::Command(name, id, object, args) => {
+                match self.handle(stream, name, id, args).map_err(|error| Fault::Amf0(error))? {
+                    ClientAction::Ignore => ClientEvent::Nothing,
+                    ClientAction::Create => {
+                        create(link, now)?;
+                        ClientEvent::Connected(object)
+                    }
+                    ClientAction::NoStreamId => return Err(Fault::NoStreamId),
+                    ClientAction::NoStatusCode => return Err(Fault::NoStatusCode),
+                    ClientAction::Request(stream, play) => {
+                        request(link, stream, play, key, now)?;
+                        ClientEvent::Nothing
+                    }
+                    ClientAction::Accepted => ClientEvent::Accepted,
+                    ClientAction::Refused(call, code, description) => ClientEvent::Refused(call, code, description),
+                    ClientAction::Failed(code, description) => ClientEvent::Failed(code, description),
+                    ClientAction::Status(code, description) => ClientEvent::Status(code, description),
+                    ClientAction::End => self.end(),
+                }
+            }
+            _ => ClientEvent::Nothing,
+        })
+    }
 
-    pub fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
+    fn end<'a>(&mut self) -> ClientEvent<'a> {
+        self.phase = Phase::Complete;
+        ClientEvent::End
+    }
+
+    fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
         -> Result<ClientAction<'a>, Amf0Error>
     {
-        let expected: u32 = match self.awaiting() { Call::Connect => 1, Call::Create => 2, _ => 0 };
+        let expected: u32 = match self.awaiting() { Call::Connect => CONNECT, Call::Create => CREATE, _ => 0 };
         let key = name.as_bytes();
         if key == "_result".as_bytes() {
             if exact_u32(id) != Some(expected) { return Ok(ClientAction::Ignore); }
@@ -143,4 +217,30 @@ impl ClientSession {
         } else if let Phase::Active = self.phase { return Ok(ClientAction::Status(code, description)); }
         Ok(ClientAction::Ignore)
     }
+}
+
+fn create(link: &mut Link, now: u32) -> Result<(), Fault> {
+    if link.announced().is_none() {
+        link.send(Reply::Control(Control::Window(WINDOW)), now, 0, false)?;
+    }
+    link.send(Reply::Control(Control::Chunk(CHUNK_SIZE)), 0, 0, true)?;
+    link.send(Reply::Create(CREATE), now, 0, false)
+}
+
+fn request(link: &mut Link, stream: u32, play: bool, key: &str, now: u32) -> Result<(), Fault> {
+    if play {
+        link.send(Reply::Control(Control::Buffer(stream, BUFFER)), now, 0, false)?;
+        return link.send(Reply::Play(key), now, stream, false);
+    }
+    link.send(Reply::Publish(key), now, stream, false)
+}
+
+/// The start of `connect`, which its object ends.
+pub fn begin_connect(out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    begin_command("connect", number(CONNECT), out)
+}
+
+/// Appends that the publish is over.
+pub fn close(link: &mut Link, stream: u32, now: u32) -> Result<(), Fault> {
+    link.send(Reply::Delete(stream), now, stream, false)
 }

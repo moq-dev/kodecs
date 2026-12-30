@@ -22,6 +22,14 @@ pub fn exact_u32(bits: u64) -> Option<u32> {
     if exact { Some(value) } else { None }
 }
 
+// The bits of the binary64 number of this value, which is always exact.
+pub fn number(value: u32) -> u64 {
+    if value == 0 { return 0; }
+    let exponent = 31 - value.leading_zeros().min(31);
+    let mantissa = (value as u64) << (52 - exponent);
+    (1023 + exponent as u64) << 52 | mantissa & 0x000f_ffff_ffff_ffff
+}
+
 // Play times accept fractions, truncate to seconds and saturate, including
 // positive infinity. Negative times (except -0) and NaNs are absent.
 pub fn seconds(bits: u64) -> Option<u32> {
@@ -37,22 +45,59 @@ pub fn mask(value: Option<Value<'_>>) -> u32 {
     }
 }
 
-fn add(name: &[u8], out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
-    if name.len() == 4 { out.try_extend_from_slice(name).map_err(|_| Amf0Error::OutOfMemory)?; }
-    Ok(name == "*".as_bytes())
+/// The codecs that a peer named, in order and without duplicates.
+#[derive(Drop)]
+pub struct Codecs {
+    /// Whether the peer named the wildcard.
+    pub any: bool,
+    pub list: Vec<[u8; 4]>,
+}
+
+fn insert(code: [u8; 4], list: &mut Vec<[u8; 4]>) -> Result<(), Amf0Error> {
+    let mut carry = code;
+    let mut i = 0;
+    'codes: while i < list.len() {
+        let here = list[i];
+        let (a, b) = (u32::from_be_bytes(carry), u32::from_be_bytes(here));
+        if a == b { return Ok(()); }
+        if a < b {
+            list[i] = carry;
+            carry = here;
+        }
+        i += 1;
+    }
+    list.try_push(carry).map_err(|_| Amf0Error::OutOfMemory)
+}
+
+fn add(name: &[u8], out: &mut Codecs) -> Result<(), Amf0Error> {
+    match name {
+        &[a, b, c, d] => insert([a, b, c, d], &mut out.list),
+        &[42] => {
+            out.any = true;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn merge(target: &mut Codecs, source: Codecs) -> Result<(), Amf0Error> {
+    target.any |= source.any;
+    for i in 0..source.list.len() {
+        insert(source.list[i], &mut target.list)?;
+    }
+    Ok(())
 }
 
 // Object lists are ECMA arrays keyed by index. Maps are keyed by codec.
 // Save borrowed entries once so checking duplicate keys never reparses a
 // possibly very large nested value.
-fn object(mut rest: Properties<'_>, accepted: Option<u32>, out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
+fn object(mut rest: Properties<'_>, accepted: Option<u32>, out: &mut Codecs) -> Result<(), Amf0Error> {
     let mut entries = Vec::new();
     entries.try_reserve(MAX_ENTRIES).map_err(|_| Amf0Error::OutOfMemory)?;
     'properties: while let Some(prop) = rest.next()? {
-        if entries.len() >= MAX_ENTRIES { return Ok(false); }
+        if entries.len() >= MAX_ENTRIES { return Ok(()); }
         entries.try_push(prop).map_err(|_| Amf0Error::OutOfMemory)?;
     }
-    let mut any = false;
     let mut i = 0;
     'keys: while i < entries.len() {
         let prop = entries[i];
@@ -65,15 +110,15 @@ fn object(mut rest: Properties<'_>, accepted: Option<u32>, out: &mut Vec<u8>) ->
         if j == entries.len() {
             match accepted {
                 Some(bits) => {
-                    if mask(Some(prop.value())) & bits != 0 { any |= add(prop.name().as_bytes(), out)?; }
+                    if mask(Some(prop.value())) & bits != 0 { add(prop.name().as_bytes(), out)?; }
                 }
                 None => {
-                    if let Value::Utf8String(name) = prop.value() { any |= add(name.as_bytes(), out)?; }
+                    if let Value::Utf8String(name) = prop.value() { add(name.as_bytes(), out)?; }
                 }
             }
         }
     }
-    Ok(any)
+    Ok(())
 }
 
 // Comma, semicolon and Unicode White_Space, in UTF-8.
@@ -89,44 +134,46 @@ fn separator(rest: &[u8]) -> usize
     }
 }
 
-fn text(bytes: &[u8], out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
+fn text(bytes: &[u8]) -> Result<Codecs, Amf0Error> {
+    let mut out = Codecs { any: false, list: Vec::new() };
     let mut count: usize = 0;
-    let mut any = false;
     let mut i = 0;
     let mut start = 0;
-    let before = out.len();
     'parts: while i < bytes.len() {
         let skip = separator(&bytes[i..]);
         if skip == 0 {
             i += 1;
         } else {
             if start < i {
-                if count >= MAX_ENTRIES { out.truncate(before); return Ok(false); }
+                if count >= MAX_ENTRIES { return Ok(Codecs { any: false, list: Vec::new() }); }
                 count += 1;
-                any |= add(&bytes[start..i], out)?;
+                add(&bytes[start..i], &mut out)?;
             }
             i += skip;
             start = i;
         }
     }
     if start < bytes.len() {
-        if count >= MAX_ENTRIES { out.truncate(before); return Ok(false); }
-        any |= add(&bytes[start..], out)?;
+        if count >= MAX_ENTRIES { return Ok(Codecs { any: false, list: Vec::new() }); }
+        add(&bytes[start..], &mut out)?;
     }
-    Ok(any)
+    Ok(out)
 }
 
-pub fn fourcc(value: Value<'_>, accepted: Option<u32>, out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
-    match value {
-        Value::Object(props) => object(props, accepted, out),
-        Value::Utf8String(name) if accepted.is_none() => text(name.as_bytes(), out),
-        Value::StrictArray(mut items) if accepted.is_none() && items.len() <= MAX_ENTRIES => {
-            let mut any = false;
-            'items: while let Some(item) = items.next()? {
-                if let Value::Utf8String(name) = item { any |= add(name.as_bytes(), out)?; }
-            }
-            Ok(any)
-        }
-        _ => Ok(false),
+/// The codecs of a list, or with `accepted` those of a map that have one of these bits.
+pub fn fourcc(value: Value<'_>, accepted: Option<u32>) -> Result<Codecs, Amf0Error> {
+    if let Value::Utf8String(names) = value {
+        if accepted.is_none() { return text(names.as_bytes()); }
     }
+    let mut out = Codecs { any: false, list: Vec::new() };
+    match value {
+        Value::Object(props) => object(props, accepted, &mut out)?,
+        Value::StrictArray(mut items) if accepted.is_none() && items.len() <= MAX_ENTRIES => {
+            'items: while let Some(item) = items.next()? {
+                if let Value::Utf8String(name) = item { add(name.as_bytes(), &mut out)?; }
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
 }

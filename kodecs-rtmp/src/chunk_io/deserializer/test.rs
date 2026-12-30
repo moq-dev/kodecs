@@ -672,7 +672,7 @@ fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
 	assert!(decoder.get_next_message(&small).unwrap().is_some());
 	assert_eq!(decoder.get_next_message(&small[..13]).unwrap(), None);
 	decoder.assert_bounded();
-	assert_eq!(decoder.slabs.extra, 1);
+	assert_eq!(decoder.slabs.pool.extra(), 1);
 
 	// Three maximal declarations and one a byte shorter, plus the
 	// three-byte assembly, leave exactly two bytes in the declared budget.

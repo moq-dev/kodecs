@@ -1,33 +1,9 @@
+use super::{MessageSerializationError, RtmpMessage};
 use crate::amf0::{Value, Values};
 use crate::api;
-use crate::messages::RtmpMessage;
-use crate::messages::{MessageDeserializationError, MessageSerializationError};
+use crate::messages::{MessageDeserializationError, MessagePayload};
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
-use std::fmt;
-
-/// Represents a raw RTMP message
-#[derive(PartialEq)]
-pub(crate) struct MessagePayload {
-	/// The message timestamp.
-	pub(crate) timestamp: RtmpTimestamp,
-	/// The RTMP message type ID, such as 8 for audio or 20 for an AMF0 command.
-	pub(crate) type_id: u8,
-	/// The message stream ID: 0 for connection control, or a stream `createStream` returned.
-	pub(crate) message_stream_id: u32,
-	/// The message body.
-	pub(crate) data: Bytes,
-}
-
-impl fmt::Debug for MessagePayload {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		write!(
-			f,
-			"MessagePayload {{ timestamp: {:?}, type_id: {:?}, message_stream_id: {:?}, data: [..] }}",
-			self.timestamp, self.type_id, self.message_stream_id
-		)
-	}
-}
 
 /// An AMF0 command, such as `connect` or `publish`, borrowed from the message that carried it.
 pub(crate) struct Command<'a> {
@@ -80,7 +56,6 @@ impl MessagePayload {
 	/// Decodes control and media messages. AMF0 messages (types 15, 17, 18, and 20) return
 	/// `InvalidMessageFormat`: read them through the borrowed views of [`MessagePayload::command`]
 	/// and [`Values::decode`], which allocate nothing per value a peer sends.
-	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn to_rtmp_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
 		Ok(match self.body()? {
 			api::Body::Audio => RtmpMessage::AudioData {
@@ -157,10 +132,7 @@ impl MessagePayload {
 			timestamp,
 		})
 	}
-}
 
-#[cfg(any(test, feature = "fuzz"))]
-impl MessagePayload {
 	/// Decodes through the borrowed views a connection uses, then owns the fields for assertions.
 	pub(crate) fn to_owned_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
 		if let Some(command) = self.command()? {
@@ -182,7 +154,7 @@ impl MessagePayload {
 
 #[cfg(test)]
 mod tests {
-	use super::{MessagePayload, RtmpMessage};
+	use super::{MessageDeserializationError, MessagePayload, RtmpMessage};
 	use crate::amf0::Amf0Value;
 	use crate::messages::PeerBandwidthLimitType;
 	use crate::time::RtmpTimestamp;
@@ -219,7 +191,7 @@ mod tests {
 			};
 			assert!(matches!(
 				payload.to_rtmp_message(),
-				Err(super::MessageDeserializationError::InvalidMessageFormat)
+				Err(MessageDeserializationError::InvalidMessageFormat)
 			));
 		}
 	}
@@ -235,7 +207,7 @@ mod tests {
 			};
 			assert!(matches!(
 				payload.command(),
-				Err(super::MessageDeserializationError::InvalidMessageFormat)
+				Err(MessageDeserializationError::InvalidMessageFormat)
 			));
 		}
 	}
@@ -254,7 +226,7 @@ mod tests {
 			payload.data.truncate(3);
 			assert!(matches!(
 				payload.to_rtmp_message(),
-				Err(super::MessageDeserializationError::Io(_))
+				Err(MessageDeserializationError::Io(_))
 			));
 		}
 	}
@@ -353,6 +325,3 @@ mod tests {
 		assert_eq!(result, message);
 	}
 }
-
-#[cfg(test)]
-mod test;

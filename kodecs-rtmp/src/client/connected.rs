@@ -1,7 +1,5 @@
-use crate::amf0::Value;
-use crate::capabilities::{
-	FOURCC_CAN_DECODE, FOURCC_CAN_FORWARD, FourCcSupport, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
-};
+use crate::FourCcSupport;
+use crate::api;
 
 /// What the server said about itself when it accepted the connection.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -19,28 +17,12 @@ pub struct Connected {
 
 impl Connected {
 	/// Reads the command object of `connect`'s result.
-	pub(crate) fn parse(object: Value<'_>) -> Result<Self, crate::api::Amf0Error> {
-		let Some(properties) = object.get_object_properties() else {
-			return Ok(Self::default());
-		};
-		let advertised = |name| {
-			properties
-				.get(name)
-				.filter(|value| !matches!(value, Value::Null | Value::Undefined))
-		};
-		let accepted = |name| {
-			advertised(name)
-				.map(|value| parse_fourcc_info_map(value, FOURCC_CAN_DECODE | FOURCC_CAN_FORWARD))
-				.transpose()
-		};
-		let video_fourccs = match accepted("videoFourCcInfoMap")? {
-			Some(value) => Some(value),
-			None => advertised("fourCcList").map(parse_fourcc_list).transpose()?,
-		};
+	pub(crate) fn parse(object: api::Value<'_>) -> Result<Self, api::Amf0Error> {
+		let info = api::connected_info(object)?;
 		Ok(Self {
-			caps_ex: parse_caps_ex(properties),
-			video_fourccs,
-			audio_fourccs: accepted("audioFourCcInfoMap")?,
+			caps_ex: info.caps,
+			video_fourccs: info.video.map(FourCcSupport::new),
+			audio_fourccs: info.audio.map(FourCcSupport::new),
 		})
 	}
 }

@@ -86,10 +86,10 @@ pub(crate) mod test;
 
 pub use self::connect::Connect;
 
-use self::session::{Event, Kind, STREAM, Session};
+use self::session::{Event, Kind, Session};
 use crate::amf0::Amf0Value;
-use crate::api::Status;
-use crate::messages::{MessagePayload, RtmpMessage, UserControlEvent};
+use crate::api;
+use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
 use bytes::Bytes;
@@ -261,11 +261,8 @@ impl Publish {
 		if self.session.closed() {
 			return Err(Error::Closed);
 		}
-		let timestamp = RtmpTimestamp::from_elapsed(now);
-		// User control messages travel on message stream 0 (RTMP 6.2).
-		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
-		self.session.io.reply(begin, timestamp, 0)?;
-		self.session.status(Status::Publish, timestamp)?;
+		let now = RtmpTimestamp::from_elapsed(now).value;
+		self.session.io.respond(|link, _| api::accept_publish(link, now))?;
 		Ok(Publisher {
 			session: self.session,
 			early: self.early,
@@ -347,29 +344,8 @@ impl Play {
 		if self.session.closed() {
 			return Err(Error::Closed);
 		}
-		let timestamp = RtmpTimestamp::from_elapsed(now);
-		// The stream begins before its first status, and user control messages travel on
-		// message stream 0 (RTMP 6.2 and 7.2.2.1).
-		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
-		self.session.io.reply(begin, timestamp, 0)?;
-		self.session.status(Status::Reset, timestamp)?;
-		self.session.status(Status::Play, timestamp)?;
-		let started = Amf0Value::Utf8String("NetStream.Data.Start".to_owned());
-		for values in [
-			vec![
-				Amf0Value::Utf8String("|RtmpSampleAccess".to_owned()),
-				Amf0Value::Boolean(false),
-				Amf0Value::Boolean(false),
-			],
-			vec![
-				Amf0Value::Utf8String("onStatus".to_owned()),
-				Amf0Value::Object(HashMap::from([("code".to_owned(), started)])),
-			],
-		] {
-			self.session
-				.io
-				.reply(RtmpMessage::Amf0Data { values }, timestamp, STREAM)?;
-		}
+		let now = RtmpTimestamp::from_elapsed(now).value;
+		self.session.io.respond(|link, _| api::accept_play(link, now))?;
 		Ok(Player { session: self.session })
 	}
 
@@ -490,7 +466,7 @@ impl Player {
 		self.session.io.send(MessagePayload {
 			timestamp,
 			type_id,
-			message_stream_id: STREAM,
+			message_stream_id: self.session.core.stream(),
 			data,
 		})
 	}
@@ -501,8 +477,8 @@ impl Player {
 	/// A client that already stopped is told nothing.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
 		if !self.session.closed() {
-			let timestamp = RtmpTimestamp::from_elapsed(now);
-			self.session.status(Status::Complete, timestamp)?;
+			let now = RtmpTimestamp::from_elapsed(now).value;
+			self.session.io.respond(|link, _| api::complete_play(link, now))?;
 			self.session.io.end();
 		}
 		Ok(self.session.io)

@@ -39,6 +39,7 @@ pub struct Run {
     start: usize,
     size: usize,
     gap: usize,
+    received: usize,
     complete: bool,
     direct: bool,
 }
@@ -79,6 +80,11 @@ impl Run {
 
     pub fn gap(&self) -> usize {
         self.gap
+    }
+
+    /// How much of the message has come, including this.
+    pub fn received(&self) -> usize {
+        self.received
     }
 
     /// Whether the message ends here.
@@ -208,12 +214,12 @@ impl Decoder {
     }
 
     /// Follows the peer's `Abort`: forgets the unfinished message of this chunk stream, and not its last header. Gives
-    /// the [`Run::index`] whose bytes the caller can drop.
-    pub fn abort(&mut self, csid: u32) -> Option<usize> {
+    /// the [`Run::index`] whose bytes the caller can drop, and the length that its header promised.
+    pub fn abort(&mut self, csid: u32) -> Option<(usize, usize)> {
         let index = self.find(csid)?;
         let assembly = self.streams[index].assembly.take()?;
         self.charged -= assembly.length as usize;
-        Some(index)
+        Some((index, assembly.length as usize))
     }
 
     fn find(&self, csid: u32) -> Option<usize>
@@ -286,7 +292,7 @@ impl Decoder {
         let unfinished = if left == 0 { None } else { Some(Assembly { length: header.length, received: length - left }) };
         self.update(index, Stream { csid, header, assembly: unfinished }, others + promise(&unfinished));
         self.start = end;
-        Ok(Some(Run { header, index, start, size, gap, complete: left == 0, direct: count == length }))
+        Ok(Some(Run { header, index, start, size, gap, received: length - left, complete: left == 0, direct: count == length }))
     }
 
     /// Remembers what the last chunk of a chunk stream left.

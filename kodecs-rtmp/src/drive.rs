@@ -19,6 +19,18 @@ pub(crate) const FRAME: Bytes = Bytes::from_static(&[0x27; 5000]);
 /// The length of a side's whole handshake: its version byte and two packets.
 pub(crate) const HANDSHAKE: usize = 1 + 2 * 1536;
 
+/// A handshake seed that repeats `seed`.
+pub(crate) fn seed(seed: u64) -> [u8; 32] {
+	std::array::from_fn(|index| seed.to_le_bytes()[index % 8])
+}
+
+/// Packets 0 and 1 of the handshake that `number` seeds.
+pub(crate) fn opening(number: u64) -> Vec<u8> {
+	let mut bytes = Vec::new();
+	crate::api::Handshake::seeded(seed(number)).start(&mut bytes).unwrap();
+	bytes
+}
+
 /// A connection as its driver and its peer saw it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Outcome<S> {

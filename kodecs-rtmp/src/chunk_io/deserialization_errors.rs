@@ -18,6 +18,7 @@ pub(crate) enum ChunkDeserializationError {
 	},
 
 	/// Chunk sizes must fit in 31 bits and be at least one byte.
+	#[cfg(any(test, feature = "fuzz"))]
 	#[error("Requested an invalid max chunk size of {chunk_size}. Expected 1 through 2147483647")]
 	InvalidMaxChunkSize {
 		/// The rejected chunk size.

@@ -1,0 +1,226 @@
+//! What a connection says besides media: our side of the chunk headers and flow control, and the bodies of all replies.
+use crate::amf0::{begin_object, encode, encode_string, end_object, EncodeError, Value};
+use crate::capabilities::number;
+use crate::chunk::Decoder;
+use crate::connection::Flow;
+use crate::messages::{control_kind, encode_control, Control, Fault, MessageError};
+use crate::serializer::{Encoder, Headers};
+use core::mem;
+
+const COMMAND: u8 = 20;
+const DATA: u8 = 18;
+
+/// The bandwidth that `onBWDone` reports, which some clients wait for before they go on.
+const BANDWIDTH: u32 = 8192;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Reply<'a> {
+    Control(Control),
+    /// A whole command that the caller wrote.
+    Command(&'a [u8]),
+    Bandwidth,
+    /// The result of `createStream` for the transaction.
+    Created(u64, u32),
+    Refused(u64, &'a str, &'a str),
+    Status(&'a str, &'a str),
+    /// What players expect before the first media.
+    Access,
+    Started,
+    Create(u32),
+    Publish(&'a str),
+    Play(&'a str),
+    Delete(u32),
+}
+
+fn put(value: Value<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    encode(value, 0, out)
+}
+
+fn text(value: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    encode(Value::Utf8String(value), 0, out)
+}
+
+fn field(name: &str, value: Value<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    encode_string(name, out)?;
+    encode(value, 0, out)
+}
+
+/// The name and transaction of a command, which its object and arguments follow.
+pub fn begin_command(name: &str, id: u64, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    text(name, out)?;
+    put(Value::Number(id), out)
+}
+
+fn plain(name: &str, id: u64, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    begin_command(name, id, out)?;
+    put(Value::Null, out)
+}
+
+fn begin_status(level: &str, code: &str, description: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    begin_object(out)?;
+    field("level", Value::Utf8String(level), out)?;
+    field("code", Value::Utf8String(code), out)?;
+    field("description", Value::Utf8String(description), out)
+}
+
+/// The argument of `connect`'s result, after the object that the application adds to.
+pub fn connect_status(encoding: u64, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    begin_status("status", "NetConnection.Connect.Success", "Connection succeeded.", out)?;
+    field("objectEncoding", Value::Number(encoding), out)?;
+    end_object(out)
+}
+
+/// Appends the body of a reply, and gives the kind of its message.
+fn body(reply: Reply<'_>, out: &mut Vec<u8>) -> Result<u8, Fault> {
+    if let Reply::Control(control) = reply {
+        encode_control(control, out).map_err(|error| Fault::Message(error))?;
+        return Ok(control_kind(control));
+    }
+    let data = matches!(reply, Reply::Access | Reply::Started);
+    values(reply, out).map_err(|error| Fault::Encode(error))?;
+    Ok(if data { DATA } else { COMMAND })
+}
+
+fn values(reply: Reply<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    match reply {
+        Reply::Control(_) => {}
+        Reply::Command(data) => out.try_extend_from_slice(data).map_err(|_| EncodeError::OutOfMemory)?,
+        Reply::Bandwidth => {
+            plain("onBWDone", 0, out)?;
+            put(Value::Number(number(BANDWIDTH)), out)?;
+        }
+        Reply::Created(id, stream) => {
+            plain("_result", id, out)?;
+            put(Value::Number(number(stream)), out)?;
+        }
+        Reply::Refused(id, code, description) => {
+            plain("_error", id, out)?;
+            begin_status("error", code, description, out)?;
+            end_object(out)?;
+        }
+        Reply::Status(code, description) => {
+            plain("onStatus", 0, out)?;
+            begin_status("status", code, description, out)?;
+            end_object(out)?;
+        }
+        Reply::Access => {
+            text("|RtmpSampleAccess", out)?;
+            put(Value::Boolean(false), out)?;
+            put(Value::Boolean(false), out)?;
+        }
+        Reply::Started => {
+            text("onStatus", out)?;
+            begin_object(out)?;
+            field("code", Value::Utf8String("NetStream.Data.Start"), out)?;
+            end_object(out)?;
+        }
+        Reply::Create(id) => plain("createStream", number(id), out)?,
+        Reply::Publish(key) => {
+            plain("publish", 0, out)?;
+            text(key, out)?;
+            text("live", out)?;
+        }
+        Reply::Play(key) => {
+            plain("play", 0, out)?;
+            text(key, out)?;
+        }
+        Reply::Delete(stream) => {
+            plain("deleteStream", 0, out)?;
+            put(Value::Number(number(stream)), out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends a message's data in chunks, with its headers around them.
+pub fn frame(headers: &Headers, data: &[u8], out: &mut Vec<u8>) -> Result<(), MessageError> {
+    out.try_extend_from_slice(headers.first()).map_err(|_| MessageError::OutOfMemory)?;
+    let mut rest = data;
+    'chunks: loop {
+        let (chunk, after) = rest.split_at(rest.len().min(headers.size()));
+        out.try_extend_from_slice(chunk).map_err(|_| MessageError::OutOfMemory)?;
+        rest = after;
+        if rest.is_empty() { return Ok(()); }
+        out.try_extend_from_slice(headers.continuation()).map_err(|_| MessageError::OutOfMemory)?;
+    }
+}
+
+#[derive(Drop)]
+pub struct Link {
+    encoder: Encoder,
+    flow: Flow,
+    /// The chunks of replies that the caller hasn't taken.
+    out: Vec<u8>,
+}
+
+impl Link {
+    pub fn new() -> Link {
+        Link { encoder: Encoder::new(), flow: Flow::new(), out: Vec::new() }
+    }
+
+    /// The chunks of the replies since the last call, in order, or `None` without any. After an error they are not whole.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        if self.out.is_empty() { return None; }
+        Some(mem::take(&mut self.out))
+    }
+
+    /// Appends the chunks of a reply. `full` writes its whole header, which some peers need.
+    ///
+    /// A new size of our chunks and a window that we announce take effect with their message.
+    pub fn send(&mut self, reply: Reply<'_>, timestamp: u32, stream: u32, full: bool) -> Result<(), Fault> {
+        let mut data = Vec::new();
+        let kind = body(reply, &mut data)?;
+        // Later headers refer to this one, so there has to be room for it before the encoder goes on.
+        let Some(room) = self.encoder.room(data.len()) else { return Err(Fault::MessageTooLong(data.len())) };
+        self.out.try_reserve(room).map_err(|_| Fault::Message(MessageError::OutOfMemory))?;
+        let headers = match reply {
+            Reply::Control(Control::Chunk(size)) => self.encoder.set_max_chunk(size, timestamp),
+            _ => self.encoder.encode(timestamp, kind, stream, data.len(), full),
+        };
+        let Some(headers) = headers else { return Err(Fault::Message(MessageError::Invalid)) };
+        frame(&headers, &data, &mut self.out).map_err(|error| Fault::Message(error))?;
+        if let Reply::Control(Control::Window(size)) = reply { self.flow.announce(size); }
+        Ok(())
+    }
+
+    /// The headers of media, whose data the caller sends without a copy. `None` if it is too long, and then nothing changes.
+    #[inline]
+    pub fn media(&mut self, timestamp: u32, kind: u8, stream: u32, length: usize) -> Option<Headers> {
+        self.encoder.encode(timestamp, kind, stream, length, false)
+    }
+
+    pub fn receive(&mut self, count: u32) {
+        self.flow.receive(count)
+    }
+
+    /// The window that we last announced.
+    pub fn announced(&self) -> Option<u32> {
+        self.flow.announced()
+    }
+
+    /// Appends an acknowledgement if the peer's window is due.
+    pub fn acknowledge(&mut self, now: u32) -> Result<(), Fault> {
+        match self.flow.acknowledge() {
+            Some(received) => self.send(Reply::Control(Control::Ack(received)), now, 0, false),
+            None => Ok(()),
+        }
+    }
+
+    /// Does what the peer asks of the connection, and appends the answer. An abort gives what [`Decoder::abort`] does.
+    pub fn control(&mut self, decoder: &mut Decoder, control: Control, now: u32)
+        -> Result<Option<(usize, usize)>, Fault>
+    {
+        match control {
+            Control::Abort(csid) => return Ok(decoder.abort(csid)),
+            Control::Chunk(size) => {
+                if !decoder.set_max_chunk(size as usize) { return Err(Fault::Message(MessageError::Invalid)); }
+            }
+            other => {
+                if let Some(reply) = self.flow.control(other) {
+                    self.send(Reply::Control(reply), now, 0, false)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+}

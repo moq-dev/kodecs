@@ -46,12 +46,14 @@ include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 // mir2rs uses UnsafeCell for owned state. Shared methods only inspect that
 // state, and every operation that changes or frees it needs exclusive access.
+#[cfg(any(test, feature = "fuzz"))]
 impl std::panic::RefUnwindSafe for api::Encoder {}
 impl std::panic::RefUnwindSafe for api::Headers {}
 impl std::panic::RefUnwindSafe for api::Decoder {}
 impl std::panic::RefUnwindSafe for api::Handshake {}
 impl std::panic::RefUnwindSafe for api::Cursor {}
-impl std::panic::RefUnwindSafe for api::Flow {}
+impl std::panic::RefUnwindSafe for api::Link {}
+impl std::panic::RefUnwindSafe for api::Pool {}
 impl std::panic::RefUnwindSafe for api::ClientSession {}
 impl std::panic::RefUnwindSafe for api::ServerSession {}
 
@@ -74,13 +76,12 @@ pub mod time;
 mod capabilities;
 #[forbid(unsafe_code)]
 mod chunk_io;
-#[forbid(unsafe_code)]
-mod connection;
 #[cfg(any(test, feature = "fuzz"))]
 #[forbid(unsafe_code)]
 mod drive;
 #[forbid(unsafe_code)]
 mod error;
+#[cfg(test)]
 #[forbid(unsafe_code)]
 mod handshake;
 #[forbid(unsafe_code)]

@@ -40,7 +40,8 @@ pub struct Properties<'a> {
 }
 
 impl<'a> Values<'a> {
-	pub(crate) fn wire(self) -> api::Values<'a> {
+	#[cfg(test)]
+	fn wire(self) -> api::Values<'a> {
 		api::Values::resume(self.bytes, self.count)
 	}
 
@@ -117,6 +118,8 @@ impl<'a> Properties<'a> {
 }
 
 impl<'a> Value<'a> {
+	/// The native view, for tests to call the core with what they decoded.
+	#[cfg(test)]
 	pub(crate) fn wire(self) -> api::Value<'a> {
 		match self {
 			Self::Number(number) => api::Value::Number(number.to_bits()),
