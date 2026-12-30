@@ -94,4 +94,4 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 
 ## Related
 
-- [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md)
+- [BENCHMARKS.md](/BENCHMARKS.md)

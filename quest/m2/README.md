@@ -5,8 +5,7 @@
 Complete advanced Rattle and AnTT adoption
 (`rattle-advanced-features/` — zero-alloc/OOM-free `Allows.antt`, verified
 SIMD/SWAR/CRC scanning, proof hygiene, and the `snek-v0.3.0` pin bump), prune
-legacy compat crutches (`delete-compat-crutches.md`), refresh `BENCHMARKS.md`
-(`refresh-benchmarks-report.md`), own the remaining platform and cross-vendor
+legacy compat crutches (`delete-compat-crutches.md`), own the remaining platform and cross-vendor
 hardware video backends (`platform-hw-backends/`), push the post-Rattle codec
 frontier (`h264-beat-x264-live/`, `h265-software-decoder/`,
 `opus-perf-parity/`), and run recurring upstream syncs on their own schedule

@@ -99,4 +99,4 @@ profiles):
 - [kixel-ai/snek#729](https://github.com/kixel-ai/snek/issues/729) - `mir2rs` & `mir2llvm` lowering for `kixel-ai/rattle#155`
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - re-evaluates per-function x86-64 AVX2 on `kodecs-opus`
 - [opus-box-no-more](/quest/m2/rattle-advanced-features/opus-box-no-more.md) - retires temporary `State<T>` `Vec` wrapper once `kixel-ai/rattle#144` ships
-- [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - regenerates root `BENCHMARKS.md` after H.264 Rattle port
+- [BENCHMARKS.md](/BENCHMARKS.md) - regenerated after the H.264 Rattle port

@@ -19,9 +19,8 @@ reconstruction kernels in proven `.rt`, heuristics/RDO in
 
 Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
-- ✅ Sequence two focused `[M]` zero-delay encoder quality epics after
-  [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) gives the
-  post-Rattle baseline (`high-profile-8x8dct-and-aq.md` and
+- ✅ Use the post-Rattle baseline in [BENCHMARKS.md](/BENCHMARKS.md) for two
+  focused `[M]` zero-delay encoder quality epics (`high-profile-8x8dct-and-aq.md` and
   `multi-ref-and-ltr.md`), keeping every tool strictly zero-delay and
   clean-room per `AGENTS.md` (rejected: stopping at beating OpenH264; tuning
   blind before post-Rattle `BENCHMARKS.md` numbers are measured).
@@ -40,6 +39,6 @@ Shared rules for every child quest:
 
 ## Related
 
-- [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - establishes the measured post-Rattle `kodecs-h264` BD-rate and speed baseline before tuning (required by each child quest)
+- [BENCHMARKS.md](/BENCHMARKS.md) - records the measured post-Rattle `kodecs-h264` BD-rate and speed baseline before tuning
 - [high-profile-8x8dct-and-aq](/quest/m2/h264-beat-x264-live/high-profile-8x8dct-and-aq.md)
 - [multi-ref-and-ltr](/quest/m2/h264-beat-x264-live/multi-ref-and-ltr.md)

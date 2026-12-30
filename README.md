@@ -148,11 +148,10 @@ python3 -m http.server --bind 127.0.0.1 --directory site/dist
 
 ## Development
 
-For native timing, compression quality, and binary sizes including a decode-only WASM probe, see
-[`BENCHMARKS.md`](BENCHMARKS.md). The snapshot at `894d2e3f` predates H.264 screen-content search,
-Main profile encoding, the encoder's half-sample cache, the `Rate::Variable` IDR-model fix, and the
-native-Rattle ports of Opus and H.264 CABAC/motion compensation. Regenerate it on Linux with
-`nix develop --command just bench-report`.
+[`BENCHMARKS.md`](BENCHMARKS.md) compares H.264 Baseline and Main compression quality and
+encode speed on 1, 2, 4, and 8 threads. It also reports H.264 decode times, Opus speed and
+RFC 8251 results, stripped native and WebAssembly sizes for H.264, Opus, AAC, and AEC, and
+the YUV WebAssembly size. Regenerate it on Linux with `nix develop --command just bench-report`.
 Nightly holds native and WebAssembly sizes to [`scripts/size-budgets.json`](scripts/size-budgets.json).
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.

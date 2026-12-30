@@ -48,10 +48,6 @@ scaling matrices in v1; breaking `Profile::ConstrainedBaseline` or
 
 - linux - run `just rattle-prove`, `just reference`, `just compression`, `just ci`, and `just rattle-package`.
 
-## Required
-
-- [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - establishes the measured post-Rattle `kodecs-h264` baseline (and transitively waits for the native-Rattle encoder port)
-
 ## Related
 
 - [h264-beat-x264-live](/quest/m2/h264-beat-x264-live/README.md)

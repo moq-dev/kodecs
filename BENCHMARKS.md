@@ -12,13 +12,13 @@ its test-vector rows, currently 12/12.
 
 | item | value |
 |---|---|
-| commit | `894d2e3fa99f99e2a165b5830f5f4d1fdfce2443` |
-| CPU | AMD Ryzen 9 9950X 16-Core Processor |
-| ISA flags | `fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good amd_lbr_v2 nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpuid_fault cpb cat_l3 cdp_l3 hw_pstate ssbd mba perfmon_v2 ibrs ibpb stibp ibrs_enhanced vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local user_shstk avx_vnni avx512_bf16 clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif x2avic v_spec_ctrl vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid bus_lock_detect movdiri movdir64b overflow_recov succor smca fsrm avx512_vp2intersect flush_l1d amd_lbr_pmc_freeze` |
-| OS/kernel | Linux 7.3.10-300.fc45.x86_64 |
+| commit | `4478b62b48d371b82b9b948a3d71d7138d5eee35` |
+| CPU | Intel(R) Core(TM) Ultra 7 270K Plus |
+| ISA flags | `fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdt_a rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect user_shstk avx_vnni lam wbnoinvd dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi vnmi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid bus_lock_detect movdiri movdir64b fsrm md_clear serialize arch_lbr ibt flush_l1d arch_capabilities` |
+| OS/kernel | Linux 7.0.0-48-generic |
 | Rust | `rustc 1.98.1 (48a229cea 2026-09-01)` |
 | nixpkgs | `1e69be93f90631933f1b6cb823bc985c152d2575` |
-| inputs.txt SHA-256 | `01f684f13bfa32ca9b29e79f8951c09cba3246edea1bb3674386f250c09a8fba` |
+| inputs/*.txt SHA-256 (concatenated in C locale order) | `75bf92652630f64e8b999469412b876ba9b5a533e3b0b9e91dfb91fc283f84db` |
 
 The commit is the source that was measured. This file is committed after it, so it cannot name its
 own commit. Reproduce with `nix develop --command just bench-report`. The machine-readable aggregate is
@@ -33,171 +33,231 @@ BD-rate against x264 `medium`. Stream hashes cover every encoded rung.
 | live | x264-ultrafast | camera-1080p | 1 | +155.5% | +257.2% | +55.8% | 185bb528c5048030 |
 | live | x264-veryfast | camera-1080p | 1 | +16.8% | +6.5% | +22.2% | e66b68c84b396cc3 |
 | live | x264-medium | camera-1080p | 1 | +0.0% | +0.0% | +0.0% | e9e6566a1f8e35c0 |
-| live | x264-ultrafast-sliced | camera-1080p | all | +161.8% | +266.5% | +64.3% | b8965f33ab4b24a8 |
-| live | x264-veryfast-sliced | camera-1080p | all | +23.2% | +15.5% | +30.0% | b4a809ee30229f8d |
-| live | x264-medium-sliced | camera-1080p | all | +2.2% | +5.3% | +2.4% | 2ec31823ec9580c9 |
+| live | x264-ultrafast-sliced | camera-1080p | all | +170.9% | +278.6% | +69.3% | 38bdba890f6399dd |
+| live | x264-veryfast-sliced | camera-1080p | all | +27.2% | +18.5% | +31.3% | 47f6a9426dc67a48 |
+| live | x264-medium-sliced | camera-1080p | all | +4.2% | +7.0% | +3.9% | 3db51e25371f86c5 |
 | live | openh264 | camera-1080p | 1 | +21.8% | +36.0% | +21.8% | 87efbcb3e10419c5 |
 | live | x264-ultrafast | camera-720p | 1 | +156.6% | +240.5% | +66.2% | f6e3f94fc4c7e691 |
 | live | x264-veryfast | camera-720p | 1 | +15.2% | +8.0% | +23.4% | 438964d9bdce4b30 |
 | live | x264-medium | camera-720p | 1 | +0.0% | +0.0% | +0.0% | 8dbf914150b7c13f |
-| live | x264-ultrafast-sliced | camera-720p | all | +153.7% | +242.3% | +71.1% | 2be2e6b3abd4ab78 |
-| live | x264-veryfast-sliced | camera-720p | all | +20.3% | +16.4% | +31.3% | ce392b6f4de3ea2b |
-| live | x264-medium-sliced | camera-720p | all | +2.3% | +6.2% | +5.0% | 6aa0ef814137f085 |
+| live | x264-ultrafast-sliced | camera-720p | all | +157.8% | +243.3% | +74.0% | ee4dc07c6e9df6e1 |
+| live | x264-veryfast-sliced | camera-720p | all | +20.6% | +16.6% | +30.7% | ce2d05545ca5ed40 |
+| live | x264-medium-sliced | camera-720p | all | +4.2% | +7.2% | +6.3% | 8b6c6acdb7f3a42d |
 | live | openh264 | camera-720p | 1 | +25.4% | +45.7% | +26.4% | ba5cf29fb9fd1564 |
 | live | x264-ultrafast | screen-1080p | 1 | +133.4% | +129.2% | +122.3% | cdb7a57bdc4ebb94 |
 | live | x264-veryfast | screen-1080p | 1 | +23.4% | +24.6% | +41.7% | ae53b3361b67eb9e |
 | live | x264-medium | screen-1080p | 1 | +0.0% | +0.0% | +0.0% | 59976200f7e1635d |
-| live | x264-ultrafast-sliced | screen-1080p | all | +362.9% | +302.6% | +252.2% | 402f46792cb8d57a |
-| live | x264-veryfast-sliced | screen-1080p | all | +166.2% | +156.1% | +170.9% | 01fe59d1386b33aa |
-| live | x264-medium-sliced | screen-1080p | all | +109.2% | +108.7% | +107.8% | fb253cc8a7e6f146 |
+| live | x264-ultrafast-sliced | screen-1080p | all | +382.3% | +321.2% | +261.5% | f04c1f30ee153e0b |
+| live | x264-veryfast-sliced | screen-1080p | all | +167.7% | +156.6% | +172.7% | 3a28e29ffb4ec463 |
+| live | x264-medium-sliced | screen-1080p | all | +112.2% | +111.1% | +109.7% | d280bcc8af4f1d47 |
 | live | openh264 | screen-1080p | 1 | +260.0% | +265.6% | +263.3% | df01a764cb08069e |
 | live | x264-ultrafast | screen-720p | 1 | +194.4% | +140.3% | +110.6% | b67aba0423382ecc |
 | live | x264-veryfast | screen-720p | 1 | +10.3% | +13.7% | +28.1% | e7ecdaf1fd7fd243 |
 | live | x264-medium | screen-720p | 1 | +0.0% | +0.0% | +0.0% | 50f50aa63288a691 |
-| live | x264-ultrafast-sliced | screen-720p | all | +286.8% | +195.6% | +174.0% | c608657485629e80 |
-| live | x264-veryfast-sliced | screen-720p | all | +92.3% | +92.8% | +128.5% | ea3cf63842643538 |
-| live | x264-medium-sliced | screen-720p | all | +76.0% | +59.5% | +69.3% | d684ff78aaed6ab2 |
+| live | x264-ultrafast-sliced | screen-720p | all | +338.2% | +201.3% | +171.3% | 6bb59ba5110d716d |
+| live | x264-veryfast-sliced | screen-720p | all | +93.6% | +93.1% | +127.9% | 3033eff77e8441d4 |
+| live | x264-medium-sliced | screen-720p | all | +73.6% | +55.9% | +66.8% | 0b62165db02da636 |
 | live | openh264 | screen-720p | 1 | +171.5% | +158.6% | +188.5% | 097ffff4746bf7cf |
 | live | x264-ultrafast | slides-1080p | 1 | +147.4% | +116.0% | +88.0% | e9d93335f6bd811b |
 | live | x264-veryfast | slides-1080p | 1 | +19.9% | +19.1% | +11.7% | 0bda587f6f83f78f |
 | live | x264-medium | slides-1080p | 1 | +0.0% | +0.0% | +0.0% | 68bf0a05bc8c4ab5 |
-| live | x264-ultrafast-sliced | slides-1080p | all | +180.2% | +149.4% | +95.0% | 6eecda9f78fe2023 |
-| live | x264-veryfast-sliced | slides-1080p | all | +42.2% | +37.0% | +33.8% | c2b295b6a807cd66 |
-| live | x264-medium-sliced | slides-1080p | all | +28.1% | +26.0% | +39.3% | e3332c3fd442f773 |
+| live | x264-ultrafast-sliced | slides-1080p | all | +180.9% | +146.6% | +86.0% | 4d10d4cd83c8ce92 |
+| live | x264-veryfast-sliced | slides-1080p | all | +38.8% | +35.9% | +33.5% | 9bc3b3ec4a82bc14 |
+| live | x264-medium-sliced | slides-1080p | all | +28.1% | +25.9% | +36.0% | 6ae52d436d4c6f19 |
 | live | openh264 | slides-1080p | 1 | -49.6% | -48.7% | -49.5% | d44ad786faa8779e |
 | live | x264-ultrafast | slides-720p | 1 | +122.6% | +76.6% | +46.1% | 089c11b4a1d2599e |
 | live | x264-veryfast | slides-720p | 1 | +14.5% | +13.2% | +6.1% | 3e29ae3e3aa4ad63 |
 | live | x264-medium | slides-720p | 1 | +0.0% | +0.0% | +0.0% | 457ccddf5388b10b |
-| live | x264-ultrafast-sliced | slides-720p | all | +138.0% | +102.3% | +62.1% | f8ef6b3bd2c56ff4 |
-| live | x264-veryfast-sliced | slides-720p | all | +26.0% | +20.6% | +18.3% | 8d41038e33468d04 |
-| live | x264-medium-sliced | slides-720p | all | +17.0% | +15.5% | +21.4% | eba2790d90654041 |
+| live | x264-ultrafast-sliced | slides-720p | all | +124.9% | +93.8% | +60.8% | 0ea00d6c7958c27c |
+| live | x264-veryfast-sliced | slides-720p | all | +25.3% | +18.9% | +18.3% | dc8bdb16f639f27b |
+| live | x264-medium-sliced | slides-720p | all | +20.7% | +18.4% | +25.0% | 64c78e766c517ae9 |
 | live | openh264 | slides-720p | 1 | -57.6% | -52.5% | -58.1% | 532976b3c3c72b29 |
 | live-qp | x264-ultrafast | camera-1080p | 1 | +214.6% | +283.9% | +94.2% | 8b140cd0cf9f9139 |
 | live-qp | x264-veryfast | camera-1080p | 1 | +21.2% | +10.3% | +27.4% | 5536116d51f838f7 |
 | live-qp | x264-medium | camera-1080p | 1 | +0.0% | +0.0% | +0.0% | ea7a8c1d7408e611 |
 | live-qp | x264-medium-baseline | camera-1080p | 1 | +38.8% | +43.7% | +45.7% | 61b3346b13745989 |
 | live-qp | openh264 | camera-1080p | 1 | +65.7% | +56.8% | +74.3% | e1747d2c7522588a |
-| live-qp | kodecs-h264 | camera-1080p | 1 | +43.7% | +33.5% | +49.7% | 709ff70d6a2d7514 |
+| live-qp | kodecs-h264 | camera-1080p | 1 | +43.2% | +33.3% | +49.1% | f631e94d2b5225b7 |
+| live-qp | kodecs-h264-main | camera-1080p | 1 | +18.3% | +9.9% | +19.7% | bf535441439673d4 |
 | live-qp | x264-ultrafast | camera-720p | 1 | +196.2% | +241.4% | +99.6% | 4050801891a55c46 |
 | live-qp | x264-veryfast | camera-720p | 1 | +20.2% | +11.4% | +25.4% | e6e22c98bf1f5244 |
 | live-qp | x264-medium | camera-720p | 1 | +0.0% | +0.0% | +0.0% | 12c3fdad055ff227 |
 | live-qp | x264-medium-baseline | camera-720p | 1 | +33.8% | +38.2% | +38.8% | 862a89c73f18a894 |
 | live-qp | openh264 | camera-720p | 1 | +59.8% | +54.2% | +66.0% | 7f05cfa81fe602b2 |
-| live-qp | kodecs-h264 | camera-720p | 1 | +38.8% | +33.7% | +48.8% | 50eff4f08f954dc8 |
+| live-qp | kodecs-h264 | camera-720p | 1 | +37.5% | +32.6% | +47.9% | c74aa32b3a507e63 |
+| live-qp | kodecs-h264-main | camera-720p | 1 | +16.8% | +12.2% | +22.3% | d584146143fe31f0 |
 | live-qp | x264-ultrafast | screen-1080p | 1 | +242.6% | +247.0% | +350.1% | dea292406470b3b7 |
 | live-qp | x264-veryfast | screen-1080p | 1 | +145.8% | +144.0% | +200.6% | 508225e54945d5c3 |
 | live-qp | x264-medium | screen-1080p | 1 | +0.0% | +0.0% | +0.0% | ae3e1eb42445180b |
 | live-qp | x264-medium-baseline | screen-1080p | 1 | +15.6% | +17.3% | +13.8% | a9fcfefd07159a90 |
 | live-qp | openh264 | screen-1080p | 1 | +302.1% | +299.1% | +400.1% | 16611e4a996e0115 |
-| live-qp | kodecs-h264 | screen-1080p | 1 | +434.7% | +421.9% | +533.7% | b749919d112aa613 |
+| live-qp | kodecs-h264 | screen-1080p | 1 | -40.4% | -40.5% | -30.2% | e4c4ada6abbb65dd |
+| live-qp | kodecs-h264-main | screen-1080p | 1 | -49.1% | -49.3% | -40.6% | d2ea03a659e97276 |
 | live-qp | x264-ultrafast | screen-720p | 1 | +252.2% | +266.0% | +384.1% | ea7a7dc35000680f |
 | live-qp | x264-veryfast | screen-720p | 1 | +23.7% | +22.8% | +48.2% | 5f1cafdd1d4dcd9d |
 | live-qp | x264-medium | screen-720p | 1 | +0.0% | +0.0% | +0.0% | 4d6d6a30313f06ab |
 | live-qp | x264-medium-baseline | screen-720p | 1 | +10.6% | +11.7% | +10.3% | 73c8222ac3dc8330 |
 | live-qp | openh264 | screen-720p | 1 | +151.8% | +151.2% | +249.8% | 58e9b56b4b0285aa |
-| live-qp | kodecs-h264 | screen-720p | 1 | +175.8% | +175.3% | +243.7% | 38478d910d6adc67 |
+| live-qp | kodecs-h264 | screen-720p | 1 | +14.2% | +14.0% | +22.6% | 232c4a66d59a1f0f |
+| live-qp | kodecs-h264-main | screen-720p | 1 | -7.1% | -7.2% | -1.9% | a7f924e297f54870 |
 | live-qp | x264-ultrafast | slides-1080p | 1 | +109.3% | +138.5% | +149.4% | 4f27ed851678f359 |
 | live-qp | x264-veryfast | slides-1080p | 1 | +13.2% | +4.6% | +16.5% | 1b1bc5fea0f210e6 |
 | live-qp | x264-medium | slides-1080p | 1 | +0.0% | +0.0% | +0.0% | cf9e168207b6af1b |
 | live-qp | x264-medium-baseline | slides-1080p | 1 | +48.0% | +48.5% | +65.3% | 873796d8739a4333 |
 | live-qp | openh264 | slides-1080p | 1 | +65.9% | +63.2% | +84.9% | 4b3ade17a813f0e8 |
-| live-qp | kodecs-h264 | slides-1080p | 1 | +59.0% | +50.7% | +69.7% | 7a27e97d088e8370 |
+| live-qp | kodecs-h264 | slides-1080p | 1 | +53.5% | +45.0% | +66.1% | b2e61a438a6f1377 |
+| live-qp | kodecs-h264-main | slides-1080p | 1 | +7.5% | +0.4% | +13.8% | f918544522b5deb9 |
 | live-qp | x264-ultrafast | slides-720p | 1 | +76.8% | +81.1% | +146.4% | e817e16c4c3a9485 |
 | live-qp | x264-veryfast | slides-720p | 1 | +7.2% | -0.4% | +23.7% | 76357368f7fa0df7 |
 | live-qp | x264-medium | slides-720p | 1 | +0.0% | +0.0% | +0.0% | c56c7fdf7ed992c8 |
 | live-qp | x264-medium-baseline | slides-720p | 1 | +28.2% | +26.2% | +49.3% | 872f37570b843211 |
 | live-qp | openh264 | slides-720p | 1 | +42.0% | +32.1% | +62.3% | 82da9fa685808a7c |
-| live-qp | kodecs-h264 | slides-720p | 1 | +36.0% | +27.7% | +60.2% | b30086255b0c9de4 |
+| live-qp | kodecs-h264 | slides-720p | 1 | +28.6% | +19.8% | +53.2% | 0c2a5475f9a86c3a |
+| live-qp | kodecs-h264-main | slides-720p | 1 | +1.1% | -4.6% | +18.2% | 80bfd97184615f8e |
 | intra | x264-ultrafast | camera-1080p | 1 | +127.8% | +137.9% | +78.0% | d8ca808014cf56b6 |
 | intra | x264-veryfast | camera-1080p | 1 | +7.0% | -1.5% | +3.3% | 255390665ddf2782 |
 | intra | x264-medium | camera-1080p | 1 | +0.0% | +0.0% | +0.0% | 4ff56f8a4dcea9dc |
 | intra | x264-medium-baseline | camera-1080p | 1 | +48.3% | +54.8% | +60.7% | b5bdae54da792f71 |
 | intra | openh264 | camera-1080p | 1 | +61.1% | +56.5% | +68.9% | 80dc4152ae6b4506 |
 | intra | kodecs-h264 | camera-1080p | 1 | +52.7% | +47.1% | +62.0% | f70b76eea3ff51d6 |
+| intra | kodecs-h264-main | camera-1080p | 1 | +29.5% | +25.4% | +33.9% | 82999bbde2b986ef |
 | intra | x264-ultrafast | camera-720p | 1 | +110.5% | +119.4% | +84.0% | dbef5bb88b406dc2 |
 | intra | x264-veryfast | camera-720p | 1 | +8.4% | +1.5% | +5.4% | da9f6bc40805dd51 |
 | intra | x264-medium | camera-720p | 1 | +0.0% | +0.0% | +0.0% | 954622fe90a2f889 |
 | intra | x264-medium-baseline | camera-720p | 1 | +40.3% | +47.4% | +51.2% | 8188dc9c926ee146 |
 | intra | openh264 | camera-720p | 1 | +49.5% | +48.9% | +57.8% | 1aa65b1f03144238 |
 | intra | kodecs-h264 | camera-720p | 1 | +42.2% | +40.6% | +52.6% | 5a0cd43fe2b4cc8a |
+| intra | kodecs-h264-main | camera-720p | 1 | +24.2% | +23.0% | +29.6% | 30910539c5dc3132 |
 | intra | x264-ultrafast | screen-1080p | 1 | +52.6% | +73.4% | +105.5% | d1cf0e2b6d8d7714 |
 | intra | x264-veryfast | screen-1080p | 1 | +5.1% | +1.8% | +19.0% | eac3a22fa8caa055 |
 | intra | x264-medium | screen-1080p | 1 | +0.0% | +0.0% | +0.0% | d7981aa5453f9952 |
 | intra | x264-medium-baseline | screen-1080p | 1 | +16.6% | +16.9% | +20.5% | 3b518277bf1a6252 |
 | intra | openh264 | screen-1080p | 1 | +23.7% | +23.6% | +46.0% | 8f793168704ba7ff |
-| intra | kodecs-h264 | screen-1080p | 1 | +21.6% | +18.1% | +39.3% | e29f742e5741a49b |
+| intra | kodecs-h264 | screen-1080p | 1 | +19.0% | +16.1% | +35.5% | 6f7bd7db13625f8d |
+| intra | kodecs-h264-main | screen-1080p | 1 | +1.6% | -0.4% | +15.1% | e4c4a1302fd9dc95 |
 | intra | x264-ultrafast | screen-720p | 1 | +33.8% | +46.8% | +75.4% | e023db69fe46462e |
 | intra | x264-veryfast | screen-720p | 1 | +3.7% | +2.0% | +18.7% | bc12463bb0639f59 |
 | intra | x264-medium | screen-720p | 1 | +0.0% | +0.0% | +0.0% | 92e33693cc3ba7f0 |
 | intra | x264-medium-baseline | screen-720p | 1 | +13.4% | +14.4% | +15.3% | 340d670bdc9b6b0d |
 | intra | openh264 | screen-720p | 1 | +19.1% | +20.6% | +42.8% | dce244509e796ef8 |
-| intra | kodecs-h264 | screen-720p | 1 | +17.7% | +15.7% | +34.8% | 2d36a633f299546e |
+| intra | kodecs-h264 | screen-720p | 1 | +15.8% | +15.0% | +33.0% | fd39b930d9b5a95b |
+| intra | kodecs-h264-main | screen-720p | 1 | +1.3% | +1.2% | +16.5% | e745043eeb507504 |
 | intra | x264-ultrafast | slides-1080p | 1 | +106.8% | +136.2% | +153.0% | 10021f7defdbc278 |
 | intra | x264-veryfast | slides-1080p | 1 | +13.7% | +2.4% | +15.9% | 97c79b431de584b9 |
 | intra | x264-medium | slides-1080p | 1 | +0.0% | +0.0% | +0.0% | 6b670cab21d67120 |
 | intra | x264-medium-baseline | slides-1080p | 1 | +43.6% | +45.6% | +53.9% | d41e0fa82e29cda6 |
 | intra | openh264 | slides-1080p | 1 | +57.8% | +49.1% | +70.3% | 739022a81e7319d8 |
-| intra | kodecs-h264 | slides-1080p | 1 | +53.7% | +40.9% | +66.7% | 5c5623f7434bdb7e |
+| intra | kodecs-h264 | slides-1080p | 1 | +52.5% | +38.5% | +64.8% | 3f6b5bfab1c58e71 |
+| intra | kodecs-h264-main | slides-1080p | 1 | +7.6% | -3.5% | +11.7% | c9b03a0524793491 |
 | intra | x264-ultrafast | slides-720p | 1 | +79.7% | +86.3% | +149.4% | 0d95031a7f2a432e |
 | intra | x264-veryfast | slides-720p | 1 | +8.5% | +0.5% | +22.5% | a1a47aa59f77ab1d |
 | intra | x264-medium | slides-720p | 1 | +0.0% | +0.0% | +0.0% | 661f56a37cd31eed |
 | intra | x264-medium-baseline | slides-720p | 1 | +25.1% | +25.2% | +42.5% | 750edd8e6e9c2128 |
 | intra | openh264 | slides-720p | 1 | +33.9% | +24.6% | +49.3% | 26791303172ff0e7 |
-| intra | kodecs-h264 | slides-720p | 1 | +31.4% | +21.1% | +51.8% | 1311ffd1da974ff4 |
+| intra | kodecs-h264 | slides-720p | 1 | +29.9% | +19.6% | +51.7% | ba60d55be723bf22 |
+| intra | kodecs-h264-main | slides-720p | 1 | +2.9% | -3.6% | +19.4% | 379e1baa8419da31 |
 ## H.264 speed
 
-`kodecs-h264` encode timing at four thread counts. Each stream hash covers all frames.
+`kodecs-h264` encode timing in each profile at four thread counts. Each stream hash covers all frames.
 
-| source/bitrate | threads | P mean ms | P mid ms | P max ms | IDR ms | kbit/s | PSNR | stream |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| camera-1080p/3000k | 1 | 13.0 | 13.1 | 18.0 | 19.4 | 3070 | 37.98 | b7e77336744bc426 |
-| camera-1080p/3000k | 2 | 8.9 | 9.0 | 12.1 | 12.0 | 3070 | 37.98 | b7e77336744bc426 |
-| camera-1080p/3000k | 4 | 5.1 | 5.1 | 6.7 | 7.1 | 3070 | 37.98 | b7e77336744bc426 |
-| camera-1080p/3000k | 8 | 3.2 | 3.2 | 4.1 | 4.3 | 3070 | 37.98 | b7e77336744bc426 |
-| camera-1080p/6000k | 1 | 15.5 | 15.9 | 23.6 | 28.8 | 6102 | 39.95 | 932705d3dba21cad |
-| camera-1080p/6000k | 2 | 10.2 | 10.3 | 15.1 | 17.5 | 6102 | 39.95 | 932705d3dba21cad |
-| camera-1080p/6000k | 4 | 5.8 | 5.8 | 8.8 | 9.8 | 6102 | 39.95 | 932705d3dba21cad |
-| camera-1080p/6000k | 8 | 3.6 | 3.7 | 4.9 | 6.0 | 6102 | 39.95 | 932705d3dba21cad |
-| camera-720p/1500k | 1 | 5.6 | 5.5 | 7.6 | 8.7 | 1534 | 36.59 | 8790b46e1f727f33 |
-| camera-720p/1500k | 2 | 4.0 | 3.9 | 5.1 | 5.5 | 1534 | 36.59 | 8790b46e1f727f33 |
-| camera-720p/1500k | 4 | 2.3 | 2.2 | 2.8 | 3.2 | 1534 | 36.59 | 8790b46e1f727f33 |
-| camera-720p/1500k | 8 | 1.5 | 1.5 | 1.9 | 2.1 | 1534 | 36.59 | 8790b46e1f727f33 |
-| camera-720p/3000k | 1 | 6.7 | 6.7 | 9.4 | 12.2 | 3072 | 39.73 | afe288664d0fbb30 |
-| camera-720p/3000k | 2 | 4.6 | 4.6 | 5.8 | 7.6 | 3072 | 39.73 | afe288664d0fbb30 |
-| camera-720p/3000k | 4 | 2.6 | 2.6 | 3.5 | 4.3 | 3072 | 39.73 | afe288664d0fbb30 |
-| camera-720p/3000k | 8 | 1.7 | 1.7 | 2.2 | 2.9 | 3072 | 39.73 | afe288664d0fbb30 |
-| screen-1080p/3000k | 1 | 6.4 | 7.0 | 10.8 | 10.4 | 2818 | 35.62 | 3ee12a3d7c2c4fb7 |
-| screen-1080p/3000k | 2 | 5.4 | 5.6 | 8.3 | 7.0 | 2818 | 35.62 | 3ee12a3d7c2c4fb7 |
-| screen-1080p/3000k | 4 | 3.0 | 3.2 | 4.6 | 4.0 | 2818 | 35.62 | 3ee12a3d7c2c4fb7 |
-| screen-1080p/3000k | 8 | 2.2 | 2.3 | 3.2 | 2.7 | 2818 | 35.62 | 3ee12a3d7c2c4fb7 |
-| screen-1080p/6000k | 1 | 7.2 | 7.5 | 10.8 | 11.5 | 5644 | 39.49 | 7fde73232168babc |
-| screen-1080p/6000k | 2 | 5.8 | 6.0 | 8.5 | 7.7 | 5644 | 39.49 | 7fde73232168babc |
-| screen-1080p/6000k | 4 | 3.4 | 3.6 | 5.0 | 4.5 | 5644 | 39.49 | 7fde73232168babc |
-| screen-1080p/6000k | 8 | 2.4 | 2.5 | 3.3 | 3.0 | 5644 | 39.49 | 7fde73232168babc |
-| screen-720p/1500k | 1 | 2.9 | 3.0 | 6.6 | 4.9 | 1448 | 35.85 | 70418045b9b59d76 |
-| screen-720p/1500k | 2 | 2.5 | 2.6 | 4.8 | 3.2 | 1448 | 35.85 | 70418045b9b59d76 |
-| screen-720p/1500k | 4 | 1.5 | 1.5 | 2.8 | 2.0 | 1448 | 35.85 | 70418045b9b59d76 |
-| screen-720p/1500k | 8 | 1.1 | 1.1 | 1.9 | 1.4 | 1448 | 35.85 | 70418045b9b59d76 |
-| screen-720p/3000k | 1 | 3.3 | 3.5 | 5.6 | 5.6 | 2905 | 38.72 | 6a67377c20db7583 |
-| screen-720p/3000k | 2 | 2.8 | 2.9 | 3.9 | 3.9 | 2905 | 38.72 | 6a67377c20db7583 |
-| screen-720p/3000k | 4 | 1.7 | 1.8 | 2.6 | 2.3 | 2905 | 38.72 | 6a67377c20db7583 |
-| screen-720p/3000k | 8 | 1.2 | 1.3 | 1.8 | 1.6 | 2905 | 38.72 | 6a67377c20db7583 |
-| slides-1080p/3000k | 1 | 4.8 | 3.7 | 18.4 | 13.0 | 1912 | 53.37 | 5f0ffd445df6bd9d |
-| slides-1080p/3000k | 2 | 4.0 | 3.8 | 11.8 | 7.7 | 1912 | 53.37 | 5f0ffd445df6bd9d |
-| slides-1080p/3000k | 4 | 2.5 | 2.2 | 6.7 | 5.3 | 1912 | 53.37 | 5f0ffd445df6bd9d |
-| slides-1080p/3000k | 8 | 1.8 | 1.5 | 4.3 | 3.6 | 1912 | 53.37 | 5f0ffd445df6bd9d |
-| slides-1080p/6000k | 1 | 5.0 | 3.9 | 16.7 | 13.9 | 2383 | 51.01 | bfc49d5e97eed799 |
-| slides-1080p/6000k | 2 | 4.4 | 3.9 | 10.1 | 9.5 | 2383 | 51.01 | bfc49d5e97eed799 |
-| slides-1080p/6000k | 4 | 2.6 | 2.2 | 6.0 | 5.3 | 2383 | 51.01 | bfc49d5e97eed799 |
-| slides-1080p/6000k | 8 | 1.8 | 1.5 | 3.9 | 3.8 | 2383 | 51.01 | bfc49d5e97eed799 |
-| slides-720p/1500k | 1 | 2.7 | 1.9 | 8.9 | 6.4 | 1243 | 40.88 | accc5df8197ba0d6 |
-| slides-720p/1500k | 2 | 2.4 | 2.0 | 6.3 | 4.3 | 1243 | 40.88 | accc5df8197ba0d6 |
-| slides-720p/1500k | 4 | 1.4 | 1.2 | 3.6 | 2.8 | 1243 | 40.88 | accc5df8197ba0d6 |
-| slides-720p/1500k | 8 | 1.0 | 0.9 | 2.5 | 1.9 | 1243 | 40.88 | accc5df8197ba0d6 |
-| slides-720p/3000k | 1 | 2.0 | 1.6 | 11.4 | 7.9 | 1373 | 66.53 | 7e4294a3fe96a4cf |
-| slides-720p/3000k | 2 | 2.0 | 1.8 | 7.4 | 5.0 | 1373 | 66.53 | 7e4294a3fe96a4cf |
-| slides-720p/3000k | 4 | 1.2 | 1.0 | 4.3 | 3.4 | 1373 | 66.53 | 7e4294a3fe96a4cf |
-| slides-720p/3000k | 8 | 0.9 | 0.8 | 2.7 | 2.3 | 1373 | 66.53 | 7e4294a3fe96a4cf |
+| encoder | source/bitrate | threads | P mean ms | P mid ms | P max ms | IDR ms | kbit/s | PSNR | stream |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| kodecs-h264 | camera-1080p/3000k | 1 | 16.8 | 16.8 | 24.5 | 29.0 | 3046 | 38.04 | b1f2af0080fd902f |
+| kodecs-h264 | camera-1080p/3000k | 2 | 14.4 | 14.4 | 20.3 | 22.2 | 3046 | 38.04 | b1f2af0080fd902f |
+| kodecs-h264 | camera-1080p/3000k | 4 | 7.8 | 7.8 | 11.0 | 11.5 | 3046 | 38.04 | b1f2af0080fd902f |
+| kodecs-h264 | camera-1080p/3000k | 8 | 4.6 | 4.6 | 6.0 | 6.7 | 3046 | 38.04 | b1f2af0080fd902f |
+| kodecs-h264-main | camera-1080p/3000k | 1 | 18.7 | 18.7 | 25.8 | 31.0 | 3036 | 38.99 | 8b10c76a32667377 |
+| kodecs-h264-main | camera-1080p/3000k | 2 | 15.3 | 15.4 | 20.7 | 23.0 | 3036 | 38.99 | 8b10c76a32667377 |
+| kodecs-h264-main | camera-1080p/3000k | 4 | 8.4 | 8.5 | 11.0 | 12.3 | 3036 | 38.99 | 8b10c76a32667377 |
+| kodecs-h264-main | camera-1080p/3000k | 8 | 5.0 | 4.9 | 6.4 | 7.6 | 3036 | 38.99 | 8b10c76a32667377 |
+| kodecs-h264 | camera-1080p/6000k | 1 | 21.2 | 21.5 | 30.1 | 36.5 | 6080 | 40.57 | fc0bc0b1cc66e22e |
+| kodecs-h264 | camera-1080p/6000k | 2 | 17.4 | 17.9 | 24.4 | 26.7 | 6080 | 40.57 | fc0bc0b1cc66e22e |
+| kodecs-h264 | camera-1080p/6000k | 4 | 9.3 | 9.6 | 12.9 | 13.9 | 6080 | 40.57 | fc0bc0b1cc66e22e |
+| kodecs-h264 | camera-1080p/6000k | 8 | 5.4 | 5.4 | 7.3 | 7.6 | 6080 | 40.57 | fc0bc0b1cc66e22e |
+| kodecs-h264-main | camera-1080p/6000k | 1 | 23.4 | 22.7 | 34.2 | 43.6 | 6097 | 41.12 | a19034eb0b6692a6 |
+| kodecs-h264-main | camera-1080p/6000k | 2 | 19.2 | 18.8 | 27.3 | 30.5 | 6097 | 41.12 | a19034eb0b6692a6 |
+| kodecs-h264-main | camera-1080p/6000k | 4 | 10.4 | 10.1 | 14.3 | 16.8 | 6097 | 41.12 | a19034eb0b6692a6 |
+| kodecs-h264-main | camera-1080p/6000k | 8 | 6.1 | 6.0 | 8.5 | 14.5 | 6097 | 41.12 | a19034eb0b6692a6 |
+| kodecs-h264 | camera-720p/1500k | 1 | 7.1 | 6.9 | 10.3 | 12.9 | 1534 | 36.69 | b986e6a1d2a20c07 |
+| kodecs-h264 | camera-720p/1500k | 2 | 5.9 | 5.8 | 8.5 | 9.9 | 1534 | 36.69 | b986e6a1d2a20c07 |
+| kodecs-h264 | camera-720p/1500k | 4 | 3.3 | 3.3 | 4.6 | 5.3 | 1534 | 36.69 | b986e6a1d2a20c07 |
+| kodecs-h264 | camera-720p/1500k | 8 | 2.0 | 2.0 | 2.6 | 3.0 | 1534 | 36.69 | b986e6a1d2a20c07 |
+| kodecs-h264-main | camera-720p/1500k | 1 | 8.0 | 8.2 | 10.9 | 13.6 | 1516 | 37.50 | 28d278f00d552ef8 |
+| kodecs-h264-main | camera-720p/1500k | 2 | 6.4 | 6.7 | 8.5 | 10.2 | 1516 | 37.50 | 28d278f00d552ef8 |
+| kodecs-h264-main | camera-720p/1500k | 4 | 3.6 | 3.7 | 4.8 | 5.5 | 1516 | 37.50 | 28d278f00d552ef8 |
+| kodecs-h264-main | camera-720p/1500k | 8 | 2.4 | 2.4 | 3.2 | 3.7 | 1516 | 37.50 | 28d278f00d552ef8 |
+| kodecs-h264 | camera-720p/3000k | 1 | 9.0 | 8.8 | 12.9 | 15.9 | 3070 | 39.87 | 1f839486738db118 |
+| kodecs-h264 | camera-720p/3000k | 2 | 7.2 | 7.2 | 10.0 | 11.6 | 3070 | 39.87 | 1f839486738db118 |
+| kodecs-h264 | camera-720p/3000k | 4 | 4.0 | 3.9 | 5.5 | 6.2 | 3070 | 39.87 | 1f839486738db118 |
+| kodecs-h264 | camera-720p/3000k | 8 | 2.4 | 2.4 | 3.1 | 3.5 | 3070 | 39.87 | 1f839486738db118 |
+| kodecs-h264-main | camera-720p/3000k | 1 | 9.9 | 9.9 | 14.0 | 19.4 | 3050 | 40.62 | af467a7dd9de9302 |
+| kodecs-h264-main | camera-720p/3000k | 2 | 7.7 | 7.7 | 10.6 | 13.6 | 3050 | 40.62 | af467a7dd9de9302 |
+| kodecs-h264-main | camera-720p/3000k | 4 | 4.3 | 4.3 | 5.7 | 7.5 | 3050 | 40.62 | af467a7dd9de9302 |
+| kodecs-h264-main | camera-720p/3000k | 8 | 2.8 | 2.8 | 3.9 | 6.3 | 3050 | 40.62 | af467a7dd9de9302 |
+| kodecs-h264 | screen-1080p/3000k | 1 | 7.1 | 6.1 | 12.4 | 12.8 | 2992 | 43.01 | f31e80d317296fbb |
+| kodecs-h264 | screen-1080p/3000k | 2 | 6.8 | 6.0 | 10.8 | 10.5 | 2992 | 43.01 | f31e80d317296fbb |
+| kodecs-h264 | screen-1080p/3000k | 4 | 3.9 | 3.5 | 6.4 | 6.1 | 2992 | 43.01 | f31e80d317296fbb |
+| kodecs-h264 | screen-1080p/3000k | 8 | 2.5 | 2.3 | 4.4 | 3.7 | 2992 | 43.01 | f31e80d317296fbb |
+| kodecs-h264-main | screen-1080p/3000k | 1 | 7.0 | 6.0 | 13.4 | 19.8 | 2964 | 44.00 | 2e57b04e474de77a |
+| kodecs-h264-main | screen-1080p/3000k | 2 | 6.7 | 5.9 | 11.2 | 16.1 | 2964 | 44.00 | 2e57b04e474de77a |
+| kodecs-h264-main | screen-1080p/3000k | 4 | 3.9 | 3.5 | 6.7 | 10.1 | 2964 | 44.00 | 2e57b04e474de77a |
+| kodecs-h264-main | screen-1080p/3000k | 8 | 2.7 | 2.4 | 4.8 | 8.1 | 2964 | 44.00 | 2e57b04e474de77a |
+| kodecs-h264 | screen-1080p/6000k | 1 | 7.0 | 6.2 | 13.6 | 11.6 | 4860 | 52.45 | fdc7340f2095bade |
+| kodecs-h264 | screen-1080p/6000k | 2 | 6.8 | 6.2 | 12.3 | 10.0 | 4860 | 52.45 | fdc7340f2095bade |
+| kodecs-h264 | screen-1080p/6000k | 4 | 4.0 | 3.7 | 7.3 | 5.6 | 4860 | 52.45 | fdc7340f2095bade |
+| kodecs-h264 | screen-1080p/6000k | 8 | 2.5 | 2.5 | 5.6 | 3.4 | 4860 | 52.45 | fdc7340f2095bade |
+| kodecs-h264-main | screen-1080p/6000k | 1 | 6.8 | 5.6 | 14.8 | 21.8 | 3455 | 52.85 | 2d79181c436c2c63 |
+| kodecs-h264-main | screen-1080p/6000k | 2 | 6.4 | 5.5 | 12.9 | 17.2 | 3455 | 52.85 | 2d79181c436c2c63 |
+| kodecs-h264-main | screen-1080p/6000k | 4 | 3.7 | 3.2 | 7.8 | 11.0 | 3455 | 52.85 | 2d79181c436c2c63 |
+| kodecs-h264-main | screen-1080p/6000k | 8 | 2.5 | 2.1 | 5.6 | 9.0 | 3455 | 52.85 | 2d79181c436c2c63 |
+| kodecs-h264 | screen-720p/1500k | 1 | 3.5 | 3.1 | 6.5 | 6.1 | 1395 | 40.00 | a0679ee984d6d45c |
+| kodecs-h264 | screen-720p/1500k | 2 | 3.2 | 2.9 | 5.7 | 5.0 | 1395 | 40.00 | a0679ee984d6d45c |
+| kodecs-h264 | screen-720p/1500k | 4 | 1.9 | 1.8 | 3.4 | 2.8 | 1395 | 40.00 | a0679ee984d6d45c |
+| kodecs-h264 | screen-720p/1500k | 8 | 1.3 | 1.3 | 2.3 | 1.8 | 1395 | 40.00 | a0679ee984d6d45c |
+| kodecs-h264-main | screen-720p/1500k | 1 | 3.7 | 3.6 | 7.8 | 7.9 | 1440 | 40.43 | cf5fee1561a4b3b9 |
+| kodecs-h264-main | screen-720p/1500k | 2 | 3.4 | 3.3 | 6.4 | 6.3 | 1440 | 40.43 | cf5fee1561a4b3b9 |
+| kodecs-h264-main | screen-720p/1500k | 4 | 2.0 | 2.0 | 3.8 | 3.9 | 1440 | 40.43 | cf5fee1561a4b3b9 |
+| kodecs-h264-main | screen-720p/1500k | 8 | 1.5 | 1.5 | 2.7 | 3.1 | 1440 | 40.43 | cf5fee1561a4b3b9 |
+| kodecs-h264 | screen-720p/3000k | 1 | 3.8 | 3.9 | 7.1 | 5.9 | 2719 | 45.56 | 113e6e8418cc191f |
+| kodecs-h264 | screen-720p/3000k | 2 | 3.5 | 3.4 | 6.3 | 4.7 | 2719 | 45.56 | 113e6e8418cc191f |
+| kodecs-h264 | screen-720p/3000k | 4 | 2.0 | 2.1 | 3.6 | 2.8 | 2719 | 45.56 | 113e6e8418cc191f |
+| kodecs-h264 | screen-720p/3000k | 8 | 1.4 | 1.5 | 2.4 | 1.8 | 2719 | 45.56 | 113e6e8418cc191f |
+| kodecs-h264-main | screen-720p/3000k | 1 | 4.2 | 4.1 | 10.7 | 12.4 | 2976 | 43.17 | 9976d03ee8b1ecd3 |
+| kodecs-h264-main | screen-720p/3000k | 2 | 3.7 | 3.8 | 7.4 | 9.6 | 2976 | 43.17 | 9976d03ee8b1ecd3 |
+| kodecs-h264-main | screen-720p/3000k | 4 | 2.3 | 2.3 | 5.6 | 6.7 | 2976 | 43.17 | 9976d03ee8b1ecd3 |
+| kodecs-h264-main | screen-720p/3000k | 8 | 1.6 | 1.7 | 4.7 | 5.6 | 2976 | 43.17 | 9976d03ee8b1ecd3 |
+| kodecs-h264 | slides-1080p/3000k | 1 | 6.0 | 4.7 | 19.6 | 14.8 | 2175 | 57.21 | 62cc6804ec6b35ce |
+| kodecs-h264 | slides-1080p/3000k | 2 | 6.1 | 5.1 | 15.9 | 11.8 | 2175 | 57.21 | 62cc6804ec6b35ce |
+| kodecs-h264 | slides-1080p/3000k | 4 | 3.3 | 2.7 | 9.3 | 6.5 | 2175 | 57.21 | 62cc6804ec6b35ce |
+| kodecs-h264 | slides-1080p/3000k | 8 | 2.1 | 1.7 | 6.4 | 4.5 | 2175 | 57.21 | 62cc6804ec6b35ce |
+| kodecs-h264-main | slides-1080p/3000k | 1 | 5.9 | 4.8 | 26.5 | 19.0 | 1607 | 65.95 | 05224cb29dcbfeb7 |
+| kodecs-h264-main | slides-1080p/3000k | 2 | 5.7 | 4.8 | 20.4 | 14.3 | 1607 | 65.95 | 05224cb29dcbfeb7 |
+| kodecs-h264-main | slides-1080p/3000k | 4 | 3.3 | 2.7 | 14.3 | 9.1 | 1607 | 65.95 | 05224cb29dcbfeb7 |
+| kodecs-h264-main | slides-1080p/3000k | 8 | 2.0 | 1.6 | 10.4 | 7.2 | 1607 | 65.95 | 05224cb29dcbfeb7 |
+| kodecs-h264 | slides-1080p/6000k | 1 | 5.8 | 4.7 | 19.7 | 14.3 | 2229 | 48.07 | b3763a97ff8f4526 |
+| kodecs-h264 | slides-1080p/6000k | 2 | 5.7 | 5.0 | 15.9 | 11.9 | 2229 | 48.07 | b3763a97ff8f4526 |
+| kodecs-h264 | slides-1080p/6000k | 4 | 3.2 | 2.7 | 8.8 | 6.4 | 2229 | 48.07 | b3763a97ff8f4526 |
+| kodecs-h264 | slides-1080p/6000k | 8 | 2.1 | 1.6 | 6.6 | 4.0 | 2229 | 48.07 | b3763a97ff8f4526 |
+| kodecs-h264-main | slides-1080p/6000k | 1 | 5.4 | 4.7 | 27.5 | 20.8 | 1509 | 76.58 | 858c09a5c1e4384d |
+| kodecs-h264-main | slides-1080p/6000k | 2 | 5.3 | 4.8 | 21.2 | 15.7 | 1509 | 76.58 | 858c09a5c1e4384d |
+| kodecs-h264-main | slides-1080p/6000k | 4 | 3.0 | 2.7 | 15.2 | 10.9 | 1509 | 76.58 | 858c09a5c1e4384d |
+| kodecs-h264-main | slides-1080p/6000k | 8 | 1.9 | 1.6 | 11.2 | 8.8 | 1509 | 76.58 | 858c09a5c1e4384d |
+| kodecs-h264 | slides-720p/1500k | 1 | 2.9 | 2.1 | 11.2 | 7.5 | 1181 | 47.36 | 18d3d76d3e44b0ae |
+| kodecs-h264 | slides-720p/1500k | 2 | 2.9 | 2.3 | 9.6 | 6.1 | 1181 | 47.36 | 18d3d76d3e44b0ae |
+| kodecs-h264 | slides-720p/1500k | 4 | 1.7 | 1.3 | 5.0 | 3.5 | 1181 | 47.36 | 18d3d76d3e44b0ae |
+| kodecs-h264 | slides-720p/1500k | 8 | 1.1 | 0.8 | 3.1 | 2.4 | 1181 | 47.36 | 18d3d76d3e44b0ae |
+| kodecs-h264-main | slides-720p/1500k | 1 | 3.2 | 2.2 | 14.2 | 9.8 | 1286 | 45.53 | cbf93f78c32696c9 |
+| kodecs-h264-main | slides-720p/1500k | 2 | 3.0 | 2.3 | 10.6 | 7.4 | 1286 | 45.53 | cbf93f78c32696c9 |
+| kodecs-h264-main | slides-720p/1500k | 4 | 1.8 | 1.2 | 8.0 | 5.0 | 1286 | 45.53 | cbf93f78c32696c9 |
+| kodecs-h264-main | slides-720p/1500k | 8 | 1.2 | 0.8 | 5.1 | 3.7 | 1286 | 45.53 | cbf93f78c32696c9 |
+| kodecs-h264 | slides-720p/3000k | 1 | 2.5 | 2.1 | 10.2 | 8.0 | 1414 | 68.20 | 645f6fe974687689 |
+| kodecs-h264 | slides-720p/3000k | 2 | 2.6 | 2.3 | 8.4 | 6.4 | 1414 | 68.20 | 645f6fe974687689 |
+| kodecs-h264 | slides-720p/3000k | 4 | 1.4 | 1.2 | 5.0 | 3.5 | 1414 | 68.20 | 645f6fe974687689 |
+| kodecs-h264 | slides-720p/3000k | 8 | 0.9 | 0.8 | 3.0 | 2.3 | 1414 | 68.20 | 645f6fe974687689 |
+| kodecs-h264-main | slides-720p/3000k | 1 | 2.7 | 2.1 | 16.1 | 11.6 | 1233 | 69.74 | 960600f0a9508dd1 |
+| kodecs-h264-main | slides-720p/3000k | 2 | 2.7 | 2.2 | 12.0 | 8.7 | 1233 | 69.74 | 960600f0a9508dd1 |
+| kodecs-h264-main | slides-720p/3000k | 4 | 1.5 | 1.2 | 9.2 | 6.3 | 1233 | 69.74 | 960600f0a9508dd1 |
+| kodecs-h264-main | slides-720p/3000k | 8 | 1.1 | 0.8 | 6.4 | 4.7 | 1233 | 69.74 | 960600f0a9508dd1 |
 ## H.264 decode timing
 
 CPU time decodes the whole clip once: compare decoder speed by it, not by latency.
@@ -213,22 +273,22 @@ is a comparison rather than a correctness claim.
 
 | clip | decoder | CPU ms/clip | mean latency us | max latency us | max delayed units |
 |---|---|---:|---:|---:|---:|
-| BA1_FT_C | kodecs | 39.5 | 132.2 | 626.9 | 0 |
-| BA1_FT_C | kodecs_packets | 41.2 | 53.9 | 87.7 | 0 |
-| BA1_FT_C | ffmpeg | 35.3 | 816.8 | 1009.2 | 6 |
-| BA1_FT_C | openh264 | 40.2 | 134.5 | 463.8 | 0 |
-| HCAFR4_HHI_A | kodecs | 29.2 | 16231.0 | 29289.0 | 9 |
-| HCAFR4_HHI_A | kodecs_packets | 33.6 | 15284.0 | 30037.0 | 9 |
-| HCAFR4_HHI_A | ffmpeg | 34.7 | 19299.4 | 34893.2 | 9 |
-| HCAFR4_HHI_A | openh264 | 55.8 | 10563.0 | 21389.0 | 3 |
-| nvenc-camera-baseline-720p | kodecs | 67.2 | 1122.8 | 3629.6 | 0 |
-| nvenc-camera-baseline-720p | kodecs_packets | 67.6 | 89.0 | 164.6 | 0 |
-| nvenc-camera-baseline-720p | ffmpeg | 59.1 | 986.8 | 2467.1 | 0 |
-| nvenc-camera-baseline-720p | openh264 | 67.5 | 1127.2 | 3183.6 | 0 |
-| nvenc-camera-high-1080p | kodecs | 210.4 | 6867.4 | 18829.0 | 3 |
-| nvenc-camera-high-1080p | kodecs_packets | 213.0 | 3422.8 | 13394.4 | 3 |
-| nvenc-camera-high-1080p | ffmpeg | 198.4 | 6498.0 | 18260.2 | 3 |
-| nvenc-camera-high-1080p | openh264 | 342.9 | 11183.8 | 33055.4 | 3 |
+| BA1_FT_C | kodecs | 70.2 | 234.8 | 837.9 | 0 |
+| BA1_FT_C | kodecs_packets | 71.9 | 95.7 | 148.8 | 0 |
+| BA1_FT_C | ffmpeg | 33.3 | 766.0 | 1004.3 | 6 |
+| BA1_FT_C | openh264 | 36.8 | 123.0 | 465.9 | 0 |
+| HCAFR4_HHI_A | kodecs | 32.1 | 17708.6 | 32087.4 | 9 |
+| HCAFR4_HHI_A | kodecs_packets | 37.5 | 17006.6 | 33433.0 | 9 |
+| HCAFR4_HHI_A | ffmpeg | 34.3 | 18963.7 | 34265.0 | 9 |
+| HCAFR4_HHI_A | openh264 | 50.5 | 9523.9 | 19302.0 | 3 |
+| nvenc-camera-baseline-720p | kodecs | 111.7 | 1859.7 | 5472.1 | 0 |
+| nvenc-camera-baseline-720p | kodecs_packets | 111.4 | 149.3 | 265.4 | 0 |
+| nvenc-camera-baseline-720p | ffmpeg | 56.9 | 948.3 | 2436.4 | 0 |
+| nvenc-camera-baseline-720p | openh264 | 63.9 | 1063.8 | 3196.4 | 0 |
+| nvenc-camera-high-1080p | kodecs | 280.7 | 9144.0 | 24480.0 | 3 |
+| nvenc-camera-high-1080p | kodecs_packets | 281.1 | 4556.9 | 17627.0 | 3 |
+| nvenc-camera-high-1080p | ffmpeg | 186.7 | 6086.8 | 17386.6 | 3 |
+| nvenc-camera-high-1080p | openh264 | 310.1 | 10067.0 | 29786.0 | 3 |
 ## Opus timing
 
 Representative 10 ms CELT decode and encode cases show scalar and SIMD `libopus 1.6.1` beside
@@ -236,12 +296,12 @@ Representative 10 ms CELT decode and encode cases show scalar and SIMD `libopus 
 
 | operation | implementation | user ns/item | instructions/item |
 |---|---|---:|---:|
-| decode | kodecs-opus | 1397 | 27986 |
-| decode | libopus-1.6.1 | 1465 | 26645 |
-| decode | libopus-1.6.1-simd | 1445 | 26330 |
-| encode | kodecs-opus | 5382 | 94928 |
-| encode | libopus-1.6.1 | 5621 | 99161 |
-| encode | libopus-1.6.1-simd | 4563 | 82796 |
+| decode | kodecs-opus | 1172 | 18852 |
+| decode | libopus-1.6.1 | 1412 | 26632 |
+| decode | libopus-1.6.1-simd | 1405 | 26317 |
+| encode | kodecs-opus | 4026 | 70873 |
+| encode | libopus-1.6.1 | 5435 | 99304 |
+| encode | libopus-1.6.1-simd | 4432 | 82937 |
 ## Decoding moq-audio's streams
 
 Each cell is bit-exact, or how many samples differ and the SNR against the reference.
@@ -324,13 +384,16 @@ The complete swole JSON is in `.tmp/bench-report/`.
 
 | artifact | bytes | delta over empty |
 |---|---:|---:|
-| h264-syntax | 398192 | 52440 |
-| h264-decode | 677880 | 332128 |
-| h264-decode-encode | 840216 | 494464 |
-| opus-decode | 587856 | 242104 |
-| opus-decode-encode | 930192 | 584440 |
+| h264-syntax | 539680 | 193928 |
+| h264-decode | 1075632 | 729880 |
+| h264-decode-encode | 1424216 | 1078464 |
+| opus-decode | 562544 | 216792 |
+| opus-decode-encode | 938160 | 592408 |
+| aac-decode | 574608 | 228856 |
+| aac-decode-encode | 680744 | 334992 |
+| aec-process | 531360 | 185608 |
 
-Native probes use the Cargo release profile with symbol stripping; Wasm uses opt-level=z and LTO.
+Native probes use the Cargo release profile with symbol stripping.
 
 Shared reference libraries report the text section for comparison.
 
@@ -341,11 +404,16 @@ Shared reference libraries report the text section for comparison.
 | x264 | 2307722 |
 | libopus-1.6.1 | 438137 |
 
-Wasm probe status: available. The probe is `kodecs-h264` with `decode` alone; brotli and gzip compress the `wasm-opt` output.
+WebAssembly probes target `wasm32-unknown-unknown` with `opt-level=z`, fat LTO, one codegen unit and stripped symbols.
+The `-simd128` rows enable SIMD. Brotli and gzip compress the `wasm-opt -Oz` output. All sizes are in bytes.
 
-| wasm artifact | bytes |
-|---|---:|
-| wasm-opt-Oz | 195075 |
-| wasm-raw | 221045 |
-| wasm-brotli | 70605 |
-| wasm-gzip | 83392 |
+| Wasm probe | raw | wasm-opt -Oz | Brotli -q 11 | gzip -9 |
+|---|---:|---:|---:|---:|
+| h264-decode | 270170 | 238966 | 91625 | 107954 |
+| h264-decode-simd128 | 288556 | 259332 | 95123 | 112261 |
+| opus-decode-simd128 | 161718 | 145943 | 65401 | 73382 |
+| opus-decode-encode-simd128 | 367388 | 332022 | 149403 | 169721 |
+| aac-decode-simd128 | 178871 | 164677 | 71611 | 84306 |
+| aac-decode-encode-simd128 | 209014 | 189168 | 80316 | 94747 |
+| aec-process-simd128 | 83390 | 71239 | 28476 | 32814 |
+| yuv-simd128 | 84381 | 61404 | 19213 | 23366 |
