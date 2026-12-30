@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::kernels::{Block, Kernels, Taps, runs};
+use super::kernels::Block;
 use crate::decode::mc::{self, PAD, Plane};
 
 /// How many of a padded plane's rows a [`Band`] starts blocks on.
@@ -27,7 +27,6 @@ pub struct Halves {
 	bands: Vec<Band>,
 	/// The next band for [`fill`](Self::fill) to interpolate.
 	next: AtomicUsize,
-	kernels: Kernels,
 	/// The decoder's interpolation kernels.
 	mc: mc::Kernels,
 }
@@ -44,12 +43,11 @@ struct Band {
 
 impl Halves {
 	/// Those of pictures of `plane`'s size.
-	pub fn new(plane: &Plane, kernels: Kernels) -> Self {
+	pub fn new(plane: &Plane) -> Self {
 		let bands = (plane.height + 2 * PAD).div_ceil(BAND);
 		Self {
 			bands: std::iter::repeat_with(Band::default).take(bands).collect(),
 			next: AtomicUsize::new(0),
-			kernels,
 			mc: mc::Kernels::Simd,
 		}
 	}
@@ -200,7 +198,7 @@ impl Halves {
 		let samples = band.samples.get_or_init(|| {
 			let mut samples = std::mem::take(&mut *band.spare.lock().unwrap_or_else(PoisonError::into_inner));
 			samples.resize(ROWS * 3 * plane.stride, 0);
-			interpolate(self.kernels, plane, first, &mut samples);
+			interpolate(plane, first, &mut samples);
 			samples
 		});
 		(first, samples)
@@ -209,30 +207,14 @@ impl Halves {
 
 /// Interpolates the [`Band`] from row `first` of the padded `plane` into `samples`, where the filters
 /// read no further than the padding.
-fn interpolate(kernels: Kernels, plane: &Plane, first: usize, samples: &mut [u8]) {
+fn interpolate(plane: &Plane, first: usize, samples: &mut [u8]) {
 	let stride = plane.stride;
-	let len = stride - BEFORE - AFTER;
-	let row = |row: usize| &plane.data[row * stride..][..stride];
-	// Of the six rows around the current one.
-	let mut sums: [Vec<Taps>; 6] = std::array::from_fn(|_| vec![Taps::default(); runs(len)]);
 	let rows = first.max(BEFORE)..(first + ROWS).min(plane.height + 2 * PAD - AFTER);
-	for (sums, at) in sums[1..].iter_mut().zip(rows.start - BEFORE..) {
-		kernels.across(row(at), sums);
-	}
-	for (at, out) in rows
-		.clone()
-		.zip(samples.chunks_exact_mut(3 * stride).skip(rows.start - first))
-	{
-		sums.rotate_left(1);
-		kernels.across(row(at + AFTER), &mut sums[BEFORE + AFTER]);
-		let (b, out) = out.split_at_mut(stride);
-		let (h, j) = out.split_at_mut(stride);
-		kernels.halves(
-			std::array::from_fn(|k| &row(at + k - BEFORE)[BEFORE..][..len]),
-			sums.each_ref().map(Vec::as_slice),
-			[b, h, j].map(|out| &mut out[BEFORE..][..len]),
-		);
-	}
+	// Of the six rows around the current one.
+	let mut sums = vec![0; 6 * stride];
+	let out = &mut samples[3 * stride * (rows.start - first)..];
+	let done = crate::api::interpolate(&plane.data, stride, rows.start, rows.len(), &mut sums, out);
+	assert!(done, "a padded plane holds a band's footprints");
 }
 
 /// Averages the rows of `w` samples of `a` and `b`, rounding up, into those of `out`.

@@ -1,0 +1,72 @@
+//! Chroma prediction from anywhere, even past the edges of the reference (8.4.2.2.2).
+
+use crate::{Block, Write};
+
+ghost { from native.List use get_or };
+ghost { from RattleIntegers.Integer use magnitude };
+
+/// One coordinate of a sample, which past either edge repeats the edge's (8-262 and 8-263).
+#[inline(always)]
+fn clamped(at: i32, more: usize, size: usize) -> usize
+    requires { (0 < size) × (size < 2 ^ 31) × (more ≤ 8) }
+    ensures { (result ≡ specs.clamped at more size) × (result < size) }
+{
+    let at = at as i64 + more as i64;
+    if at < 0 { 0 } else if at < size as i64 { at as usize } else { size - 1 }
+}
+
+/// The 9 by 9 samples from (`x`, `y`) on.
+fn patch(src: &[u8], stride: usize, height: usize, x: i32, y: i32) -> [u8; 81]
+    requires { (0 < stride) × (stride < 2 ^ 31) × (0 < height) × (height < 2 ^ 31) × (stride * height ≤ length src.now) }
+    ensures { result ≡ specs.patch src.now stride height x y }
+{
+    let mut patch = [0u8; 81];
+    let mut i = 0;
+    'samples: while i < 81 {
+        patch[i] = src[clamped(y, i / 9, height) * stride + clamped(x, i % 9, stride)];
+        i += 1;
+    }
+    patch
+}
+
+/// Writes a block of one plane of chroma from (`x`, `y`) of a reference of `height` rows of `stride` samples, displaced
+/// by eighths of a sample across and down. What it reads past an edge repeats the edge, so padding may be part of the
+/// reference. It is `false`, and writes nothing, unless the reference and the block are there, the block is 2, 4 or 8
+/// wide and at most 8 high, and each fraction is below 8.
+pub fn chroma_clamped(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    size: [usize; 2],
+    across: u8,
+    down: u8,
+) -> bool
+    ensures refused { result ≡ false → dst.new ≡ dst.old }
+    ensures within {
+        result ≡ true → specs.Reaches x (get_or size 0 0) stride × specs.Reaches y (get_or size 1 0) height
+        → dst.new ≡ specs.painted false (specs.eighth across down src.now stride) (get_or size 0 0) dst_stride stride (get_or size 1 0) dst.old 0 (magnitude y * stride + magnitude x)
+    }
+    ensures past {
+        result ≡ true → (specs.Reaches x (get_or size 0 0) stride × specs.Reaches y (get_or size 1 0) height → ⊥)
+        → dst.new ≡ specs.painted false (specs.eighth across down (specs.patch src.now stride height x y) 9) (get_or size 0 0) dst_stride 9 (get_or size 1 0) dst.old 0 0
+    }
+{
+    let [wide, high] = size;
+    if stride == 0 || height == 0 || stride >> 31 != 0 || height >> 31 != 0 || wide > 8 || high > 8
+        || stride as u64 * height as u64 > src.len() as u64
+    {
+        return false;
+    }
+    if x >= 0 && y >= 0 && x as usize + wide < stride && y as usize + high < height {
+        let at = y as usize * stride + x as usize;
+        let block = Block { dst_stride, src_stride: stride, at, width: wide, height: high };
+        return crate::chroma(dst, src, block, across, down, Write::Put);
+    }
+    let patch = patch(src, stride, height, x, y);
+    let block = Block { dst_stride, src_stride: 9, at: 0, width: wide, height: high };
+    crate::chroma(dst, &patch, block, across, down, Write::Put)
+}

@@ -100,16 +100,16 @@ row-within limit (first ∷ m) p zero is = subst (TransformWithin limit) (some-i
 row-within limit (first ∷ m) p (suc i) is = row-within limit m (Exact.split limit first (joined m) p).1 i is
 
 pub transform_scalar-hadamard_rows-hadamard-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-requires-goal {𝓁}
-transform_scalar-hadamard_rows-hadamard-requires known = row-within 1020 known.args.m known.requires 0 known.element-m.is
+transform_scalar-hadamard_rows-hadamard-requires known = row-within 131072 known.args.m known.requires 0 known.element-m.is
 
 pub transform_scalar-hadamard_rows-hadamard-2-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-2-requires-goal {𝓁}
-transform_scalar-hadamard_rows-hadamard-2-requires known = row-within 1020 known.args.m known.requires 1 known.element-m-2.is
+transform_scalar-hadamard_rows-hadamard-2-requires known = row-within 131072 known.args.m known.requires 1 known.element-m-2.is
 
 pub transform_scalar-hadamard_rows-hadamard-3-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-3-requires-goal {𝓁}
-transform_scalar-hadamard_rows-hadamard-3-requires known = row-within 1020 known.args.m known.requires 2 known.element-m-3.is
+transform_scalar-hadamard_rows-hadamard-3-requires known = row-within 131072 known.args.m known.requires 2 known.element-m-3.is
 
 pub transform_scalar-hadamard_rows-hadamard-4-requires {𝓁} : transform_scalar-hadamard_rows-hadamard-4-requires-goal {𝓁}
-transform_scalar-hadamard_rows-hadamard-4-requires known = row-within 1020 known.args.m known.requires 3 known.element-m-4.is
+transform_scalar-hadamard_rows-hadamard-4-requires known = row-within 131072 known.args.m known.requires 3 known.element-m-4.is
 
 pub transform_scalar-hadamard_rows-returns {𝓁} : transform_scalar-hadamard_rows-returns-goal {𝓁}
 transform_scalar-hadamard_rows-returns known =
@@ -195,7 +195,7 @@ weaker m n [] _ _ = tt
 weaker m n (x ∷ xs) le (p, ps) = (omega (p, le), weaker m n xs le ps)
 
 pub transform_scalar-satd-hadamard_rows-requires {𝓁} : transform_scalar-satd-hadamard_rows-requires-goal {𝓁}
-transform_scalar-satd-hadamard_rows-requires known = weaker 255 1020 _ omega known.residual.ensures.bounds
+transform_scalar-satd-hadamard_rows-requires known = weaker 255 131072 _ omega known.residual.ensures.bounds
 
 mod _ {d r t : List ℤ} (small : TransformWithin 255 d) where
   one-pass : r ≡ each_row hadamard d → t ≡ transposed r → TransformWithin 1020 t
@@ -215,8 +215,8 @@ mod _ {d r t : List ℤ} (small : TransformWithin 255 d) where
       (transposed-within 9180 (each_row core t) (each-row-within 1530 6 core t omega omega omega omega (one-core r-is t-is)))
 
 pub transform_scalar-satd-hadamard_rows-m-requires {𝓁} : transform_scalar-satd-hadamard_rows-m-requires-goal {𝓁}
-transform_scalar-satd-hadamard_rows-m-requires known =
-    one-pass known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value
+transform_scalar-satd-hadamard_rows-m-requires known = weaker 1020 131072 _ omega
+    (one-pass known.residual.ensures.bounds known.hadamard_rows.ensures.value known.transposed.ensures.value)
 
 pub transform_scalar-satd-sum-requires {𝓁} : transform_scalar-satd-sum-requires-goal {𝓁}
 transform_scalar-satd-sum-requires known = row-within 4080 known.hadamard_rows-m.result

@@ -10,9 +10,7 @@ without `"requires ..."`—and add diff-scoped `cargo-semver-checks` to Linux
 `just ci` so accidental public API and `RefUnwindSafe` regressions (like
 `#831`) fail in the merge queue before landing on `main`.
 
-Non-goals: eliminating the last handwritten SIMD `unsafe` in
-`kodecs-h264/src/encode/kernels.rs` (owned by
-[encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)); adding
+Non-goals: adding
 `specs/Allows.antt` to the remaining uncertified crates (owned by
 [srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md));
 changing `just/nightly.just`'s full-workspace `just semver` semantics on
@@ -45,8 +43,7 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
      `kodecs-nvenc`, `kodecs-videotoolbox`, `kodecs-mediafoundation`,
      `kodecs-vkvideo`, `kodecs-mediacodec`, `*-harness`, `*-reference`) and
      fail on any `unsafe` code outside comments/strings unless the path is in an
-     explicit shrinking allowlist (today only
-     `kodecs-h264/src/encode/kernels.rs` and test-only
+     explicit shrinking allowlist (today only test-only
      `kodecs-rtmp/src/amf0/allocation.rs`). Also add `#![deny(unsafe_code)]` /
      per-module `#[forbid(unsafe_code)]` consistency check where practical.
    - **MoQ independence**: fail if any workspace `Cargo.toml` declares a
@@ -87,4 +84,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
 - [rattle-ref-unwind-safe](/quest/m0/rattle-ref-unwind-safe.md) - restores `RefUnwindSafe` across Rattle crates after `#831`
 - [kodecs#821](https://github.com/moq-dev/kodecs/pull/821) - shrinks the `specs/Allows.antt` allowlist
-- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - retires the last `kodecs-h264/src/encode/kernels.rs` entry from the `unsafe` allowlist

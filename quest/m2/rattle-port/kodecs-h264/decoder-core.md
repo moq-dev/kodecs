@@ -19,8 +19,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`) and further split 2026-12-28
 retirement moved to
 decoder entropy and macroblock (completed)
 (Wave 2), leaving slice reconstruction and decoder coordination here as a
-focused Wave 3 `[M]` quest that runs in parallel with
-[encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md).
+focused Wave 3 `[M]` quest. The encoder's half is completed.
 
 - Port `kodecs-h264/src/decode/{slice,slice/cabac,slice/inter}.rs` (CABAC
   macroblock-layer parsing, MV/direct/colocated prediction, edge-emulated
@@ -38,14 +37,12 @@ focused Wave 3 `[M]` quest that runs in parallel with
   `syntax::PocTracker` (backed by `poc.rt` without duplicating type-1/type-2 POC math) in the
   `#[forbid(unsafe_code)]` Rust shell. Keep the clean-room rule from
   `AGENTS.md` and fail unsupported streams loudly.
-- Preserve `decode/slice/inter.rs`'s `chroma_padded` helper while
-  [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) still calls it (or
-  delete it cleanly if `encoder.md` already migrated off it).
+- Delete `decode/slice/inter.rs`'s test-only `chroma_padded` helper: the encoder calls
+  `encode_chroma.rt` instead, which this quest's own edge-emulated chroma may reuse.
 - Update `kodecs-h264/README.md` and decoder trust-boundary docs to distinguish
   Rattle MIR proofs, generated `mir2rs` runtime checks, thin-shell checks, and
-  conformance, fuzz, sanitizer, and reference tests. If this quest is the final
-  remaining child in `quest/m2/rattle-port/kodecs-h264/` (after
-  [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) has landed), also
+  conformance, fuzz, sanitizer, and reference tests. As the last port in
+  `quest/m2/rattle-port/kodecs-h264/`, also
   remove any leftover unused items in `decode/tables.rs` and file the upstream
   `kixel-ai/snek` retirement issue for `rattle/kodecs_h264` and
   `rattle/h264_transform` once unique parity vectors are permanent tests here.
@@ -61,5 +58,4 @@ focused Wave 3 `[M]` quest that runs in parallel with
 
 ## Related
 
-- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - parallel Wave 3 sibling
 - [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md) - moves `kodecs-h264/src/engine.rt` into `rattle/rbsp`

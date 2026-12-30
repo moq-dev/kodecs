@@ -1,0 +1,106 @@
+//! The forward DC transforms and their quantization, the inverse of the decoder's (8.5.10 and 8.5.11) with flat scaling
+//! matrices.
+
+use crate::transform_scalar::{hadamard_rows, transposed};
+
+ghost { from std.List use map };
+ghost { from RattleIntegers.Integer use floor_div };
+
+/// The multipliers of a DC coefficient, by the remainder of a QP by 6.
+const WEIGHTS: [u32; 6] = [13107, 11916, 10082, 9362, 8192, 7282];
+
+/// A QP's multiplier.
+#[inline(always)]
+fn weight(qp: u8) -> u32
+    requires { qp < 52 }
+    ensures { (result ≡ specs.weight qp 0) × (result ≤ 13107) }
+{
+    WEIGHTS[(qp % 6) as usize]
+}
+
+/// A transformed coefficient's level, rounded up over the last third of a step, as intra blocks favour.
+#[inline(always)]
+fn quantize(value: i32, weight: u32, shift: u32) -> i32
+    requires { specs.TransformWithin 262144 [ value ] × (weight ≤ 13107) × (16 ≤ shift) × (shift < 25) }
+    ensures { result ≡ specs.quantize weight shift value }
+{
+    let magnitude = ((value.unsigned_abs() * weight + (1u32 << shift) / 3) >> shift) as i32;
+    if value < 0 { -magnitude } else { magnitude }
+}
+
+/// The levels of a row's halves.
+#[inline(always)]
+fn quantize_halves(row: [i32; 4], weight: u32, shift: u32) -> [i32; 4]
+    requires { specs.TransformWithin 524288 row × (weight ≤ 13107) × (16 ≤ shift) × (shift < 25) }
+    ensures { result ≡ map (λ x. specs.quantize weight shift (floor_div x 2)) row }
+{
+    [
+        quantize(row[0] >> 1, weight, shift),
+        quantize(row[1] >> 1, weight, shift),
+        quantize(row[2] >> 1, weight, shift),
+        quantize(row[3] >> 1, weight, shift),
+    ]
+}
+
+/// A row of the blocks' coefficients.
+#[inline(always)]
+fn widened(a: i16, b: i16, c: i16, d: i16) -> [i32; 4]
+    ensures is { result ≡ [ a, b, c, d ] }
+    ensures bounds { specs.TransformWithin 32768 result }
+{
+    [a as i32, b as i32, c as i32, d as i32]
+}
+
+/// Intra 16x16's luma DC: the Hadamard transform of the 16 blocks' DC coefficients, by block in raster order, halved,
+/// then quantized in scan order. It is `None` for a QP over 51.
+pub fn quant_luma_dc(dc: [i16; 16], qp: u8) -> Option<[i32; 16]>
+    ensures {
+        elim result [
+            Some it ↦ it ≡ specs.luma_dc dc qp
+            | None ↦ 52 ≤ qp
+        ]
+    }
+{
+    if qp > 51 {
+        return None;
+    }
+    let (weight, shift) = (weight(qp), 16 + (qp / 6) as u32);
+    let rows = [
+        widened(dc[0], dc[1], dc[2], dc[3]),
+        widened(dc[4], dc[5], dc[6], dc[7]),
+        widened(dc[8], dc[9], dc[10], dc[11]),
+        widened(dc[12], dc[13], dc[14], dc[15]),
+    ];
+    let f = transposed(hadamard_rows(transposed(hadamard_rows(rows))));
+    let a = quantize_halves(f[0], weight, shift);
+    let b = quantize_halves(f[1], weight, shift);
+    let c = quantize_halves(f[2], weight, shift);
+    let d = quantize_halves(f[3], weight, shift);
+    Some([
+        a[0], a[1], b[0], c[0], b[1], a[2], a[3], b[2], c[1], d[0], d[1], c[2], b[3], c[3], d[2], d[3],
+    ])
+}
+
+/// 4:2:0 chroma DC: the 2x2 Hadamard transform of the four blocks' DC coefficients, quantized at QP'C, both in raster
+/// order. It is `None` for a QP over 51.
+pub fn quant_chroma_dc(dc: [i16; 4], qp: u8) -> Option<[i32; 4]>
+    ensures {
+        elim result [
+            Some it ↦ it ≡ specs.chroma_dc dc qp
+            | None ↦ 52 ≤ qp
+        ]
+    }
+{
+    if qp > 51 {
+        return None;
+    }
+    let (weight, shift) = (weight(qp), 16 + (qp / 6) as u32);
+    let (a, b, c, d) = (dc[0] as i32, dc[1] as i32, dc[2] as i32, dc[3] as i32);
+    let (p, q, r, s) = (a + b, a - b, c + d, c - d);
+    Some([
+        quantize(p + r, weight, shift),
+        quantize(q + s, weight, shift),
+        quantize(p - r, weight, shift),
+        quantize(q - s, weight, shift),
+    ])
+}

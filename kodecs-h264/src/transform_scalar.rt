@@ -3,7 +3,7 @@
 use crate::transform_blocks::Rows;
 use crate::{Coefficients, Levels, Qp};
 
-type Matrix = [[i32; 4]; 4];
+pub type Matrix = [[i32; 4]; 4];
 
 #[inline(always)]
 fn differences(src: [u8; 4], pred: [u8; 4]) -> [i32; 4]
@@ -34,7 +34,7 @@ fn residual(rows: Rows<4>) -> Matrix
 
 /// The columns, which take the place of the rows.
 #[inline(always)]
-fn transposed(m: Matrix) -> Matrix
+pub fn transposed(m: Matrix) -> Matrix
     ensures { specs.joined result ≡ specs.transposed (specs.joined m) }
 {
     [
@@ -47,7 +47,7 @@ fn transposed(m: Matrix) -> Matrix
 
 #[inline(always)]
 fn hadamard(x: [i32; 4]) -> [i32; 4]
-    requires { specs.TransformWithin 1020 x }
+    requires { specs.TransformWithin 131072 x }
     ensures { result ≡ specs.times specs.hadamard x }
 {
     let (a, b, c, d) = (x[0] + x[2], x[0] - x[2], x[1] - x[3], x[1] + x[3]);
@@ -56,8 +56,8 @@ fn hadamard(x: [i32; 4]) -> [i32; 4]
 
 /// The transform of each row.
 #[inline(always)]
-fn hadamard_rows(m: Matrix) -> Matrix
-    requires { specs.TransformWithin 1020 (specs.joined m) }
+pub fn hadamard_rows(m: Matrix) -> Matrix
+    requires { specs.TransformWithin 131072 (specs.joined m) }
     ensures { specs.joined result ≡ specs.each_row specs.hadamard (specs.joined m) }
 {
     [hadamard(m[0]), hadamard(m[1]), hadamard(m[2]), hadamard(m[3])]

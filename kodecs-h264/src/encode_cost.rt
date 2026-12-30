@@ -1,0 +1,38 @@
+//! The sums of absolute differences that the encoder's motion search ranks vectors by.
+
+use core::slice::copy_chunk_at;
+use std::simd::{num::*, prelude::*};
+
+/// Whether a slice has the 16 rows of 16 samples.
+#[inline(always)]
+fn has_macroblock(samples: &[u8], stride: usize) -> bool
+    ensures { result ≡ true → 15 * stride + 16 ≤ length samples.now }
+{
+    samples.len() >= 16 && stride <= (samples.len() - 16) / 15
+}
+
+/// The sums of the left and the right half of eight rows.
+#[inline(always)]
+fn sads16x8(a: &[u8], a_at: usize, a_stride: usize, b: &[u8], b_at: usize, b_stride: usize) -> [u32; 2]
+    requires { (a_at + 7 * a_stride + 16 ≤ length a.now) × (b_at + 7 * b_stride + 16 ≤ length b.now) }
+{
+    let mut sums = u16x16::splat(0);
+    for y in 0..8usize {
+        let p = u8x16::from_array(copy_chunk_at::<u8, 16>(a, a_at + y * a_stride));
+        let q = u8x16::from_array(copy_chunk_at::<u8, 16>(b, b_at + y * b_stride));
+        sums = sums + p.abs_diff(q).cast::<u16>();
+    }
+    let left: u16x8 = sums.shuffle(sums, [0, 1, 2, 3, 4, 5, 6, 7]);
+    let right: u16x8 = sums.shuffle(sums, [8, 9, 10, 11, 12, 13, 14, 15]);
+    [left.reduce_sum() as u32, right.reduce_sum() as u32]
+}
+
+/// The sum of absolute differences of each 8x8 quadrant of two 16x16 blocks, or `None` if a slice ends before its block.
+pub fn sads16x16(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> Option<[u32; 4]> {
+    if !has_macroblock(a, a_stride) || !has_macroblock(b, b_stride) {
+        return None;
+    }
+    let upper = sads16x8(a, 0, a_stride, b, 0, b_stride);
+    let lower = sads16x8(a, 8 * a_stride, a_stride, b, 8 * b_stride, b_stride);
+    Some([upper[0], upper[1], lower[0], lower[1]])
+}

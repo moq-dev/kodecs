@@ -1,0 +1,184 @@
+//! The half samples of a band of rows, for the encoder's motion search to share.
+
+use crate::rows::{Down, Rows, across, centers, halves};
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{LaneCount, SupportedLaneCount, prelude::*};
+
+/// How many samples a step takes.
+const RUN: usize = 32;
+
+/// The half samples right of whole ones, below them, and between four: `b`, `h` and `j`.
+#[derive(Clone, Copy)]
+struct Run<const W: usize>
+where
+    LaneCount<W>: SupportedLaneCount,
+{
+    b: Simd<u8, W>,
+    h: Simd<u8, W>,
+    j: Simd<u8, W>,
+}
+
+/// Those whose footprints start from `at` on, given the sums across its six rows.
+#[inline(always)]
+fn run<const W: usize>(
+    src: &[u8],
+    at: usize,
+    stride: usize,
+    s0: Simd<i16, W>,
+    s1: Simd<i16, W>,
+    s2: Simd<i16, W>,
+    s3: Simd<i16, W>,
+    s4: Simd<i16, W>,
+    s5: Simd<i16, W>,
+) -> Run<W>
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { specs.Inside W src.now at stride }
+    ensures b {
+        s2 ≡ specs.lanes W (λ i. specs.tapped src.now (at + 2 * stride + i) 1)
+        → result.b ≡ specs.lanes W (λ i. specs.across src.now stride (at + i))
+    }
+    ensures h { result.h ≡ specs.lanes W (λ i. specs.down src.now stride (at + i)) }
+    ensures j {
+        specs.IsAbove W (λ k i. specs.tapped src.now (at + k * stride + i) 1) s0 s1 s2 s3 s4
+        → s5 ≡ specs.lanes W (λ i. specs.tapped src.now (at + 5 * stride + i) 1)
+        → result.j ≡ specs.lanes W (λ i. specs.center src.now stride (at + i))
+    }
+{
+    let mut down: Down<W> = Down::start(src, at, stride);
+    Run {
+        b: halves(s2),
+        h: down.next(src, at, stride),
+        j: centers(s0, s1, s2, s3, s4, s5),
+    }
+}
+
+/// Where a step from `x` starts in a row of `len` samples. The last one overlaps the one before it.
+#[inline(always)]
+fn start<const W: usize>(x: usize, len: usize) -> usize
+    requires { W ≤ len }
+    ensures { (result ≤ x) × (result + W ≤ len) }
+{
+    if x < len - W { x } else { len - W }
+}
+
+/// The sums across the row of samples whose first tap is at `at`.
+#[inline(always)]
+fn sums_across<const W: usize>(src: &[u8], at: usize, len: usize, sums: &mut [i16], to: usize)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (0 < W) × (W ≤ len) × (at + len + 5 ≤ length src.now) × (to + len ≤ length sums.old) }
+    ensures { length sums.new ≡ length sums.old }
+{
+    let mut x = 0;
+    'runs: while x < len {
+        let i = start::<W>(x, len);
+        *chunk_at_mut::<i16, W>(sums, to + i) = across::<W>(src, at + i).to_array();
+        x += W;
+    }
+}
+
+/// Where in the sums those of the six rows of a footprint start, from the top.
+#[derive(Clone, Copy)]
+struct Six {
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+}
+
+/// One row of each kind of half samples, `stride` apart from `to` on. It adds the footprint's last row of sums.
+#[inline(always)]
+fn row<const W: usize>(
+    src: &[u8],
+    at: usize,
+    stride: usize,
+    len: usize,
+    sums: &mut [i16],
+    six: Six,
+    out: &mut [u8],
+    to: usize,
+)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (0 < W) × (W ≤ len) × (at + 5 * stride + len + 5 ≤ length src.now) }
+    requires places {
+        (six.a + len ≤ length sums.old) × (six.b + len ≤ length sums.old) × (six.c + len ≤ length sums.old)
+        × (six.d + len ≤ length sums.old) × (six.e + len ≤ length sums.old) × (six.f + len ≤ length sums.old)
+    }
+    requires room { to + 2 * stride + len ≤ length out.old }
+    ensures { (length sums.new ≡ length sums.old) × (length out.new ≡ length out.old) }
+{
+    let Six { a, b, c, d, e, f } = six;
+    let (last, below, center) = (at + 5 * stride, to + stride, to + 2 * stride);
+    let mut x = 0;
+    'runs: while x < len {
+        let i = start::<W>(x, len);
+        let sum = across::<W>(src, last + i);
+        let all = run::<W>(
+            src,
+            at + i,
+            stride,
+            Simd::from_array(copy_chunk_at::<i16, W>(sums, a + i)),
+            Simd::from_array(copy_chunk_at::<i16, W>(sums, b + i)),
+            Simd::from_array(copy_chunk_at::<i16, W>(sums, c + i)),
+            Simd::from_array(copy_chunk_at::<i16, W>(sums, d + i)),
+            Simd::from_array(copy_chunk_at::<i16, W>(sums, e + i)),
+            sum,
+        );
+        *chunk_at_mut::<i16, W>(sums, f + i) = sum.to_array();
+        *chunk_at_mut::<u8, W>(out, to + i) = all.b.to_array();
+        *chunk_at_mut::<u8, W>(out, below + i) = all.h.to_array();
+        *chunk_at_mut::<u8, W>(out, center + i) = all.j.to_array();
+        x += W;
+    }
+}
+
+/// Interpolates `rows` rows of `src` from row `first` on, whose rows are `stride` samples. Each gives three such rows
+/// in `out`: the half samples right of its whole ones, those below them, and those between four. It leaves out the first
+/// two samples of a row and the last three, whose footprints reach past it, and needs two rows above and three below.
+/// `sums` is room for six rows, and nothing in it is read before it is written. It is `false`, and writes nothing,
+/// unless all of that is there and a row has 37 samples or more.
+pub fn interpolate(
+    src: &[u8],
+    stride: usize,
+    first: usize,
+    rows: usize,
+    sums: &mut [i16],
+    out: &mut [u8],
+) -> bool
+    ensures lengths { (length sums.new ≡ length sums.old) × (length out.new ≡ length out.old) }
+    ensures refused { result ≡ false → (sums.new ≡ sums.old) × (out.new ≡ out.old) }
+{
+    if stride < RUN + 5 || stride > 65535 || first < 2 || first > 65535 || rows > 65535 {
+        return false;
+    }
+    let wide = stride as u64;
+    if (first as u64 + rows as u64 + 3) * wide > src.len() as u64
+        || 3 * rows as u64 * wide > out.len() as u64
+        || sums.len() < 6 * stride
+    {
+        return false;
+    }
+    let len = stride - 5;
+    let mut at = (first - 2) * stride;
+    let mut six = Six { a: 5 * stride, b: 0, c: stride, d: 2 * stride, e: 3 * stride, f: 4 * stride };
+    sums_across::<RUN>(src, at, len, sums, six.b);
+    sums_across::<RUN>(src, at + stride, len, sums, six.c);
+    sums_across::<RUN>(src, at + 2 * stride, len, sums, six.d);
+    sums_across::<RUN>(src, at + 3 * stride, len, sums, six.e);
+    sums_across::<RUN>(src, at + 4 * stride, len, sums, six.f);
+    let mut to = 0;
+    let mut left = rows;
+    'rows: while left > 0 {
+        let Six { a, b, c, d, e, f } = six;
+        six = Six { a: b, b: c, c: d, d: e, e: f, f: a };
+        row::<RUN>(src, at, stride, len, sums, six, out, to + 2);
+        at += stride;
+        to += 3 * stride;
+        left -= 1;
+    }
+    true
+}

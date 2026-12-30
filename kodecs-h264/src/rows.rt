@@ -103,7 +103,7 @@ where
 
 /// Those of a row, whose first tap is at `at`.
 #[inline(always)]
-fn across<const W: usize>(src: &[u8], at: usize) -> Simd<i16, W>
+pub fn across<const W: usize>(src: &[u8], at: usize) -> Simd<i16, W>
 where
     LaneCount<W>: SupportedLaneCount,
     requires { at + W + 5 ≤ length src.now }
@@ -130,7 +130,7 @@ where
 }
 
 #[inline(always)]
-fn halves<const W: usize>(sums: Simd<i16, W>) -> Simd<u8, W>
+pub fn halves<const W: usize>(sums: Simd<i16, W>) -> Simd<u8, W>
 where
     LaneCount<W>: SupportedLaneCount,
     ensures {
@@ -144,7 +144,7 @@ where
 /// The second pass, over sums of the first, in 16 bits. It shifts as soon as each term allows, as to floor twice is to
 /// floor once. Only the saturating sum can leave 16 bits, and what comes of that is clipped either way.
 #[inline(always)]
-fn centers<const W: usize>(
+pub fn centers<const W: usize>(
     a: Simd<i16, W>,
     b: Simd<i16, W>,
     c: Simd<i16, W>,

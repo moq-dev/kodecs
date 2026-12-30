@@ -1,7 +1,7 @@
 -- What the kernels compute, as matrices. A 4x4 matrix is the list of its 16 numbers, row by row.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
-from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Integer use eqb_ℤ, floor_div, ltb_ℤ, magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
 from native.Bool use leb
 from native.List use drop, get_or, length, replicate, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -236,6 +236,20 @@ scan_round coefficients qp skip_dc round =
 
 abbrev pub scan : (coefficients : List ℤ) (qp : ℕ) (skip_dc : Bool) → List ℤ
 scan coefficients qp skip_dc = scan_round coefficients qp skip_dc (2 ^ (15 + qp / 6) / 3)
+
+-- Intra 16x16's DC levels in scan order, of the 16 blocks' DC coefficients: their transform halved, then quantized.
+abbrev pub luma_dc : (dc : List ℤ) (qp : ℕ) → List ℤ
+luma_dc dc qp =
+    map (λ place. quantize (weight qp 0) (16 + qp / 6) (floor_div (get_or (transform hadamard dc) place (pos 0)) 2)) zigzag
+
+-- (8-328)'s 2x2 transform, which is its own inverse but for a scale.
+abbrev pub transform_2x2 : List ℤ → List ℤ
+transform_2x2 dc =
+    let a = get_or dc 0 (pos 0) in let b = get_or dc 1 (pos 0) in let c = get_or dc 2 (pos 0) in let d = get_or dc 3 (pos 0) in
+    [ a +ℤ b +ℤ c +ℤ d, a -ℤ b +ℤ c -ℤ d, a +ℤ b -ℤ c -ℤ d, a -ℤ b -ℤ c +ℤ d ]
+
+abbrev pub chroma_dc : (dc : List ℤ) (qp : ℕ) → List ℤ
+chroma_dc dc qp = map (quantize (weight qp 0) (16 + qp / 6)) (transform_2x2 dc)
 
 abbrev pub nonzero : List ℤ → ℕ
 nonzero [] = 0

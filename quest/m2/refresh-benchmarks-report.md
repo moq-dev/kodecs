@@ -45,4 +45,3 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 ## Required
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - completes the native-Rattle H.264 decoder before recording timing
-- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - completes the native-Rattle H.264 encoder before recording speed and BD-rate

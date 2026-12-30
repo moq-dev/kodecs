@@ -20,7 +20,8 @@ pub mod Transform
 pub from Transform use Within as TransformWithin, joined, rows, has_rows, block, has_block, blocks, has_strip, macroblock, has_macroblock, total,
     differences, widened, Of_blocks, Of_strips, quad, split, split_rows, sums, sum, Each, AtMost, satd, forward, scan, nonzero,
     product, halves_of, each_row, times, transposed, quantize, quantize_round, quantized, quantized_round, magnitudes, hadamard,
-    hadamard_by_halves, core, entry, matrix, transform, weights, class, zigzag, weight, scaled, scaled_round, level, level_round, scan_round
+    hadamard_by_halves, core, entry, matrix, transform, weights, class, zigzag, weight, scaled, scaled_round, level, level_round, scan_round,
+    luma_dc, chroma_dc, transform_2x2
 
 -- The six rows and columns of taps for this many samples side by side.
 abbrev pub Inside : (width : ℕ) (src : List ℕ) (at stride : ℕ) → Type 0
@@ -149,6 +150,18 @@ painted average value width dst_stride src_stride (suc rows) dst to from =
 abbrev pub lanes : {A : Type 0} (count : ℕ) (value : ℕ → A) → List A
 lanes zero value = []
 lanes (suc count) value = value 0 ∷ lanes count (λ i. value (suc i))
+
+-- (8-262) and (8-263): a coordinate this much past another, kept on a side of `size` samples.
+abbrev pub clamped : (at : ℤ) (more size : ℕ) → ℕ
+clamped at more size = let v = at +ℤ pos more in cond (ltb_ℤ v (pos 0)) 0 (cond (ltb_ℤ v (pos size)) (magnitude v) (size - 1))
+
+-- The 9 by 9 samples from (`x`, `y`) on, of a reference whose edges go on for ever.
+abbrev pub patch : (src : List ℕ) (stride height : ℕ) (x y : ℤ) → List ℕ
+patch src stride height x y = lanes 81 (λ i. get_or src (clamped y (i / 9) height * stride + clamped x (i % 9) stride) 0)
+
+-- Whether a block, with the column and the row more that it reads, is within a reference.
+abbrev pub Reaches : (at : ℤ) (count size : ℕ) → Type 0
+Reaches at count size = (pos 0 ≤ℤ at) × (at +ℤ pos count +ℤ pos 1 ≤ℤ pos size)
 
 -- Of two planes side by side, this many samples of each, the one that a lane is of, and where in its row.
 abbrev pub plane : {A : Type 0} (width : ℕ) (cb cr : A) (i : ℕ) → A

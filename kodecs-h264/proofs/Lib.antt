@@ -16,6 +16,7 @@ pub mod Bins
 pub mod Blend
 pub mod Decision
 pub mod EncodeCabac
+pub mod EncodeKernels
 pub mod Frames
 pub mod Registers
 pub mod States

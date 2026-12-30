@@ -176,9 +176,23 @@ proofs of termination and safety, and of the bit count each write adds. Tests
 compare the translation with Rattle's interpreter, read back what they write, and
 check known vectors, bit-at-a-time writes and worker counts.
 
+The encoder's half samples, sums of absolute differences, Intra 4x4 candidates,
+DC levels and chroma prediction past a picture's edges are Rattle kernels too, with
+proofs of termination and safety. Contracts give the exact values of the DC levels,
+of chroma with its edges repeated, and of one run of `b`, `h` and `j` half samples. Tests
+compare the rest with scalar equations: the passes over whole rows of half samples,
+the sums, and the candidates, which must match the decoder's predictions.
+
+Rust that isn't proven, but tested and under `#![forbid(unsafe_code)]`, makes every
+other choice in `encode`: motion and mode search, scrolling, threads, and how
+`Coder::{write, code, add, pcm}` puts a macroblock together from the kernels and
+writers. The writers refuse a macroblock past 3200 bits, and that Rust then falls
+back to `I_PCM`. Tests decode the streams and compare every picture with the
+encoder's reconstruction.
+
 The floating-point bit costs in `encode/bits.rs` and frame rate control in
 `encode/rate.rs` are tested Rust heuristics. The A.3.1 `MinCR` access-unit caps
-are a tested level-conformance boundary. `min_cr_caps` checks `au_bits` and
+there are a tested level-conformance boundary, not a proven one. `min_cr_caps` checks `au_bits` and
 `Control::room` for IDR and P pictures. The `rate_control_*` tests exercise
 bitrate retries, which stop at QP 51. Fixed QP has no such cap.
 
@@ -196,7 +210,7 @@ and overflow checks that the proofs make redundant.
 
 The `no_more` entries in `specs/Allows.antt` rule out heap allocation and
 system calls in the Rattle MIR for the decoded picture buffer, the CABAC engine,
-motion compensation, and transform and quantization kernels. The syntax parser and
+motion compensation, transform and quantization, and the other encoder kernels. The syntax parser and
 encoder writers still allow allocation. So does the Rust `dpb` wrapper, which boxes
 its state and returns lists as `Vec`s. Tests cover the Rust adapters.
 

@@ -35,8 +35,7 @@ AnTT features):
   DSP/Opus-SIMD; keeping the audit as a report only; bundling into one
   monolith).
 - ✅ **Adopt `examples/zlib`'s untrusted-heuristic + verified-emitter split for
-  the `kodecs-h264` encoder port** (updated directly in
-  [encoder.md](/quest/m2/rattle-port/kodecs-h264/encoder.md),
+  the `kodecs-h264` encoder port** (completed; updated directly in
   `syntax-writer-and-cavlc.md`,
   and
   [kodecs-h264/README.md](/quest/m2/rattle-port/kodecs-h264/README.md);
@@ -90,6 +89,5 @@ Shared rules for every child quest:
 - [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
 - [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness once `kixel-ai/snek#691` ships
-- [kodecs-h264 encoder port](/quest/m2/rattle-port/kodecs-h264/encoder.md) - updated for untrusted-heuristic + verified-emitter split
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt`, `stack-depth`, and `antt report`

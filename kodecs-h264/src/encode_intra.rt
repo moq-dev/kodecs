@@ -1,0 +1,103 @@
+//! Every Intra 4x4 prediction of a block at once (8.3.1.2), for the encoder to compare.
+//!
+//! Each directional mode's samples are neighbours, or averages of two or three adjacent ones, along the edge from the
+//! bottom of the left column, through the corner, to the end of the top row. One pass computes those averages, and every
+//! row of every mode is a run of them.
+
+use crate::intra::{Edges, averages, dc};
+use core::slice::{chunk_at_mut, copy_chunk_at};
+
+/// The corner's place in the edge, which the left column runs down from and the top row up from, each repeating its last
+/// sample once more.
+const CORNER: usize = 5;
+
+/// A 4x4 block's predictions by every mode.
+#[derive(Clone, Copy)]
+pub struct Predictions {
+    /// Mode `m` is block `m % 4` of the four side by side in strip `m / 4`.
+    pub strips: [[[u8; 16]; 4]; 3],
+    /// Which modes the block's neighbours allow, a bit each.
+    pub allowed: u16,
+}
+
+/// The samples of four from `at` on.
+#[inline(always)]
+fn four(samples: &[u8; 16], at: usize) -> [u8; 4]
+    requires { at ≤ 12 }
+{
+    copy_chunk_at::<u8, 4>(samples, at)
+}
+
+#[inline(always)]
+fn joined(a: [u8; 4], b: [u8; 4], c: [u8; 4], d: [u8; 4]) -> [u8; 16] {
+    let mut row = [0u8; 16];
+    *chunk_at_mut::<u8, 4>(&mut row, 0) = a;
+    *chunk_at_mut::<u8, 4>(&mut row, 4) = b;
+    *chunk_at_mut::<u8, 4>(&mut row, 8) = c;
+    *chunk_at_mut::<u8, 4>(&mut row, 12) = d;
+    row
+}
+
+/// The predictions of the 4x4 luma block whose unfiltered neighbours start with the corner, `src`'s first sample. All
+/// have to be in `src`, whatever `edges` says of them, and it is `None` if they aren't.
+#[inline]
+pub fn candidates4x4(src: &[u8], stride: usize, edges: Edges) -> Option<Predictions> {
+    if src.len() < 9 || stride > (src.len() - 1) / 4 {
+        return None;
+    }
+    let mut line = [0u8; 34];
+    line[1] = src[4 * stride];
+    line[2] = src[3 * stride];
+    line[3] = src[2 * stride];
+    line[4] = src[stride];
+    line[0] = line[1];
+    *chunk_at_mut::<u8, 9>(&mut line, CORNER) = copy_chunk_at(src, 0);
+    if !edges.top_right {
+        *chunk_at_mut::<u8, 4>(&mut line, CORNER + 5) = [src[4]; 4];
+    }
+    line[CORNER + 9] = line[CORNER + 8];
+
+    // `two[i]` averages samples `i` and `i + 1` of the line, and `three[i]` is centred on `i + 1`.
+    let (two, three) = averages::<16>(&line);
+    let top = copy_chunk_at::<u8, 4>(&line, CORNER + 1);
+    let left = copy_chunk_at::<u8, 4>(&line, 1);
+    let mean = [dc::<4>(top, left, edges.top, edges.left); 4];
+    // Vertical-right shifts its first two rows a sample right, past the left edge's.
+    let even = [three[3], two[5], two[6], two[7], two[8]];
+    let odd = [three[2], three[4], three[5], three[6], three[7]];
+    // Each row of horizontal-down starts two samples further down the left edge than the last, and each of horizontal-up,
+    // which runs out of them and repeats the last.
+    let hd = [
+        two[1], three[1], two[2], three[2], two[3], three[3], two[4], three[4], three[5], three[6], 0, 0, 0, 0, 0, 0,
+    ];
+    let last = line[0];
+    let hu = [
+        two[3], three[2], two[2], three[1], two[1], three[0], last, last, last, last, last, last, last, last, last, last,
+    ];
+    let vr = [
+        copy_chunk_at::<u8, 4>(&even, 1),
+        copy_chunk_at::<u8, 4>(&odd, 1),
+        copy_chunk_at::<u8, 4>(&even, 0),
+        copy_chunk_at::<u8, 4>(&odd, 0),
+    ];
+    let vl = [four(&two, 6), four(&three, 6), four(&two, 7), four(&three, 7)];
+
+    let mut strips = [[[0u8; 16]; 4]; 3];
+    for y in 0..4usize {
+        strips[0][y] = joined(top, [left[3 - y]; 4], mean, four(&three, CORNER + 1 + y));
+        strips[1][y] = joined(four(&three, CORNER - 1 - y), vr[y], four(&hd, 6 - 2 * y), vl[y]);
+        strips[2][y] = joined(four(&hu, 2 * y), [0; 4], [0; 4], [0; 4]);
+    }
+
+    let mut allowed = 1 << 2;
+    if edges.top {
+        allowed |= 1 << 0 | 1 << 3 | 1 << 7;
+    }
+    if edges.left {
+        allowed |= 1 << 1 | 1 << 8;
+    }
+    if edges.top && edges.left && edges.top_left {
+        allowed |= 1 << 4 | 1 << 5 | 1 << 6;
+    }
+    Some(Predictions { strips, allowed })
+}

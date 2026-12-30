@@ -6,6 +6,7 @@ pub fn replay_mir_case(name: &str, script: &[u8]) -> Option<u64> {
 	Some(match name {
 		"engine_cases" => crate::api::engine_cases(script),
 		"encode_cases" => crate::api::encode_cases(script),
+		"kernel_cases" => crate::api::kernel_cases(script),
 		"motion_cases" => crate::api::motion_cases(script),
 		"pixel_cases" => crate::api::pixel_cases(script),
 		"stream_cases" => crate::api::stream_cases(script),

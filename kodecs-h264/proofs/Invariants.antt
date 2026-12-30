@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.kodecs_h264.crate.given as given
 use Rattle.kodecs_h264.specs as specs
 from Rattle.kodecs_h264.specs use AreWeights, Fits, along, averages, blended, column, eighth, filled, lanes, mean, painted, plane, quarter, weigh
@@ -404,4 +404,34 @@ decode_cabac-impl-CabacEngine-a-levels g = record {
   loop-i-measure = λ now. now.i;
   loop-abs = λ now. (now.abs ≤ 15) × (now.base + now.first < 313) × (now.base + now.rest < 313);
   loop-abs-measure = λ now. 15 - now.abs;
+}
+
+-- The first samples are those of the reference.
+abbrev pub encode_chroma-patch {𝓁} : given.encode_chroma-patch-given {𝓁, _}
+encode_chroma-patch = record {
+  samples = λ now. (now.i ≤ 81)
+    × (take now.i now.patch ≡ lanes now.i (λ i. get_or now.src.now (specs.clamped now.y (i / 9) now.height * now.stride + specs.clamped now.x (i % 9) now.stride) 0));
+  samples-measure = λ now. 81 - now.i;
+}
+
+abbrev pub encode_halves-sums_across {𝓁} : (g : _) → given.encode_halves-sums_across-given {𝓁, _} g
+encode_halves-sums_across g = record {
+  runs = λ now. length now.sums.old ≡ length now.args.sums.old;
+  runs-measure = λ now. now.len - now.x;
+}
+
+abbrev pub encode_halves-row {𝓁} : (g : _) → given.encode_halves-row-given {𝓁, _} g
+encode_halves-row g = record {
+  runs = λ now. (length now.sums.old ≡ length now.args.sums.old) × (length now.out.old ≡ length now.args.out.old);
+  runs-measure = λ now. now.len - now.x;
+}
+
+-- The six rows of sums keep to their room, and the rows that are left have their footprints and their places.
+abbrev pub encode_halves-interpolate {𝓁} : given.encode_halves-interpolate-given {𝓁, _}
+encode_halves-interpolate = record {
+  rows = λ now. (length now.sums.old ≡ length now.args.sums.old) × (length now.out.old ≡ length now.args.out.old)
+    × (now.six.a ≤ 5 * now.stride) × (now.six.b ≤ 5 * now.stride) × (now.six.c ≤ 5 * now.stride)
+    × (now.six.d ≤ 5 * now.stride) × (now.six.e ≤ 5 * now.stride) × (now.six.f ≤ 5 * now.stride)
+    × (now.at + (now.left + 5) * now.stride ≤ length now.src.now) × (now.to + 3 * now.left * now.stride ≤ length now.args.out.old);
+  rows-measure = λ now. now.left;
 }

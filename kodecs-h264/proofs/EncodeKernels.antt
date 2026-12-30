@@ -1,0 +1,278 @@
+-- What the encoder's own kernels compute: DC levels, clamped chroma and half samples.
+from RattleGenerated.Prelude use ThisTarget
+mod EncodeKernels ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kodecs_h264.crate.needs use encode_chroma-chroma_clamped-returns-then-y-height-clause-past-goal, encode_chroma-patch-samples-preserved-goal,
+    encode_halves-run-returns-clause-b-goal, encode_halves-run-returns-clause-j-goal,
+    encode_transform-quantize-overflow_add-magnitude-goal, encode_transform-quantize-cast-magnitude-goal, encode_transform-quantize-returns-goal,
+    encode_transform-quantize_halves-returns-goal, encode_transform-quant_luma_dc-hadamard_rows-2-requires-goal,
+    encode_transform-quant_luma_dc-quantize_halves-a-requires-goal, encode_transform-quant_luma_dc-quantize_halves-b-requires-goal,
+    encode_transform-quant_luma_dc-quantize_halves-c-requires-goal, encode_transform-quant_luma_dc-quantize_halves-d-requires-goal,
+    encode_transform-quant_luma_dc-returns-goal, encode_transform-quant_chroma_dc-returns-goal
+use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
+from Rattle.kodecs_h264.crate.proofs.TransformMatrices use cells, each-row-within, transposed-within
+from Rattle.kodecs_h264.crate.proofs.TransformRows use both-sides
+from Rattle.kodecs_h264.crate.proofs.TransformScalar use row-within
+from Rattle.kodecs_h264.crate.proofs.Lanes use same
+from Rattle.kodecs_h264.crate.proofs.Rows use sample-small, tapped-bound
+from Rattle.kodecs_h264.specs use IsSum, TransformWithin, across, center, each_row, hadamard, half, half_of_halves, joined, lanes, scaled, tapped, taps, transform, transposed
+use Rattle.kodecs_h264.specs as specs
+from RattleIntegers.Integer use floor_div, ltb_ℤ, magnitude, neg_ℤ, pos, positive_part, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Bool use cond
+from std.Logic use inl, inr
+from native.Bits use two-pow-le-two-pow
+from native.List use get_elem?, get_or, length, set, take
+from native.Nat use div-le_of_le-mul, mod-eq_of_lt
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub encode_halves-run-returns-clause-b {𝓁} : encode_halves-run-returns-clause-b-goal {𝓁}
+unfolding across
+encode_halves-run-returns-clause-b g known sums =
+    let src = known.args.src.now in
+    let small = sample-small src known.ranges.src-items in
+    known.halves.ensures.value _ (λ i. tapped-bound src small _ _) sums
+    ∙ same g.W (λ i. ap (λ at. half (tapped src at 1)) omega)
+
+six : (f : ℕ → ℤ) {a b c d e g a' b' c' d' e' g' : ℕ} → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → e ≡ e' → g ≡ g'
+    → taps (f a) (f b) (f c) (f d) (f e) (f g) ≡ taps (f a') (f b') (f c') (f d') (f e') (f g')
+six f a b c d e g = λ i. taps (f (a i)) (f (b i)) (f (c i)) (f (d i)) (f (e i)) (f (g i))
+
+pub encode_halves-run-returns-clause-j {𝓁} : encode_halves-run-returns-clause-j-goal {𝓁}
+unfolding center
+encode_halves-run-returns-clause-j g known (a, b, c, d, e) f =
+    let src = known.args.src.now in
+    let small = sample-small src known.ranges.src-items in
+    let read : (i : ℕ) → IsSum (tapped src i 1) = λ i. tapped-bound src small i 1 in
+    known.centers.ensures.value _ _ _ _ _ _ ((λ i. (read _, read _, read _, read _, read _, read _)), a, b, c, d, e, f)
+    ∙ same g.W (λ i. ap half_of_halves (six (λ at. tapped src at 1) omega omega omega omega omega omega))
+
+-- ---- Clamped chroma
+
+-- The branch that reads the reference itself reaches past no edge.
+pub encode_chroma-chroma_clamped-returns-then-y-height-clause-past {𝓁} : encode_chroma-chroma_clamped-returns-then-y-height-clause-past-goal {𝓁}
+encode_chroma-chroma_clamped-returns-then-y-height-clause-past known _ past =
+    absurd (past ((known.if-x-ge0.is, reaches known.args.x _ _ _ known.if-x-ge0.is known.element-size.is known.if-x-stride.is),
+      (known.if-y-ge0.is, reaches known.args.y _ _ _ known.if-y-ge0.is known.element-size-2.is known.if-y-height.is)))
+  where
+    reaches : (at : ℤ) (i count size : ℕ) → pos 0 ≤ℤ at → get_elem? known.args.size i ≡ some count → positive_part at + count < size
+        → at +ℤ pos (get_or known.args.size i 0) +ℤ pos 1 ≤ℤ pos size
+    reaches at i count size front is within = grind (front, Exact.get-is 0 known.args.size i is, within)
+
+lanes-next : (n : ℕ) (f : ℕ → ℕ) → lanes n f ++ [ f n ] ≡ lanes (suc n) f
+lanes-next zero f = refl
+lanes-next (suc n) f = ap (λ it. f 0 ∷ it) (lanes-next n (λ i. f (suc i)))
+
+take-set : (xs : List ℕ) (i v : ℕ) → i < length xs → take (suc i) (set xs i v) ≡ take i xs ++ [ v ]
+unfolding take set
+take-set [] i v within = absurd (omega within)
+take-set (x ∷ xs) zero v _ = grind
+take-set (x ∷ xs) (suc i) v within = ap (λ it. x ∷ it) (take-set xs i v (omega within))
+
+pub encode_chroma-patch-samples-preserved {𝓁} : encode_chroma-patch-samples-preserved-goal {𝓁}
+encode_chroma-patch-samples-preserved known =
+    let i = known.samples.i in
+    let (below, is) = known.samples.invariant in
+    let f : ℕ → ℕ = λ i. get_or known.args.src.now (specs.clamped known.args.y (i / 9) known.args.height * known.args.stride + specs.clamped known.args.x (i % 9) known.args.stride) 0 in
+    let sample : known.element-src.value ≡ f i =
+      Exact.get-is 0 known.args.src.now _ known.element-src.is
+      ∙ ap₂ (λ row column. get_or known.args.src.now (row * known.args.stride + column) 0) known.clamped.ensures.value.0 known.clamped-2.ensures.value.0 in
+    let all : take (suc i) (set known.samples.patch i known.element-src.value) ≡ lanes (suc i) f =
+      take-set known.samples.patch i known.element-src.value (omega (known.ranges-samples.patch-length, known.samples-test.is))
+      ∙ ap₂ (λ xs v. xs ++ [ v ]) is sample ∙ lanes-next i f in
+    (omega (known.i.is, known.samples-test.is),
+      subst (λ n. take n (set known.samples.patch i known.element-src.value) ≡ lanes n f) (let next : suc i ≡ i + 1 = omega in next ∙ sym known.i.is) all)
+
+-- ---- DC levels
+
+most : (m weight : ℕ) → m ≤ 262144 → weight ≤ 13107 → m * weight ≤ 3435921408
+most m weight p q = grind
+
+mod _ (m weight shift : ℕ) (p : m ≤ 262144) (q : weight ≤ 13107) (low : 16 ≤ shift) (high : shift < 25) where
+  big : 2 ^ shift ≤ 16777216
+  big = two-pow-le-two-pow shift 24 (omega high)
+
+  third : 1 * 2 ^ shift % 2 ^ 32 ≡ 2 ^ shift
+  third = let once : 1 * 2 ^ shift ≡ 2 ^ shift = omega in ap (λ n. n % 2 ^ 32) once ∙ mod-eq_of_lt {m = 2 ^ 32} (omega big)
+
+  rounded : m * weight + 1 * 2 ^ shift % 2 ^ 32 / 3 < 2 ^ 32
+  rounded = subst (λ n. m * weight + n / 3 < 2 ^ 32) (sym third) (omega (big, most m weight p q))
+
+  is-scaled : (m * weight + 1 * 2 ^ shift % 2 ^ 32 / 3) / 2 ^ shift ≡ scaled weight shift m
+  is-scaled = ap (λ n. (m * weight + n / 3) / 2 ^ shift) third
+
+  small : scaled weight shift m ≤ 60000
+  small = div-le_of_le-mul (2 ^ shift) (omega (most m weight p q, two-pow-le-two-pow 16 shift low))
+
+pub encode_transform-quantize-overflow_add-magnitude {𝓁} : encode_transform-quantize-overflow_add-magnitude-goal {𝓁}
+encode_transform-quantize-overflow_add-magnitude known =
+    let (near, heavy, low, high) = known.requires in
+    let it = known.unsigned_abs.ensures.value in
+    subst (λ m. m * known.args.weight + 1 * 2 ^ known.args.shift % 2 ^ 32 / 3 < 2 ^ 32) (sym it)
+      (rounded (magnitude known.args.value) known.args.weight known.args.shift near.0 heavy low high)
+
+pub encode_transform-quantize-cast-magnitude {𝓁} : encode_transform-quantize-cast-magnitude-goal {𝓁}
+encode_transform-quantize-cast-magnitude known =
+    let (near, heavy, low, high) = known.requires in
+    let m = magnitude known.args.value in
+    let is = ap (λ m. (m * known.args.weight + 1 * 2 ^ known.args.shift % 2 ^ 32 / 3) / 2 ^ known.args.shift) known.unsigned_abs.ensures.value
+      ∙ is-scaled m known.args.weight known.args.shift near.0 heavy low high in
+    grind only (is, small m known.args.weight known.args.shift near.0 heavy low high)
+
+times-four : (f : ℤ → ℤ) {a b c d w x y z : ℤ} {row : List ℤ} → w ≡ f a → x ≡ f b → y ≡ f c → z ≡ f d → [ a, b, c, d ] ≡ row
+    → [ w, x, y, z ] ≡ map f row
+unfolding map
+times-four f p q r s is = (λ i. [ p i, q i, r i, s i ]) ∙ ap (map f) is
+
+pub encode_transform-quantize_halves-returns {𝓁} : encode_transform-quantize_halves-returns-goal {𝓁}
+encode_transform-quantize_halves-returns known =
+    times-four (λ x. specs.quantize known.args.weight known.args.shift (floor_div x 2))
+      known.quantize.ensures.value known.quantize-2.ensures.value known.quantize-3.ensures.value known.quantize-4.ensures.value
+      (Exact.elements4 known.args.row known.ranges.row-length known.element-row.is known.element-row-2.is known.element-row-3.is known.element-row-4.is)
+
+abbrev halved : ℕ → ℕ → ℤ → ℤ
+halved weight shift x = specs.quantize weight shift (floor_div x 2)
+
+negative : (x : ℤ) (s : ℕ) → x <ℤ pos 0 → neg_ℤ (pos s) ≡ cond (ltb_ℤ x (pos 0)) (pos 0 -ℤ pos s) (pos s)
+negative x s below = grind
+
+positive : (x : ℤ) (s : ℕ) → pos 0 ≤ℤ x → pos s ≡ cond (ltb_ℤ x (pos 0)) (pos 0 -ℤ pos s) (pos s)
+positive x s above = grind
+
+pub encode_transform-quantize-returns {𝓁} : encode_transform-quantize-returns-goal {𝓁}
+encode_transform-quantize-returns known =
+    let (near, heavy, low, high) = known.requires in
+    let x = known.args.value in
+    let is : known.magnitude.result ≡ pos (scaled known.args.weight known.args.shift (magnitude x)) =
+      known.magnitude.is ∙ ap pos (ap (λ m. (m * known.args.weight + 1 * 2 ^ known.args.shift % 2 ^ 32 / 3) / 2 ^ known.args.shift) known.unsigned_abs.ensures.value
+        ∙ is-scaled (magnitude x) known.args.weight known.args.shift near.0 heavy low high) in
+    elim known.if-value-lt0.branch [
+      | inl way ↦ way.value-is ∙ ap neg_ℤ is ∙ negative x _ way.if-value-lt0.is
+      | inr way ↦ way.value-is ∙ is ∙ positive x _ way.if-value-lt0.is
+    ]
+
+-- Both passes, of any 16 numbers this small.
+one-pass : {x r t : List ℤ} → TransformWithin 32768 x → r ≡ each_row hadamard x → t ≡ transposed r → TransformWithin 131072 t
+one-pass {x} small r-is t-is = subst (TransformWithin 131072) (sym (t-is ∙ ap transposed r-is))
+    (transposed-within 131072 (each_row hadamard x) (each-row-within 32768 4 hadamard x omega omega omega omega small))
+
+two-passes : {x r t u w : List ℤ} → TransformWithin 32768 x → r ≡ each_row hadamard x → t ≡ transposed r → u ≡ each_row hadamard t → w ≡ transposed u
+    → TransformWithin 524288 w
+two-passes {t = t} small r-is t-is u-is w-is = subst (TransformWithin 524288) (sym (w-is ∙ ap transposed u-is))
+    (transposed-within 524288 (each_row hadamard t) (each-row-within 131072 4 hadamard t omega omega omega omega (one-pass small r-is t-is)))
+
+whole : {x r t u w : List ℤ} → r ≡ each_row hadamard x → t ≡ transposed r → u ≡ each_row hadamard t → w ≡ transposed u → w ≡ transform hadamard x
+whole {x} r-is t-is u-is w-is = w-is ∙ ap transposed (u-is ∙ ap (each_row hadamard) (t-is ∙ ap transposed r-is)) ∙ both-sides hadamard x
+
+four-within : (m : ℕ) (a b c d : List ℤ) → TransformWithin m a → TransformWithin m b → TransformWithin m c → TransformWithin m d
+    → TransformWithin m (joined [ a, b, c, d ])
+four-within m a b c d p q r s = Exact.joined m a _ p (Exact.joined m b _ q (Exact.joined m c _ r (Exact.joined m d _ s tt)))
+
+pub encode_transform-quant_luma_dc-hadamard_rows-2-requires {𝓁} : encode_transform-quant_luma_dc-hadamard_rows-2-requires-goal {𝓁}
+encode_transform-quant_luma_dc-hadamard_rows-2-requires known =
+    one-pass (four-within 32768 _ _ _ _ known.widened.ensures.bounds known.widened-2.ensures.bounds known.widened-3.ensures.bounds known.widened-4.ensures.bounds)
+      known.hadamard_rows.ensures.value known.transposed.ensures.value
+
+pub encode_transform-quant_luma_dc-quantize_halves-a-requires {𝓁} : encode_transform-quant_luma_dc-quantize_halves-a-requires-goal {𝓁}
+encode_transform-quant_luma_dc-quantize_halves-a-requires known =
+    (row-within 524288 known.transposed-f.result
+        (two-passes (four-within 32768 _ _ _ _ known.widened.ensures.bounds known.widened-2.ensures.bounds known.widened-3.ensures.bounds known.widened-4.ensures.bounds)
+          known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-2.ensures.value known.transposed-f.ensures.value)
+        0 known.element-f.is,
+      known.weight.ensures.value.1, omega, omega known.if-qp-gt51.is)
+
+pub encode_transform-quant_luma_dc-quantize_halves-b-requires {𝓁} : encode_transform-quant_luma_dc-quantize_halves-b-requires-goal {𝓁}
+encode_transform-quant_luma_dc-quantize_halves-b-requires known =
+    (row-within 524288 known.transposed-f.result
+        (two-passes (four-within 32768 _ _ _ _ known.widened.ensures.bounds known.widened-2.ensures.bounds known.widened-3.ensures.bounds known.widened-4.ensures.bounds)
+          known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-2.ensures.value known.transposed-f.ensures.value)
+        1 known.element-f-2.is,
+      known.weight.ensures.value.1, omega, omega known.if-qp-gt51.is)
+
+pub encode_transform-quant_luma_dc-quantize_halves-c-requires {𝓁} : encode_transform-quant_luma_dc-quantize_halves-c-requires-goal {𝓁}
+encode_transform-quant_luma_dc-quantize_halves-c-requires known =
+    (row-within 524288 known.transposed-f.result
+        (two-passes (four-within 32768 _ _ _ _ known.widened.ensures.bounds known.widened-2.ensures.bounds known.widened-3.ensures.bounds known.widened-4.ensures.bounds)
+          known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-2.ensures.value known.transposed-f.ensures.value)
+        2 known.element-f-3.is,
+      known.weight.ensures.value.1, omega, omega known.if-qp-gt51.is)
+
+pub encode_transform-quant_luma_dc-quantize_halves-d-requires {𝓁} : encode_transform-quant_luma_dc-quantize_halves-d-requires-goal {𝓁}
+encode_transform-quant_luma_dc-quantize_halves-d-requires known =
+    (row-within 524288 known.transposed-f.result
+        (two-passes (four-within 32768 _ _ _ _ known.widened.ensures.bounds known.widened-2.ensures.bounds known.widened-3.ensures.bounds known.widened-4.ensures.bounds)
+          known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-2.ensures.value known.transposed-f.ensures.value)
+        3 known.element-f-4.is,
+      known.weight.ensures.value.1, omega, omega known.if-qp-gt51.is)
+
+map-append : (f : ℤ → ℤ) (a b : List ℤ) → map f a ++ map f b ≡ map f (a ++ b)
+unfolding map
+map-append f [] b = refl
+map-append f (x ∷ a) b = ap (λ it. f x ∷ it) (map-append f a b)
+
+map-joined : (f : ℤ → ℤ) (a b c d : List ℤ) → joined [ map f a, map f b, map f c, map f d ] ≡ map f (joined [ a, b, c, d ])
+unfolding map
+map-joined f a b c d =
+    ap (λ it. map f a ++ (map f b ++ (map f c ++ it))) (map-append f d [])
+    ∙ ap (λ it. map f a ++ (map f b ++ it)) (map-append f c (d ++ []))
+    ∙ ap (λ it. map f a ++ it) (map-append f b (c ++ (d ++ [])))
+    ∙ map-append f a (b ++ (c ++ (d ++ [])))
+
+-- A block's numbers in the order of the scan.
+scanned : List ℤ → List ℤ
+scanned xs = map (λ place. get_or xs place (pos 0)) specs.zigzag
+
+listed : {a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : ℤ} {a b c d : List ℤ}
+    → [ a0, a1, a2, a3 ] ≡ a → [ b0, b1, b2, b3 ] ≡ b → [ c0, c1, c2, c3 ] ≡ c → [ d0, d1, d2, d3 ] ≡ d
+    → [ a0, a1, b0, c0, b1, a2, a3, b2, c1, d0, d1, c2, b3, c3, d2, d3 ] ≡ scanned (joined [ a, b, c, d ])
+unfolding map scanned
+listed a b c d = λ i. scanned (joined [ a i, b i, c i, d i ])
+
+scan-product : (g : ℤ → ℤ) (a b : List ℤ) → scanned (map g (specs.product a b)) ≡ map (λ place. g (get_or (specs.product a b) place (pos 0))) specs.zigzag
+unfolding map scanned
+scan-product g a b = refl
+
+pub encode_transform-quant_luma_dc-returns {𝓁} : encode_transform-quant_luma_dc-returns-goal {𝓁}
+unfolding map
+encode_transform-quant_luma_dc-returns known =
+    let shift = 16 + known.args.qp / 6 in
+    let g = halved known.weight.result shift in
+    let dc : joined [ known.widened.result, known.widened-2.result, known.widened-3.result, known.widened-4.result ] ≡ known.args.dc =
+      (λ i. joined [ known.widened.ensures.is i, known.widened-2.ensures.is i, known.widened-3.ensures.is i, known.widened-4.ensures.is i ])
+      ∙ cells (Exact.get-is (pos 0) known.args.dc 0 known.element-dc.is) (Exact.get-is (pos 0) known.args.dc 1 known.element-dc-2.is) (Exact.get-is (pos 0) known.args.dc 2 known.element-dc-3.is) (Exact.get-is (pos 0) known.args.dc 3 known.element-dc-4.is) (Exact.get-is (pos 0) known.args.dc 4 known.element-dc-5.is) (Exact.get-is (pos 0) known.args.dc 5 known.element-dc-6.is) (Exact.get-is (pos 0) known.args.dc 6 known.element-dc-7.is) (Exact.get-is (pos 0) known.args.dc 7 known.element-dc-8.is) (Exact.get-is (pos 0) known.args.dc 8 known.element-dc-9.is) (Exact.get-is (pos 0) known.args.dc 9 known.element-dc-10.is) (Exact.get-is (pos 0) known.args.dc 10 known.element-dc-11.is) (Exact.get-is (pos 0) known.args.dc 11 known.element-dc-12.is) (Exact.get-is (pos 0) known.args.dc 12 known.element-dc-13.is) (Exact.get-is (pos 0) known.args.dc 13 known.element-dc-14.is) (Exact.get-is (pos 0) known.args.dc 14 known.element-dc-15.is) (Exact.get-is (pos 0) known.args.dc 15 known.element-dc-16.is)
+      ∙ sym (Exact.listed16 (pos 0) known.args.dc known.ranges.dc-length) in
+    let f = Exact.elements4 known.transposed-f.result known.transposed-f.range-length known.element-f.is known.element-f-2.is known.element-f-3.is known.element-f-4.is in
+    let all = whole {x = joined [ known.widened.result, known.widened-2.result, known.widened-3.result, known.widened-4.result ]} known.hadamard_rows.ensures.value known.transposed.ensures.value known.hadamard_rows-2.ensures.value known.transposed-f.ensures.value
+      ∙ ap (transform hadamard) dc in
+    listed
+      (Exact.elements4 _ known.quantize_halves-a.range-length known.element-a.is known.element-a-2.is known.element-a-3.is known.element-a-4.is ∙ known.quantize_halves-a.ensures.value)
+      (Exact.elements4 _ known.quantize_halves-b.range-length known.element-b.is known.element-b-2.is known.element-b-3.is known.element-b-4.is ∙ known.quantize_halves-b.ensures.value)
+      (Exact.elements4 _ known.quantize_halves-c.range-length known.element-c.is known.element-c-2.is known.element-c-3.is known.element-c-4.is ∙ known.quantize_halves-c.ensures.value)
+      (Exact.elements4 _ known.quantize_halves-d.range-length known.element-d.is known.element-d-2.is known.element-d-3.is known.element-d-4.is ∙ known.quantize_halves-d.ensures.value)
+    ∙ ap scanned (map-joined g known.element-f.value known.element-f-2.value known.element-f-3.value known.element-f-4.value ∙ ap (map g) (ap joined f ∙ all))
+    ∙ ap (λ weight. scanned (map (halved weight shift) (transform hadamard known.args.dc))) known.weight.ensures.value.0
+    ∙ scan-product (halved (specs.weight known.args.qp 0) shift) (specs.product hadamard known.args.dc) (transposed hadamard)
+
+turned2 : (a b c d : ℤ) → [ (a +ℤ b) +ℤ (c +ℤ d), (a -ℤ b) +ℤ (c -ℤ d), (a +ℤ b) -ℤ (c +ℤ d), (a -ℤ b) -ℤ (c -ℤ d) ] ≡ specs.transform_2x2 [ a, b, c, d ]
+turned2 a b c d = λ i. [ sum0 i, sum1 i, sum2 i, sum3 i ]
+  where
+    sum0 : (a +ℤ b) +ℤ (c +ℤ d) ≡ a +ℤ b +ℤ c +ℤ d
+    sum0 = grind
+    sum1 : (a -ℤ b) +ℤ (c -ℤ d) ≡ a -ℤ b +ℤ c -ℤ d
+    sum1 = grind
+    sum2 : (a +ℤ b) -ℤ (c +ℤ d) ≡ a +ℤ b -ℤ c -ℤ d
+    sum2 = grind
+    sum3 : (a -ℤ b) -ℤ (c -ℤ d) ≡ a -ℤ b -ℤ c +ℤ d
+    sum3 = grind
+
+pub encode_transform-quant_chroma_dc-returns {𝓁} : encode_transform-quant_chroma_dc-returns-goal {𝓁}
+unfolding map
+encode_transform-quant_chroma_dc-returns known =
+    let shift = 16 + known.args.qp / 6 in
+    times-four (specs.quantize known.weight.result shift)
+      known.quantize.ensures.value known.quantize-2.ensures.value known.quantize-3.ensures.value known.quantize-4.ensures.value
+      (turned2 known.element-dc.value known.element-dc-2.value known.element-dc-3.value known.element-dc-4.value
+        ∙ ap specs.transform_2x2 (Exact.elements4 known.args.dc known.ranges.dc-length known.element-dc.is known.element-dc-2.is known.element-dc-3.is known.element-dc-4.is))
+    ∙ ap (λ weight. map (specs.quantize weight shift) (specs.transform_2x2 known.args.dc)) known.weight.ensures.value.0

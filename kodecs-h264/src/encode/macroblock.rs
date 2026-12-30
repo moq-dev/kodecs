@@ -21,7 +21,7 @@ use super::bits::{Bits, SCALE};
 use super::cabac::Neighbour;
 use super::halves::Halves;
 use super::intra::Predictions;
-use super::kernels::{Block, Kernels, Levels, Quant};
+use super::kernels::{self, Block, Levels, Quant};
 use super::rows::{self, Around};
 use super::scroll::Scroll;
 use super::slice::Row;
@@ -173,7 +173,6 @@ fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
 /// Leaves the vectors in [`Source::motion`], and returns the sum so far after each row of macroblocks,
 /// the last the frame's, working on `threads` threads.
 pub fn complexity(
-	kernels: Kernels,
 	src: &mut Source<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(width_mbs, height_mbs): (usize, usize),
@@ -191,7 +190,7 @@ pub fn complexity(
 			for mx in 0..width_mbs {
 				let around = row.around()?;
 				let vectors = [around.a, around.b].map(|mv| mv.copied().unwrap_or_default());
-				let (cost, mv) = estimate(kernels, src, reference, (16 * mx, 16 * row.y), vectors);
+				let (cost, mv) = estimate(src, reference, (16 * mx, 16 * row.y), vectors);
 				sum += u64::from(cost);
 				row.push(mv);
 			}
@@ -213,7 +212,6 @@ pub fn complexity(
 /// The complexity of the macroblock at (`x0`, `y0`), and the vector it is at, given the left and upper
 /// macroblocks'.
 fn estimate(
-	kernels: Kernels,
 	src: &Source<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(x0, y0): (usize, usize),
@@ -230,7 +228,7 @@ fn estimate(
 				.sum();
 			*flat = [((sum + 8) / 16) as u8; 4];
 		}
-		kernels.satd(&samples, &[flat; 4]).iter().sum::<u32>()
+		kernels::satd(&samples, &[flat; 4]).iter().sum::<u32>()
 	};
 	let Some((reference, scroll)) = reference else {
 		return (intra(), [0, 0]);
@@ -248,7 +246,7 @@ fn estimate(
 			data: &plane.data[start..],
 			stride: plane.stride,
 		};
-		kernels.satd(&samples, &block.diagonal()).iter().sum::<u32>()
+		kernels::satd(&samples, &block.diagonal()).iter().sum::<u32>()
 	};
 	let within = |mv: &[i32; 2]| range[0].contains(&mv[0]) && range[1].contains(&mv[1]);
 	let mut best = (u32::MAX, [0, 0]);
@@ -412,7 +410,6 @@ pub struct Coder<'a> {
 	/// The same for inter macroblocks.
 	pub inter: Quant,
 	pub inter_chroma: Quant,
-	pub kernels: Kernels,
 	/// Vertical motion limit in quarter samples.
 	pub max_vmv: i32,
 }
@@ -464,14 +461,13 @@ impl Coder<'_> {
 	/// The SATD of the luma prediction in the row of its macroblock at `x`, or `limit` or more once it is
 	/// known to reach that.
 	fn satd16(&self, x: usize, limit: u32) -> u32 {
-		self.kernels
-			.satd16(self.source(0, x, 0), block(&self.planes[0], x, 0), limit)
+		kernels::satd16(self.source(0, x, 0), block(&self.planes[0], x, 0), limit)
 	}
 
 	/// Row `row` of 4x4 blocks of the macroblock at `x`, quantized from the luma prediction in the
 	/// row.
 	fn quantize_luma(&self, x: usize, row: usize, quant: &Quant) -> Levels {
-		self.kernels.quantize(
+		kernels::quantize(
 			&self.source(0, x, 0).strip(4 * row),
 			&block(&self.planes[0], x, 0).strip(4 * row),
 			quant,
@@ -593,9 +589,9 @@ impl Coder<'_> {
 			let samples = self.source(0, x, y).repeated();
 			let mut best = (u32::MAX, 2);
 			for (i, strip) in predictions.strips().iter().enumerate() {
-				for (j, satd) in self.kernels.satd(&samples, strip).into_iter().enumerate() {
+				for (j, satd) in kernels::satd(&samples, strip).into_iter().enumerate() {
 					let mode = (4 * i + j) as u8;
-					if predictions.allowed >> mode & 1 != 0 {
+					if predictions.allows(mode) {
 						let bits = if mode == predicted { 1 } else { 4 };
 						best = best.min((satd + bits * self.lambda, mode));
 					}
@@ -619,7 +615,7 @@ impl Coder<'_> {
 				plane.data[start..start + 4].copy_from_slice(predictions.row(mode.into(), row));
 			}
 			let strip = &predictions.strips()[usize::from(mode) / 4];
-			let levels = self.kernels.quantize(&samples, strip, &self.luma);
+			let levels = kernels::quantize(&samples, strip, &self.luma);
 			self.luma4x4(mb, at, &levels, usize::from(mode) % 4, x, y)?;
 		}
 		Ok(Some(modes))
@@ -642,10 +638,10 @@ impl Coder<'_> {
 	fn intra16x16(&mut self, x0: usize, mode: u8, edges: Edges, mb: &mut Mb) -> Result<(), Error> {
 		start(mb, Kind::I16x16(mode));
 		intra::pred16x16(&mut self.planes[0], x0, 0, mode, edges)?;
-		let mut dc = [0; 16];
+		let mut coefficients = [0; 16];
 		for row in 0..4 {
 			let levels = self.quantize_luma(x0, row, &self.luma_ac);
-			dc[4 * row..4 * row + 4].copy_from_slice(&levels.dc);
+			coefficients[4 * row..4 * row + 4].copy_from_slice(&levels.dc);
 			for b in 0..4 {
 				let at = 4 * row + b;
 				mb.total[at] = levels.scan(b, 1, &mut mb.luma[raster(at)]);
@@ -654,7 +650,8 @@ impl Coder<'_> {
 		if mb.total[..16].iter().any(|&t| t > 0) {
 			mb.cbp = 15;
 		}
-		quant_luma_dc(&dc, self.qp, &mut mb.dc);
+		mb.dc = quant_luma_dc(coefficients, self.qp);
+		let mut dc = [0; 16];
 		transform::luma_dc(&mb.dc, self.qp, FLAT_4X4[0], &mut dc)?;
 		for (at, dc) in dc.into_iter().enumerate() {
 			if dc == 0 && mb.total[at] == 0 {
@@ -678,7 +675,7 @@ impl Coder<'_> {
 					break;
 				}
 				let (src, pred) = (self.source(c, x0, 0), block(&self.planes[c], x0, 0));
-				cost += self.kernels.satd(&src.quarters(), &pred.quarters()).iter().sum::<u32>();
+				cost += kernels::satd(&src.quarters(), &pred.quarters()).iter().sum::<u32>();
 			}
 			best = best.min((cost, mode));
 		}
@@ -691,7 +688,7 @@ impl Coder<'_> {
 
 	/// The chroma blocks at `x0` of Cb or Cr, quantized from the prediction in the row.
 	fn quantize_chroma(&self, x0: usize, c: usize, quant: &Quant) -> Levels {
-		self.kernels.quantize(
+		kernels::quantize(
 			&self.source(1 + c, x0, 0).quarters(),
 			&block(&self.planes[1 + c], x0, 0).quarters(),
 			quant,
@@ -715,7 +712,8 @@ impl Coder<'_> {
 			if levels.coded != 0 {
 				chroma = 2;
 			}
-			if quant_chroma_dc(&levels.dc, qpc, &mut mb.chroma_dc[c]) > 0 {
+			mb.chroma_dc[c] = quant_chroma_dc(levels.dc, qpc);
+			if mb.chroma_dc[c] != [0; 4] {
 				chroma = chroma.max(1);
 			}
 		}

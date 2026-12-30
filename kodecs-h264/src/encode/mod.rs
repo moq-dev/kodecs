@@ -1,4 +1,5 @@
 //! Constrained Baseline or Main at a fixed QP or a target bitrate, with one reference picture.
+#![forbid(unsafe_code)]
 
 mod bits;
 mod cabac;
@@ -37,7 +38,7 @@ use crate::syntax::{
 use bits::Bits;
 use cabac::Overflow;
 use halves::Halves;
-use kernels::{INTRA, Kernels, Quant};
+use kernels::{INTRA, Quant};
 use macroblock::{Coder, Source};
 use rate::Control;
 use scroll::Scroll;
@@ -189,7 +190,6 @@ pub struct Encoder {
 	fractional: Vec<usize>,
 	/// What finds macroblocks scrolled from `reference`, of a rendered P picture.
 	scroll: Scroll,
-	kernels: Kernels,
 	max_vmv: i32,
 	frame_num: u32,
 	idr_pic_id: u32,
@@ -289,7 +289,6 @@ impl Encoder {
 			.build()?;
 		let format = Format::new(&sps)?;
 		let reference = Picture::new(&format, 0);
-		let kernels = Kernels::detect();
 		let width = 16 * width_mbs as usize;
 		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
 		let workers = std::iter::repeat_with(|| Worker {
@@ -303,11 +302,10 @@ impl Encoder {
 			config,
 			spend,
 			pic: Picture::new(&format, 0),
-			halves: Halves::new(&reference.planes[0], kernels),
+			halves: Halves::new(&reference.planes[0]),
 			reference,
 			fractional: vec![0; height_mbs as usize],
 			scroll: Scroll::default(),
-			kernels,
 			// MaxVmvR in quarter samples (Table A-1).
 			max_vmv: 4 * match level {
 				Level::L1 | Level::L1B => 64,
@@ -383,13 +381,8 @@ impl Encoder {
 			Spend::Fixed(qp) => (*qp, Vec::new()),
 			Spend::Rate(control) => {
 				let reference = (!idr).then_some((&self.reference, src.rendered.then_some(&self.scroll)));
-				let complexity = macroblock::complexity(
-					self.kernels,
-					&mut src,
-					reference,
-					(width_mbs, height_mbs),
-					self.workers.len(),
-				);
+				let complexity =
+					macroblock::complexity(&mut src, reference, (width_mbs, height_mbs), self.workers.len());
 				let total = *complexity.last().expect("a row of macroblocks");
 				(control.qp(idr, total), complexity)
 			}
@@ -547,7 +540,6 @@ impl Encoder {
 					chroma_ac: Quant::new(chroma_qp(qp.into()), false, INTRA),
 					inter: Quant::new(qp.into(), true, rounding),
 					inter_chroma: Quant::new(chroma_qp(qp.into()), false, rounding),
-					kernels: self.kernels,
 					max_vmv: self.max_vmv,
 				};
 				worker

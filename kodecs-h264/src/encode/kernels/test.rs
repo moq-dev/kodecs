@@ -1,9 +1,20 @@
 use super::*;
-use crate::decode::tables::NORM_CLASS;
-use crate::decode::tables::ZIGZAG;
+use crate::decode::mc::each_vectors;
+use crate::decode::tables::{NORM_CLASS, ZIGZAG};
 use crate::decode::transform::{FLAT_4X4, add4x4, hadamard4, scale};
-use crate::encode::transform::QUANT;
 use crate::rng::Rng;
+
+/// The quantization multipliers by `qP % 6` and coefficient class, as `NORM_CLASS` numbers
+/// them: `2^15 / (LevelScale4x4 / 16)` scaled by the core transform's norms, so that a level
+/// times the decoder's scale gives back the coefficient.
+pub const QUANT: [[i32; 3]; 6] = [
+	[13107, 5243, 8066],
+	[11916, 4660, 7490],
+	[10082, 4194, 6554],
+	[9362, 3647, 5825],
+	[8192, 3355, 5243],
+	[7282, 2893, 4559],
+];
 
 /// Strips of any samples, of a source's near its prediction, and of the furthest ones apart.
 fn strips(rng: &mut Rng) -> [Strip; 2] {
@@ -48,18 +59,6 @@ mod scalar {
 		std::array::from_fn(|at| (0..16).map(|i| CF[at / 4][i / 4] * r[i] * CF[at % 4][i % 4]).sum())
 	}
 
-	/// The half samples `b`, `h`, and `j` of the whole sample at (`x`, 2) of `rows` (8-4 to 8-9).
-	pub fn halves(rows: [&[u8]; 6], x: usize) -> [u8; 3] {
-		let tap = |s: [i32; 6]| s[0] - 5 * s[1] + 20 * s[2] + 20 * s[3] - 5 * s[4] + s[5];
-		let across = |y: usize| tap(std::array::from_fn(|k| rows[y][x + k - 2].into()));
-		let clip = |v: i32| v.clamp(0, 255) as u8;
-		[
-			clip((across(2) + 16) >> 5),
-			clip((tap(rows.map(|row| row[x].into())) + 16) >> 5),
-			clip((tap(std::array::from_fn(across)) + 512) >> 10),
-		]
-	}
-
 	pub fn quantize(src: &Strip, pred: &Strip, qp: i32, dc: bool, rounding: i64) -> Levels {
 		let mut levels = Levels {
 			rows: [[0; 16]; 4],
@@ -69,7 +68,7 @@ mod scalar {
 		let bits = 15 + qp / 6;
 		for block in 0..4 {
 			let w = forward(&residual(src, pred, block));
-			levels.dc[block] = w[0];
+			levels.dc[block] = w[0] as i16;
 			for at in usize::from(!dc)..16 {
 				let quant = QUANT[(qp % 6) as usize][NORM_CLASS[at] as usize];
 				let magnitude = (i64::from(w[at].abs()) * i64::from(quant) + (1i64 << bits) / rounding) >> bits;
@@ -82,28 +81,24 @@ mod scalar {
 	}
 }
 
-/// Every set matches the scalar twins, bit for bit.
+/// Costs and levels match the scalar twins on every set of vectors, bit for bit.
 #[test]
-fn sets_match_the_scalar_twins() {
-	crate::decode::mc::each_vectors(|_| sets_match_the_scalar_twins_once());
-}
-
-fn sets_match_the_scalar_twins_once() {
-	let mut rng = Rng::new(1);
-	for kernels in Kernels::all() {
+fn strips_match_the_scalar_twins() {
+	each_vectors(|vectors| {
+		let mut rng = Rng::new(1);
 		for n in 0..4000 {
 			let [a, b] = strips(&mut rng);
-			assert_eq!(kernels.satd(&a, &b), scalar::satd(&a, &b), "{kernels:?}");
+			assert_eq!(satd(&a, &b), scalar::satd(&a, &b), "{vectors:?}");
 			let (qp, dc) = (n % 52, rng.below(2) == 0);
 			for rounding in [INTRA, 12] {
 				assert_eq!(
-					kernels.quantize(&a, &b, &Quant::new(qp, dc, rounding)),
+					quantize(&a, &b, &Quant::new(qp, dc, rounding)),
 					scalar::quantize(&a, &b, qp, dc, rounding.into()),
-					"{kernels:?} at QP {qp} rounding by 1/{rounding}"
+					"{vectors:?} at QP {qp} rounding by 1/{rounding}"
 				);
 			}
 		}
-	}
+	});
 }
 
 /// The 16x16 costs are their strips' summed, whatever the strides, reading nothing past the
@@ -130,15 +125,12 @@ fn sixteens_match_the_scalar_twins() {
 				a.abs_diff(b)
 			})
 			.sum();
-		for kernels in Kernels::all() {
-			assert_eq!(kernels.satd16(a, b, u32::MAX), satd, "{kernels:?}");
-			assert_eq!(kernels.satd16(a, b, satd + 1), satd, "{kernels:?}");
-			assert!(
-				(satd / 3..=satd).contains(&kernels.satd16(a, b, satd / 3)),
-				"{kernels:?}"
-			);
-			assert_eq!(kernels.sads(a, b).iter().sum::<u32>(), sad, "{kernels:?}");
-		}
+		each_vectors(|vectors| {
+			assert_eq!(satd16(a, b, u32::MAX), satd, "{vectors:?}");
+			assert_eq!(satd16(a, b, satd + 1), satd, "{vectors:?}");
+			assert!((satd / 3..=satd).contains(&satd16(a, b, satd / 3)), "{vectors:?}");
+			assert_eq!(sads(a, b).iter().sum::<u32>(), sad, "{vectors:?}");
+		});
 	}
 }
 
@@ -160,21 +152,21 @@ fn quadrants_match_the_scalar_twins() {
 		});
 		let pixel = |block: Block<'_>, x: usize, y: usize| i32::from(block.data[16 * y + x]);
 		let places = || (0..256).map(|i| (i % 16, i / 16));
-		let mut sads = [0; 4];
+		let mut costs = [0; 4];
 		for (x, y) in places() {
-			sads[x / 8 + y / 8 * 2] += pixel(a, x, y).abs_diff(pixel(b, x, y));
+			costs[x / 8 + y / 8 * 2] += pixel(a, x, y).abs_diff(pixel(b, x, y));
 		}
-		for kernels in Kernels::all() {
-			assert_eq!(kernels.sads(a, b), sads, "{kernels:?}");
+		each_vectors(|vectors| {
+			assert_eq!(sads(a, b), costs, "{vectors:?}");
 			for (x, y) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
 				let [a, b] = [a, b].map(|block| Block {
 					data: &block.data[16 * y + x..],
 					stride: 16,
 				});
 				let satd: u32 = scalar::satd(&a.quarters(), &b.quarters()).iter().sum();
-				assert_eq!(kernels.satd8(a, b), satd, "{kernels:?}");
+				assert_eq!(satd8(a, b), satd, "{vectors:?}");
 			}
-		}
+		});
 		let (rows, columns) = a.sums();
 		for i in 0..16 {
 			assert_eq!(i32::from(rows[i]), (0..16).map(|x| pixel(a, x, i)).sum());
@@ -221,7 +213,7 @@ fn round_trips_through_the_decoder() {
 		for _ in 0..200 {
 			let pred = [[rng.below(256) as u8; 16]; 4];
 			let src = pred.map(|row| row.map(|p| (i32::from(p) + rng.below(64) as i32 - 32).clamp(0, 255) as u8));
-			let levels = Kernels::detect().quantize(&src, &pred, &Quant::new(qp, true, INTRA));
+			let levels = quantize(&src, &pred, &Quant::new(qp, true, INTRA));
 			for b in 0..4 {
 				let mut scan = [0; 16];
 				let count = levels.scan(b, 0, &mut scan);
@@ -242,66 +234,6 @@ fn round_trips_through_the_decoder() {
 						"qp {qp}: error {err} over step {step}"
 					);
 				}
-			}
-		}
-	}
-}
-
-/// The `b`, `h`, and `j` of each whole sample of the third of `rows`, less two before them and three after.
-fn halves(kernels: Kernels, rows: [&[u8]; 6]) -> Vec<[u8; 3]> {
-	let len = rows[0].len() - 5;
-	let sums = rows.map(|row| {
-		let mut sums = vec![[0; RUN]; runs(len)];
-		kernels.across(row, &mut sums);
-		sums
-	});
-	let mut out = [0; 3].map(|_| vec![0; len]);
-	kernels.halves(
-		rows.map(|row| &row[2..][..len]),
-		sums.each_ref().map(|sums| sums.as_slice()),
-		out.each_mut().map(|out| out.as_mut_slice()),
-	);
-	(0..len).map(|x| std::array::from_fn(|kind| out[kind][x])).collect()
-}
-
-/// A row's half samples match the scalar twin's, of any samples and of the furthest ones apart, whose
-/// sums reach furthest.
-#[test]
-fn halves_match_the_scalar_twin() {
-	let mut rng = Rng::new(3);
-	for n in 0..600 {
-		let len = 32 + rng.below(100) as usize;
-		let rows: [Vec<u8>; 6] = std::array::from_fn(|_| {
-			(0..len + 5)
-				.map(|_| match n % 2 {
-					0 => rng.next() as u8,
-					_ => 255 * rng.below(2) as u8,
-				})
-				.collect()
-		});
-		let rows: [&[u8]; 6] = std::array::from_fn(|y| rows[y].as_slice());
-		for kernels in Kernels::all() {
-			for (x, got) in halves(kernels, rows).into_iter().enumerate() {
-				assert_eq!(got, scalar::halves(rows, x + 2), "{kernels:?} at {x} of {len}");
-			}
-		}
-	}
-}
-
-/// The column pattern whose center sample passes both ends of a word on the way.
-#[test]
-fn center_saturates_to_the_clip() {
-	for flip in [0, 255] {
-		// Rows and columns 1 and 4 against the rest.
-		let rows: [Vec<u8>; 6] = std::array::from_fn(|y| {
-			(0..64)
-				.map(|x| (255 * u8::from([1, 4].contains(&y) ^ [1, 4].contains(&(x % 6)))) ^ flip)
-				.collect()
-		});
-		let rows: [&[u8]; 6] = std::array::from_fn(|y| rows[y].as_slice());
-		for kernels in Kernels::all() {
-			for (x, got) in halves(kernels, rows).into_iter().enumerate() {
-				assert_eq!(got, scalar::halves(rows, x + 2), "{kernels:?} at {x}");
 			}
 		}
 	}

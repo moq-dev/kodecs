@@ -43,4 +43,3 @@ Shared rules for every child quest:
 - [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - establishes the measured post-Rattle `kodecs-h264` BD-rate and speed baseline before tuning (required by each child quest)
 - [high-profile-8x8dct-and-aq](/quest/m2/h264-beat-x264-live/high-profile-8x8dct-and-aq.md)
 - [multi-ref-and-ltr](/quest/m2/h264-beat-x264-live/multi-ref-and-ltr.md)
-- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - completes the native-Rattle encoder foundation

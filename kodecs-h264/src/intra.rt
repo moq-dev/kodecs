@@ -47,7 +47,7 @@ pub fn predicted4x4(a: Option<u8>, b: Option<u8>) -> u8 {
 }
 
 #[inline(always)]
-fn dc<const N: usize>(top: [u8; N], left: [u8; N], t: bool, l: bool) -> u8
+pub fn dc<const N: usize>(top: [u8; N], left: [u8; N], t: bool, l: bool) -> u8
 where
     LaneCount<N>: SupportedLaneCount,
     requires { (0 < N) × (N ≤ 16) }
@@ -64,7 +64,7 @@ where
 
 /// Rounded two-tap and [1,2,1] averages of the line from bottom left to top right.
 #[inline(always)]
-fn averages<const L: usize>(line: &[u8; 34]) -> ([u8; L], [u8; L])
+pub fn averages<const L: usize>(line: &[u8; 34]) -> ([u8; L], [u8; L])
 where
     LaneCount<L>: SupportedLaneCount,
     requires { L ≤ 32 }

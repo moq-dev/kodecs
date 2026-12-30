@@ -705,7 +705,7 @@ fn inside(src: &Plane, [x, y]: [usize; 2], [w, h]: [usize; 2], mv: [i32; 2]) -> 
 
 /// [`chroma`] from a reference picture's padded plane: straight from its samples where the block's
 /// footprint stays inside the padding, and through [`chroma`] elsewhere.
-#[cfg(any(test, feature = "encode"))]
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "a block's geometry and motion")]
 pub(crate) fn chroma_padded(
 	dst: &mut [u8],

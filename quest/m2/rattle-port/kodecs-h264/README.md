@@ -51,7 +51,7 @@ three parallel waves with disjoint Rust module ownership:
 - **Wave 3 (final integration, parallel with each other)**:
   - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
     (`decode/{slice,slice/cabac,slice/inter}.rs`, `decode/decoder.rs`)
-  - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
+  - encoder (completed)
     (conformance-critical `encode/{intra,transform}.rs`, edge-clamped chroma,
     and remaining `encode/kernels.rs` `across`/`halves`/`sads` SIMD retiring
     all encoder `unsafe`; untrusted ME/RDO/scroll/half-pel search heuristics
@@ -61,8 +61,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan` Rattle feature audit):
 
 - ✅ **Adopt Rattle's `examples/zlib` untrusted-heuristic + verified-emitter
   split for the encoder port**
-  (`encode_cabac.rt`,
-  [encoder.md](/quest/m2/rattle-port/kodecs-h264/encoder.md)): keep `f64` rate
+  (`encode_cabac.rt`, completed): keep `f64` rate
   control (`encode/rate.rs`, including its tested-only A.3.1 `MinCR` level-cap
   enforcement), CABAC bit-cost RDO (`encode/bits.rs`), ME/mode search and
   macroblock coordination (`encode/macroblock.rs` including `Coder::{write,
@@ -97,8 +96,7 @@ Shared rules for every child:
   `snek.toml`, `src/decode/cases.rs`) and crate-wide `mir/` digests; when a
   parallel sibling lands first, merge `origin/main` cleanly and rerun
   `just rattle-prove` on Linux rather than merging `mir/` records by hand.
-- Whichever of [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
-  or [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) lands last cleans up
+- [Decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) lands last, so it cleans up
   any leftover unused items in `decode/tables.rs` and files the upstream
   `kixel-ai/snek` retirement issue for `rattle/kodecs_h264` and
   `rattle/h264_transform`.
@@ -111,5 +109,4 @@ Shared rules for every child:
 ## Related
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
-- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
 - [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)

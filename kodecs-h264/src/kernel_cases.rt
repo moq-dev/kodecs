@@ -1,0 +1,61 @@
+//! Run the encoder's kernels on the same scripts in the interpreter and on the generated Rust.
+
+use crate::{encode_chroma, encode_cost, encode_halves, encode_intra, encode_transform, intra};
+
+fn mixed(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100000001b3).rotate_left(5)
+}
+
+/// The script's four bytes choose a QP, neighbours and where a block is, and seed the samples.
+pub fn kernel_cases(script: &[u8]) -> u64 {
+    if script.len() < 4 { return 0; }
+    let (qp, bits, x, y) = (script[0], script[1], script[2] as i32 - 128, script[3] as i32 - 128);
+    let mut hash = qp as u64;
+    let mut state = (bits as u32).wrapping_mul(0x9e3779b1) ^ qp as u32;
+    let mut src = [0u8; 760];
+    for i in 0..760usize {
+        state = state.wrapping_mul(0x19660d).wrapping_add(0x3c6ef35f);
+        // Only the furthest samples, or any.
+        src[i] = if bits & 16 != 0 { if state >> 31 != 0 { 255 } else { 0 } } else { (state >> 24) as u8 };
+    }
+
+    let mut luma = [0i16; 16];
+    let mut chroma = [0i16; 4];
+    for i in 0..16usize { luma[i] = (src[2 * i] as i16) << 7 | src[2 * i + 1] as i16; }
+    for i in 0..4usize { chroma[i] = luma[i].wrapping_sub(16384).wrapping_mul(2); }
+    if let Some(levels) = encode_transform::quant_luma_dc(luma, qp) {
+        for level in levels { hash = mixed(hash, level.cast_unsigned() as u64); }
+    }
+    if let Some(levels) = encode_transform::quant_chroma_dc(chroma, qp) {
+        for level in levels { hash = mixed(hash, level.cast_unsigned() as u64); }
+    }
+
+    if let Some(sums) = encode_cost::sads16x16(&src, 38, &src[3..], 37) {
+        for sum in sums { hash = mixed(hash, sum as u64); }
+    }
+
+    let neighbours = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0];
+    if let Some(edges) = intra::block_edges(0, 1, neighbours) {
+        if let Some(all) = encode_intra::candidates4x4(&src, 38, edges) {
+            hash = mixed(hash, all.allowed as u64);
+            for strip in all.strips {
+                for row in strip {
+                    for sample in row { hash = mixed(hash, sample as u64); }
+                }
+            }
+        }
+    }
+
+    let mut block = [0u8; 64];
+    let size = [2usize << (qp % 3), 2usize << (bits % 3)];
+    let wrote = encode_chroma::chroma_clamped(&mut block, 8, &src, 38, 20, x, y, size, qp % 8, bits % 8);
+    hash = mixed(hash, wrote as u64);
+    for sample in block { hash = mixed(hash, sample as u64); }
+
+    let mut sums = [0i16; 228];
+    let mut out = [0u8; 228];
+    let wrote = encode_halves::interpolate(&src, 38, 2, 2, &mut sums, &mut out);
+    hash = mixed(hash, wrote as u64);
+    for sample in out { hash = mixed(hash, sample as u64); }
+    hash
+}

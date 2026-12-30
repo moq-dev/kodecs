@@ -1,5 +1,5 @@
 use super::*;
-use crate::encode::kernels::Kernels;
+use crate::encode::kernels;
 use crate::rng::Rng;
 
 /// Every displacement along an axis that stays inside the picture and within reach comes once, with a
@@ -34,7 +34,7 @@ fn bounds_every_displacement() {
 					data: &plane.data[(py as usize + PAD) * plane.stride + px as usize + PAD..],
 					stride: plane.stride,
 				};
-				let sad: u32 = Kernels::detect().sads(src, pred).iter().sum();
+				let sad: u32 = kernels::sads(src, pred).iter().sum();
 				assert!(bound <= sad, "{mv:?}: a SAD of {sad} under {bound}");
 				if extreme && mv[0] == 0 {
 					assert_eq!(bound, sad, "{mv:?}: flat rows' sums differ as their samples do");

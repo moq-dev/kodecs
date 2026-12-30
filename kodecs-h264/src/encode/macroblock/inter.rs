@@ -6,11 +6,10 @@ use super::{Around, Coded, Coder, at, start};
 use crate::decode::macroblock::{Kind, MVD_MAX, MVD_MIN, Mb};
 use crate::decode::mc::PAD;
 use crate::decode::picture::Picture;
-use crate::decode::slice::inter::chroma_padded;
 use crate::decode::tables::chroma_qp;
 use crate::encode::bits::{Bits, SCALE, ue};
 use crate::encode::cabac::Neighbour;
-use crate::encode::kernels::Block;
+use crate::encode::kernels::{self, Block};
 use crate::encode::transform::quant_chroma_dc;
 use crate::syntax::Error;
 
@@ -268,19 +267,27 @@ impl Coder<'_> {
 
 	/// Predicts the chroma of the `w` by `h` luma block at (`x`, `y`) of the row.
 	fn predict_chroma(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), reference: &Picture, mv: Mv) {
+		// The chroma vector is in eighths of a sample. The kernel repeats the edges of the padded plane, which
+		// repeat the picture's.
+		let place = |at: usize, v: i32| (at / 2 + PAD) as i32 + (v >> 3);
+		let [across, down] = mv.map(|v| (v & 7) as u8);
 		for c in 1..3 {
 			let dst = &mut self.planes[c];
 			let start = at(dst, x / 2, y / 2);
-			chroma_padded(
+			let src = &reference.planes[c];
+			let done = crate::api::chroma_clamped(
 				&mut dst.data[start..],
 				dst.stride,
-				&reference.planes[c],
-				x / 2,
-				8 * self.y + y / 2,
-				w / 2,
-				h / 2,
-				mv,
+				&src.data,
+				src.stride,
+				src.height + 2 * PAD,
+				place(x, mv[0]),
+				place(16 * self.y + y, mv[1]),
+				[w / 2, h / 2],
+				across,
+				down,
 			);
+			assert!(done, "invalid chroma block");
 		}
 	}
 
@@ -295,7 +302,7 @@ impl Coder<'_> {
 		self.predict_chroma((x, 0), (16, 16), reference, mv);
 		(0..2).all(|c| {
 			let levels = self.quantize_chroma(x / 2, c, &self.inter_chroma);
-			levels.coded == 0 && quant_chroma_dc(&levels.dc, chroma_qp(self.qp), &mut [0; 4]) == 0
+			levels.coded == 0 && quant_chroma_dc(levels.dc, chroma_qp(self.qp)) == [0; 4]
 		})
 	}
 
@@ -315,7 +322,6 @@ impl Coder<'_> {
 		let range = self.range(predictors.contexts);
 
 		let src = self.src.block(0, x, y);
-		let kernels = self.kernels;
 		// The whole-sample vectors whose block stays within the reference's padding, past which
 		// every sample repeats the padding's.
 		let padded = [(x, plane.width), (y, plane.height)].map(|(at, size)| {
@@ -335,7 +341,7 @@ impl Coder<'_> {
 				data: &plane.data[start as usize..],
 				stride: plane.stride,
 			};
-			let sads = kernels.sads(src, pred);
+			let sads = kernels::sads(src, pred);
 			for (best, sad) in quads.iter_mut().zip(sads) {
 				keep(best, mv, Some(sad));
 			}
@@ -375,7 +381,7 @@ impl Coder<'_> {
 		let mut satd = |mv: Mv, limit: u32| {
 			let bits = range.cost(mv, mvp)?;
 			let pred = self.luma((x, 0), (16, 16), reference, mv, &mut scratch);
-			Some(kernels.satd16(src, pred, limit.saturating_sub(bits)) + bits)
+			Some(kernels::satd16(src, pred, limit.saturating_sub(bits)) + bits)
 		};
 		best = (u32::MAX, [0, 0]);
 		keep(&mut best, whole.1, satd(whole.1, u32::MAX));
@@ -423,7 +429,7 @@ impl Coder<'_> {
 		let mut satd = |q: usize, mv: Mv| {
 			let (dx, dy) = corner(q);
 			let pred = self.luma((x + dx, dy), (8, 8), reference, mv, &mut scratch);
-			self.kernels.satd8(self.source(0, x + dx, dy), pred)
+			kernels::satd8(self.source(0, x + dx, dy), pred)
 		};
 		let mut total = range.lambda * (Shape::Quarters.bits() - Shape::Whole.bits());
 		for q in 0..4 {
