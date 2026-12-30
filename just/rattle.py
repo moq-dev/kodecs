@@ -123,10 +123,16 @@ def changed_crates(crates):
     return sorted(path.relative_to(Path.cwd()) for path in reach(roots, dependents(dependencies(packages))))
 
 
+def cargo_env():
+    # The mbx Cargo shim can start GC even with RUSTC_WRAPPER cleared.
+    # Disable it before it can leave a writer in the temporary cache.
+    return dict(os.environ, MBX_DISABLE="1", RUSTC_WRAPPER="")
+
+
 def workspace_packages():
     """Map each workspace package's directory to its metadata."""
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version=1", "--no-deps", "--locked"]
+        ["cargo", "metadata", "--format-version=1", "--no-deps", "--locked"], env=cargo_env()
     ))
     return {Path(p["manifest_path"]).parent.resolve(): p for p in metadata["packages"]}
 
@@ -347,9 +353,11 @@ def verify(packages, tested):
 
     with tempfile.TemporaryDirectory() as tmp:
         temp = Path(tmp)
+        env = cargo_env()
+        env["XDG_CACHE_HOME"] = str(temp / "cache")
         specs = ["--package=" + p["name"] for p in selected.values()]
         subprocess.run(["cargo", "package", "--allow-dirty", "--no-verify",
-                        "--target-dir", temp, *specs], check=True)
+                        "--target-dir", temp, *specs], env=env, check=True)
         unpacked = temp / "unpacked"
         roots = {}
         for path, member in selected.items():
@@ -385,11 +393,7 @@ def verify(packages, tested):
         shim.write_text("#!/bin/sh\necho 'snek is unavailable while testing a package' >&2\nexit 127\n")
         shim.chmod(0o755)
         search = os.pathsep.join([str(blocked), *os.get_exec_path()])
-        env = dict(os.environ, PATH=search, XDG_CACHE_HOME=str(temp / "cache"),
-                   CARGO_TARGET_DIR=str(temp / "target"), RUSTC_WRAPPER="",
-                   # A cargo that mbx wraps keeps writing its cache after it exits, while
-                   # temp is being deleted. This makes the wrapper exec the real cargo.
-                   MBX_DISABLE="1")
+        env.update(PATH=search, CARGO_TARGET_DIR=str(temp / "target"))
         for path in tested:
             test = ["test", "--offline"]
             # Cargo strips unpublished path-only dev dependencies (e.g. VA-API's
@@ -403,7 +407,7 @@ def verify(packages, tested):
             for args in [["fetch"], test]:
                 subprocess.run(["cargo", "--config", config, *args], cwd=roots[path], env=env, check=True)
         if (temp / "cache/mbx").exists():
-            sys.exit("mbx ran while testing a package, despite MBX_DISABLE")
+            sys.exit("mbx created a cache during package verification despite MBX_DISABLE")
 
 
 def copy_worktree(destination):
