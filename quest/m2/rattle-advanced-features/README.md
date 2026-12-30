@@ -89,6 +89,7 @@ Shared rules for every child quest:
 - [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
+- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness once `kixel-ai/snek#691` ships
 - [kodecs-h264 encoder port](/quest/m2/rattle-port/kodecs-h264/encoder.md) - updated for untrusted-heuristic + verified-emitter split
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt`, `stack-depth`, and `antt report`
