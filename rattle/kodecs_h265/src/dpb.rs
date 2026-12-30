@@ -14,13 +14,63 @@ use crate::{SliceHeader, Sps, api};
 #[cfg(test)]
 mod test;
 
-pub use api::{RefPicSet, Reference};
+pub use api::Reference;
 
 /// The most frames a conforming H.265 DPB stores (A.4.2).
 pub const MAX_FRAMES: usize = 16;
 /// The largest active reference list in the syntax (7.4.7).
 pub const MAX_LIST: usize = 32;
 const SLOTS: usize = MAX_FRAMES + 1;
+
+/// The five sets in 8.3.2, by DPB slot. A missing picture is `None`, so an intra picture, or a
+/// slice that does not activate that entry, can continue after packet loss.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RefPicSet {
+	/// `RefPicSetStCurrBefore`.
+	pub st_curr_before: Vec<Option<u8>>,
+	/// `RefPicSetStCurrAfter`.
+	pub st_curr_after: Vec<Option<u8>>,
+	/// `RefPicSetStFoll`.
+	pub st_foll: Vec<Option<u8>>,
+	/// `RefPicSetLtCurr`.
+	pub lt_curr: Vec<Option<u8>>,
+	/// `RefPicSetLtFoll`.
+	pub lt_foll: Vec<Option<u8>>,
+}
+
+impl RefPicSet {
+	/// Fails if a set names more pictures than the buffer stores.
+	fn to_core(&self) -> Result<api::RefPicSet, Error> {
+		let set = |all: &[Option<u8>]| {
+			let mut slots = [None; MAX_FRAMES];
+			slots.get_mut(..all.len()).ok_or(Error::Range)?.copy_from_slice(all);
+			Ok(api::RefSet { len: all.len(), slots })
+		};
+		Ok(api::RefPicSet {
+			st_curr_before: set(&self.st_curr_before)?,
+			st_curr_after: set(&self.st_curr_after)?,
+			st_foll: set(&self.st_foll)?,
+			lt_curr: set(&self.lt_curr)?,
+			lt_foll: set(&self.lt_foll)?,
+		})
+	}
+
+	fn from_core(rps: &api::RefPicSet) -> Self {
+		let list = |set: &api::RefSet| set.slots[..set.len].to_vec();
+		Self {
+			st_curr_before: list(&rps.st_curr_before),
+			st_curr_after: list(&rps.st_curr_after),
+			st_foll: list(&rps.st_foll),
+			lt_curr: list(&rps.lt_curr),
+			lt_foll: list(&rps.lt_foll),
+		}
+	}
+}
+
+/// The first `len` slots, in order.
+fn listed(list: &api::Slots) -> impl Iterator<Item = u8> + '_ {
+	list.slots[..list.len].iter().copied()
+}
 
 /// A picture submitted to [`Dpb::store_picture`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +145,8 @@ impl std::error::Error for Error {}
 /// The H.265 decoded picture buffer. Handles are moved by slot and never
 /// inspected by the proven state machine.
 pub struct Dpb<H> {
-	core: api::Core,
+	/// Boxed like `handles`, as decoders hold one of these among smaller fields.
+	core: Box<api::Core>,
 	handles: Box<[Option<H>; SLOTS]>,
 }
 
@@ -105,7 +156,7 @@ impl<H: RefUnwindSafe> RefUnwindSafe for Dpb<H> {}
 impl<H: Clone> Clone for Dpb<H> {
 	fn clone(&self) -> Self {
 		Self {
-			core: self.core.copy(),
+			core: Box::new(self.core.copy()),
 			handles: self.handles.clone(),
 		}
 	}
@@ -121,7 +172,7 @@ impl<H> Dpb<H> {
 	/// Creates an empty, one-slot buffer. [`Self::configure`] selects the SPS limits.
 	pub fn new() -> Self {
 		Self {
-			core: api::Core::new(),
+			core: Box::new(api::Core::new()),
 			handles: Default::default(),
 		}
 	}
@@ -138,7 +189,8 @@ impl<H> Dpb<H> {
 		if buffering > MAX_FRAMES || reorder >= buffering || storage == 0 || storage > MAX_FRAMES {
 			return Err(Error::Range);
 		}
-		self.core.configure(storage, sps.clone()).map_err(error)?;
+		let sequence = api::dpb_sequence(sps.clone(), 0).map_err(error)?;
+		self.core.configure(storage, &sequence).map_err(error)?;
 		Ok(())
 	}
 
@@ -230,17 +282,16 @@ impl<H> Dpb<H> {
 		H: Clone,
 	{
 		let before = self.entries();
-		let mut slots = Vec::new();
-		let rps = self
+		let sequence = api::dpb_sequence(sps.clone(), header.curr_rps_idx).map_err(error)?;
+		let (rps, slots) = self
 			.core
-			.prepare(picture.nalu_type, poc, header, sps.clone(), &mut slots)
+			.prepare(picture.nalu_type, poc, header, &sequence)
 			.map_err(error)?;
-		let output = slots
-			.into_iter()
+		let output = listed(&slots)
 			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
 			.collect();
 		self.release();
-		Ok((rps, output))
+		Ok((RefPicSet::from_core(&rps), output))
 	}
 
 	pub fn should_skip_rasl(&self, nalu_type: u8) -> bool {
@@ -254,10 +305,8 @@ impl<H> Dpb<H> {
 		H: Clone,
 	{
 		let before = self.entries();
-		let mut slots = Vec::new();
-		self.core.lost_irap(&mut slots);
-		let output = slots
-			.into_iter()
+		let slots = self.core.lost_irap();
+		let output = listed(&slots)
 			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
 			.collect();
 		self.release();
@@ -271,10 +320,8 @@ impl<H> Dpb<H> {
 		H: Clone,
 	{
 		let before = self.entries();
-		let mut slots = Vec::new();
-		self.core.flush(&mut slots);
-		let output = slots
-			.into_iter()
+		let slots = self.core.flush();
+		let output = listed(&slots)
 			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
 			.collect();
 		self.release();
@@ -287,9 +334,9 @@ impl<H> Dpb<H> {
 	where
 		H: Clone,
 	{
-		let lists = self.core.lists(rps.clone(), header).map_err(error)?;
+		let lists = self.core.lists(&rps.to_core()?, header).map_err(error)?;
 		Ok(lists.map(|list| {
-			list.into_iter()
+			listed(&list)
 				.map(|slot| self.core_frame(slot).and_then(|frame| self.entry(frame)))
 				.collect()
 		}))
@@ -317,7 +364,8 @@ impl<H> Dpb<H> {
 
 	#[cfg(test)]
 	pub(crate) fn mark_rps(&mut self, rps: &RefPicSet) {
-		self.core.mark_rps(rps.clone());
+		self.core
+			.mark_rps(&rps.to_core().expect("a test's sets fit the buffer"));
 		self.release();
 	}
 
@@ -332,14 +380,8 @@ impl<H> Dpb<H> {
 		H: Clone,
 	{
 		let before = self.entries();
-		let mut slots = Vec::new();
-		if !self.core.bump(&mut slots) {
-			return None;
-		}
-		let entry = slots
-			.into_iter()
-			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
-			.next();
+		let slot = self.core.bump()?;
+		let entry = before.into_iter().find(|entry| entry.slot == slot);
 		self.release();
 		entry
 	}
@@ -356,12 +398,10 @@ impl<H: Clone> Dpb<H> {
 	/// its reorder and latency limits, in the core's output order.
 	pub fn store_picture(&mut self, picture: Picture, handle: H) -> Result<Vec<Entry<H>>, Error> {
 		let before = self.entries();
-		let mut slots = Vec::new();
-		let slot = self
+		let (slot, slots) = self
 			.core
-			.store(picture.pic_order_cnt_val, picture.pic_output_flag, &mut slots)
-			.map_err(error);
-		let slot = slot?;
+			.store(picture.pic_order_cnt_val, picture.pic_output_flag)
+			.map_err(error)?;
 		self.handles[usize::from(slot)] = Some(handle.clone());
 		let current = Entry {
 			slot,
@@ -369,8 +409,7 @@ impl<H: Clone> Dpb<H> {
 			reference: Reference::ShortTerm,
 			handle,
 		};
-		let output = slots
-			.into_iter()
+		let output = listed(&slots)
 			.filter_map(|slot| {
 				if slot == current.slot {
 					Some(current.clone())

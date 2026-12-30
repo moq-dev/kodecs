@@ -2,8 +2,9 @@ from RattleGenerated.Prelude use ThisTarget, length
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kodecs_h265.crate.proofs.Frames use
-    shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append
+    shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append, waiting_length
 from Rattle.alloc.specs.Lemmas.Rules use joining, zeroing
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
 from Rattle.kodecs_h265.crate.needs use slice-impl-Order-read-entries-preserved-goal
 from Rattle.core.specs.Sequences.Array use Each
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
@@ -123,8 +124,8 @@ upto_zeros (suc count) = (omega, upto_zeros count)
 
 pub ruleset default_tactic =
     (with_powers, next_tile, tile_end, layers_snoc, hrds_snoc, sets_snoc, sets_at, below_snoc,
-        upto_at, upto_set, upto_zeros, joining, zeroing,
-        shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append)
+        upto_at, upto_set, upto_zeros, joining, zeroing, written_next,
+        shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append, waiting_length)
 
 -- ---- Whole parameter sets and headers, one limit at a time
 

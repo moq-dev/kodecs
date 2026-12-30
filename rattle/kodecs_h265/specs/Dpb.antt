@@ -3,10 +3,21 @@
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, eqb, false, length, ltb, min, not, true, ℕ, ℤ, ⊤, ◌&&◌, ◌+◌,
     ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
-from Rattle.kodecs_h265.types use dpb-Core as Core, dpb-Frame as Frame, dpb-RefPicSet as Rps,
-    dpb-Reference as Reference, Unused, ShortTerm, LongTerm
+from Rattle.kodecs_h265.types use dpb-Core as CoreOf, dpb-Frame as Frame, dpb-RefPicSet as Rps,
+    dpb-RefSet as RefSet, dpb-Slots as Slots-Type, dpb-Reference as Reference, Unused, ShortTerm, LongTerm
 from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from native.List use take
 from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The buffer's fixed storage reads as a list.
+abbrev pub Core : Type 0
+Core = CoreOf List
+
+abbrev pub slots_in : Slots-Type → List ℕ
+slots_in it = take it.len it.slots
+
+abbrev pub refs_in : RefSet → List (Option ℕ)
+refs_in it = take it.len it.slots
 
 abbrev pub is_reference : Frame → Bool
 is_reference frame = elim frame.reference [ Unused ↦ false | ShortTerm ↦ true | LongTerm ↦ true ]
@@ -18,8 +29,8 @@ named slot (Some it ∷ rest) = eqb it slot || named slot rest
 
 abbrev pub mark : Rps → Frame → Reference
 mark r f = cond (is_reference f)
-    (cond (named f.slot r.lt_curr || named f.slot r.lt_foll) LongTerm
-      (cond (named f.slot r.st_curr_before || named f.slot r.st_curr_after || named f.slot r.st_foll) ShortTerm Unused))
+    (cond (named f.slot (refs_in r.lt_curr) || named f.slot (refs_in r.lt_foll)) LongTerm
+      (cond (named f.slot (refs_in r.st_curr_before) || named f.slot (refs_in r.st_curr_after) || named f.slot (refs_in r.st_foll)) ShortTerm Unused))
     Unused
 
 abbrev pub marked : Rps → List Frame → List Frame
@@ -97,10 +108,10 @@ Sound it = (length it.frames ≤ 16) × Slots it.frames × Unique it.frames × (
 
 -- One bump removes exactly one waiting picture. Every picture still
 -- waiting has at least its POC, so repeated bumps are monotone.
-abbrev pub Bumps : Core → List ℕ → Bool → Core → List ℕ → Type 0
-Bumps old was false new out = (new ≡ old) × (out ≡ was) × (waiting old.frames ≡ 0)
-Bumps old was true new out =
-    (it : Frame) × (earliest None old.frames ≡ Some it) × (out ≡ was ++ [ it.slot ])
+abbrev pub Bumps : Core → Option ℕ → Core → Type 0
+Bumps old None new = (new ≡ old) × (waiting old.frames ≡ 0)
+Bumps old (Some slot) new =
+    (it : Frame) × (earliest None old.frames ≡ Some it) × (slot ≡ it.slot)
       × (new ≡ record old { frames = pruned (shown it.slot old.frames) })
       × (waiting new.frames + 1 ≡ waiting old.frames)
       × Past it.poc old.frames × Past it.poc new.frames

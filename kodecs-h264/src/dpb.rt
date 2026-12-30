@@ -6,8 +6,67 @@
 
 ghost { from native.List use get_elem? };
 
+use std::marker::Model;
+
 /// Slots are below this, so a full buffer of 16 frames always leaves one for the current picture.
 pub const SLOTS: u8 = 17;
+
+/// The most frames that the buffer holds.
+const FRAMES: usize = 16;
+/// A reference list has at most 32 entries, and one more while a command moves a frame.
+const ROOM: usize = 33;
+
+/// At most `N` items without the heap, which a contract sees as a list.
+#[derive(Clone, Copy, Drop)]
+struct Fixed<T: Copy, const N: usize> {
+    /// Those from `len` on are only there to fill the array.
+    items: [T; N],
+    len: usize,
+    ghost few: { len ≤ N },
+}
+
+impl<T: Copy, const N: usize> Model for Fixed<T, N> {
+    ghost Value = { List T };
+    ghost Fixed = { λ items len. take len items };
+}
+
+impl<T: Copy, const N: usize> Fixed<T, N> {
+    fn new(fill: T) -> Fixed<T, N>
+        ensures { result ≡ [] }
+    {
+        Fixed { items: [fill; N], len: 0 }
+    }
+
+    fn push(&mut self, item: T)
+        requires { length self.old < N }
+        ensures { self.new ≡ self.old ++ [ item ] }
+    {
+        self.items[self.len] = item;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[T]
+        ensures value { result.now ≡ self.now }
+        ensures few { length result.now ≤ N }
+    {
+        &self.items[..self.len]
+    }
+
+    fn len(&self) -> usize
+        ensures value { result ≡ length self.now }
+        ensures few { result ≤ N }
+    {
+        self.len
+    }
+
+    fn truncate(&mut self, len: usize)
+        ensures { self.new ≡ take len self.old }
+    {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+}
 
 /// How a frame may be predicted from.
 #[derive(Clone, Copy, Drop)]
@@ -29,6 +88,32 @@ pub struct Frame {
     pub waiting: bool,
     /// It has samples. A frame that a gap in `frame_num` implies (8.2.5.2) has none.
     pub exists: bool,
+}
+
+const NO_FRAME: Frame = Frame { slot: 0, frame_num: 0, poc: 0, mark: Mark::Unused, waiting: false, exists: false };
+
+type Frames = Fixed<Frame, FRAMES>;
+type List = Fixed<u8, ROOM>;
+
+fn no_frames() -> Frames
+    ensures { result ≡ [] }
+{
+    Fixed::new(NO_FRAME)
+}
+
+/// Slots in order, which are the first `len` of `slots`.
+#[derive(Clone, Copy, Drop)]
+pub struct Slots {
+    pub len: usize,
+    pub slots: [u8; ROOM],
+}
+
+impl Slots {
+    fn of(list: &List) -> Slots
+        ensures { specs.slots_in result ≡ list.now }
+    {
+        Slots { len: list.len, slots: list.items }
+    }
 }
 
 /// What stops an operation.
@@ -133,11 +218,11 @@ fn is_short(frame: Frame) -> bool
 }
 
 /// Every change of a marking.
-fn remark(frames: &Vec<Frame>, which: Which, to: Mark) -> Vec<Frame>
+fn remark(frames: &Frames, which: Which, to: Mark) -> Frames
     ensures { result ≡ specs.remark which to frames.now }
 {
-    let mut all = Vec::with_capacity(16);
-    'frames: for &frame in frames {
+    let mut all = no_frames();
+    'frames: for &frame in frames.as_slice() {
         let mark = if covers(which, frame) { to } else { frame.mark };
         all.push(Frame { mark, ..frame });
     }
@@ -145,11 +230,11 @@ fn remark(frames: &Vec<Frame>, which: Which, to: Mark) -> Vec<Frame>
 }
 
 /// Drops what is neither a reference nor waiting for output (C.4.4).
-fn pruned(frames: &Vec<Frame>) -> Vec<Frame>
+fn pruned(frames: &Frames) -> Frames
     ensures { result ≡ specs.pruned frames.now }
 {
-    let mut all = Vec::with_capacity(16);
-    'frames: for &frame in frames {
+    let mut all = no_frames();
+    'frames: for &frame in frames.as_slice() {
         if frame.waiting || is_reference(frame) {
             all.push(frame);
         }
@@ -158,21 +243,21 @@ fn pruned(frames: &Vec<Frame>) -> Vec<Frame>
 }
 
 /// The frame in this slot stops waiting for output.
-fn shown(frames: &Vec<Frame>, slot: u8) -> Vec<Frame>
+fn shown(frames: &Frames, slot: u8) -> Frames
     ensures { result ≡ specs.shown slot frames.now }
 {
-    let mut all = Vec::with_capacity(16);
-    'frames: for &frame in frames {
+    let mut all = no_frames();
+    'frames: for &frame in frames.as_slice() {
         all.push(Frame { waiting: frame.waiting && frame.slot != slot, ..frame });
     }
     all
 }
 
-fn references(frames: &Vec<Frame>) -> usize
+fn references(frames: &Frames) -> usize
     ensures { result ≡ specs.references frames.now }
 {
     let mut count = 0usize;
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if is_reference(frame) {
             count += 1;
         }
@@ -180,11 +265,11 @@ fn references(frames: &Vec<Frame>) -> usize
     count
 }
 
-fn waiting(frames: &Vec<Frame>) -> usize
+fn waiting(frames: &Frames) -> usize
     ensures { result ≡ specs.waiting frames.now }
 {
     let mut count = 0usize;
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if frame.waiting {
             count += 1;
         }
@@ -192,10 +277,10 @@ fn waiting(frames: &Vec<Frame>) -> usize
     count
 }
 
-fn holds(frames: &Vec<Frame>, slot: u8) -> bool
+fn holds(frames: &Frames, slot: u8) -> bool
     ensures { result ≡ specs.holds slot frames.now }
 {
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if frame.slot == slot {
             return true;
         }
@@ -204,11 +289,11 @@ fn holds(frames: &Vec<Frame>, slot: u8) -> bool
 }
 
 /// The waiting frame that goes out next: the one with the least `PicOrderCnt` (C.4.5.3).
-fn earliest(frames: &Vec<Frame>) -> Option<Frame>
+fn earliest(frames: &Frames) -> Option<Frame>
     ensures { result ≡ specs.earliest None frames.now }
 {
     let mut best: Option<Frame> = None;
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if frame.waiting {
             best = match best {
                 Some(other) => if frame.poc < other.poc { Some(frame) } else { Some(other) },
@@ -227,11 +312,11 @@ fn wrap(frame_num: u32, current: u32, max_frame_num: u32) -> i64
 }
 
 /// The short-term frame with the least `FrameNumWrap`.
-fn oldest(frames: &Vec<Frame>, current: u32, max_frame_num: u32) -> Option<Frame>
+fn oldest(frames: &Frames, current: u32, max_frame_num: u32) -> Option<Frame>
     ensures { result ≡ specs.oldest current max_frame_num None frames.now }
 {
     let mut best: Option<Frame> = None;
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if is_short(frame) {
             best = match best {
                 Some(other) => {
@@ -249,10 +334,10 @@ fn oldest(frames: &Vec<Frame>, current: u32, max_frame_num: u32) -> Option<Frame
 }
 
 /// The short-term frame with this `PicNum`.
-fn find_short(frames: &Vec<Frame>, pic_num: i64, current: u32, max_frame_num: u32) -> Option<Frame>
+fn find_short(frames: &Frames, pic_num: i64, current: u32, max_frame_num: u32) -> Option<Frame>
     ensures { result ≡ specs.find_short pic_num current max_frame_num frames.now }
 {
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if is_short(frame) && wrap(frame.frame_num, current, max_frame_num) == pic_num {
             return Some(frame);
         }
@@ -261,10 +346,10 @@ fn find_short(frames: &Vec<Frame>, pic_num: i64, current: u32, max_frame_num: u3
 }
 
 /// The long-term frame with this `LongTermFrameIdx`.
-fn find_long(frames: &Vec<Frame>, index: u32) -> Option<Frame>
+fn find_long(frames: &Frames, index: u32) -> Option<Frame>
     ensures { result ≡ specs.find_long index frames.now }
 {
-    'frames: for &frame in frames {
+    'frames: for &frame in frames.as_slice() {
         if covers(Which::Index(index), frame) {
             return Some(frame);
         }
@@ -273,7 +358,7 @@ fn find_long(frames: &Vec<Frame>, index: u32) -> Option<Frame>
 }
 
 /// A slot that no frame has. A full buffer has 16 of the 17.
-fn vacant(frames: &Vec<Frame>) -> u8
+fn vacant(frames: &Frames) -> u8
     requires { length frames.now ≤ 16 }
     ensures below { result < 17 }
     ensures free { specs.holds result frames.now ≡ false }
@@ -286,7 +371,7 @@ fn vacant(frames: &Vec<Frame>) -> u8
 }
 
 /// Whether a waiting frame goes out no later than a picture at `poc`.
-fn is_due(frames: &Vec<Frame>, poc: i32) -> bool
+fn is_due(frames: &Frames, poc: i32) -> bool
     ensures due { result ≡ true → specs.Due poc (specs.earliest None frames.now) }
     ensures free { result ≡ false → specs.Past poc frames.now }
 {
@@ -336,36 +421,43 @@ fn rank(frame: Frame, kind: Kind, current: Current, max_frame_num: u32) -> Optio
 }
 
 /// Puts an entry behind those that don't rank after it.
-fn place(list: &mut Vec<Entry>, entry: Entry)
-    requires { length list.old < 2 ^ 16 }
-    ensures { list.new ≡ specs.place entry list.old }
+fn place(list: &Fixed<Entry, FRAMES>, entry: Entry) -> Fixed<Entry, FRAMES>
+    requires { length list.now < 16 }
+    ensures { result ≡ specs.place entry list.now }
 {
+    let list = list.as_slice();
+    let mut all = Fixed::new(entry);
     let mut at = 0;
-    'at: while at < list.len() && list[at].rank <= entry.rank {
+    'before: while at < list.len() && list[at].rank <= entry.rank {
+        all.push(list[at]);
         at += 1;
     }
-    list.insert(at, entry);
+    all.push(entry);
+    'after: for &other in &list[at..] {
+        all.push(other);
+    }
+    all
 }
 
 /// The initial list, before it is cut to its size.
-fn ranked(frames: &Vec<Frame>, kind: Kind, current: Current, max_frame_num: u32) -> Vec<u8>
+fn ranked(frames: &Frames, kind: Kind, current: Current, max_frame_num: u32) -> List
     requires { length frames.now ≤ 16 }
     ensures { result ≡ specs.slots_of (specs.ranked kind current max_frame_num [] frames.now) }
 {
-    let mut list = Vec::with_capacity(16);
-    'frames: for &frame in frames {
+    let mut list = Fixed::new(Entry { rank: 0, slot: 0 });
+    'frames: for &frame in frames.as_slice() {
         if let Some(rank) = rank(frame, kind, current, max_frame_num) {
-            place(&mut list, Entry { rank, slot: frame.slot });
+            list = place(&list, Entry { rank, slot: frame.slot });
         }
     }
-    let mut slots = Vec::with_capacity(16);
-    'list: for &entry in &list {
+    let mut slots = Fixed::new(0);
+    'list: for &entry in list.as_slice() {
         slots.push(entry.slot);
     }
     slots
 }
 
-fn is_same(one: &Vec<u8>, other: &Vec<u8>) -> bool
+fn is_same(one: &[u8], other: &[u8]) -> bool
     ensures { result ≡ specs.same one.now other.now }
 {
     if one.len() != other.len() {
@@ -382,12 +474,16 @@ fn is_same(one: &Vec<u8>, other: &Vec<u8>) -> bool
 }
 
 /// 8.2.4.3: moves the frame in `slot` to `index`, and those from there on back by one.
-fn moved(list: &Vec<u8>, index: usize, slot: u8) -> Vec<u8>
-    requires { index ≤ length list.now }
+fn moved(list: &List, index: usize, slot: u8) -> List
+    requires few { length list.now < 33 }
+    requires within { index ≤ length list.now }
     ensures { result ≡ specs.moved index slot list.now }
 {
-    let mut all = Vec::with_capacity(34);
-    all.extend_from_copies(&list[..index]);
+    let list = list.as_slice();
+    let mut all = Fixed::new(0);
+    'front: for &other in &list[..index] {
+        all.push(other);
+    }
     all.push(slot);
     'rest: for &other in &list[index..] {
         if other != slot {
@@ -428,7 +524,7 @@ pub struct Picture {
 #[derive(Drop)]
 pub struct Core {
     /// In decoding order.
-    frames: Vec<Frame>,
+    frames: Frames,
     /// `MaxLongTermFrameIdx` plus 1, or 0 for "no long-term frame indices".
     long_limit: u32,
     /// The greatest `PicOrderCnt` that went out since the counts last started over.
@@ -457,7 +553,7 @@ impl Core {
         ensures { result.frames ≡ [] }
     {
         Core {
-            frames: Vec::new(),
+            frames: no_frames(),
             long_limit: 0,
             last: None,
             shortfall: 0,
@@ -472,10 +568,8 @@ impl Core {
     pub fn copy(&self) -> Core
         ensures { result ≡ self.now }
     {
-        let mut frames = Vec::with_capacity(16);
-        frames.extend_from_copies(&self.frames);
         Core {
-            frames,
+            frames: self.frames,
             long_limit: self.long_limit,
             last: self.last,
             shortfall: self.shortfall,
@@ -505,7 +599,7 @@ impl Core {
     pub fn clear(&mut self)
         ensures { self.new.frames ≡ [] }
     {
-        self.frames = Vec::new();
+        self.frames = no_frames();
         self.long_limit = 0;
         self.last = None;
     }
@@ -527,7 +621,8 @@ impl Core {
     pub fn frame(&self, index: usize) -> Option<Frame>
         ensures { result ≡ get_elem? self.now.frames index }
     {
-        if index < self.frames.len() { Some(self.frames[index]) } else { None }
+        let frames = self.frames.as_slice();
+        if index < frames.len() { Some(frames[index]) } else { None }
     }
 
     /// The slot that [`Core::store`] gives the next picture.
@@ -613,9 +708,18 @@ impl Core {
         Ok(())
     }
 
-    /// Stores a picture once it is decoded and the references are marked (C.4.5), and adds the slots of the pictures
-    /// that go out to `out`, in order. A picture that is neither a reference nor exists can't be stored.
-    pub fn store(&mut self, picture: Picture, out: &mut Vec<u8>) -> Result<(), Fault>
+    /// Stores a picture once it is decoded and the references are marked (C.4.5), and gives the slots of the pictures
+    /// that go out, in order. A picture that is neither a reference nor exists can't be stored.
+    pub fn store(&mut self, picture: Picture) -> (Slots, Result<(), Fault>)
+        ensures { result.1 ≡ Ok tt → length self.new.frames ≤ max self.new.size (length self.old.frames) }
+    {
+        let mut out = Fixed::new(0);
+        let stored = self.take_in(picture, &mut out);
+        (Slots::of(&out), stored)
+    }
+
+    fn take_in(&mut self, picture: Picture, out: &mut List) -> Result<(), Fault>
+        requires { out.old ≡ [] }
         ensures { result ≡ Ok tt → length self.new.frames ≤ max self.new.size (length self.old.frames) }
     {
         let slot = vacant(&self.frames);
@@ -673,11 +777,13 @@ impl Core {
 
     /// Makes room for the current picture, or lets it out if it is no reference and goes before everything that waits
     /// (C.4.5.2), which gives `false`.
-    fn room(&mut self, referenced: bool, slot: u8, poc: i32, out: &mut Vec<u8>) -> Result<bool, Fault>
-        requires { referenced ≡ false → self.old.tolerant ≡ false → specs.is_late poc self.old.last ≡ false }
+    fn room(&mut self, referenced: bool, slot: u8, poc: i32, out: &mut List) -> Result<bool, Fault>
+        requires empty { out.old ≡ [] }
+        requires early { referenced ≡ false → self.old.tolerant ≡ false → specs.is_late poc self.old.last ≡ false }
         ensures kept { specs.DpbWithin self.new.frames self.old.frames }
         ensures same { self.new.long_limit ≡ self.old.long_limit }
         ensures room { result ≡ Ok true → length self.new.frames < self.new.size }
+        ensures out { length out.new + specs.waiting self.new.frames ≤ 17 }
     {
         self.frames = pruned(&self.frames);
         'room: while self.frames.len() >= self.size {
@@ -704,7 +810,8 @@ impl Core {
     }
 
     /// Lets out what no longer has to wait, as more frames do than the stream reorders.
-    fn settle(&mut self, out: &mut Vec<u8>)
+    fn settle(&mut self, out: &mut List)
+        requires { length out.old + specs.waiting self.old.frames ≤ 18 }
         ensures few { length self.new.frames ≤ length self.old.frames }
         ensures same { self.new.size ≡ self.old.size }
         ensures settled { specs.waiting self.new.frames ≤ self.new.reorder + self.new.shortfall }
@@ -717,19 +824,21 @@ impl Core {
     }
 
     /// Lets everything out that waits, in order, and forgets all frames (C.4.4).
-    pub fn flush(&mut self, out: &mut Vec<u8>)
+    pub fn flush(&mut self) -> Slots
         ensures { self.new.frames ≡ [] }
     {
-        'waiting: while self.bump(out) {}
-        self.frames = Vec::new();
+        let mut out = Fixed::new(0);
+        'waiting: while self.bump(&mut out) {}
+        self.frames = no_frames();
         self.last = None;
+        Slots::of(&out)
     }
 
     /// `RefPicList0` or `RefPicList1` of a slice (8.2.4), as slots. It is shorter than `active` if the buffer has fewer
     /// reference frames.
-    pub fn list(&self, kind: Kind, current: Current, active: usize, modifications: &[DpbModification]) -> Result<Vec<u8>, Fault>
-        ensures few { (list : List ℕ) → result ≡ Ok list → length list ≤ active }
-        ensures held { (list : List ℕ) → result ≡ Ok list → specs.Refer list self.now.frames }
+    pub fn list(&self, kind: Kind, current: Current, active: usize, modifications: &[DpbModification]) -> Result<Slots, Fault>
+        ensures few { (list : _) → result ≡ Ok list → length (specs.slots_in list) ≤ active }
+        ensures held { (list : _) → result ≡ Ok list → specs.Refer (specs.slots_in list) self.now.frames }
     {
         if active > 32 || modifications.len() > active {
             return Err(Fault::Range);
@@ -758,20 +867,19 @@ impl Core {
             list.truncate(active);
             index += 1;
         }
-        Ok(list)
+        Ok(Slots::of(&list))
     }
 
     /// The whole list that a slice starts from (8.2.4.2).
-    fn initial(&self, kind: Kind, current: Current) -> Vec<u8>
+    fn initial(&self, kind: Kind, current: Current) -> List
         ensures { result ≡ specs.initial kind current self.now.max_frame_num self.now.frames }
     {
         let mut list = ranked(&self.frames, kind, current, self.max_frame_num);
         if let Kind::After = kind {
             // Two lists of more than one entry must differ (8.2.4.2.3).
-            if list.len() > 1 && is_same(&list, &ranked(&self.frames, Kind::Before, current, self.max_frame_num)) {
-                let first = list[0];
-                list[0] = list[1];
-                list[1] = first;
+            let before = ranked(&self.frames, Kind::Before, current, self.max_frame_num);
+            if list.len() > 1 && is_same(list.as_slice(), before.as_slice()) {
+                list.items.swap(0, 1);
             }
         }
         list
@@ -786,10 +894,11 @@ impl Core {
         }
     }
 
-    fn show(&mut self, slot: u8, poc: i32, out: &mut Vec<u8>)
+    fn show(&mut self, slot: u8, poc: i32, out: &mut List)
+        requires room { length out.old < 33 }
         ensures out { out.new ≡ out.old ++ [ slot ] }
         ensures rest { self.new ≡ record self.old { last = Some (specs.later poc self.old.last) } }
-        requires { self.old.tolerant ≡ false → specs.Follows (Some (specs.later poc self.old.last)) self.old.frames }
+        requires last { self.old.tolerant ≡ false → specs.Follows (Some (specs.later poc self.old.last)) self.old.frames }
     {
         out.push(slot);
         self.last = match self.last {
@@ -799,7 +908,8 @@ impl Core {
     }
 
     /// Lets the earliest frame out (C.4.5.3), if one waits.
-    fn bump(&mut self, out: &mut Vec<u8>) -> bool
+    fn bump(&mut self, out: &mut List) -> bool
+        requires { length out.old + specs.waiting self.old.frames ≤ 33 }
         ensures { specs.Bumps self.old out.old result self.new out.new }
     {
         match earliest(&self.frames) {

@@ -5,7 +5,10 @@ parameter sets with their VUI and HRD, and slice segment headers, parsed.
 
 The [`dpb`] module adds the generic H.265 decoded picture buffer. Its Rattle
 core proves bounded slot state, reference-picture-set marking, reference-list
-construction, and C.5.2 output bumping. The safe Rust shell owns opaque handles
+construction, and C.5.2 output bumping. The `no_more` entries in
+`specs/Allows.antt` rule out heap allocation and system calls in that core's MIR,
+which keeps its at most 16 frames in fixed storage. The Rust shell around it still
+returns `Vec`s. The safe Rust shell owns opaque handles
 such as VA surfaces and maps them to the proven slots. Generated Rattle runtime
 code is the crate's only `unsafe` boundary, and `dpb.rs` itself forbids unsafe
 code while preserving `UnwindSafe` and `RefUnwindSafe` for the handle container.

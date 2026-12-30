@@ -123,12 +123,14 @@ write-impl-BitWriter-trailing = record {
 -- ---- Decoded picture buffer
 abbrev pub dpb-pruned {𝓁} : given.dpb-pruned-given {𝓁, _}
 dpb-pruned = record {
-  frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now;
+  frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
 }
 
 abbrev pub dpb-shown {𝓁} : given.dpb-shown-given {𝓁, _}
 dpb-shown = record {
-  frames = λ now. now.all ++ specs.shown now.slot now.frames-iterator ≡ specs.shown now.slot now.args.frames.now;
+  frames = λ now. now.all ++ specs.shown now.slot now.frames-iterator ≡ specs.shown now.slot now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
 }
 
 
@@ -157,22 +159,44 @@ dpb-used = record {
 
 abbrev pub dpb-has_slot {𝓁} : given.dpb-has_slot-given {𝓁, _}
 dpb-has_slot = record {
-  entries = λ now. specs.named now.slot now.entries-iterator ≡ specs.named now.slot now.args.list.now;
+  entries = λ now. specs.named now.slot now.entries-iterator ≡ specs.named now.slot (specs.refs_in now.args.list.now);
 }
+
+abbrev pub dpb-candidates {𝓁} : given.dpb-candidates-given {𝓁, _}
+dpb-candidates = record {
+  first = λ now. (now.all ++ now.first-iterator ≡ specs.refs_in now.args.first.now)
+    × (length now.all + length now.first-iterator ≤ 16);
+  second = λ now. (now.all ++ now.second-iterator ≡ specs.refs_in now.args.first.now ++ specs.refs_in now.args.second.now)
+    × (length now.all + length now.second-iterator ≤ 32);
+  last = λ now. (now.all ++ now.last-iterator ≡ specs.refs_in now.args.first.now ++ specs.refs_in now.args.second.now ++ specs.refs_in now.args.last.now)
+    × (length now.all + length now.last-iterator ≤ 48);
+}
+
+abbrev pub dpb-build {𝓁} : given.dpb-build-given {𝓁, _}
+dpb-build = record { entries = λ now. length now.list ≡ now.index }
 
 abbrev pub dpb-marked {𝓁} : given.dpb-marked-given {𝓁, _}
 dpb-marked = record {
-  frames = λ now. now.all ++ specs.marked now.args.rps.now now.frames-iterator ≡ specs.marked now.args.rps.now now.args.frames.now;
+  frames = λ now. now.all ++ specs.marked now.args.rps.now now.frames-iterator ≡ specs.marked now.args.rps.now now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
 }
 
 abbrev pub dpb-aged {𝓁} : given.dpb-aged-given {𝓁, _}
 dpb-aged = record {
-  frames = λ now. now.all ++ specs.aged now.poc now.frames-iterator ≡ specs.aged now.poc now.args.frames.now;
+  frames = λ now. now.all ++ specs.aged now.poc now.frames-iterator ≡ specs.aged now.poc now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
+}
+
+abbrev pub dpb-impl-Core-derive_rps {𝓁} : given.dpb-impl-Core-derive_rps-given {𝓁, _}
+dpb-impl-Core-derive_rps = record {
+  long = λ now. (now.rps.lt_curr.len ≤ now.i) × (now.rps.lt_foll.len ≤ now.i);
+  negative = λ now. (now.rps.st_curr_before.len ≤ now.i) × (now.rps.st_foll.len ≤ now.i);
+  positive = λ now. (now.rps.st_curr_after.len ≤ now.i) × (now.rps.st_foll.len ≤ now.negative + now.i);
 }
 
 abbrev pub dpb-impl-Core-output {𝓁} : given.dpb-impl-Core-output-given {𝓁, _}
 dpb-impl-Core-output = record {
-  waiting = λ now. specs.Sound now.self.old;
+  waiting = λ now. specs.Sound now.self.old × (length now.out + specs.waiting now.self.old.frames ≤ 17);
   waiting-measure = λ now. specs.waiting now.self.frames;
 }
 

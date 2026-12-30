@@ -981,3 +981,8 @@ fn read_sets(r: &mut BitReader<'_>, max_pics: u8) -> Result<Vec<ShortTermRefPicS
     }
     Ok(all)
 }
+
+/// What the decoded picture buffer reads of an SPS, with the set that a slice's `CurrRpsIdx` picks.
+pub fn dpb_sequence(sps: Sps, curr_rps_idx: u8) -> Result<crate::dpb::Sequence, crate::dpb::Fault> {
+    crate::dpb::Sequence::new(&sps, curr_rps_idx)
+}

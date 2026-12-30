@@ -165,3 +165,7 @@ unused_append p (x ∷ xs) new none apart = grind (unused_append p xs new)
 pub unique_append : (xs : List Frame) (new : Frame) → Unique xs → used new.poc xs ≡ false → Unique (xs ++ [ new ])
 unique_append [] new _ _ = grind
 unique_append (x ∷ xs) new known free = grind (unique_append xs new known.1, unused_append x.poc xs new)
+
+pub waiting_length : (xs : List Frame) → waiting xs ≤ length xs
+waiting_length [] = omega
+waiting_length (x ∷ xs) = grind (waiting_length xs)

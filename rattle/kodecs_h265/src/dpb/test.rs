@@ -2,8 +2,9 @@
 
 use klaw::{Disabled, History, ReplayCx};
 
-use super::{Dpb, Picture, RefPicSet, Reference};
-use crate::{Nalu, Parser, Sps, Unit};
+use super::{Dpb, Error, Picture, RefPicSet, Reference};
+use crate::tests::poc_header;
+use crate::{Nalu, Parser, PocOutput, Sps, Unit};
 
 const MAX_NUM_PICS: usize = 3;
 const MAX_NUM_REORDER: u8 = 2;
@@ -419,6 +420,76 @@ fn latency_ignores_hidden_pictures() {
 		dpb.drain().into_iter().map(|entry| entry.handle).collect::<Vec<_>>(),
 		[2, 4]
 	);
+}
+
+/// C.5.2.2: `NoOutputOfPriorPicsFlag` empties the buffer without output, also of pictures that the
+/// new sequence's lower reorder limit makes overdue.
+#[test]
+fn a_restart_outputs_prior_pictures_unless_told_not_to() {
+	let mut sps = test_sps();
+	sps.max_dec_pic_buffering_minus1[0] = 3;
+	sps.max_num_reorder_pics[0] = 2;
+	sps.max_latency_increase_plus1[0] = 0;
+	let mut next = sps.clone();
+	next.max_num_reorder_pics[0] = 0;
+	for (discard, expected) in [(false, vec![2, 4]), (true, vec![])] {
+		let mut dpb = Dpb::new();
+		dpb.configure(4, &sps).unwrap();
+		assert!(store(&mut dpb, 4, true).is_empty());
+		assert!(store(&mut dpb, 2, true).is_empty());
+		let picture = Picture {
+			nalu_type: 19,
+			no_rasl_output_flag: true,
+			pic_order_cnt_val: 0,
+			no_output_of_prior_pics_flag: discard,
+			pic_output_flag: true,
+			short_term_ref_pic_set_size_bits: 0,
+		};
+		let poc = PocOutput {
+			pic_order_cnt_msb: 0,
+			slice_pic_order_cnt_lsb: 0,
+			pic_order_cnt: 0,
+			no_rasl_output_flag: true,
+			no_output_of_prior_pics_flag: discard,
+			valid_for_prev_tid0_pic: true,
+		};
+		let (_, output) = dpb.prepare_picture(picture, poc, &poc_header(), &next).unwrap();
+		assert_eq!(output.iter().map(|entry| entry.handle).collect::<Vec<_>>(), expected);
+		assert!(dpb.is_empty());
+	}
+}
+
+/// The most pictures that the fixed storage holds.
+#[test]
+fn a_full_buffer_outputs_in_order() {
+	let mut sps = test_sps();
+	sps.max_dec_pic_buffering_minus1[0] = 15;
+	sps.max_num_reorder_pics[0] = 15;
+	sps.max_latency_increase_plus1[0] = 0;
+	let mut dpb = Dpb::new();
+	dpb.configure(16, &sps).unwrap();
+	for poc in (2..=16).rev() {
+		assert!(store(&mut dpb, poc, true).is_empty());
+	}
+	assert_eq!(store(&mut dpb, 1, true), [1]);
+	assert_eq!(dpb.len(), 16);
+	let drained: Vec<_> = dpb.drain().into_iter().map(|entry| entry.handle).collect();
+	assert_eq!(drained, (2..=16).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_reference_set_larger_than_the_buffer_is_refused() {
+	let mut rps = RefPicSet {
+		st_curr_before: vec![None; 16],
+		st_curr_after: Vec::new(),
+		st_foll: Vec::new(),
+		lt_curr: Vec::new(),
+		lt_foll: Vec::new(),
+	};
+	let dpb = Dpb::<u8>::new();
+	assert!(dpb.lists(&rps, &poc_header()).is_ok());
+	rps.st_curr_before.push(None);
+	assert_eq!(dpb.lists(&rps, &poc_header()).unwrap_err(), Error::Range);
 }
 
 #[test]

@@ -40,6 +40,7 @@ exports = [
   "kodecs_h265::sps::impl-Sps::peek_id",
   "kodecs_h265::sps::visible_rectangle",
   "kodecs_h265::sps::max_dpb_size",
+  "kodecs_h265::sps::dpb_sequence",
   "kodecs_h265::dpb::impl-Core::new",
   "kodecs_h265::dpb::impl-Core::copy",
   "kodecs_h265::dpb::impl-Core::configure",

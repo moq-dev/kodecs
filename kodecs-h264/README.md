@@ -195,9 +195,10 @@ check the `dpb` wrapper. On 64-bit targets the translation leaves out the bounds
 and overflow checks that the proofs make redundant.
 
 The `no_more` entries in `specs/Allows.antt` rule out heap allocation and
-system calls in the Rattle MIR for the CABAC engine, motion compensation,
-and transform and quantization kernels. The syntax parser, encoder
-writers and decoded picture buffer still allow allocation. Tests cover the Rust adapters.
+system calls in the Rattle MIR for the decoded picture buffer, the CABAC engine,
+motion compensation, and transform and quantization kernels. The syntax parser and
+encoder writers still allow allocation. So does the Rust `dpb` wrapper, which boxes
+its state and returns lists as `Vec`s. Tests cover the Rust adapters.
 
 The [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same

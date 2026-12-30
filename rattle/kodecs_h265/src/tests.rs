@@ -1879,7 +1879,7 @@ fn au_boundaries_follow_the_nal_type() {
 }
 
 /// A slice header to derive picture order counts from.
-fn poc_header() -> SliceHeader {
+pub(crate) fn poc_header() -> SliceHeader {
 	slices(&mut Parser::new(MAX_BYTES), &units("main_64x64_bframes_10f.h265")).swap_remove(0)
 }
 

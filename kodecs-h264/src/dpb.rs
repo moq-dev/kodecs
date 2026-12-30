@@ -220,9 +220,9 @@ pub type List<'a, H> = Vec<Option<Frame<'a, H>>>;
 
 /// The decoded picture buffer of a stream of frames. See the [module](self).
 pub struct Dpb<H> {
-	core: api::Core,
-	/// By slot. Every frame of `core` that has samples has one. Boxed, as decoders hold one of
-	/// these among smaller fields.
+	/// Boxed like `handles`, as decoders hold one of these among smaller fields.
+	core: Box<api::Core>,
+	/// By slot. Every frame of `core` that has samples has one.
 	handles: Box<[Option<H>; SLOTS]>,
 	lsb: bool,
 }
@@ -234,7 +234,7 @@ impl<H: RefUnwindSafe> RefUnwindSafe for Dpb<H> {}
 impl<H: Clone> Clone for Dpb<H> {
 	fn clone(&self) -> Self {
 		Self {
-			core: self.core.copy(),
+			core: Box::new(self.core.copy()),
 			handles: self.handles.clone(),
 			lsb: self.lsb,
 		}
@@ -251,7 +251,7 @@ impl<H> Dpb<H> {
 	/// An empty buffer, which holds a single frame until [`configure`](Self::configure).
 	pub fn new(late: Late) -> Self {
 		Self {
-			core: api::Core::new(matches!(late, Late::Tolerate)),
+			core: Box::new(api::Core::new(matches!(late, Late::Tolerate))),
 			handles: Default::default(),
 			lsb: false,
 		}
@@ -342,7 +342,7 @@ impl<H> Dpb<H> {
 			let active = usize::from(active[index]);
 			let slots = self.core.list(kind, current, active, &modifications).map_err(error)?;
 			let mut list = vec![None; active];
-			for (entry, slot) in list.iter_mut().zip(slots) {
+			for (entry, slot) in list.iter_mut().zip(listed(&slots)) {
 				*entry = self.by_slot(slot).map(|frame| self.view(frame));
 			}
 			Ok(list)
@@ -392,7 +392,7 @@ impl<H> Dpb<H> {
 		let before = self.core.copy();
 		let marked = Self::mark_core(&mut self.core, frame_num, marking, joined);
 		if marked.is_err() {
-			self.core = before;
+			*self.core = before;
 		}
 		marked.map_err(error)
 	}
@@ -459,8 +459,7 @@ impl<H: Clone> Dpb<H> {
 	/// Appends to `out` every picture waiting for output, in order, and forgets every frame, as for
 	/// an IDR picture, `memory_management_control_operation` 5, or the end of a stream (C.4.4).
 	pub fn flush(&mut self, out: &mut Vec<H>) {
-		let mut slots = Vec::new();
-		self.core.flush(&mut slots);
+		let slots = self.core.flush();
 		self.output(&slots, out);
 	}
 
@@ -503,16 +502,20 @@ impl<H: Clone> Dpb<H> {
 			exists: handle.is_some(),
 		};
 		self.handles[usize::from(self.core.vacant())] = handle;
-		let mut slots = Vec::new();
-		let stored = self.core.store(picture, &mut slots);
+		let (slots, stored) = self.core.store(picture);
 		self.output(&slots, out);
 		stored.map_err(error)
 	}
 
-	fn output(&mut self, slots: &[u8], out: &mut Vec<H>) {
-		out.extend(slots.iter().filter_map(|&slot| self.handles[usize::from(slot)].clone()));
+	fn output(&mut self, slots: &api::Slots, out: &mut Vec<H>) {
+		out.extend(listed(slots).filter_map(|slot| self.handles[usize::from(slot)].clone()));
 		self.release();
 	}
+}
+
+/// The first `len` slots, in order.
+fn listed(list: &api::Slots) -> impl Iterator<Item = u8> + '_ {
+	list.slots[..list.len].iter().copied()
 }
 
 fn error(fault: api::Fault) -> Error {

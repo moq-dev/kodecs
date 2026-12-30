@@ -111,4 +111,3 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 ## Related
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - parallel Wave 3 sibling
-- [kodecs#836](https://github.com/moq-dev/kodecs/issues/836) - follow-up fixed-storage certification for the shared H.264 DPB core

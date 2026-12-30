@@ -35,4 +35,9 @@ allowances = [
   ("parser::slice_pps_id", no_more),
   ("error::impl-From-rbsp-Error-for-ParseError", no_more),
   ("parser::parse_slice", allocations),
+  ("dpb", no_more),
+  ("sps::impl-Sps::max_dpb_size", no_more),
+  ("ptl::max_luma_samples", no_more),
+  ("ptl::impl-ProfileInfo::is_for_screens", no_more),
+  ("slice::SliceType::impl-PartialEq", no_more),
 ]

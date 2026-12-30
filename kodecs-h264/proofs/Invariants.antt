@@ -136,17 +136,20 @@ engine-impl-Engine-a-exp_golomb = record {
 
 abbrev pub dpb-remark {𝓁} : given.dpb-remark-given {𝓁, _}
 dpb-remark = record {
-  frames = λ now. now.all ++ specs.remark now.which now.to now.frames-iterator ≡ specs.remark now.which now.to now.args.frames.now;
+  frames = λ now. now.all ++ specs.remark now.which now.to now.frames-iterator ≡ specs.remark now.which now.to now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
 }
 
 abbrev pub dpb-pruned {𝓁} : given.dpb-pruned-given {𝓁, _}
 dpb-pruned = record {
-  frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now;
+  frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
 }
 
 abbrev pub dpb-shown {𝓁} : given.dpb-shown-given {𝓁, _}
 dpb-shown = record {
-  frames = λ now. now.all ++ specs.shown now.slot now.frames-iterator ≡ specs.shown now.slot now.args.frames.now;
+  frames = λ now. now.all ++ specs.shown now.slot now.frames-iterator ≡ specs.shown now.slot now.args.frames.now
+    × (length now.all + length now.frames-iterator ≤ length now.args.frames.now);
 }
 
 abbrev pub dpb-references {𝓁} : given.dpb-references-given {𝓁, _}
@@ -202,7 +205,7 @@ dpb-impl-Core-slide = record {
 
 abbrev pub dpb-impl-Core-flush {𝓁} : given.dpb-impl-Core-flush-given {𝓁, _}
 dpb-impl-Core-flush = record {
-  waiting = λ now. specs.Sound now.self.old;
+  waiting = λ now. specs.Sound now.self.old × (length now.out + specs.waiting now.self.old.frames ≤ 16);
   waiting-measure = λ now. specs.waiting now.self.frames;
 }
 
@@ -210,6 +213,7 @@ abbrev pub dpb-impl-Core-room {𝓁} : given.dpb-impl-Core-room-given {𝓁, _}
 dpb-impl-Core-room = record {
   room = λ now. specs.Sound now.self.old × specs.DpbWithin now.self.old.frames now.args.self.old.frames
     × (now.self.old.long_limit ≡ now.args.self.old.long_limit)
+    × (length now.out.old + specs.waiting now.self.old.frames ≤ 16)
     × (now.referenced ≡ false → now.self.old.tolerant ≡ false → specs.is_late now.poc now.self.old.last ≡ false);
   room-measure = λ now. specs.waiting now.self.frames;
 }
@@ -217,15 +221,17 @@ dpb-impl-Core-room = record {
 abbrev pub dpb-impl-Core-settle {𝓁} : given.dpb-impl-Core-settle-given {𝓁, _}
 dpb-impl-Core-settle = record {
   over = λ now. specs.Sound now.self.old × (length now.self.old.frames ≤ length now.args.self.old.frames)
-    × (now.self.old.size ≡ now.args.self.old.size);
+    × (now.self.old.size ≡ now.args.self.old.size) × (length now.out.old + specs.waiting now.self.old.frames ≤ 18);
   over-measure = λ now. specs.waiting now.self.frames;
 }
 
 abbrev pub dpb-place {𝓁} : given.dpb-place-given {𝓁, _}
 dpb-place = record {
-  at = λ now. (now.at ≤ length now.args.list.old) × (now.list.old ≡ now.args.list.old)
-    × (take now.at now.args.list.old ++ specs.place now.entry (drop now.at now.args.list.old) ≡ specs.place now.entry now.args.list.old);
-  at-measure = λ now. length now.list - now.at;
+  before = λ now. (now.at ≤ length now.args.list.now) × (now.all ≡ take now.at now.args.list.now)
+    × (take now.at now.args.list.now ++ specs.place now.entry (drop now.at now.args.list.now) ≡ specs.place now.entry now.args.list.now);
+  before-measure = λ now. length now.args.list - now.at;
+  after = λ now. (now.all ++ now.after-iterator ≡ specs.place now.entry now.args.list.now)
+    × (length now.all + length now.after-iterator ≤ length now.args.list.now + 1);
 }
 
 abbrev pub dpb-ranked {𝓁} : given.dpb-ranked-given {𝓁, _}
@@ -233,7 +239,8 @@ dpb-ranked = record {
   frames = λ now. (length now.list + length now.frames-iterator ≤ length now.args.frames.now)
     × (specs.ranked now.kind now.current now.max_frame_num now.list now.frames-iterator
       ≡ specs.ranked now.kind now.current now.max_frame_num [] now.args.frames.now);
-  list = λ now. now.slots ++ specs.slots_of now.list-iterator ≡ specs.slots_of now.list;
+  list = λ now. (now.slots ++ specs.slots_of now.list-iterator ≡ specs.slots_of now.list)
+    × (length now.slots + length now.list-iterator ≤ 16);
 }
 
 abbrev pub dpb-is_same {𝓁} : given.dpb-is_same-given {𝓁, _}
@@ -245,7 +252,10 @@ dpb-is_same = record {
 
 abbrev pub dpb-moved {𝓁} : given.dpb-moved-given {𝓁, _}
 dpb-moved = record {
-  rest = λ now. now.all ++ specs.without now.slot now.rest-iterator ≡ specs.moved now.index now.slot now.args.list.now;
+  front = λ now. (now.all ++ now.front-iterator ≡ take now.index now.args.list.now)
+    × (length now.all + length now.front-iterator ≤ now.index);
+  rest = λ now. (now.all ++ specs.without now.slot now.rest-iterator ≡ specs.moved now.index now.slot now.args.list.now)
+    × (length now.all + length now.rest-iterator ≤ length now.args.list.now + 1);
 }
 
 abbrev pub dpb-impl-Core-list {𝓁} : given.dpb-impl-Core-list-given {𝓁, _}

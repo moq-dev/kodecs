@@ -3,6 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::dpb::{Core, Sequence};
 use crate::nal::{self, Nalu, Units};
 use crate::parser::CaseParser;
 use crate::poc::{au_boundary, PocTracker};
@@ -178,7 +179,7 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
     let mut parser = CaseParser::new();
     let mut tracker = PocTracker::new();
-    let mut core = crate::dpb::Core::new();
+    let mut core = Core::new();
     let mut units = Units::new(bytes);
     let mut out = Vec::new();
     'pictures: loop {
@@ -189,7 +190,7 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
         } else if kind == nal::PPS {
             parser.parse_pps(&nalu).hash(&mut hash);
         } else if kind == nal::END_OF_SEQUENCE {
-            core.flush(&mut out);
+            out.extend_from_copies(core.flush().as_slice());
             tracker.end_of_sequence();
         } else if nalu.is_slice() {
             let Ok(header) = parser.parse_slice(&nalu) else { break };
@@ -200,21 +201,48 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
                 continue;
             }
             let Ok((poc, update)) = tracker.derive(&nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4) else { break };
-            let prepared = core.prepare(kind, poc, &header, sps.clone(), &mut out);
-            prepared.hash(&mut hash);
-            let Ok(rps) = prepared else { break };
-            let lists = core.lists(rps, &header);
-            lists.hash(&mut hash);
+            let prepared = match Sequence::new(sps, header.curr_rps_idx) {
+                Ok(sequence) => core.prepare(kind, poc, &header, &sequence),
+                Err(fault) => Err(fault),
+            };
+            if let Ok((_, slots)) = &prepared {
+                out.extend_from_copies(slots.as_slice());
+            }
+            let sets = match &prepared {
+                Ok((rps, _)) => Ok((
+                    rps.st_curr_before.as_slice(),
+                    rps.st_curr_after.as_slice(),
+                    rps.st_foll.as_slice(),
+                    rps.lt_curr.as_slice(),
+                    rps.lt_foll.as_slice(),
+                )),
+                Err(fault) => Err(*fault),
+            };
+            sets.hash(&mut hash);
+            let Ok((rps, _)) = prepared else { break };
+            let lists = core.lists(&rps, &header);
+            let slots = match &lists {
+                Ok([one, other]) => Ok([one.as_slice(), other.as_slice()]),
+                Err(fault) => Err(*fault),
+            };
+            slots.hash(&mut hash);
             if lists.is_err() { break; }
             let Ok(value) = i32::try_from(poc.pic_order_cnt) else { break };
-            let stored = core.store(value, header.pic_output_flag, &mut out);
+            let stored = core.store(value, header.pic_output_flag);
+            if let Ok((_, slots)) = &stored {
+                out.extend_from_copies(slots.as_slice());
+            }
+            let stored = match stored {
+                Ok((slot, _)) => Ok(slot),
+                Err(fault) => Err(fault),
+            };
             stored.hash(&mut hash);
             if stored.is_err() { break; }
             tracker.commit(update);
             out.hash(&mut hash);
         }
     }
-    core.flush(&mut out);
+    out.extend_from_copies(core.flush().as_slice());
     out.hash(&mut hash);
     hash.finish()
 }

@@ -248,3 +248,11 @@ below_same slot (x ∷ xs) = grind (below_same slot xs)
 pub below_next : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ true → below slot xs < below (slot + 1) xs
 below_next _ [] held = grind
 below_next slot (x ∷ xs) held = grind (below_next slot xs, below_same slot xs)
+
+pub waiting_length : (xs : List Frame) → waiting xs ≤ length xs
+waiting_length [] = omega
+waiting_length (x ∷ xs) = grind (waiting_length xs)
+
+pub waiting_append : (xs : List Frame) (new : Frame) → waiting (xs ++ [ new ]) ≤ waiting xs + 1
+waiting_append [] new = grind
+waiting_append (x ∷ xs) new = grind (waiting_append xs new)

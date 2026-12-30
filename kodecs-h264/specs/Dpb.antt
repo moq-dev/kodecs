@@ -4,10 +4,17 @@ from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, drop, eqb, take, false, leb, length, ltb, not, pos, true, ℕ, ℤ, ⊤, ◌&&◌, ◌+◌, ◌+ℤ◌, ◌-ℤ◌,
     ◌<◌, ◌<ℤ◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from Rattle.kodecs_h264.types use
-    dpb-Core as Core, dpb-Current as Current, dpb-Entry as Entry, dpb-Frame as Frame, dpb-Kind as Kind,
+    dpb-Core as CoreOf, dpb-Slots as Slots-Type, dpb-Current as Current, dpb-Entry as Entry, dpb-Frame as Frame, dpb-Kind as Kind,
     dpb-DpbModification as DpbModification, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, P, Before, Short, Slot, Unused, After
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ
 from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The buffer's fixed storage reads as a list.
+abbrev pub Core : Type 0
+Core = CoreOf List
+
+abbrev pub slots_in : Slots-Type → List ℕ
+slots_in it = take it.len it.slots
 
 -- ---- One frame
 

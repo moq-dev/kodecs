@@ -84,13 +84,11 @@ Shared rules for every child quest:
 
 ## Related
 
-- [dpb-fixed-storage-no-more](/quest/m2/rattle-advanced-features/dpb-fixed-storage-no-more.md) - H.264 and H.265 DPB fixed storage, waiting on [rattle#121](https://github.com/kixel-ai/rattle/issues/121)
 - [opus-box-no-more](/quest/m2/rattle-advanced-features/opus-box-no-more.md) - Opus `no_more` proof directly over `Box`, waiting on [rattle#144](https://github.com/kixel-ai/rattle/issues/144)
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
 - [kodecs-h264 encoder port](/quest/m2/rattle-port/kodecs-h264/encoder.md) - updated for untrusted-heuristic + verified-emitter split
-- [kixel-ai/rattle#121](https://github.com/kixel-ai/rattle/issues/121) - upstream fixed-storage `Model` blocker shared by both `kodecs-h264/src/dpb.rt` and `rattle/kodecs_h265/src/dpb.rt` (`#795`)
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt`, `stack-depth`, and `antt report`
