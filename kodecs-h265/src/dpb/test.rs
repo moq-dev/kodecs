@@ -496,6 +496,14 @@ fn a_reference_set_larger_than_the_buffer_is_refused() {
 fn handles_are_unwind_safe() {
 	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 	check::<Dpb<std::sync::Arc<u8>>>();
+	check::<crate::Parser>();
+	#[cfg(feature = "decode")]
+	{
+		check::<crate::decode::SliceData>();
+		check::<crate::decode::CodingTreeUnit>();
+		check::<crate::decode::Picture>();
+		check::<crate::decode::Segment<'_, '_>>();
+	}
 }
 
 #[test]

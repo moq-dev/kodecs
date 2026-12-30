@@ -2,6 +2,17 @@
 
 use super::*;
 
+#[test]
+fn auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<AudioProcessor>();
+	check::<BandSplitter>();
+	check::<NoiseSuppressor>();
+	check::<Agc2>();
+	check::<Limiter>();
+	check::<Resampler>();
+}
+
 fn check_cases() {
 	for line in include_str!("../mir/cases.txt").lines() {
 		let mut words = line.split_whitespace();

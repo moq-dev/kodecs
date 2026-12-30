@@ -26,6 +26,11 @@
 
 include!(concat!(env!("OUT_DIR"), "/generated/private.rs"));
 
+// Generated handles own mutable Rattle state behind `UnsafeCell`. Shared
+// methods are observational and mutating operations require `&mut`.
+impl std::panic::RefUnwindSafe for api::Streams {}
+impl std::panic::RefUnwindSafe for api::OpusEncoder {}
+
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

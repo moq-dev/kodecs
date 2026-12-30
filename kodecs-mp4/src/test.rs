@@ -10,6 +10,18 @@ use crate::{
 };
 use std::num::NonZeroU32;
 
+#[test]
+fn auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<crate::fmp4::Stream>();
+	check::<crate::fmp4::Demux>();
+	check::<crate::mp4::Indexer>();
+	check::<crate::mp4::Writer>();
+	check::<crate::mp4::Repair>();
+	check::<crate::mp4::Finish>();
+	check::<SttsView<'_>>();
+}
+
 fn boxed(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 	let mut out = Vec::new();
 	append(&mut out, id(kind), data).unwrap();

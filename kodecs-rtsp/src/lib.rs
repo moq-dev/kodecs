@@ -13,6 +13,11 @@ pub use client::*;
 mod media;
 pub use media::*;
 
+// RTP assembly and RTSP sessions wrap generated mutable state. The generated
+// shared methods inspect it, while mutations require `&mut` access.
+impl std::panic::RefUnwindSafe for api::Receiver {}
+impl std::panic::RefUnwindSafe for api::Driver {}
+
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod test;

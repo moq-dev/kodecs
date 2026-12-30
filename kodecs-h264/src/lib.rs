@@ -52,6 +52,15 @@
 // The generated runtime and its unsafe code stay private. Only safe wrappers call them.
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
+// mir2rs stores these handles in UnsafeCell. Shared methods only read the
+// recorded bins and bits, coding state or parameter sets. Updates need exclusive access.
+impl std::panic::RefUnwindSafe for api::RowBins {}
+impl std::panic::RefUnwindSafe for api::RowBits {}
+impl std::panic::RefUnwindSafe for api::State {}
+impl std::panic::RefUnwindSafe for api::Unescaper {}
+impl std::panic::RefUnwindSafe for api::Writer {}
+impl std::panic::RefUnwindSafe for api::Parser {}
+
 // The generated dispatch macro calls crate::simd::choice::has_avx2().
 mod simd {
 	pub use crate::simd_runtime::*;
@@ -150,5 +159,24 @@ mod tests {
 			}
 			assert!(slices > 0, "{name} holds slices");
 		}
+	}
+
+	#[test]
+	fn auto_traits() {
+		fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+		check::<Parser>();
+		check::<BitReader<'_>>();
+		check::<PictureId>();
+		check::<PocUpdate>();
+		check::<PocTracker>();
+		#[cfg(feature = "decode")]
+		{
+			fn check_ref<T: Send + Sync + std::panic::RefUnwindSafe>() {}
+			check::<Decoder>();
+			// Decoding borrows the decoder mutably, so only a shared reference can cross an unwind.
+			check_ref::<Decoding<'_>>();
+		}
+		#[cfg(all(feature = "encode", not(verus_keep_ghost)))]
+		check::<Encoder>();
 	}
 }

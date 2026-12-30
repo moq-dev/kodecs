@@ -6,6 +6,15 @@ use crate::tests::peer::{CALLER, LISTENER, Peer, seed_from_u64, transmit};
 
 const START: Instant = Instant::from_elapsed(Duration::from_secs(1));
 
+#[test]
+fn auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<Connection>();
+	check::<Dial>();
+	check::<crate::Listener>();
+	check::<crate::Incoming>();
+}
+
 fn dial(local: Option<IpAddr>, config: &Config) -> Connection {
 	let dial = Dial {
 		remote: LISTENER.into(),

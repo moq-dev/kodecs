@@ -71,3 +71,6 @@ pub use encoder::{ChannelLayout, ChannelLayoutError, EncodeError, Encoder, Sampl
 #[doc(hidden)]
 #[forbid(unsafe_code)]
 pub mod fuzz;
+
+#[cfg(test)]
+mod test;

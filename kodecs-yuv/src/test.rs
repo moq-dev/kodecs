@@ -4,6 +4,13 @@ use crate::*;
 mod outputs;
 use outputs::outputs;
 
+#[test]
+fn auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<YuvScaler>();
+	check::<PackedScaler>();
+}
+
 /// The other tests run what the CPU has. Whichever kernels run, nothing else may see a difference.
 #[test]
 fn both_instruction_sets_agree() {

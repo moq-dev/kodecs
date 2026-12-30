@@ -97,8 +97,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      if included in `snek-v0.3.0` (or the subsequent release), remove the
      manual `impl std::panic::RefUnwindSafe for api::*` workarounds across
      `kodecs-rtmp/src/lib.rs:49-56`, `kodecs-mpegts/src/lib.rs:60-62`,
-     `kodecs-h264`, `kodecs-opus`, and the other crates touched by
-     [rattle-ref-unwind-safe](/quest/m0/rattle-ref-unwind-safe.md) so generated
+     `kodecs-h264`, `kodecs-opus`, `kodecs-mp4`, and `kodecs-rtsp` so generated
      impls do not collide with `E0119`.
    - Update `AGENTS.md` / `just/rattle.py` proving-host notes if `aarch64-darwin`
      proving ships in `snek-v0.3.0`.
@@ -124,11 +123,11 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `kodecs-h264/src/decode/mc/vectors.rs:5,20-48`,
      `kodecs-h264/src/internals.rs:15`) behind `mir2rs_test_sets` (plus `test`
      for `kodecs-h264`'s in-crate unit tests). Also update
-     `kodecs-h264/src/lib.rs:55-79` (`mod simd::choice`, which calls
+     `kodecs-h264/src/lib.rs` (`mod simd::choice`, which calls
      `crate::simd_runtime::allow_avx2(true)` under
      `any(test, fuzzing, feature = "internals")` as a workaround for
      `kixel-ai/snek#653`, closed by `kixel-ai/snek#675`): either remove the
-     `simd_runtime`/`mod choice` workaround (`kodecs-h264/src/lib.rs:55-79`,
+     `simd_runtime`/`mod choice` workaround (`kodecs-h264/src/lib.rs`,
      `kodecs-h264/build.rs:76`, `kodecs-h264/src/decode/mc/tests.rs:5-10`) so
      `kodecs-h264/src/decode/mc/vectors.rs:5` calls `crate::simd::allow_avx2`
      directly, or gate `mod choice` on `any(test, mir2rs_test_sets)`. Ensure

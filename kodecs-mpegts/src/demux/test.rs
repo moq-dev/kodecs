@@ -7,6 +7,22 @@ fn stream_state_keeps_its_auto_traits() {
 	check::<crate::video::Clock>();
 	check::<crate::video::Assembly>();
 	check::<crate::schedule::Schedule>();
+	check::<crate::schedule::Pace>();
+	check::<crate::schedule::Tables>();
+	check::<crate::schedule::Si>();
+	check::<crate::clock::ProgramClock>();
+	check::<crate::clock::Liveness>();
+	check::<crate::clock::PtsUnwrap>();
+	check::<crate::clock::Span>();
+	check::<crate::release_clock::Clock>();
+	check::<crate::mux_rate::Meter>();
+	check::<crate::health::Multiplex>();
+	check::<crate::packet::Framer>();
+	check::<crate::packet::PatReader>();
+	check::<crate::packet::SectionReassembler>();
+	check::<crate::pes::Staging>();
+	check::<crate::pes::Sections>();
+	check::<crate::step::Steps>();
 }
 
 /// Input that never frames a packet keeps no arrival record once drained.

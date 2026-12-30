@@ -131,4 +131,12 @@ fn unwind_safe() {
 	check::<IceAgent>();
 	check::<crate::IceMux>();
 	check::<DtlsIdentity>();
+	check::<crate::Packetizer>();
+	check::<crate::Payload<'_>>();
+	check::<crate::SharedRing>();
+	check::<crate::Transmission<'_, '_>>();
+	check::<crate::ViewerCursor>();
+	check::<crate::RtpPacket<'_>>();
+	check::<crate::StunMessage<'_>>();
+	check::<crate::TransportCc>();
 }

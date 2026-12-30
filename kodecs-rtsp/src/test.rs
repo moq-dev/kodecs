@@ -4,6 +4,13 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use std::time::Duration;
 
+#[test]
+fn auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<crate::Session>();
+	check::<crate::Depacketizer<()>>();
+}
+
 const fn ms(millis: u64) -> Instant {
 	Instant::from_elapsed(Duration::from_millis(millis))
 }

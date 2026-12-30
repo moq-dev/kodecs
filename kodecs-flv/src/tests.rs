@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<Header<'_>>();
+	check::<Tag<'_>>();
+	check::<Script<'_>>();
+	check::<AudioMessage<'_>>();
+	check::<VideoMessage<'_>>();
+}
+
+#[test]
 fn framing_round_trip_and_incremental_chunks() {
 	let mut bytes = Vec::new();
 	Header {

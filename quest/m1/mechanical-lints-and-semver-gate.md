@@ -82,5 +82,5 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
 ## Related
 
-- [rattle-ref-unwind-safe](/quest/m0/rattle-ref-unwind-safe.md) - restores `RefUnwindSafe` across Rattle crates after `#831`
+- [kodecs#845](https://github.com/moq-dev/kodecs/pull/845) - restores `RefUnwindSafe` across Rattle crates after `#831`
 - [kodecs#821](https://github.com/moq-dev/kodecs/pull/821) - shrinks the `specs/Allows.antt` allowlist
