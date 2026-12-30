@@ -9,10 +9,8 @@ still uploading newly landed `.rpkg.zst` objects, while failing loud
 immediately when no `Release` run is in flight for `github.sha`.
 
 Non-goals: fixing the Cloudflare edge 404 cache rule itself (tracked in
-[mir-404-no-cache](/quest/m0/mir-404-no-cache.md)), fixing `www.itu.int` TLS
-download flakes in `reference` (tracked in
-[reference](/quest/m0/red/reference.md)), or proving Rattle crates inside every
-Nightly/Fuzz job.
+[mir-404-no-cache](/quest/m0/mir-404-no-cache.md)), or proving Rattle crates
+inside every Nightly/Fuzz job.
 
 ## Plan
 
@@ -48,8 +46,8 @@ Decided 2026-12-30 (triage, `/quest-import` of
   MIR` job was still running (`14:48:32Z` -> `15:04:31Z`, uploading that object
   at `15:04:28Z`, 10 minutes after Nightly started).
 - The 5th failed job (`Full Linux gate` `reference`) hit `www.itu.int` TLS EOF
-  fetching unmirrored zips in `inputs/h265-conformance.txt` and is already
-  tracked in [reference](/quest/m0/red/reference.md); the Semver findings
+  fetching unmirrored zips in `inputs/h265-conformance.txt`; PR [934](https://github.com/moq-dev/kodecs/pull/934)
+  now caches those hash-pinned fixtures for subsequent runs. The Semver findings
   (`RefUnwindSafe` and `kodecs-rtsp`) were already fixed/announced in `#845`
   and `#905`.
 - Because `Nightly` jobs that build Rattle crates without proving locally
@@ -127,6 +125,6 @@ Decided 2026-12-30 (triage, `/quest-import` of
 ## Related
 
 - [#912](https://github.com/moq-dev/kodecs/issues/912) - live `report-run.sh` Nightly tracker that auto-closes on green Nightly
-- [reference](/quest/m0/red/reference.md) - separate `www.itu.int` TLS download failure from Nightly run `52774743321`
+- PR [934](https://github.com/moq-dev/kodecs/pull/934) - cached the separate `www.itu.int` TLS download failure from Nightly run `52774743321`
 - [mir-404-no-cache](/quest/m0/mir-404-no-cache.md) - Cloudflare Cache Rule stopping 404 edge caching on `mir.moq.dev`
 - [rattle-ci-scoping-and-caching](/quest/m0/rattle-ci-scoping-and-caching.md) - shrinks `Release` proving and packaging duration so the race window narrows too

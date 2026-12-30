@@ -19,7 +19,7 @@ fetch manifest="" stage="":
 		# Global, so the trap still sees it as each `bash -c` exits.
 		tmp=$(mktemp -d "$cache/.$sha256.XXXXXX")
 		trap 'rm -rf "$tmp"' EXIT
-		curl -fsSL -o "$tmp/archive" "$url"
+		curl --fail --silent --show-error --location --retry 5 --retry-all-errors -o "$tmp/archive" "$url"
 		echo "$sha256  $tmp/archive" | sha256sum -c --quiet
 		mkdir "$tmp/tree"
 		case $url in

@@ -206,6 +206,30 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
+      # H.265 conformance archives are stable, hash-pinned inputs that the generic cache omits
+      # because benchmark jobs never read them. Keep their small, independent cache so reference
+      # jobs do not reopen 121 ITU connections on every Nightly run.
+      - &restore-h265
+        name: Restore H.265 conformance inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: h265-restore
+        with:
+          path: ${{ runner.temp }}/kodecs-h265
+          key: h265-v1-${{ runner.os }}-${{ hashFiles('inputs/h265-conformance.txt') }}
+
+      - &hydrate-h265
+        name: Hydrate H.265 conformance inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/kodecs"
+          mkdir -p "$cache"
+          for input in "$RUNNER_TEMP"/kodecs-h265/*; do
+            [[ -d "$input" ]] || continue
+            [[ -d "$cache/${input##*/}" ]] && continue
+            cp -al "$input" "$cache/" 2>/dev/null || cp -a "$input" "$cache/"
+          done
+
       - &hosted-mbx
         uses: kixel-ai/quest/.github/actions/setup-mbx@0bf007fd805c16c811694de36ae3fb0f7926f557 # v0.39.27
         if: runner.environment != 'self-hosted'
@@ -258,6 +282,35 @@ jobs:
       - name: Test
         run: exec nix develop .#just --command just reference
 
+      - &stage-h265
+        name: Stage H.265 conformance cache
+        id: stage-h265
+        if: ${{ !cancelled() && steps.h265-restore.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/kodecs"
+          rm -rf "$RUNNER_TEMP/kodecs-h265"
+          mkdir -p "$RUNNER_TEMP/kodecs-h265"
+          while read -r name sha256 _; do
+            [[ -z "$name" || "$name" == \#* ]] && continue
+            [[ "$name" == h265-* ]] || continue
+            [[ -d "$cache/$sha256" ]] || {
+              echo "missing fetched H.265 input $name ($sha256)" >&2
+              exit 1
+            }
+            cp -al "$cache/$sha256" "$RUNNER_TEMP/kodecs-h265/" 2>/dev/null \
+              || cp -a "$cache/$sha256" "$RUNNER_TEMP/kodecs-h265/"
+          done < inputs/h265-conformance.txt
+
+      - &save-h265
+        name: Save H.265 conformance cache
+        if: ${{ !cancelled() && steps.h265-restore.outputs.cache-hit != 'true' && steps.stage-h265.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kodecs-h265
+          key: h265-v1-${{ runner.os }}-${{ hashFiles('inputs/h265-conformance.txt') }}
+
   # The browser lab in headless Chromium, comparing kodecs-h264's pixels with WebCodecs', and the
   # site around it, comparing what it says with this repository. It builds
   # without mbx, so it needs no OIDC token.
@@ -304,6 +357,8 @@ jobs:
           cli=$(nix build --no-link --print-out-paths .#quest)
           echo "$cli/bin" >> "$GITHUB_PATH"
       - *restore-inputs
+      - *restore-h265
+      - *hydrate-h265
       - *hosted-mbx
       - *local-mbx
       - *prepare-cache
@@ -315,6 +370,9 @@ jobs:
       - name: Check binary size budgets
         if: ${{ !cancelled() }}
         run: nix develop .#bench --command scripts/bench-size.sh "$RUNNER_TEMP/bench-size.json" --check-budgets
+
+      - *stage-h265
+      - *save-h265
 
   # bench-plan lists the benchmarks, bench times a share of each on its own runner while pairing
   # both trees, and bench-report merges the shares and checks every planned benchmark was timed.
