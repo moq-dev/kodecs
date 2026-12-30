@@ -18,6 +18,7 @@ cache = [
     "devShells.fuzz",
     "devShells.reference",
     "devShells.release",
+    "devShells.demo",
 ]
 # Hosts share passes, so a task whose result depends on anything its digest leaves out must not cache.
 task_cache = "public"

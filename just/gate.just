@@ -90,7 +90,7 @@ fetch-tests *crates:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	manifests=()
-	if [[ $# == 0 || " $* " == *" kodecs-opus-harness "* ]]; then
+	if [[ $# == 0 || " $* " == *" kodecs-opus"?(-harness)" "* ]]; then
 		manifests+=(inputs/opus.txt)
 	fi
 	if [[ $# == 0 || " $* " =~ " kodecs-"(h264-harness|vaapi|nvenc)" " ]]; then
@@ -288,16 +288,16 @@ clippy *crates:
 		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features dpb --locked -- -D warnings
 		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
 	fi
-	# kodecs-srt and kodecs-rtmp can join once /quest/m2/dep-trim/srt-and-rtmp-deps.md drops
-	# getrandom.
+	# Every pure-Rust crate, and those with SIMD kernels under +simd128 too.
 	if ! command -v cygpath > /dev/null; then
 		wasm=()
 		simd=()
-		for crate in kodecs-aac kodecs-aec kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-opus kodecs-rtsp kodecs-webrtc; do
+		for crate in kodecs-aac kodecs-aec kodecs-flv kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-mpegts \
+			kodecs-opus kodecs-rtmp kodecs-rtsp kodecs-srt kodecs-webrtc kodecs-yuv; do
 			selected "$crate" || continue
 			wasm+=(--package="$crate")
 			case $crate in
-				kodecs-aac | kodecs-aec | kodecs-opus) simd+=(--package="$crate") ;;
+				kodecs-aac | kodecs-aec | kodecs-h264 | kodecs-opus | kodecs-yuv) simd+=(--package="$crate") ;;
 			esac
 		done
 		if [ ${#wasm[@]} -gt 0 ]; then
@@ -310,6 +310,7 @@ clippy *crates:
 		if selected kodecs-h264; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --locked
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked
+			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked
 		fi
 	fi
 	RUSTDOCFLAGS="-D warnings" just test-cargo doc "${packages[@]}" --no-deps --all-features --locked
@@ -430,6 +431,15 @@ test-sandboxed *crates:
 			RUSTFLAGS="--cfg mir2rs_scalar -D warnings" swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- --package=kodecs-aec --lib --locked
 			./kodecs-aec-harness/parity.sh
 		fi
+		if [[ " ${crates[*]} " == *" kodecs-h264"?(-harness)" "* ]]; then
+			just parity kodecs-h264-harness
+		fi
+		if [[ " ${crates[*]} " == *" kodecs-opus"?(-harness)" "* ]]; then
+			./kodecs-opus-harness/parity.sh
+		fi
+		if [[ " ${crates[*]} " == *" kodecs-yuv "* ]]; then
+			just parity kodecs-yuv
+		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
 		fi
@@ -453,6 +463,23 @@ test-sandboxed *crates:
 			exit 1
 		fi
 	fi
+
+# Run a crate's `parity` example in Node, built for bare wasm32 with the scalar and then the
+# +simd128 kernels. `swole test` runs the same assertions natively. A failed one traps inside wasm.
+# It is a recipe since snek reads any shell script in a Rattle crate as one of its proof's sources.
+[private]
+parity crate:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	for flags in '--cfg mir2rs_scalar' '-C target-feature=+simd128'; do
+		RUSTFLAGS="$flags" cargo build --locked --release -p {{ crate }} --example parity --target wasm32-unknown-unknown
+		node -e '
+			const wasm = require("node:fs").readFileSync(process.argv[1]);
+			const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm));
+			process.exitCode = instance.exports.main();
+		' "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/parity.wasm"
+		echo "{{ crate }}: wasm32 $flags passed"
+	done
 
 # Run the tests that need the host clock, devices, or environment. On other platforms these crates
 # are linted because the Linux-only host tests cannot run there.

@@ -1,5 +1,22 @@
 //! The generated Rust against what Rattle's interpreter answered for the same scripts.
 
+/// Replays one script of `mir/cases.txt` through the generated function `name`, or returns `None`
+/// for an unknown one.
+pub fn replay_mir_case(name: &str, script: &[u8]) -> Option<u64> {
+	Some(match name {
+		"engine_cases" => crate::api::engine_cases(script),
+		"encode_cases" => crate::api::encode_cases(script),
+		"motion_cases" => crate::api::motion_cases(script),
+		"pixel_cases" => crate::api::pixel_cases(script),
+		"stream_cases" => crate::api::stream_cases(script),
+		"cavlc_cases" => crate::api::cavlc_cases(script),
+		"write_cases" => crate::api::write_cases(script),
+		"transform_cases" => crate::api::transform_cases(script),
+		_ => return None,
+	})
+}
+
+#[cfg(test)]
 #[test]
 fn generated_matches_interpreter() {
 	for line in include_str!("../../mir/cases.txt").lines() {
@@ -12,17 +29,7 @@ fn generated_matches_interpreter() {
 			.step_by(2)
 			.map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
 			.collect();
-		let got = match name {
-			"engine_cases" => crate::api::engine_cases(&script),
-			"encode_cases" => crate::api::encode_cases(&script),
-			"motion_cases" => crate::api::motion_cases(&script),
-			"pixel_cases" => crate::api::pixel_cases(&script),
-			"stream_cases" => crate::api::stream_cases(&script),
-			"cavlc_cases" => crate::api::cavlc_cases(&script),
-			"write_cases" => crate::api::write_cases(&script),
-			"transform_cases" => crate::api::transform_cases(&script),
-			_ => panic!("unknown function in {line}"),
-		};
+		let got = replay_mir_case(name, &script).unwrap_or_else(|| panic!("unknown function in {line}"));
 		assert_eq!(got, want, "{line}");
 	}
 }

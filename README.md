@@ -126,10 +126,12 @@ python3 -m http.server --bind 127.0.0.1 --directory demo/dist
 ```
 
 In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `kodecs-aac`,
-`kodecs-aec`, and `kodecs-opus` (with and without `+simd128`), `kodecs-h264`
-(syntax only with `--no-default-features`, decode only with `--no-default-features --features decode`,
-and the default encode+decode set), `kodecs-h265`, `kodecs-mp4`, `kodecs-rtsp`, and `kodecs-webrtc`.
-`just test kodecs-aac kodecs-aec` also runs both harnesses’ parity scripts on native and WebAssembly builds.
+`kodecs-aec`, `kodecs-h264`, `kodecs-opus`, and `kodecs-yuv` (with and without `+simd128`), and for
+`kodecs-flv`, `kodecs-h265`, `kodecs-mp4`, `kodecs-mpegts`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`,
+and `kodecs-webrtc`. `kodecs-h264` is also checked as syntax only (`--no-default-features`) and
+decode only (`--no-default-features --features decode`).
+`just test` runs the first five in Node too, scalar and `+simd128`, and checks that each gives the same
+answers as native Rust.
 The lab's [Rust bindings](demo/wasm/src/lib.rs) live in a separate Cargo workspace.
 
 ## Development
@@ -139,6 +141,7 @@ For native timing, compression quality, and binary sizes including a decode-only
 Main profile encoding, the encoder's half-sample cache, the `Rate::Variable` IDR-model fix, and the
 native-Rattle ports of Opus and H.264 CABAC/motion compensation. Regenerate it on Linux with
 `nix develop --command just bench-report`.
+Nightly holds native and WebAssembly sizes to [`scripts/size-budgets.json`](scripts/size-budgets.json).
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.
 

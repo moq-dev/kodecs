@@ -20,7 +20,7 @@
 
 ## WebAssembly and measurements
 
-- `nix develop --command just clippy` checks `wasm32-unknown-unknown` for `kodecs-aac`, `kodecs-aec`, and `kodecs-opus` (with and without `+simd128`), `kodecs-h264` (all three feature sets), `kodecs-h265`, `kodecs-mp4`, `kodecs-rtsp`, and `kodecs-webrtc`.
+- `nix develop --command just clippy` checks `wasm32-unknown-unknown` for `kodecs-aac`, `kodecs-aec`, `kodecs-h264` (all three feature sets), `kodecs-opus`, and `kodecs-yuv` (with and without `+simd128`), and for `kodecs-flv`, `kodecs-h265`, `kodecs-mp4`, `kodecs-mpegts`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`, and `kodecs-webrtc`. `just test` also runs the first five in Node against native results.
 - [Browser lab](demo/README.md) — isolated [Rust bindings](demo/wasm/src/lib.rs). On Linux, run `nix develop .#demo --command just demo-test` for Chromium timings, WebCodecs pixel comparisons and the full module size.
 - [Benchmark report](BENCHMARKS.md) — native speed, quality, stripped sizes and a decoder-only H.264 WASM size probe. Check the measured commit before applying results to current code. Regenerate on Linux with `nix develop --command just bench-report`.
 

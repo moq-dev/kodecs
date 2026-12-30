@@ -258,6 +258,29 @@ jobs:
       - name: Test
         run: exec nix develop .#just --command just reference
 
+  # The browser lab in headless Chromium, comparing kodecs-h264's pixels with WebCodecs'. It builds
+  # without mbx, so it needs no OIDC token.
+  demo:
+    name: Browser lab
+    runs-on: ubuntu-latest
+    if: github.repository == 'moq-dev/kodecs'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      - name: Test
+        run: exec nix develop .#demo --command just demo-test
+
   # Catch missing task inputs and interactions between crates the queue checked separately.
   # The full gate includes all five FFI crates under Miri.
   # snek needs no bwrap, so hosted Ubuntu needs no AppArmor
@@ -288,9 +311,9 @@ jobs:
       - name: Run every gate task
         # A lint or quest-check failure must not skip verify or Miri in Nightly.
         run: exec nix develop --command just ci --all --no-cache --no-phases
-      - name: Compile benchmark size probes
+      - name: Check binary size budgets
         if: ${{ !cancelled() }}
-        run: nix develop --command scripts/bench-size.sh "$RUNNER_TEMP/bench-size-check.json" --check
+        run: nix develop .#bench --command scripts/bench-size.sh "$RUNNER_TEMP/bench-size.json" --check-budgets
 
   # bench-plan lists the benchmarks, bench times a share of each on its own runner while pairing
   # both trees, and bench-report merges the shares and checks every planned benchmark was timed.

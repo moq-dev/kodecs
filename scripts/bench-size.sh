@@ -2,23 +2,58 @@
 set -euo pipefail
 
 # This is deliberately a script rather than a workspace member. Size probes are diagnostic
-# artifacts for bench-report and must never become part of a published crate or normal CI.
+# artifacts for bench-report and Nightly's size gate, and never part of a published crate.
+#
+# --check-budgets skips the reference libraries, writes the measured sizes to OUTPUT.json, and fails
+# if any probe exceeds its ceiling in size-budgets.json or either lists one the other does not.
 root=$(git rev-parse --show-toplevel)
-output=${1:?usage: bench-size.sh OUTPUT.json [--check]}
-check_only=${2:-}
-[[ -z $check_only || $check_only == --check ]] || { echo "bench-size: unknown mode $check_only" >&2; exit 2; }
+output=${1:?usage: bench-size.sh OUTPUT.json [--check-budgets]}
+mode=${2:-}
+[[ -z $mode || $mode == --check-budgets ]] || { echo "bench-size: unknown mode $mode" >&2; exit 2; }
+budgets="$root/scripts/size-budgets.json"
+arch=$(uname -m)
+if [[ $mode == --check-budgets ]]; then
+	# Fail before minutes of builds rather than after them.
+	jq -e --arg arch "$arch" '.native[$arch] and .wasm' "$budgets" >/dev/null ||
+		{ echo "bench-size: $budgets has no native budgets for $arch" >&2; exit 1; }
+fi
 mkdir -p "$root/.tmp"
 work=$(mktemp -d "$root/.tmp/bench-size.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/src"
+trap 'kill $(jobs -p) 2>/dev/null || true; wait; rm -rf "$work"' EXIT
+mkdir "$work/rows"
 
-# Cargo prunes the lock to what each probe uses, so every manifest starts from the workspace's
-# full one to keep its pinned versions.
-pin_versions() { cp "$root/Cargo.lock" "$work/Cargo.lock"; }
+# Build a few probes at once, each in its own package and target directory, so that they neither
+# wait for Cargo's lock nor overwrite each other's binary.
+export CARGO_BUILD_JOBS=4
+slots=$(($(nproc) / CARGO_BUILD_JOBS))
+slots=$((slots < 1 ? 1 : slots > 8 ? 8 : slots))
+pids=()
+spawn() {
+	# The oldest build frees the next slot, and a failure stops the script.
+	if ((${#pids[@]} >= slots)); then
+		wait "${pids[0]}"
+		pids=("${pids[@]:1}")
+	fi
+	"$@" &
+	pids+=($!)
+}
+finish() {
+	local pid
+	for pid in "${pids[@]}"; do wait "$pid"; done
+	pids=()
+}
 
-write_manifest() {
-	local dependency=${1:-}
-	cat >"$work/Cargo.toml" <<EOF_MANIFEST
+# Print a path dependency on a workspace crate with the given features.
+dependency() {
+	local path=$1
+	if [[ $path == kodecs-yuv ]]; then path=rattle/kodecs_yuv; fi
+	echo "$1 = { path = \"$root/$path\", default-features = false, features = [$2] }"
+}
+
+build_native() {
+	local name=$1 dependency=$2 source=$3 dir="$work/native-$1"
+	mkdir -p "$dir/src"
+	cat >"$dir/Cargo.toml" <<EOF_MANIFEST
 [package]
 name = "kodecs-size-probe"
 version = "0.0.0"
@@ -35,35 +70,22 @@ $dependency
 name = "probe"
 path = "src/main.rs"
 EOF_MANIFEST
-	pin_versions
+	# Cargo prunes the lock to what each probe uses, so every one starts from the workspace's full
+	# lock to keep its pinned versions.
+	cp "$root/Cargo.lock" "$dir/Cargo.lock"
+	printf '%s\n' "$source" >"$dir/src/main.rs"
+	# Panic locations hold source paths, whose length must not depend on the checkout.
+	RUSTFLAGS="--remap-path-prefix=$root=." cargo build --quiet --release \
+		--manifest-path "$dir/Cargo.toml" --target-dir "$dir/target"
+	stat -c '%s' "$dir/target/release/probe" >"$work/rows/native-$name"
 }
 
-if [[ $check_only == --check ]]; then
-	target="${CARGO_TARGET_DIR:-$root/target}/bench-size"
-else
-	# Keep measured binaries private so concurrent runs cannot overwrite them before stat.
-	target="$work/target"
-	write_manifest
-	echo 'fn main() {}' >"$work/src/main.rs"
-	cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
-	empty_size=$(stat -c '%s' "$target/release/probe")
-fi
-
-json_rows=()
+native=()
 probe() {
-	local name=$1 package=$2 features=$3 source=$4
-	write_manifest "$package = { path = \"$root/$package\", default-features = false, features = [$features] }"
-	printf '%s\n' "$source" >"$work/src/main.rs"
-	if [[ $check_only == --check ]]; then
-		cargo check --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
-		return
-	fi
-	cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
-	local binary="$target/release/probe"
-	local bytes
-	bytes=$(stat -c '%s' "$binary")
-	json_rows+=("{\"name\":\"$name\",\"bytes\":$bytes,\"delta_over_empty\":$((bytes-empty_size))}")
+	native+=("$1")
+	spawn build_native "$1" "$(dependency "$2" "$3")" "$4"
 }
+spawn build_native empty '' 'fn main() {}'
 
 # This is a small Main-profile stream from kodecs-h264's order regression. The decode probes
 # feed its real NAL units to Decoder, so LLVM cannot discard the decoder implementation.
@@ -236,14 +258,14 @@ RS
 )
 probe aec-process kodecs-aec '' "$aec_process"
 
-wasm_rows=()
-wasm_probe() {
-	local name=$1 package=$2 features=$3 source=$4
+build_wasm() {
+	local name=$1 dependency=$2 source=$3 dir="$work/wasm-$1"
 	local flags="--remap-path-prefix=$root=."
 	if [[ $name == *-simd128 ]]; then
 		flags="-C target-feature=+simd128 $flags"
 	fi
-	cat >"$work/Cargo.toml" <<EOF_WASM
+	mkdir -p "$dir/src"
+	cat >"$dir/Cargo.toml" <<EOF_WASM
 [package]
 name = "kodecs-size-wasm"
 version = "0.0.0"
@@ -258,26 +280,26 @@ strip = "symbols"
 crate-type = ["cdylib"]
 [workspace]
 [dependencies]
-$package = { path = "$root/$package", default-features = false, features = [$features] }
+$dependency
 EOF_WASM
-	printf '%s\n' "$source" >"$work/src/lib.rs"
-	pin_versions
-	local args=(--quiet --release --lib --manifest-path "$work/Cargo.toml" --target wasm32-unknown-unknown --target-dir "$target")
-	if [[ $check_only == --check ]]; then
-		RUSTFLAGS="$flags" cargo check "${args[@]}"
-		return
-	fi
-	RUSTFLAGS="$flags" cargo build "${args[@]}"
-	local wasm="$target/wasm32-unknown-unknown/release/kodecs_size_wasm.wasm"
-	local opt="$work/optimized.wasm"
+	cp "$root/Cargo.lock" "$dir/Cargo.lock"
+	printf '%s\n' "$source" >"$dir/src/lib.rs"
+	RUSTFLAGS="$flags" cargo build --quiet --release --lib --manifest-path "$dir/Cargo.toml" \
+		--target wasm32-unknown-unknown --target-dir "$dir/target"
+	local wasm="$dir/target/wasm32-unknown-unknown/release/kodecs_size_wasm.wasm"
+	local opt="$dir/optimized.wasm"
 	wasm-opt -Oz --enable-simd --enable-bulk-memory-opt --enable-nontrapping-float-to-int "$wasm" -o "$opt"
 	brotli -q 11 -c "$opt" >"$opt.br"
 	gzip -9 -n -c "$opt" >"$opt.gz"
-	local row
-	row=$(jq -cn --arg name "$name" --argjson raw "$(stat -c %s "$wasm")" --argjson opt "$(stat -c %s "$opt")" \
+	jq -cn --arg name "$name" --argjson raw "$(stat -c %s "$wasm")" --argjson opt "$(stat -c %s "$opt")" \
 		--argjson brotli "$(stat -c %s "$opt.br")" --argjson gzip "$(stat -c %s "$opt.gz")" \
-		'{name:$name,raw:$raw,opt:$opt,brotli:$brotli,gzip:$gzip}')
-	wasm_rows+=("$row")
+		'{name:$name,raw:$raw,opt:$opt,brotli:$brotli,gzip:$gzip}' >"$work/rows/wasm-$name"
+}
+
+wasm=()
+wasm_probe() {
+	wasm+=("$1")
+	spawn build_wasm "$1" "$(dependency "$2" "$3")" "$4"
 }
 
 h264_wasm=$(cat <<RS
@@ -303,20 +325,76 @@ RS
 wasm_probe h264-decode kodecs-h264 '"decode"' "$h264_wasm"
 wasm_probe h264-decode-simd128 kodecs-h264 '"decode"' "$h264_wasm"
 
-# Export each native audio probe's entry point so the cdylib keeps the same work alive.
-audio_wasm() {
+# Export a native probe's entry point so the cdylib keeps the same work alive.
+main_wasm() {
 	wasm_probe "$1-simd128" "$2" '' "$3
 #[unsafe(no_mangle)]
 pub extern \"C\" fn kodecs_size_probe() { main() }"
 }
-audio_wasm opus-decode kodecs-opus "$opus_decode"
-audio_wasm opus-decode-encode kodecs-opus "$opus_roundtrip"
-audio_wasm aac-decode kodecs-aac "$aac_decode"
-audio_wasm aac-decode-encode kodecs-aac "$aac_roundtrip"
-audio_wasm aec-process kodecs-aec "$aec_process"
+main_wasm opus-decode kodecs-opus "$opus_decode"
+main_wasm opus-decode-encode kodecs-opus "$opus_roundtrip"
+main_wasm aac-decode kodecs-aac "$aac_decode"
+main_wasm aac-decode-encode kodecs-aac "$aac_roundtrip"
+main_wasm aec-process kodecs-aec "$aec_process"
 
-if [[ $check_only == --check ]]; then
-	echo 'bench-size: native and WebAssembly probe compile checks passed' >&2
+# Conversions both ways and both scalers. One layout of each reaches every kernel, as the layout is
+# a runtime choice.
+yuv_convert=$(cat <<'RS'
+fn main() {
+    use kodecs_yuv::*;
+    let color = Color { matrix: Matrix::Bt709, range: Range::Limited };
+    let (from, to) = (Size { width: 64, height: 64 }, Size { width: 48, height: 32 });
+    let rgba: Vec<u8> = (0..64 * 64 * 4).map(|i| (i * 7) as u8).collect();
+    let (mut y, mut uv) = ([0; 64 * 64], [0; 64 * 32]);
+    let nv12 = Nv12 { y: Plane { data: &mut y[..], stride: 64 }, uv: Plane { data: &mut uv[..], stride: 64 } };
+    from_rgb(from, Plane { data: &rgba, stride: 256 }, Packed::Rgba, Yuv::Nv12(nv12), color).unwrap();
+    let (mut small_y, mut small_uv) = ([0; 48 * 32], [0; 48 * 16]);
+    YuvScaler::new(from, to, Filter::CatmullRom).unwrap().scale_nv12(
+        Nv12 { y: Plane { data: &y, stride: 64 }, uv: Plane { data: &uv, stride: 64 } },
+        Nv12 { y: Plane { data: &mut small_y, stride: 48 }, uv: Plane { data: &mut small_uv, stride: 48 } },
+    ).unwrap();
+    let small = Nv12 { y: Plane { data: &small_y[..], stride: 48 }, uv: Plane { data: &small_uv[..], stride: 48 } };
+    let mut out = [0; 48 * 32 * 4];
+    to_rgb(to, Yuv::Nv12(small), Plane { data: &mut out, stride: 192 }, Packed::Rgba, color).unwrap();
+    let mut packed = [0; 64 * 64 * 4];
+    PackedScaler::new(to, from, Filter::Bilinear).unwrap()
+        .scale(Plane { data: &out, stride: 192 }, Plane { data: &mut packed, stride: 256 }, Packed::Rgba).unwrap();
+    std::hint::black_box(&packed);
+}
+RS
+)
+main_wasm yuv kodecs-yuv "$yuv_convert"
+finish
+
+empty_size=$(<"$work/rows/native-empty")
+native_rows=$(for name in "${native[@]}"; do
+	jq -cn --arg name "$name" --argjson bytes "$(<"$work/rows/native-$name")" --argjson empty "$empty_size" \
+		'{name:$name,bytes:$bytes,delta_over_empty:($bytes - $empty)}'
+done | jq -s .)
+wasm_rows=$(for name in "${wasm[@]}"; do cat "$work/rows/wasm-$name"; done | jq -s .)
+
+if [[ $mode == --check-budgets ]]; then
+	jq -n --argjson empty "$empty_size" --argjson native "$native_rows" --argjson probes "$wasm_rows" \
+		'{empty_binary_bytes:$empty, rows:$native, wasm:{probes:$probes}}' >"$output"
+	# One line per ceiling: the probe, its size, its budget, and whether it passes.
+	report=$(jq -r --arg arch "$arch" --slurpfile budgets "$budgets" '
+		([.rows[] | {("native/" + .name): .delta_over_empty}]
+			+ [.wasm.probes[] | {("wasm/" + .name + "/opt"): .opt, ("wasm/" + .name + "/brotli"): .brotli}] | add) as $sizes
+		| $budgets[0] as $b
+		| ([$b.native[$arch] | to_entries[] | {("native/" + .key): .value}]
+			+ [$b.wasm | to_entries[] | .key as $probe | .value | to_entries[] | {("wasm/" + $probe + "/" + .key): .value}] | add) as $ceilings
+		| ($sizes + $ceilings | keys[]) as $key
+		| $sizes[$key] as $size | $ceilings[$key] as $ceiling
+		| [$key, $size // "unmeasured", $ceiling // "unbudgeted",
+			(if ($size | type) == "number" and ($ceiling | type) == "number" and $size <= $ceiling then "ok" else "FAIL" end)]
+		| @tsv' "$output")
+	while IFS=$'\t' read -r name bytes budget result; do
+		printf '%-40s %10s %10s %s\n' "$name" "$bytes" "$budget" "$result"
+	done <<<$'probe\tbytes\tbudget\tresult\n'"$report"
+	if grep -q 'FAIL$' <<<"$report"; then
+		echo "bench-size: sizes and $budgets disagree; shrink the code, or refresh the budget as its comment says" >&2
+		exit 1
+	fi
 	exit 0
 fi
 
@@ -343,7 +421,7 @@ fi
 add_library libopus-1.6.1 "$libopus_path"
 
 join() { local IFS=,; printf '%s' "$*"; }
-jq -n --argjson empty "$empty_size" --argjson native "[$(join "${json_rows[@]}")]" \
-	--argjson libs "[$(join "${lib_rows[@]}")]" --argjson probes "[$(join "${wasm_rows[@]}")]" '
+jq -n --argjson empty "$empty_size" --argjson native "$native_rows" \
+	--argjson libs "[$(join "${lib_rows[@]}")]" --argjson probes "$wasm_rows" '
 	{schema_version:2, empty_binary_bytes:$empty, rows:$native, shared_libraries:$libs,
 	 wasm:{probes:$probes}}' >"$output"

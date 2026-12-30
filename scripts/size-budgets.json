@@ -1,0 +1,59 @@
+{
+	"comment": "Ceilings in bytes for scripts/bench-size.sh --check-budgets: a native probe's size over an empty binary, and a WebAssembly probe's after wasm-opt -Oz and then Brotli. Each is 12% over the size measured on 2026-12-29, rounded up to 1000. Refresh them the same way, on both architectures, when a deliberate feature needs the room, a toolchain or snek bump moves every probe, or a size win would otherwise leave slack to regress into.",
+	"native": {
+		"x86_64": {
+			"h264-syntax": 217000,
+			"h264-decode": 686000,
+			"h264-decode-encode": 1065000,
+			"opus-decode": 234000,
+			"opus-decode-encode": 665000,
+			"aac-decode": 257000,
+			"aac-decode-encode": 376000,
+			"aec-process": 208000
+		},
+		"aarch64": {
+			"h264-syntax": 118000,
+			"h264-decode": 418000,
+			"h264-decode-encode": 675000,
+			"opus-decode": 193000,
+			"opus-decode-encode": 549000,
+			"aac-decode": 203000,
+			"aac-decode-encode": 262000,
+			"aec-process": 93000
+		}
+	},
+	"wasm": {
+		"h264-decode": {
+			"opt": 272000,
+			"brotli": 101000
+		},
+		"h264-decode-simd128": {
+			"opt": 291000,
+			"brotli": 105000
+		},
+		"opus-decode-simd128": {
+			"opt": 145000,
+			"brotli": 69000
+		},
+		"opus-decode-encode-simd128": {
+			"opt": 342000,
+			"brotli": 160000
+		},
+		"aac-decode-simd128": {
+			"opt": 185000,
+			"brotli": 81000
+		},
+		"aac-decode-encode-simd128": {
+			"opt": 212000,
+			"brotli": 91000
+		},
+		"aec-process-simd128": {
+			"opt": 80000,
+			"brotli": 32000
+		},
+		"yuv-simd128": {
+			"opt": 69000,
+			"brotli": 22000
+		}
+	}
+}

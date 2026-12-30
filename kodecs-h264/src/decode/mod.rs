@@ -20,8 +20,8 @@ pub(crate) mod tables;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod cabac;
-#[cfg(all(test, not(verus_keep_ghost)))]
-mod cases;
+#[cfg(all(any(test, feature = "internals"), not(verus_keep_ghost)))]
+pub(crate) mod cases;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod deblock;
 #[cfg(not(verus_keep_ghost))]

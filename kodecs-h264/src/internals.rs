@@ -7,6 +7,7 @@ use core::fmt;
 use crate::Decoder;
 use crate::api::Block as Footprint;
 use crate::decode::cabac::{Cat, Engine};
+pub use crate::decode::cases::replay_mir_case;
 use crate::decode::cavlc::{self, Block};
 use crate::decode::deblock::Edge;
 use crate::decode::intra::{self, Edges};

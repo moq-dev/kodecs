@@ -53,7 +53,7 @@ and checked scalar arithmetic. SIMD integer operations have wrapping
 semantics. The proof does not say that lanes stay in range or that the output
 is right, and does not cover the Rust that checks layouts and walks rows,
 the generated Rust or its SIMD runtime. The tests compare all of these with
-direct f64 equations. No sample is off by more than one, for reductions of up
+direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the same bytes. No sample is off by more than one, for reductions of up
 to 31 to 1 along each side. Rounding adds up beyond that: at 240 to 1, flat areas
 are off by up to four.
 Run `cargo test -p kodecs-yuv -- --nocapture` for error and PSNR measurements.
