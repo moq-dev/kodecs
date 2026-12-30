@@ -1,0 +1,114 @@
+//! CAVLC residual blocks (7.3.5.3.2, 9.2).
+use crate::decode_tables::{ROOTS, VLC};
+use crate::error::Error;
+use crate::reader::Reader;
+
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum CavlcBlock { Full, Ac, ChromaDc }
+
+impl CavlcBlock {
+    pub fn max(self) -> usize
+        ensures { (4 ≤ result) × (result ≤ 16) }
+    {
+        match self { CavlcBlock::Full => 16, CavlcBlock::Ac => 15, CavlcBlock::ChromaDc => 4 }
+    }
+}
+
+pub fn class_for_nc(nc: i32) -> usize {
+    match nc { -1 => 4, 0 | 1 => 0, 2 | 3 => 1, 4..=7 => 2, _ => 3 }
+}
+
+/// Decode one prefix of at most 16 bits. Lookahead pads missing bits with
+/// zeros. Only the final skip consumes bits, so truncation preserves position.
+#[inline]
+pub fn vlc(reader: &mut Reader<'_>, table: usize) -> Result<usize, Error>
+    ensures { (n : _) → result ≡ Ok n → n < 256 }
+{
+    let mut base = *ROOTS.get(table).ok_or(Error::Range)? as usize;
+    let bits = reader.peek16();
+    for i in 0..4u32 {
+        let nibble = (bits >> (12 - 4 * i)) & 15;
+        let word = *VLC.get(base.checked_add(nibble as usize).ok_or(Error::Range)?).ok_or(Error::Range)?;
+        if word < 32768 {
+            if word == 0 { return Err(Error::Range); }
+            reader.skip(4 * i + (word >> 8) as u32)?;
+            return Ok((word & 255) as usize);
+        }
+        base = (word & 32767) as usize;
+    }
+    Err(Error::Range)
+}
+
+/// Non-trailing-one level (9.2.2). Annex A caps level_prefix at 15 through
+/// Main. 8-bit High permits 19. The largest suffix then has 16 bits.
+fn level_value(reader: &mut Reader<'_>, suffix: u32, first: bool, extended: bool) -> Result<i32, Error>
+    requires { suffix ≤ 6 }
+{
+    let limit = if extended { 20 } else { 16 };
+    for prefix in 0u32..limit {
+        if reader.flag()? {
+            let size = if prefix == 14 && suffix == 0 { 4 }
+                else if prefix >= 15 { prefix - 3 } else { suffix };
+            let mut code = ((prefix.min(15) as u64) << suffix).checked_add(reader.bits(size)? as u64).ok_or(Error::Range)?;
+            if prefix >= 15 && suffix == 0 { code = code.checked_add(15).ok_or(Error::Range)?; }
+            if prefix >= 16 { code = code.checked_add((1u64 << (prefix - 3)).checked_sub(4096).ok_or(Error::Range)?).ok_or(Error::Range)?; }
+            if first { code = code.checked_add(2).ok_or(Error::Range)?; }
+            if code > 65535 { return Err(Error::Range); }
+            let abs = (code as i32 / 2) + 1;
+            if code & 1 != 0 { return Ok(-abs); }
+            if abs > 32767 { return Err(Error::Range); }
+            return Ok(abs);
+        }
+    }
+    Err(Error::Range)
+}
+
+/// Write coefficients in scan order to a zeroed block and return TotalCoeff.
+pub fn decode_residual_block(
+    reader: &mut Reader<'_>, nc: i32, kind: CavlcBlock, extended: bool, coeff: &mut [i32],
+) -> Result<u8, Error>
+    ensures { (n : _) → result ≡ Ok n → n ≤ 16 }
+{
+    let class = class_for_nc(nc);
+    let token = vlc(reader, class)?;
+    let total = token / 4;
+    let ones = token % 4;
+    let max = kind.max();
+    if total > max || coeff.len() < max { return Err(Error::Range); }
+    if total == 0 { return Ok(0); }
+
+    // Levels, highest frequency first (9.2.2).
+    let mut level = [0i32; 16];
+    let mut suffix = if total > 10 && ones < 3 { 1u32 } else { 0 };
+    for i in 0..total {
+        if i < ones {
+            level[i] = if reader.flag()? { -1 } else { 1 };
+        } else {
+            if suffix > 6 { return Err(Error::Range); }
+            let value = level_value(reader, suffix, i == ones && ones < 3, extended)?;
+            level[i] = value;
+            suffix = suffix.max(1);
+            if suffix < 6 && value.unsigned_abs() > (3u32 << (suffix - 1)) { suffix += 1; }
+        }
+    }
+
+    // Zero runs (9.2.3). With i levels already placed, the next one goes
+    // below those levels and all the zeros already accounted for.
+    let mut zeros = 0usize;
+    if total < max {
+        let row = if kind == CavlcBlock::ChromaDc { 19 } else { 4 };
+        zeros = vlc(reader, row + total)?;
+        if total + zeros > max { return Err(Error::Range); }
+    }
+    for i in 0..total {
+        let Some(at) = total.checked_sub(1 + i).and_then(|at| at.checked_add(zeros)) else { return Err(Error::Range) };
+        let Some(slot) = coeff.get_mut(at) else { return Err(Error::Range) };
+        *slot = level[i];
+        if i + 1 < total && zeros > 0 {
+            let run = vlc(reader, 22 + zeros.min(7))?;
+            if run > zeros { return Err(Error::Range); }
+            zeros -= run;
+        }
+    }
+    Ok(total as u8)
+}

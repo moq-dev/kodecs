@@ -17,7 +17,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`) and further split 2026-12-28
 `intra.rt`, `deblock.rt` and `deblock_strength.rt`
 (Wave 1) and CAVLC/MB/CABAC-binarization/picture/state/SEI/unescape + Verus
 retirement moved to
-[decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
+decoder entropy and macroblock (completed)
 (Wave 2), leaving slice reconstruction and decoder coordination here as a
 focused Wave 3 `[M]` quest that runs in parallel with
 [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md).
@@ -56,10 +56,6 @@ focused Wave 3 `[M]` quest that runs in parallel with
 
 - linux - run decoder, conformance, reference, sanitizer, and Rattle proof
   checks here.
-
-## Required
-
-- [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 
 ## Related
 

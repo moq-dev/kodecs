@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget
+mod DecodeCabac {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_h264.crate.needs use
+    decode_cabac-impl-CabacEngine-a-unary-loop-n-init-goal,
+    decode_cabac-impl-CabacEngine-a-levels-overflow_add-base-goal,
+    decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx-goal,
+    decode_cabac-impl-CabacEngine-a-levels-overflow_add-rest-goal,
+    decode_cabac-impl-CabacEngine-a-levels-overflow_add-first-goal,
+    decode_cabac-impl-CabacEngine-a-levels-overflow_add-base-then-abs-lt15-goal,
+    decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx-2-goal
+
+pub decode_cabac-impl-CabacEngine-a-unary-loop-n-init : decode_cabac-impl-CabacEngine-a-unary-loop-n-init-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-unary-loop-n-init known = grind
+
+pub decode_cabac-impl-CabacEngine-a-levels-overflow_add-base : decode_cabac-impl-CabacEngine-a-levels-overflow_add-base-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-levels-overflow_add-base known = grind
+
+pub decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx : decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx known = grind
+
+pub decode_cabac-impl-CabacEngine-a-levels-overflow_add-rest : decode_cabac-impl-CabacEngine-a-levels-overflow_add-rest-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-levels-overflow_add-rest known = grind
+
+pub decode_cabac-impl-CabacEngine-a-levels-overflow_add-first : decode_cabac-impl-CabacEngine-a-levels-overflow_add-first-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-levels-overflow_add-first known = grind
+
+pub decode_cabac-impl-CabacEngine-a-levels-overflow_add-base-then-abs-lt15 : decode_cabac-impl-CabacEngine-a-levels-overflow_add-base-then-abs-lt15-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-levels-overflow_add-base-then-abs-lt15 known = grind
+
+pub decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx-2 : decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx-2-goal {𝓁}
+decode_cabac-impl-CabacEngine-a-levels-in_bounds-self-ctx-2 known = grind

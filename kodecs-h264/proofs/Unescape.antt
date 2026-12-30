@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Unescape ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_h264.crate.needs use
+    decode_unescape-impl-Unescaper-push-in_bounds-bytes-goal,
+    decode_unescape-impl-Unescaper-push-loop-at-init-goal,
+    decode_unescape-impl-Unescaper-push-loop-at-preserved-goal,
+    decode_unescape-impl-Unescaper-push-loop-at-smaller-goal,
+    decode_unescape-impl-Unescaper-push-overflow_add-at-goal
+
+pub decode_unescape-impl-Unescaper-push-in_bounds-bytes {𝓁} : decode_unescape-impl-Unescaper-push-in_bounds-bytes-goal {𝓁}
+decode_unescape-impl-Unescaper-push-in_bounds-bytes known = grind_qf
+
+pub decode_unescape-impl-Unescaper-push-loop-at-init {𝓁} : decode_unescape-impl-Unescaper-push-loop-at-init-goal {𝓁}
+decode_unescape-impl-Unescaper-push-loop-at-init known = grind_qf
+
+pub decode_unescape-impl-Unescaper-push-loop-at-preserved {𝓁} : decode_unescape-impl-Unescaper-push-loop-at-preserved-goal {𝓁}
+decode_unescape-impl-Unescaper-push-loop-at-preserved known = grind_qf
+
+pub decode_unescape-impl-Unescaper-push-loop-at-smaller {𝓁} : decode_unescape-impl-Unescaper-push-loop-at-smaller-goal {𝓁}
+decode_unescape-impl-Unescaper-push-loop-at-smaller known = grind_qf

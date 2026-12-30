@@ -1,0 +1,557 @@
+//! CABAC decoding (9.3).
+use crate::decode_tables::{INIT, LAST_8X8, SIGNIFICANT_8X8, ZIGZAG_8X8};
+use crate::engine::{Context, Engine as Registers};
+use crate::error::Error;
+
+const MVD_MIN: i32 = -32768;
+const MVD_MAX: i32 = 32767;
+
+
+/// The state index of ctxIdx 399. The terminating bin (276) has no state, and 277 to 398
+/// belong to field-coded pictures, so ctxIdx 399 to 435 follow 0 to 275 directly.
+const TRANSFORM_8X8: usize = 276;
+const CONTEXTS: usize = 313;
+
+/// `ctxBlockCat` (Table 9-32): which kind of residual block a coefficient belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cat {
+	/// Intra 16x16 luma DC.
+	LumaDc = 0,
+	/// Intra 16x16 luma AC.
+	LumaAc = 1,
+	/// A luma 4x4 block of any other macroblock.
+	Luma = 2,
+	/// 4:2:0 chroma DC.
+	ChromaDc = 3,
+	/// Chroma AC.
+	ChromaAc = 4,
+}
+
+/// Checks the signed motion-vector-difference range from Table 7-11.
+pub fn mvd_range(value: i32) -> Result<i32, Error> {
+	if value < MVD_MIN || value > MVD_MAX { return Err(Error::Range); }
+	Ok(value)
+}
+
+/// `ctxIdxBlockCatOffset` of the significance maps and `coeff_abs_level_minus1` (Table 9-30), by
+/// `ctxBlockCat`. `coded_block_flag`'s is 4 a category.
+const MAP_OFFSET: [usize; 5] = [0, 15, 29, 44, 47];
+const LEVEL_OFFSET: [usize; 5] = [0, 10, 20, 30, 39];
+
+/// After a terminating one only the bit count remains, for I_PCM or the slice's stop bit.
+#[derive(Drop)]
+pub struct CabacEngine<'a> {
+    data: &'a [u8],
+    arith: Option<Registers<'a>>,
+    terminated: bool,
+    end_bits: u64,
+    ctx: [Context; CONTEXTS],
+}
+
+/// What a [`CabacEngine`] keeps between pieces of its slice's data: everything but the data, and the
+/// bits loaded past those it consumed.
+#[derive(Clone, Drop)]
+pub struct State {
+	consumed: u64,
+	/// `codIOffset`.
+	offset: u64,
+	/// `codIRange`.
+	range: u64,
+    ctx: [Context; CONTEXTS],
+    terminated: bool,
+}
+
+impl<'a> CabacEngine<'a> {
+	/// Initialises the contexts for a slice (9.3.1.1), column 0 of [`CABAC_INIT`] for I slices
+	/// and `1 + cabac_init_idc` otherwise, at `SliceQPY` `qp`, and the engine at byte `at` of
+	/// `data`, the first after `cabac_alignment_one_bit`. The PPS enables the 8x8 contexts.
+	pub fn new(data: &'a [u8], at: usize, column: usize, qp: i32, transform_8x8: bool) -> Result<Self, Error> {
+        if column >= 4 { return Err(Error::Range); }
+		let qp = qp.clamp(0, 51);
+		let mut ctx = [Context::new(0); CONTEXTS];
+		for i in 0..CONTEXTS {
+            if i >= TRANSFORM_8X8 && !transform_8x8 { continue; }
+            let init = INIT[i][column];
+            let product = i32::from(init[0]) * qp;
+            let scaled = product / 16 - i32::from(product < 0 && product % 16 != 0);
+            let pre = scaled.saturating_add(i32::from(init[1])).clamp(1, 126);
+            let state = if pre <= 63 { 2 * (63 - pre) } else { 2 * (pre - 64) + 1 };
+            ctx[i] = Context::new(state as u8);
+        }
+		Ok(Self {
+			data,
+			arith: Some(Registers::start(data, at).ok_or(Error::Range)?),
+            terminated: false,
+            end_bits: 0,
+            ctx,
+		})
+	}
+
+	/// Resumes an engine over `data`, which holds at least the bits `state` consumed: what it
+	/// decodes from here on depends only on `data`, not on how much of it had arrived before.
+    pub fn resume(data: &'a [u8], state: State) -> Self {
+        Self {
+            data,
+            arith: if state.terminated { None } else { Registers::resume(data, state.consumed, state.offset, state.range) },
+            terminated: state.terminated,
+            end_bits: state.consumed,
+            ctx: state.ctx,
+        }
+    }
+
+	/// What to [`resume`](Self::resume) from.
+    pub fn save(&self) -> State {
+        match &self.arith {
+            Some(engine) => State {
+                consumed: engine.consumed(),
+                offset: engine.offset(),
+                range: engine.range(),
+                ctx: self.ctx,
+                terminated: false,
+            },
+            None => State {
+                consumed: self.end_bits,
+                offset: 0,
+                range: 0,
+                ctx: self.ctx,
+                terminated: true,
+            },
+        }
+    }
+
+	/// The stream bits consumed, counting `codIOffset`'s.
+    pub fn consumed(&self) -> u64 {
+        self.arith.as_ref().map_or(self.end_bits, |engine| engine.consumed())
+    }
+
+	/// Fails once the engine has read past the slice's data, which it fills with zeros, so a
+	/// truncated slice stops at the macroblock that ran out instead of at its end.
+	pub fn check_eof(&self) -> Result<(), Error> {
+        let len = self.data.len() as u64;
+        if len > u64::MAX / 8 || self.consumed() > len * 8 {
+            return Err(Error::Eof);
+        }
+		Ok(())
+	}
+
+	/// `DecodeDecision` (9.3.3.2.1) with context `i`.
+	#[inline]
+    pub fn decision(&mut self, i: usize) -> bool {
+        if i >= CONTEXTS { return false; }
+        match &mut self.arith {
+            Some(engine) => engine.decision(&mut self.ctx[i]),
+            None => false,
+        }
+    }
+
+    /// Decodes a bypass bin (9.3.3.2.3).
+    pub fn bypass(&mut self) -> bool {
+        self.arith.as_mut().is_some_and(|engine| engine.bypass())
+    }
+
+    /// Replaces the context states for differential tests.
+    pub fn set_contexts(&mut self, states: &[u8]) -> bool {
+        if states.len() != CONTEXTS { return false; }
+        for i in 0..CONTEXTS {
+            self.ctx[i] = Context::new(states[i]);
+        }
+        true
+    }
+
+	/// `DecodeTerminate` (9.3.3.2.4).
+    pub fn terminate(&mut self) -> bool {
+        let Some(engine) = self.arith.take() else { return true; };
+        match engine.terminate() {
+            crate::engine::Terminated::Next(next) => {
+                self.arith = Some(next);
+                false
+            }
+            crate::engine::Terminated::End(bits) => {
+                self.terminated = true;
+                self.end_bits = bits;
+                true
+            }
+        }
+    }
+
+	/// Reads an `I_PCM` macroblock's samples after its `mb_type` terminated the engine: the
+	/// `pcm_alignment_zero_bit`s, the 384 samples, then the engine restarts after them
+	/// (9.3.1.2).
+    pub fn pcm(&mut self, samples: &mut [u8]) -> Result<(), Error> {
+        if samples.len() < 384 { return Err(Error::Range); }
+        if self.arith.is_some() { return Err(Error::Range); }
+        let at = usize::try_from(self.consumed()).map_err(|_| Error::Eof)?;
+		let start = at.div_ceil(8);
+		if !at.is_multiple_of(8) {
+			let byte = self.data.get(at / 8).copied().ok_or(Error::Eof)?;
+			if byte & (0xff >> (at % 8)) != 0 {
+				return Err(Error::Range);
+			}
+		}
+		let bytes = self.data.get(start..start + 384).ok_or(Error::Eof)?;
+        samples[..384].copy_from_slice(bytes);
+		self.arith = Some(Registers::start(self.data, start + 384).ok_or(Error::Range)?);
+        self.terminated = false;
+        self.end_bits = 0;
+        Ok(())
+	}
+
+	/// Checks that `end_of_slice_flag`'s terminating bin read the RBSP's stop bit, or a bit
+	/// before it in the same byte, so the slice data is neither cut short nor followed by more.
+	///
+	/// 9.3.3.2.4 makes the last bit the engine reads the stop bit, but x264 flushes its
+	/// arithmetic coder to a byte boundary, ending on the stop bit up to 7 bits later, which
+	/// FFmpeg and other decoders read past.
+	pub fn finish(data: &[u8], consumed: u64) -> Result<(), Error> {
+        let last = data.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
+        let stop = last.checked_mul(8).and_then(|n| n.checked_add(7))
+            .and_then(|n| n.checked_sub(data[last].trailing_zeros() as usize)).ok_or(Error::Range)?;
+        // codIOffset alone takes 9 bits.
+        let consumed = usize::try_from(consumed).map_err(|_| Error::Eof)?;
+        if consumed == 0 { return Err(Error::Range); }
+        if consumed > stop.saturating_add(1) || stop / 8 != (consumed - 1) / 8 {
+			return Err(Error::Range);
+		}
+		Ok(())
+	}
+
+	/// A unary or truncated unary value from bins at contexts `first`, then `rest` from the
+	/// second bin on: at most `max` ones (the TU code of `max` has no closing zero), and an
+	/// error past `limit` ones for an unbounded code.
+    fn unary(&mut self, first: usize, rest_kind: u8, max: u32) -> u32 {
+        if first >= CONTEXTS || max == 0 || max > 53 { return 0; }
+		if !self.decision(first) {
+			return 0;
+		}
+        let mut n = 1;
+        while n < max {
+            let rest = if rest_kind == 0 { if n == 1 { 58 } else { 59 } }
+                else if rest_kind == 1 { 67 }
+                else if n == 1 { 62 } else { 63 };
+            if !self.decision(rest) { break; }
+            n = n.saturating_add(1);
+        }
+		n
+	}
+
+	/// `mb_type` of an I slice (Table 9-26), or its suffix in a P or B slice, with `offset` 3,
+	/// 17, or 32 and, in an I slice, the first bin's increment `inc`. Returns 0 for `I_NxN`,
+	/// 1 to 24 for Intra 16x16, and 25 for `I_PCM`.
+    pub fn mb_type_i(&mut self, offset: usize, inc: usize) -> u32 {
+        if offset > CONTEXTS - 8 || inc > 3 { return 0; }
+		let i_slice = offset == 3;
+		if !self.decision(offset + if i_slice { inc } else { 0 }) {
+			return 0;
+		}
+		if self.terminate() {
+			return 25;
+		}
+		// The contexts of the luma bin, the two chroma bins, and the two prediction mode bins,
+		// which keep their contexts whether or not the second chroma bin is present (Tables 9-29
+		// and 9-31).
+		let (luma, chroma, chroma2, pred0, pred1) = if i_slice { (3, 4, 5, 6, 7) } else { (1, 2, 2, 3, 3) };
+		let luma = u32::from(self.decision(offset + luma));
+		let mut chroma_cbp = 0;
+		if self.decision(offset + chroma) {
+			chroma_cbp = 1 + u32::from(self.decision(offset + chroma2));
+		}
+		let high = u32::from(self.decision(offset + pred0));
+		let low = u32::from(self.decision(offset + pred1));
+		1 + (2 * high + low) + 4 * chroma_cbp + 12 * luma
+	}
+
+	/// The prefix of `mb_type` in a P slice (Table 9-27): `Some` of 0 to 3 for an inter type,
+	/// `None` for an intra one, whose suffix follows.
+	pub fn mb_type_p(&mut self) -> Option<u32> {
+		if self.decision(14) {
+			return None;
+		}
+		Some(if self.decision(15) {
+			if self.decision(17) { 1 } else { 2 }
+		} else if self.decision(16) {
+			3
+		} else {
+			0
+		})
+	}
+
+	/// The prefix of `mb_type` in a B slice (Table 9-27) with first-bin increment `inc`:
+	/// `Some` of 0 to 22 for an inter type, `None` for an intra one, whose suffix follows.
+    pub fn mb_type_b(&mut self, inc: usize) -> Option<u32> {
+        if inc > 3 { return None; }
+		if !self.decision(27 + inc) {
+			return Some(0);
+		}
+		if !self.decision(30) {
+			return Some(1 + u32::from(self.decision(32)));
+		}
+		let b2 = self.decision(31);
+		let b3 = u32::from(self.decision(32));
+		let b4 = u32::from(self.decision(32));
+		let b5 = u32::from(self.decision(32));
+		if !b2 {
+			return Some(3 + (b3 << 2 | b4 << 1 | b5));
+		}
+		if b3 == 0 {
+			let b6 = u32::from(self.decision(32));
+			return Some(12 + (b4 << 2 | b5 << 1 | b6));
+		}
+		match (b4, b5) {
+			(1, 1) => Some(22),
+			(1, 0) => Some(11),
+			(0, 1) => None,
+			_ => Some(20 + u32::from(self.decision(32))),
+		}
+	}
+
+	/// `sub_mb_type` in a P slice (Table 9-28).
+	pub fn sub_mb_type_p(&mut self) -> u8 {
+		if self.decision(21) {
+			0
+		} else if !self.decision(22) {
+			1
+		} else if self.decision(23) {
+			2
+		} else {
+			3
+		}
+	}
+
+	/// `sub_mb_type` in a B slice (Table 9-28).
+	pub fn sub_mb_type_b(&mut self) -> u8 {
+		if !self.decision(36) {
+			return 0;
+		}
+		if !self.decision(37) {
+			return 1 + u8::from(self.decision(39));
+		}
+		if !self.decision(38) {
+			let b3 = u8::from(self.decision(39));
+			let b4 = u8::from(self.decision(39));
+			return 3 + (b3 << 1 | b4);
+		}
+		if !self.decision(39) {
+			let b4 = u8::from(self.decision(39));
+			let b5 = u8::from(self.decision(39));
+			return 7 + (b4 << 1 | b5);
+		}
+		11 + u8::from(self.decision(39))
+	}
+
+	/// `ref_idx_lX` (U binarization) with first-bin increment `inc`, which must stay below
+	/// `active`.
+    pub fn ref_idx(&mut self, inc: usize, active: u8) -> Result<u8, Error> {
+        if inc > 3 { return Err(Error::Range); }
+		let max = u32::from(active.max(1));
+		// One more one than the list allows marks the value out of range.
+		let v = self.unary(54 + inc, 0, max);
+		if v >= max {
+			return Err(Error::Range);
+		}
+		Ok(v as u8)
+	}
+
+	/// One `mvd_lX` component (UEG3, signed, uCoff 9), `offset` 40 for horizontal and 47 for
+	/// vertical, with first-bin increment `inc`.
+    pub fn mvd(&mut self, offset: usize, inc: usize) -> Result<i32, Error> {
+        if offset > 306 || inc >= 7 { return Err(Error::Range); }
+        let Some(arith) = self.arith.as_mut() else { return Err(Error::Range); };
+        if !arith.decision(&mut self.ctx[offset + inc]) { return Ok(0); }
+        let mut abs: u32 = 1;
+        while abs < 9 && arith.decision(&mut self.ctx[offset + ((abs + 2).min(6) as usize)]) {
+            abs += 1;
+        }
+        if abs == 9 {
+            let extra = arith.exp_golomb(3).ok_or(Error::Range)?;
+			if extra > 32768 - abs { return Err(Error::Range); }
+            abs += extra;
+        }
+		if abs > 32768 { return Err(Error::Range); }
+        let magnitude = abs as i32;
+        let v = if arith.bypass() { -magnitude } else { magnitude };
+		mvd_range(v)
+	}
+
+	/// `mb_qp_delta` with first-bin increment `inc`: the U binarization of Table 9-3's mapping,
+	/// within -26..=25 (7.4.5).
+    pub fn qp_delta(&mut self, inc: usize) -> Result<i32, Error> {
+        if inc > 3 { return Err(Error::Range); }
+		let mapped = self.unary(60 + inc, 2, 53);
+		// 51 maps to +26 and 52 to -26.
+		if mapped > 52 || mapped == 51 {
+			return Err(Error::Range);
+		}
+		{
+			let k = mapped as i32;
+			Ok(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
+		}
+	}
+
+	/// The Intra 4x4 or 8x8 prediction mode syntax, returning -1 for the predicted mode.
+	pub fn intra_nxn_mode(&mut self) -> i8 {
+		if self.decision(68) {
+			return -1;
+		}
+		let mut rem = 0;
+		for bit in 0..3 {
+			rem |= i8::from(self.decision(69)) << bit;
+		}
+		rem
+	}
+
+	/// `intra_chroma_pred_mode` (TU, cMax 3) with first-bin increment `inc`.
+    pub fn chroma_mode(&mut self, inc: usize) -> u8 {
+        if inc > 3 { return 0; }
+        let value = self.unary(64 + inc, 1, 3);
+        if value > 3 { return 0; }
+        value as u8
+	}
+
+	/// The luma half of `coded_block_pattern`: bin `b8`'s increment comes from `inc`, given the
+	/// bins decoded so far.
+    pub fn cbp_luma(&mut self, inc: [usize; 4]) -> u8 {
+        if inc[0] > 239 || inc[1] > 239 || inc[2] > 239 || inc[3] > 239 { return 0; }
+		let mut cbp = 0u8;
+		for b8 in 0..4 {
+            let a = if b8 % 2 == 1 { (cbp >> (b8 - 1)) & 1 == 0 } else { inc[b8] & 1 != 0 };
+            let b = if b8 >= 2 { (cbp >> (b8 - 2)) & 1 == 0 } else { inc[b8] & 2 != 0 };
+			cbp |= u8::from(self.decision(73 + usize::from(a) + 2 * usize::from(b))) << b8;
+		}
+		cbp
+	}
+
+	/// The chroma half of `coded_block_pattern` (TU, cMax 2), with each bin's increment from the
+	/// neighbours, `inc[bin]`.
+    pub fn cbp_chroma(&mut self, inc: [usize; 2]) -> u8 {
+        if inc[0] > 231 || inc[1] > 227 { return 0; }
+		if !self.decision(77 + inc[0]) {
+			return 0;
+		}
+		1 + u8::from(self.decision(77 + 4 + inc[1]))
+	}
+
+	/// `mb_skip_flag` with increment `inc`, `offset` 11 in P slices and 24 in B slices.
+    pub fn skip(&mut self, offset: usize, inc: usize) -> bool {
+        if offset >= CONTEXTS || inc >= CONTEXTS - offset { return false; }
+		self.decision(offset + inc)
+	}
+
+	/// `transform_size_8x8_flag`, with increment `inc` from the two neighbours.
+    pub fn transform_8x8(&mut self, inc: usize) -> bool {
+        if inc >= CONTEXTS - TRANSFORM_8X8 { return false; }
+		self.decision(TRANSFORM_8X8 + inc)
+	}
+
+	/// `coded_block_flag` of a block of `cat`, with increment `inc` (9.3.3.1.1.9).
+	#[inline]
+    pub fn coded(&mut self, cat: Cat, inc: usize) -> bool {
+        let offset = 85 + 4 * cat as usize;
+        if inc >= CONTEXTS - offset { return false; }
+		self.decision(offset + inc)
+	}
+
+	/// The rest of `residual_block_cabac()` (7.3.5.3.3) of `cat`, for a block whose
+	/// [`coded_block_flag`](Self::coded) is 1, writing the coefficients in scan order to the start of
+	/// `coeff`, which the caller zeroed, and returning how many are non-zero.
+    pub fn residual(&mut self, cat: Cat, coeff: &mut [i32]) -> Result<u8, Error> {
+        if coeff.len() < 16 { return Err(Error::Range); }
+        let c = match cat { Cat::LumaDc => 0, Cat::LumaAc => 1, Cat::Luma => 2, Cat::ChromaDc => 3, Cat::ChromaAc => 4 };
+        let (sig, last) = (105 + MAP_OFFSET[c], 166 + MAP_OFFSET[c]);
+        let end = match cat { Cat::LumaDc | Cat::Luma => 15, Cat::LumaAc | Cat::ChromaAc => 14, Cat::ChromaDc => 3 };
+        if sig > CONTEXTS || end > CONTEXTS - sig || last > CONTEXTS || end > CONTEXTS - last {
+            return Err(Error::Range);
+        }
+        let mut found = Positions::<16>::new();
+        let mut i = 0usize;
+        let mut ended = false;
+        while i < end {
+            if self.decision(sig + i) {
+                found.push(i as u8);
+                if self.decision(last + i) { ended = true; break; }
+            }
+            i += 1;
+        }
+        if !ended { found.push(end as u8); }
+        self.levels(&found, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff)
+    }
+
+	/// Luma 8x8 residual, whose `coded_block_flag` is inferred to be 1 in 4:2:0 (7.3.5.3.3), into
+	/// `coeff` in raster order, which the caller zeroed.
+    pub fn residual8x8(&mut self, coeff: &mut [i32]) -> Result<(), Error> {
+        if coeff.len() < 64 { return Err(Error::Range); }
+        let mut found = Positions::<64>::new();
+        let mut i = 0usize;
+        let mut ended = false;
+        while i < 63 {
+            let sig = SIGNIFICANT_8X8[i] as usize;
+            let last = LAST_8X8[i] as usize;
+            if self.decision(TRANSFORM_8X8 + 3 + (sig & 15)) {
+                found.push(ZIGZAG_8X8[i]);
+                if self.decision(TRANSFORM_8X8 + 3 + 15 + (last & 15)) { ended = true; break; }
+            }
+            i += 1;
+        }
+        if !ended { found.push(63); }
+        self.levels(&found, TRANSFORM_8X8 + 27, false, coeff)?;
+        Ok(())
+    }
+
+	/// Reads the levels at the significant positions in reverse scan order (9.3.3.1.3), returning
+	/// how many.
+	#[inline(always)]
+    fn levels<const N: usize>(
+        &mut self, found: &Positions<N>, base: usize, chroma_dc: bool, coeff: &mut [i32],
+    ) -> Result<u8, Error> {
+        if N == 0 || N > 64 || found.count > N || coeff.len() < N || base > 303 { return Err(Error::Range); }
+        let Some(arith) = self.arith.as_mut() else { return Err(Error::Range); };
+        let mut first: usize = 1;
+        let mut rest: usize = 5;
+        let limit: usize = if chroma_dc { 8 } else { 9 };
+        let mut i = found.count;
+        while i > 0 {
+            i -= 1;
+            let at = found.at[i] as usize;
+            let mut abs: u32 = 1;
+            if arith.decision(&mut self.ctx[base + first]) {
+                abs = 2;
+                while abs < 15 && arith.decision(&mut self.ctx[base + rest]) { abs += 1; }
+                if abs == 15 {
+                    let extra = arith.exp_golomb(0).ok_or(Error::Range)?;
+                    if extra > 32767 { return Err(Error::Range); }
+                    abs += extra;
+                }
+                first = 0;
+                rest = (rest + 1).min(limit);
+            } else if first != 0 {
+                first = (first + 1).min(4);
+            }
+            let magnitude = abs as i32;
+            let level = if arith.bypass() { -magnitude } else { magnitude };
+			if level < -32768 || level >= 32768 { return Err(Error::Range); }
+            coeff[at % N] = level;
+        }
+        if found.count > 255 { return Err(Error::Range); }
+        Ok(found.count as u8)
+    }
+
+}
+
+/// Where to write the significant coefficients of a block of `N`, a power of two, in scan order.
+#[derive(Drop)]
+struct Positions<const N: usize> {
+	at: [u8; N],
+	count: usize,
+}
+
+impl<const N: usize> Positions<N> {
+	fn new() -> Self {
+		Self { at: [0; N], count: 0 }
+	}
+
+	#[inline(always)]
+    fn push(&mut self, position: u8) {
+        if N == 0 || self.count >= N { return; }
+        self.at[self.count] = position;
+        self.count += 1;
+    }
+}

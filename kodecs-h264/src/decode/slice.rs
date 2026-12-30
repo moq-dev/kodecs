@@ -634,7 +634,7 @@ impl Slice<'_> {
 		self.mvd_ctx = [[[0; 2]; 16]; 2];
 		self.ref_ctx = [0; 2];
 		self.last_qp_delta = 0;
-		const SKIP: Mb = Mb::new();
+		static SKIP: std::sync::LazyLock<Mb> = std::sync::LazyLock::new(Mb::new);
 		self.store(around.addr, &SKIP, 0, &motion);
 		Ok(())
 	}

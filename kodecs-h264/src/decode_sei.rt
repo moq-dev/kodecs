@@ -1,0 +1,36 @@
+//! Recovery-point SEI messages (D.1.8, D.2.8).
+use crate::reader::Reader;
+
+/// Each 0xff contributes 255, followed by a mandatory final byte (7.3.2.3.1).
+fn number(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    let mut value = 0usize;
+    for i in *at..bytes.len() {
+        let byte = bytes[i];
+        value = value.checked_add(byte as usize)?;
+        if byte != 255 {
+            *at = i + 1;
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// A damaged optional message gives no recovery point. Each message needs at
+/// least its two one-byte fields and the last 0x80 alone is trailing bits.
+pub fn recovers(rbsp: &[u8]) -> bool {
+    let mut at = 0usize;
+    for _ in 0..rbsp.len() / 2 {
+        if rbsp.len().saturating_sub(at) <= 1 { break; }
+        let Some(kind) = number(rbsp, &mut at) else { return false };
+        let Some(size) = number(rbsp, &mut at) else { return false };
+        let Some(end) = at.checked_add(size) else { return false };
+        let Some(payload) = rbsp.get(at..end) else { return false };
+        if kind == 6 {
+            if let Ok(mut reader) = Reader::new(payload) {
+                if reader.code() == Ok(0) { return true; }
+            }
+        }
+        at = end;
+    }
+    false
+}

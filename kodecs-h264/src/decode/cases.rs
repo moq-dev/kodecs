@@ -12,6 +12,7 @@ pub fn replay_mir_case(name: &str, script: &[u8]) -> Option<u64> {
 		"cavlc_cases" => crate::api::cavlc_cases(script),
 		"write_cases" => crate::api::write_cases(script),
 		"transform_cases" => crate::api::transform_cases(script),
+		"decode_cases" => crate::api::decode_cases(script),
 		_ => return None,
 	})
 }

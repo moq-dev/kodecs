@@ -6,5 +6,6 @@ pub mod api;
 #[path = "../src/syntax/mod.rs"]
 pub mod syntax;
 
+#[cfg(not(verus_keep_ghost))]
 #[path = "../src/decode/mod.rs"]
 pub mod decode;

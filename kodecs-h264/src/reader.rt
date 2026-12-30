@@ -29,7 +29,9 @@ impl<'a> Reader<'a> {
     pub fn peek16(&self) -> u32 { self.inner.peek16() }
 
     /// Reads up to 32 bits.
-    pub fn bits(&mut self, count: u32) -> Result<u32, Error> {
+    pub fn bits(&mut self, count: u32) -> Result<u32, Error>
+        ensures { (value : _) → result ≡ Ok value → value < 2 ^ count }
+    {
         if count > 32 { return Err(Error::Range) }
         Ok(self.inner.bits(count)?)
     }
@@ -38,7 +40,11 @@ impl<'a> Reader<'a> {
     pub fn code(&mut self) -> Result<u32, Error> { Ok(self.inner.code()?) }
 
     /// Reads an unsigned Exp-Golomb code no greater than `max`.
-    pub fn upto(&mut self, max: u32) -> Result<u32, Error> { Ok(self.inner.upto(max)?) }
+    pub fn upto(&mut self, max: u32) -> Result<u32, Error>
+        ensures { (value : _) → result ≡ Ok value → value ≤ max }
+    {
+        Ok(self.inner.upto(max)?)
+    }
 
     /// The number of bits consumed.
     pub fn position(&self) -> u32 { self.inner.position() }

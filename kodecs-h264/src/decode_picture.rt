@@ -1,0 +1,135 @@
+//! Picture geometry and reference padding (7.4.2.1.1, A.3.1 and 8-228/229).
+use crate::error::Error;
+
+// Floor(Sqrt(MaxFS * 8)) and MaxFS of levels 6..6.2.
+const MAX_MBS: usize = 1055;
+const MAX_FS: usize = 139264;
+const PAD: usize = 32;
+
+pub fn mb_count(width: usize, height: usize) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (1 ≤ width) × (width ≤ 1055) × (1 ≤ height) × (height ≤ 1055) × (n ≡ width * height) × (n ≤ 139264) }
+{
+    if width == 0 || height == 0 || width > MAX_MBS || height > MAX_MBS { return None; }
+    let count = width * height;
+    if count > MAX_FS { return None; }
+    Some(count)
+}
+
+/// A format is checked once, before allocating any frame-sized buffers.
+#[derive(Clone, Copy, Drop)]
+pub struct Format {
+    width: usize,
+    height: usize,
+    left: usize,
+    right: usize,
+    top: usize,
+    bottom: usize,
+    ghost bounded: { (1 ≤ width) × (width ≤ 1055) × (1 ≤ height) × (height ≤ 1055) × (width * height ≤ 139264) },
+    ghost visible: { (left + right < 16 * width) × (top + bottom < 16 * height) },
+}
+
+impl Format {
+    pub fn checked(width: usize, height: usize, crop: [usize; 4]) -> Result<Format, Error> {
+        mb_count(width, height).ok_or(Error::Level)?;
+        let [left, right, top, bottom] = crop;
+        if left >= 16 * width || right >= 16 * width - left
+            || top >= 16 * height || bottom >= 16 * height - top { return Err(Error::Level); }
+        Ok(Format { width, height, left, right, top, bottom })
+    }
+
+    pub fn width_mbs(&self) -> usize { self.width }
+    pub fn height_mbs(&self) -> usize { self.height }
+
+    pub fn width(&self) -> usize
+        ensures { result ≡ 16 * self.now.width - self.now.left - self.now.right }
+    { self.width * 16 - self.left - self.right }
+
+    pub fn height(&self) -> usize
+        ensures { result ≡ 16 * self.now.height - self.now.top - self.now.bottom }
+    { self.height * 16 - self.top - self.bottom }
+
+    pub fn coded(&self, chroma: bool) -> (usize, usize) {
+        let size = if chroma { 8 } else { 16 };
+        (self.width * size, self.height * size)
+    }
+
+    /// The view starts at the first visible sample and ends just after the last.
+    pub fn window(&self, chroma: bool) -> (usize, usize, usize, usize) {
+        let shift = chroma as u32;
+        let stride = (16 * self.width >> shift) + 2 * PAD;
+        let width = self.width() >> shift;
+        let height = self.height() >> shift;
+        let start = ((self.top >> shift) + PAD) * stride + (self.left >> shift) + PAD;
+        let end = start + height.saturating_sub(1) * stride + width;
+        (start, end, width, height)
+    }
+}
+
+#[derive(Debug, Clone, Drop)]
+pub struct Plane {
+    pub data: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
+impl Plane {
+    pub fn allocate(width: usize, height: usize) -> Option<Plane>
+        ensures { (p : _) → result ≡ Some p → (p.width ≡ width) × (p.height ≡ height) × (p.stride ≡ width + 64) × (length p.data ≡ p.stride * (height + 64)) }
+    {
+        if width == 0 || height == 0 || width > 16 * MAX_MBS || height > 16 * MAX_MBS { return None; }
+        let stride = width + 2 * PAD;
+        let mut data = Vec::new();
+        data.resize_with_copies(stride * (height + 2 * PAD), 0);
+        Some(Plane { data, width, height, stride })
+    }
+}
+
+/// Replicate the first and last sample of each row sideways, then copy
+/// the entire padded top and bottom rows.
+pub fn extend_plane(data: &mut [u8], width: usize, height: usize, stride: usize) -> bool {
+    if width == 0 || height == 0 || width > 16 * MAX_MBS || height > 16 * MAX_MBS ||
+        stride != width + 2 * PAD || data.len() != stride * (height + 2 * PAD) { return false; }
+    for y in PAD..PAD + height {
+        let at = y * stride;
+        let left = data[at + PAD];
+        let right = data[at + PAD + width - 1];
+        data[at..at + PAD].fill(left);
+        data[at + PAD + width..at + stride].fill(right);
+    }
+    let first = PAD * stride;
+    let last = (PAD + height - 1) * stride;
+    for y in 0..PAD {
+        data.copy_within(first..first + stride, y * stride);
+        data.copy_within(last..last + stride, (PAD + height + y) * stride);
+    }
+    true
+}
+
+/// Per-macroblock motion for deblocking and co-located prediction (8.4.1.2.1).
+#[derive(Debug, Clone, Drop)]
+pub struct Motion {
+    pub intra: Vec<bool>,
+    pub mv: Vec<[[[i16; 2]; 16]; 2]>,
+    pub ref_idx: Vec<[[i8; 4]; 2]>,
+    pub refs: Vec<[[u64; 4]; 2]>,
+}
+
+impl Motion {
+    pub fn new() -> Motion {
+        Motion { intra: Vec::new(), mv: Vec::new(), ref_idx: Vec::new(), refs: Vec::new() }
+    }
+
+    pub fn reset_motion(&mut self, n: usize) -> bool {
+        if n > MAX_FS { return false; }
+        self.intra.clear();
+        self.intra.resize_with_copies(n, false);
+        self.mv.clear();
+        self.mv.resize_with_copies(n, [[[0; 2]; 16]; 2]);
+        self.ref_idx.clear();
+        self.ref_idx.resize_with_copies(n, [[-1; 4]; 2]);
+        self.refs.clear();
+        self.refs.resize_with_copies(n, [[0; 4]; 2]);
+        true
+    }
+}

@@ -1,0 +1,134 @@
+//! What decoding one macroblock leaves for its neighbours and the deblocking filter, kept for the
+//! whole picture: an array for each field the filter reads, and one [`MbNeighbour`] a macroblock for the
+//! parser. The motion that later pictures also read lives in the picture's
+//! `Motion`.
+
+/// Per-macroblock state of the picture being decoded, indexed by macroblock address.
+#[derive(Debug, Drop)]
+pub struct Mbs {
+    /// `PicWidthInMbs`.
+    pub width: usize,
+    /// The index into the picture's [`SliceParams`] of each macroblock's slice.
+    pub slice: Vec<u32>,
+    /// `transform_size_8x8_flag`, for CABAC neighbours and the deblocking filter.
+    pub transform_8x8: Vec<bool>,
+    /// `QPY`, 0 for `I_PCM` (8.7.2.2).
+    pub qp: Vec<i8>,
+    /// The luma 4x4 blocks, by raster bit, holding coefficients, for the deblocking filter.
+    pub coded: Vec<u16>,
+    /// Inter prediction with a single motion across the macroblock, for deblocking.
+    pub uniform: Vec<bool>,
+    /// Intra mode at each 4x4 position in raster order, including when shared by an 8x8 block.
+    pub modes: Vec<[u8; 16]>,
+    /// What parsing the macroblocks right of and below each one reads of it.
+    pub neighbours: Vec<MbNeighbour>,
+}
+
+/// What parsing a macroblock reads of the ones left of and above it. Unlike [`Mbs`]'s arrays it is one
+/// struct, as the parser writes and reads all of it a macroblock at a time.
+#[derive(Debug, Clone, Copy, Drop)]
+pub struct MbNeighbour {
+    /// Whether it is `I_NxN`, whose modes its neighbours predict from.
+    pub i_nxn: bool,
+    /// Whether it is `P_Skip` or `B_Skip`.
+    pub skip: bool,
+    /// Whether it is `B_Direct_16x16`.
+    pub direct: bool,
+    /// `coded_block_pattern`, with `I_PCM` counted as every block coded and a skipped
+    /// macroblock as none, as CABAC's contexts read them.
+    pub cbp: u8,
+    /// `intra_chroma_pred_mode`, 0 for inter and `I_PCM` macroblocks.
+    pub chroma_mode: u8,
+    /// The `coded_block_flag`s of the luma DC, Cb DC, and Cr DC blocks in bits 0 to 2, all set
+    /// for `I_PCM`.
+    pub dc_coded: u8,
+    /// The 4x4 blocks of Cb, then Cr, by bit, holding AC coefficients, for CABAC.
+    pub chroma: u8,
+    /// Each list's 8x8 blocks, by bit, whose `ref_idx_lX` syntax element is above 0.
+    pub ref_ctx: [u8; 2],
+    /// Coefficient counts of luma blocks in raster order, then Cb, then Cr. CABAC reads each
+    /// as a flag and stores 1 across the four positions of a coded 8x8 luma block.
+    /// `I_PCM` counts as 16 throughout.
+    pub total: [u8; 24],
+    /// `Abs(mvd_lX)` of each 4x4 block, by list and component, saturated: 0 where the block
+    /// predicts without that list's syntax.
+    pub mvd: [[[u8; 2]; 16]; 2],
+}
+
+/// What the deblocking filter takes from each slice's header and PPS.
+#[derive(Debug, Clone, Copy, Drop)]
+pub struct SliceParams {
+    /// `disable_deblocking_filter_idc`.
+    pub disable: u8,
+    /// `FilterOffsetA`.
+    pub alpha_offset: i32,
+    /// `FilterOffsetB`.
+    pub beta_offset: i32,
+    /// `chroma_qp_index_offset` and `second_chroma_qp_index_offset`.
+    pub chroma_qp_offset: [i32; 2],
+}
+
+impl SliceParams {
+    pub fn new(disable: u8, alpha_offset: i32, beta_offset: i32, chroma_qp_offset: [i32; 2]) -> SliceParams {
+        SliceParams { disable, alpha_offset, beta_offset, chroma_qp_offset }
+    }
+}
+
+impl MbNeighbour {
+    fn empty() -> MbNeighbour {
+        MbNeighbour {
+            i_nxn: false, skip: false, direct: false, cbp: 0, chroma_mode: 0, dc_coded: 0,
+            chroma: 0, ref_ctx: [0; 2], total: [0; 24], mvd: [[[0; 2]; 16]; 2],
+        }
+    }
+}
+
+impl Mbs {
+    pub fn new() -> Mbs {
+        Mbs {
+            width: 0, slice: Vec::new(), transform_8x8: Vec::new(), qp: Vec::new(),
+            coded: Vec::new(), uniform: Vec::new(), modes: Vec::new(), neighbours: Vec::new(),
+        }
+    }
+
+    /// Reuse all allocations but reset even elements shared with the previous picture.
+    pub fn reset_picture(&mut self, width: usize, height: usize) -> bool {
+        let Some(n) = crate::decode_picture::mb_count(width, height) else { return false };
+        self.width = width;
+        self.slice.clear();
+        self.slice.resize_with_copies(n, 0);
+        self.transform_8x8.clear();
+        self.transform_8x8.resize_with_copies(n, false);
+        self.qp.clear();
+        self.qp.resize_with_copies(n, 0);
+        self.coded.clear();
+        self.coded.resize_with_copies(n, 0);
+        self.uniform.clear();
+        self.uniform.resize_with_copies(n, false);
+        self.modes.clear();
+        self.modes.resize_with_copies(n, [2; 16]);
+        self.neighbours.clear();
+        self.neighbours.resize_with_copies(n, MbNeighbour::empty());
+        true
+    }
+}
+
+/// Last column of the left macroblock and last row of the top macroblock,
+/// luma followed by both 4:2:0 chroma components. -1 means unavailable.
+pub fn neighbour_totals(left: Option<MbNeighbour>, top: Option<MbNeighbour>) -> ([i8; 8], [i8; 8]) {
+    let a = match left {
+        Some(n) => [
+            n.total[3].cast_signed(), n.total[7].cast_signed(), n.total[11].cast_signed(), n.total[15].cast_signed(),
+            n.total[17].cast_signed(), n.total[19].cast_signed(), n.total[21].cast_signed(), n.total[23].cast_signed(),
+        ],
+        None => [-1; 8],
+    };
+    let b = match top {
+        Some(n) => [
+            n.total[12].cast_signed(), n.total[13].cast_signed(), n.total[14].cast_signed(), n.total[15].cast_signed(),
+            n.total[18].cast_signed(), n.total[19].cast_signed(), n.total[22].cast_signed(), n.total[23].cast_signed(),
+        ],
+        None => [-1; 8],
+    };
+    (a, b)
+}

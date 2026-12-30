@@ -366,3 +366,42 @@ encode_cavlc-residual_block = record {
   levels = λ now. now.index ≤ now.n;
   runs = λ now. (now.end - now.n ≤ now.last) × (now.last < now.end);
 }
+
+abbrev pub decode_unescape-impl-Unescaper-push {𝓁} : given.decode_unescape-impl-Unescaper-push-given {𝓁, _}
+decode_unescape-impl-Unescaper-push = record {
+  loop-at = λ now. now.at ≤ length now.bytes.now;
+  loop-at-measure = λ now. length now.bytes - now.at;
+}
+
+-- CABAC decoder loops and bounded context derivations.
+abbrev pub decode_cabac-impl-CabacEngine-a-unary {𝓁} : given.decode_cabac-impl-CabacEngine-a-unary-given {𝓁, _}
+decode_cabac-impl-CabacEngine-a-unary = record {
+  loop-n = λ now. (1 ≤ now.n) × (now.n ≤ now.max);
+  loop-n-measure = λ now. now.max - now.n;
+}
+
+abbrev pub decode_cabac-impl-CabacEngine-a-mvd {𝓁} : given.decode_cabac-impl-CabacEngine-a-mvd-given {𝓁, _}
+decode_cabac-impl-CabacEngine-a-mvd = record {
+  loop-abs = λ now. now.abs ≤ 9;
+  loop-abs-measure = λ now. 9 - now.abs;
+}
+
+abbrev pub decode_cabac-impl-CabacEngine-a-residual {𝓁} : given.decode_cabac-impl-CabacEngine-a-residual-given {𝓁, _}
+decode_cabac-impl-CabacEngine-a-residual = record {
+  loop-i = λ now. now.i ≤ now.end;
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub decode_cabac-impl-CabacEngine-a-residual8x8 {𝓁} : given.decode_cabac-impl-CabacEngine-a-residual8x8-given {𝓁, _}
+decode_cabac-impl-CabacEngine-a-residual8x8 = record {
+  loop-i = λ now. now.i ≤ 63;
+  loop-i-measure = λ now. 63 - now.i;
+}
+
+abbrev pub decode_cabac-impl-CabacEngine-a-levels {𝓁} : (g : _) → given.decode_cabac-impl-CabacEngine-a-levels-given {𝓁, _} g
+decode_cabac-impl-CabacEngine-a-levels g = record {
+  loop-i = λ now. (now.i ≤ now.found.now.count) × (now.base + now.first < 313) × (now.base + now.rest < 313);
+  loop-i-measure = λ now. now.i;
+  loop-abs = λ now. (now.abs ≤ 15) × (now.base + now.first < 313) × (now.base + now.rest < 313);
+  loop-abs-measure = λ now. 15 - now.abs;
+}

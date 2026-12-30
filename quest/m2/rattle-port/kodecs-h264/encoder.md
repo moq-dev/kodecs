@@ -39,7 +39,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
   `encode_slice.rt` (Wave 2),
   `intra.rt`, `deblock.rt` and `deblock_strength.rt`
   (Wave 1), and
-  [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
+  decoder entropy and macroblock (completed)
   (Wave 2) already provide the proven emitter and decoder-shared cores, this
   Wave 3 quest runs in parallel with
   [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md).
@@ -103,10 +103,6 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 ## Hosts
 
 - linux - run encoder, compression, conformance, and Rattle proof checks here.
-
-## Required
-
-- [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 
 ## Related
 

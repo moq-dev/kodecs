@@ -5,22 +5,27 @@
 
 /// `coeff_token` (Table 9-5): `[nC class][4 * TotalCoeff + TrailingOnes]` as (code, length),
 /// length 0 where no code exists. The classes are 0..2, 2..4, 4..8, 8 and up, and -1 (chroma DC).
+#[cfg(any(test, feature = "encode"))]
 pub const COEFF_TOKEN: [[(u8, u8); 68]; 5] = coeff_token(COEFF_TOKEN_ROWS);
 
 /// `total_zeros` of 4x4 blocks (Tables 9-7 and 9-8): `[TotalCoeff][total_zeros]` as (code,
 /// length), for TotalCoeff 1 to 15.
+#[cfg(any(test, feature = "encode"))]
 pub const TOTAL_ZEROS: [[(u8, u8); 16]; 16] = transpose(TOTAL_ZEROS_ROWS);
 
 /// `total_zeros` of 4:2:0 chroma DC blocks (Table 9-9a): `[TotalCoeff][total_zeros]`, for
 /// TotalCoeff 1 to 3.
+#[cfg(any(test, feature = "encode"))]
 pub const TOTAL_ZEROS_DC: [[(u8, u8); 4]; 4] = transpose(TOTAL_ZEROS_DC_ROWS);
 
 /// `run_before` (Table 9-10): `[Min(zerosLeft, 7)][run_before]`, for zerosLeft 1 and up.
+#[cfg(any(test, feature = "encode"))]
 pub const RUN_BEFORE: [[(u8, u8); 15]; 8] = transpose(RUN_BEFORE_ROWS);
 
 /// Table 9-5 row by row: TrailingOnes, TotalCoeff, then the code for each nC class in the
 /// spec's column order (0..2, 2..4, 4..8, 8 and up, -1), `-` where none exists.
 #[rustfmt::skip]
+#[cfg(any(test, feature = "encode"))]
 const COEFF_TOKEN_ROWS: [(usize, usize, [&str; 5]); 62] = [
 	(0, 0, ["1", "11", "1111", "0000 11", "01"]),
 	(0, 1, ["0001 01", "0010 11", "0011 11", "0000 00", "0001 11"]),
@@ -89,6 +94,7 @@ const COEFF_TOKEN_ROWS: [(usize, usize, [&str; 5]); 62] = [
 /// Tables 9-7 and 9-8 side by side: a row per `total_zeros`, a column per TotalCoeff from 1 to
 /// 15, `-` where the spec leaves the cell blank.
 #[rustfmt::skip]
+#[cfg(any(test, feature = "encode"))]
 const TOTAL_ZEROS_ROWS: [[&str; 15]; 16] = [
 	["1", "111", "0101", "0001 1", "0101", "0000 01", "0000 01", "0000 01", "0000 01", "0000 1", "0000", "0000", "000", "00", "0"],
 	["011", "110", "111", "111", "0100", "0000 1", "0000 1", "0001", "0000 00", "0000 0", "0001", "0001", "001", "01", "1"],
@@ -110,6 +116,7 @@ const TOTAL_ZEROS_ROWS: [[&str; 15]; 16] = [
 
 /// Table 9-9a: a row per `total_zeros`, a column per TotalCoeff from 1 to 3.
 #[rustfmt::skip]
+#[cfg(any(test, feature = "encode"))]
 const TOTAL_ZEROS_DC_ROWS: [[&str; 3]; 4] = [
 	["1", "1", "1"],
 	["01", "01", "0"],
@@ -119,6 +126,7 @@ const TOTAL_ZEROS_DC_ROWS: [[&str; 3]; 4] = [
 
 /// Table 9-10: a row per `run_before`, a column per zerosLeft from 1 to 6, then above 6.
 #[rustfmt::skip]
+#[cfg(any(test, feature = "encode"))]
 const RUN_BEFORE_ROWS: [[&str; 7]; 15] = [
 	["1", "1", "11", "11", "11", "11", "111"],
 	["0", "01", "10", "10", "10", "000", "110"],
@@ -138,6 +146,7 @@ const RUN_BEFORE_ROWS: [[&str; 7]; 15] = [
 ];
 
 /// A code as the spec writes it, such as `0001 01`, as (code, length); `-` is no code, (0, 0).
+#[cfg(any(test, feature = "encode"))]
 const fn vlc(code: &str) -> (u8, u8) {
 	let bytes = code.as_bytes();
 	if bytes.len() == 1 && bytes[0] == b'-' {
@@ -164,6 +173,7 @@ const fn vlc(code: &str) -> (u8, u8) {
 }
 
 /// Table 9-5's rows placed by TotalCoeff and TrailingOnes, each cell set once.
+#[cfg(any(test, feature = "encode"))]
 const fn coeff_token(rows: [(usize, usize, [&str; 5]); 62]) -> [[(u8, u8); 68]; 5] {
 	let mut table = [[(0, 0); 68]; 5];
 	let mut row = 0;
@@ -183,6 +193,7 @@ const fn coeff_token(rows: [(usize, usize, [&str; 5]); 62]) -> [[(u8, u8); 68]; 
 
 /// A spec table's rows (one per value) as `[column + 1][value]`, row 0 empty, since every
 /// table here starts its columns at 1.
+#[cfg(any(test, feature = "encode"))]
 const fn transpose<const ROWS: usize, const COLS: usize, const OUT: usize>(
 	rows: [[&str; COLS]; ROWS],
 ) -> [[(u8, u8); ROWS]; OUT] {
@@ -201,12 +212,14 @@ const fn transpose<const ROWS: usize, const COLS: usize, const OUT: usize>(
 }
 
 /// `coded_block_pattern` of Intra_4x4 macroblocks by `codeNum` (Table 9-4, ChromaArrayType 1).
+#[cfg(any(test, feature = "encode"))]
 pub const CBP_INTRA: [u8; 48] = [
 	47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1,
 	2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
 ];
 
 /// `coded_block_pattern` of Inter macroblocks by `codeNum` (Table 9-4, ChromaArrayType 1).
+#[cfg(any(test, feature = "encode"))]
 pub const CBP_INTER: [u8; 48] = [
 	0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45,
 	46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
@@ -326,6 +339,7 @@ pub const TC0: [[u8; 3]; 52] = [
 /// the spec gives one pair for all slice types repeats it, and a column the spec leaves empty,
 /// which no slice of that type reads, holds (0, 0).
 #[rustfmt::skip]
+#[cfg(any(test, feature = "encode"))]
 pub const CABAC_INIT: [[(i8, i8); 4]; 276] = [
 	[(20, -15), (0, 0), (0, 0), (0, 0)], // 0
 	[(2, 54), (0, 0), (0, 0), (0, 0)], // 1
@@ -607,6 +621,7 @@ pub const CABAC_INIT: [[(i8, i8); 4]; 276] = [
 
 /// CABAC initialization for progressive 8x8 transforms, ctxIdx 399 to 435 (Tables 9-16, 9-24).
 #[rustfmt::skip]
+#[cfg(test)]
 pub const CABAC_INIT_8X8: [[(i8, i8); 4]; 37] = [
 	[(31, 21), (12, 40), (25, 32), (21, 33)], // 399
 	[(31, 31), (11, 51), (21, 49), (19, 50)], // 400
@@ -648,12 +663,14 @@ pub const CABAC_INIT_8X8: [[(i8, i8); 4]; 37] = [
 ];
 
 /// Significant coefficient context increments by 8x8 scan position (Table 9-43).
+#[cfg(test)]
 pub const SIGNIFICANT_8X8: [usize; 63] = [
 	0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7, 7, 6, 11, 12, 13,
 	11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12,
 ];
 
 /// Last coefficient context increments by 8x8 scan position (Table 9-43).
+#[cfg(test)]
 pub const LAST_8X8: [usize; 63] = [
 	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
 	3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,

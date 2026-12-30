@@ -34,7 +34,6 @@ fn ignores_damage() {
 #[test]
 fn number_overflow_is_ignored() {
 	let mut bytes = vec![0xff; usize::MAX / 255 + 1];
-	bytes.push(0);
-	let mut rest = bytes.as_slice();
-	assert_eq!(super::number(&mut rest), None);
+	bytes.extend([0, 0, 6, 1, 0xc4, 0x80]);
+	assert!(!recovers(&bytes));
 }

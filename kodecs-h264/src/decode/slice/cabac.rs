@@ -81,20 +81,21 @@ impl Slice<'_> {
 		let i16x16 = matches!(mb.kind, Kind::I16x16(_));
 		if !i16x16 {
 			let mbs = &*self.mbs;
-			let luma = e.cbp_luma(|b8, bins| {
+			let inc = std::array::from_fn(|b8| {
 				// A neighbouring 8x8 block counts when it has no coefficients (9.3.3.1.1.4).
-				let a = if b8 % 2 == 1 {
-					(bins >> (b8 - 1)) & 1 == 0
-				} else {
+				let a = if b8 % 2 == 0 {
 					around.a.is_some_and(|n| (mbs.neighbours[n].cbp >> (b8 + 1)) & 1 == 0)
-				};
-				let b = if b8 >= 2 {
-					(bins >> (b8 - 2)) & 1 == 0
 				} else {
+					false
+				};
+				let b = if b8 < 2 {
 					around.b.is_some_and(|n| (mbs.neighbours[n].cbp >> (b8 + 2)) & 1 == 0)
+				} else {
+					false
 				};
 				usize::from(a) + 2 * usize::from(b)
 			});
+			let luma = e.cbp_luma(inc);
 			let chroma = |bin: usize| {
 				let cond = |n: Option<usize>| {
 					n.is_some_and(|n| {
@@ -289,7 +290,7 @@ impl Slice<'_> {
 				}
 				let levels = mb.luma.as_chunks_mut::<4>().0[blk].as_flattened_mut();
 				levels.fill(0);
-				e.residual8x8(levels.first_chunk_mut().expect("64 levels"))?;
+				e.residual8x8(&mut levels[..64])?;
 				// In 4:2:0 a coded 8x8 block has an inferred coded_block_flag of 1.
 				// Each adjoining 4x4 block reads that flag as its neighbour's context.
 				for i in 0..4 {

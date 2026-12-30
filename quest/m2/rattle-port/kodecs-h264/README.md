@@ -42,7 +42,7 @@ three parallel waves with disjoint Rust module ownership:
     `decode/transform*`, and `encode/kernels.rs` SATD, transform, and
     quantization kernels)
 - **Wave 2 (unblocked once `syntax-and-transforms.md` lands, parallel)**:
-  - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
+  - decoder entropy and macroblock
     (`decode/{cavlc,macroblock,cabac,picture,state,sei,unescape}.rs` — retires
     all remaining Verus proofs inside `kodecs-h264/src/`)
   - syntax writer and CAVLC
@@ -110,7 +110,6 @@ Shared rules for every child:
 
 ## Related
 
-- [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
 - [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)

@@ -45,6 +45,8 @@ pub mod TransformSteps
 pub mod TransformStrip
 pub mod TransformStrips
 pub mod TransformVectors
+pub mod Unescape
+pub mod DecodeCabac
 
 pub ruleset default_tactic = (auto)
 pub ruleset engine-default_tactic = (with_powers)

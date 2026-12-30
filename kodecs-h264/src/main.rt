@@ -36,6 +36,15 @@ pub mod vui;
 pub mod write;
 pub mod syntax_cases;
 pub mod write_cases;
+pub mod decode_tables;
+pub mod decode_cavlc;
+pub mod decode_cabac;
+pub mod decode_macroblock;
+pub mod decode_picture;
+pub mod decode_sei;
+pub mod decode_unescape;
+pub mod decode_state;
+pub mod decode_cases;
 
 // Transform and quantization kernels, including scalar differential twins.
 mod transform_blocks;

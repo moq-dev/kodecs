@@ -4,14 +4,14 @@
 
 Remove Verus and all shared Verus toolchain, Nix dev shell, CI gate, and Cargo
 plumbing from `kodecs` once
-[decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
+decoder entropy and macroblock
 retires the final four `verus!` blocks in `kodecs-h264/src/`, fulfilling
 `VISION.md`'s commitment to retire Verus in favor of a single native-Rattle
 verification stack and eliminating a second Nix dev shell and CI gate job.
 
 Non-goals: weakening or dropping any safety or bounds proof (every invariant
 previously checked by Verus must already be proven in native Rattle by
-[decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
+decoder entropy and macroblock
 before this quest starts); touching Miri, sanitizer, fuzz, or Rattle proof
 gates.
 
@@ -20,7 +20,7 @@ gates.
 Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 
 - ✅ Retire Verus completely from `kodecs` as soon as
-  [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
+  decoder entropy and macroblock
   removes the last four `verus!` blocks (`kodecs-h264/src/syntax/{bits,sps}.rs`
   and `kodecs-h264/src/decode/{mc,picture}.rs`) rather than keeping dead Verus
   plumbing, a second Nix dev shell, and an empty `just verify` gate task
@@ -65,7 +65,3 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 ## Hosts
 
 - linux - evaluate `flake.nix` and run `just ci --all` and `just rattle-package`.
-
-## Required
-
-- [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md) - retires the final four `verus!` blocks inside `kodecs-h264/src/`

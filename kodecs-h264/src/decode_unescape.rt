@@ -1,0 +1,37 @@
+//! Emulation prevention removal as a NAL unit arrives (7.4.1).
+use crate::error::Error;
+
+/// A run longer than two zeros can only be trailing_zero_8bits. Leave it
+/// pending until a nonzero byte proves the sequence invalid.
+#[derive(Debug, Drop)]
+pub struct Unescaper {
+    zeros: u8,
+    three: bool,
+}
+
+impl Unescaper {
+    pub fn new() -> Unescaper { Unescaper { zeros: 0, three: false } }
+
+    /// Append complete payload bytes, keeping the valid prefix on damage.
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            at += 1;
+            if byte == 0 {
+                self.three = false;
+                self.zeros = self.zeros.saturating_add(1);
+            } else {
+                if self.three && byte > 3 || self.zeros > 2 || self.zeros == 2 && byte < 3 {
+                    return Err(Error::Range);
+                }
+                self.three = self.zeros == 2 && byte == 3;
+                if self.zeros > 0 { out.push(0); }
+                if self.zeros == 2 { out.push(0); }
+                self.zeros = 0;
+                if !self.three { out.push(byte); }
+            }
+        }
+        Ok(())
+    }
+}

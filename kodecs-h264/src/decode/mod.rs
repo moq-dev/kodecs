@@ -1,16 +1,10 @@
 //! The decoder for progressive 8-bit 4:2:0 streams up to High profile.
 //!
-//! Verus checks bounds in the CAVLC residual and macroblock parsers, picture sizing, and plane padding.
-//! Reference picture management is [`crate::dpb`]'s, proven in Rattle. Rattle also proves termination,
-//! safety and functional contracts on the MIR for CABAC arithmetic, luma and chroma interpolation, and
-//! bi-predictive weighting. The `mir2rs` translation and its private unsafe runtime are tested, as are
-//! the safe Rust callers, bitstream binarizations, picture-edge clamping, single-list weighting and
-//! reconstruction. Conformance streams check the complete decoder.
-
-#[cfg(not(verus_keep_ghost))]
-macro_rules! proof {
-	($($proof:tt)*) => {};
-}
+//! Rattle proves bounds and termination for the decoder cores, including CABAC arithmetic, CAVLC
+//! residuals, macroblock parsing, picture sizing, plane layout, and motion compensation. The
+//! `mir2rs` translation and its private unsafe runtime are tested, as are the safe Rust callers,
+//! bitstream binarizations, picture-edge clamping, single-list weighting and reconstruction.
+//! Conformance streams check the complete decoder.
 
 pub(crate) mod cavlc;
 pub(crate) mod macroblock;
