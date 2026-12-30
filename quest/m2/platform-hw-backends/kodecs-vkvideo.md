@@ -17,7 +17,8 @@ once the `kodecs-vkvideo` foundation and GPU tests prove out); retiring
 ## Plan
 
 Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
-[#656](https://github.com/moq-dev/kodecs/issues/656)):
+[#656](https://github.com/moq-dev/kodecs/issues/656)) and refined 2026-12-30
+(maintainer, `/quest-plan` 24h audit):
 
 - ✅ Build `kodecs-vkvideo` starting with runtime-loaded H.264 and H.265
   encoding over the now-landed `kodecs-h264` and `kodecs-h265` proven Rattle
@@ -27,6 +28,12 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
   (rejected: leaving Vulkan Video encode trapped inside `moq-video` duplicating
   `StdVideoH264`/`StdVideoH265` parameter-set math; combining encode and
   stateless decode into one `[L]` PR).
+- ✅ Gate `kodecs-vkvideo` behind finishing the `kodecs-h264` native Rattle
+  port (including Verus retirement) and
+  [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) so agents
+  converge on finishing core codec infrastructure before opening a 4th new
+  hardware backend crate (rejected: keeping `kodecs-vkvideo` unblocked right
+  now; dropping `kodecs-vkvideo` completely).
 
 1. **Build the pure `StdVideo` mapping and DPB/rate-control core**:
    - Define typed, misuse-proof `Codec` (`H264`, `H265`), `Config`
@@ -66,6 +73,10 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
 ## Required
 
 - [h265-writer-and-mp4-poison-fixes](/quest/m1/h265-writer-and-mp4-poison-fixes.md) - fixes `kodecs-h265` header writer `coded` alignment and `level_idc` validation before `kodecs-vkvideo` builds on it
+- [decoder-core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - converge on finishing `kodecs-h264`'s Rattle port before opening another HW backend crate
+- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - converge on finishing `kodecs-h264`'s Rattle port before opening another HW backend crate
+- [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md) - finish retiring Verus before opening another HW backend crate
+- [unify-rattle-crate-layout](/quest/m2/unify-rattle-crate-layout.md) - land unified top-level `kodecs-h265/` layout before another crate depends on it
 
 ## Related
 

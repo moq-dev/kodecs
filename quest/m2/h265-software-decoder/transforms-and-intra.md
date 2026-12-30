@@ -33,12 +33,21 @@ deblocking and SAO filters
      TBs, consuming the derived luma/chroma intra modes from
      `kodecs_h265::decode` (`rattle/kodecs_h265/src/decode/`).
    - Verify SIMD vs scalar bit-exactness across every mode and block size.
-3. **End-to-end intra-only decode verification**:
+3. **End-to-end intra-only decode verification and scalar-kernel retirement**:
    - Wire transforms + intra prediction onto the coding tree units of
-     `decode/syntax.rt`, checking them against the scalar reconstruction in
-     `kodecs-h264-reference/src/h265_intra.rs`, so intra-only HEVC streams (with `deblocking_filter_disabled_flag = 1`,
+     `decode/syntax.rt` so intra-only HEVC streams (with
+     `deblocking_filter_disabled_flag = 1`,
      `sample_adaptive_offset_enabled_flag = 0`) decode bit-exact against FFmpeg
      across all block sizes, scaling lists, PCM, and transform-skip cases.
+   - Replace the handwritten scalar Rust intra-prediction, dequantization, and
+     inverse-transform functions in `kodecs-h264-reference/src/h265_intra.rs`
+     with calls into the new proven Rattle kernels, while keeping its AU
+     splitting / FFmpeg picture-pairing harness (`compare`, `Compared`, and
+     `tests/h265_intra.rs`) intact so P/B conformance streams (AMP, MERGE, WP)
+     still verify intra blocks against FFmpeg until
+     [loop-filters-and-conformance](/quest/m2/h265-software-decoder/loop-filters-and-conformance.md)
+     retires the harness behind full end-to-end I/P/B decoding (update
+     `kodecs-h264-reference/README.md` and `src/lib.rs` comments to match).
 4. **Verification**:
    - Follow the clean-room rule in `AGENTS.md`.
    - Run `just rattle-prove` on Linux, commit `mir/` records, check `wasm32`
@@ -48,6 +57,10 @@ deblocking and SAO filters
 ## Hosts
 
 - linux - run `just rattle-prove`, SIMD/scalar parity, FFmpeg differential checks, `just ci`, and `just rattle-package`.
+
+## Required
+
+- [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md) - deduplicates the CABAC engine into `rattle/rbsp`, tightens `kodecs-h265` `Allows.antt`, and fixes PPS-before-SPS before transforms and intra build on top
 
 ## Related
 

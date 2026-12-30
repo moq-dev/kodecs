@@ -4,10 +4,14 @@
 
 Update `kodecs`'s pinned `snek` toolchain from `snek-v0.2.0` to `snek-v0.3.0`
 in `snek.toml` and `nix/snek-v0.3.0.json` (which `flake.nix` and the Windows
-Nightly workflow already read dynamically), adopting per-function AVX2 +
-SSSE3/SSE4.1 lowering, uniform SIMD shifts, borrowed safe-boundary ergonomics,
-macOS ARM64 proving, `snek tv` (`mir2llvm-tv`) where applicable, and private
-SIMD test overrides (`kixel-ai/snek#675`), while deleting the `mir2rs`
+Nightly workflow already read dynamically), adopting the upstream `snek`
+manifest/packaging changes (kebab-case `snek.toml` keys `#891`, required
+`[rattle.hosts.*].manifest` `#881`, rpkg schema v2 `#887`, host-independent
+`mir/sources.sha256` `#861`, private SIMD test overrides `#819`, and
+fail-closed MIR freshness `#879` if shipped in `snek-v0.3.0`), per-function
+AVX2 + SSSE3/SSE4.1 lowering,
+uniform SIMD shifts, borrowed safe-boundary ergonomics, macOS ARM64 proving,
+and `snek tv` (`mir2llvm-tv`) where applicable, while deleting the `mir2rs`
 workarounds `snek-v0.3.0` makes obsolete.
 
 Non-goals: bumping `snek` before `snek-v0.3.0` is published with attested
@@ -123,7 +127,34 @@ rattle-gate-and-packaging).
      `kodecs-aec/src/test.rs:72-77`,
      `kodecs-rbsp-harness/src/test.rs:7,12`, `rattle/kodecs_yuv/src/test.rs:93-95`)
      functional under `cfg(test)`.
-4. **Verification**:
+4. **Adopt breaking `snek` manifest, MIR schema v2, and fail-closed freshness changes (`#861`, `#879`, `#881`, `#887`, `#891`)**:
+   - **Kebab-case `snek.toml` keys (`kixel-ai/snek#702`, `#891`)**: rename
+     `crates_dir` -> `crates-dir` and `mir_url` -> `mir-url` in root
+     `snek.toml`, and `avx2_roots` -> `avx2-roots` in every crate `snek.toml`
+     (live manifests fail closed on legacy underscore keys).
+   - **Required `manifest` key in `[rattle.hosts.*]` (`kixel-ai/snek#706`, `#881`)**:
+     add `manifest` beside `commit`, `compiler`, and `stdlib` for each host in
+     root `snek.toml` (copied from the released `snek` `snek.toml`), or drop
+     `[rattle]` to use `snek`'s built-in pins.
+   - **Fail-closed MIR freshness (`kixel-ai/snek#691`, `#879`, if shipped in `snek-v0.3.0`)**:
+     check what `.gitattributes` `-text` rules `snek prove --write` requires
+     across all Rattle crate directories (both `rattle/**` and top-level
+     `kodecs-*/` — not `rattle/**` alone, since 11+ of 14 Rattle crates live at
+     top level), update each crate's `build.rs` from
+     `snek/tests/consumer/build.rs` so it verifies
+     `src/generated/manifest.sha256` and `mir/sources.sha256`, add
+     `/mir/sources.sha256` to `include` in every published Rattle crate's
+     `Cargo.toml`, and set `SNEK_ALLOW_MATERIALIZED=1` in release/packaging
+     steps that build after `snek rs materialize`. Close `#879` in the PR only
+     if `snek-v0.3.0` actually ships `kixel-ai/snek#691`; otherwise leave `#879`
+     open for the next pin bump.
+   - **rpkg schema v2 & host-independent `mir/sources.sha256` (`kixel-ai/snek#705`, `#887`; `kixel-ai/snek#717`, `#861`)**:
+     regenerate and commit `mir/rpkg.sha256` and `mir/sources.sha256` across
+     all Rattle crates via `just rattle-prove` (and ensure `Release` uploads
+     the v2 `.rpkg.zst` objects).
+   - Note: `kixel-ai/snek#707` (`#893`, C FFI status/out-pointer ABI) does not
+     apply because `kodecs` has zero `snek ffi` callers.
+5. **Verification**:
    - Run `nix develop --command just ci`, `just rattle-package`,
      `cargo check --workspace --all-features`, `just demo-build`, `just bench`
      (spot-checking H.264/Opus/YUV SIMD), a negative consumer check verifying
@@ -145,8 +176,18 @@ rattle-gate-and-packaging).
 ## Closes
 
 - [#819](https://github.com/moq-dev/kodecs/issues/819)
+- [#861](https://github.com/moq-dev/kodecs/issues/861)
+- [#881](https://github.com/moq-dev/kodecs/issues/881)
+- [#887](https://github.com/moq-dev/kodecs/issues/887)
+- [#891](https://github.com/moq-dev/kodecs/issues/891)
 
 ## Related
 
+- [#879](https://github.com/moq-dev/kodecs/issues/879) - fail-closed MIR freshness (`kixel-ai/snek#691`); close in the bump PR only if `snek-v0.3.0` ships it
 - [kixel-ai/snek#629](https://github.com/kixel-ai/snek/issues/629) - borrowed `&T` views for `rattle/kodecs_h265/src/parser.rs` deduplication
 - [kixel-ai/snek#675](https://github.com/kixel-ai/snek/pull/675) - private SIMD test overrides and removed `unexpected_cfgs` suppression
+- [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR freshness checks
+- [kixel-ai/snek#702](https://github.com/kixel-ai/snek/pull/702) - kebab-case `snek.toml` keys
+- [kixel-ai/snek#705](https://github.com/kixel-ai/snek/pull/705) - `.rpkg.zst` schema v2
+- [kixel-ai/snek#706](https://github.com/kixel-ai/snek/pull/706) - required `manifest` key in `[rattle.hosts.*]`
+- [kixel-ai/snek#717](https://github.com/kixel-ai/snek/pull/717) - host-independent `mir/sources.sha256`

@@ -17,14 +17,23 @@ kernels are proven and benchmarked).
 
 ## Plan
 
-Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
+Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit) and refined
+2026-12-30 (maintainer, `/quest-plan` 24h audit):
 
 - ✅ Build a clean-room native-Rattle software H.265 Main-profile decoder in
   `kodecs-h265` across right-sized `[M]` children (on the landed CABAC and CTU
-  syntax, parallel `transforms-and-intra` and `inter-mc-and-mvp`, then
+  syntax, prerequisite `shared-cabac-allows-and-pps-order`, then parallel
+  `transforms-and-intra` and `inter-mc-and-mvp`, then
   `loop-filters-and-conformance`), reusing `kodecs-h265`'s existing proven
   parser, `PocTracker`, and `Dpb<H>` (rejected: leaving `kodecs-h265`
   permanently parser-only and relying on C/FFmpeg for software HEVC decode).
+- ✅ Sequence
+  [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md)
+  ahead of `transforms-and-intra` and `inter-mc-and-mvp` to deduplicate the
+  CABAC engine into `rattle/rbsp` (`#877`), move `kodecs-h265`'s `Allows.antt`
+  off crate-root infallible `allocations`, and support PPS-before-SPS (`#878`)
+  before more decoder modules build on top (rejected: deferring CABAC
+  deduplication as a parallel follow-up).
 
 Shared rules for every child quest:
 
@@ -51,6 +60,7 @@ Shared rules for every child quest:
 
 ## Related
 
+- [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md)
 - [transforms-and-intra](/quest/m2/h265-software-decoder/transforms-and-intra.md)
 - [inter-mc-and-mvp](/quest/m2/h265-software-decoder/inter-mc-and-mvp.md)
 - [loop-filters-and-conformance](/quest/m2/h265-software-decoder/loop-filters-and-conformance.md)

@@ -25,9 +25,11 @@ focused Wave 3 `[M]` quest that runs in parallel with
 - Port `kodecs-h264/src/decode/{slice,slice/cabac,slice/inter}.rs` (CABAC
   macroblock-layer parsing, MV/direct/colocated prediction, edge-emulated
   luma/chroma interpolation, explicit/implicit weighting, and macroblock
-  reconstruction over `intra.rt`, `deblock.rt`, `engine.rt`, `mc`, `transform`,
-  and the entropy/MB/picture/state `.rt` cores) into `#![total]` /
-  `#![never_panics]` `.rt` modules.
+  reconstruction over `intra.rt`, `deblock.rt`, the shared CABAC engine
+  (`engine.rt`, or `rattle/rbsp` once
+  [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md)
+  lands), `mc`, `transform`, and the entropy/MB/picture/state `.rt` cores) into
+  `#![total]` / `#![never_panics]` `.rt` modules.
 - Port pure level/NAL-budget, scope-check, reorder, and access-unit state
   policy from `kodecs-h264/src/decode/decoder.rs` into `.rt`, while keeping
   `Arc<Picture>` pool management, `VecDeque` output queues,
@@ -60,3 +62,4 @@ focused Wave 3 `[M]` quest that runs in parallel with
 ## Related
 
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - parallel Wave 3 sibling
+- [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md) - moves `kodecs-h264/src/engine.rt` into `rattle/rbsp`

@@ -28,8 +28,9 @@ with `Error::Unsupported`); software HEVC encoding.
    - Wire CABAC/CTU syntax, transforms/intra, inter MC/MVP, deblocking, SAO,
      and `Dpb<Arc<Picture>>` into a clean, misuse-proof `kodecs_h265::Decoder`
      behind `feature = "decode"`, keeping the thin Rust shell under
-     `#[forbid(unsafe_code)]`, preserving `RefUnwindSafe`, and rejecting
-     out-of-scope streams loudly with typed errors.
+     `#[forbid(unsafe_code)]`, preserving `RefUnwindSafe`, keeping internal CTU
+     AST types private/hidden while exposing only the stable `Decoder` surface,
+     and rejecting out-of-scope streams loudly with typed errors.
    - Update `README.md` (removing the "no software H.265 decoder" caveat),
      `llms.txt`, and `kodecs-h265`'s `README.md` with exact Rattle MIR vs
      tested-only trust-boundary docs and runnable roundtrip/decode examples.
@@ -37,7 +38,9 @@ with `Error::Unsupported`); software HEVC encoding.
    - Pin the in-scope progressive 8-bit 4:2:0 Main-profile ITU-T H.265.1
      conformance streams in `inputs/h265-conformance.txt` and verify 100%
      bit-exact YUV match against reference checksums and FFmpeg in `just test`
-     and `just reference`.
+     and `just reference`, retiring the temporary intra-only comparison
+     harness `kodecs-h264-reference/src/h265_intra.rs` (and `tests/h265_intra.rs`)
+     once full end-to-end I/P/B conformance covers every stream it tested.
    - Add libFuzzer differential decode targets (`h265_decode_differential`
      comparing `kodecs-h265::Decoder` with FFmpeg, plus `h265_decode` fuzzing
      crash/panic/budget resilience) and `wasm32 +simd128` parity +
