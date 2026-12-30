@@ -26,10 +26,16 @@ Decided 2026-12-30 (`/quest-import` triage of `#877`):
   maintain and re-prove twice).
 
 1. **Create the Rattle-only library `rattle/cabac/`**:
-   - Follow `rattle/rbsp/`'s Rattle-only library layout (`rattle/rbsp/snek.toml:1-14`,
-     `just/rattle.py:42-56,161-190,265-275,447-449`) with **no `Cargo.toml`**,
-     so `just/rattle.py` proves it as a Rattle-only dependency and skips
-     crates.io archive materialization for it.
+   - Place the shared library under `rattle/cabac/` with **no `Cargo.toml`**
+     (`just/rattle.py:42-56,161-190,265-275,468-470`), and give
+     `rattle/cabac/snek.toml` **no `[rs]` table** (unlike
+     `rattle/rbsp/snek.toml:1-14`, which has `[rs]` only because
+     `kodecs-rbsp-harness` calls `rbsp::start_code::find` directly). Omitting
+     `[rs]` makes `rattle/cabac/` a proof-only library verified locally by
+     `just/rattle.py:468-470` with no separate published MIR or standalone
+     exports, while consumer programs (`kodecs-h264`'s `engine_cases` and
+     `kodecs-h265`'s `decode_cases`) continue to exercise interpreter/Rust
+     parity.
    - Add `rattle/cabac/src/lib.rt` (`#![total]`, `#![never_panics]`, and **no
      `#![targets(..)]`** so 32-bit `usize` proofs hold; exporting
      `pub mod engine;` and `pub mod states;`), `rattle/cabac/src/engine.rt`,
@@ -43,14 +49,13 @@ Decided 2026-12-30 (`/quest-import` triage of `#877`):
      `rattle/cabac/specs/Lib.antt` (moving the CABAC specs from
      `rattle/kodecs_h265/specs/Cabac.antt:1-141` /
      `kodecs-h264/specs/Lib.antt:212-344`), and
-     `rattle/cabac/proofs/{Lib,Invariants,Registers,States,Decision,Steps,Bins}.antt`
-     (moving the 528 lines of CABAC proofs, the `peek_end`/`bypasses`/`exp_golomb`
-     loop invariants from `kodecs-h264/proofs/Invariants.antt:126-135` and
+     `rattle/cabac/proofs/{Lib,Invariants,Lists,Registers,States,Decision,Steps,Bins}.antt`
+     (moving the 528 lines of CABAC proofs plus `Lists.antt`'s `gets` helper
+     from `rattle/kodecs_h265/proofs/Decode/Lists.antt`—which `Bins.antt`
+     imports—the `peek_end`/`bypasses`/`exp_golomb` loop invariants from
+     `kodecs-h264/proofs/Invariants.antt:126-135` and
      `rattle/kodecs_h265/proofs/Invariants.antt:208-220`, and
      `engine-default_tactic = (with_powers)`).
-   - Add `rattle/cabac/snek.toml` (proof-only library verified by
-     `just/rattle.py:447-449`, with consumer programs exercising interpreter/Rust
-     parity via `engine_cases` and `decode_cases`).
 2. **Wire `kodecs-h264` and `kodecs-h265` to `cabac` and delete both duplicates**:
    - Add `"cabac"` to `deps` in `kodecs-h264/snek.toml:1` and
      `rattle/kodecs_h265/snek.toml:1` (or `kodecs-h265/snek.toml` if PR `#894`
@@ -65,15 +70,15 @@ Decided 2026-12-30 (`/quest-import` triage of `#877`):
      `cabac::engine::{Context, Engine}`; delete
      `rattle/kodecs_h265/src/decode/engine.rt`,
      `rattle/kodecs_h265/src/decode/states.rt`,
-     `rattle/kodecs_h265/specs/Cabac.antt`, and
-     `rattle/kodecs_h265/proofs/Decode/{Registers,States,Decision,Steps,Bins}.antt`;
-     remove `pub mod engine;` / `mod states;` from
-     `rattle/kodecs_h265/src/decode.rt:6,13`, `Cabac` from
-     `rattle/kodecs_h265/specs/Lib.antt:3-4`, the 5 CABAC
-     modules (`Bins`, `Decision`, `Registers`, `States`, `Steps`) from
-     `rattle/kodecs_h265/proofs/Decode.antt:2-7` (keeping `Lists`),
-     `decode-engine-*` from `rattle/kodecs_h265/proofs/Invariants.antt:208-220`,
-     and `("decode::engine", no_more)` from
+     `rattle/kodecs_h265/specs/Cabac.antt`,
+     `rattle/kodecs_h265/proofs/Decode.antt`, and
+     `rattle/kodecs_h265/proofs/Decode/{Lists,Registers,States,Decision,Steps,Bins}.antt`
+     (`Lists.antt` is used only by `Bins.antt`); remove `pub mod engine;` /
+     `mod states;` from `rattle/kodecs_h265/src/decode.rt:6,13`, `Cabac` from
+     `rattle/kodecs_h265/specs/Lib.antt:3-4`, `pub mod Decode` from
+     `rattle/kodecs_h265/proofs/Lib.antt:36`, `decode-engine-*` from
+     `rattle/kodecs_h265/proofs/Invariants.antt:208-220`, and
+     `("decode::engine", no_more)` from
      `rattle/kodecs_h265/specs/Allows.antt:41`.
    - In `kodecs-h264`:
      - Update `kodecs-h264/src/encode_cabac.rt:3,21` to import
@@ -120,6 +125,10 @@ Decided 2026-12-30 (`/quest-import` triage of `#877`):
      no-semantic-diff pass on both `kodecs-h264` (99/99 ITU-T H.264.1
      conformance + encoder CABAC tests) and `kodecs-h265` (Main slice CABAC +
      `decode_cases` parity) and offline crates.io archive builds without `snek`.
+   - Run `just bench main -- -p kodecs-h264-reference` (whose decode benchmark
+     includes Main CABAC streams) and record before/after throughput in PR
+     `## Validation` to confirm the cross-crate boundary (and any pre-PR `#837`
+     Rust forwarding layer) does not regress CABAC decode speed.
 
 ## Hosts
 

@@ -33,7 +33,7 @@ Decided 2026-12-30 (`/quest-import` triage of `#868`):
    - In `demo/tests/smoke.js`, replace the real-time `AudioWorklet` polling
      section (`demo/tests/smoke.js:139-165`, where `wait` at `:32-38` rethrows
      `.title .error` whenever `demo/web/opus-worklet.js:41-49` exceeds
-     `inFlight > sampleRate * .06` and `demo/web/app.js:239-240` calls
+     `inFlight > sampleRate * .06` and `demo/web/app.js:248-249` calls
      `fail("opus", "Audio worker fell behind")`) with a lockstep harness running
      inside the loaded Chromium page under the real deployed CSP
      (`demo/tests/smoke.js:5-19`).
@@ -55,24 +55,32 @@ Decided 2026-12-30 (`/quest-import` triage of `#868`):
      - burst PLC (`burst = 3`, `loss = 20` reaching `longest >= 3` and
        `plc === lostFrames * 960`).
    - Keep deterministic UI checks on the Opus tab controls
-     (`demo/web/index.html:68-96`, `demo/web/app.js:158-206`: `#bitrate`,
+     (`demo/web/index.html:68-96`, `demo/web/app.js:158-203`: `#bitrate`,
      `#duration`, `[data-audio=raw|decoded]`, `#dtx`, `#loss`, `#burst`,
      `#stop` formatting and state wiring) without depending on live
      `AudioContext` real-time deadlines.
-2. **Add a deterministic overload-guard regression test**:
+2. **Cover `opus-worklet.js` playback/stats wiring and the 60 ms overload guard deterministically**:
    - Keep `demo/web/opus-worklet.js:15-20,41-49`'s 60 ms overload check and
-     `demo/web/app.js:7-11,239-240`'s `"Audio worker fell behind"` error path
+     `demo/web/app.js:7-11,248-249`'s `"Audio worker fell behind"` error handler
      intact on the live page.
-   - Add a deterministic test in `demo/tests/smoke.js` proving a stalled worker
-     triggers the guard end-to-end: intercept `**/opus.js` with `page.route`
-     (matching the `**/inspect.js` pattern at `demo/tests/smoke.js:184-194`)
-     using a stub module that replies `"ready"` on `self` and drops incoming
-     `MessageChannel` frames, click `#opus-run` (`demo/web/index.html:71`), and
-     assert `#opus-status.error` shows `"Audio worker fell behind"` and `#stop`
-     returns to disabled (and/or test `opus-worklet.js`'s threshold directly on
-     an `OfflineAudioContext` with a non-replying port). Isolate this expected
-     UI error so normal assertions still require zero console/page/network
-     errors.
+   - Add a deterministic happy-path playback/rendering check covering `listen()`,
+     `opus-worklet.js`'s reply queue (`demo/web/opus-worklet.js:50-63`), and
+     `plot()` (`demo/web/app.js:185-203`): intercept `**/opus.js` with a
+     lightweight instant-reply stub worker (no WASM CPU load, so replies never
+     miss the 60 ms budget even on a busy host) or feed `opus-worklet.js` +
+     `plot()` deterministic canned replies, asserting `#range-lock`,
+     `#opus-mode`, `#opus-packet`, `#monitor` (`raw` / `decoded`), `#opus-dtx`,
+     `#opus-plc`, and `#stop` render and transition cleanly.
+   - Add a deterministic overload-guard test in `demo/tests/smoke.js` proving a
+     stalled worker triggers the guard end-to-end: intercept `**/opus.js` with
+     `page.route` (matching the `**/inspect.js` pattern at
+     `demo/tests/smoke.js:184-194`) using a stub module that replies `"ready"`
+     on `self` and drops incoming `MessageChannel` frames, click `#opus-run`
+     (`demo/web/index.html:71`), and assert `#opus-status.error` shows
+     `"Audio worker fell behind"` and `#stop` returns to disabled (and/or test
+     `opus-worklet.js`'s threshold directly on an `OfflineAudioContext` with a
+     non-replying port). Isolate this expected UI error so normal assertions
+     still require zero console/page/network errors.
 3. **Decouple live real-time `AudioWorklet` / `#mic` checks from Nightly**:
    - Keep live real-time `AudioWorklet` playback and `#mic`
      (`demo/web/index.html:72`) throughput checks out of the deterministic

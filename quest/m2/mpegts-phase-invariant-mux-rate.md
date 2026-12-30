@@ -67,11 +67,19 @@ Decided 2026-12-30 (`/quest-import` triage of `#890`):
      - single-glitch hold, rate-change replacement, instability clear/republish,
        clock-break persistence, and 33-bit PCR wrap.
 3. **Add start-phase-invariance and boundary tests**:
+   - Define the phase-invariance property explicitly so it composes cleanly
+     with the history-dependent verdict hold (`kodecs-mpegts/src/mux_rate.rs:206-209`,
+     pinned by `kodecs-mpegts/src/mux_rate/test.rs:225-228`): start-phase
+     invariance compares fresh meters (with no earlier verdict) at the same end
+     PCR after at least one full measurement horizon (`>= WINDOW`), exempting
+     the hold path where an already-published `Constant` rate is retained
+     through an isolated transient.
    - Add differential/property tests feeding the real `kyrion_dirtystart` PCR
      trace and synthetic traces (steady CBR, CBR with a single glitch or lost
      datagram, CBR near tolerance edges, PCR wrap, discontinuity, short/partial
      captures, and all-intra VBR) from every starting PCR index with sufficient
-     horizon, asserting start-phase-invariant `Constant`/`Variable` verdicts.
+     horizon to the same end PCR, asserting start-phase-invariant
+     `Constant`/`Variable` verdicts for fresh meters.
    - Extend `kodecs-mpegts`'s `klaw` model (introduced by
      [kodecs-mpegts](/quest/m2/shrink-rust-shells/kodecs-mpegts.md)) if it
      models `Meter` transitions.

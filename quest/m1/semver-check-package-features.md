@@ -73,7 +73,12 @@ Decided 2026-12-30 (`/quest-import` triage of `#886`):
    - Execute `cargo semver-checks check-release` across every configured
      feature set for each selected published crate, keeping the existing
      parallel per-crate runner, breaking-commit (`!:` / `BREAKING CHANGE:`)
-     warning-vs-error policy, and exit-code-100 handling.
+     warning-vs-error policy, and exit-code-100 handling. Ensure per-crate
+     log/status files (`$tmp/$name.log`, `$tmp/$name.status`) cannot collide
+     across feature sets—either run all feature sets for a crate inside its
+     single background job (aggregating logs and preserving the worst status:
+     any non-100 error fails immediately, and any `100` marks the crate broken)
+     or key log/status paths by both crate name and feature-set index.
    - Update the `semver` recipe doc comment in `just/gate.just` (originally
      `just/nightly.just:82-86`), and ensure `[tests.semver]` in `quest.toml`
      tracks `.release-plz.toml` (and any extracted helper script) in `inputs`.
@@ -84,11 +89,12 @@ Decided 2026-12-30 (`/quest-import` triage of `#886`):
      `["default", "session"]`, `["session"]`, and `[]`, and fail-closed
      rejection of empty `semver_check_features = []`.
    - Run a negative breaking-change verification (automated test or verified
-     check recorded in PR `## Validation`) using
-     `cargo semver-checks check-release --baseline-root <tmp-copy>` against a
-     temporary copy of `kodecs-webrtc` with a deliberate breaking change to
-     `Session::handle_input`, proving `["default"]` passes while
-     `["default", "session"]` exits `100` and fails the gate.
+     check recorded in PR `## Validation`) against a temporary mutated copy of
+     `kodecs-webrtc` using the clean checkout as `--baseline-root` (so the
+     mutated copy is the new crate under test, not the baseline), with a
+     deliberate breaking change to `Session::handle_input` (e.g., removing a
+     parameter or changing its signature), proving `["default"]` passes (`0`)
+     while `["default", "session"]` exits `100` and fails the gate.
    - Run `nix develop .#release --command just semver`,
      `nix develop --command just lint`, and `nix develop --command just ci` on
      Linux.
