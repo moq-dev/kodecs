@@ -1,16 +1,8 @@
-use std::{
-	fmt,
-	hash::{Hash, Hasher},
-	time::Duration,
-};
+use std::time::Duration;
 
 use tracing::info;
 
-use crate::{
-	Instant, Reason, api,
-	packet::SocketId,
-	protocol::{output::Output, time::Timers},
-};
+use crate::{Instant, Reason, api, packet::SocketId, protocol::time::Timers};
 
 /// How the connection closes: each direction on its own, and then the link.
 pub(crate) struct ConnectionStatus(api::Status);
@@ -44,20 +36,8 @@ impl ConnectionStatus {
 
 	/// Begins a turn. The peer that falls silent ends the network, and then it begins again.
 	pub(super) fn begin(&mut self, now: Instant, timers: &mut Timers, drained: bool) -> api::Begin {
-		let Timers {
-			full_ack,
-			nak,
-			peer_idle,
-			..
-		} = timers;
-		let begun = api::begin(
-			&mut self.0,
-			&peer_idle.0,
-			&mut full_ack.0,
-			&mut nak.0,
-			now.nanos(),
-			drained,
-		);
+		let (idle, ack, nak) = (&timers.peer_idle, &mut timers.full_ack, &mut timers.nak);
+		let begun = api::begin(&mut self.0, idle, ack, nak, now.nanos(), drained);
 		if let api::Begin::Silent = begun {
 			info!("the peer is silent, draining");
 		}
@@ -81,7 +61,7 @@ impl ConnectionStatus {
 
 	/// What to do with a datagram that arrives.
 	pub(super) fn hear(&mut self, now: Instant, timers: &Timers) -> api::Hear {
-		let heard = api::hear(&mut self.0, &timers.peer_idle.0, now.nanos());
+		let heard = api::hear(&mut self.0, &timers.peer_idle, now.nanos());
 		if let api::Hear::Silent = heard {
 			info!("the peer is silent, draining");
 		}
@@ -94,19 +74,18 @@ impl ConnectionStatus {
 		api::abort(&mut self.0, unanswered, cause)
 	}
 
-	pub(super) fn leave(&self, now: Instant, timers: &Timers, output: &Output, idle: bool) -> api::Leave {
-		let keepalive = &output.keepalive.0;
-		api::leave(&self.0, &timers.snd, keepalive, now.nanos(), output.is_empty(), idle)
+	pub(super) fn leave(&self, now: Instant, timers: &Timers, output: &api::Queue, idle: bool) -> api::Leave {
+		api::leave(&self.0, &timers.snd, output, now.nanos(), idle)
 	}
 
 	/// When the connection next needs a turn.
-	pub(super) fn sleep(&self, now: Instant, timers: &Timers, output: &Output, needs: api::Needs) -> Instant {
+	pub(super) fn sleep(&self, now: Instant, timers: &Timers, output: &api::Queue, needs: api::Needs) -> Instant {
 		Instant::from_nanos(api::sleep(
 			&self.0,
-			&timers.peer_idle.0,
-			&timers.full_ack.0,
-			&timers.nak.0,
-			&output.keepalive.0,
+			&timers.peer_idle,
+			&timers.full_ack,
+			&timers.nak,
+			output,
 			now.nanos(),
 			needs,
 		))
@@ -151,40 +130,6 @@ impl ConnectionStatus {
 		if self.0.shut(now.nanos()) {
 			info!(socket_id = ?log_sockid, "received shutdown packet, draining");
 		}
-	}
-}
-
-type Parts = (Option<api::Cause>, api::Link, api::Sending, api::Receiving);
-
-impl ConnectionStatus {
-	fn parts(&self) -> Parts {
-		(self.0.cause(), self.0.link(), self.0.sender(), self.0.receiver())
-	}
-}
-
-impl Clone for ConnectionStatus {
-	fn clone(&self) -> Self {
-		Self(self.0.copy())
-	}
-}
-
-impl PartialEq for ConnectionStatus {
-	fn eq(&self, other: &Self) -> bool {
-		self.parts() == other.parts()
-	}
-}
-
-impl Eq for ConnectionStatus {}
-
-impl Hash for ConnectionStatus {
-	fn hash<H: Hasher>(&self, state: &mut H) {
-		self.parts().hash(state);
-	}
-}
-
-impl fmt::Debug for ConnectionStatus {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		f.debug_tuple("ConnectionStatus").field(&self.parts()).finish()
 	}
 }
 

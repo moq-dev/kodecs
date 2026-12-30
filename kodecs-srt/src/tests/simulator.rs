@@ -11,7 +11,7 @@ use crate::{
 	connection::{ConnectionSettings, Opened},
 	options::{PacketCount, PacketSize},
 	packet::{Packet, SeqNumber, SocketId},
-	protocol::{handshake::Handshake, time::TimeBase},
+	protocol::time::TimeBase,
 	settings::CipherSettings,
 };
 
@@ -216,7 +216,7 @@ pub(super) fn open(settings: ConnectionSettings, cipher: Option<CipherSettings>)
 		Opened {
 			settings,
 			cipher,
-			handshake: Handshake::Connector,
+			response: None,
 		},
 	);
 	assert!(matches!(connection.poll_event(), Some(Event::Connected(_))));

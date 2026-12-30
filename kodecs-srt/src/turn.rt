@@ -2,6 +2,7 @@
 //!
 //! The caller does what each step says: it owns the packets, and what they carry.
 use crate::pace::{Pacer, Timer};
+use crate::queue::Queue;
 use crate::status::{Cause, Drained, Status, Waits};
 
 /// What the rest of a turn does.
@@ -135,15 +136,15 @@ pub enum Leave {
 }
 
 /// The control queue goes first. `idle` says that the sender has nothing for now.
-pub fn leave(status: &Status, pacer: &Pacer, keepalive: &Timer, now: u128, quiet: bool, idle: bool) -> Leave
-    ensures media { result ≡ types.turn-Leave.Media → (quiet ≡ true) × (idle ≡ false) × (0 < pacer.now.credit) × (specs.is_closed status.now ≡ false) }
-    ensures keepalive { result ≡ types.turn-Leave.KeepAlive → (quiet ≡ true) × (specs.next keepalive.now ≤ now) × (specs.is_closed status.now ≡ false) }
+pub fn leave(status: &Status, pacer: &Pacer, queue: &Queue, now: u128, idle: bool) -> Leave
+    ensures media { result ≡ types.turn-Leave.Media → (queue.now.entries ≡ []) × (idle ≡ false) × (0 < pacer.now.credit) × (specs.is_closed status.now ≡ false) }
+    ensures keepalive { result ≡ types.turn-Leave.KeepAlive → (queue.now.entries ≡ []) × (specs.next queue.now.keepalive ≤ now) × (specs.is_closed status.now ≡ false) }
 {
-    if !quiet || !status.sends() {
+    if queue.len() > 0 || !status.sends() {
         Leave::Control
     } else if !idle && pacer.can_send() {
         Leave::Media
-    } else if now >= keepalive.next() {
+    } else if now >= queue.wake() {
         Leave::KeepAlive
     } else {
         Leave::Control
@@ -166,11 +167,11 @@ pub struct Needs {
 
 /// When the connection next needs a turn: the earliest deadline whose state is there, so a quiet one
 /// sleeps until something is due.
-pub fn sleep(status: &Status, idle: &Timer, ack: &Timer, nak: &Timer, keepalive: &Timer, now: u128, needs: Needs) -> u128
+pub fn sleep(status: &Status, idle: &Timer, ack: &Timer, nak: &Timer, queue: &Queue, now: u128, needs: Needs) -> u128
     ensures now { now ≤ result }
     ensures sleeps {
         specs.hears status.now ≡ true → now < specs.next idle.now → now < specs.next ack.now → now < specs.next nak.now
-        → (needs.waits.quiet ≡ true → now < specs.next keepalive.now)
+        → (needs.waits.quiet ≡ true → now < specs.next queue.now.keepalive)
         → specs.After now needs.send → specs.After now needs.message → specs.Opened status.now
         → now < result
     }
@@ -182,7 +183,7 @@ pub fn sleep(status: &Status, idle: &Timer, ack: &Timer, nak: &Timer, keepalive:
         return if needs.waits.drained { now } else { from(now, sooner(deadline, needs.message)) };
     }
     let at = idle.next();
-    let at = if needs.waits.quiet && status.sends() { least(at, keepalive.next()) } else { at };
+    let at = if needs.waits.quiet && status.sends() { least(at, queue.wake()) } else { at };
     let at = if needs.lost { least(at, nak.next()) } else { at };
     let at = if needs.unacked { least(at, ack.next()) } else { at };
     let at = if status.sends() { sooner(at, needs.send) } else { at };

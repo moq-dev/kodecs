@@ -5,6 +5,7 @@ use std::{collections::VecDeque, fmt::Debug};
 use zeroize::Zeroizing;
 
 use crate::{
+	api,
 	options::{KeySize, Passphrase},
 	packet::*,
 	rng::Rng,
@@ -17,7 +18,7 @@ pub(crate) enum KeyMaterialError {
 	/// The connection is not encrypted.
 	NoKeys,
 	/// A cipher other than AES-CTR, the one this crate implements.
-	UnsupportedCipher(CipherType),
+	UnsupportedCipher(u8),
 	/// The salt or a key has the wrong length.
 	Malformed,
 	/// The peer's keys are shorter than the listener permits.
@@ -28,7 +29,7 @@ pub(crate) enum KeyMaterialError {
 	/// derived again. libsrt keeps both for the connection's life.
 	Rekeyed,
 	/// A key refresh response that does not echo the request.
-	InvalidRefreshResponse(KeyingMaterialMessage),
+	InvalidRefreshResponse,
 }
 
 /// The stream keys, and the passphrase key that wraps them, derived once per connection.
@@ -49,6 +50,19 @@ pub(crate) struct StreamEncryptionKeys {
 /// How many replaced keys a receiver remembers: key material replayed from further back gets
 /// through, which at libsrt's default of a refresh every 2^24 packets is hours of media.
 const RETIRED_KEYS: usize = 16;
+
+/// Which keys a message carries.
+pub(crate) const EVEN: u8 = 1;
+pub(crate) const ODD: u8 = 2;
+/// AES-CTR.
+pub(crate) const CTR: u8 = 2;
+/// The packet type of keys.
+pub(crate) const KEYING_MATERIAL: u8 = 2;
+
+/// The bytes of each wrapped key.
+fn key_len(keys: &KeyingMaterialMessage) -> usize {
+	api::key_len(keys.key_flags, keys.wrapped_keys.len())
+}
 
 impl StreamEncryptionKeys {
 	pub(crate) fn new_random(passphrase: &Passphrase, key_size: KeySize, rng: &mut Rng) -> Self {
@@ -156,20 +170,20 @@ impl StreamEncryptionKeys {
 	fn check(key_material: &KeyingMaterialMessage) -> Result<(Salt, KeySize), KeyMaterialError> {
 		use KeyMaterialError::*;
 
-		if key_material.cipher != CipherType::Ctr {
+		if key_material.cipher != CTR {
 			return Err(UnsupportedCipher(key_material.cipher));
 		}
 
 		let salt = Salt::try_from(&key_material.salt).ok_or(Malformed)?;
-		let key_len = key_material.key_len();
+		let key_len = key_len(key_material);
 		let key_size = u16::try_from(key_len)
 			.ok()
 			.and_then(|len| KeySize::try_from(len).ok())
 			.ok_or(Malformed)?;
-		if !(KeyFlags::EVEN | KeyFlags::ODD).contains(key_material.key_flags) {
+		if key_material.key_flags & !(EVEN | ODD) != 0 {
 			return Err(Malformed);
 		}
-		let count = key_material.key_flags.bits().count_ones() as usize;
+		let count = key_material.key_flags.count_ones() as usize;
 		if key_size == KeySize::Unspecified || count == 0 || key_material.wrapped_keys.len() != key_len * count + 8 {
 			return Err(Malformed);
 		}
@@ -181,16 +195,16 @@ impl StreamEncryptionKeys {
 		key_material: &KeyingMaterialMessage,
 	) -> Result<(Option<EncryptionKey>, Option<EncryptionKey>), KeyMaterialError> {
 		use KeyMaterialError::*;
-		let key_len = key_material.key_len();
+		let key_len = key_len(key_material);
 		let keys = kek.unwrap(&key_material.wrapped_keys).ok_or(BadSecret)?;
 
 		// The even key comes first when both are present.
 		let mut keys = keys.chunks_exact(key_len).map(EncryptionKey::try_from);
-		let even_key = match key_material.key_flags.contains(KeyFlags::EVEN) {
+		let even_key = match key_material.key_flags & EVEN != 0 {
 			true => Some(keys.next().flatten().ok_or(Malformed)?),
 			false => None,
 		};
-		let odd_key = match key_material.key_flags.contains(KeyFlags::ODD) {
+		let odd_key = match key_material.key_flags & ODD != 0 {
 			true => Some(keys.next().flatten().ok_or(Malformed)?),
 			false => None,
 		};
@@ -201,9 +215,9 @@ impl StreamEncryptionKeys {
 	/// Wraps the keys under the passphrase key, or `None` without any.
 	pub(crate) fn wrap(&self) -> Option<KeyingMaterialMessage> {
 		let key_flags = match (&self.even_key, &self.odd_key) {
-			(Some(_), Some(_)) => KeyFlags::EVEN | KeyFlags::ODD,
-			(Some(_), None) => KeyFlags::EVEN,
-			(None, Some(_)) => KeyFlags::ODD,
+			(Some(_), Some(_)) => EVEN | ODD,
+			(Some(_), None) => EVEN,
+			(None, Some(_)) => ODD,
 			(None, None) => return None,
 		};
 
@@ -213,11 +227,10 @@ impl StreamEncryptionKeys {
 		}
 
 		Some(KeyingMaterialMessage {
-			pt: PacketType::KeyingMaterial,
+			pt: KEYING_MATERIAL,
 			key_flags,
 			keki: 0,
-			cipher: CipherType::Ctr,
-			auth: Auth::None,
+			cipher: CTR,
 			salt: self.salt.as_slice().to_vec(),
 			wrapped_keys: self.kek.wrap(&keys)?,
 		})

@@ -169,7 +169,7 @@ fn run(scenario: Scenario) -> Outcome {
 	let mut released = 0u32;
 	let mut lost_packets = 0u64;
 	let mut lost = 0u32;
-	let mut announced: Vec<Box<KeyingMaterialMessage>> = Vec::new();
+	let mut announced: Vec<KeyingMaterialMessage> = Vec::new();
 	let mut replays = 0u32;
 	let mut min_buffer_available = usize::MAX;
 	let mut lost_in_flight = 0;
@@ -229,19 +229,16 @@ fn run(scenario: Scenario) -> Outcome {
 			while let Some(datagram) = transmit(connection, now) {
 				let packet = wire(&datagram);
 				let mut copies = vec![datagram];
-				if let Packet::Control(
-					control @ ControlPacket {
-						control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(km)),
-						..
-					},
-				) = &packet && announced.last() != Some(km)
+				if let Some(control) = packet.control()
+					&& let ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(km)) = &control.control_type
+					&& announced.last() != Some(km)
 				{
 					if scenario.replay_old_keys
 						&& let Some(stale) = announced.last()
 					{
 						replays += 1;
 						let mut replay = Vec::new();
-						Packet::Control(ControlPacket {
+						Packet::from(ControlPacket {
 							control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(stale.clone())),
 							..control.clone()
 						})

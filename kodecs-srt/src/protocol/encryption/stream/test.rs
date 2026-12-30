@@ -24,11 +24,10 @@ fn wrap_keys() {
 
 	let expected_wrapped_keys = b"31ea\x11\xe8\xb0P\xfe\x99\x9f\xd5h\xc2b\xfb\x1a3\xcc\xc8\x9cNw\xca";
 	let expected_keying_material = KeyingMaterialMessage {
-		pt: PacketType::KeyingMaterial,
-		key_flags: KeyFlags::EVEN,
+		pt: KEYING_MATERIAL,
+		key_flags: EVEN,
 		keki: 0,
-		cipher: CipherType::Ctr,
-		auth: Auth::None,
+		cipher: CTR,
 		salt: salt.to_vec(),
 		wrapped_keys: expected_wrapped_keys.to_vec(),
 	};
@@ -40,11 +39,10 @@ fn wrap_keys() {
 #[test]
 fn bad_password() {
 	let key_material = KeyingMaterialMessage {
-		pt: PacketType::KeyingMaterial,
-		key_flags: KeyFlags::ODD,
+		pt: KEYING_MATERIAL,
+		key_flags: ODD,
 		keki: 0,
-		cipher: CipherType::Ctr,
-		auth: Auth::None,
+		cipher: CTR,
 		salt: b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22"[..].into(),
 		wrapped_keys: b"31ea\x11\xe8\xb0P\xfe\x99\x9f\xd5h\xc2b\xfb\x1a3\xcc\xc8\x9cNw\xca"[..].into(),
 	};
@@ -64,11 +62,10 @@ fn wrap_key2() {
 	let salt = b"\x00\x00\x00\x00\x00\x00\x00\x00n\xd5+\x196\nq8";
 
 	let keying_material = KeyingMaterialMessage {
-		pt: PacketType::KeyingMaterial,
-		key_flags: KeyFlags::ODD,
+		pt: KEYING_MATERIAL,
+		key_flags: ODD,
 		keki: 0,
-		cipher: CipherType::Ctr,
-		auth: Auth::None,
+		cipher: CTR,
 		salt: salt.to_vec(),
 		wrapped_keys: b"U\x06\xe9\xfd\xdfd\xf1'nr\xf4\xe9f\x81#(\xb7\xb5D\x19{\x9b\xcdx".to_vec(),
 	};
@@ -87,7 +84,7 @@ fn unwrap_checks_the_key_material() {
 	for size in [KeySize::AES128, KeySize::AES192, KeySize::AES256] {
 		let keys = StreamEncryptionKeys::new_random(&pass, size, &mut test_rng());
 		let km = keys.wrap().unwrap();
-		assert_eq!(km.key_len(), size.as_usize());
+		assert_eq!(key_len(&km), size.as_usize());
 		assert_eq!(
 			StreamEncryptionKeys::unwrap_from(&pass, KeySize::Unspecified, &km),
 			Ok(keys)
@@ -99,7 +96,7 @@ fn unwrap_checks_the_key_material() {
 		.unwrap();
 	// Both keys read as one of twice the size, which then fails to unwrap.
 	let one_flag = KeyingMaterialMessage {
-		key_flags: KeyFlags::EVEN,
+		key_flags: EVEN,
 		..km.clone()
 	};
 	assert_eq!(
@@ -109,7 +106,7 @@ fn unwrap_checks_the_key_material() {
 
 	let malformed = [
 		KeyingMaterialMessage {
-			key_flags: KeyFlags::empty(),
+			key_flags: 0,
 			..km.clone()
 		},
 		KeyingMaterialMessage {
@@ -128,13 +125,10 @@ fn unwrap_checks_the_key_material() {
 		);
 	}
 
-	let gcm = KeyingMaterialMessage {
-		cipher: CipherType::Cbc,
-		..km
-	};
+	let gcm = KeyingMaterialMessage { cipher: 3, ..km };
 	assert_eq!(
 		StreamEncryptionKeys::unwrap_from(&pass, KeySize::Unspecified, &gcm),
-		Err(KeyMaterialError::UnsupportedCipher(CipherType::Cbc))
+		Err(KeyMaterialError::UnsupportedCipher(3))
 	);
 }
 
@@ -194,7 +188,7 @@ fn refreshes_advance_one_rotation_at_a_time() {
 	// Key material carrying only the key in use, as libsrt sends after switching, changes
 	// nothing either.
 	let current = KeyingMaterialMessage {
-		key_flags: KeyFlags::EVEN,
+		key_flags: EVEN,
 		..StreamEncryptionKeys {
 			odd_key: None,
 			..sender.peer(&pass)

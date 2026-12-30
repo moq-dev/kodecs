@@ -222,7 +222,7 @@ impl Negotiated {
 		Self {
 			latency: settings.recv_tsbpd_latency,
 			peer_latency: settings.send_tsbpd_latency,
-			max_payload: settings.max_payload_size.into(),
+			max_payload: settings.max_payload_size.0 as usize,
 		}
 	}
 

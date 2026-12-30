@@ -2,6 +2,11 @@
 //! connection, driven as `Engine::run_timers` and `Engine::next_timer` drive it. The
 //! application may close, abort, and disconnect at any time, as often as it likes.
 
+use std::{
+	fmt,
+	hash::{Hash, Hasher},
+};
+
 use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
 use super::*;
@@ -118,7 +123,7 @@ impl Shutdown {
 	/// The status's part of `Engine::run_timers`.
 	fn poll(&mut self) {
 		// Timers of their own, of which the peer's silence is never due: [`Event`] has that.
-		let mut timers = Timers::new(self.now, Duration::MAX, &crate::protocol::time::Rtt::default(), RECEIVE);
+		let mut timers = Timers::new(self.now, Duration::MAX, crate::protocol::time::Rtt::default(), RECEIVE);
 		let api::Begin::Report(..) = self.status.begin(self.now, &mut timers, self.receive_drained) else {
 			return;
 		};
@@ -432,5 +437,38 @@ fn shutdown_closes() {
 		};
 		let stats = checker.live(&closes).unwrap();
 		assert!(stats.stats.distinct > 1_000, "{stats:?}");
+	}
+}
+type Parts = (Option<api::Cause>, api::Link, api::Sending, api::Receiving);
+
+impl ConnectionStatus {
+	fn parts(&self) -> Parts {
+		(self.0.cause(), self.0.link(), self.0.sender(), self.0.receiver())
+	}
+}
+
+impl Clone for ConnectionStatus {
+	fn clone(&self) -> Self {
+		Self(self.0.copy())
+	}
+}
+
+impl PartialEq for ConnectionStatus {
+	fn eq(&self, other: &Self) -> bool {
+		self.parts() == other.parts()
+	}
+}
+
+impl Eq for ConnectionStatus {}
+
+impl Hash for ConnectionStatus {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.parts().hash(state);
+	}
+}
+
+impl fmt::Debug for ConnectionStatus {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.debug_tuple("ConnectionStatus").field(&self.parts()).finish()
 	}
 }

@@ -4,6 +4,23 @@ use bytes::Bytes;
 use DataPacketAction::*;
 
 use super::*;
+use crate::{options::PacketCount, protocol::time::TimeBase};
+
+impl AutomaticRepeatRequestAlgorithm {
+	/// A receiver starting from the default RTT, whose NAKs have room for every loss.
+	pub(crate) fn with_buffer(
+		peer_clock: TimeBase,
+		latency: Duration,
+		drops_late: bool,
+		init_seq_num: SeqNumber,
+		buffer_size: PacketCount,
+	) -> Self {
+		Self {
+			receive_buffer: ReceiveBuffer::new(peer_clock, latency, drops_late, init_seq_num, buffer_size),
+			feedback: api::Feedback::new(latency.as_nanos(), Rtt::default(), usize::MAX),
+		}
+	}
+}
 
 fn basic_pack() -> DataPacket {
 	DataPacket {
@@ -23,7 +40,7 @@ fn basic_pack() -> DataPacket {
 fn handle_data_packet_with_loss() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+	let mut arq = AutomaticRepeatRequestAlgorithm::with_buffer(
 		TimeBase::new(start),
 		Duration::from_secs(2),
 		true,
@@ -37,7 +54,7 @@ fn handle_data_packet_with_loss() {
 		arq.pop_next_message(start.saturating_add(Duration::from_secs(10))),
 		Ok(None)
 	);
-	assert!(arq.is_drained());
+	assert!(arq.store().is_drained());
 
 	assert_eq!(
 		arq.handle_data_packet(
@@ -52,7 +69,7 @@ fn handle_data_packet_with_loss() {
 			recovered: false
 		})
 	);
-	assert!(!arq.is_drained());
+	assert!(!arq.store().is_drained());
 	assert_eq!(
 		arq.handle_data_packet(
 			start,
@@ -64,13 +81,13 @@ fn handle_data_packet_with_loss() {
 		Ok(ReceivedWithLoss((init_seq_num + 1..init_seq_num + 3).into()))
 	);
 
-	assert!(!arq.is_drained());
+	assert!(!arq.store().is_drained());
 
 	assert_eq!(
 		arq.pop_next_message(start.saturating_add(Duration::from_secs(10))),
 		Err(MessageError {
 			too_late_packets: SeqNumber(5)..SeqNumber(9),
-			delay: TimeSpan::from_millis(8_000)
+			delay: Duration::from_millis(8_000)
 		})
 	);
 }
@@ -79,7 +96,7 @@ fn handle_data_packet_with_loss() {
 fn ack_event() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+	let mut arq = AutomaticRepeatRequestAlgorithm::with_buffer(
 		TimeBase::new(start),
 		Duration::from_secs(2),
 		true,
@@ -141,14 +158,14 @@ fn ack_event() {
 			recovered: false
 		})
 	);
-	assert!(!arq.is_drained());
+	assert!(!arq.store().is_drained());
 }
 
 #[test]
 fn ack2_packet() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+	let mut arq = AutomaticRepeatRequestAlgorithm::with_buffer(
 		TimeBase::new(start),
 		Duration::from_secs(2),
 		true,
@@ -178,22 +195,22 @@ fn ack2_packet() {
 			..basic_pack()
 		},
 	);
-	assert_eq!(arq.rtt.rtt().mean(), Rtt::default().mean());
-	assert!(!arq.is_drained());
+	assert_eq!(arq.feedback.rtt().mean(), Rtt::default().mean());
+	assert!(!arq.store().is_drained());
 
 	let rtt = arq.handle_ack2_packet(
 		start.saturating_add(Duration::from_millis(1)),
 		FullAckSeqNumber::INITIAL,
 	);
 	assert_ne!(rtt.map(|r| r.mean()), Some(Rtt::default().mean()));
-	assert!(!arq.is_drained());
+	assert!(!arq.store().is_drained());
 }
 
 #[test]
 fn is_drained() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+	let mut arq = AutomaticRepeatRequestAlgorithm::with_buffer(
 		TimeBase::new(start),
 		Duration::from_secs(1),
 		true,
@@ -231,7 +248,7 @@ fn is_drained() {
 
 	let now = start.saturating_add(Duration::from_secs(10));
 	assert_eq!(arq.pop_next_message(now), Ok(Some((start, Bytes::from(vec![0u8; 10])))));
-	assert!(arq.is_drained());
+	assert!(arq.store().is_drained());
 }
 
 #[test]
@@ -239,7 +256,7 @@ fn nak_event() {
 	let start = Instant::ZERO;
 	let tsbpd_latency = Duration::from_secs(2);
 	let init_seq_num = SeqNumber(5);
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+	let mut arq = AutomaticRepeatRequestAlgorithm::with_buffer(
 		TimeBase::new(start),
 		tsbpd_latency,
 		true,
@@ -264,16 +281,16 @@ fn nak_event() {
 	);
 	assert_eq!(arq.on_nak_event(now), None);
 
-	let now = start + arq.rtt.rtt().mean();
+	let now = start + arq.feedback.rtt().mean();
 	assert_eq!(arq.on_nak_event(now), None);
 
-	let now = start + arq.rtt.rtt().mean() * 4;
+	let now = start + arq.feedback.rtt().mean() * 4;
 	assert_eq!(arq.on_nak_event(now), Some((init_seq_num + 1..init_seq_num + 4).into()));
 
-	let now = start + arq.rtt.rtt().mean() * 5;
+	let now = start + arq.feedback.rtt().mean() * 5;
 	assert_eq!(arq.on_nak_event(now), None);
 
-	let now = start + arq.rtt.rtt().mean() * 8;
+	let now = start + arq.feedback.rtt().mean() * 8;
 	assert_eq!(arq.on_nak_event(now), Some((init_seq_num + 1..init_seq_num + 4).into()));
 
 	let now = start
@@ -284,7 +301,7 @@ fn nak_event() {
 		arq.pop_next_message(now),
 		Err(MessageError {
 			too_late_packets: SeqNumber(5)..SeqNumber(10),
-			delay: TimeSpan::from_millis(10)
+			delay: Duration::from_millis(10)
 		})
 	);
 	assert_eq!(arq.on_nak_event(now), None);
@@ -381,7 +398,7 @@ fn link_capacity_estimate() {
 #[test]
 fn full_acks_survive_skips_past_half_the_sequence_space() {
 	let start = Instant::ZERO;
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+	let mut arq = AutomaticRepeatRequestAlgorithm::with_buffer(
 		TimeBase::new(start),
 		Duration::ZERO,
 		true,
@@ -399,7 +416,7 @@ fn full_acks_survive_skips_past_half_the_sequence_space() {
 		arq.handle_data_packet(start, packet).unwrap();
 		assert_matches!(arq.pop_next_message(start), Ok(Some(_)));
 		seq_number += 600_000_000;
-		assert!(arq.unacked_packet_count() > 0);
+		assert!(arq.has_unacked());
 		assert_matches!(arq.on_full_ack_event(now), Some(_));
 		now = now.saturating_add(Duration::from_secs(1));
 	}

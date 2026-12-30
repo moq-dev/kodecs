@@ -3,7 +3,7 @@
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, eqb, false, inl, inr, length, ltb, max, min, not, pos, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌≢◌, ◌⊎◌
 from Rattle.kodecs_srt.types use
-    callers-Caller, callers-Stage, clock-Base, clock-END, lost-Loss, pace-Pacer, pace-Timer, queue-Entry, queue-Kind, queue-Place, receive-HALF, receive-LAST, receive-Playout, receive-Store, ring-Arrival, ring-Page, ring-Ring, status-Cause, status-Link, status-Receiving, status-Sending, status-Status,
+    callers-Caller, callers-Stage, clock-Base, clock-END, handshake-Agreement, lost-Loss, pace-Pacer, pace-Timer, queue-Entry, queue-Kind, receive-HALF, receive-LAST, receive-Playout, receive-Store, ring-Arrival, ring-Page, ring-Ring, status-Cause, status-Link, status-Receiving, status-Sending, status-Status,
     send-Found, send-HALF, send-LAST, send-Limits, send-Packet, send-Window
 from RattleIntegers.Integer use ltb_ℤ
 from native.List use get_elem?
@@ -73,13 +73,6 @@ TagAt at which entries = (entry : queue-Entry) × (get_elem? entries at ≡ Some
 abbrev pub Bounded : (naks drops : ℕ) → List queue-Entry → Type 0
 Bounded naks drops entries =
     (count 0 entries ≤ naks) × (count 1 entries ≤ drops) × ((which : ℕ) → 2 ≤ which → count which entries ≤ 1)
-
-abbrev pub Placed : queue-Place → (before after : ℕ) → Type 0
-Placed place before after = elim place [
-    queue-Place.Back ↦ after ≡ before + 1
-  | queue-Place.Replace at ↦ (at < before) × (after ≡ before)
-  | queue-Place.Merge at ↦ (at < before) × (after ≡ before)
-  | queue-Place.Full ↦ after ≡ before ]
 
 -- ---- The peer's clock
 
@@ -301,3 +294,7 @@ abbrev pub Remembered : (idle : ℕ) → (one two : Option callers-Caller) → (
 Remembered idle one two wake =
     Known idle wake one × Known idle wake two
     × ((a b : callers-Caller) → one ≡ Some a → two ≡ Some b → a.socket ≡ b.socket → a.sequence ≢ b.sequence)
+
+-- What a connection may open with: room for media in a packet, and for a packet in flight.
+abbrev pub Usable : handshake-Agreement → Type 0
+Usable agreed = (76 ≤ agreed.segment) × (1 ≤ agreed.flow) × (32 ≤ agreed.receive_payload) × (agreed.payload ≤ agreed.receive_payload)

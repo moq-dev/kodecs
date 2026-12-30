@@ -35,7 +35,6 @@ pub(super) struct Dialing {
 }
 
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "always boxed inside `State::Dialing`")]
 enum Phase {
 	Induction(Connect<InductionWait>),
 	Conclusion(Connect<ConclusionWait>),

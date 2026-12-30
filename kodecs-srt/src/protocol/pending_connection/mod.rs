@@ -1,10 +1,17 @@
 pub(crate) mod connect;
-mod hsv5;
 pub(crate) mod listen;
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
-use crate::packet::*;
+use crate::{
+	Instant,
+	api::{Agreement, Direction, Terms},
+	connection::ConnectionSettings,
+	options::*,
+	packet::*,
+	protocol::time::TimeBase,
+	settings::*,
+};
 
 /// Why a packet could not advance the handshake, which waits on for a valid one.
 #[derive(Debug, thiserror::Error)]
@@ -60,32 +67,69 @@ pub enum HandshakeError {
 	Direction,
 }
 
-// Strip the Rust-owned packet and address before advancing the protocol.
-fn handshake(packet: Packet) -> Result<(TimeStamp, HandshakeControlInfo), ConnectError> {
+/// The handshake in `packet`, and when it left.
+pub(crate) fn handshake(packet: Packet) -> Result<(TimeStamp, HandshakeControlInfo), ConnectError> {
 	match packet {
-		Packet::Control(ControlPacket {
-			timestamp,
-			control_type: ControlTypes::Handshake(shake),
-			..
-		}) => Ok((timestamp, shake)),
-		Packet::Control(_) => Err(ConnectError::HandshakeExpected),
+		Packet::Control(control) => match control.control_type {
+			ControlTypes::Handshake(shake) => Ok((control.timestamp, shake)),
+			_ => Err(ConnectError::HandshakeExpected),
+		},
 		Packet::Data(data) => Err(ConnectError::ControlExpected(data)),
 	}
 }
 
-impl From<&HandshakeControlInfo> for crate::api::Greeting {
-	fn from(shake: &HandshakeControlInfo) -> Self {
-		let (oversized, unsupported) = match &shake.info {
-			HandshakeVsInfo::V4(_) => (false, None),
-			HandshakeVsInfo::V5(info) => (info.oversized_sid, info.unsupported.map(Unsupported::into_core)),
-		};
-		Self {
-			kind: shake.shake_type.into(),
-			version: shake.info.version(),
-			cookie: shake.syn_cookie,
-			sequence: shake.init_seq_num.as_raw(),
-			oversized,
-			unsupported,
+impl ConnInitSettings {
+	/// What this side brings to a handshake as `socket`.
+	fn terms(&self, socket: SocketId) -> Terms {
+		// The handshake has whole milliseconds, of which it fits as many as a `Config` takes.
+		let millis = |latency: Duration| latency.as_millis().try_into().unwrap_or(u16::MAX);
+		Terms {
+			socket,
+			segment: self.max_segment_size,
+			flow: self.max_flow_size,
+			payload: self.max_payload_size,
+			send_ms: millis(self.send_latency),
+			receive_ms: millis(self.recv_latency),
+			direction: match self.encryption.as_ref().map(|encryption| encryption.direction) {
+				None => Direction::Plain,
+				Some(MediaDirection::Send) => Direction::Send,
+				Some(MediaDirection::Receive) => Direction::Receive,
+			},
+		}
+	}
+
+	/// The connection that both sides agreed to, as the last handshake from `remote` said it when it
+	/// arrived at `now`. This side's clock began at `start`.
+	fn open(
+		&self,
+		agreed: Agreement,
+		local_sockid: SocketId,
+		peer: &HandshakeControlInfo,
+		(remote, now, timestamp): (SocketAddr, Instant, TimeStamp),
+		(start, rtt): (Instant, Duration),
+	) -> ConnectionSettings {
+		ConnectionSettings {
+			remote,
+			rtt,
+			socket_start_time: start,
+			peer_clock: TimeBase::at(now, timestamp),
+			remote_sockid: peer.socket_id,
+			init_seq_num: peer.init_seq_num,
+			max_flow_size: PacketCount(agreed.flow),
+			max_payload_size: PacketSize(agreed.payload),
+			max_recv_payload_size: PacketSize(agreed.receive_payload),
+			send_tsbpd_latency: Duration::from_millis(agreed.send_ms.into()),
+			recv_tsbpd_latency: Duration::from_millis(agreed.receive_ms.into()),
+			local_sockid,
+			recv_buffer_size: self.recv_buffer_size,
+			send_buffer_size: self.send_buffer_size,
+			peer_idle_timeout: self.peer_idle_timeout,
+			too_late_packet_drop: agreed.drop_late,
+			peer_too_late_packet_drop: agreed.peer_drops_late,
+			peer_last_seen: now,
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

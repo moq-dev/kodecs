@@ -59,7 +59,7 @@ pub(crate) struct DataPacket {
 }
 
 impl DataPacket {
-	pub(crate) const HEADER_SIZE: usize = super::Packet::HEADER_SIZE.0 as usize;
+	pub(crate) const HEADER_SIZE: usize = super::Packet::HEADER_SIZE as usize;
 }
 
 bitflags! {
@@ -96,7 +96,7 @@ impl DataPacket {
 			encryption: DataEncryption::try_from(h.encryption)?,
 			retransmitted: h.retransmit,
 			message_number: MsgNumber(h.message),
-			timestamp: TimeStamp::from_micros(h.timestamp),
+			timestamp: TimeStamp(h.timestamp),
 			dest_sockid: SocketId(h.socket),
 			payload: buf.copy_to_bytes(buf.remaining()),
 		})
@@ -104,8 +104,8 @@ impl DataPacket {
 
 	pub(crate) fn serialize(&self, into: &mut impl BufMut) {
 		into.put_slice(&crate::api::encode_data(crate::api::Header {
-			sequence: self.seq_number.as_raw(),
-			message: self.message_number.as_raw(),
+			sequence: self.seq_number.0,
+			message: self.message_number.0,
 			location: self.message_loc.bits(),
 			ordered: self.in_order_delivery,
 			encryption: self.encryption as u8,
@@ -183,7 +183,7 @@ mod tests {
 				in_order_delivery,
 				encryption,
 				retransmitted,
-				message_number: MsgNumber::new_truncate(123),
+				message_number: MsgNumber(123),
 				timestamp: TimeStamp::from_micros(0),
 				dest_sockid: SocketId(0),
 				payload: Bytes::new(),

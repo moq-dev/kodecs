@@ -12,7 +12,7 @@ const MSS: PacketSize = PacketSize(1_500);
 /// The most packets in flight, as libsrt's `SRTO_FC` defaults to.
 const FLOW_WINDOW: PacketCount = PacketCount(25_600);
 /// The largest payload [`MSS`] leaves room for.
-const MAX_PAYLOAD: usize = (MSS.0 - Packet::HEADER_SIZE.0) as usize;
+const MAX_PAYLOAD: usize = (MSS.0 - Packet::HEADER_SIZE) as usize;
 /// 32 full packets, libsrt's smallest receive buffer.
 const MIN_BUFFER: usize = 32 * MAX_PAYLOAD;
 /// What the flow window can carry.

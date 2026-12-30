@@ -3,7 +3,7 @@
 pub(crate) mod key;
 pub(crate) mod stream;
 
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 
 use bytes::{Bytes, BytesMut};
 
@@ -115,11 +115,21 @@ struct EncryptionState {
 	until_retry: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 enum Rotation {
 	Idle,
 	Announced(KeyingMaterialMessage),
 	Acknowledged,
+}
+
+impl Debug for Rotation {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::Idle => "Idle",
+			Self::Announced(_) => "Announced",
+			Self::Acknowledged => "Acknowledged",
+		})
+	}
 }
 
 /// Sending would reuse an AES-CTR packet IV.
@@ -196,7 +206,7 @@ impl Encryption {
 			packet.serialize(buf);
 			return;
 		};
-		buf.reserve(Packet::SRT_HEADER_SIZE as usize + packet.payload.len());
+		buf.reserve(Packet::SRT_HEADER_SIZE + packet.payload.len());
 		// Let the wire codec write just the header, without cloning the shared payload.
 		DataPacket {
 			payload: Bytes::new(),
@@ -231,7 +241,7 @@ impl Encryption {
 			state.rotation = Rotation::Acknowledged;
 			Ok(())
 		} else {
-			Err(KeyMaterialError::InvalidRefreshResponse(km))
+			Err(KeyMaterialError::InvalidRefreshResponse)
 		}
 	}
 }

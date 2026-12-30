@@ -17,7 +17,7 @@
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
 //! the workflow.
 
-use std::{collections::HashMap, mem, net::SocketAddr, ops::RangeInclusive, time::Duration};
+use std::{collections::HashMap, mem, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 
@@ -31,7 +31,7 @@ use crate::{
 		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket,
 		HandshakeControlInfo, MsgNumber, Packet, PacketLocation, SeqNumber, ShakeType, SocketId, TimeStamp,
 	},
-	protocol::{handshake::Handshake, time::TimeBase},
+	protocol::time::TimeBase,
 	rng::Rng,
 	settings::CipherSettings,
 };
@@ -86,7 +86,7 @@ const TICK: Duration = Duration::from_millis(10);
 const HEADERS: u64 = 20 + 8 + 16;
 /// The smallest payload a handshake can negotiate: libsrt's smallest MSS, 76 bytes, less
 /// [`HEADERS`].
-const MIN_PAYLOAD: PacketSize = PacketSize(76 - HEADERS);
+const MIN_PAYLOAD: u64 = 76 - HEADERS;
 
 /// One datagram from a peer.
 #[derive(Debug)]
@@ -529,14 +529,13 @@ impl CallerRun {
 		assert_eq!(direction, self.run.encrypted, "connected without the keys asked for");
 		assert_eq!((settings.remote, settings.local_sockid), (server(), self.local_sockid));
 		assert!(
-			PacketCount(1) <= settings.max_flow_size && settings.max_flow_size <= ours.max_flow_size,
+			(1..=ours.max_flow_size.0).contains(&settings.max_flow_size.0),
 			"a flight window of {:?}",
 			settings.max_flow_size
 		);
 		assert!(
-			MIN_PAYLOAD <= settings.max_payload_size
-				&& settings.max_payload_size <= ours.max_payload_size
-				&& settings.max_payload_size <= settings.max_recv_payload_size
+			(MIN_PAYLOAD..=ours.max_payload_size.0).contains(&settings.max_payload_size.0)
+				&& settings.max_payload_size.0 <= settings.max_recv_payload_size.0
 				&& settings.max_recv_payload_size.0 + HEADERS <= ours.max_segment_size.0,
 			"payloads of {:?} sent and {:?} received",
 			settings.max_payload_size,
@@ -620,10 +619,10 @@ fn transmit(connection: &mut Connection, now: Instant) -> Option<Packet> {
 
 fn handshake(packet: &Packet) -> Option<&HandshakeControlInfo> {
 	match packet {
-		Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(shake),
-			..
-		}) => Some(shake),
+		Packet::Control(control) => match &control.control_type {
+			ControlTypes::Handshake(shake) => Some(shake),
+			_ => None,
+		},
 		_ => None,
 	}
 }
@@ -753,7 +752,7 @@ pub(crate) fn open_connection(encrypted: Option<MediaDirection>, init_seq_num: S
 			too_late_packet_drop: true,
 		},
 		cipher: encrypted.map(cipher),
-		handshake: Handshake::Connector,
+		response: None,
 	}
 }
 
@@ -857,16 +856,17 @@ pub fn seeds() -> Vec<Seed> {
 	let isn = SeqNumber::new_truncate(u32::MAX - 9);
 	let tick = Duration::from_millis(10);
 	let control = |control_type| {
-		Packet::Control(ControlPacket {
+		Packet::from(ControlPacket {
 			timestamp: TimeStamp::from_micros(0),
 			dest_sockid: SocketId(2),
 			control_type,
 		})
 	};
 	let lost = |range: std::ops::Range<u32>| CompressedLossList::from(isn + range.start..isn + range.end);
-	let drop = |range: RangeInclusive<u32>| ControlTypes::DropRequest {
-		msg_to_drop: MsgNumber::new_truncate(0),
-		range: isn + *range.start()..=isn + *range.end(),
+	let drop = |first, last| ControlTypes::DropRequest {
+		msg_to_drop: MsgNumber(0),
+		first: isn + first,
+		last: isn + last,
 	};
 
 	// The sender: a loss straddling the wrap, an acknowledgement inside it, and one past what
@@ -881,7 +881,7 @@ pub fn seeds() -> Vec<Seed> {
 			ControlTypes::Nak(lost(5..15)),
 			ControlTypes::Ack(Acknowledgement::Lite(isn + 12)),
 			ControlTypes::Nak(lost(14..30)),
-			drop(8..=12),
+			drop(8, 12),
 			ControlTypes::Ack(Acknowledgement::Lite(isn + 40)),
 		] {
 			// 20 ms encodes 200 ticks, enough for one 188-byte repair.
@@ -904,14 +904,14 @@ pub fn seeds() -> Vec<Seed> {
 			in_order_delivery: false,
 			encryption: DataEncryption::None,
 			retransmitted: false,
-			message_number: MsgNumber::new_truncate(offset),
+			message_number: MsgNumber(offset),
 			timestamp: TimeStamp::from_micros(offset * 1000),
 			dest_sockid: SocketId(2),
 			payload: PAYLOAD,
 		});
 		encode(&mut receiver, 0, tick, &serialize(&data));
 	}
-	encode(&mut receiver, 0, tick, &serialize(&control(drop(8..=11))));
+	encode(&mut receiver, 0, tick, &serialize(&control(drop(8, 11))));
 	seeds.push(Seed {
 		target: "srt_connection",
 		data: receiver,

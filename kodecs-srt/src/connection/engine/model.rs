@@ -12,6 +12,7 @@ use crate::{
 	connection::Config,
 	options::{Encryption, KeySize, PacketCount},
 	protocol::pending_connection::{
+		self,
 		connect::{ConclusionStep, Connect, InductionStep},
 		listen::{Listen, ListenPacketOutcome, induction_response},
 	},
@@ -89,14 +90,7 @@ fn handshake() -> Link {
 		seed(rng),
 	);
 	let (connect, induction) = connect.start();
-	let Packet::Control(ControlPacket {
-		timestamp,
-		control_type: ControlTypes::Handshake(induction),
-		..
-	}) = induction
-	else {
-		panic!("a call starts with a handshake");
-	};
+	let (timestamp, induction) = pending_connection::handshake(induction).expect("a call starts with a handshake");
 	let cookie = 7;
 	let answer = induction_response(&settings(None), SocketId(1), timestamp, induction, cookie);
 	let InductionStep::Concluding(connect, conclusion) = connect.handle_packet(answer, LISTENER, now) else {
@@ -107,13 +101,11 @@ fn handshake() -> Link {
 		panic!("the caller asks");
 	};
 	let listener = listen.accept(encryption(MediaDirection::Receive)).unwrap();
-	let Handshake::Listener { response, .. } = &listener.handshake else {
-		panic!("a listener answers");
-	};
-	let answer = Packet::Control(ControlPacket {
+	let response = listener.response.clone().expect("a listener answers");
+	let answer = Packet::from(ControlPacket {
 		timestamp: TimeStamp::MIN,
 		dest_sockid: listener.settings.remote_sockid,
-		control_type: response.as_ref().clone(),
+		control_type: ControlTypes::Handshake(response),
 	});
 	let Ok(ConclusionStep::Connected(caller)) = connect.handle_packet(answer, LISTENER, now) else {
 		panic!("the caller connects");
@@ -140,7 +132,7 @@ impl Peer {
 			engine: Engine::new(Opened {
 				settings: opened.settings.clone(),
 				cipher: opened.cipher.clone(),
-				handshake: opened.handshake.clone(),
+				response: opened.response.clone(),
 			}),
 			flight: VecDeque::new(),
 			closed: false,

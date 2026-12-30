@@ -15,6 +15,10 @@ use crate::{
 };
 
 use super::*;
+use crate::{
+	api::{HandshakeVsInfo, HsV5Info, SocketType, SrtHandshake},
+	support::*,
+};
 
 fn conn_addr() -> SocketAddr {
 	SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8765)
@@ -22,13 +26,6 @@ fn conn_addr() -> SocketAddr {
 
 const COOKIE: i32 = 0x1234_5678;
 const SOCKID: SocketId = SocketId(0x5eed);
-
-fn random<T>() -> T
-where
-	rand::distr::StandardUniform: rand::distr::Distribution<T>,
-{
-	test_rng().random()
-}
 
 /// A listener that answered an induction with `COOKIE`.
 fn listen() -> Listen<ConclusionWait> {
@@ -59,17 +56,14 @@ fn refusal(packet: Packet) -> RejectReason {
 	let shake = shake(packet);
 	assert_eq!(shake.info, HandshakeVsInfo::V5(HsV5Info::default()));
 	match shake.shake_type {
-		ShakeType::Rejection(reason) => reason,
+		ShakeType::Rejection(reason) => reason.try_into().unwrap(),
 		shake => panic!("expected a rejection, got {shake:?}"),
 	}
 }
 
 fn shake(packet: Packet) -> HandshakeControlInfo {
-	match packet {
-		Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(shake),
-			..
-		}) => shake,
+	match packet.control_type() {
+		Some(ControlTypes::Handshake(shake)) => shake,
 		packet => panic!("expected a handshake, got {packet:?}"),
 	}
 }
@@ -82,19 +76,19 @@ fn response(opened: Opened) -> Packet {
 
 fn test_conclusion() -> HandshakeControlInfo {
 	HandshakeControlInfo {
-		init_seq_num: random(),
+		init_seq_num: test_rng().sequence(),
 		max_segment_size: PacketSize(1316),
 		max_flow_size: PacketCount(256_000),
 		shake_type: ShakeType::Conclusion,
-		socket_id: random(),
+		socket_id: test_rng().socket(),
 		syn_cookie: COOKIE,
-		peer_addr: IpAddr::from([127, 0, 0, 1]),
+		peer_addr: localhost(),
 		info: HandshakeVsInfo::V5(HsV5Info {
 			ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-				version: SrtVersion::CURRENT,
-				flags: SrtShakeFlags::SUPPORTED,
-				send_latency: Duration::from_secs(1),
-				recv_latency: Duration::from_secs(2),
+				version: VERSION,
+				flags: flags::SUPPORTED,
+				send_latency: 1000,
+				recv_latency: 2000,
 			})),
 			..Default::default()
 		}),
@@ -102,9 +96,9 @@ fn test_conclusion() -> HandshakeControlInfo {
 }
 
 fn build_hs_pack(i: HandshakeControlInfo) -> Packet {
-	Packet::Control(ControlPacket {
+	Packet::from(ControlPacket {
 		timestamp: TimeStamp::from_micros(0),
-		dest_sockid: random(),
+		dest_sockid: test_rng().socket(),
 		control_type: ControlTypes::Handshake(i),
 	})
 }
@@ -133,9 +127,9 @@ fn correct() {
 fn response_carries_the_listeners_clock() {
 	let arrived = Instant::from_elapsed(Duration::from_secs(3));
 	for wait in [Duration::ZERO, Duration::from_secs(1)] {
-		let request = Packet::Control(ControlPacket {
+		let request = Packet::from(ControlPacket {
 			timestamp: TimeStamp::from_micros(7_000_000),
-			dest_sockid: random(),
+			dest_sockid: test_rng().socket(),
 			control_type: ControlTypes::Handshake(test_conclusion()),
 		});
 		let ListenPacketOutcome::RequestAccess(listen, _) = listen().handle_packet(arrived, request) else {
@@ -160,14 +154,14 @@ fn send_data_packet() {
 	let l = listen();
 
 	let dp = DataPacket {
-		seq_number: random(),
+		seq_number: test_rng().sequence(),
 		message_loc: PacketLocation::ONLY,
 		in_order_delivery: false,
 		encryption: DataEncryption::None,
 		retransmitted: false,
-		message_number: random(),
+		message_number: MsgNumber(7),
 		timestamp: TimeStamp::from_micros(0),
-		dest_sockid: random(),
+		dest_sockid: test_rng().socket(),
 		payload: Bytes::from(&b"asdf"[..]),
 	};
 	assert_matches!(
@@ -184,9 +178,9 @@ fn send_ack2() {
 	assert_matches!(
 		l.handle_packet(
 			Instant::ZERO,
-			Packet::Control(ControlPacket {
+			Packet::from(ControlPacket {
 				timestamp: TimeStamp::from_micros(0),
-				dest_sockid: random(),
+				dest_sockid: test_rng().socket(),
 				control_type: a2.clone()
 			}),
 		),
@@ -241,7 +235,7 @@ fn reject() {
 #[test]
 fn refuses_before_access_control() {
 	let filter = HsV5Info {
-		unsupported: Some(Unsupported::Filter),
+		unsupported: Some(api::Unsupported::Filter),
 		..v5(test_conclusion())
 	};
 	let long_stream_id = HsV5Info {
@@ -308,10 +302,10 @@ fn key_material(passphrase: &str, key_size: KeySize) -> KeyingMaterialMessage {
 fn refuses_mismatched_key_material() {
 	let unsecure = |resp| assert_eq!(resp, Err(CoreRejectReason::Unsecure.into()));
 	let request = || {
-		Some(SrtControlPacket::KeyRefreshRequest(Box::new(key_material(
+		Some(SrtControlPacket::KeyRefreshRequest(key_material(
 			"passphrase1",
 			KeySize::AES128,
-		))))
+		)))
 	};
 	let pass = || Some(encryption("passphrase1", KeySize::AES128));
 
@@ -319,10 +313,10 @@ fn refuses_mismatched_key_material() {
 	unsecure(conclude_with_keys(request(), None));
 	// A response in place of a request.
 	unsecure(conclude_with_keys(
-		Some(SrtControlPacket::KeyRefreshResponse(Box::new(key_material(
+		Some(SrtControlPacket::KeyRefreshResponse(key_material(
 			"passphrase1",
 			KeySize::AES128,
-		)))),
+		))),
 		pass(),
 	));
 	// No keys for a listener with a passphrase.
@@ -342,8 +336,8 @@ fn enforces_the_listener_minimum() {
 	let km = key_material("passphrase1", AES128);
 	let shake = HandshakeControlInfo {
 		info: HandshakeVsInfo::V5(HsV5Info {
-			key_size: AES256,
-			ext_km: Some(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
+			key_size: AES256.as_raw(),
+			ext_km: Some(SrtControlPacket::KeyRefreshRequest(km)),
 			..v5(test_conclusion())
 		}),
 		..test_conclusion()
@@ -361,15 +355,15 @@ fn enforces_the_listener_minimum() {
 fn accepts_the_callers_key_size() {
 	let km = key_material("passphrase1", KeySize::AES128);
 	let resp = conclude_with_keys(
-		Some(SrtControlPacket::KeyRefreshRequest(Box::new(km.clone()))),
+		Some(SrtControlPacket::KeyRefreshRequest(km.clone())),
 		Some(encryption("passphrase1", KeySize::Unspecified)),
 	);
 	let opened = resp.expect("a connection");
 	let cipher = opened.cipher.as_ref().expect("an encrypted connection");
 	assert_eq!(cipher.stream_keys.key_size(), KeySize::AES128);
 	let info = v5(shake(response(opened)));
-	assert_eq!(info.key_size, KeySize::AES128);
-	assert_eq!(info.ext_km, Some(SrtControlPacket::KeyRefreshResponse(Box::new(km))));
+	assert_eq!(info.key_size, KeySize::AES128.as_raw());
+	assert_eq!(info.ext_km, Some(SrtControlPacket::KeyRefreshResponse(km)));
 }
 
 #[test]

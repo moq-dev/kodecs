@@ -1,40 +1,56 @@
-//! HSv5 caller and listener transitions. Rust owns the sockets, clocks, keys
-//! and the packets kept for retransmission. Only wire fields cross this boundary.
-use crate::extension::Unsupported;
+//! HSv5 caller and listener transitions, and the packets they send. Rust owns the sockets, clocks,
+//! and keys. Keys cross this boundary only wrapped.
+use crate::control::{ControlPacket, ControlTypes, HandshakeControlInfo, HandshakeVsInfo, ShakeType, SocketType};
+use crate::extension::{HsV5Info, KeyingMaterialMessage, SrtControlPacket, SrtHandshake, Unsupported, bare, key_len};
+use crate::numbers::{SeqNumber, SocketId, TimeStamp};
+use crate::options::{PacketCount, PacketSize};
 
-const INDUCTION: i32 = 1;
-const CONCLUSION: i32 = -1;
+/// The SRT version that this crate says it is: 1.3.1.
+pub const VERSION: u32 = 0x1_0301;
 // libsrt's minimum SRTO_MSS. A smaller segment can prevent fragmentation progress.
 const MIN_MSS: u64 = 76;
 const SEND: u32 = 1;
 const RECEIVE: u32 = 2;
 const LATE_DROP: u32 = 8;
 
+// The refusals that libsrt gives for the same.
+const ROGUE: i32 = 1004;
+const UNSECURE: i32 = 1011;
+const CONGESTION: i32 = 1013;
+const FILTER: i32 = 1014;
+const GROUP: i32 = 1015;
+const BAD_MODE: i32 = 2405;
+
 #[derive(Clone, Copy, Drop)]
 pub enum Direction { Plain, Send, Receive }
 
+/// What one side brings to a handshake.
 #[derive(Clone, Copy, Drop)]
-pub struct Offer {
-    pub segment: u64,
-    pub flow: u64,
-    pub send_ms: u64,
-    pub receive_ms: u64,
-    pub flags: u32,
+pub struct Terms {
+    pub socket: SocketId,
+    pub segment: PacketSize,
+    pub flow: PacketCount,
+    /// The largest payload that it sends, or 0 for all that a segment has room for.
+    pub payload: PacketSize,
+    pub send_ms: u16,
+    pub receive_ms: u16,
+    pub direction: Direction,
 }
 
+/// What both sides keep to.
 #[derive(Clone, Copy, Drop)]
 pub struct Agreement {
     pub segment: u64,
     pub flow: u64,
     pub payload: u64,
     pub receive_payload: u64,
-    pub send_ms: u64,
-    pub receive_ms: u64,
+    pub send_ms: u16,
+    pub receive_ms: u16,
     pub drop_late: bool,
     pub peer_drops_late: bool,
 }
 
-pub fn advertise(direction: Direction) -> u32 {
+fn advertise(direction: Direction) -> u32 {
     // HaiCrypt, periodic NAKs and the retransmission flag.
     let common = 4 | 16 | 32;
     match direction {
@@ -52,47 +68,162 @@ fn compatible(direction: Direction, peer: u32) -> bool {
     }
 }
 
-pub fn wire_millis(micros: u64) -> u64 {
-    micros / 1000
-}
-
-pub fn limits(local: u64, peer: u64) -> u64 {
+fn smaller(local: u64, peer: u64) -> u64
+    ensures { result ≡ min local peer }
+{
     if local < peer { local } else { peer }
 }
 
-fn latency(local: u64, peer: u64) -> u64 {
+fn longer(local: u16, peer: u16) -> u16
+    ensures { result ≡ max local peer }
+{
     if local > peer { local } else { peer }
 }
 
-pub fn negotiate(local: Offer, peer: Offer, cap: u64) -> Agreement {
-    let segment = limits(local.segment, peer.segment);
+fn agree(terms: Terms, peer: &HandshakeControlInfo, asked: SrtHandshake) -> Agreement
+    ensures segment { result.segment ≡ min terms.segment.field-0 peer.now.max_segment_size.field-0 }
+    ensures flow { result.flow ≡ min terms.flow.field-0 peer.now.max_flow_size.field-0 }
+    ensures payload { result.payload ≤ result.receive_payload }
+    ensures room { result.receive_payload ≡ result.segment - 44 }
+{
+    let segment = smaller(terms.segment.0, peer.max_segment_size.0);
     // libsrt subtracts the IPv4, UDP and SRT headers from the MSS.
     let available = segment.saturating_sub(20 + 8 + 16);
-    let payload = if cap == 0 { available } else { limits(cap, available) };
+    let payload = if terms.payload.0 == 0 { available } else { smaller(terms.payload.0, available) };
     Agreement {
         segment, payload, receive_payload: available,
-        flow: limits(local.flow, peer.flow),
-        send_ms: latency(local.send_ms, peer.receive_ms),
-        receive_ms: latency(local.receive_ms, peer.send_ms),
-        drop_late: peer.flags & SEND != 0,
-        peer_drops_late: peer.flags & (RECEIVE | LATE_DROP) == (RECEIVE | LATE_DROP),
+        flow: smaller(terms.flow.0, peer.max_flow_size.0),
+        send_ms: longer(terms.send_ms, asked.recv_latency),
+        receive_ms: longer(terms.receive_ms, asked.send_latency),
+        drop_late: asked.flags & SEND != 0,
+        peer_drops_late: asked.flags & (RECEIVE | LATE_DROP) == (RECEIVE | LATE_DROP),
+    }
+}
+
+/// The packet that starts a call.
+pub fn induction(terms: Terms, sequence: SeqNumber, peer_addr: [u8; 16]) -> ControlPacket {
+    ControlPacket {
+        timestamp: TimeStamp(0),
+        dest_sockid: SocketId(0),
+        control_type: ControlTypes::Handshake(HandshakeControlInfo {
+            init_seq_num: sequence,
+            max_segment_size: terms.segment,
+            max_flow_size: terms.flow,
+            shake_type: ShakeType::Induction,
+            socket_id: terms.socket,
+            syn_cookie: 0,
+            peer_addr,
+            info: HandshakeVsInfo::V4(SocketType::Datagram),
+        }),
+    }
+}
+
+/// A listener's answer to an induction, which it keeps nothing of but its `cookie`.
+pub fn welcome(terms: Terms, timestamp: TimeStamp, caller: &HandshakeControlInfo, cookie: i32) -> ControlPacket {
+    ControlPacket {
+        timestamp,
+        dest_sockid: caller.socket_id,
+        control_type: ControlTypes::Handshake(HandshakeControlInfo {
+            max_segment_size: PacketSize(smaller(terms.segment.0, caller.max_segment_size.0)),
+            max_flow_size: PacketCount(smaller(terms.flow.0, caller.max_flow_size.0)),
+            socket_id: terms.socket,
+            syn_cookie: cookie,
+            info: HandshakeVsInfo::V5(bare()),
+            ..caller.clone()
+        }),
+    }
+}
+
+/// What a caller asks for once the listener answered with a cookie. Its own clock starts as this
+/// leaves: libsrt anchors every later timestamp at this one's arrival, so to echo the listener's
+/// clock would skew its playout.
+pub fn conclusion(terms: Terms, listener: &HandshakeControlInfo, sequence: SeqNumber, key_size: u8,
+                  keys: Option<KeyingMaterialMessage>, sid: Option<String>) -> ControlPacket {
+    // An empty stream id has no extension: a zero-length block is malformed on the wire.
+    let sid = match sid {
+        Some(id) if !id.is_empty() => Some(id),
+        _ => None,
+    };
+    let asked = SrtHandshake {
+        version: VERSION,
+        flags: advertise(terms.direction),
+        send_latency: terms.send_ms,
+        recv_latency: terms.receive_ms,
+    };
+    let info = HsV5Info {
+        key_size,
+        ext_hs: Some(SrtControlPacket::HandshakeRequest(asked)),
+        ext_km: match keys { Some(keys) => Some(SrtControlPacket::KeyRefreshRequest(keys)), None => None },
+        sid,
+        ..bare()
+    };
+    ControlPacket {
+        timestamp: TimeStamp(0),
+        dest_sockid: SocketId(0),
+        control_type: ControlTypes::Handshake(HandshakeControlInfo {
+            init_seq_num: sequence,
+            shake_type: ShakeType::Conclusion,
+            socket_id: terms.socket,
+            info: HandshakeVsInfo::V5(info),
+            ..listener.clone()
+        }),
+    }
+}
+
+/// A listener's answer to a caller that it takes, echoing the keys that it unwrapped, if any, of
+/// this size.
+pub fn consent(terms: Terms, caller: &HandshakeControlInfo, agreed: Agreement, key_size: u8) -> HandshakeControlInfo {
+    let given = SrtHandshake {
+        version: VERSION,
+        flags: advertise(terms.direction),
+        send_latency: agreed.send_ms,
+        recv_latency: agreed.receive_ms,
+    };
+    let ext_km = match sent_keys(caller) {
+        Some(keys) => Some(SrtControlPacket::KeyRefreshResponse(keys.clone())),
+        None => None,
+    };
+    let sid = match &caller.info {
+        HandshakeVsInfo::V5(info) => info.sid.clone(),
+        HandshakeVsInfo::V4(_) => None,
+    };
+    let ext_hs = Some(SrtControlPacket::HandshakeResponse(given));
+    HandshakeControlInfo {
+        max_segment_size: PacketSize(agreed.segment),
+        max_flow_size: PacketCount(agreed.flow),
+        shake_type: ShakeType::Conclusion,
+        socket_id: terms.socket,
+        info: HandshakeVsInfo::V5(HsV5Info { key_size, ext_hs, ext_km, sid, ..bare() }),
+        ..caller.clone()
+    }
+}
+
+/// The refusal that goes in place of this response, or that answers this request from `socket`. It
+/// carries no extensions, as libsrt's doesn't, so it holds no keys and nothing of a size that the
+/// caller chose.
+pub fn refuse(shake: &HandshakeControlInfo, socket: SocketId, reason: i32) -> HandshakeControlInfo {
+    HandshakeControlInfo {
+        shake_type: ShakeType::Rejection(reason),
+        socket_id: socket,
+        info: match &shake.info {
+            HandshakeVsInfo::V4(socket) => HandshakeVsInfo::V4(*socket),
+            HandshakeVsInfo::V5(_) => HandshakeVsInfo::V5(bare()),
+        },
+        init_seq_num: shake.init_seq_num,
+        max_segment_size: shake.max_segment_size,
+        max_flow_size: shake.max_flow_size,
+        syn_cookie: shake.syn_cookie,
+        peer_addr: shake.peer_addr,
     }
 }
 
 #[derive(Clone, Copy, Drop)]
-pub struct Greeting {
-    pub kind: i32,
-    pub version: u32,
-    pub cookie: i32,
-    pub sequence: u32,
-    pub oversized: bool,
-    pub unsupported: Option<Unsupported>,
-}
-
-#[derive(Clone, Copy, Drop)]
 pub enum Phase {
+    /// A caller waits for the cookie.
     Induction,
-    Conclusion(i32, u32),
+    /// It sent this one back, for a connection that starts at the sequence number.
+    Conclusion(i32, SeqNumber),
+    /// A listener waits for this cookie.
     Listener(i32),
 }
 
@@ -100,103 +231,143 @@ pub enum Phase {
 pub enum Step {
     Ignore,
     WrongHost,
-    WrongVersion,
+    /// The peer's version.
+    WrongVersion(u32),
     WrongCookie,
     ExpectedInduction,
     ExpectedConclusion,
-    SendConclusion,
-    Refused,
-    CheckResponse,
-    Rogue,
-    Unsupported(Unsupported),
-    RequestAccess,
+    /// Whatever the phase waited for came.
+    Proceed,
+    /// The peer refused for this reason.
+    Refused(i32),
+    /// Refuse the peer for this reason.
+    Refuse(i32),
 }
 
-pub fn addressed(local: u32, destination: u32) -> bool { local == destination }
-
-pub fn advance(phase: Phase, peer: Greeting, same_host: bool) -> Step {
+pub fn advance(phase: Phase, peer: &HandshakeControlInfo, same_host: bool) -> Step {
+    let extensions = match &peer.info {
+        HandshakeVsInfo::V4(_) => Err(4),
+        HandshakeVsInfo::V5(info) => Ok(info),
+    };
     match phase {
         Phase::Induction => {
-            if peer.kind != INDUCTION { return Step::ExpectedInduction; }
-            if peer.version != 5 { return Step::WrongVersion; }
+            if peer.shake_type != ShakeType::Induction { return Step::ExpectedInduction; }
+            if let Err(version) = extensions { return Step::WrongVersion(version); }
             if !same_host { return Step::WrongHost; }
-            Step::SendConclusion
+            Step::Proceed
         }
         Phase::Conclusion(cookie, sequence) => {
             // libsrt can rebuild a response to a retry with a zero cookie.
-            if (peer.cookie != 0 && peer.cookie != cookie) || peer.sequence != sequence {
+            if (peer.syn_cookie != 0 && peer.syn_cookie != cookie) || peer.init_seq_num != sequence {
                 return Step::Ignore;
             }
-            if peer.kind == INDUCTION { return Step::Ignore; }
-            if peer.kind >= 1000 {
-                return if same_host { Step::Refused } else { Step::WrongHost };
+            match peer.shake_type {
+                ShakeType::Induction => return Step::Ignore,
+                ShakeType::Rejection(reason) => {
+                    return if same_host { Step::Refused(reason) } else { Step::WrongHost };
+                }
+                ShakeType::Conclusion => {}
+                _ => return Step::ExpectedConclusion,
             }
-            if peer.kind != CONCLUSION { return Step::ExpectedConclusion; }
-            if peer.version != 5 { return Step::WrongVersion; }
+            if let Err(version) = extensions { return Step::WrongVersion(version); }
             if !same_host { return Step::WrongHost; }
-            Step::CheckResponse
+            Step::Proceed
         }
         Phase::Listener(cookie) => {
-            if peer.kind != CONCLUSION { return Step::ExpectedConclusion; }
-            if peer.version != 5 { return Step::WrongVersion; }
-            if peer.cookie != cookie { return Step::WrongCookie; }
+            if peer.shake_type != ShakeType::Conclusion { return Step::ExpectedConclusion; }
+            let info = match extensions {
+                Ok(info) => info,
+                Err(version) => return Step::WrongVersion(version),
+            };
+            if peer.syn_cookie != cookie { return Step::WrongCookie; }
             // Refuse unsupported requests before handing anything to the application.
-            if peer.oversized { return Step::Rogue; }
-            if let Some(feature) = peer.unsupported { return Step::Unsupported(feature); }
-            Step::RequestAccess
+            if info.oversized_sid { return Step::Refuse(ROGUE); }
+            match info.unsupported {
+                Some(Unsupported::Congestion) => Step::Refuse(CONGESTION),
+                Some(Unsupported::Filter) => Step::Refuse(FILTER),
+                Some(Unsupported::Group) => Step::Refuse(GROUP),
+                None => Step::Proceed,
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, Drop)]
-pub enum Block { Missing, Request, Response }
-
-#[derive(Clone, Copy, Drop)]
-pub struct Transmission {
-    pub hs: Block,
-    pub keys: Block,
-    pub flags: u32,
-}
-
+/// What a caller makes of the listener's answer.
 #[derive(Clone, Copy, Drop)]
 pub enum Answer {
-    Open, Ignore, FlowWindow, Unsupported(Unsupported), PacketSize,
-    Encryption, MissingHandshake, ExpectedResponse, Direction,
+    Open(Agreement),
+    Ignore,
+    FlowWindow,
+    Unsupported(Unsupported),
+    PacketSize,
+    Encryption,
+    WrongVersion,
+    MissingHandshake,
+    ExpectedResponse,
+    Direction,
 }
 
-pub fn answer(peer: Greeting, agreed: Agreement, direction: Direction, reply: Transmission,
-              sent_keys: bool, echoed: bool) -> Answer {
-    if agreed.flow == 0 { return Answer::FlowWindow; }
-    if peer.oversized { return Answer::Ignore; }
-    if let Some(feature) = peer.unsupported { return Answer::Unsupported(feature); }
-    if agreed.segment < MIN_MSS { return Answer::PacketSize; }
-    match reply.keys {
-        Block::Missing if !sent_keys => {}
-        Block::Response if sent_keys && echoed => {}
+/// The keys that a caller sent.
+fn sent_keys(shake: &HandshakeControlInfo) -> Option<&KeyingMaterialMessage> {
+    match &shake.info {
+        HandshakeVsInfo::V5(HsV5Info { ext_km: Some(SrtControlPacket::KeyRefreshRequest(keys)), .. }) => Some(keys),
+        _ => None,
+    }
+}
+
+/// Checks the answer to this conclusion.
+pub fn answer(terms: Terms, conclusion: &HandshakeControlInfo, peer: &HandshakeControlInfo) -> Answer
+    ensures opens { (agreed : types.handshake-Agreement) → result ≡ types.handshake-Answer.Open agreed → specs.Usable agreed }
+{
+    let HandshakeVsInfo::V5(info) = &peer.info else { return Answer::WrongVersion };
+    if terms.flow.0 == 0 || peer.max_flow_size.0 == 0 { return Answer::FlowWindow; }
+    if info.oversized_sid { return Answer::Ignore; }
+    if let Some(feature) = info.unsupported { return Answer::Unsupported(feature); }
+    if smaller(terms.segment.0, peer.max_segment_size.0) < MIN_MSS { return Answer::PacketSize; }
+    match (sent_keys(conclusion), &info.ext_km) {
+        (None, None) => {}
+        (Some(sent), Some(SrtControlPacket::KeyRefreshResponse(echo))) if sent == echo => {}
         _ => return Answer::Encryption,
     }
-    match reply.hs {
-        Block::Missing => Answer::MissingHandshake,
-        Block::Request => Answer::ExpectedResponse,
-        Block::Response => if compatible(direction, reply.flags) { Answer::Open } else { Answer::Direction },
-    }
+    let given = match &info.ext_hs {
+        Some(SrtControlPacket::HandshakeResponse(given)) => *given,
+        Some(SrtControlPacket::HandshakeRequest(_)) => return Answer::ExpectedResponse,
+        _ => return Answer::MissingHandshake,
+    };
+    if !compatible(terms.direction, given.flags) { return Answer::Direction; }
+    let agreed = agree(terms, peer, given);
+    Answer::Open(agreed)
 }
 
+/// What a listener makes of a caller that the application took.
 #[derive(Clone, Copy, Drop)]
-pub enum Access { Plain, Unwrap, Rogue, Unsecure, BadMode }
+pub enum Access {
+    Plain(Agreement),
+    /// First its keys have to unwrap.
+    Unwrap(Agreement),
+    Refuse(i32),
+}
 
-pub fn access(agreed: Agreement, direction: Direction, request: Transmission) -> Access {
-    if agreed.segment < MIN_MSS || agreed.flow == 0 { return Access::Rogue; }
-    if !matches!(request.hs, Block::Request) { return Access::Rogue; }
-    match (direction, request.keys) {
-        (Direction::Plain, Block::Missing) => Access::Plain,
-        (Direction::Plain, _) => Access::Unsecure,
-        (_, Block::Request) => if compatible(direction, request.flags) { Access::Unwrap } else { Access::BadMode },
-        _ => Access::Unsecure,
+pub fn access(terms: Terms, peer: &HandshakeControlInfo) -> Access
+    ensures plain { (agreed : types.handshake-Agreement) → result ≡ types.handshake-Access.Plain agreed → specs.Usable agreed }
+    ensures unwrap { (agreed : types.handshake-Agreement) → result ≡ types.handshake-Access.Unwrap agreed → specs.Usable agreed }
+{
+    let HandshakeVsInfo::V5(info) = &peer.info else { return Access::Refuse(ROGUE) };
+    let Some(SrtControlPacket::HandshakeRequest(asked)) = &info.ext_hs else { return Access::Refuse(ROGUE) };
+    let agreed = agree(terms, peer, *asked);
+    if agreed.segment < MIN_MSS || agreed.flow == 0 { return Access::Refuse(ROGUE); }
+    match (terms.direction, &info.ext_km) {
+        (Direction::Plain, None) => Access::Plain(agreed),
+        (Direction::Plain, Some(_)) => Access::Refuse(UNSECURE),
+        (_, Some(SrtControlPacket::KeyRefreshRequest(_))) => {
+            if compatible(terms.direction, asked.flags) { Access::Unwrap(agreed) } else { Access::Refuse(BAD_MODE) }
+        }
+        _ => Access::Refuse(UNSECURE),
     }
 }
 
-// A listener may replace its answer with a refusal until the first transmission.
-pub fn response(sent: bool, take: bool) -> (bool, bool) {
-    (!sent, sent || take)
+/// The size of the keys that a caller sent, if it sent any.
+pub fn offered(peer: &HandshakeControlInfo) -> Option<usize> {
+    let keys = sent_keys(peer)?;
+    Some(key_len(keys.key_flags, keys.wrapped_keys.len()))
 }

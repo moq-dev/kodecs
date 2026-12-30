@@ -16,11 +16,13 @@ Licensed under [Apache-2.0](LICENSE), as the upstream crate is.
 
 ## Implementation and verification
 
-The native Rattle core handles packet framing, loss lists, sequence and message
-numbers, option bounds, HSv5 negotiation, the sender's and receiver's ARQ
-windows, timed delivery with drift correction, round-trip estimates, pacing and
-the other timers, the control queue, what an open connection does in each turn
-and how it closes, and which callers a listener remembers. Rattle proves
+The native Rattle core parses and writes control packets and data headers, and
+handles loss lists, sequence numbers, option bounds, both sides' handshakes with
+every HSv5 extension, the cutting of messages into packets, the sender's and
+receiver's ARQ windows, the ACKs and NAKs that answer them, timed delivery with
+drift correction, round-trip estimates, pacing and the other timers, the queue of
+control packets, statistics, what an open connection does in each turn and how it
+closes, and which callers a listener remembers. Rattle proves
 termination and absence of panics on its MIR. Contracts also cover:
 
 - Modular arithmetic, the 512-byte stream ID limit and progress through NAKs.
@@ -33,12 +35,15 @@ termination and absence of panics on its MIR. Contracts also cover:
   receiver waits only for a repair, for more packets or for the playout time.
 - Timers. An open connection never asks to be woken at once unless one of its
   deadlines is due, and a pacer without credit always waits.
+- Handshakes. Whatever a peer offers, a connection that opens can receive a
+  payload of at least 32 bytes, has room for a packet in flight, and sends no
+  payload larger than the agreed packets hold. A listener answers a caller once, then only its repeats.
 - Callers. An address holds at most two, never the same one twice, and is checked
   no later than either of their deadlines.
 
-Rust owns the driver API, payload bytes, packet buffers, addresses, randomness,
-keyed listener cookies, RustCrypto operations, counters and logs, and carries out
-what each step of the core decides. Klaw models, property tests, fuzzing, a
+Rust owns the driver API, payload bytes, addresses, randomness, keyed listener
+cookies, RustCrypto operations and logs, and carries out what each step of the
+core decides. Klaw models, property tests, fuzzing, a
 simulated lossy link and interoperability with libsrt test that shell, and the
 generated Rust with its runtime. These layers are outside the MIR proof.
 

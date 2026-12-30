@@ -12,32 +12,29 @@ use crate::{
 };
 
 use super::*;
+use crate::{
+	api::{HandshakeVsInfo, HsV5Info},
+	support::localhost,
+};
 
 const TEST_SOCKID: SocketId = SocketId(7655);
-
-fn random<T>() -> T
-where
-	rand::distr::StandardUniform: rand::distr::Distribution<T>,
-{
-	test_rng().random()
-}
 
 #[test]
 fn reject() {
 	let (c, _) = test_connect(Some("#!::u=test".parse().unwrap())).start();
 
-	let first = Packet::Control(ControlPacket {
+	let first = Packet::from(ControlPacket {
 		timestamp: TimeStamp::from_micros(0),
 		dest_sockid: TEST_SOCKID,
 		control_type: ControlTypes::Handshake(HandshakeControlInfo {
 			syn_cookie: 5554,
 			socket_id: SocketId(5678),
 			info: HandshakeVsInfo::V5(HsV5Info::default()),
-			init_seq_num: random(),
+			init_seq_num: test_rng().sequence(),
 			max_segment_size: PacketSize(8192),
 			max_flow_size: PacketCount(1234),
 			shake_type: ShakeType::Induction,
-			peer_addr: [127, 0, 0, 1].into(),
+			peer_addr: localhost(),
 		}),
 	});
 
@@ -45,29 +42,27 @@ fn reject() {
 		panic!("expected conclusion transition");
 	};
 	assert_matches!(
-		packet,
-		Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(HandshakeControlInfo {
-				shake_type: ShakeType::Conclusion,
-				socket_id,
-				syn_cookie: 5554,
-				..
-			}), ..
-		}) if socket_id == TEST_SOCKID
+		packet.control_type(),
+		Some(ControlTypes::Handshake(HandshakeControlInfo {
+			shake_type: ShakeType::Conclusion,
+			socket_id,
+			syn_cookie: 5554,
+			..
+		})) if socket_id == TEST_SOCKID
 	);
 
 	// send rejection
-	let rejection = Packet::Control(ControlPacket {
+	let rejection = Packet::from(ControlPacket {
 		timestamp: TimeStamp::from_micros(0),
 		dest_sockid: TEST_SOCKID,
 		control_type: ControlTypes::Handshake(HandshakeControlInfo {
 			init_seq_num: c.starting_send_seqnum,
 			max_segment_size: PacketSize(8192),
 			max_flow_size: PacketCount(1234),
-			shake_type: ShakeType::Rejection(RejectReason::Server(ServerRejectReason::BadMode)),
+			shake_type: ShakeType::Rejection(RejectReason::Server(ServerRejectReason::BadMode).into()),
 			socket_id: SocketId(5678),
 			syn_cookie: 5554,
-			peer_addr: [127, 0, 0, 1].into(),
+			peer_addr: localhost(),
 			info: HandshakeVsInfo::V5(HsV5Info::default()),
 		}),
 	});
@@ -102,18 +97,18 @@ fn assert_listener_anchors_the_callers_clock(lost: Option<Duration>) {
 	let caller: SocketAddr = ([127, 0, 0, 1], 7777).into();
 	let (c, _) = test_connect(None).start();
 	// The listener's clock is far from the caller's.
-	let induction = Packet::Control(ControlPacket {
+	let induction = Packet::from(ControlPacket {
 		timestamp: TimeStamp::from_micros(5_000_000),
 		dest_sockid: TEST_SOCKID,
 		control_type: ControlTypes::Handshake(HandshakeControlInfo {
 			syn_cookie: 5554,
 			socket_id: SocketId(5678),
 			info: HandshakeVsInfo::V5(HsV5Info::default()),
-			init_seq_num: random(),
+			init_seq_num: test_rng().sequence(),
 			max_segment_size: PacketSize(1500),
 			max_flow_size: PacketCount(8192),
 			shake_type: ShakeType::Induction,
-			peer_addr: [127, 0, 0, 1].into(),
+			peer_addr: localhost(),
 		}),
 	});
 	let sent = Instant::from_elapsed(Duration::from_secs(2));

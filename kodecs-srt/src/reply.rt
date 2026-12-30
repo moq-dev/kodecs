@@ -1,0 +1,83 @@
+//! A listener's answer to the caller that it took. It leaves before anything else, and again when the
+//! caller repeats its conclusion.
+use crate::clock::later;
+use crate::control::{ControlPacket, ControlTypes, HandshakeControlInfo, ShakeType};
+use crate::engine::RETRY;
+use crate::handshake::refuse;
+use crate::numbers::SocketId;
+
+#[derive(Drop)]
+pub struct Reply {
+    shake: HandshakeControlInfo,
+    /// The caller's socket.
+    caller: SocketId,
+    sent: bool,
+    /// From when a repeat may leave.
+    from: Option<u128>,
+    ghost once: { from ≢ None → sent ≡ true },
+}
+
+impl Reply {
+    pub fn new(shake: HandshakeControlInfo, caller: SocketId) -> Reply {
+        Reply { shake, caller, sent: false, from: None }
+    }
+
+    /// Whether the caller got no answer yet.
+    pub fn is_unsent(&self) -> bool
+        ensures { result ≡ not self.now.sent }
+    {
+        !self.sent
+    }
+
+    /// The answer, the first time.
+    pub fn take(&mut self) -> Option<ControlTypes>
+        ensures sent { self.new.sent ≡ true }
+        ensures once { self.old.sent ≡ true → result ≡ None }
+    {
+        if self.sent {
+            return None;
+        }
+        self.sent = true;
+        Some(ControlTypes::Handshake(self.shake.clone()))
+    }
+
+    /// A refusal in place of an answer that has yet to leave.
+    pub fn refuse(&mut self, reason: i32) -> Option<ControlTypes>
+        ensures sent { self.new.sent ≡ true }
+        ensures once { self.old.sent ≡ true → result ≡ None }
+    {
+        if self.sent {
+            return None;
+        }
+        self.sent = true;
+        Some(ControlTypes::Handshake(refuse(&self.shake, self.shake.socket_id, reason)))
+    }
+
+    /// The answer left at `now`. The caller's repeats and those of its conclusion share one. Half the
+    /// caller's interval is left for a delay and the jitter.
+    pub fn left(&mut self, now: u128) {
+        self.sent = true;
+        self.from = Some(later(now, RETRY / 2));
+    }
+
+    /// The answer to one more handshake, only if it left, and not too soon after.
+    pub fn again(&mut self, now: u128) -> Option<ControlTypes>
+        ensures { result ≢ None → (self.old.sent ≡ true) × (self.new.from ≡ None) × ((at : ℕ) × (self.old.from ≡ Some at) × (at ≤ now)) }
+    {
+        let from = self.from?;
+        if now < from {
+            return None;
+        }
+        self.from = None;
+        Some(ControlTypes::Handshake(self.shake.clone()))
+    }
+
+    /// Whether the packet is this caller's conclusion once more, so it can't know our socket id.
+    pub fn repeats(&self, packet: &ControlPacket) -> bool {
+        let ControlTypes::Handshake(request) = &packet.control_type else { return false };
+        request.shake_type == ShakeType::Conclusion
+            && request.socket_id == self.caller
+            && request.init_seq_num == self.shake.init_seq_num
+            && request.syn_cookie == self.shake.syn_cookie
+    }
+}

@@ -1,7 +1,12 @@
 use super::*;
+use crate::{
+	api::SocketType,
+	protocol::{encryption::stream::*, time::Rtt},
+	support::*,
+};
 
 use bytes::{Buf, Bytes};
-use std::{convert::TryInto, io::Cursor, time::Duration};
+use std::{convert::TryInto, io::Cursor};
 
 use crate::options::*;
 
@@ -39,15 +44,15 @@ fn handshake_ser_des_test() {
 			shake_type: ShakeType::Conclusion,
 			socket_id: SocketId(1231),
 			syn_cookie: 0,
-			peer_addr: "127.0.0.1".parse().unwrap(),
+			peer_addr: localhost(),
 			info: HandshakeVsInfo::V5(HsV5Info {
-				key_size: KeySize::Unspecified,
+				key_size: KeySize::Unspecified.as_raw(),
 				ext_km: None,
 				ext_hs: Some(SrtControlPacket::HandshakeResponse(SrtHandshake {
-					version: SrtVersion::CURRENT,
-					flags: SrtShakeFlags::NAKREPORT | SrtShakeFlags::TSBPDSND,
-					send_latency: Duration::from_millis(3000),
-					recv_latency: Duration::from_millis(12345),
+					version: VERSION,
+					flags: flags::NAKREPORT | flags::TSBPDSND,
+					send_latency: 3000,
+					recv_latency: 12345,
 				})),
 				sid: None,
 				unsupported: None,
@@ -71,7 +76,7 @@ fn ack_ser_des_test() {
 				estimated_link_capacity: Some(0),
 				data_receive_rate: Some(0),
 			},
-			FullAckSeqNumber::new(1).unwrap(),
+			FullAckSeqNumber(1),
 		)),
 	});
 }
@@ -81,7 +86,7 @@ fn ack2_ser_des_test() {
 	let buf = ser_des_test(ControlPacket {
 		timestamp: TimeStamp::from_micros(125_812),
 		dest_sockid: SocketId(8313),
-		control_type: ControlTypes::Ack2(FullAckSeqNumber::new(831).unwrap()),
+		control_type: ControlTypes::Ack2(FullAckSeqNumber(831)),
 	});
 
 	// dword 2 should have 831 in big endian, so the last two bits of the second dword
@@ -100,9 +105,9 @@ fn enc_size_ser_des_test() {
 			shake_type: ShakeType::Conclusion,
 			socket_id: SocketId(0),
 			syn_cookie: 0,
-			peer_addr: [127, 0, 0, 1].into(),
+			peer_addr: localhost(),
 			info: HandshakeVsInfo::V5(HsV5Info {
-				key_size: KeySize::Unspecified,
+				key_size: KeySize::Unspecified.as_raw(),
 				ext_km: None,
 				ext_hs: None,
 				sid: None,
@@ -125,9 +130,9 @@ fn sid_ser_des_test() {
 			shake_type: ShakeType::Conclusion,
 			socket_id: SocketId(0),
 			syn_cookie: 0,
-			peer_addr: [127, 0, 0, 1].into(),
+			peer_addr: localhost(),
 			info: HandshakeVsInfo::V5(HsV5Info {
-				key_size: KeySize::Unspecified,
+				key_size: KeySize::Unspecified.as_raw(),
 				ext_km: None,
 				ext_hs: None,
 				sid: Some("Hello hello".into()),
@@ -172,7 +177,8 @@ fn drop_request_ser_des_test() {
 		dest_sockid: SocketId(0x1234_5678),
 		control_type: ControlTypes::DropRequest {
 			msg_to_drop: MsgNumber(123),
-			range: SeqNumber(13)..=SeqNumber(100),
+			first: SeqNumber(13),
+			last: SeqNumber(100),
 		},
 	});
 }
@@ -210,7 +216,7 @@ fn raw_handshake_ipv6() {
 			shake_type: ShakeType::Induction,
 			socket_id: SocketId(0x0669EAD2),
 			syn_cookie: 0,
-			peer_addr: "::1.0.0.0".parse().unwrap(),
+			peer_addr: "::1.0.0.0".parse::<std::net::Ipv6Addr>().unwrap().octets(),
 			info: HandshakeVsInfo::V4(SocketType::Datagram),
 		}),
 	};
@@ -241,18 +247,16 @@ fn raw_handshake_srt() {
 				shake_type: ShakeType::Conclusion,
 				socket_id: SocketId(1_030_305_462),
 				syn_cookie: -471_595_555,
-				peer_addr: "127.0.0.1".parse().unwrap(),
+				peer_addr: localhost(),
 				info: HandshakeVsInfo::V5(HsV5Info {
-					key_size: KeySize::Unspecified,
+					key_size: KeySize::Unspecified.as_raw(),
 					ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-						version: SrtVersion::parse(0x01_03_01),
-						flags: SrtShakeFlags::TSBPDSND
-							| SrtShakeFlags::TSBPDRCV
-							| SrtShakeFlags::HAICRYPT
-							| SrtShakeFlags::TLPKTDROP
-							| SrtShakeFlags::REXMITFLG,
-						send_latency: Duration::from_millis(120),
-						recv_latency: Duration::new(0, 0)
+						version: 0x01_03_01,
+						flags: flags::TSBPDSND
+							| flags::TSBPDRCV | flags::HAICRYPT
+							| flags::TLPKTDROP | flags::REXMITFLG,
+						send_latency: 120,
+						recv_latency: 0
 					})),
 					ext_km: None,
 					sid: None,
@@ -288,21 +292,18 @@ fn raw_handshake_sid() {
 				shake_type: ShakeType::Conclusion,
 				socket_id: SocketId(0x37eb0ee5),
 				syn_cookie: 559_217_622,
-				peer_addr: "127.0.0.1".parse().unwrap(),
+				peer_addr: localhost(),
 				info: HandshakeVsInfo::V5(HsV5Info {
-					key_size: KeySize::Unspecified,
+					key_size: KeySize::Unspecified.as_raw(),
 					ext_km: None,
 					ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-						version: SrtVersion::parse(0x01_04_01),
-						flags: SrtShakeFlags::TSBPDSND
-							| SrtShakeFlags::TSBPDRCV
-							| SrtShakeFlags::HAICRYPT
-							| SrtShakeFlags::REXMITFLG
-							| SrtShakeFlags::TLPKTDROP
-							| SrtShakeFlags::NAKREPORT
-							| SrtShakeFlags::PACKET_FILTER,
-						send_latency: Duration::from_millis(20),
-						recv_latency: Duration::from_millis(20)
+						version: 0x01_04_01,
+						flags: flags::TSBPDSND
+							| flags::TSBPDRCV | flags::HAICRYPT
+							| flags::REXMITFLG | flags::TLPKTDROP
+							| flags::NAKREPORT | flags::PACKET_FILTER,
+						send_latency: 20,
+						recv_latency: 20
 					})),
 					sid: Some(String::from("abcdefghij")),
 					unsupported: None,
@@ -337,28 +338,25 @@ fn raw_handshake_crypto() {
 				shake_type: ShakeType::Conclusion,
 				socket_id: SocketId(904_368_365),
 				syn_cookie: 1_561_775_338,
-				peer_addr: "127.0.0.1".parse().unwrap(),
+				peer_addr: localhost(),
 				info: HandshakeVsInfo::V5(HsV5Info {
-					key_size: KeySize::Unspecified,
+					key_size: KeySize::Unspecified.as_raw(),
 					ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-						version: SrtVersion::parse(0x01_03_01),
-						flags: SrtShakeFlags::TSBPDSND
-							| SrtShakeFlags::TSBPDRCV
-							| SrtShakeFlags::HAICRYPT
-							| SrtShakeFlags::TLPKTDROP
-							| SrtShakeFlags::REXMITFLG,
-						send_latency: Duration::from_millis(500),
-						recv_latency: Duration::from_millis(500)
+						version: 0x01_03_01,
+						flags: flags::TSBPDSND
+							| flags::TSBPDRCV | flags::HAICRYPT
+							| flags::TLPKTDROP | flags::REXMITFLG,
+						send_latency: 500,
+						recv_latency: 500
 					})),
-					ext_km: Some(SrtControlPacket::KeyRefreshRequest(Box::new(KeyingMaterialMessage {
-						pt: PacketType::KeyingMaterial,
-						key_flags: KeyFlags::EVEN,
+					ext_km: Some(SrtControlPacket::KeyRefreshRequest(KeyingMaterialMessage {
+						pt: KEYING_MATERIAL,
+						key_flags: EVEN,
 						keki: 0,
-						cipher: CipherType::Ctr,
-						auth: Auth::None,
+						cipher: CTR,
 						salt: crate::decode_hex("9D75B0AC924C6E4C9EC40FEB4FE973DB").unwrap(),
 						wrapped_keys: crate::decode_hex("1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC").unwrap()
-					}))),
+					})),
 					sid: None,
 					unsupported: None,
 					oversized_sid: false,
@@ -425,33 +423,29 @@ fn test_unordered_hs_extensions() {
 			shake_type: ShakeType::Conclusion,
 			socket_id: SocketId(0x025C84B8),
 			syn_cookie: 0xda7ee4e7u32 as i32,
-			peer_addr: [127, 0, 0, 1].into(),
+			peer_addr: localhost(),
 			info: HandshakeVsInfo::V5(HsV5Info {
-				key_size: KeySize::AES256,
+				key_size: KeySize::AES256.as_raw(),
 				ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-					version: SrtVersion::parse(0x01_04_02),
-					flags: SrtShakeFlags::TSBPDSND
-						| SrtShakeFlags::TSBPDRCV
-						| SrtShakeFlags::HAICRYPT
-						| SrtShakeFlags::TLPKTDROP
-						| SrtShakeFlags::NAKREPORT
-						| SrtShakeFlags::REXMITFLG
-						| SrtShakeFlags::PACKET_FILTER,
-					send_latency: Duration::from_millis(60),
-					recv_latency: Duration::from_millis(60),
+					version: 0x01_04_02,
+					flags: flags::TSBPDSND
+						| flags::TSBPDRCV | flags::HAICRYPT
+						| flags::TLPKTDROP | flags::NAKREPORT
+						| flags::REXMITFLG | flags::PACKET_FILTER,
+					send_latency: 60,
+					recv_latency: 60,
 				})),
-				ext_km: Some(SrtControlPacket::KeyRefreshRequest(Box::new(KeyingMaterialMessage {
-					pt: PacketType::KeyingMaterial,
-					key_flags: KeyFlags::EVEN,
+				ext_km: Some(SrtControlPacket::KeyRefreshRequest(KeyingMaterialMessage {
+					pt: KEYING_MATERIAL,
+					key_flags: EVEN,
 					keki: 0,
-					cipher: CipherType::Ctr,
-					auth: Auth::None,
+					cipher: CTR,
 					salt: crate::decode_hex("437937d8c23ce2090754c5a7a9e608c1").unwrap(),
 					wrapped_keys: crate::decode_hex(
 						"4631aef7ac0b8a46b77b8c0b97d4061e565dcb86e4c5cc3701e1f992a5b2de3651c937c94f3333a6",
 					)
 					.unwrap(),
-				}))),
+				})),
 				unsupported: None,
 				oversized_sid: false,
 				sid: Some("#!::u=hex".into()),
@@ -558,4 +552,103 @@ fn split_control_buffer_is_consumed_and_decoded() {
 	let mut chained = Bytes::copy_from_slice(&first).chain(second);
 	assert_eq!(ControlPacket::parse(&mut chained, false).unwrap(), packet);
 	assert_eq!(chained.remaining(), 0);
+}
+
+/// The losses `list` names, each range expanded.
+fn expand(list: &[u32]) -> Vec<u32> {
+	CompressedLossList(list.to_vec())
+		.iter_ranges()
+		.flat_map(|(first, last)| std::iter::successors(Some(first), move |seq| (*seq < last).then(|| *seq + 1)))
+		.map(|number| number.0)
+		.collect()
+}
+
+const RANGE: u32 = 1 << 31;
+
+#[test]
+fn losses_expand() {
+	for (losses, words) in [
+		(&[13, 14, 15, 16, 17, 18, 19][..], &[13 | RANGE, 19][..]),
+		(
+			&[1, 2, 3, 4, 5, 9, 11, 12, 13, 16, 17],
+			&[1 | RANGE, 5, 9, 11 | RANGE, 13, 16 | RANGE, 17],
+		),
+		(&[15, 16], &[15 | RANGE, 16]),
+		(&[1_687_761_238, 1_687_761_239], &[1_687_761_238 | RANGE, 1_687_761_239]),
+	] {
+		assert_eq!(expand(words), losses);
+		let list: CompressedLossList = losses.iter().map(|number| SeqNumber(*number)).collect();
+		assert_eq!(list.0, words);
+	}
+}
+
+/// A range needs packets.
+#[test]
+fn a_backwards_range_lists_nothing() {
+	assert_eq!(api::range(SeqNumber(10), SeqNumber(10)), None);
+	assert_eq!(api::range(SeqNumber(10), SeqNumber(1)), None);
+}
+
+/// A peer's malformed range never panics or runs away: it counts as its start alone.
+#[test]
+fn malformed_ranges() {
+	assert_eq!(expand(&[10 | RANGE]), [10], "unterminated");
+	assert_eq!(expand(&[10 | RANGE, 10]), [10], "empty");
+	assert_eq!(expand(&[10 | RANGE, 5, 7]), [10, 7], "backwards");
+}
+
+#[test]
+fn srt_control_ser_des_test() {
+	for control in [
+		SrtControlPacket::HandshakeRequest(SrtHandshake {
+			version: VERSION,
+			flags: 0,
+			send_latency: 4000,
+			recv_latency: 3000,
+		}),
+		SrtControlPacket::StreamId("Hellohelloheloo".into()),
+	] {
+		ser_des_test(ControlPacket {
+			timestamp: TimeStamp::from_micros(123_141),
+			dest_sockid: SocketId(123),
+			control_type: ControlTypes::Srt(control),
+		});
+	}
+}
+
+/// Logs show neither key material nor what a caller put in its handshake.
+#[test]
+fn debug_redacts_keys_and_handshakes() {
+	let keys = KeyingMaterialMessage {
+		pt: KEYING_MATERIAL,
+		key_flags: EVEN,
+		keki: 0,
+		cipher: CTR,
+		salt: vec![0xab; 16],
+		wrapped_keys: vec![0xcd; 24],
+	};
+	let packet = |control_type| {
+		Packet::from(ControlPacket {
+			timestamp: TimeStamp(1),
+			dest_sockid: SocketId(2),
+			control_type,
+		})
+	};
+	let refresh = packet(ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(keys.clone())));
+	assert_eq!(format!("{refresh:?}"), "{ts=1 dst=2 Srt(KeyRefreshRequest)}");
+	let handshake = packet(ControlTypes::Handshake(HandshakeControlInfo {
+		init_seq_num: SeqNumber(0),
+		max_segment_size: PacketSize(1500),
+		max_flow_size: PacketCount(1),
+		shake_type: ShakeType::Conclusion,
+		socket_id: SocketId(1),
+		syn_cookie: 0,
+		peer_addr: localhost(),
+		info: HandshakeVsInfo::V5(HsV5Info {
+			ext_km: Some(SrtControlPacket::KeyRefreshRequest(keys)),
+			sid: Some("secret".into()),
+			..HsV5Info::default()
+		}),
+	}));
+	assert_eq!(format!("{handshake:?}"), "{ts=1 dst=2 Handshake(Conclusion)}");
 }

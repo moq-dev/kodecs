@@ -2,6 +2,8 @@ pub use super::listener::ListenerStatistics;
 
 use std::time::Duration;
 
+use crate::api::Totals;
+
 /// Statistics for one side of an SRT connection.
 ///
 /// Packet and byte counts accumulate over the connection. Wire sizes assume 20 bytes
@@ -171,14 +173,33 @@ pub struct SocketStatistics {
 }
 
 impl SocketStatistics {
-	pub(crate) fn record_receiver_drops(&mut self, total: u64) {
-		let mean_size = self.rx_bytes.checked_div(self.rx_data).unwrap_or_default();
-		self.rx_dropped_bytes += (total - self.rx_dropped_data) * mean_size;
-		self.rx_dropped_data = total;
-	}
-
 	/// Starts all counters and durations at zero.
 	pub fn new() -> Self {
 		Self::default()
+	}
+}
+
+/// The counters. What describes the moment stays at zero.
+impl SocketStatistics {
+	pub(crate) fn counted(totals: Totals) -> Self {
+		macro_rules! counts {
+			($($count:ident)*) => {
+				Self {
+					$($count: totals.$count,)*
+					rx_ack2_errors: totals.rx_ack2_errors.try_into().unwrap_or(i64::MAX),
+					tx_average_rtt: totals.tx_average_rtt.map(|us| Duration::from_micros(us.into())),
+					rx_average_rtt: totals.rx_average_rtt.map(|us| Duration::from_micros(us.into())),
+					..Self::default()
+				}
+			};
+		}
+		counts! {
+			tx_all_packets rx_all_packets tx_all_bytes rx_all_bytes tx_encrypted_data rx_decrypted_data
+			rx_clock_adjustments rx_parse_errors rx_unsolicited tx_data rx_data tx_unique_data rx_unique_data
+			tx_loss_data rx_loss_data tx_retransmit_data rx_retransmit_data tx_ack rx_ack tx_light_ack
+			rx_light_ack tx_nak rx_nak tx_ack2 rx_ack2 tx_dropped_data rx_dropped_data rx_decrypt_errors
+			tx_bytes rx_bytes tx_retransmit_bytes rx_unique_bytes rx_loss_bytes tx_dropped_bytes
+			rx_dropped_bytes rx_rejected_bytes rx_rejected_data rx_decrypt_error_bytes rx_belated_data
+		}
 	}
 }

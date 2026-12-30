@@ -6,6 +6,11 @@ use std::{
 use chacha20::ChaCha12Rng;
 use rand::{RngExt, SeedableRng, distr::StandardUniform, prelude::Distribution};
 
+use crate::{
+	api,
+	packet::{SeqNumber, SocketId},
+};
+
 /// Every protocol-visible random value: socket ids, sequence numbers, cookie keys, salts, and
 /// stream keys. The driver supplies one seed per call or listener.
 /// `Debug` hides its state, which would predict every key it draws next.
@@ -29,6 +34,21 @@ impl Rng {
 		StandardUniform: Distribution<T>,
 	{
 		self.0.random()
+	}
+
+	/// Where a stream begins.
+	pub(crate) fn sequence(&mut self) -> SeqNumber {
+		SeqNumber::new_truncate(self.random())
+	}
+
+	/// Never zero, which a handshake reserves for a peer that doesn't know the socket yet.
+	pub(crate) fn socket(&mut self) -> SocketId {
+		loop {
+			let id = self.random();
+			if api::valid_socket(id) {
+				return SocketId(id);
+			}
+		}
 	}
 }
 

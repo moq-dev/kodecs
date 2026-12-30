@@ -73,6 +73,11 @@ mod protocol;
 mod rng;
 #[forbid(unsafe_code)]
 mod settings;
+#[forbid(unsafe_code)]
+mod state;
+#[cfg(any(test, feature = "fuzz"))]
+#[forbid(unsafe_code)]
+mod support;
 
 pub use connection::{Config, ConfigError, Connection, Dial, Event, Negotiated, Reason, Received, SendError, Transmit};
 pub use listener::{AcceptError, ConnectionId, Incoming, Listener, ListenerEvent};

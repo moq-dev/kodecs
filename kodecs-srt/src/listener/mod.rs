@@ -21,7 +21,10 @@ use crate::{
 	connection::{Config, Connection, Received, Transmit},
 	options::{Encryption, KeySize, StreamId},
 	packet::*,
-	protocol::pending_connection::listen::{AccessControlWait, Listen, ListenPacketOutcome, induction_response},
+	protocol::pending_connection::{
+		handshake,
+		listen::{AccessControlWait, Listen, ListenPacketOutcome, induction_response},
+	},
 	rng::Rng,
 	settings::ConnInitSettings,
 };
@@ -241,7 +244,7 @@ impl Listener {
 		Self {
 			start_time: now,
 			settings: config.settings(None),
-			socket_id: rng.random(),
+			socket_id: rng.socket(),
 			cookie_key: Zeroizing::new(rng.random()),
 			rng,
 			callers: Default::default(),
@@ -293,17 +296,13 @@ impl Listener {
 
 		// Outside a session, only a handshake means anything: an induction is answered
 		// without keeping state, and a conclusion opens a session if it echoes a cookie.
-		let Packet::Control(ControlPacket {
-			timestamp,
-			dest_sockid,
-			control_type: ControlTypes::Handshake(shake),
-		}) = packet
-		else {
+		let dest_sockid = packet.dest_sockid();
+		let Ok((timestamp, shake)) = handshake(packet) else {
 			return self.unsolicited();
 		};
 		match shake.shake_type {
 			ShakeType::Induction
-				if dest_sockid == SocketId(0) && shake.info == HandshakeVsInfo::V4(SocketType::Datagram) =>
+				if dest_sockid == SocketId(0) && shake.info == api::HandshakeVsInfo::V4(api::SocketType::Datagram) =>
 			{
 				let caller = (shake.socket_id, shake.init_seq_num);
 				let cookie = self.cookie(remote, self.bucket(now), caller);
@@ -496,7 +495,7 @@ impl Listener {
 		let cookie = shake.syn_cookie;
 		let cookie_expiry = Instant::from_nanos(api::cookie_expiry(self.start_time.nanos(), minted));
 
-		let local_sockid = self.rng.random();
+		let local_sockid = self.rng.socket();
 		let listen = Listen::concluding(self.settings.clone(), local_sockid, self.rng.fork(), from, cookie);
 		let id = ConnectionId {
 			remote: from,

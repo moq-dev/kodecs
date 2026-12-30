@@ -52,7 +52,6 @@ enum Event {
 }
 
 /// Where a caller's handshake stands.
-#[expect(clippy::large_enum_variant, reason = "a test")]
 enum Dial {
 	Induction(Connect<InductionWait>),
 	Conclusion(Connect<ConclusionWait>),
@@ -427,17 +426,14 @@ impl Run {
 }
 
 fn handshake(packet: &Packet) -> &HandshakeControlInfo {
-	match packet {
-		Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(shake),
-			..
-		}) => shake,
+	match packet.control().map(|control| &control.control_type) {
+		Some(ControlTypes::Handshake(shake)) => shake,
 		packet => panic!("expected a handshake, got {packet:?}"),
 	}
 }
 
 fn keepalive(dest_sockid: SocketId) -> Packet {
-	Packet::Control(ControlPacket {
+	Packet::from(ControlPacket {
 		timestamp: TimeStamp::MIN,
 		dest_sockid,
 		control_type: ControlTypes::KeepAlive,

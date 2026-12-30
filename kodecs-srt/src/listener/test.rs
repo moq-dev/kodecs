@@ -4,8 +4,10 @@ use proptest::{prelude::*, sample::Index};
 use super::*;
 use crate::{
 	access::CoreRejectReason,
+	api::{HandshakeVsInfo, HsV5Info, SocketType, SrtHandshake, Unsupported},
 	connection::{Dial, Event, Reason},
-	options::{MediaDirection, PacketCount, PacketSize, Passphrase, SrtVersion},
+	options::{MediaDirection, PacketCount, PacketSize, Passphrase},
+	support::*,
 	tests::peer::{CALLER, LISTENER, parse, seed_from_u64, transmit},
 };
 
@@ -84,14 +86,11 @@ impl Call {
 
 fn is_response(datagram: &[u8]) -> bool {
 	matches!(
-		parse(datagram),
-		Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(HandshakeControlInfo {
-				shake_type: ShakeType::Conclusion,
-				..
-			}),
+		parse(datagram).control_type(),
+		Some(ControlTypes::Handshake(HandshakeControlInfo {
+			shake_type: ShakeType::Conclusion,
 			..
-		})
+		}))
 	)
 }
 
@@ -215,15 +214,11 @@ fn a_connection_aborted_at_once_refuses_its_caller() {
 		assert_eq!(connection.poll_event(), None, "the refusal has yet to leave");
 
 		let refusal = transmit(&mut connection, at(20)).unwrap();
-		let reason = CoreRejectReason::Close.into();
-		let Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(shake),
-			..
-		}) = parse(&refusal)
-		else {
+		let reason: RejectReason = CoreRejectReason::Close.into();
+		let Some(ControlTypes::Handshake(shake)) = parse(&refusal).control_type() else {
 			panic!("not a handshake: {refusal:?}");
 		};
-		assert_eq!(shake.shake_type, ShakeType::Rejection(reason));
+		assert_eq!(shake.shake_type, ShakeType::Rejection(reason.into()));
 		assert_eq!(
 			shake.info,
 			HandshakeVsInfo::V5(HsV5Info::default()),
@@ -467,7 +462,7 @@ impl Hands {
 		let shake = handshake(parse(&buf));
 		assert!(self.listener.poll_transmit(&mut buf).is_none(), "one answer at most");
 		match shake.shake_type {
-			ShakeType::Rejection(reason) => Did::Refuse(reason),
+			ShakeType::Rejection(reason) => Did::Refuse(reason.try_into().unwrap()),
 			_ => Did::Answer(shake),
 		}
 	}
@@ -529,11 +524,8 @@ impl Hands {
 }
 
 fn handshake(packet: Packet) -> HandshakeControlInfo {
-	match packet {
-		Packet::Control(ControlPacket {
-			control_type: ControlTypes::Handshake(shake),
-			..
-		}) => shake,
+	match packet.control_type() {
+		Some(ControlTypes::Handshake(shake)) => shake,
 		packet => panic!("expected a handshake, got {packet:?}"),
 	}
 }
@@ -543,7 +535,7 @@ fn handshake_packet(shake: HandshakeControlInfo) -> Packet {
 }
 
 fn control(dest_sockid: SocketId, control_type: ControlTypes) -> Packet {
-	Packet::Control(ControlPacket {
+	Packet::from(ControlPacket {
 		timestamp: TimeStamp::from_micros(0),
 		dest_sockid,
 		control_type,
@@ -558,7 +550,7 @@ fn induction_info(caller: Caller) -> HandshakeControlInfo {
 		shake_type: ShakeType::Induction,
 		socket_id: caller.0,
 		syn_cookie: 0,
-		peer_addr: IpAddr::from([127, 0, 0, 1]),
+		peer_addr: localhost(),
 		info: HandshakeVsInfo::V4(SocketType::Datagram),
 	}
 }
@@ -573,10 +565,10 @@ fn conclusion_info(caller: Caller, syn_cookie: i32) -> HandshakeControlInfo {
 		syn_cookie,
 		info: HandshakeVsInfo::V5(HsV5Info {
 			ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-				version: SrtVersion::CURRENT,
-				flags: SrtShakeFlags::SUPPORTED,
-				send_latency: Duration::from_secs(1),
-				recv_latency: Duration::from_secs(2),
+				version: VERSION,
+				flags: flags::SUPPORTED,
+				send_latency: 1000,
+				recv_latency: 2000,
 			})),
 			..Default::default()
 		}),
@@ -881,14 +873,14 @@ fn the_response_advertises_the_negotiated_latency() {
 		panic!("an HSRSP");
 	};
 	// The caller asked to send with 1 s and receive with 2 s.
-	assert_eq!(hs.recv_latency, Duration::from_secs(1));
-	assert_eq!(hs.send_latency, Duration::from_secs(2));
+	assert_eq!(hs.recv_latency, 1000);
+	assert_eq!(hs.send_latency, 2000);
 	assert_eq!(connection.engine().settings().rtt, Duration::from_millis(100));
 	let Some(Event::Connected(negotiated)) = connection.poll_event() else {
 		panic!("it is connected");
 	};
-	assert_eq!(negotiated.latency(), hs.recv_latency);
-	assert_eq!(negotiated.peer_latency(), hs.send_latency);
+	assert_eq!(negotiated.latency(), Duration::from_secs(1));
+	assert_eq!(negotiated.peer_latency(), Duration::from_secs(2));
 }
 
 /// A caller that outwaits its session gets another, which nothing done to the first one reaches.

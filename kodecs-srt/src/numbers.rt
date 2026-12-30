@@ -1,6 +1,32 @@
 //! 31-bit sequence numbers, 26-bit message numbers and wrapping microsecond clocks.
 //! Reduce only after the 32-bit operation. Both moduli divide 2^32.
 
+/// A data packet's place in the stream, of 31 bits.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SeqNumber(pub u32);
+
+/// A message's number, of 26 bits.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct MsgNumber(pub u32);
+
+/// A full ACK's number, which its ACK2 echoes. Zero marks an ACK that asks for none.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct FullAckSeqNumber(pub u32);
+
+/// Who a packet is for. Zero is a listener that the caller doesn't know yet.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SocketId(pub u32);
+
+/// Microseconds on the sender's clock, wrapping every 2^32.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct TimeStamp(pub u32);
+
+impl SeqNumber {
+    pub(crate) fn read(word: u32) -> SeqNumber {
+        SeqNumber(truncate(word, false))
+    }
+}
+
 pub fn truncate(value: u32, message: bool) -> u32
     ensures { result ≡ value % (cond message (2 ^ 26) (2 ^ 31)) }
 {

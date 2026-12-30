@@ -1,5 +1,7 @@
-//! The rate of the application's media, which paces the sender.
-use crate::clock::{later, micros};
+//! The application's media: how it is cut into packets, and its rate, which paces the sender.
+use crate::clock::{Base, Rtt, later, micros, stamp};
+use crate::numbers::{MsgNumber, SeqNumber, TimeStamp, add};
+use crate::send::played;
 
 const PERIOD: u128 = 100_000_000;
 /// libsrt's default ceiling, one gigabit per second.
@@ -75,21 +77,78 @@ pub fn paced(size: u64) -> u128
     if us == 0 { 1_000 } else { us as u128 * 1_000 }
 }
 
-/// The next packet of a message.
+/// A packet of a message.
 #[derive(Clone, Copy, Drop)]
 pub struct Piece {
+    pub sequence: SeqNumber,
+    pub message: MsgNumber,
+    pub timestamp: TimeStamp,
+    /// The bytes that it takes off what is left of the message.
     pub size: usize,
     /// The bits of its place in the message.
     pub location: u8,
+    pub last: bool,
 }
 
-/// Cuts a packet of at most `most` bytes off what is left of a message. An empty one takes a
-/// packet too.
-pub fn fragment(left: usize, most: usize, first: bool) -> Piece
-    ensures fits { (result.size ≤ left) × (result.size ≤ max most 1) }
-    ensures moves { result.size ≡ left ⊎ 0 < result.size }
-{
-    let most = if most == 0 { 1 } else { most };
-    let start = if first { 128 } else { 0 };
-    if left > most { Piece { size: most, location: start } } else { Piece { size: left, location: start | 64 } }
+/// What the application sends.
+#[derive(Drop)]
+pub struct Media {
+    base: Base,
+    /// The most bytes in a packet.
+    most: usize,
+    sequence: SeqNumber,
+    message: MsgNumber,
+    /// The latest origin of any message.
+    latest: Option<u128>,
+    input: Input,
+    ghost range: { 0 < most },
+}
+
+impl Media {
+    pub fn new(base: Base, most: usize, sequence: SeqNumber) -> Media {
+        Media { base, most: if most == 0 { 1 } else { most }, sequence, message: MsgNumber(0), latest: None, input: input() }
+    }
+
+    /// Cuts the next packet off a message of which `left` bytes are left. An empty one takes a packet
+    /// too.
+    pub fn cut(&mut self, origin: u128, left: usize, first: bool) -> Piece
+        ensures fits { (result.size ≤ left) × (result.size ≤ self.old.most) }
+        ensures moves { result.last ≡ true × result.size ≡ left ⊎ 0 < result.size }
+        ensures keeps { self.new.most ≡ self.old.most }
+    {
+        // Origins can come out of order. Compared before the wire's clock wraps them, a stale one
+        // can't shorten the hold for media that the peer already has.
+        match self.latest {
+            Some(latest) if origin <= latest => {}
+            _ => self.latest = Some(origin),
+        }
+        let last = left <= self.most;
+        let piece = Piece {
+            sequence: self.sequence,
+            message: self.message,
+            timestamp: TimeStamp(stamp(self.base, origin)),
+            size: if last { left } else { self.most },
+            location: (if first { 128 } else { 0 }) | (if last { 64 } else { 0 }),
+            last,
+        };
+        self.sequence = SeqNumber(add(self.sequence.0, 1, false));
+        if last {
+            self.message = MsgNumber(add(self.message.0, 1, true));
+        }
+        piece
+    }
+
+    /// Counts what was cut. Gives the new time between packets, once the estimate of the rate is due.
+    pub fn count(&mut self, now: u128, packets: u64, bytes: u64) -> Option<u128>
+        ensures { (period : ℕ) → result ≡ Some period → 0 < period }
+    {
+        count(&mut self.input, now, packets, bytes)
+    }
+
+    /// When the peer has played everything.
+    pub fn played(&self, latency: u128, rtt: Rtt) -> Option<u128>
+        ensures { self.now.latest ≡ None → result ≡ None }
+    {
+        Some(played(self.latest?, latency, rtt))
+    }
 }

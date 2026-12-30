@@ -19,7 +19,7 @@ struct SynchronizedRemoteClock(api::Peer);
 
 impl SynchronizedRemoteClock {
 	fn new(base: TimeBase) -> Self {
-		Self(api::peer(base.0))
+		Self(api::peer(base))
 	}
 
 	/// How far a sample moves the clock, if it does.

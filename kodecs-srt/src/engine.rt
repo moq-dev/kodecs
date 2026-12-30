@@ -36,24 +36,6 @@ pub const RETRY: u128 = 100_000_000;
 /// How long it waits for the listener, as libsrt's `SRTO_CONNTIMEO` defaults to.
 pub const TIMEOUT: u128 = 3_000_000_000;
 
-/// From when a listener repeats an answer that it sent at `now`. The caller's repeats and those of
-/// its conclusion share one. Half the caller's interval is left for a delay and the jitter.
-pub fn answers_from(now: u128) -> u128
-    ensures { now < types.clock-END → now < result }
-{
-    later(now, RETRY / 2)
-}
-
-/// Whether to repeat the answer to one more handshake: only if it left, and not too soon after.
-pub fn answers(sent: bool, from: Option<u128>, now: u128) -> bool
-    ensures { result ≡ true → (sent ≡ true) × ((at : ℕ) × (from ≡ Some at) × (at ≤ now)) }
-{
-    match from {
-        Some(from) => sent && now >= from,
-        None => false,
-    }
-}
-
 /// The clocks of a call that the listener hasn't answered.
 #[derive(Clone, Copy, Drop)]
 pub struct Call {

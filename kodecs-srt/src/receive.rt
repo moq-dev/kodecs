@@ -148,7 +148,9 @@ impl Store {
         (self.end - self.start) as usize
     }
 
-    pub fn available(&self) -> usize {
+    pub fn available(&self) -> usize
+        ensures { result ≡ self.now.limits.packets - (self.now.end - self.now.start) }
+    {
         self.limits.packets - self.len()
     }
 

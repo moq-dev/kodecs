@@ -1,5 +1,9 @@
-use crate::assert_matches;
-use Action::{ReleaseData, SendPacket, WaitForData};
+use self::Action::{ReleaseData, SendPacket, WaitForData};
+use crate::{
+	api::{HandshakeVsInfo, HsV5Info},
+	assert_matches,
+	support::*,
+};
 use ControlTypes::*;
 use Packet::*;
 
@@ -8,6 +12,8 @@ use super::*;
 const MILLIS: Duration = Duration::from_millis(1);
 const SND: Duration = MILLIS;
 const TSBPD: Duration = Duration::from_secs(1);
+/// A drop request on the wire, headers included.
+const DROP_REQUEST_SIZE: usize = Packet::HEADER_SIZE as usize + 8;
 
 fn remote_addr() -> SocketAddr {
 	([127, 0, 0, 1], 2223).into()
@@ -31,7 +37,22 @@ enum Action {
 	Close,
 }
 
+impl Action {
+	/// What the control packet it sends says.
+	fn said(self) -> Option<ControlTypes> {
+		match self {
+			SendPacket(packet) => packet.control_type(),
+			_ => None,
+		}
+	}
+}
+
 impl Engine {
+	/// The counters.
+	fn stats(&self) -> SocketStatistics {
+		self.snapshot(self.settings.socket_start_time)
+	}
+
 	/// Run the timers due at `now` and take one thing for the driver to do.
 	fn turn(&mut self, now: Instant) -> Action {
 		self.run_timers(now);
@@ -93,7 +114,7 @@ fn new_connection(now: Instant) -> Opened {
 			too_late_packet_drop: true,
 		},
 		cipher: None,
-		handshake: crate::protocol::handshake::Handshake::Connector,
+		response: None,
 	}
 }
 
@@ -101,7 +122,7 @@ fn media(seq: SeqNumber, payload: &'static [u8]) -> Packet {
 	Data(DataPacket {
 		dest_sockid: local_sockid(),
 		seq_number: seq,
-		message_number: MsgNumber::new_truncate(seq.0),
+		message_number: MsgNumber(seq.0),
 		message_loc: PacketLocation::ONLY,
 		in_order_delivery: false,
 		retransmitted: false,
@@ -161,22 +182,16 @@ fn receive_window_edges() {
 				}
 				let action = c.answer(now, media(base + offset, b"last"));
 				if offset == 3 {
-					assert_matches!(
-						action,
-						SendPacket(Control(ControlPacket {
-							control_type: Nak(_),
-							..
-						}))
-					);
-					assert_eq!(c.stats.rx_unique_data, 1 + u64::from(occupied));
+					assert_matches!(action.said(), Some(Nak(_)));
+					assert_eq!(c.stats().rx_unique_data, 1 + u64::from(occupied));
 				} else if !occupied && late_drop {
 					assert_matches!(action, WaitForData(_));
 					assert_eq!(
 						c.next_data(now.saturating_add(TSBPD)).map(|m| m.1),
 						Some(Bytes::from_static(b"last"))
 					);
-					assert_eq!(c.stats.rx_rejected_data, 0);
-					assert_eq!(c.stats.rx_dropped_data, u64::from(offset));
+					assert_eq!(c.stats().rx_rejected_data, 0);
+					assert_eq!(c.stats().rx_dropped_data, u64::from(offset));
 					continue;
 				} else {
 					assert_matches!(action, WaitForData(_));
@@ -185,8 +200,8 @@ fn receive_window_edges() {
 						occupied.then(|| Bytes::from_static(b"first"))
 					);
 				}
-				assert_eq!(c.stats.rx_rejected_data, u64::from(offset >= 4));
-				assert_eq!(c.stats.rx_dropped_data, 0);
+				assert_eq!(c.stats().rx_rejected_data, u64::from(offset >= 4));
+				assert_eq!(c.stats().rx_dropped_data, 0);
 			}
 		}
 	}
@@ -206,9 +221,9 @@ fn junk_is_counted() {
 	c.hear(now, packet);
 	c.handle(now, Err(PacketParseError::NotEnoughData), remote_addr());
 
-	assert_eq!(c.stats.rx_unsolicited, 2);
-	assert_eq!(c.stats.rx_parse_errors, 1);
-	assert_eq!(c.stats.rx_all_packets, 0);
+	assert_eq!(c.stats().rx_unsolicited, 2);
+	assert_eq!(c.stats().rx_parse_errors, 1);
+	assert_eq!(c.stats().rx_all_packets, 0);
 	assert!(c.is_open());
 }
 
@@ -219,10 +234,10 @@ fn an_oversized_payload_is_refused() {
 	let mut c = Engine::new(new_connection(now));
 	static OVERSIZED: [u8; 1457] = [0; 1457];
 	c.hear(now, media(SeqNumber(0), &OVERSIZED));
-	assert_eq!(c.stats.rx_rejected_data, 1);
-	assert_eq!(c.stats.rx_unique_data, 0);
+	assert_eq!(c.stats().rx_rejected_data, 1);
+	assert_eq!(c.stats().rx_unique_data, 0);
 	c.hear(now, media(SeqNumber(0), &OVERSIZED[..1456]));
-	assert_eq!(c.stats.rx_unique_data, 1);
+	assert_eq!(c.stats().rx_unique_data, 1);
 }
 
 #[test]
@@ -239,7 +254,7 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		if shutdown {
 			c.hear(
 				now,
-				Control(ControlPacket {
+				Packet::from(ControlPacket {
 					timestamp: TimeStamp::MIN,
 					dest_sockid: local_sockid(),
 					control_type: Shutdown,
@@ -251,7 +266,7 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		let cause = if shutdown { Reason::Shutdown } else { Reason::PeerIdle };
 		assert_eq!(c.close_cause(), Some(cause));
 		c.hear(idle, media(SeqNumber(1), b"expired"));
-		assert_eq!(c.stats.rx_unique_data, 1);
+		assert_eq!(c.stats().rx_unique_data, 1);
 		let release = now.saturating_add(latency);
 		assert_eq!(c.next_timer(idle, None), release);
 		assert!(c.next_data(idle).is_none());
@@ -283,7 +298,7 @@ fn a_silent_peer_leaves_only_deliverable_media_to_drain() {
 
 		c.run_timers(idle);
 		assert_eq!(c.close_cause(), Some(Reason::PeerIdle));
-		assert_eq!(c.stats.rx_dropped_data, 2);
+		assert_eq!(c.stats().rx_dropped_data, 2);
 		let release = now.saturating_add(latency);
 		assert_eq!(c.next_timer(idle, None), release);
 		assert_eq!(c.next_data(release).unwrap().1, &b"whole"[..]);
@@ -338,7 +353,7 @@ fn send_payloads(count: u32) -> (Engine, Instant) {
 }
 
 fn full_ack(acked: u32, rtt: Duration, full_ack: FullAckSeqNumber) -> Packet {
-	Control(ControlPacket {
+	Packet::from(ControlPacket {
 		timestamp: TimeStamp::MIN,
 		dest_sockid: SocketId(2),
 		control_type: Ack(Acknowledgement::Full(
@@ -360,7 +375,7 @@ fn full_ack(acked: u32, rtt: Duration, full_ack: FullAckSeqNumber) -> Packet {
 #[test]
 fn the_sender_reports_the_peer_round_trip() {
 	let (mut connection, now) = send_payloads(2);
-	assert_eq!(connection.stats.tx_average_rtt, None);
+	assert_eq!(connection.stats().tx_average_rtt, None);
 
 	for (acked, rtt, full, reported) in [
 		(3, 40, FullAckSeqNumber::INITIAL, 40),
@@ -368,14 +383,8 @@ fn the_sender_reports_the_peer_round_trip() {
 		(4, 70, FullAckSeqNumber::INITIAL + 1, 50),
 	] {
 		let packet = full_ack(acked, rtt * MILLIS, full);
-		assert_matches!(
-			connection.answer(now, packet),
-			SendPacket(Control(ControlPacket {
-				control_type: Ack2(_),
-				..
-			}))
-		);
-		assert_eq!(connection.stats.tx_average_rtt, Some(reported * MILLIS));
+		assert_matches!(connection.answer(now, packet).said(), Some(Ack2(_)));
+		assert_eq!(connection.stats().tx_average_rtt, Some(reported * MILLIS));
 	}
 }
 
@@ -383,14 +392,14 @@ fn the_sender_reports_the_peer_round_trip() {
 #[test]
 fn queued_retransmissions_are_not_counted_yet() {
 	let (mut connection, now) = send_payloads(3);
-	let nak = Control(ControlPacket {
+	let nak = Packet::from(ControlPacket {
 		timestamp: TimeStamp::MIN,
 		dest_sockid: SocketId(2),
 		control_type: Nak((SeqNumber(2)..SeqNumber(5)).into()),
 	});
 	connection.hear(now, nak);
 	connection.run_timers(now);
-	assert_eq!(connection.stats.tx_retransmit_data, 0);
+	assert_eq!(connection.stats().tx_retransmit_data, 0);
 	assert_matches!(
 		connection.turn(now.saturating_add(3 * SND)),
 		SendPacket(Data(DataPacket {
@@ -398,7 +407,7 @@ fn queued_retransmissions_are_not_counted_yet() {
 			..
 		}))
 	);
-	let stats = &connection.stats;
+	let stats = connection.stats();
 	assert_eq!(stats.tx_data, 4);
 	assert_eq!(stats.tx_unique_data, 3);
 	assert_eq!(stats.tx_retransmit_data, 1);
@@ -449,7 +458,7 @@ fn too_late_packet_drop() {
 	now = now.saturating_add(TSBPD);
 	connection.hear(
 		now,
-		Control(ControlPacket {
+		Packet::from(ControlPacket {
 			timestamp: TimeStamp::MIN,
 			dest_sockid: local_sockid(),
 			control_type: KeepAlive,
@@ -469,7 +478,7 @@ fn too_late_packet_drop() {
 
 	now = now.saturating_add(TSBPD / 4); // TSBPD * 1.25
 	connection.run_timers(now);
-	assert_eq!(connection.stats.tx_dropped_data, 2);
+	assert_eq!(connection.stats().tx_dropped_data, 2);
 
 	// https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#section-3.2.9
 	//
@@ -491,18 +500,19 @@ fn too_late_packet_drop() {
 	assert_eq!(
 		connection.answer(
 			now,
-			Control(ControlPacket {
+			Packet::from(ControlPacket {
 				timestamp: TimeStamp::MIN + SND + TSBPD + TSBPD / 4,
 				dest_sockid: remote_sockid(),
 				control_type: Nak((SeqNumber(0)..SeqNumber(2)).into()),
 			})
 		),
-		SendPacket(Control(ControlPacket {
+		SendPacket(Packet::from(ControlPacket {
 			timestamp: TimeStamp::MIN + SND + TSBPD + TSBPD / 4,
 			dest_sockid: remote_sockid(),
 			control_type: DropRequest {
 				msg_to_drop: MsgNumber(0),
-				range: SeqNumber(0)..=SeqNumber(1)
+				first: SeqNumber(0),
+				last: SeqNumber(1)
 			}
 		}))
 	);
@@ -555,13 +565,7 @@ fn acknowledged_tail(mut config: Opened, start: Instant, origins: &[Instant]) ->
 		assert_matches!(c.turn(sent), SendPacket(Data(_)));
 	}
 	let ack = full_ack(origins.len() as u32, 40 * MILLIS, FullAckSeqNumber::INITIAL);
-	assert_matches!(
-		c.answer(sent, ack),
-		SendPacket(Control(ControlPacket {
-			control_type: Ack2(_),
-			..
-		}))
-	);
+	assert_matches!(c.answer(sent, ack).said(), Some(Ack2(_)));
 	(c, sent)
 }
 
@@ -574,13 +578,8 @@ fn assert_shutdown_at(config: Opened, start: Instant, origins: &[Instant], expec
 				now = now.saturating_add(wait);
 				assert!(now <= expected);
 			}
-			SendPacket(Control(ControlPacket {
-				control_type: KeepAlive,
-				..
-			})) => {}
-			SendPacket(Control(ControlPacket {
-				control_type: Shutdown, ..
-			})) => break,
+			SendPacket(Control(control)) if control.control_type == KeepAlive => {}
+			SendPacket(Control(control)) if control.control_type == Shutdown => break,
 			action => panic!("{action:?} before shutdown"),
 		}
 	}
@@ -647,13 +646,9 @@ fn a_nak_fits_the_negotiated_segment() {
 		let Some(packet) = c.next_packet(now) else {
 			break;
 		};
-		if let Control(ControlPacket {
-			control_type: Nak(ref losses),
-			..
-		}) = packet
-		{
+		if let Some(Nak(losses)) = packet.control().map(|control| &control.control_type) {
 			assert!(packet.wire_size() <= largest, "{} bytes", packet.wire_size());
-			reported += losses.words().len();
+			reported += losses.0.len();
 		}
 	}
 	assert_eq!(reported, 1456 / 4, "one full NAK this period");
@@ -674,7 +669,7 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 
 	// Every other packet is lost however often it is sent, and the sender hears nothing back.
 	let mut unsent = 2 * LOST;
-	while sender.stats.tx_dropped_data < u64::from(2 * LOST) {
+	while sender.stats().tx_dropped_data < u64::from(2 * LOST) {
 		now = now.saturating_add(Duration::from_millis(1));
 		if unsent > 0 {
 			sender.send(now, now, Bytes::from_static(b"payload"));
@@ -682,22 +677,22 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 		}
 		sender.run_timers(now);
 		while let Some(packet) = sender.next_packet(now) {
-			if matches!(&packet, Data(data) if data.seq_number % 2 == 1) {
+			if matches!(&packet, Data(data) if data.seq_number.0 % 2 == 1) {
 				receiver.hear(now, packet);
 			}
 		}
 	}
 	while receiver.next_packet(now).is_some() {}
-	assert_eq!(receiver.stats.rx_unique_data, u64::from(LOST));
+	assert_eq!(receiver.stats().rx_unique_data, u64::from(LOST));
 
 	// Hold output back across many NAKs naming disjoint sets of gaps.
 	// Even in aggregate the replies fit one negotiated segment.
-	let segment = usize::from(sender.settings.max_recv_payload_size) + ControlPacket::HEADER_SIZE;
+	let segment = sender.settings.max_recv_payload_size.0 as usize + Packet::HEADER_SIZE as usize;
 	for n in 0..LOST {
 		let seq = SeqNumber(2 * n);
 		sender.hear(
 			now,
-			Control(ControlPacket {
+			Packet::from(ControlPacket {
 				timestamp: TimeStamp::MIN,
 				dest_sockid: local_sockid(),
 				control_type: Nak([seq].iter().collect()),
@@ -707,16 +702,10 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 	sender.assert_bounded();
 	let mut replies = 0;
 	while let Some(packet) = sender.next_packet(now) {
-		assert_matches!(
-			packet,
-			Control(ControlPacket {
-				control_type: DropRequest { .. },
-				..
-			})
-		);
+		assert_matches!(packet.control().map(|c| &c.control_type), Some(DropRequest { .. }));
 		replies += packet.wire_size();
 	}
-	assert!(replies <= segment && replies + ControlPacket::DROP_REQUEST_SIZE > segment);
+	assert!(replies <= segment && replies + DROP_REQUEST_SIZE > segment);
 
 	let drop_requests = |connection: &mut Engine, now, nak: &CompressedLossList| {
 		let nak = ControlPacket {
@@ -734,8 +723,8 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 			.collect::<Vec<_>>()
 	};
 	let mut naks = Vec::new();
-	while receiver.stats.rx_dropped_data < u64::from(LOST) {
-		let before = receiver.stats.rx_dropped_data;
+	while receiver.stats().rx_dropped_data < u64::from(LOST) {
+		let before = receiver.stats().rx_dropped_data;
 		assert!(naks.len() < LOST as usize, "every NAK must retire at least one gap");
 		now = now.saturating_add(Duration::from_millis(10));
 		receiver.run_timers(now);
@@ -745,18 +734,18 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 				continue;
 			};
 			let answers = drop_requests(&mut sender, now, nak);
-			let limit = (packet.wire_size() / ControlPacket::DROP_REQUEST_SIZE).max(1);
+			let limit = (packet.wire_size() / DROP_REQUEST_SIZE).max(1);
 			assert_eq!(answers.len(), limit.min(nak.iter_ranges().count()));
 			for (answer, expected) in answers.iter().zip(nak.iter_ranges()) {
-				let DropRequest { range, .. } = &answer.control().unwrap().control_type else {
+				let DropRequest { first, last, .. } = &answer.control().unwrap().control_type else {
 					unreachable!()
 				};
-				assert_eq!(range, &(expected.0..=expected.1), "only gaps the NAK names");
+				assert_eq!((*first, *last), expected, "only gaps the NAK names");
 			}
 			for answer in answers {
 				receiver.hear(now, answer);
 			}
-			assert!(receiver.stats.rx_dropped_data > before);
+			assert!(receiver.stats().rx_dropped_data > before);
 			naks.push(nak.clone());
 		}
 	}
@@ -819,7 +808,7 @@ fn a_split_driver_keeps_pacing_after_idling() {
 	for _ in 0..10 {
 		c.send(frame, frame, Bytes::from_static(b"frame"));
 	}
-	assert_eq!(sent(&mut c, frame), Timers::BURST as usize);
+	assert_eq!(sent(&mut c, frame), BURST as usize);
 	assert_eq!(sent(&mut c, frame), 0);
 	let next = frame.saturating_add(Duration::from_micros(40));
 	assert_eq!(c.next_timer(frame, None), next);
@@ -838,7 +827,7 @@ fn drifts(mut heard: impl FnMut(&mut Engine, Instant, TimeStamp)) -> bool {
 		while c.next_packet(now).is_some() {}
 	}
 	assert!(c.is_open());
-	c.stats.rx_clock_adjustments > 0
+	c.stats().rx_clock_adjustments > 0
 }
 
 /// Only an ACK2 that answers our ACK and a keepalive say how the peer's clock drifts. Any other packet
@@ -851,7 +840,7 @@ fn only_a_keepalive_or_a_matched_ack2_samples_drift() {
 			let dest_sockid = local_sockid();
 			c.hear(
 				now,
-				Control(ControlPacket {
+				Packet::from(ControlPacket {
 					timestamp,
 					dest_sockid,
 					control_type,
@@ -868,7 +857,7 @@ fn only_a_keepalive_or_a_matched_ack2_samples_drift() {
 		shake_type: ShakeType::Induction,
 		socket_id: remote_sockid(),
 		syn_cookie: 0,
-		peer_addr: [127, 0, 0, 1].into(),
+		peer_addr: localhost(),
 		info: HandshakeVsInfo::V5(HsV5Info::default()),
 	};
 	let conclusion = HandshakeControlInfo {
@@ -895,16 +884,15 @@ fn only_a_keepalive_or_a_matched_ack2_samples_drift() {
 		}
 		c.hear(now, packet);
 		while c.next_data(now).is_some() {}
-		c.receiver().on_full_ack_event(now);
-		let ack = std::iter::from_fn(|| c.next_packet(now)).find_map(|packet| match packet {
-			Control(ControlPacket {
-				control_type: Ack(Acknowledgement::Full(_, _, ack)),
-				..
-			}) => Some(ack),
+		if let Some(ack) = c.receiver.arq.on_full_ack_event(now) {
+			c.queue(now, Ack(ack));
+		}
+		let ack = std::iter::from_fn(|| c.next_packet(now)).find_map(|packet| match packet.control_type() {
+			Some(Ack(Acknowledgement::Full(_, _, ack))) => Some(ack),
 			_ => None,
 		});
 		let ack2 = |control_type| {
-			Control(ControlPacket {
+			Packet::from(ControlPacket {
 				timestamp,
 				dest_sockid: local_sockid(),
 				control_type,
@@ -929,7 +917,7 @@ fn both_handshake_paths_share_one_throttled_reply() {
 		shake_type: ShakeType::Conclusion,
 		socket_id: remote_sockid(),
 		syn_cookie: 7,
-		peer_addr: remote_addr().ip(),
+		peer_addr: localhost(),
 		info: HandshakeVsInfo::V5(HsV5Info::default()),
 	};
 	let mut response = request.clone();
@@ -937,10 +925,7 @@ fn both_handshake_paths_share_one_throttled_reply() {
 		sid: Some("x".repeat(512)),
 		..HsV5Info::default()
 	});
-	config.handshake = crate::protocol::handshake::Handshake::Listener {
-		sent: false,
-		response: Box::new(Handshake(response)),
-	};
+	config.response = Some(response);
 	let mut c = Engine::new(config);
 	// Half the interval at which a caller repeats its handshake.
 	let retry = Duration::from_millis(50);
@@ -954,7 +939,7 @@ fn both_handshake_paths_share_one_throttled_reply() {
 			};
 			c.hear(
 				now,
-				Control(ControlPacket {
+				Packet::from(ControlPacket {
 					timestamp: TimeStamp::MIN,
 					dest_sockid: id,
 					control_type: Handshake(request.clone()),
@@ -962,20 +947,14 @@ fn both_handshake_paths_share_one_throttled_reply() {
 			);
 			c.assert_bounded();
 		}
-		assert_matches!(
-			c.next_packet(now),
-			Some(Control(ControlPacket {
-				control_type: Handshake(_),
-				..
-			}))
-		);
+		assert_matches!(c.next_packet(now).and_then(Packet::control_type), Some(Handshake(_)));
 		assert_eq!(c.next_packet(now), None);
 		let early = now.saturating_add(retry - MILLIS);
 		for id in [SocketId(0), local_sockid()] {
 			request.shake_type = ShakeType::Conclusion;
 			c.hear(
 				early,
-				Control(ControlPacket {
+				Packet::from(ControlPacket {
 					timestamp: TimeStamp::MIN,
 					dest_sockid: id,
 					control_type: Handshake(request.clone()),
@@ -1000,13 +979,10 @@ fn blocked_timeout_does_not_spin_or_postpone_keepalive() {
 	c.run_timers(deadline);
 	assert_eq!(c.transmit(deadline, 0, usize::MAX, &mut buf), Some(0));
 	assert_matches!(
-		Packet::parse(&mut &buf[..], false),
-		Ok(Control(ControlPacket {
-			control_type: KeepAlive,
-			..
-		}))
+		Packet::parse(&mut &buf[..], false).unwrap().control_type(),
+		Some(KeepAlive)
 	);
-	assert_eq!(c.stats.tx_retransmit_data, 0);
+	assert_eq!(c.stats().tx_retransmit_data, 0);
 }
 
 #[test]
@@ -1016,11 +992,8 @@ fn fresh_gaps_survive_a_periodic_report_in_the_same_turn() {
 	let mut c = Engine::new(opened);
 	c.hear(Instant::ZERO, media(SeqNumber(1), b"old"));
 	assert_matches!(
-		c.next_packet(Instant::ZERO),
-		Some(Control(ControlPacket {
-			control_type: Nak(_),
-			..
-		}))
+		c.next_packet(Instant::ZERO).and_then(Packet::control_type),
+		Some(Nak(_))
 	);
 
 	let now = Instant::from_elapsed(100 * MILLIS);
@@ -1029,10 +1002,7 @@ fn fresh_gaps_survive_a_periodic_report_in_the_same_turn() {
 	c.run_timers(now);
 	let mut gaps = Vec::new();
 	while let Some(packet) = c.next_packet(now) {
-		if let Control(ControlPacket {
-			control_type: Nak(nak), ..
-		}) = packet
-		{
+		if let Some(Nak(nak)) = packet.control_type() {
 			gaps.extend(nak.iter_ranges().map(|(first, last)| (first.0, last.0)));
 		}
 	}
@@ -1054,7 +1024,7 @@ fn repairs_alone_wake_for_a_batch() {
 	let now = now.saturating_add(MILLIS);
 	c.hear(
 		now,
-		Control(ControlPacket {
+		Packet::from(ControlPacket {
 			timestamp: TimeStamp::MIN,
 			dest_sockid: local_sockid(),
 			control_type: Nak((SeqNumber(0)..SeqNumber(12)).into()),
@@ -1063,7 +1033,7 @@ fn repairs_alone_wake_for_a_batch() {
 	assert_eq!(drain(&mut c, now), 6);
 	assert_eq!(c.next_timer(now, None), now.saturating_add(tick));
 	assert_eq!(drain(&mut c, now.saturating_add(tick)), 6);
-	assert_eq!(c.stats.tx_retransmit_data, 12);
+	assert_eq!(c.stats().tx_retransmit_data, 12);
 }
 
 #[test]
@@ -1081,7 +1051,7 @@ fn blocked_repairs_leave_no_backlog_credit_for_fresh_media() {
 	let now = Instant::from_elapsed(2 * MILLIS);
 	c.hear(
 		now,
-		Control(ControlPacket {
+		Packet::from(ControlPacket {
 			timestamp: TimeStamp::MIN,
 			dest_sockid: local_sockid(),
 			control_type: Nak((SeqNumber(0)..SeqNumber(30)).into()),
@@ -1091,8 +1061,8 @@ fn blocked_repairs_leave_no_backlog_credit_for_fresh_media() {
 	assert_eq!(c.next_timer(now, None), Instant::from_elapsed(2 * Timers::SYN));
 	let now = now.saturating_add(4 * MILLIS);
 	queue(&mut c, now);
-	assert_eq!(drain(&mut c, now), Timers::BURST as usize);
-	assert_eq!(c.stats.tx_retransmit_data, 0);
+	assert_eq!(drain(&mut c, now), BURST as usize);
+	assert_eq!(c.stats().tx_retransmit_data, 0);
 }
 
 #[test]
@@ -1104,7 +1074,7 @@ fn a_refill_sends_pending_and_new_naks_before_timeout() {
 	}
 	let now = Instant::from_elapsed(MILLIS);
 	let nak = |seq| {
-		Control(ControlPacket {
+		Packet::from(ControlPacket {
 			timestamp: TimeStamp::MIN,
 			dest_sockid: local_sockid(),
 			control_type: Nak([SeqNumber(seq)].iter().collect()),
@@ -1135,40 +1105,28 @@ fn a_smaller_ack_window_retires_catch_up_credit_before_a_nak() {
 	}
 	let now = Instant::from_elapsed(MILLIS);
 	for at in [Instant::ZERO, now] {
-		for _ in 0..Timers::BURST {
+		for _ in 0..BURST {
 			assert_matches!(c.next_packet(at), Some(Data(_)));
 		}
 	}
 	// Cut off the backlog of fresh data, then request repairs before
 	// another transmit poll. The old window cannot pay for the repairs.
 	let mut ack = full_ack(0, MILLIS, FullAckSeqNumber::INITIAL);
-	let Control(ControlPacket {
-		control_type: Ack(Acknowledgement::Full(_, stats, _)),
-		..
-	}) = &mut ack
-	else {
+	let Control(control) = &mut ack else { unreachable!() };
+	let Ack(Acknowledgement::Full(_, stats, _)) = &mut control.control_type else {
 		unreachable!()
 	};
 	stats.buffer_available = 1;
 	c.hear(now, ack);
 	c.hear(
 		now,
-		Control(ControlPacket {
+		Packet::from(ControlPacket {
 			timestamp: TimeStamp::MIN,
 			dest_sockid: local_sockid(),
-			control_type: Nak((SeqNumber(0)..SeqNumber(2 * Timers::BURST)).into()),
+			control_type: Nak((SeqNumber(0)..SeqNumber(2 * BURST)).into()),
 		}),
 	);
-	assert_matches!(
-		c.next_packet(now),
-		Some(Control(ControlPacket {
-			control_type: Ack2(_),
-			..
-		}))
-	);
-	assert_eq!(
-		std::iter::from_fn(|| c.next_packet(now)).count(),
-		Timers::BURST as usize
-	);
-	assert_eq!(c.stats.tx_retransmit_data, u64::from(Timers::BURST));
+	assert_matches!(c.next_packet(now).and_then(Packet::control_type), Some(Ack2(_)));
+	assert_eq!(std::iter::from_fn(|| c.next_packet(now)).count(), BURST as usize);
+	assert_eq!(c.stats().tx_retransmit_data, u64::from(BURST));
 }

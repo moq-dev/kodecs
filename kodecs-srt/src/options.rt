@@ -1,3 +1,11 @@
+/// Bytes in a packet or payload.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PacketSize(pub u64);
+
+/// Packets in a buffer or window.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PacketCount(pub u64);
+
 pub fn stream_id_fits(len: usize) -> bool
     ensures { result ≡ true → len ≤ 512 }
     ensures fits { len ≤ 512 → result ≡ true }
@@ -19,15 +27,6 @@ pub fn key_size(bytes: u16) -> Option<u8> {
         32 => Some(32),
         _ => None,
     }
-}
-
-pub fn version(major: u8, minor: u8, patch: u8) -> u32 {
-    u32::from_be_bytes([0, major, minor, patch])
-}
-
-pub fn version_bytes(word: u32) -> (u8, u8, u8) {
-    let [_, major, minor, patch] = word.to_be_bytes();
-    (major, minor, patch)
 }
 
 pub fn valid_socket(id: u32) -> bool {

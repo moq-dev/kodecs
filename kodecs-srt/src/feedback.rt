@@ -1,6 +1,9 @@
 //! What the receiver tells the sender: which ACKs it sent, and how fast packets arrive.
-use crate::clock::{self, between, later, micros};
-use crate::numbers::{ack_add, ack_distance};
+use crate::clock::{self, Estimate, Rtt, between, later, measure, micros};
+use crate::control::{AckStatistics, Acknowledgement, CompressedLossList};
+use crate::loss;
+use crate::numbers::{FullAckSeqNumber, SeqNumber, ack_add, ack_distance};
+use crate::receive::Store;
 use std::collections::VecDeque;
 
 /// libsrt remembers as many.
@@ -258,5 +261,116 @@ impl Arrivals {
         sorted.sort_unstable();
         let median = sorted[7];
         if median > 0 { Some(1_000_000 / median as u32) } else { None }
+    }
+}
+
+/// Everything that a receiver tells the sender.
+#[derive(Drop)]
+pub struct Feedback {
+    acks: Acks,
+    arrivals: Arrivals,
+    rtt: Estimate,
+    /// The most entries that a NAK carries.
+    words: usize,
+    ghost range: { 2 ≤ words },
+}
+
+impl Feedback {
+    /// Starts from the handshake's guess of the round trip. A NAK gets `words` entries, and at least
+    /// the two of a range.
+    pub fn new(latency: u128, rtt: Rtt, words: usize) -> Feedback {
+        Feedback {
+            acks: Acks::new(latency),
+            arrivals: Arrivals::new(),
+            rtt: Estimate { rtt, measured: false },
+            words: if words < 2 { 2 } else { words },
+        }
+    }
+
+    pub fn copy(&self) -> Feedback
+        ensures { result ≡ self.now }
+    {
+        Feedback { acks: self.acks.copy(), arrivals: self.arrivals.copy(), rtt: self.rtt, words: self.words }
+    }
+
+    /// All of it but its latency, to compare or hash.
+    pub fn state(&self) -> Vec<u64> {
+        let mut all = self.acks.state();
+        all.append(&mut self.arrivals.state());
+        let measured = if self.rtt.measured { 1 } else { 0 };
+        all.extend_from_slice(&[self.rtt.rtt.mean as u64, self.rtt.rtt.variance as u64, measured, self.words as u64]);
+        all
+    }
+
+    pub fn rtt(&self) -> Rtt
+        ensures { result ≡ self.now.rtt.rtt }
+    {
+        self.rtt.rtt
+    }
+
+    /// Whether packets arrived that no answered ACK names.
+    pub fn owes(&self, store: &Store) -> bool {
+        self.acks.waiting(store.next()) > 0
+    }
+
+    /// A packet of `size` bytes arrived. One that filled a gap says nothing of the link's speed.
+    /// Gives whether a light ACK is due.
+    pub fn arrive(&mut self, now: u128, sequence: u32, size: usize, repaired: bool, store: &Store) -> bool
+        ensures { self.new.rtt ≡ self.old.rtt }
+    {
+        if !repaired {
+            self.arrivals.arrive(now, sequence, narrow(size as u64));
+        }
+        self.acks.light(store.next())
+    }
+
+    /// The full ACK to send now, if any. With no room left it stays unsaid, or the sender would stall.
+    pub fn full(&mut self, now: u128, store: &Store) -> Option<Acknowledgement>
+        ensures full { store.now.end - store.now.start ≡ store.now.limits.packets → result ≡ None }
+        ensures rtt { self.new.rtt ≡ self.old.rtt }
+    {
+        let room = store.available();
+        if room == 0 {
+            return None;
+        }
+        let next = store.next();
+        let number = self.acks.full(now, clock::mean(self.rtt.rtt), next)?;
+        let speed = self.arrivals.speed();
+        // The wire carries each rate only after the ones before it, so the byte rate goes only with
+        // a link capacity, and that only with a packet rate.
+        let (packets, capacity, bytes) = match (speed, self.arrivals.capacity()) {
+            (Some((packets, bytes)), Some(capacity)) => (Some(packets), Some(capacity), Some(bytes)),
+            (Some((packets, _)), None) => (Some(packets), None, None),
+            (None, _) => (None, None, None),
+        };
+        let statistics = AckStatistics {
+            rtt: self.rtt.rtt,
+            buffer_available: narrow(room as u64),
+            packet_receive_rate: packets,
+            estimated_link_capacity: capacity,
+            data_receive_rate: bytes,
+        };
+        Some(Acknowledgement::Full(SeqNumber(store.sequence(next)), statistics, FullAckSeqNumber(number)))
+    }
+
+    /// The losses to report now, if any.
+    pub fn nak(&self, now: u128, store: &mut Store) -> Option<CompressedLossList>
+        ensures settled { specs.Settled store.old → specs.Settled store.new }
+    {
+        loss::list(&store.report(now, clock::mean(self.rtt.rtt), self.words))
+    }
+
+    /// The new estimate, if the ACK2 measures a round trip.
+    pub fn answer(&mut self, now: u128, number: FullAckSeqNumber) -> Option<Rtt>
+        ensures none { result ≡ None → self.new.rtt ≡ self.old.rtt }
+    {
+        let sample = self.acks.answer(now, number.0)?;
+        self.rtt = measure(self.rtt, sample);
+        Some(self.rtt.rtt)
+    }
+
+    /// Starts over, once the store let go of everything.
+    pub fn reset(&mut self, store: &Store) {
+        self.acks.reset(store.next());
     }
 }

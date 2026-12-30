@@ -1,0 +1,228 @@
+//! What an open connection counts, for its driver to read. Nothing here decides anything.
+use crate::control::{Acknowledgement, ControlPacket, ControlTypes, wire_size};
+
+/// The sides of one count: packets that this side sent and received.
+#[derive(Clone, Copy, Drop)]
+pub struct Totals {
+    pub tx_all_packets: u64,
+    pub rx_all_packets: u64,
+    pub tx_all_bytes: u64,
+    pub rx_all_bytes: u64,
+    pub tx_encrypted_data: u64,
+    pub rx_decrypted_data: u64,
+    pub rx_clock_adjustments: u64,
+    pub rx_ack2_errors: u64,
+    pub rx_parse_errors: u64,
+    pub rx_unsolicited: u64,
+    pub tx_data: u64,
+    pub rx_data: u64,
+    pub tx_unique_data: u64,
+    pub rx_unique_data: u64,
+    pub tx_loss_data: u64,
+    pub rx_loss_data: u64,
+    pub tx_retransmit_data: u64,
+    pub rx_retransmit_data: u64,
+    pub tx_ack: u64,
+    pub rx_ack: u64,
+    pub tx_light_ack: u64,
+    pub rx_light_ack: u64,
+    pub tx_nak: u64,
+    pub rx_nak: u64,
+    pub tx_ack2: u64,
+    pub rx_ack2: u64,
+    pub tx_dropped_data: u64,
+    pub rx_dropped_data: u64,
+    pub rx_decrypt_errors: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_retransmit_bytes: u64,
+    pub rx_unique_bytes: u64,
+    pub rx_loss_bytes: u64,
+    pub tx_dropped_bytes: u64,
+    pub rx_dropped_bytes: u64,
+    pub rx_rejected_bytes: u64,
+    pub rx_rejected_data: u64,
+    pub rx_decrypt_error_bytes: u64,
+    pub rx_belated_data: u64,
+    /// The estimates of a round trip, in microseconds.
+    pub tx_average_rtt: Option<u32>,
+    pub rx_average_rtt: Option<u32>,
+}
+
+/// What became of a data packet.
+#[derive(Clone, Copy, Drop)]
+pub enum Fate {
+    /// The buffer took it, after this many that are missing.
+    Stored(u64),
+    /// It is too large, or the buffer has no room for it.
+    Rejected,
+    /// It came after its place was given up.
+    Belated,
+    Duplicate,
+    /// No key opens it.
+    Sealed,
+}
+
+/// Every count stops at the most that it holds.
+#[derive(Drop)]
+pub struct Counters {
+    all: Totals,
+    ghost sent: { (all.tx_data ≤ all.tx_all_packets) × (all.tx_unique_data ≤ all.tx_data) × (all.tx_retransmit_data ≤ all.tx_data) × (all.tx_light_ack ≤ all.tx_ack) },
+    ghost received: { (all.rx_unique_data ≤ all.rx_data) × (all.rx_retransmit_data ≤ all.rx_data) × (all.rx_light_ack ≤ all.rx_ack) × (all.rx_ack2_errors ≤ all.rx_ack2) },
+}
+
+fn up(count: &mut u64, by: u64)
+    ensures { count.new ≡ min (count.old + by) (2 ^ 64 - 1) }
+{
+    *count = count.saturating_add(by);
+}
+
+impl Counters {
+    pub fn new() -> Counters {
+        Counters { all: Totals {
+            tx_all_packets: 0, rx_all_packets: 0, tx_all_bytes: 0, rx_all_bytes: 0, tx_encrypted_data: 0,
+            rx_decrypted_data: 0, rx_clock_adjustments: 0, rx_ack2_errors: 0, rx_parse_errors: 0, rx_unsolicited: 0,
+            tx_data: 0, rx_data: 0, tx_unique_data: 0, rx_unique_data: 0, tx_loss_data: 0, rx_loss_data: 0,
+            tx_retransmit_data: 0, rx_retransmit_data: 0, tx_ack: 0, rx_ack: 0, tx_light_ack: 0, rx_light_ack: 0,
+            tx_nak: 0, rx_nak: 0, tx_ack2: 0, rx_ack2: 0, tx_dropped_data: 0, rx_dropped_data: 0,
+            rx_decrypt_errors: 0, tx_bytes: 0, rx_bytes: 0, tx_retransmit_bytes: 0, rx_unique_bytes: 0,
+            rx_loss_bytes: 0, tx_dropped_bytes: 0, rx_dropped_bytes: 0, rx_rejected_bytes: 0, rx_rejected_data: 0,
+            rx_decrypt_error_bytes: 0, rx_belated_data: 0, tx_average_rtt: None, rx_average_rtt: None,
+        } }
+    }
+
+    pub fn snapshot(&self) -> Totals
+        ensures { result ≡ self.now.all }
+    {
+        self.all
+    }
+
+    fn sent(&mut self, bytes: u64)
+        ensures {
+            self.new.all ≡ record self.old.all { tx_all_packets = min (self.old.all.tx_all_packets + 1) (2 ^ 64 - 1); tx_all_bytes = min (self.old.all.tx_all_bytes + bytes) (2 ^ 64 - 1) }
+        }
+    {
+        up(&mut self.all.tx_all_packets, 1);
+        up(&mut self.all.tx_all_bytes, bytes);
+    }
+
+    /// Media of `bytes` on the wire left, `again` or for the first time.
+    pub fn sent_data(&mut self, bytes: u64, again: bool, encrypted: bool) {
+        self.sent(bytes);
+        up(&mut self.all.tx_data, 1);
+        up(&mut self.all.tx_bytes, bytes);
+        if again {
+            up(&mut self.all.tx_retransmit_data, 1);
+            up(&mut self.all.tx_retransmit_bytes, bytes);
+        } else {
+            up(&mut self.all.tx_unique_data, 1);
+            if encrypted { up(&mut self.all.tx_encrypted_data, 1); }
+        }
+    }
+
+    pub fn sent_control(&mut self, packet: &ControlPacket) {
+        self.sent(wire_size(packet) as u64);
+        match &packet.control_type {
+            ControlTypes::Ack(ack) => {
+                up(&mut self.all.tx_ack, 1);
+                if let Acknowledgement::Lite(_) = ack { up(&mut self.all.tx_light_ack, 1); }
+            }
+            ControlTypes::Nak(_) => up(&mut self.all.tx_nak, 1),
+            ControlTypes::Ack2(_) => up(&mut self.all.tx_ack2, 1),
+            _ => {}
+        }
+    }
+
+    /// The peer sent a packet of `bytes` on the wire.
+    pub fn arrived(&mut self, bytes: u64) {
+        up(&mut self.all.rx_all_packets, 1);
+        up(&mut self.all.rx_all_bytes, bytes);
+    }
+
+    /// What became of a data packet, which was decrypted or came in plaintext.
+    pub fn data(&mut self, bytes: u64, again: bool, decrypted: bool, fate: Fate) {
+        up(&mut self.all.rx_data, 1);
+        up(&mut self.all.rx_bytes, bytes);
+        if again { up(&mut self.all.rx_retransmit_data, 1); }
+        if decrypted { up(&mut self.all.rx_decrypted_data, 1); }
+        match fate {
+            Fate::Stored(lost) => {
+                up(&mut self.all.rx_unique_data, 1);
+                up(&mut self.all.rx_unique_bytes, bytes);
+                up(&mut self.all.rx_loss_data, lost);
+                // The size of what is lost is unknown, so it counts as the mean so far.
+                let count = self.all.rx_unique_data;
+                let mean = if count == 0 { 0 } else { self.all.rx_unique_bytes / count };
+                up(&mut self.all.rx_loss_bytes, lost.saturating_mul(mean));
+            }
+            Fate::Rejected => {
+                up(&mut self.all.rx_rejected_data, 1);
+                up(&mut self.all.rx_rejected_bytes, bytes);
+            }
+            Fate::Belated => up(&mut self.all.rx_belated_data, 1),
+            Fate::Duplicate => {}
+            Fate::Sealed => {
+                up(&mut self.all.rx_decrypt_errors, 1);
+                up(&mut self.all.rx_decrypt_error_bytes, bytes);
+            }
+        }
+    }
+
+    /// The receiver gave up on `total` packets so far.
+    pub fn drops(&mut self, total: u64)
+        ensures { self.new.all.rx_dropped_data ≡ total }
+    {
+        let count = self.all.rx_data;
+        let mean = if count == 0 { 0 } else { self.all.rx_bytes / count };
+        let more = total.saturating_sub(self.all.rx_dropped_data);
+        up(&mut self.all.rx_dropped_bytes, more.saturating_mul(mean));
+        self.all.rx_dropped_data = total;
+    }
+
+    pub fn ack(&mut self, light: bool) {
+        up(&mut self.all.rx_ack, 1);
+        if light { up(&mut self.all.rx_light_ack, 1); }
+    }
+
+    /// An ACK2 arrived, and what the round trip is by now, if it measured one.
+    pub fn ack2(&mut self, rtt: Option<u32>) {
+        up(&mut self.all.rx_ack2, 1);
+        match rtt {
+            Some(us) => self.all.rx_average_rtt = Some(us),
+            None => up(&mut self.all.rx_ack2_errors, 1),
+        }
+    }
+
+    /// The round trip that the peer reports.
+    pub fn rtt(&mut self, us: u32) {
+        self.all.tx_average_rtt = Some(us);
+    }
+
+    pub fn nak(&mut self) {
+        up(&mut self.all.rx_nak, 1);
+    }
+
+    /// The peer asks for this many packets again that the sender has.
+    pub fn requested(&mut self, packets: u64) {
+        up(&mut self.all.tx_loss_data, packets);
+    }
+
+    /// The sender gave up on packets of so many bytes on the wire.
+    pub fn dropped(&mut self, packets: u64, bytes: u64) {
+        up(&mut self.all.tx_dropped_data, packets);
+        up(&mut self.all.tx_dropped_bytes, bytes);
+    }
+
+    pub fn unsolicited(&mut self) {
+        up(&mut self.all.rx_unsolicited, 1);
+    }
+
+    pub fn malformed(&mut self) {
+        up(&mut self.all.rx_parse_errors, 1);
+    }
+
+    /// The estimate of the peer's clock moved.
+    pub fn adjusted(&mut self) {
+        up(&mut self.all.rx_clock_adjustments, 1);
+    }
+}

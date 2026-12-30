@@ -5,23 +5,15 @@ mod drift;
 #[cfg(test)]
 mod history;
 
-use std::{ops::RangeInclusive, time::Duration};
-
-use crate::Instant;
-
-use arq::AutomaticRepeatRequestAlgorithm;
-
 use crate::{
+	Instant, api,
 	connection::ConnectionSettings,
 	packet::*,
-	protocol::{
-		encryption::{Decryption, DecryptionError},
-		output::Output,
-		time::{Rtt, Timers},
-	},
+	protocol::encryption::{Decryption, DecryptionError},
 	settings::CipherSettings,
-	statistics::SocketStatistics,
 };
+
+use arq::AutomaticRepeatRequestAlgorithm;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum DataPacketError {
@@ -55,201 +47,58 @@ pub(crate) enum DataPacketAction {
 	ReceivedWithLightAck { light_ack: SeqNumber, recovered: bool },
 }
 
+/// The peer's media on its way in.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct Receiver {
-	pub arq: AutomaticRepeatRequestAlgorithm,
-	pub decryption: Decryption,
+	pub(crate) arq: AutomaticRepeatRequestAlgorithm,
+	pub(crate) decryption: Decryption,
 	max_payload_size: usize,
 }
 
 impl Receiver {
 	pub(crate) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
-		let max_payload_size = usize::try_from(settings.max_recv_payload_size.0).unwrap_or(usize::MAX);
 		Self {
-			arq: AutomaticRepeatRequestAlgorithm::with_link(
-				settings.peer_clock,
-				settings.recv_tsbpd_latency,
-				settings.too_late_packet_drop,
-				settings.init_seq_num,
-				settings.recv_buffer_size,
-				Rtt::initial(settings.rtt),
-				// A NAK's header matches a data packet's, so its loss list gets a payload's bytes in
-				// 32-bit words.
-				max_payload_size / 4,
-			),
+			arq: AutomaticRepeatRequestAlgorithm::new(settings),
 			decryption: Decryption::new(cipher),
-			max_payload_size,
+			max_payload_size: settings.max_recv_payload_size.0 as usize,
 		}
 	}
 
-	/// Whether every received packet has been released to the application.
-	pub(crate) fn is_drained(&self) -> bool {
-		self.arq.is_drained()
-	}
-
-	pub(crate) fn has_loss(&self) -> bool {
-		self.arq.has_loss()
-	}
-
-	pub(crate) fn rx_acknowledged_time(&self) -> Duration {
-		self.arq.rx_acknowledged_time()
-	}
-}
-
-pub(crate) struct ReceiverContext<'a> {
-	timers: &'a mut Timers,
-	output: &'a mut Output,
-	stats: &'a mut SocketStatistics,
-	receiver: &'a mut Receiver,
-}
-
-impl<'a> ReceiverContext<'a> {
-	pub(crate) fn new(
-		timers: &'a mut Timers,
-		output: &'a mut Output,
-		stats: &'a mut SocketStatistics,
-		receiver: &'a mut Receiver,
-	) -> Self {
-		Self {
-			timers,
-			stats,
-			output,
-			receiver,
-		}
-	}
-
-	/// Follow the drift of the peer's clock, which stamped a packet arriving at `now` with `ts`.
-	///
-	/// As in libsrt, only an ACK2 that answers our ACK and a keepalive are samples: both are stamped as
-	/// they leave. The handshake set the clock, and a late copy of one, or an induction's answer that
-	/// echoes our own timestamp, says nothing of it.
-	pub(crate) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) {
-		if self.receiver.arq.sample_drift(now, ts) {
-			self.stats.rx_clock_adjustments += 1;
-		}
-	}
-
-	pub(crate) fn handle_data_packet(&mut self, now: Instant, data: DataPacket) {
-		use Acknowledgement::*;
-		use ControlTypes::*;
-		let bytes = data.wire_size() as u64;
-		self.stats.rx_data += 1;
-		self.stats.rx_bytes += bytes;
-
-		if data.retransmitted {
-			self.stats.rx_retransmit_data += 1;
-		}
+	/// Takes a data packet. Gives what became of it, whether it was decrypted, and what to answer.
+	pub(crate) fn handle_data(
+		&mut self,
+		now: Instant,
+		mut data: DataPacket,
+	) -> (api::Fate, bool, Option<ControlTypes>) {
+		use api::Fate;
 		// The buffer counts packets of at most a negotiated payload, so it takes none larger.
-		if data.payload.len() > self.receiver.max_payload_size {
-			self.stats.rx_rejected_data += 1;
-			self.stats.rx_rejected_bytes += bytes;
-			return;
+		if data.payload.len() > self.max_payload_size {
+			return (Fate::Rejected, false, None);
 		}
-		let mut data = data;
-		let data = match self.receiver.decryption.decrypt(&mut data) {
-			Ok(decrypted) => {
-				if decrypted > 0 {
-					self.stats.rx_decrypted_data += 1;
-				}
-				self.receiver.arq.handle_data_packet(now, data)
-			}
+		let decrypted = self.decryption.decrypt(&mut data);
+		let opened = decrypted.as_ref().is_ok_and(|bytes| *bytes > 0);
+		let result = match decrypted {
+			Ok(_) => self.arq.handle_data_packet(now, data),
 			Err(e) => Err(DataPacketError::DecryptionError(e)),
 		};
-
-		match data {
-			Ok(action) => {
-				self.stats.rx_unique_data += 1;
-				self.stats.rx_unique_bytes += bytes;
-
-				use DataPacketAction::*;
-				match action {
-					ReceivedWithLoss(loss_list) => {
-						let lost = loss_list
-							.iter_ranges()
-							.map(|(first, last)| u64::from(last - first) + 1)
-							.sum::<u64>();
-						self.stats.rx_loss_data += lost;
-						// The lost packets' size is unknown, so estimate it from the mean so far.
-						let mean = self.stats.rx_unique_bytes / self.stats.rx_unique_data.max(1);
-						self.stats.rx_loss_bytes += lost * mean;
-						self.output.send_control(now, Nak(loss_list));
-					}
-					ReceivedWithLightAck { light_ack, .. } => {
-						self.output.send_control(now, Ack(Lite(light_ack)));
-					}
-					_ => {}
-				}
+		let (fate, answer) = match result {
+			Ok(DataPacketAction::ReceivedWithLoss(list)) => {
+				let lost = list
+					.iter_ranges()
+					.map(|(first, last)| u64::from(last - first) + 1)
+					.sum();
+				(Fate::Stored(lost), Some(ControlTypes::Nak(list)))
 			}
-			Err(e) => {
-				use DataPacketError::*;
-				match e {
-					BufferFull { .. } | PacketTooEarly { .. } => {
-						self.stats.rx_rejected_data += 1;
-						self.stats.rx_rejected_bytes += bytes;
-					}
-					PacketTooLate { .. } => self.stats.rx_belated_data += 1,
-					DecryptionError(_) => {
-						self.stats.rx_decrypt_errors += 1;
-						self.stats.rx_decrypt_error_bytes += bytes;
-					}
-					DiscardedDuplicate { .. } => {}
-				}
-			}
-		}
-		// Resynchronizing past an unannounced gap counts it as dropped.
-		self.stats.record_receiver_drops(self.receiver.arq.permanent_drops());
-	}
-
-	pub(crate) fn handle_ack2_packet(&mut self, now: Instant, ts: TimeStamp, seq_num: FullAckSeqNumber) {
-		self.stats.rx_ack2 += 1;
-		let rtt = self.receiver.arq.handle_ack2_packet(now, seq_num);
-		if let Some(rtt) = rtt {
-			self.stats.rx_average_rtt = Some(rtt.mean_as_duration());
-			self.timers.update_rtt(&rtt);
-			self.sample_drift(now, ts);
-		} else {
-			self.stats.rx_ack2_errors += 1;
-		}
-	}
-
-	pub(crate) fn handle_drop_request(&mut self, now: Instant, drop: RangeInclusive<SeqNumber>) {
-		let range = *drop.start()..*drop.end() + 1;
-		self.receiver.arq.handle_drop_request(now, range);
-		self.stats.record_receiver_drops(self.receiver.arq.permanent_drops());
-	}
-
-	pub(crate) fn on_full_ack_event(&mut self, now: Instant) {
-		if let Some(ack) = self.receiver.arq.on_full_ack_event(now) {
-			// Pack the ACK packet with RTT, RTT Variance, and flow window size (available
-			// receiver buffer size).
-			self.output.send_control(now, ControlTypes::Ack(ack));
-		}
-	}
-
-	pub(crate) fn on_nak_event(&mut self, now: Instant) {
-		if let Some(loss_list) = self.receiver.arq.on_nak_event(now) {
-			self.output.send_control(now, ControlTypes::Nak(loss_list));
-		}
-	}
-
-	/// Takes the peer's new keys and acknowledges them. Keys that fail to unwrap go
-	/// unacknowledged, so the peer keeps announcing them.
-	pub(crate) fn handle_key_refresh_request(&mut self, now: Instant, keying_material: KeyingMaterialMessage) {
-		if let Ok(response) = self.receiver.decryption.refresh_key_material(keying_material) {
-			self.output.send_control(
-				now,
-				ControlTypes::Srt(SrtControlPacket::KeyRefreshResponse(Box::new(response))),
-			);
-		}
-	}
-
-	/// The peer is gone, so its losses can never be filled.
-	pub(crate) fn on_peer_gone(&mut self) {
-		self.receiver.arq.finish();
-		self.stats.record_receiver_drops(self.receiver.arq.permanent_drops());
-	}
-
-	pub(crate) fn on_close_timeout(&mut self) {
-		self.receiver.arq.clear()
+			Ok(DataPacketAction::ReceivedWithLightAck { light_ack, .. }) => (
+				Fate::Stored(0),
+				Some(ControlTypes::Ack(Acknowledgement::Lite(light_ack))),
+			),
+			Ok(DataPacketAction::Received { .. }) => (Fate::Stored(0), None),
+			Err(DataPacketError::BufferFull { .. } | DataPacketError::PacketTooEarly { .. }) => (Fate::Rejected, None),
+			Err(DataPacketError::PacketTooLate { .. }) => (Fate::Belated, None),
+			Err(DataPacketError::DiscardedDuplicate { .. }) => (Fate::Duplicate, None),
+			Err(DataPacketError::DecryptionError(_)) => (Fate::Sealed, None),
+		};
+		(fate, opened, answer)
 	}
 }

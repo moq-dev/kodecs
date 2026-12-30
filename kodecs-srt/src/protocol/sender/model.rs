@@ -1,16 +1,21 @@
 //! Model-checks ARQ: the sender's [`SendBuffer`] and the receiver's buffer and ACK history,
-//! joined as `SenderContext` and `ReceiverContext` join them, over a network that delays,
+//! joined as `Engine` joins them, over a network that delays,
 //! reorders, loses, and duplicates packets, in a window that wraps the sequence numbers.
 
 use std::{
 	hash::{DefaultHasher, Hash, Hasher},
 	ops::Range,
 	panic::{AssertUnwindSafe, catch_unwind},
+	time::Duration,
 };
 
 use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
-use super::*;
+use super::{
+	buffer::{Action, Loss},
+	*,
+};
+use crate::options::{PacketCount, PacketSize};
 use crate::protocol::{
 	receiver::{DataPacketAction, Receiver},
 	time::Rtt,
@@ -148,7 +153,7 @@ impl Arq {
 			in_order_delivery: false,
 			encryption: DataEncryption::None,
 			retransmitted: false,
-			message_number: MsgNumber::new_truncate(n),
+			message_number: MsgNumber(n),
 			timestamp: TimeBase::new(Instant::ZERO).timestamp_from(self.now),
 			dest_sockid: SocketId(2),
 			payload: Bytes::copy_from_slice(&[self.pushed]),
@@ -167,7 +172,7 @@ impl Arq {
 	fn settled(&self) -> bool {
 		self.pushed == self.budget.packets
 			&& self.send.is_flushed()
-			&& self.receiver.arq.is_drained()
+			&& self.receiver.arq.store().is_drained()
 			&& self.released.len() + usize::from(self.dropped) == usize::from(self.pushed)
 	}
 
@@ -187,9 +192,7 @@ impl Arq {
 		[
 			Err(ToSender::Ack(Acknowledgement::Small(next + 1, stats))),
 			Err(ToSender::Ack(Acknowledgement::Lite(first - 1))),
-			Err(ToSender::Nak(
-				CompressedLossList::try_from_range(next..next + SeqNumber::MAX_DIFF).expect("a range"),
-			)),
+			Err(ToSender::Nak((next..next + SeqNumber::MAX_DIFF).into())),
 			Ok(ToReceiver::DropRequest(first..next + 1)),
 		]
 	}
@@ -267,7 +270,7 @@ impl Arq {
 		}
 	}
 
-	/// `SenderContext::handle_ack_packet` and `handle_nak_packet`.
+	/// `Engine::handle_ack` and `Engine::handle_nak`.
 	fn sender_receives(&mut self, message: ToSender) {
 		self.send.peer_received();
 		match message {
@@ -275,7 +278,11 @@ impl Arq {
 				let full_ack = ack.full_ack_seq_number();
 				if self
 					.send
-					.update_largest_acked_seq_number(ack.ack_number(), full_ack, ack.rtt())
+					.update_largest_acked_seq_number(
+						ack.ack_number(),
+						full_ack,
+						ack.statistics().map(|stats| stats.rtt),
+					)
 					.is_err()
 				{
 					return;
@@ -301,7 +308,7 @@ impl Arq {
 		}
 	}
 
-	/// `ReceiverContext::handle_data_packet`, `handle_ack2_packet`, and `handle_drop_request`.
+	/// `Engine::handle_data`, and the ACK2 and drop request arms of `Engine::handle_control_packet`.
 	fn receiver_receives(&mut self, message: ToReceiver) {
 		let now = self.now;
 		let arq = &mut self.receiver.arq;
@@ -314,7 +321,7 @@ impl Arq {
 				Ok(DataPacketAction::Received { .. }) | Err(_) => {}
 			},
 			ToReceiver::Ack2(ack2) => drop(arq.handle_ack2_packet(now, ack2)),
-			ToReceiver::DropRequest(range) => drop(arq.handle_drop_request(now, range)),
+			ToReceiver::DropRequest(range) => drop(arq.handle_drop_request(range)),
 		}
 	}
 }
@@ -332,9 +339,8 @@ impl Arq {
 		match event {
 			Push if self.pushed < self.budget.packets => {
 				let packet = self.packet();
-				self.send
-					.push_data(packet)
-					.expect("the buffer holds every packet the model sends");
+				let evicted = self.send.push_data(packet);
+				assert_eq!(evicted, None, "the buffer holds every packet the model sends");
 				self.pushed += 1;
 				self.last_push = now;
 			}

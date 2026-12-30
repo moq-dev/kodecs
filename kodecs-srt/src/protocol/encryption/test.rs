@@ -20,7 +20,7 @@ fn data_packet(encryption: DataEncryption, payload: &str) -> DataPacket {
 		in_order_delivery: false,
 		encryption,
 		retransmitted: false,
-		message_number: MsgNumber::new_truncate(1),
+		message_number: MsgNumber(1),
 		timestamp: TimeStamp::MIN,
 		dest_sockid: SocketId(0),
 		payload: bytes::Bytes::copy_from_slice(payload.as_bytes()),

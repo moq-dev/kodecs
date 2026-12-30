@@ -1,5 +1,6 @@
 //! A NAK names a singleton or an inclusive range. Never enumerate its interior.
-use crate::numbers::{add, compare, subtract, truncate};
+use crate::control::CompressedLossList;
+use crate::numbers::{SeqNumber, add, compare, subtract, truncate};
 
 const RANGE: u32 = 0x8000_0000;
 
@@ -31,18 +32,21 @@ pub(crate) fn can_append(count: usize, extra: usize, capacity: usize, last: u32,
     count <= capacity && extra <= capacity - count && compare(next, last, false) > 0
 }
 
-#[derive(Clone, Copy, Drop)]
-pub enum LossStep {
-    Unsorted,
-    Skip,
-    Emit(u32),
-    Start(u32),
+/// The entries of consecutive ranges, each without its end, or `None` without any.
+pub(crate) fn list(ranges: &Vec<(u32, u32)>) -> Option<CompressedLossList> {
+    let mut words = Vec::new();
+    'ranges: for &(first, end) in ranges {
+        if let Some((first, last)) = encode_range(first, end) {
+            words.push(first);
+            if let Some(last) = last { words.push(last); }
+        }
+    }
+    if words.is_empty() { None } else { Some(CompressedLossList(words)) }
 }
 
-// One lookahead keeps compression streaming even for a long run of losses.
-pub fn compress(current: u32, next: Option<u32>, in_range: bool) -> LossStep {
-    let Some(next) = next else { return LossStep::Emit(current) };
-    if compare(current, next, false) >= 0 { return LossStep::Unsorted; }
-    if add(current, 1, false) != next { return LossStep::Emit(current); }
-    if in_range { LossStep::Skip } else { LossStep::Start(current | RANGE) }
+/// The list of one range without its end, or `None` if it is empty.
+pub fn range(first: SeqNumber, end: SeqNumber) -> Option<CompressedLossList> {
+    let mut one = Vec::new();
+    one.push((first.0, end.0));
+    list(&one)
 }

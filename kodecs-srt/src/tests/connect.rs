@@ -12,7 +12,8 @@ use crate::{
 	Config, Connection, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent, MediaDirection, Reason,
 	Received,
 	access::CoreRejectReason,
-	packet::{ControlPacket, ControlTypes, DataEncryption, Packet, ShakeType, TimeStamp},
+	packet::{DataEncryption, Packet, ShakeType, TimeStamp},
+	protocol::pending_connection::handshake,
 };
 
 const DELAY: Duration = Duration::from_millis(34);
@@ -110,12 +111,8 @@ impl Call {
 
 	/// The timestamps of the conclusions that arrived, in order.
 	fn listener_heard_conclusions(&self) -> Vec<TimeStamp> {
-		let conclusion = |(_, datagram): &(To, Vec<u8>)| match parse(datagram) {
-			Packet::Control(ControlPacket {
-				timestamp,
-				control_type: ControlTypes::Handshake(shake),
-				..
-			}) if shake.shake_type == ShakeType::Conclusion => Some(timestamp),
+		let conclusion = |(_, datagram): &(To, Vec<u8>)| match handshake(parse(datagram)) {
+			Ok((timestamp, shake)) if shake.shake_type == ShakeType::Conclusion => Some(timestamp),
 			_ => None,
 		};
 		let to_listener = self.heard.iter().filter(|(to, _)| *to == To::Receiver);

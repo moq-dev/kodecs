@@ -1,55 +1,42 @@
-use std::net::{IpAddr, SocketAddr};
-
-use crate::{
-	Instant,
-	api::{self, Phase, Step},
+use std::{
+	fmt,
+	net::{IpAddr, SocketAddr},
 };
 
 use ConnectError::*;
 
 use crate::{
+	Instant,
 	access::RejectReason,
+	api::{self, Answer, Phase, Step},
 	connection::Opened,
-	options::StreamId,
+	options::{KeySize, StreamId},
 	packet::*,
-	protocol::handshake::Handshake,
 	rng::Rng,
 	settings::{CipherSettings, ConnInitSettings},
 };
 
-use super::{
-	ConnectError, HandshakeError,
-	hsv5::{Reply, StartedInitiator, start_hsv5_initiation},
-};
+use super::{ConnectError, HandshakeError};
 
 /// Initial state before the induction packet has been sent.
-#[derive(Debug)]
 pub(crate) struct Configured;
 
 /// Waiting for the listener's induction response; retains the induction packet for retransmission.
-#[derive(Debug)]
 pub(crate) struct InductionWait {
 	cipher: Option<CipherSettings>,
-	packet: Packet,
+	packet: ControlPacket,
 }
 
-/// Waiting for the listener's conclusion response; retains the conclusion packet and HSv5 initiator.
-#[derive(Debug)]
+/// Waiting for the listener's conclusion response; retains the conclusion it answers.
 pub(crate) struct ConclusionWait {
-	packet: ControlPacket,
-	/// When the first conclusion was sent, which starts this side's clock.
+	conclusion: HandshakeControlInfo,
+	/// When the conclusion was first sent, which starts this side's clock.
 	sent: Instant,
-	syn_cookie: i32,
-	init_seq_num: SeqNumber,
-	initiator: StartedInitiator,
+	cipher: Option<CipherSettings>,
 }
 
 /// Outcome of feeding a received packet into [`Connect<InductionWait>::handle_packet`].
 #[derive(Debug)]
-#[expect(
-	clippy::large_enum_variant,
-	reason = "short-lived and one per connection, so boxing buys nothing"
-)]
 pub(crate) enum InductionStep {
 	/// Induction succeeded: send the conclusion packet and continue in [`ConclusionWait`].
 	Concluding(Connect<ConclusionWait>, Packet),
@@ -74,7 +61,6 @@ pub(crate) enum ConclusionStep {
 
 /// An SRT caller handshake in phase `S`: [`Configured`], [`InductionWait`], then [`ConclusionWait`],
 /// which yields an [`Opened`].
-#[derive(Debug)]
 pub(crate) struct Connect<S = Configured> {
 	remote: SocketAddr,
 	local_addr: IpAddr,
@@ -87,8 +73,17 @@ pub(crate) struct Connect<S = Configured> {
 	state: S,
 }
 
+impl<S> fmt::Debug for Connect<S> {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.debug_struct("Connect")
+			.field("remote", &self.remote)
+			.field("local_sockid", &self.local_sockid)
+			.finish_non_exhaustive()
+	}
+}
+
 impl<S> Connect<S> {
-	fn transition<N>(self, state: N) -> Connect<N> {
+	fn enter<T>(self, state: T) -> Connect<T> {
 		Connect {
 			remote: self.remote,
 			local_addr: self.local_addr,
@@ -99,6 +94,10 @@ impl<S> Connect<S> {
 			rng: self.rng,
 			state,
 		}
+	}
+
+	fn terms(&self) -> api::Terms {
+		self.init_settings.terms(self.local_sockid)
 	}
 }
 
@@ -118,8 +117,8 @@ impl Connect<Configured> {
 			local_addr,
 			init_settings,
 			streamid,
-			local_sockid: rng.random(),
-			starting_send_seqnum: rng.random(),
+			local_sockid: rng.socket(),
+			starting_send_seqnum: rng.sequence(),
 			rng,
 			state: Configured,
 		}
@@ -127,91 +126,69 @@ impl Connect<Configured> {
 
 	/// Build the initial induction packet and advance to [`InductionWait`].
 	pub(crate) fn start(mut self) -> (Connect<InductionWait>, Packet) {
-		let packet = Packet::Control(ControlPacket {
-			dest_sockid: SocketId(0),
-			timestamp: TimeStamp::from_micros(0), // TODO: this is not zero in the reference implementation
-			control_type: ControlTypes::Handshake(HandshakeControlInfo {
-				init_seq_num: self.starting_send_seqnum,
-				max_segment_size: self.init_settings.max_segment_size,
-				max_flow_size: self.init_settings.max_flow_size,
-				socket_id: self.local_sockid,
-				shake_type: ShakeType::Induction,
-				peer_addr: self.local_addr,
-				syn_cookie: 0,
-				info: HandshakeVsInfo::V4(SocketType::Datagram),
-			}),
-		});
+		let address = match self.local_addr {
+			IpAddr::V4(ip) => api::address(ip.octets()),
+			IpAddr::V6(ip) => ip.octets(),
+		};
+		let packet = api::induction(self.terms(), self.starting_send_seqnum, address);
 		// Derive keys before the driver samples the conclusion timestamp. Otherwise
 		// libsrt adds the derivation time to every media playout deadline.
-		let cipher = self
-			.init_settings
-			.encryption
-			.as_ref()
-			.map(|ks| CipherSettings::new_random(ks, &self.init_settings.key_refresh, &mut self.rng));
-		let next = self.transition(InductionWait {
+		let settings = &self.init_settings;
+		let encryption = settings.encryption.as_ref();
+		let cipher =
+			encryption.map(|encryption| CipherSettings::new_random(encryption, &settings.key_refresh, &mut self.rng));
+		let state = InductionWait {
 			cipher,
 			packet: packet.clone(),
-		});
-		(next, packet)
+		};
+		(self.enter(state), packet.into())
 	}
 }
 
 impl Connect<InductionWait> {
 	/// The induction packet to retransmit on timeout.
 	pub(crate) fn retransmit(&self) -> Packet {
-		self.state.packet.clone()
+		self.state.packet.clone().into()
 	}
 
 	/// Take a packet from `from` while waiting for the listener's induction response.
 	pub(crate) fn handle_packet(mut self, packet: Packet, from: SocketAddr, now: Instant) -> InductionStep {
-		if !api::addressed(self.local_sockid.0, packet.dest_sockid().0) {
+		if packet.dest_sockid() != self.local_sockid {
 			return InductionStep::Pending(self);
 		}
-		let info = match super::handshake(packet) {
+		let listener = match super::handshake(packet) {
 			Ok((_, shake)) => shake,
 			Err(e) => return InductionStep::NotHandled(self, e),
 		};
-		match api::advance(Phase::Induction, (&info).into(), from == self.remote) {
-			Step::SendConclusion => {
-				let (hsv5, initiator) = start_hsv5_initiation(
-					self.init_settings.clone(),
+		let error = match api::advance(Phase::Induction, &listener, from == self.remote) {
+			Step::Proceed => {
+				let encryption = self.init_settings.encryption.as_ref();
+				let packet = api::conclusion(
+					self.terms(),
+					&listener,
+					self.starting_send_seqnum,
+					encryption.map_or(KeySize::Unspecified, |ks| ks.key_size).as_raw(),
+					self.state
+						.cipher
+						.as_ref()
+						.and_then(CipherSettings::wrap_keying_material),
 					self.streamid.as_deref().cloned(),
-					now,
-					self.state.cipher.take(),
 				);
-				let syn_cookie = info.syn_cookie;
-				let init_seq_num = self.starting_send_seqnum;
-
-				// Send back a packet with the same syn cookie, stamped on this side's clock,
-				// which starts now: libsrt anchors every later timestamp at this one's
-				// arrival, so echoing the listener's clock would skew its playout.
-				let packet = ControlPacket {
-					timestamp: TimeStamp::MIN,
-					dest_sockid: SocketId(0),
-					control_type: ControlTypes::Handshake(HandshakeControlInfo {
-						shake_type: ShakeType::Conclusion,
-						socket_id: self.local_sockid,
-						info: hsv5,
-						init_seq_num,
-						..info
-					}),
+				let ControlTypes::Handshake(conclusion) = packet.control_type.clone() else {
+					unreachable!("a conclusion is a handshake");
 				};
-				let next = self.transition(ConclusionWait {
-					packet: packet.clone(),
+				let state = ConclusionWait {
+					conclusion,
 					sent: now,
-					syn_cookie,
-					init_seq_num,
-					initiator,
-				});
-				InductionStep::Concluding(next, Packet::Control(packet))
+					cipher: self.state.cipher.take(),
+				};
+				return InductionStep::Concluding(self.enter(state), packet.into());
 			}
-			Step::WrongHost => {
-				let expected = self.remote;
-				InductionStep::NotHandled(self, UnexpectedHost(expected, from))
-			}
-			Step::WrongVersion => InductionStep::NotHandled(self, UnsupportedProtocolVersion(info.info.version())),
-			_ => InductionStep::NotHandled(self, InductionExpected),
-		}
+			Step::WrongHost => UnexpectedHost(self.remote, from),
+			Step::WrongVersion(version) => UnsupportedProtocolVersion(version),
+			_ => InductionExpected,
+		};
+		InductionStep::NotHandled(self, error)
 	}
 }
 
@@ -222,9 +199,12 @@ impl Connect<ConclusionWait> {
 	/// caller's clock at the arrival of whichever conclusion reaches it, so a retransmission
 	/// stamped 0 would delay the caller's playout by however late it arrived.
 	pub(crate) fn retransmit(&self, now: Instant) -> Packet {
-		let mut packet = self.state.packet.clone();
-		packet.timestamp = packet.timestamp + now.saturating_duration_since(self.state.sent);
-		Packet::Control(packet)
+		let packet = ControlPacket {
+			timestamp: TimeStamp(0) + (now - self.state.sent),
+			dest_sockid: SocketId(0),
+			control_type: ControlTypes::Handshake(self.state.conclusion.clone()),
+		};
+		packet.into()
 	}
 
 	/// Process a packet from `from`, failing if the listener's answer leaves this caller unable
@@ -235,41 +215,49 @@ impl Connect<ConclusionWait> {
 		from: SocketAddr,
 		now: Instant,
 	) -> Result<ConclusionStep, HandshakeError> {
-		if !api::addressed(self.local_sockid.0, packet.dest_sockid().0) {
+		if packet.dest_sockid() != self.local_sockid {
 			return Ok(ConclusionStep::Pending(self));
 		}
 		let (timestamp, shake) = match super::handshake(packet) {
 			Ok(hs) => hs,
 			Err(e) => return Ok(ConclusionStep::NotHandled(self, e)),
 		};
-		let phase = Phase::Conclusion(self.state.syn_cookie, self.state.init_seq_num.as_raw());
-		let expected = self.remote;
-		Ok(match api::advance(phase, (&shake).into(), from == expected) {
-			Step::Ignore => ConclusionStep::Pending(self),
-			Step::WrongHost => ConclusionStep::NotHandled(self, UnexpectedHost(expected, from)),
-			Step::WrongVersion => ConclusionStep::NotHandled(self, UnsupportedProtocolVersion(shake.info.version())),
-			Step::Refused => match shake.shake_type {
-				ShakeType::Rejection(reason) => ConclusionStep::Refused(reason),
-				_ => ConclusionStep::NotHandled(self, ConclusionExpected),
+		let conclusion = &self.state.conclusion;
+		let phase = Phase::Conclusion(conclusion.syn_cookie, conclusion.init_seq_num);
+		let error = match api::advance(phase, &shake, from == self.remote) {
+			Step::Ignore => return Ok(ConclusionStep::Pending(self)),
+			Step::Refused(code) => match code.try_into() {
+				Ok(reason) => return Ok(ConclusionStep::Refused(reason)),
+				Err(_) => ConclusionExpected,
 			},
-			Step::CheckResponse => {
-				let agreed = match self.state.initiator.check(&shake)? {
-					Reply::Open(agreed) => agreed,
-					Reply::Ignore => return Ok(ConclusionStep::Pending(self)),
-					Reply::Unexpected(e) => return Ok(ConclusionStep::NotHandled(self, e)),
-				};
-				let (settings, cipher) =
-					self.state
-						.initiator
-						.finish(agreed, &shake, from, self.local_sockid, now, timestamp);
-				ConclusionStep::Connected(Opened {
-					settings,
-					cipher,
-					handshake: Handshake::Connector,
-				})
-			}
-			_ => ConclusionStep::NotHandled(self, ConclusionExpected),
-		})
+			Step::WrongHost => UnexpectedHost(self.remote, from),
+			Step::WrongVersion(version) => UnsupportedProtocolVersion(version),
+			Step::Proceed => match api::answer(self.terms(), conclusion, &shake) {
+				Answer::Open(agreed) => {
+					let sent = self.state.sent;
+					let arrival = (from, now, timestamp);
+					let settings =
+						self.init_settings
+							.open(agreed, self.local_sockid, &shake, arrival, (sent, now - sent));
+					return Ok(ConclusionStep::Connected(Opened {
+						settings,
+						cipher: self.state.cipher,
+						response: None,
+					}));
+				}
+				Answer::Ignore => return Ok(ConclusionStep::Pending(self)),
+				Answer::FlowWindow => return Err(HandshakeError::FlowWindow),
+				Answer::Unsupported(feature) => return Err(HandshakeError::Unsupported(Unsupported::of(feature))),
+				Answer::PacketSize => return Err(HandshakeError::PacketSize(shake.max_segment_size.0)),
+				Answer::Encryption => return Err(HandshakeError::Encryption),
+				Answer::Direction => return Err(HandshakeError::Direction),
+				Answer::WrongVersion => UnsupportedProtocolVersion(4),
+				Answer::MissingHandshake => ExpectedExtFlags,
+				Answer::ExpectedResponse => ExpectedHsResp,
+			},
+			_ => ConclusionExpected,
+		};
+		Ok(ConclusionStep::NotHandled(self, error))
 	}
 }
 

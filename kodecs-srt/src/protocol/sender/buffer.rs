@@ -1,15 +1,9 @@
-use std::{
-	collections::VecDeque,
-	fmt,
-	hash::{Hash, Hasher},
-	ops::Range,
-};
+use std::{collections::VecDeque, ops::Range};
 
-pub(super) use crate::api::Loss;
+pub(crate) use crate::api::Loss;
 use crate::{
 	Instant, api,
 	connection::ConnectionSettings,
-	options::{ByteCount, PacketCount},
 	packet::*,
 	protocol::{
 		encryption::Encryption,
@@ -19,23 +13,21 @@ use crate::{
 };
 
 /// The packets the peer may still ask for. [`api::Window`] decides what leaves and when.
-pub(super) struct SendBuffer {
-	pub(super) encryption: Encryption,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SendBuffer {
+	pub(crate) encryption: Encryption,
 	window: api::Window,
 	/// The packets of the window, in its order.
 	packets: VecDeque<DataPacket>,
 }
 
-type DroppedPackets = (PacketCount, ByteCount);
-type PushDataResult = Result<(), DroppedPackets>;
-
 impl SendBuffer {
-	pub(super) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
+	pub(crate) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
 		let limits = api::Limits {
 			sequence: settings.init_seq_num.as_raw(),
-			packets: settings.send_buffer_size.into(),
-			flow: settings.max_flow_size.into(),
-			payload: settings.max_payload_size.into(),
+			packets: settings.send_buffer_size.0 as usize,
+			flow: settings.max_flow_size.0 as usize,
+			payload: settings.max_payload_size.0,
 			latency: settings
 				.peer_too_late_packet_drop
 				.then(|| api::lifetime(settings.send_tsbpd_latency.as_nanos())),
@@ -44,85 +36,82 @@ impl SendBuffer {
 		let base = TimeBase::new(settings.socket_start_time);
 		Self {
 			encryption: Encryption::new(cipher),
-			window: api::Window::new(limits, base.0, Rtt::initial(settings.rtt).0),
+			window: api::Window::new(limits, base, Rtt::initial(settings.rtt)),
 			packets: VecDeque::new(),
 		}
 	}
 
-	pub(super) fn push_data(&mut self, packet: DataPacket) -> PushDataResult {
+	/// Gives the wire bytes of the packet that a full buffer lets go of for this one.
+	pub(crate) fn push_data(&mut self, packet: DataPacket) -> Option<u64> {
 		let payload = packet.payload.len().try_into().expect("a packet's payload is small");
-		let result = match self
+		let evicted = match self
 			.window
-			.push(payload, packet.timestamp.as_micros(), packet.message_number.as_raw())
+			.push(payload, packet.timestamp.as_micros(), packet.message_number.0)
 		{
-			api::Push::Queued => Ok(()),
-			api::Push::Dropped => Err((PacketCount(1), self.release(1))),
+			api::Push::Queued => None,
+			api::Push::Dropped => Some(self.release(1)),
 			api::Push::Exhausted => panic!("packet ordinal exhausted"),
 		};
 		self.packets.push_back(packet);
-		result
+		evicted
 	}
 
 	/// Frees the packets the window let go of, giving their wire bytes.
-	fn release(&mut self, count: usize) -> ByteCount {
-		ByteCount(
-			self.packets
-				.drain(..count)
-				.map(|packet| packet.wire_size() as u64)
-				.sum(),
-		)
+	fn release(&mut self, count: usize) -> u64 {
+		let wire = |packet: DataPacket| packet.wire_size() as u64;
+		self.packets.drain(..count).map(wire).sum()
 	}
 
-	pub(super) fn is_flushed(&self) -> bool {
+	pub(crate) fn is_flushed(&self) -> bool {
 		self.window.is_flushed()
 	}
 
 	/// How many packets can leave now, counting only repairs that surely fit the budget.
-	pub(super) fn ready(&self) -> u32 {
+	pub(crate) fn ready(&self) -> u32 {
 		self.window.ready()
 	}
 
 	/// The payload bytes that repairs may still take. Only work that fits can wake the sender for
 	/// pacing or earn catch-up credit between polls.
-	pub(super) fn set_repair_budget(&mut self, budget: u64) {
+	pub(crate) fn set_repair_budget(&mut self, budget: u64) {
 		self.window.afford(budget);
 	}
 
 	/// When the sender next has something to do, given its drain deadline once `closing`.
-	pub(super) fn wake(&self, pacer: &api::Pacer, now: Instant, closing: Option<Instant>) -> Option<Instant> {
+	pub(crate) fn wake(&self, pacer: &api::Pacer, now: Instant, closing: Option<Instant>) -> Option<Instant> {
 		self.window
 			.wake(pacer, now.nanos(), closing.map(Instant::nanos))
 			.map(Instant::from_nanos)
 	}
 
-	pub(super) fn peer_received(&mut self) {
+	pub(crate) fn peer_received(&mut self) {
 		self.window.answered();
 	}
 
 	/// The microseconds from the oldest packet to the newest.
-	pub(super) fn duration(&self) -> u32 {
+	pub(crate) fn duration(&self) -> u32 {
 		self.window.duration()
 	}
 
-	pub(super) fn len(&self) -> usize {
+	pub(crate) fn len(&self) -> usize {
 		self.window.len()
 	}
 
-	pub(super) fn len_bytes(&self) -> u64 {
-		self.window.bytes() + self.window.len() as u64 * Packet::HEADER_SIZE.0
+	pub(crate) fn len_bytes(&self) -> u64 {
+		self.window.bytes() + self.window.len() as u64 * Packet::HEADER_SIZE
 	}
 
 	/// Limit new packets to the receive space the last accepted ACK advertised.
-	pub(super) fn apply_credit(&mut self, buffer_available: u32) {
+	pub(crate) fn apply_credit(&mut self, buffer_available: u32) {
 		self.window.allow(buffer_available);
 	}
 
 	/// The peer's round trip as the latest accepted ACK carried it.
-	pub(super) fn rtt(&self) -> Rtt {
-		Rtt(self.window.rtt())
+	pub(crate) fn rtt(&self) -> Rtt {
+		self.window.rtt()
 	}
 
-	pub(super) fn update_largest_acked_seq_number(
+	pub(crate) fn update_largest_acked_seq_number(
 		&mut self,
 		ack_number: SeqNumber,
 		full_ack: Option<FullAckSeqNumber>,
@@ -130,27 +119,27 @@ impl SendBuffer {
 	) -> Result<(), api::Refused> {
 		let count = self
 			.window
-			.ack(ack_number.as_raw(), full_ack.map(u32::from), rtt.map(|rtt| rtt.0))?;
+			.ack(ack_number.as_raw(), full_ack.map(|number| number.0), rtt)?;
 		self.release(count);
 		Ok(())
 	}
 
 	/// Add the NAK's losses that are in the buffer to the loss list, classifying every
 	/// range it names.
-	pub(super) fn add_to_loss_list(
+	pub(crate) fn add_to_loss_list(
 		&mut self,
 		nak: CompressedLossList,
 	) -> impl Iterator<Item = (Loss, Range<SeqNumber>)> {
 		let base = SeqNumber::new_truncate(self.window.horizon());
 		self.window
-			.report(nak.words())
+			.report(&nak.0)
 			.into_iter()
 			// Both are within the sequence space of the horizon.
 			.map(move |found| (found.loss, base + found.start as u32..base + found.end as u32))
 	}
 
 	/// Select and commit at most one datagram.
-	pub(super) fn transmit(&mut self, now: Instant, closing: Option<Instant>, room: usize) -> Action<'_> {
+	pub(crate) fn transmit(&mut self, now: Instant, closing: Option<Instant>, room: usize) -> Action<'_> {
 		let choice = self
 			.window
 			.select(now.nanos(), closing.map(Instant::nanos), room as u64);
@@ -182,7 +171,7 @@ impl SendBuffer {
 	}
 
 	/// Drop the packets too late to deliver, with their wire bytes.
-	pub(super) fn drop_too_late_packets(&mut self, now: Instant) -> Option<(Range<SeqNumber>, ByteCount)> {
+	pub(crate) fn drop_too_late_packets(&mut self, now: Instant) -> Option<(Range<SeqNumber>, u64)> {
 		let first = SeqNumber::new_truncate(self.window.first());
 		let count = self.window.expire(now.nanos());
 		(count > 0).then(|| (first..first + count as u32, self.release(count)))
@@ -190,7 +179,7 @@ impl SendBuffer {
 
 	/// Panics if the packets and the window disagree.
 	#[cfg(any(test, feature = "fuzz"))]
-	pub(super) fn assert_bounded(&self) {
+	pub(crate) fn assert_bounded(&self) {
 		assert_eq!(self.packets.len(), self.window.len());
 		assert_eq!(
 			self.len_bytes(),
@@ -208,7 +197,7 @@ impl SendBuffer {
 			);
 			assert_eq!(entry.payload as usize, packet.payload.len());
 			assert_eq!(entry.stamp, packet.timestamp.as_micros());
-			assert_eq!(entry.message, packet.message_number.as_raw());
+			assert_eq!(entry.message, packet.message_number.0);
 			assert_eq!(packet.retransmitted, entry.count > 1);
 			if entry.count > 0 {
 				assert_eq!(flight, index, "an unsent packet precedes one that was sent");
@@ -217,47 +206,6 @@ impl SendBuffer {
 		}
 		assert_eq!(first + flight as u32, SeqNumber::new_truncate(self.window.next()));
 		assert!(self.window.losses() <= flight, "an unsent packet is lost");
-	}
-}
-
-impl Clone for SendBuffer {
-	fn clone(&self) -> Self {
-		Self {
-			encryption: self.encryption.clone(),
-			window: self.window.copy(),
-			packets: self.packets.clone(),
-		}
-	}
-}
-
-impl PartialEq for SendBuffer {
-	fn eq(&self, other: &Self) -> bool {
-		self.encryption == other.encryption
-			&& self.window.state() == other.window.state()
-			&& self.packets == other.packets
-	}
-}
-
-impl Eq for SendBuffer {}
-
-impl Hash for SendBuffer {
-	fn hash<H: Hasher>(&self, state: &mut H) {
-		self.encryption.hash(state);
-		self.window.state().hash(state);
-		self.packets.hash(state);
-	}
-}
-
-impl fmt::Debug for SendBuffer {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		f.debug_struct("SendBuffer")
-			.field("encryption", &self.encryption)
-			.field("first", &self.window.first())
-			.field("next", &self.window.next())
-			.field("losses", &self.window.losses())
-			.field("rtt", &self.window.rtt())
-			.field("packets", &self.packets)
-			.finish()
 	}
 }
 

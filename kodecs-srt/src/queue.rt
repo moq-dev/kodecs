@@ -1,9 +1,11 @@
 //! The control packets that wait to leave. Whatever the peer sends, they stay within what one
 //! round of answers takes.
-//!
-//! The packets stay with the caller, in the same order as the entries here.
+use crate::clock::{Base, stamp};
+use crate::control::{Acknowledgement, ControlPacket, ControlTypes, encode_control};
+use crate::extension::SrtControlPacket;
 use crate::loss::can_append;
-use crate::numbers::truncate;
+use crate::numbers::{SocketId, TimeStamp, truncate};
+use crate::pace::Timer;
 
 #[derive(Clone, Copy, Drop)]
 pub enum Kind {
@@ -21,26 +23,27 @@ pub enum Kind {
     KeyResponse,
 }
 
-#[derive(Clone, Copy, Drop)]
+#[derive(Drop)]
 struct Entry {
     kind: Kind,
-    /// The words of a NAK.
-    words: usize,
-    /// The last of them.
-    last: u32,
+    packet: ControlPacket,
 }
 
-/// What to do with a new packet.
-#[derive(Clone, Copy, Drop)]
-pub enum Place {
-    /// It goes to the end.
-    Back,
-    /// The entry there goes, and then it goes to the end.
-    Replace(usize),
-    /// Its words go to the end of the NAK there.
-    Merge(usize),
-    /// The queue has all that it may of its kind. A later report repeats what it says.
-    Full,
+/// The kind of a packet that an open connection sends, or `None` for one that it never does.
+fn kind(control: &ControlTypes) -> Option<Kind> {
+    Some(match control {
+        ControlTypes::Nak(_) => Kind::Nak,
+        ControlTypes::DropRequest { first, last, .. } => Kind::Drop(first.0, last.0),
+        ControlTypes::Ack(Acknowledgement::Full(_, _, _)) => Kind::Ack,
+        ControlTypes::Ack(_) => Kind::LightAck,
+        ControlTypes::Ack2(_) => Kind::Ack2,
+        ControlTypes::KeepAlive => Kind::KeepAlive,
+        ControlTypes::Shutdown => Kind::Shutdown,
+        ControlTypes::Handshake(_) => Kind::Handshake,
+        ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(_)) => Kind::KeyRequest,
+        ControlTypes::Srt(SrtControlPacket::KeyRefreshResponse(_)) => Kind::KeyResponse,
+        _ => return None,
+    })
 }
 
 fn tag(kind: Kind) -> u8
@@ -122,7 +125,25 @@ fn last_nak(entries: &Vec<Entry>) -> Option<usize>
     None
 }
 
-/// The entries of the queue, in order.
+/// The words of a NAK, whose reports of new losses leave as one packet if they fit a datagram of
+/// `most` words. Gives whether the queue has a NAK that took the new ones.
+fn merged(entries: &mut Vec<Entry>, words: &Vec<u32>, most: usize) -> bool
+    ensures length { length entries.new ≡ length entries.old }
+    ensures counts { (which : ℕ) → specs.count which entries.new ≡ specs.count which entries.old }
+{
+    let Some(at) = last_nak(entries) else { return false };
+    let Some(&first) = words.first() else { return false };
+    let entry = &mut entries[at];
+    let ControlTypes::Nak(old) = &mut entry.packet.control_type else { return false };
+    let Some(&last) = old.0.last() else { return false };
+    if !can_append(old.0.len(), words.len(), most, truncate(last, false), first) {
+        return false;
+    }
+    old.0.extend_from_slice(words);
+    true
+}
+
+/// The control packets that wait to leave, in order.
 #[derive(Drop)]
 pub struct Queue {
     entries: Vec<Entry>,
@@ -130,13 +151,20 @@ pub struct Queue {
     words: usize,
     naks: usize,
     drops: usize,
+    base: Base,
+    remote: SocketId,
+    /// Since when nothing left.
+    keepalive: Timer,
     ghost bounded: { specs.Bounded naks drops entries },
 }
 
+/// A silent side says that it is still there this often, as libsrt does.
+const KEEPALIVE: u128 = 1_000_000_000;
+
 impl Queue {
     /// For datagrams of at most `payload` bytes behind an SRT header, and a receive buffer of
-    /// `window` packets.
-    pub fn new(payload: usize, window: usize) -> Queue {
+    /// `window` packets, from a side whose clock is `base` to `remote`, last heard at `seen`.
+    pub fn new(payload: usize, window: usize, base: Base, remote: SocketId, seen: u128) -> Queue {
         let words = if payload / 4 < 2 { 2 } else { payload / 4 };
         Queue {
             entries: Vec::new(),
@@ -146,6 +174,9 @@ impl Queue {
             naks: window.div_ceil(words - 1).saturating_add(1),
             // Together, the drop replies fit the wire budget of one datagram.
             drops: payload.saturating_add(44) / DROP,
+            base,
+            remote,
+            keepalive: Timer::new(seen, KEEPALIVE),
         }
     }
 
@@ -154,6 +185,13 @@ impl Queue {
         ensures bounded { result ≤ self.now.naks + self.now.drops + 8 }
     {
         self.entries.len()
+    }
+
+    /// When this side has been silent for long enough.
+    pub fn wake(&self) -> u128
+        ensures { result ≡ specs.next self.now.keepalive }
+    {
+        self.keepalive.next()
     }
 
     /// How many drop replies a NAK of `words` may cause. Each is as long as the words that name it,
@@ -167,59 +205,55 @@ impl Queue {
         if budget < left { budget } else { left }
     }
 
-    /// Queues a packet, of which the caller does the same with its own. The answer of a listener
-    /// goes `first`.
-    pub fn push(&mut self, kind: Kind, first: bool) -> Place
+    /// Queues a packet, stamped `now`, in place of one that it makes useless. The answer of a
+    /// listener goes `first`. One too many of its kind is lost: a later report repeats what it says.
+    pub fn push(&mut self, now: u128, control: ControlTypes, first: bool)
         ensures length { length self.new.entries ≤ length self.old.entries + 1 }
-        ensures place { specs.Placed result (length self.old.entries) (length self.new.entries) }
     {
-        let entry = Entry { kind, words: 0, last: 0 };
+        let Some(kind) = kind(&control) else { return };
+        if let ControlTypes::Nak(new) = &control {
+            if new.0.is_empty() || merged(&mut self.entries, &new.0, self.words) {
+                return;
+            }
+        }
+        let entry = Entry {
+            kind,
+            packet: ControlPacket { timestamp: TimeStamp(stamp(self.base, now)), dest_sockid: self.remote, control_type: control },
+        };
         if let Some(at) = earlier(&self.entries, kind) {
             self.entries.remove(at);
             put(&mut self.entries, entry, first);
-            return Place::Replace(at);
+            return;
         }
-        if let Kind::Drop(_, _) = kind {
-            if counted(&self.entries, 1) >= self.drops {
-                return Place::Full;
-            }
+        let full = match kind {
+            Kind::Nak => counted(&self.entries, 0) >= self.naks,
+            Kind::Drop(_, _) => counted(&self.entries, 1) >= self.drops,
+            _ => false,
+        };
+        if !full {
+            put(&mut self.entries, entry, first);
         }
-        if let Kind::Nak = kind {
-            return Place::Full;
-        }
-        put(&mut self.entries, entry, first);
-        Place::Back
     }
 
-    /// Queues a NAK of `words`. Reports of new losses that fit one datagram leave as one.
-    pub fn push_nak(&mut self, words: usize, first: u32, last: u32) -> Place
-        ensures length { length self.new.entries ≤ length self.old.entries + 1 }
-        ensures place { specs.Placed result (length self.old.entries) (length self.new.entries) }
+    /// Takes the first packet, and its bytes, if a datagram of `room` bytes fits it.
+    pub fn pop(&mut self, now: u128, room: usize) -> Option<(ControlPacket, Vec<u8>)>
+        ensures some { result ≢ None → length self.new.entries + 1 ≡ length self.old.entries }
+        ensures none { result ≡ None → self.new.entries ≡ self.old.entries }
     {
-        let last = truncate(last, false);
-        if let Some(at) = last_nak(&self.entries) {
-            let old = self.entries[at];
-            if words > 0 && old.words > 0 && can_append(old.words, words, self.words, old.last, first) {
-                self.entries[at] = Entry { kind: old.kind, words: old.words + words, last };
-                return Place::Merge(at);
-            }
+        let bytes = encode_control(&self.entries.first()?.packet);
+        if bytes.len() > room {
+            return None;
         }
-        if counted(&self.entries, 0) >= self.naks {
-            return Place::Full;
-        }
-        self.entries.push(Entry { kind: Kind::Nak, words, last });
-        Place::Back
+        let entry = self.entries.remove(0);
+        self.sent(now);
+        Some((entry.packet, bytes))
     }
 
-    pub fn pop(&mut self) -> bool
-        ensures { length self.new.entries ≡ length self.old.entries - 1 }
-        ensures some { result ≡ ltb 0 (length self.old.entries) }
+    /// Something left, so the peer hears that this side is still there.
+    pub fn sent(&mut self, now: u128)
+        ensures { self.new ≡ record self.old { keepalive = self.new.keepalive } }
     {
-        if self.entries.is_empty() {
-            return false;
-        }
-        self.entries.remove(0);
-        true
+        self.keepalive.reset(now);
     }
 
     pub fn clear(&mut self)

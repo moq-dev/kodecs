@@ -1,6 +1,8 @@
 //! Control packet framing. The datagram bounds every read, including optional trailing fields.
-use crate::numbers::truncate;
-use crate::extension::{Extension, Extensions, extensions, write_extension, extension, write_block};
+use crate::clock::Rtt;
+use crate::extension::{HsV5Info, SrtControlPacket, block_words, extension, extensions, words, write_block, write_extension};
+use crate::numbers::{FullAckSeqNumber, MsgNumber, SeqNumber, SocketId, TimeStamp, truncate};
+use crate::options::{PacketCount, PacketSize};
 
 #[derive(Clone, Copy, Drop)]
 pub enum PacketParseError {
@@ -78,92 +80,185 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Drop)]
-pub struct Shake {
-    pub sequence: u32,
-    pub segment: u32,
-    pub flow: u32,
-    pub kind: i32,
-    pub socket: u32,
-    pub cookie: i32,
-    pub address: [u8; 16],
-    pub version: Version,
+/// The socket type of an HSv4 handshake.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SocketType {
+    Stream,
+    Datagram,
 }
 
-#[derive(Drop)]
-pub enum Version {
-    V4(u16),
-    V5(Extensions),
+/// Where in the handshake a packet lies. A caller and a listener exchange two inductions, of which
+/// the second carries a cookie, and then two conclusions.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ShakeType {
+    Induction,
+    /// Only a rendezvous sends this and [`Agreement`](Self::Agreement).
+    Waveahand,
+    Conclusion,
+    Agreement,
+    /// A refusal, with its code of at least 1,000.
+    Rejection(i32),
 }
 
-fn handshake(input: &mut Reader<'_>) -> Result<Shake, PacketParseError> {
+impl ShakeType {
+    fn read(code: i32) -> Option<ShakeType>
+        ensures refused { (reason : ℤ) → result ≡ Some (types.control-ShakeType.Rejection reason) → pos 1000 ≤ℤ reason }
+    {
+        match code {
+            1 => Some(ShakeType::Induction),
+            0 => Some(ShakeType::Waveahand),
+            -1 => Some(ShakeType::Conclusion),
+            -2 => Some(ShakeType::Agreement),
+            _ => if code >= 1000 { Some(ShakeType::Rejection(code)) } else { None },
+        }
+    }
+
+    fn code(self) -> i32 {
+        match self {
+            ShakeType::Induction => 1,
+            ShakeType::Waveahand => 0,
+            ShakeType::Conclusion => -1,
+            ShakeType::Agreement => -2,
+            ShakeType::Rejection(reason) => reason,
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub enum HandshakeVsInfo {
+    V4(SocketType),
+    V5(HsV5Info),
+}
+
+#[derive(Clone, Drop)]
+pub struct HandshakeControlInfo {
+    pub init_seq_num: SeqNumber,
+    /// The largest IP packet, headers included.
+    pub max_segment_size: PacketSize,
+    /// The flow window.
+    pub max_flow_size: PacketCount,
+    pub shake_type: ShakeType,
+    /// The sender's.
+    pub socket_id: SocketId,
+    pub syn_cookie: i32,
+    /// The address its sender reached, as [`address`] lays it out.
+    pub peer_addr: [u8; 16],
+    pub info: HandshakeVsInfo,
+}
+
+/// SRT puts an IPv4 address in the first little-endian word.
+pub fn address(v4: [u8; 4]) -> [u8; 16] {
+    let [a, b, c, d] = v4;
+    [d, c, b, a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn handshake(input: &mut Reader<'_>, ipv6: bool) -> Result<HandshakeControlInfo, PacketParseError> {
     if input.rest.len() < 48 { return Err(NotEnoughData); }
     let version = input.word()?.cast_signed();
     if version != 4 && version != 5 { return Err(BadUdtVersion(version)); }
     let size = input.short()? << 3;
     let flags = input.short()?;
-    let sequence = truncate(input.word()?, false);
-    let segment = input.word()?;
-    let flow = input.word()?;
-    let kind = input.word()?.cast_signed();
-    if kind < -2 || (kind > 1 && kind < 1000) { return Err(BadConnectionType(kind)); }
-    let socket = input.word()?;
-    let cookie = input.word()?.cast_signed();
-    let address = input.array::<16>()?;
-    let version = if version == 4 {
-        if flags != 1 && flags != 2 { return Err(BadSocketType(flags)); }
-        Version::V4(flags)
-    } else if kind == 1 {
-        // As in libsrt, accept an induction even when its magic is absent.
-        Version::V5(extensions(0, &[])?)
+    let init_seq_num = SeqNumber::read(input.word()?);
+    let max_segment_size = PacketSize(input.word()? as u64);
+    let max_flow_size = PacketCount(input.word()? as u64);
+    let code = input.word()?.cast_signed();
+    let Some(shake_type) = ShakeType::read(code) else { return Err(BadConnectionType(code)) };
+    let socket_id = SocketId(input.word()?);
+    let syn_cookie = input.word()?.cast_signed();
+    let peer_addr = input.array::<16>()?;
+    let peer_addr = if ipv6 {
+        peer_addr
     } else {
-        Version::V5(extensions(size, input.rest)?)
+        let [a, b, c, d, _, _, _, _, _, _, _, _, _, _, _, _] = peer_addr;
+        address([d, c, b, a])
     };
-    Ok(Shake { sequence, segment, flow, kind, socket, cookie, address, version })
+    let info = if version == 4 {
+        HandshakeVsInfo::V4(match flags {
+            1 => SocketType::Stream,
+            2 => SocketType::Datagram,
+            _ => return Err(BadSocketType(flags)),
+        })
+    } else if code == 1 {
+        // As in libsrt, accept an induction even when its magic is absent.
+        HandshakeVsInfo::V5(extensions(0, &[])?)
+    } else {
+        HandshakeVsInfo::V5(extensions(size, input.rest)?)
+    };
+    Ok(HandshakeControlInfo { init_seq_num, max_segment_size, max_flow_size, shake_type, socket_id, syn_cookie, peer_addr, info })
 }
 
 #[derive(Clone, Copy, Drop)]
-pub struct Stats {
-    pub mean: i32,
-    pub variance: i32,
-    pub buffer: u32,
-    pub packets: Option<u32>,
-    pub capacity: Option<u32>,
-    pub rate: Option<u32>,
+pub struct AckStatistics {
+    pub rtt: Rtt,
+    /// The room in the receive buffer, in packets.
+    pub buffer_available: u32,
+    /// Packets that arrive in a second. The wire carries each of these only after the ones before it.
+    pub packet_receive_rate: Option<u32>,
+    /// Packets that the link could carry in a second.
+    pub estimated_link_capacity: Option<u32>,
+    /// Bytes that arrive in a second.
+    pub data_receive_rate: Option<u32>,
 }
 
-#[derive(Drop)]
-pub enum Body {
-    Handshake(Shake),
+/// All packets before the sequence number arrived.
+/// [Spec](https://datatracker.ietf.org/doc/html/draft-sharabayko-mops-srt-00#section-3.2.3).
+#[derive(Clone, Copy, Drop)]
+pub enum Acknowledgement {
+    Lite(SeqNumber),
+    Small(SeqNumber, AckStatistics),
+    /// Only this one is answered, with an ACK2.
+    Full(SeqNumber, AckStatistics, FullAckSeqNumber),
+}
+
+/// The entries of a NAK: a sequence number, or two for a range of which the first has the top bit.
+#[derive(Clone, Drop)]
+pub struct CompressedLossList(pub Vec<u32>);
+
+/// What a control packet carries.
+/// [Spec](https://tools.ietf.org/html/draft-gg-udt-03#page-5).
+#[derive(Clone, Drop)]
+pub enum ControlTypes {
+    Handshake(HandshakeControlInfo),
     KeepAlive,
-    Ack(u32, Option<Stats>, u32),
-    Nak(Vec<u32>),
+    Ack(Acknowledgement),
+    Nak(CompressedLossList),
     CongestionWarning,
     Shutdown,
-    Ack2(u32),
-    DropRequest(u32, u32, u32),
+    Ack2(FullAckSeqNumber),
+    DropRequest {
+        msg_to_drop: MsgNumber,
+        first: SeqNumber,
+        /// The last one, which is dropped too.
+        last: SeqNumber,
+    },
     PeerError(u32),
-    Srt(Extension),
+    Srt(SrtControlPacket),
 }
 
-#[derive(Drop)]
-pub struct Control {
-    pub timestamp: u32,
-    pub socket: u32,
-    pub body: Body,
+#[derive(Clone, Drop)]
+pub struct ControlPacket {
+    pub timestamp: TimeStamp,
+    pub dest_sockid: SocketId,
+    pub control_type: ControlTypes,
 }
 
-fn ack(input: &mut Reader<'_>, full: u32) -> Result<Body, PacketParseError> {
-    let seq = truncate(input.word()?, false);
-    if input.rest.len() < 12 { return Ok(Body::Ack(seq, None, 0)); }
+fn ack(input: &mut Reader<'_>, full: u32) -> Result<ControlTypes, PacketParseError> {
+    let sequence = SeqNumber::read(input.word()?);
+    if input.rest.len() < 12 { return Ok(ControlTypes::Ack(Acknowledgement::Lite(sequence))); }
     let mean = input.word()?.cast_signed();
     let variance = input.word()?.cast_signed();
     if mean < 0 || variance < 0 { return Err(NegativeRtt { mean, variance }); }
-    let buffer = input.word()?;
-    let packets = input.word().ok();
-    let capacity = input.word().ok();
-    let rate = input.word().ok();
-    Ok(Body::Ack(seq, Some(Stats { mean, variance, buffer, packets, capacity, rate }), full))
+    let buffer_available = input.word()?;
+    let packet_receive_rate = input.word().ok();
+    let estimated_link_capacity = input.word().ok();
+    let data_receive_rate = input.word().ok();
+    let rtt = Rtt { mean: mean as u32, variance: variance as u32 };
+    let statistics = AckStatistics { rtt, buffer_available, packet_receive_rate, estimated_link_capacity, data_receive_rate };
+    Ok(ControlTypes::Ack(if full == 0 {
+        Acknowledgement::Small(sequence, statistics)
+    } else {
+        Acknowledgement::Full(sequence, statistics, FullAckSeqNumber(full))
+    }))
 }
 
 fn nak(bytes: &[u8]) -> Vec<u32> {
@@ -174,116 +269,171 @@ fn nak(bytes: &[u8]) -> Vec<u32> {
     words
 }
 
-pub fn parse_control(bytes: &[u8]) -> Result<Control, PacketParseError> {
+/// Whether the peer is at an `ipv6` address says how a handshake lays out ours.
+pub fn parse_control(bytes: &[u8], ipv6: bool) -> Result<ControlPacket, PacketParseError> {
     let mut input = Reader { rest: bytes };
     let kind = input.short()? % 0x8000;
     let reserved = input.short()?;
     let extra = input.word()?;
-    let timestamp = input.word()?;
-    let socket = input.word()?;
-    let body = match kind {
-        0 => Body::Handshake(handshake(&mut input)?),
-        1 => Body::KeepAlive,
+    let timestamp = TimeStamp(input.word()?);
+    let dest_sockid = SocketId(input.word()?);
+    let control_type = match kind {
+        0 => ControlTypes::Handshake(handshake(&mut input, ipv6)?),
+        1 => ControlTypes::KeepAlive,
         2 => ack(&mut input, extra)?,
-        3 => Body::Nak(nak(input.rest)),
-        4 => Body::CongestionWarning,
-        5 => Body::Shutdown,
+        3 => ControlTypes::Nak(CompressedLossList(nak(input.rest))),
+        4 => ControlTypes::CongestionWarning,
+        5 => ControlTypes::Shutdown,
         6 if extra == 0 => return Err(ZeroAckSequenceNumber),
-        6 => Body::Ack2(extra),
-        7 => Body::DropRequest(truncate(extra, true), truncate(input.word()?, false), truncate(input.word()?, false)),
-        8 => Body::PeerError(extra),
-        0x7fff => Body::Srt(extension(reserved, input.rest)?),
+        6 => ControlTypes::Ack2(FullAckSeqNumber(extra)),
+        7 => ControlTypes::DropRequest {
+            msg_to_drop: MsgNumber(truncate(extra, true)),
+            first: SeqNumber::read(input.word()?),
+            last: SeqNumber::read(input.word()?),
+        },
+        8 => ControlTypes::PeerError(extra),
+        0x7fff => ControlTypes::Srt(extension(reserved, input.rest)?),
         _ => return Err(BadControlType(kind)),
     };
-    Ok(Control { timestamp, socket, body })
+    Ok(ControlPacket { timestamp, dest_sockid, control_type })
 }
 
 pub(crate) fn put(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn write_handshake(out: &mut Vec<u8>, shake: &Shake) {
-    match &shake.version {
-        Version::V4(socket) => {
+fn low(value: u64) -> u32 {
+    (value % 0x1_0000_0000) as u32
+}
+
+fn write_handshake(out: &mut Vec<u8>, shake: &HandshakeControlInfo) {
+    match &shake.info {
+        HandshakeVsInfo::V4(socket) => {
             put(out, 4);
-            put(out, *socket as u32);
+            put(out, match socket { SocketType::Stream => 1, SocketType::Datagram => 2 });
         }
-        Version::V5(info) => {
+        HandshakeVsInfo::V5(info) => {
             put(out, 5);
-            if shake.kind == 1 {
+            if shake.shake_type == ShakeType::Induction {
                 put(out, 0x4a17);
             } else {
                 let mut flags = (info.key_size as u32 / 8) << 16;
-                if info.hs.is_some() { flags |= 1; }
-                if info.km.is_some() { flags |= 2; }
+                if info.ext_hs.is_some() { flags |= 1; }
+                if info.ext_km.is_some() { flags |= 2; }
                 if info.sid.is_some() { flags |= 4; }
                 put(out, flags);
             }
         }
     }
-    put(out, shake.sequence);
-    put(out, shake.segment);
-    put(out, shake.flow);
-    put(out, shake.kind.cast_unsigned());
-    put(out, shake.socket);
-    put(out, shake.cookie.cast_unsigned());
-    out.extend_from_slice(&shake.address);
-    if shake.kind != 1 {
-        if let Version::V5(info) = &shake.version {
-            if let Some(hs) = &info.hs { write_block(out, hs); }
-            if let Some(km) = &info.km { write_block(out, km); }
-            if let Some(sid) = &info.sid { write_block(out, sid); }
+    put(out, shake.init_seq_num.0);
+    put(out, low(shake.max_segment_size.0));
+    put(out, low(shake.max_flow_size.0));
+    put(out, shake.shake_type.code().cast_unsigned());
+    put(out, shake.socket_id.0);
+    put(out, shake.syn_cookie.cast_unsigned());
+    out.extend_from_slice(&shake.peer_addr);
+    if shake.shake_type != ShakeType::Induction {
+        if let HandshakeVsInfo::V5(info) = &shake.info {
+            if let Some(hs) = &info.ext_hs { write_block(out, hs); }
+            if let Some(km) = &info.ext_km { write_block(out, km); }
+            if let Some(sid) = &info.sid {
+                out.extend_from_slice(&5_u16.to_be_bytes());
+                out.extend_from_slice(&words(sid.len()).to_be_bytes());
+                crate::extension::write_sid(out, sid.as_bytes());
+            }
         }
     }
 }
 
-fn write_stats(out: &mut Vec<u8>, stats: &Stats) {
-    put(out, stats.mean.cast_unsigned());
-    put(out, stats.variance.cast_unsigned());
-    put(out, stats.buffer);
-    if let Some(packets) = stats.packets {
+fn write_stats(out: &mut Vec<u8>, stats: &AckStatistics) {
+    put(out, stats.rtt.mean);
+    put(out, stats.rtt.variance);
+    put(out, stats.buffer_available);
+    if let Some(packets) = stats.packet_receive_rate {
         put(out, packets);
-        if let Some(capacity) = stats.capacity {
+        if let Some(capacity) = stats.estimated_link_capacity {
             put(out, capacity);
-            if let Some(rate) = stats.rate { put(out, rate); }
+            if let Some(rate) = stats.data_receive_rate { put(out, rate); }
         }
     }
 }
 
-pub fn encode_control(packet: Control) -> Vec<u8> {
+pub fn encode_control(packet: &ControlPacket) -> Vec<u8> {
     let mut out = Vec::new();
-    let (kind, reserved, extra): (u16, u16, u32) = match &packet.body {
-        Body::Handshake(_) => (0, 0, 0),
-        Body::KeepAlive => (1, 0, 0),
-        Body::Ack(_, _, full) => (2, 0, *full),
-        Body::Nak(_) => (3, 0, 0),
-        Body::CongestionWarning => (4, 0, 0),
-        Body::Shutdown => (5, 0, 0),
-        Body::Ack2(id) => (6, 0, *id),
-        Body::DropRequest(id, _, _) => (7, 0, *id),
-        Body::PeerError(code) => (8, 0, *code),
-        Body::Srt(ext) => (0x7fff, ext.kind(), 0),
+    let (kind, reserved, extra): (u16, u16, u32) = match &packet.control_type {
+        ControlTypes::Handshake(_) => (0, 0, 0),
+        ControlTypes::KeepAlive => (1, 0, 0),
+        ControlTypes::Ack(Acknowledgement::Full(_, _, number)) => (2, 0, number.0),
+        ControlTypes::Ack(_) => (2, 0, 0),
+        ControlTypes::Nak(_) => (3, 0, 0),
+        ControlTypes::CongestionWarning => (4, 0, 0),
+        ControlTypes::Shutdown => (5, 0, 0),
+        ControlTypes::Ack2(number) => (6, 0, number.0),
+        ControlTypes::DropRequest { msg_to_drop, .. } => (7, 0, msg_to_drop.0),
+        ControlTypes::PeerError(code) => (8, 0, *code),
+        ControlTypes::Srt(ext) => (0x7fff, ext.kind(), 0),
     };
     out.extend_from_slice(&(kind | 0x8000).to_be_bytes());
     out.extend_from_slice(&reserved.to_be_bytes());
     put(&mut out, extra);
-    put(&mut out, packet.timestamp);
-    put(&mut out, packet.socket);
-    match &packet.body {
-        Body::Handshake(shake) => write_handshake(&mut out, shake),
-        Body::Ack(seq, stats, _) => {
-            put(&mut out, *seq);
-            if let Some(stats) = stats { write_stats(&mut out, stats); }
+    put(&mut out, packet.timestamp.0);
+    put(&mut out, packet.dest_sockid.0);
+    match &packet.control_type {
+        ControlTypes::Handshake(shake) => write_handshake(&mut out, shake),
+        ControlTypes::Ack(Acknowledgement::Lite(sequence)) => put(&mut out, sequence.0),
+        ControlTypes::Ack(Acknowledgement::Small(sequence, stats) | Acknowledgement::Full(sequence, stats, _)) => {
+            put(&mut out, sequence.0);
+            write_stats(&mut out, stats);
         }
-        Body::Nak(words) => {
-            'entries: for word in words.iter() { put(&mut out, *word); }
+        ControlTypes::Nak(list) => {
+            'entries: for word in list.0.iter() { put(&mut out, *word); }
         }
-        Body::DropRequest(_, start, end) => {
-            put(&mut out, *start);
-            put(&mut out, *end);
+        ControlTypes::DropRequest { first, last, .. } => {
+            put(&mut out, first.0);
+            put(&mut out, last.0);
         }
-        Body::Srt(ext) => write_extension(&mut out, ext),
+        ControlTypes::Srt(ext) => write_extension(&mut out, ext),
         _ => put(&mut out, 0),
     }
     out
+}
+
+/// The headers of a control packet over IPv4: 20 bytes of IP, 8 of UDP, and 16 of SRT.
+pub(crate) const HEADERS: usize = 44;
+
+fn count(some: bool) -> usize
+    ensures { result ≤ 1 }
+{
+    if some { 1 } else { 0 }
+}
+
+fn shake_words(shake: &HandshakeControlInfo) -> usize {
+    // Eight words of version, flags, and the like, then the address.
+    let fixed = 12;
+    let HandshakeVsInfo::V5(info) = &shake.info else { return fixed };
+    if shake.shake_type == ShakeType::Induction { return fixed; }
+    let hs = match &info.ext_hs { Some(hs) => 1 + block_words(hs) as usize, None => 0 };
+    let km = match &info.ext_km { Some(km) => 1 + block_words(km) as usize, None => 0 };
+    let sid = match &info.sid { Some(sid) => 1 + words(sid.len()) as usize, None => 0 };
+    fixed + hs + km + sid
+}
+
+/// The bytes that the packet takes on an IPv4 wire.
+pub fn wire_size(packet: &ControlPacket) -> usize
+    ensures { types.control-HEADERS ≤ result }
+{
+    let words = match &packet.control_type {
+        ControlTypes::Handshake(shake) => shake_words(shake),
+        ControlTypes::Ack(Acknowledgement::Lite(_)) => 1,
+        ControlTypes::Ack(Acknowledgement::Small(_, stats) | Acknowledgement::Full(_, stats, _)) => {
+            let packets = stats.packet_receive_rate.is_some();
+            let capacity = packets && stats.estimated_link_capacity.is_some();
+            4 + count(packets) + count(capacity) + count(capacity && stats.data_receive_rate.is_some())
+        }
+        ControlTypes::Nak(list) => list.0.len(),
+        ControlTypes::DropRequest { .. } => 2,
+        ControlTypes::Srt(ext) => block_words(ext) as usize,
+        _ => 1,
+    };
+    words.saturating_mul(4).saturating_add(HEADERS)
 }

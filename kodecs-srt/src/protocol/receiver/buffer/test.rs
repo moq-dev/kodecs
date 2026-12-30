@@ -1,4 +1,24 @@
 use super::*;
+use crate::packet::TimeSpan;
+
+impl ReceiveBuffer {
+	fn next_message_release_time(&self) -> Option<Instant> {
+		self.store.next_release().map(Instant::from_nanos)
+	}
+
+	fn prepare_loss_list(&mut self, now: Instant, rtt: TimeSpan, capacity: usize) -> Option<CompressedLossList> {
+		let due = self.store.report(now.nanos(), rtt.as_duration().as_nanos(), capacity);
+		let words = due
+			.into_iter()
+			.filter_map(|(first, end)| api::range(SeqNumber(first), SeqNumber(end)));
+		let words: Vec<_> = words.flat_map(|list| list.0).collect();
+		(!words.is_empty()).then_some(CompressedLossList(words))
+	}
+
+	fn rx_acknowledged_time(&self) -> Duration {
+		Duration::from_micros(self.store.duration().into())
+	}
+}
 
 use DataPacketAction::*;
 use DataPacketError::*;
@@ -110,7 +130,7 @@ fn multi_packet_message_lost_last_packet() {
 		buf.pop_next_message(start.saturating_add(tsbpd * 2)),
 		Err(MessageError {
 			too_late_packets: SeqNumber(0)..SeqNumber(3),
-			delay: TimeSpan::from_millis(2_000)
+			delay: Duration::from_millis(2_000)
 		})
 	);
 }
@@ -273,7 +293,7 @@ fn push_packet_multi_packet_message_ready() {
 		Ok(Some((start, b"helloyasnas"[..].into())))
 	);
 
-	assert!(buf.is_drained());
+	assert!(buf.store.is_drained());
 }
 
 #[test]
@@ -390,7 +410,7 @@ fn drop_too_late_packets() {
 		buf.pop_next_message(now),
 		Err(MessageError {
 			too_late_packets: SeqNumber(0)..SeqNumber(2),
-			delay: TimeSpan::from_millis(5)
+			delay: Duration::from_millis(5)
 		})
 	);
 	assert_eq!(buf.next_ack_dsn(), SeqNumber(2));
@@ -513,7 +533,7 @@ fn playout_latency_for_media_sent_before_origin() {
 		if first == SeqNumber(0) {
 			assert_eq!(
 				buf.pop_next_message(deadline).unwrap_err().delay,
-				TimeSpan::from_millis(5)
+				Duration::from_millis(5)
 			);
 		}
 		assert_eq!(buf.pop_next_message(deadline), Ok(Some((start, basic_pack().payload))));
@@ -566,8 +586,8 @@ fn malformed_fragments_do_not_block_playout_without_late_drop() {
 				"{prefix:?}"
 			);
 		}
-		assert_eq!(buf.permanent_drops(), prefix.len() as u64);
-		assert!(buf.is_drained());
+		assert_eq!(buf.store.drops(), prefix.len() as u64);
+		assert!(buf.store.is_drained());
 	}
 }
 
@@ -592,7 +612,7 @@ fn orphan_fragments_cannot_fill_the_window_without_late_drop() {
 		..basic_pack()
 	};
 	buf.push_packet(now, next).unwrap();
-	assert_eq!(buf.permanent_drops(), capacity.0);
+	assert_eq!(buf.store.drops(), capacity.0);
 	assert_eq!(buf.pop_next_message(now), Ok(Some((now, basic_pack().payload))));
 }
 
@@ -614,7 +634,7 @@ fn a_gap_before_a_new_message_can_still_be_repaired() {
 	buf.push_packet(now, packet(1, Loc::LAST)).unwrap();
 	assert_eq!(buf.pop_next_message(now), Ok(Some((now, Bytes::from(vec![0, 1])))));
 	assert_eq!(buf.pop_next_message(now), Ok(Some((now, Bytes::from(vec![2])))));
-	assert_eq!(buf.permanent_drops(), 0);
+	assert_eq!(buf.store.drops(), 0);
 }
 
 #[test]
@@ -681,7 +701,7 @@ fn buffer_sizing() {
 
 	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(10));
 
-	assert_eq!(buf.buffer_available(), 10);
+	assert_eq!(buf.store.available(), 10);
 
 	// in order, no overrun
 	assert_eq!(
@@ -697,7 +717,7 @@ fn buffer_sizing() {
 			recovered: false
 		})
 	);
-	assert_eq!(buf.buffer_available(), 9);
+	assert_eq!(buf.store.available(), 9);
 
 	// normal, no overrun
 	assert_eq!(
@@ -710,7 +730,7 @@ fn buffer_sizing() {
 		),
 		Ok(ReceivedWithLoss((init_seq_num + 1..init_seq_num + 8).into()))
 	);
-	assert_eq!(buf.buffer_available(), 1);
+	assert_eq!(buf.store.available(), 1);
 
 	// past end, overrun
 	assert_eq!(
@@ -727,7 +747,7 @@ fn buffer_sizing() {
 			buffer_required: 2
 		})
 	);
-	assert_eq!(buf.buffer_available(), 1);
+	assert_eq!(buf.store.available(), 1);
 
 	// normal, no overrun
 	assert_eq!(
@@ -743,7 +763,7 @@ fn buffer_sizing() {
 			recovered: false
 		})
 	);
-	assert_eq!(buf.buffer_available(), 0);
+	assert_eq!(buf.store.available(), 0);
 
 	// past end, overrun
 	assert_eq!(
@@ -759,11 +779,11 @@ fn buffer_sizing() {
 			buffer_size: 10
 		})
 	);
-	assert_eq!(buf.buffer_available(), 0);
+	assert_eq!(buf.store.available(), 0);
 
 	// make room for last packetx
 	buf.pop_next_message(start.saturating_add(tsbpd)).unwrap();
-	assert_eq!(buf.buffer_available(), 1);
+	assert_eq!(buf.store.available(), 1);
 
 	// should work this time
 	assert_eq!(
@@ -779,7 +799,7 @@ fn buffer_sizing() {
 			recovered: false
 		})
 	);
-	assert_eq!(buf.buffer_available(), 0);
+	assert_eq!(buf.store.available(), 0);
 }
 
 #[test]
@@ -872,8 +892,8 @@ fn a_nak_carries_whole_runs_within_its_capacity() {
 		);
 	}
 	buf.assert_bounded();
-	assert!(buf.has_loss());
-	let losses = |list: &[u32]| CompressedLossList::try_from_iter(list.iter().copied().map(SeqNumber));
+	assert!(buf.store.has_loss());
+	let losses = |list: &[u32]| Some(list.iter().copied().map(SeqNumber).collect());
 	let now = start.saturating_add(Duration::from_secs(1));
 
 	// 1 then 3..=5 fill three entries, and 7 would be a fourth.
@@ -912,7 +932,7 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 			recovered: false
 		})
 	);
-	assert_eq!(buf.permanent_drops(), 20);
+	assert_eq!(buf.store.drops(), 20);
 	buf.assert_bounded();
 	assert_eq!(buf.pop_next_message(start).map(|m| m.is_some()), Ok(true));
 	assert!(matches!(
@@ -944,7 +964,7 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 		buf.push_packet(start, at(SeqNumber(25))),
 		Err(PacketTooEarly { .. })
 	));
-	assert_eq!(buf.permanent_drops(), 0);
+	assert_eq!(buf.store.drops(), 0);
 }
 
 #[test]
@@ -986,7 +1006,7 @@ fn resync_skips_partial_message_without_delaying_the_next() {
 
 		assert_eq!(buf.next_message_release_time(), Some(start));
 		assert_eq!(buf.pop_next_message(start), Ok(Some((start, basic_pack().payload))));
-		assert_eq!(buf.permanent_drops(), 20 + fragments.len() as u64);
+		assert_eq!(buf.store.drops(), 20 + fragments.len() as u64);
 		buf.assert_bounded();
 	}
 }
@@ -1008,7 +1028,7 @@ fn memory_follows_what_arrived() {
 		..basic_pack()
 	};
 	buf.push_packet(start, far).unwrap();
-	assert_eq!(buf.buffer_available(), 8192 - 8001);
+	assert_eq!(buf.store.available(), 8192 - 8001);
 	assert_eq!(buf.store.losses(), 1);
 	assert_eq!(slots(&buf), 64);
 	assert_eq!(buf.drop_packets(SeqNumber(0)..SeqNumber(8000)), 8000);
@@ -1075,14 +1095,14 @@ fn finishing_keeps_only_deliverable_messages() {
 		}
 		buf.finish();
 		buf.assert_bounded();
-		assert!(!buf.has_loss());
+		assert!(!buf.store.has_loss());
 		assert_eq!(buf.pop_next_message(start), Ok(None));
 		let mut messages = Vec::new();
 		while let Some((_, message)) = buf.pop_next_message(start.saturating_add(release)).unwrap() {
 			messages.push(message.to_vec());
 		}
-		assert!(buf.is_drained(), "{buf:?}");
-		(messages, buf.permanent_drops())
+		assert!(buf.store.is_drained(), "{buf:?}");
+		(messages, buf.store.drops())
 	};
 
 	// 1 and 2 are lost, and 4 is a message whose end never came.
@@ -1193,7 +1213,7 @@ mod slots {
 					.collect();
 				let first = missing.first().copied().unwrap_or(base + slots.len() as u32);
 				prop_assert_eq!(buf.next_ack_dsn(), first);
-				prop_assert_eq!(buf.buffer_available(), WINDOW as usize - (slots.len() - gone));
+				prop_assert_eq!(buf.store.available(), WINDOW as usize - (slots.len() - gone));
 				let later = now.saturating_add(Duration::from_secs(1));
 				let reported = buf.clone().prepare_loss_list(later, TimeSpan::from_millis(1), usize::MAX);
 				prop_assert_eq!(reported, (!missing.is_empty()).then(|| missing.iter().collect()));

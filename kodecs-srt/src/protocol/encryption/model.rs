@@ -147,7 +147,7 @@ impl KeyRotation {
 			in_order_delivery: false,
 			encryption: DataEncryption::None,
 			retransmitted: false,
-			message_number: MsgNumber::new_truncate(0),
+			message_number: MsgNumber(0),
 			timestamp: TimeStamp::MIN,
 			dest_sockid: SocketId(0),
 			payload: Bytes::copy_from_slice(&plaintext(ordinal)),

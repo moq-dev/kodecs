@@ -100,10 +100,7 @@ fn slow_conclusion_starts_a_new_keepalive_interval() {
 	assert_eq!(caller.run.connection.poll_timeout(), Some(due));
 	assert!(matches!(
 		transmit(&mut caller.run.connection, due),
-		Some(Packet::Control(ControlPacket {
-			control_type: ControlTypes::KeepAlive,
-			..
-		}))
+		Some(Packet::Control(control)) if control.control_type == ControlTypes::KeepAlive
 	));
 }
 
@@ -162,7 +159,7 @@ fn restart_keeps_both_connections() {
 	assert_ne!(sockets[0], sockets[1]);
 	let greet = |server: &mut Server| {
 		for dest_sockid in sockets {
-			let packet = Packet::Control(ControlPacket {
+			let packet = Packet::from(ControlPacket {
 				timestamp: TimeStamp::from_micros(0),
 				dest_sockid,
 				control_type: ControlTypes::KeepAlive,

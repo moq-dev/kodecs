@@ -12,9 +12,7 @@ use super::peer::transmit;
 use crate::{
 	Config, Connection, Listener, ListenerEvent, MediaDirection, Received,
 	fuzz::{fixed_seed, keys, open_connection, start},
-	packet::{
-		ControlPacket, ControlTypes, KeyingMaterialMessage, Packet, SeqNumber, SocketId, SrtControlPacket, TimeStamp,
-	},
+	packet::{ControlPacket, ControlTypes, Packet, SeqNumber, SocketId, SrtControlPacket, TimeStamp},
 	settings::CipherSettings,
 };
 
@@ -131,12 +129,12 @@ proptest! {
 		let mut connection = connection(encrypted);
 		let now = start();
 		for bytes in kms {
-			let Ok(km) = KeyingMaterialMessage::parse(&mut &bytes[..]) else {
+			let Ok(km) = crate::api::material(&bytes) else {
 				continue;
 			};
 			let _ = CipherSettings::new(&keys(MediaDirection::Receive), &Default::default(), &km, &mut crate::rng::test_rng());
-			for packet in [SrtControlPacket::KeyRefreshRequest(Box::new(km.clone())), SrtControlPacket::KeyRefreshResponse(Box::new(km))] {
-				let packet = Packet::Control(ControlPacket {
+			for packet in [SrtControlPacket::KeyRefreshRequest(km.clone()), SrtControlPacket::KeyRefreshResponse(km)] {
+				let packet = Packet::from(ControlPacket {
 					timestamp: TimeStamp::from_micros(0),
 					dest_sockid: SocketId(2),
 					control_type: ControlTypes::Srt(packet),
