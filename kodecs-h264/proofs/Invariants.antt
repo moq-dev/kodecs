@@ -15,9 +15,6 @@ from RattleIntegers.Integer use ℤ
 from Rattle.kodecs_h264.crate.given use transform_scalar-quant-given
 from Rattle.kodecs_h264.specs use level, nonzero, zigzag
 
-abbrev pub nal-data_follows {𝓁} : given.nal-data_follows-given {𝓁, _}
-nal-data_follows = record { bytes = λ now. now.zeros ≤ 2; bytes-measure = λ now. length now.payload - now.i }
-
 -- What a loop over rows keeps: both slices have the rows that are left.
 abbrev pub Rows : (width more : ℕ) (dst before src : List ℕ) (dst_stride src_stride to from left height : ℕ) → Type 0
 Rows width more dst before src dst_stride src_stride to from left height =

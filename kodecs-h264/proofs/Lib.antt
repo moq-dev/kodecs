@@ -27,7 +27,6 @@ pub mod Scalar
 pub mod Weights
 pub mod ParserPps
 pub mod SliceRead
-pub mod Nal
 pub mod TransformExact
 pub mod TransformMacroblock
 pub mod TransformMatrices

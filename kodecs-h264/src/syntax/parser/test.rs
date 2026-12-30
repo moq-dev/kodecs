@@ -193,6 +193,39 @@ fn repeating_an_sps_starts_a_new_cached_generation() {
 }
 
 #[test]
+fn escaped_slice_stop_bit_bounds_every_entry_point() {
+	let mut parser = Parser::new(1 << 20);
+	for (raw, expected) in [
+		(&[0x01][..], Error::NoStopBit),
+		(&[0x45, 0xb8], Error::Eof),
+		(&[0x01, 0x84, 0x80], Error::Eof),
+		// The second 03 is literal, so it contains a stop bit.
+		(&[0x41, 0, 0, 3, 3], Error::Eof),
+	] {
+		// Escaped cabac_zero_words beyond the header prefix cannot supply a stop bit.
+		let mut padded = raw.to_vec();
+		padded.extend_from_slice(&[0, 0, 3].repeat(1400));
+		for bytes in [raw, &padded] {
+			let unit = Nalu::new(bytes, parser.max_nal_bytes()).unwrap();
+			assert_eq!(parser.parse(bytes), Err(expected));
+			assert_eq!(parser.parse_unit(unit, bytes.len()), Err(expected));
+			let stream = [&[0, 0, 1][..], bytes].concat();
+			assert_eq!(parser.next(&mut stream.as_slice()), Err(expected));
+		}
+	}
+}
+
+#[test]
+fn one_slice_data_bit_before_stop_is_enough() {
+	let mut parser = Parser::new(200_000);
+	parser.parse(&[0x67, 66, 0, 40, 0xda, 0x79]).unwrap();
+	parser.parse(&[0x68, 0xce, 0x38, 0x80]).unwrap();
+	// The 13-bit header ends in slice_qp_delta. Move the stop bit past a single zero.
+	assert_eq!(parser.parse(&[0x65, 0xb8, 0x4c]), Err(Error::Eof));
+	assert!(matches!(parser.parse(&[0x65, 0xb8, 0x4a]), Ok(Unit::Slice { .. })));
+}
+
+#[test]
 fn a_large_slice_prefix_may_end_in_zero() {
 	let (mut parser, sps, pps) = active();
 	let mut raw = slice(&sps, &pps);

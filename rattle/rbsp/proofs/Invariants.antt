@@ -12,6 +12,9 @@ bits-impl-BitReader-a-ebsp = record {
   bytes-measure = λ now. length now.data - now.at;
 }
 
+abbrev pub bits-impl-BitReader-a-ebsp_before_stop {𝓁} : given.bits-impl-BitReader-a-ebsp_before_stop-given {𝓁, _}
+bits-impl-BitReader-a-ebsp_before_stop = record { padding = λ now. now.end ≤ length now.data.now; padding-measure = λ now. now.end }
+
 abbrev pub bits-impl-BitReader-a-advance {𝓁} : given.bits-impl-BitReader-a-advance-given {𝓁, _}
 bits-impl-BitReader-a-advance = record {
   loop-logical = λ now. (now.physical ≤ length now.self.old.data.now) × (now.zeros ≤ 2);

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rbsp::bits::BitReader;
 
 use crate::error::{ensure, Error};
-use crate::nal::{data_follows, split_annex_b, unescape, unescape_prefix, Nalu, NaluHeader, NaluType};
+use crate::nal::{split_annex_b, unescape, unescape_prefix, Nalu, NaluHeader, NaluType};
 use crate::pps::Pps;
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
@@ -220,8 +220,8 @@ impl Parser {
         // Slice headers are bounded by the syntax's reference and weighting limits. Keep the
         // header-only fast path from copying a multi-megabyte slice payload while still giving
         // malformed short headers their normal error.
-        let prefix = nal.payload.len().min(4096);
-        let mut ahead = BitReader::ebsp(&nal.payload[..prefix])?;
+        let mut reader = BitReader::ebsp_before_stop(nal.payload, 4096)?;
+        let mut ahead = reader;
         let id = match SliceHeader::pps_id_from(&mut ahead) {
             Ok(id) => id,
             Err(error) => if ahead.valid() { return Err(error) } else { return Err(Error::Range) },
@@ -231,14 +231,10 @@ impl Parser {
         if raw_bytes > stored.sps.limits.max_nal_bytes {
             return Err(Error::Budget);
         }
-        let mut reader = BitReader::ebsp(&nal.payload[..prefix])?;
         let header = match SliceHeader::read_from(&mut reader, nal.header, &stored.sps, pps) {
             Ok(header) => header,
             Err(error) => if reader.valid() { return Err(error) } else { return Err(Error::Range) },
         };
-        if !reader.has_more() && !(prefix < nal.payload.len() && data_follows(nal.payload, prefix, !reader.has_bits())) {
-            return Err(Error::Eof);
-        }
         // Always so, but no contract says that a PPS is stored under its own id.
         ensure(header.pps_id == id, Error::Missing)?;
         Ok(Unit::Slice {

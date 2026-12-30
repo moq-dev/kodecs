@@ -229,31 +229,3 @@ pub fn reader(rbsp: &[u8], slice: bool) -> Result<BitReader<'_>, Error> {
     // trailing stop bit here (7.4.1).
     Ok(if slice { BitReader::new(rbsp)? } else { BitReader::before_stop(rbsp)? })
 }
-
-/// Whether a bit is set in what `payload` unescapes to from byte `limit` on, up to the first place
-/// that is wrong. All before `limit` has to be right. With `skip`, the first bit does not count.
-pub fn data_follows(payload: &[u8], limit: usize, skip: bool) -> bool {
-    let mut counted: u8 = if skip { 0x7f } else { 0xff };
-    let mut zeros: u32 = 0;
-    // An escape and the zeros before it take 3 bytes.
-    let mut i = limit.saturating_sub(3);
-    'bytes: while i < payload.len() {
-        let byte = payload[i];
-        if zeros == 2 && byte <= 3 {
-            if byte != 3 || payload.len() - i > 1 && payload[i + 1] > 3 {
-                return false;
-            }
-            zeros = 0;
-        } else {
-            if i >= limit {
-                if byte & counted != 0 {
-                    return true;
-                }
-                counted = 0xff;
-            }
-            zeros = if byte == 0 { zeros + 1 } else { 0 };
-        }
-        i += 1;
-    }
-    false
-}
