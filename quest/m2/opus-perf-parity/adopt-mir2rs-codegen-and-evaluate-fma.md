@@ -24,7 +24,7 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 ## Plan
 
 1. **Adopt exact hardware `widening_mul` in SILK NSQ (`kodecs-opus/src/silk/encoder/nsq.rt:550`)**:
-   - Replace `smlawb_lanes`'s 6-op split-16-bit software emulation with
+   - Replace `smulwb_lanes`'s 6-op split-16-bit software emulation with
      `widening_mul` (`i32x4 -> i64x4`, shifted right by 16 and added to `a`),
      lowering to native NEON `vmull_s32` / x86 `_mm_mul_epi32` / `wasm32`
      `i64x2_extmul_*` in `mir2rs` while staying 100% bit-exact with scalar
@@ -92,7 +92,6 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - settles per-function x86-64 AVX2 evaluation on `kodecs-opus` before measuring the x86-64 closing gate
 - [celt-rotation-fft-and-pvq](/quest/m2/opus-perf-parity/celt-rotation-fft-and-pvq.md) - establishes the `.rt` CELT baseline and temporary `pvq_search` workaround to retire
-- [silk-encode-dsp-and-nsq](/quest/m2/opus-perf-parity/silk-encode-dsp-and-nsq.md) - establishes the `.rt` SILK encode baseline and `smlawb_lanes` hook for `widening_mul`
 
 ## Related
 

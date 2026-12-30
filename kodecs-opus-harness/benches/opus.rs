@@ -116,6 +116,7 @@ fn cases(streams: &[&str], variant: Variant) -> Vec<Case> {
 /// Every mode, mono and stereo; DTX; the tuning that classifies its own input; and frames of
 /// 2.5 to 60 ms.
 const STREAMS: &[&str] = &[
+	"silk-nb",
 	"silk-wb",
 	"silk-wb-stereo",
 	"silk-wb-60ms",

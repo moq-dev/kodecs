@@ -10,6 +10,7 @@ use super::MAX_SHAPE_LPC_ORDER;
 pub use crate::float::{Double, ONE, Sample, ZERO, d, f, float2int, max_float, min_float, narrow, real, truncate, wide};
 use crate::float::{lanes, plain, samples};
 use crate::silk::fixed::sat16;
+use std::simd::prelude::*;
 use std::simd::{LaneCount, Simd, SupportedLaneCount};
 use crate::silk::layout::Layout;
 use crate::silk::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, part, part_mut};
@@ -21,6 +22,8 @@ const FIND_LPC_COND_FAC: f32 = 1e-5;
 /// `LTP_CORR_INV_MAX`.
 const LTP_CORR_INV_MAX: f32 = 0.03;
 
+/// `SHAPE_LPC_WIN_MAX`: the most samples in a noise shaping analysis window.
+pub const SHAPE_LPC_WIN_MAX: usize = 15 * 16;
 /// Every subframe of a frame, each after the 16 samples before it.
 pub const MAX_LPC_INPUT: usize = MAX_FRAME_LENGTH + MAX_NB_SUBFR * MAX_LPC_ORDER;
 
@@ -59,13 +62,40 @@ pub fn float2short(out: &mut [i16], input: &[Sample])
     }
 }
 
+/// One double per signal or direction, so that both take the same steps at once.
+type Pair = f64x2;
+
+#[inline(always)]
+fn plain_wide(value: Sample) -> f64 {
+    bare(wide(value))
+}
+
+/// SIMD takes plain doubles, as [`plain`] says.
+#[inline(always)]
+fn bare(value: Double) -> f64 {
+    f64::from_bits(value.to_bits())
+}
+
+#[inline(always)]
+fn pair(a: Sample, b: Sample) -> Pair {
+    f64x2::from_array([plain_wide(a), plain_wide(b)])
+}
+
 /// `silk_inner_product_FLP`, accumulated in double precision.
 pub fn inner_product(a: &[Sample], b: &[Sample]) -> Double
     requires { length a.now ≤ length b.now }
 {
-    let mut result = NONE;
+    inner_product_from(NONE, 0, a, b)
+}
+
+/// The rest of [`inner_product`] after `done` groups of four samples, whose sum is `result`.
+#[inline(always)]
+fn inner_product_from(result: Double, done: usize, a: &[Sample], b: &[Sample]) -> Double
+    requires { length a.now ≤ length b.now }
+{
+    let mut result = result;
     let fours = a.len() / 4;
-    for i in 0..fours {
+    for i in done..fours {
         let [a0, a1, a2, a3] = core::slice::copy_chunk_at::<Sample, 4>(a, 4 * i);
         let [b0, b1, b2, b3] = core::slice::copy_chunk_at::<Sample, 4>(b, 4 * i);
         result += wide(a0) * wide(b0)
@@ -77,6 +107,46 @@ pub fn inner_product(a: &[Sample], b: &[Sample]) -> Double
         result += wide(a[i]) * wide(b[i]);
     }
     result
+}
+
+/// [`inner_product`] of the first `fours` groups of four samples of `x` with `y` at four successive lags, one per lane.
+#[inline(always)]
+fn inner_products(x: &[Sample], y: &[Sample], fours: usize) -> [Double; 4]
+    requires { (4 * fours ≤ length x.now) × (4 * fours + 3 ≤ length y.now) }
+{
+    let mut sums = f64x4::splat(0.0);
+    for i in 0..fours {
+        let at = 4 * i;
+        sums = sums
+            + (lagged(x[at], y, at)
+                + lagged(x[at + 1], y, at + 1)
+                + lagged(x[at + 2], y, at + 2)
+                + lagged(x[at + 3], y, at + 3));
+    }
+    let [a, b, c, e] = sums.to_array();
+    [d(a), d(b), d(c), d(e)]
+}
+
+/// `x` times each of the four samples of `y` from `at`.
+#[inline(always)]
+fn lagged(x: Sample, y: &[Sample], at: usize) -> f64x4
+    requires { at + 4 ≤ length y.now }
+{
+    let [a, b, c, e] = core::slice::copy_chunk_at::<Sample, 4>(y, at);
+    f64x4::splat(plain_wide(x)) * f64x4::from_array([plain_wide(a), plain_wide(b), plain_wide(c), plain_wide(e)])
+}
+
+/// The correlation of `x` with itself at `lag` and the three lags after it.
+fn autocorrelations(x: &[Sample], lag: usize) -> [Double; 4]
+    requires { lag + 3 ≤ length x.now }
+{
+    // The longest lag has the fewest samples. The others finish on their own.
+    let fours = (x.len() - lag - 3) / 4;
+    let mut sums = inner_products(x, x.split_at(lag).1, fours);
+    for i in 0..4 {
+        sums[i] = inner_product_from(sums[i], fours, part(x, 0, x.len() - lag - i), x.split_at(lag + i).1);
+    }
+    sums
 }
 
 /// `silk_energy_FLP`, accumulated in double precision.
@@ -128,38 +198,87 @@ pub fn autocorrelation(results: &mut [Sample], input: &[Sample])
     requires { length results.old ≤ length input.now }
     ensures { length results.new ≡ length results.old }
 {
-    for i in 0..results.len() {
+    let fours = results.len() / 4;
+    for block in 0..fours {
+        let sums = autocorrelations(input, 4 * block);
+        for i in 0..4 {
+            results[4 * block + i] = narrow(sums[i]);
+        }
+    }
+    for i in 4 * fours..results.len() {
         results[i] = narrow(inner_product(part(input, 0, input.len() - i), input.split_at(i).1));
     }
 }
 
-/// `silk_warped_autocorrelation_FLP`: the taps up to `order`, an even one.
-pub fn warped_autocorrelation(input: &[Sample], order: usize, warping: Sample) -> [Sample; MAX_SHAPE_LPC_ORDER + 1]
-    requires { order ≤ 24 }
+/// `silk_warped_autocorrelation_FLP` of two signals of the same length: the taps of each up to `order`, an even one.
+///
+/// C runs each sample through every allpass section. This runs every sample through a few sections, then the next few, so
+/// that their state stays in registers. Each sum still adds the samples in order.
+pub fn warped_autocorrelation(
+    first: &[Sample],
+    second: &[Sample],
+    order: usize,
+    warping: Sample,
+) -> [[Sample; MAX_SHAPE_LPC_ORDER + 1]; 2]
+    requires { (order ≤ 24) × (length first.now ≤ 240) × (length second.now ≡ length first.now) }
 {
-    let warping = wide(warping);
-    let mut state = [NONE; MAX_SHAPE_LPC_ORDER + 1];
-    let mut c = [NONE; MAX_SHAPE_LPC_ORDER + 1];
-    for n in 0..input.len() {
-        let mut tmp1 = wide(input[n]);
-        for pair in 0..order / 2 {
-            let i = 2 * pair;
-            // Two multiplies rather than one, as C writes it to shorten the dependency chain.
-            let tmp2 = state[i] + warping * state[i + 1] - warping * tmp1;
-            state[i] = tmp1;
-            c[i] += state[0] * tmp1;
-            tmp1 = state[i + 1] + warping * state[i + 2] - warping * tmp2;
-            state[i + 1] = tmp2;
-            c[i + 1] += state[0] * tmp2;
-        }
-        state[order] = tmp1;
-        c[order] += state[0] * tmp1;
+    let warping = f64x2::splat(plain_wide(warping));
+    let mut samples = [f64x2::splat(0.0); SHAPE_LPC_WIN_MAX];
+    for n in 0..first.len() {
+        samples[n] = pair(first[n], second[n]);
     }
-    let mut corr = [ZERO; MAX_SHAPE_LPC_ORDER + 1];
+    let mut outputs = samples;
+    let samples = part(&samples, 0, first.len());
+    let outputs = part_mut(&mut outputs, 0, first.len());
+
+    let mut sums = [f64x2::splat(0.0); MAX_SHAPE_LPC_ORDER + 1];
+    for pass in 0..order / 4 {
+        crate::silk::put(&mut sums, 4 * pass, &warp::<4>(samples, outputs, warping));
+    }
+    if order % 4 >= 2 {
+        crate::silk::put(&mut sums, order / 4 * 4, &warp::<2>(samples, outputs, warping));
+    }
+    let mut sum = f64x2::splat(0.0);
+    for n in 0..samples.len() {
+        sum = sum + samples[n] * outputs[n];
+    }
+    sums[order] = sum;
+
+    let mut corr = [[ZERO; MAX_SHAPE_LPC_ORDER + 1]; 2];
     for i in 0..order + 1 {
-        corr[i] = narrow(c[i]);
+        corr[0][i] = narrow(d(sums[i][0]));
+        corr[1][i] = narrow(d(sums[i][1]));
     }
     corr
+}
+
+/// Runs `signal` through `SECTIONS` allpass sections, and correlates `samples` with the input of each.
+fn warp<const SECTIONS: usize>(samples: &[Pair], signal: &mut [Pair], warping: Pair) -> [Pair; SECTIONS]
+    requires { length samples.now ≡ length signal.old }
+    ensures { length signal.new ≡ length signal.old }
+{
+    let mut sums = [f64x2::splat(0.0); SECTIONS];
+    let mut last_input = f64x2::splat(0.0);
+    let mut outputs = [f64x2::splat(0.0); SECTIONS];
+    // C's two multiplies by `warping` in each section. The next section and the next sample each need one of them again.
+    let mut warped = [f64x2::splat(0.0); SECTIONS];
+    for n in 0..signal.len() {
+        let sample = samples[n];
+        let mut input = signal[n];
+        let mut warped_input = warping * input;
+        let mut before = last_input;
+        last_input = input;
+        for i in 0..SECTIONS {
+            sums[i] = sums[i] + sample * input;
+            input = before + warped[i] - warped_input;
+            before = outputs[i];
+            outputs[i] = input;
+            warped_input = warping * input;
+            warped[i] = warped_input;
+        }
+        signal[n] = input;
+    }
+    sums
 }
 
 /// `silk_max_float`, on doubles.
@@ -272,34 +391,53 @@ pub fn lpc_analysis_filter(r: &mut [Sample], coef: &[Sample; MAX_LPC_ORDER], ord
     }
 }
 
+/// Samples filtered at once.
+const FILTERED: usize = 8;
+
 /// [`lpc_analysis_filter`] at order `ORDER`: each output is independent of the others, so they vectorize.
 fn lpc_analysis_filter_order<const ORDER: usize>(r: &mut [Sample], coef: &[Sample; MAX_LPC_ORDER], s: &[Sample])
     requires { (length s.now ≡ length r.old) × (1 ≤ ORDER) × (ORDER ≤ 16) }
     ensures { length r.new ≡ length r.old }
 {
     let coef: [Sample; ORDER] = core::slice::copy_chunk_at::<Sample, ORDER>(coef, 0);
-    for i in 0..r.len() {
-        r[i] = if i < ORDER {
-            ZERO
-        } else {
-            // C unrolls each order into one expression; summing left to right is the same.
-            let mut pred = s[i - 1] * coef[0];
-            for j in 1..ORDER {
-                pred += s[i - 1 - j] * coef[j];
-            }
-            s[i] - pred
-        };
+    for i in 0..r.len().min(ORDER) {
+        r[i] = ZERO;
+    }
+    // C unrolls each order into one expression; summing left to right is the same.
+    let blocks = r.len().saturating_sub(ORDER) / FILTERED;
+    for block in 0..blocks {
+        let at = ORDER + FILTERED * block;
+        let mut pred = from(s, at - 1) * f32x8::splat(plain(coef[0]));
+        for j in 1..ORDER {
+            pred = pred + from(s, at - 1 - j) * f32x8::splat(plain(coef[j]));
+        }
+        crate::silk::put(r, at, &samples(from(s, at) - pred));
+    }
+    for i in ORDER + FILTERED * blocks..r.len() {
+        let mut pred = s[i - 1] * coef[0];
+        for j in 1..ORDER {
+            pred += s[i - 1 - j] * coef[j];
+        }
+        r[i] = s[i] - pred;
     }
 }
 
-/// Burg's correlations with the prediction filter, forward and backward.
+#[inline(always)]
+fn from(s: &[Sample], at: usize) -> f32x8
+    requires { at + 8 ≤ length s.now }
+{
+    lanes(core::slice::copy_chunk_at::<Sample, FILTERED>(s, at))
+}
+
+/// Burg's correlations with the prediction filter, forward in the first lane and backward in the second. Each direction
+/// takes the same steps from its end of a subframe.
 #[derive(Clone, Copy, Drop)]
 struct Burg {
-    first_row: [Double; MAX_LPC_ORDER],
-    last_row: [Double; MAX_LPC_ORDER],
-    caf: [Double; MAX_LPC_ORDER + 1],
-    cab: [Double; MAX_LPC_ORDER + 1],
-    af: [Double; MAX_LPC_ORDER],
+    /// C's `C_first_row` and `C_last_row`.
+    rows: [Pair; MAX_LPC_ORDER],
+    /// C's `CAf` and `CAb`.
+    ca: [Pair; MAX_LPC_ORDER + 1],
+    af: [f64; MAX_LPC_ORDER],
 }
 
 /// `silk_burg_modified_FLP`: prediction coefficients of order `order` from `count` stacked subframes of `size` samples
@@ -322,45 +460,46 @@ pub fn burg_modified(
     let mut rows = [NONE; MAX_LPC_ORDER];
     for k in 0..count {
         let x = part(x, k * size, k * size + size);
-        for n in 1..order + 1 {
-            rows[n - 1] += inner_product(part(x, 0, size - n), x.split_at(n).1);
+        for block in 0..order / 4 {
+            let sums = autocorrelations(x, 4 * block + 1);
+            for i in 0..4 {
+                rows[4 * block + i] += sums[i];
+            }
+        }
+        for n in order / 4 * 4..order {
+            rows[n] += inner_product(part(x, 0, size - n - 1), x.split_at(n + 1).1);
         }
     }
     let start = c0 + cond_fac * c0 + wide(f(1e-9));
     let mut b = Burg {
-        first_row: rows,
-        last_row: rows,
-        caf: [NONE; MAX_LPC_ORDER + 1],
-        cab: [NONE; MAX_LPC_ORDER + 1],
-        af: [NONE; MAX_LPC_ORDER],
+        rows: [f64x2::splat(0.0); MAX_LPC_ORDER],
+        ca: [f64x2::splat(0.0); MAX_LPC_ORDER + 1],
+        af: [0.0; MAX_LPC_ORDER],
     };
-    (b.caf[0], b.cab[0]) = (start, start);
+    for n in 0..MAX_LPC_ORDER {
+        b.rows[n] = f64x2::splat(bare(rows[n]));
+    }
+    b.ca[0] = f64x2::splat(bare(start));
     let mut inv_gain = one;
     let mut reached_max_gain = false;
     for n in 0..order {
         for k in 0..count {
             b.update(part(x, k * size, k * size + size), n);
         }
-        let mut tmp1 = b.first_row[n];
-        let mut tmp2 = b.last_row[n];
+        let mut ca = b.rows[n];
         for k in 0..n {
-            tmp1 += b.last_row[n - k - 1] * b.af[k];
-            tmp2 += b.first_row[n - k - 1] * b.af[k];
+            ca = ca + b.rows[n - k - 1].reverse() * f64x2::splat(b.af[k]);
         }
-        b.caf[n + 1] = tmp1;
-        b.cab[n + 1] = tmp2;
+        b.ca[n + 1] = ca;
 
         // The numerator and denominator of the next reflection coefficient.
-        let mut num = b.cab[n + 1];
-        let mut nrg_b = b.cab[0];
-        let mut nrg_f = b.caf[0];
+        let mut num = d(ca[1]);
+        let mut nrg = b.ca[0];
         for k in 0..n {
-            let a = b.af[k];
-            num += b.cab[n - k] * a;
-            nrg_b += b.cab[k + 1] * a;
-            nrg_f += b.caf[k + 1] * a;
+            num += d(b.ca[n - k][1]) * d(b.af[k]);
+            nrg = nrg + b.ca[k + 1] * f64x2::splat(b.af[k]);
         }
-        let mut rc = d(-2.0) * num / (nrg_f + nrg_b);
+        let mut rc = d(-2.0) * num / (d(nrg[0]) + d(nrg[1]));
 
         let gain = inv_gain * (one - rc * rc);
         if gain <= min_inv_gain {
@@ -376,27 +515,28 @@ pub fn burg_modified(
         }
 
         for k in 0..(n + 1) / 2 {
-            let tmp1 = b.af[k];
-            let tmp2 = b.af[n - k - 1];
-            b.af[k] = tmp1 + rc * tmp2;
-            b.af[n - k - 1] = tmp2 + rc * tmp1;
+            let tmp1 = d(b.af[k]);
+            let tmp2 = d(b.af[n - k - 1]);
+            b.af[k] = bare(tmp1 + rc * tmp2);
+            b.af[n - k - 1] = bare(tmp2 + rc * tmp1);
         }
-        b.af[n] = rc;
+        b.af[n] = bare(rc);
         if reached_max_gain {
             // The rest are still zero.
             break;
         }
 
-        for k in 0..n + 2 {
-            let tmp1 = b.caf[k];
-            b.caf[k] += rc * b.cab[n + 1 - k];
-            b.cab[n + 1 - k] += rc * tmp1;
+        // Each direction's from the other's in reverse, two at a time in place. The middle one is its own.
+        for k in 0..(n + 1) / 2 + 1 {
+            let (low, high) = (b.ca[k], b.ca[n + 1 - k]);
+            b.ca[k] = low + f64x2::splat(bare(rc)) * high.reverse();
+            b.ca[n + 1 - k] = high + f64x2::splat(bare(rc)) * low.reverse();
         }
     }
 
     let mut a = [ZERO; MAX_LPC_ORDER];
     for k in 0..order {
-        a[k] = narrow(-b.af[k]);
+        a[k] = narrow(-d(b.af[k]));
     }
     let residual = if reached_max_gain {
         // Subtract the energy of each subframe's preceding samples.
@@ -405,11 +545,11 @@ pub fn burg_modified(
         }
         c0 * inv_gain
     } else {
-        let mut nrg_f = b.caf[0];
+        let mut nrg_f = d(b.ca[0][0]);
         let mut tmp1 = one;
         for k in 0..order {
-            let a = b.af[k];
-            nrg_f += b.caf[k + 1] * a;
+            let a = d(b.af[k]);
+            nrg_f += d(b.ca[k + 1][0]) * a;
             tmp1 += a * a;
         }
         nrg_f - cond_fac * c0 * tmp1
@@ -418,25 +558,22 @@ pub fn burg_modified(
 }
 
 impl Burg {
-    /// Updates the first row of the correlation matrix (without its first element), the last row (without its last
-    /// element, reversed), C * Af, and C * flipud(Af) (reversed) with a subframe.
+    /// Updates the rows of the correlation matrix, the first without its first element and the last without its last and
+    /// reversed, and C * Af and C * flipud(Af), the latter reversed, with a subframe.
     fn update(&mut self, x: &[Sample], n: usize)
         requires { (n < 16) × (2 * n < length x.now) }
     {
-        let length = x.len();
-        let mut tmp1 = wide(x[n]);
-        let mut tmp2 = wide(x[length - n - 1]);
+        let last = x.len() - 1;
+        let (first, second) = (x[n], x[last - n]);
+        let mut sum = pair(first, second);
         for k in 0..n {
+            let (a, b) = (x[n - k - 1], x[last + 1 + k - n]);
             // Single-precision products, as C multiplies two floats.
-            self.first_row[k] -= wide(x[n] * x[n - k - 1]);
-            self.last_row[k] -= wide(x[length - n - 1] * x[length - n + k]);
-            let a = self.af[k];
-            tmp1 += wide(x[n - k - 1]) * a;
-            tmp2 += wide(x[length - n + k]) * a;
+            self.rows[k] = self.rows[k] - pair(first * a, second * b);
+            sum = sum + pair(a, b) * f64x2::splat(self.af[k]);
         }
         for k in 0..n + 1 {
-            self.caf[k] -= tmp1 * wide(x[n - k]);
-            self.cab[k] -= tmp2 * wide(x[length - n + k - 1]);
+            self.ca[k] = self.ca[k] - sum * pair(x[n - k], x[last + k - n]);
         }
     }
 }
@@ -508,10 +645,13 @@ pub fn find_ltp(
             xx[j][lag + j] = narrow(nrg);
         }
     }
-    // `silk_corrVector_FLP`.
-    for lag in 0..LTP_ORDER {
-        xt[lag] = narrow(inner_product(target, x.split_at(last - lag).1));
+    // `silk_corrVector_FLP`, whose lags go back from `x[4]`.
+    let fours = size / 4;
+    let sums = inner_products(target, x, fours);
+    for i in 0..4 {
+        xt[last - i] = narrow(inner_product_from(sums[i], fours, target, x.split_at(i).1));
     }
+    xt[0] = narrow(inner_product(target, x.split_at(last).1));
 
     let nrg = narrow(energy(part(r, at, at + size + LTP_ORDER)));
     let floor = f(LTP_CORR_INV_MAX) * f(0.5) * (xx[0][0] + xx[last][last]) + ONE;

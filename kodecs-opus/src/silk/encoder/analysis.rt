@@ -18,8 +18,6 @@ use crate::silk::{
 pub const PITCH_RESIDUAL_LENGTH: usize = MAX_LTP_MEM_LENGTH + MAX_FRAME_LENGTH + 2 * 16;
 /// The frame with 2 ms before and after it.
 const FIND_PITCH_LPC_WIN_MAX: usize = 24 * 16;
-/// The longest noise shaping analysis window: 15 ms at 16 kHz.
-const SHAPE_LPC_WIN_MAX: usize = 15 * 16;
 
 /// `FIND_PITCH_WHITE_NOISE_FRACTION`.
 const FIND_PITCH_WHITE_NOISE_FRACTION: f32 = 1e-3;
@@ -318,11 +316,17 @@ impl Channel {
         let bw_exp = f(BANDWIDTH_EXPANSION) / (ONE + strength * strength);
         // Slightly more warping in analysis moves quantization noise up, where it is better masked.
         let warping = real(effort.warping_q16) / f(65536.0) + f(0.01) * analysis.coding_quality;
-        for k in 0..layout.nb_subfr {
-            // The first analysis block starts the shaping look-ahead before the frame.
-            let at = layout.ltp_mem - effort.la_shape + layout.start(k);
-            let x = part(&self.x_buf, at, at + layout.subfr + 2 * effort.la_shape);
-            (analysis.ar[k], analysis.gains[k]) = shaping_filter(x, layout, effort, bw_exp, warping);
+        // Two subframes at a time. The first analysis block starts the shaping look-ahead before the frame.
+        let size = layout.subfr + 2 * effort.la_shape;
+        for half in 0..layout.nb_subfr / 2 {
+            let k = 2 * half;
+            let (first, second) = (layout.start(k), layout.start(k + 1));
+            let before = layout.ltp_mem - effort.la_shape;
+            let first = part(&self.x_buf, before + first, before + first + size);
+            let second = part(&self.x_buf, before + second, before + second + size);
+            let [(ar0, gain0), (ar1, gain1)] = shaping_filters(first, second, layout, effort, bw_exp, warping);
+            (analysis.ar[k], analysis.gains[k]) = (ar0, gain0);
+            (analysis.ar[k + 1], analysis.gains[k + 1]) = (ar1, gain1);
         }
 
         // Raise the gains at low speech activity.
@@ -397,29 +401,51 @@ fn fluctuates(residual: &[Sample], layout: Layout) -> bool
     variation > f(ENERGY_VARIATION_THRESHOLD_QNT_OFFSET) * real(segments as i32 - 1)
 }
 
-/// The noise shaping filter and gain of a subframe, from the samples `x` around it.
-fn shaping_filter(
-    x: &[Sample],
+/// The noise shaping filter and gain of each of two subframes, from the samples around it.
+fn shaping_filters(
+    first: &[Sample],
+    second: &[Sample],
     layout: Layout,
     effort: Effort,
     bw_exp: Sample,
     warping: Sample,
-) -> ([Sample; MAX_SHAPE_LPC_ORDER], Sample)
-    requires { (length x.now ≡ 11 * layout.khz) ⊎ (length x.now ≡ 15 * layout.khz) }
-{
-    let order = effort.shaping_order;
-    let mut windowed = [ZERO; SHAPE_LPC_WIN_MAX];
-    let windowed = part_mut(&mut windowed, 0, x.len());
-    window(windowed, x, (x.len() - 3 * layout.khz) / 2);
-
-    let warped = effort.warping_q16 > 0;
-    let mut auto_corr = [ZERO; MAX_SHAPE_LPC_ORDER + 1];
-    if warped {
-        auto_corr = dsp::warped_autocorrelation(windowed, order, warping);
-    } else {
-        dsp::autocorrelation(part_mut(&mut auto_corr, 0, order + 1), windowed);
+) -> [([Sample; MAX_SHAPE_LPC_ORDER], Sample); 2]
+    requires {
+        ((length first.now ≡ 11 * layout.khz) ⊎ (length first.now ≡ 15 * layout.khz))
+        × (length second.now ≡ length first.now)
     }
+{
+    let size = first.len();
+    let slope = (size - 3 * layout.khz) / 2;
+    let mut windowed = [[ZERO; dsp::SHAPE_LPC_WIN_MAX]; 2];
+    window(part_mut(&mut windowed[0], 0, size), first, slope);
+    window(part_mut(&mut windowed[1], 0, size), second, slope);
+    let first = part(&windowed[0], 0, size);
+    let second = part(&windowed[1], 0, size);
+
+    let order = effort.shaping_order;
+    let [corr0, corr1] = if effort.warping_q16 > 0 {
+        dsp::warped_autocorrelation(first, second, order, warping)
+    } else {
+        let mut auto_corr = [[ZERO; MAX_SHAPE_LPC_ORDER + 1]; 2];
+        dsp::autocorrelation(part_mut(&mut auto_corr[0], 0, order + 1), first);
+        dsp::autocorrelation(part_mut(&mut auto_corr[1], 0, order + 1), second);
+        auto_corr
+    };
+    [shaping_filter(corr0, effort, bw_exp, warping), shaping_filter(corr1, effort, bw_exp, warping)]
+}
+
+/// The noise shaping filter and gain of a subframe, from its correlations.
+fn shaping_filter(
+    auto_corr: [Sample; MAX_SHAPE_LPC_ORDER + 1],
+    effort: Effort,
+    bw_exp: Sample,
+    warping: Sample,
+) -> ([Sample; MAX_SHAPE_LPC_ORDER], Sample) {
+    let order = effort.shaping_order;
+    let warped = effort.warping_q16 > 0;
     // Add white noise, as a fraction of the energy.
+    let mut auto_corr = auto_corr;
     auto_corr[0] += auto_corr[0] * f(SHAPE_WHITE_NOISE_FRACTION) + ONE;
 
     // The prediction coefficients and residual energy.

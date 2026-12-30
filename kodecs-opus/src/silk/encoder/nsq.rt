@@ -202,11 +202,7 @@ pub fn quantize(
         x16[i] = low16(float2int(x[i]));
     }
     if effort.states > 1 || effort.warping_q16 > 0 {
-        if layout.order == 16 {
-            indices.seed = quantize_del_dec::<16>(layout, effort.states, state, indices.seed, &x16, pulses, &params);
-        } else {
-            indices.seed = quantize_del_dec::<10>(layout, effort.states, state, indices.seed, &x16, pulses, &params);
-        }
+        indices.seed = quantize_del_dec(layout, effort.states, state, indices.seed, &x16, pulses, &params);
     } else if layout.order == 16 {
         quantize_plain::<16>(layout, state, indices.seed, &x16, pulses, &params);
     } else {
@@ -542,25 +538,129 @@ fn levels(r_q10: i32, offset_q10: i32, lambda_q10: i32) -> Levels {
 
 /// One value per delayed-decision path, so that each step runs on every path at once. Lanes past the paths in use run
 /// too, but nothing reads them.
-type Lanes = [i32; MAX_DEL_DEC_STATES];
-const NO_LANES: Lanes = [0; MAX_DEL_DEC_STATES];
+type Lanes = i32x4;
+
+/// `(b * (c as i16)) >> 16` in each lane, in two parts to add.
+#[inline(always)]
+fn smulwb_lanes(b: Lanes, c: i32) -> (Lanes, Lanes) {
+    // Split before multiplying. Even 65535 * -32768 fits in i32, so only sums can wrap.
+    let coefficient = i32x4::splat(low16(c) as i32);
+    ((b >> 16) * coefficient, ((b & i32x4::splat(65535)) * coefficient) >> 16)
+}
 
 /// `silk_SMLAWB` in each lane, with one coefficient.
 #[inline(always)]
 fn smlawb_lanes(a: Lanes, b: Lanes, c: i32) -> Lanes {
-    // Split before multiplying. Even 65535 * -32768 fits in i32, and only the final sum can wrap.
-    let b = i32x4::from_array(b);
-    let coefficient = i32x4::splat(low16(c) as i32);
-    let high = (b >> 16) * coefficient;
-    let low = (b & i32x4::splat(65535)) * coefficient;
-    (i32x4::from_array(a) + high + (low >> 16)).to_array()
+    let (high, low) = smulwb_lanes(b, c);
+    a + high + low
 }
 
-/// An allpass section in each lane: `a + (b - c) * warping`.
+/// A filter's output, a sum of [`smulwb_lanes`]. Each part has its own total, since a CPU adds a product to a sum of
+/// products sooner than to any other. The order can't matter, since the sums wrap.
+#[derive(Clone, Copy, Drop)]
+struct Filtered {
+    high: Lanes,
+    low: Lanes,
+}
+
+impl Filtered {
+    /// Starting at half the order avoids a bias, as silk_SMLAWB rounds toward minus infinity.
+    #[inline(always)]
+    fn new(order: usize) -> Filtered
+        requires { order ≤ 24 }
+    {
+        Filtered { high: i32x4::splat((order as u32 >> 1).cast_signed()), low: i32x4::splat(0) }
+    }
+
+    #[inline(always)]
+    fn add(self, b: Lanes, c: i32) -> Filtered {
+        let (high, low) = smulwb_lanes(b, c);
+        Filtered { high: self.high + high, low: self.low + low }
+    }
+
+    #[inline(always)]
+    fn sum(self) -> Lanes {
+        self.high + self.low
+    }
+}
+
+/// Negates the lanes whose `sign` is -1 rather than 0.
 #[inline(always)]
-fn allpass_lanes(a: Lanes, b: Lanes, c: Lanes, warping_q16: i32) -> Lanes {
-    let difference = i32x4::from_array(b) - i32x4::from_array(c);
-    smlawb_lanes(a, difference.to_array(), warping_q16)
+fn negate_lanes(a: Lanes, sign: Lanes) -> Lanes {
+    (a ^ sign) - sign
+}
+
+/// Sets lane `dst` to `value`.
+#[inline(always)]
+fn replace_lane(to: Lanes, dst: usize, value: i32) -> Lanes
+    requires { dst < 4 }
+{
+    // A whole-vector select, since the next whole-vector load of a row would stall on one lane's store.
+    i32x4::from_array([0, 1, 2, 3])
+        .simd_eq(i32x4::splat(dst as i32))
+        .select(i32x4::splat(value), to)
+}
+
+/// Sets lane `dst` of each row to lane `src`.
+#[inline(always)]
+fn copy_lane(rows: &mut [Lanes], dst: usize, src: usize)
+    requires { (dst < 4) × (src < 4) }
+{
+    for i in 0..rows.len() {
+        rows[i] = replace_lane(rows[i], dst, rows[i][src]);
+    }
+}
+
+/// `silk_SMULWW` in each lane.
+#[inline]
+fn scale_lanes(row: Lanes, gain_adj_q16: i32) -> Lanes {
+    let mut lanes = row.to_array();
+    for s in 0..MAX_DEL_DEC_STATES {
+        lanes[s] = smulww(gain_adj_q16, lanes[s]);
+    }
+    i32x4::from_array(lanes)
+}
+
+/// Scales each lane of each row.
+fn scale_rows(rows: &mut [Lanes], gain_adj_q16: i32) {
+    for i in 0..rows.len() {
+        rows[i] = scale_lanes(rows[i], gain_adj_q16);
+    }
+}
+
+/// [`levels`] in each lane, the costs in Q10, with the cheaper level first.
+///
+/// Its products need no cast to 16 bits, since the residual is within 31 pulses, the offset within one, and lambda below
+/// C's limit of 2.
+#[inline(always)]
+fn levels_lanes(r_q10: Lanes, offset_q10: i32, lambda_q10: i32) -> [(Lanes, Lanes); 2] {
+    let mut biased = r_q10 - i32x4::splat(offset_q10);
+    if lambda_q10 > 2048 {
+        // For aggressive rate-distortion optimization, the bias exceeds one pulse.
+        let bias = i32x4::splat(lambda_q10 / 2 - 512);
+        let above = biased - bias;
+        let below = biased + bias;
+        biased = biased.simd_gt(bias).select(above, below.simd_lt(i32x4::splat(0)).select(below, biased >> 31));
+    }
+    // Each level but zero moves towards it, so one next to zero is less than a pulse away.
+    let adjust = i32x4::splat(QUANT_LEVEL_ADJUST_Q10);
+    let negative = biased >> 31;
+    let positive = (i32x4::splat(1023) - biased) >> 31;
+    let below_zero = (biased + i32x4::splat(1024)) >> 31;
+    let offset = i32x4::splat(offset_q10) + (negative & adjust) - (positive & adjust);
+    let step = i32x4::splat(1024 - QUANT_LEVEL_ADJUST_Q10) + ((positive | below_zero) & adjust);
+    let q1_q10 = (biased & i32x4::splat(-1024)) + offset;
+    let q2_q10 = q1_q10 + step;
+
+    let lambda = i32x4::splat(lambda_q10);
+    let (error1_q10, error2_q10) = (r_q10 - q1_q10, r_q10 - q2_q10);
+    let rd1_q10 = (q1_q10.abs() * lambda + error1_q10 * error1_q10) >> 10;
+    let rd2_q10 = (q2_q10.abs() * lambda + error2_q10 * error2_q10) >> 10;
+    let first_wins = rd1_q10.simd_lt(rd2_q10);
+    [
+        (first_wins.select(q1_q10, q2_q10), rd1_q10.simd_min(rd2_q10)),
+        (first_wins.select(q2_q10, q1_q10), rd1_q10.simd_max(rd2_q10)),
+    ]
 }
 
 /// A place in the paths' delay buffers.
@@ -576,145 +676,162 @@ impl Slot {
     fn before(self, delay: usize) -> Slot
         requires { delay ≤ 40 }
     {
-        Slot { at: (self.at + delay) % DECISION_DELAY }
+        let at = self.at + delay;
+        Slot { at: if at >= DECISION_DELAY { at - DECISION_DELAY } else { at } }
     }
 
     /// The slot to write next.
     #[inline(always)]
     fn next(self) -> Slot {
-        Slot { at: (self.at + DECISION_DELAY - 1) % DECISION_DELAY }
+        Slot { at: if self.at == 0 { DECISION_DELAY - 1 } else { self.at - 1 } }
     }
 }
 
-/// `NSQ_del_dec_struct` for every path, path `s` in lane `s` of each field.
+/// One path's sample, pending its commit.
+#[derive(Clone, Copy, Drop)]
+struct Pending {
+    q_q10: i32,
+    xq_q14: i32,
+    pred_q15: i32,
+    shape_q14: i32,
+}
+
+/// One path's delay buffers.
+#[derive(Clone, Copy, Drop)]
+struct Delayed {
+    samples: [Pending; DECISION_DELAY],
+    rand_state: [i32; DECISION_DELAY],
+}
+
+const NOT_DELAYED: Delayed = Delayed {
+    samples: [Pending { q_q10: 0, xq_q14: 0, pred_q15: 0, shape_q14: 0 }; DECISION_DELAY],
+    rand_state: [0; DECISION_DELAY],
+};
+
+/// `NSQ_del_dec_struct` for every path. The filters' states hold path `s` in lane `s`, to run on every path at once. The
+/// delay buffers hold each path's samples together, since a path is replaced far more often than all are read.
 #[derive(Clone, Copy, Drop)]
 struct Paths {
     s_lpc_q14: [Lanes; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
-    rand_state: [Lanes; DECISION_DELAY],
-    q_q10: [Lanes; DECISION_DELAY],
-    xq_q14: [Lanes; DECISION_DELAY],
-    pred_q15: [Lanes; DECISION_DELAY],
-    shape_q14: [Lanes; DECISION_DELAY],
     s_ar2_q14: [Lanes; MAX_SHAPE_LPC_ORDER],
     lf_ar_q14: Lanes,
     diff_q14: Lanes,
+    /// The newest sample's.
+    shape_q14: Lanes,
     seed: Lanes,
     seed_init: Lanes,
-    rd_q10: Lanes,
-    delayed_gain_q10: [i32; DECISION_DELAY],
+    rd_q10: [i32; MAX_DEL_DEC_STATES],
+}
+
+/// Every path's pending samples. Apart from [`Paths`], as building one in the other takes the stack for both.
+#[derive(Drop)]
+struct Backlog {
+    paths: [Delayed; MAX_DEL_DEC_STATES],
+    gain_q10: [i32; DECISION_DELAY],
     /// The newest samples in the delay buffers.
     newest: Slot,
 }
 
-const NO_PATHS: Paths = Paths {
-    s_lpc_q14: [NO_LANES; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
-    rand_state: [NO_LANES; DECISION_DELAY],
-    q_q10: [NO_LANES; DECISION_DELAY],
-    xq_q14: [NO_LANES; DECISION_DELAY],
-    pred_q15: [NO_LANES; DECISION_DELAY],
-    shape_q14: [NO_LANES; DECISION_DELAY],
-    s_ar2_q14: [NO_LANES; MAX_SHAPE_LPC_ORDER],
-    lf_ar_q14: NO_LANES,
-    diff_q14: NO_LANES,
-    seed: NO_LANES,
-    seed_init: NO_LANES,
-    rd_q10: NO_LANES,
-    delayed_gain_q10: [0; DECISION_DELAY],
+const NO_BACKLOG: Backlog = Backlog {
+    paths: [NOT_DELAYED; MAX_DEL_DEC_STATES],
+    gain_q10: [0; DECISION_DELAY],
     newest: Slot { at: 0 },
 };
 
-/// `NSQ_sample_struct` for every path: one candidate for each path's next sample.
-#[derive(Clone, Copy, Drop)]
-struct Samples {
-    q_q10: Lanes,
-    rd_q10: Lanes,
-    xq_q14: Lanes,
-    lf_ar_q14: Lanes,
-    diff_q14: Lanes,
-    s_ltp_shp_q14: Lanes,
-    lpc_exc_q14: Lanes,
-}
-
-const NO_SAMPLES: Samples = Samples {
-    q_q10: NO_LANES,
-    rd_q10: NO_LANES,
-    xq_q14: NO_LANES,
-    lf_ar_q14: NO_LANES,
-    diff_q14: NO_LANES,
-    s_ltp_shp_q14: NO_LANES,
-    lpc_exc_q14: NO_LANES,
-};
-
-impl Samples {
-    /// Sets path `dst`'s candidate to path `src`'s in `from`.
-    #[inline(always)]
-    fn copy_from(&mut self, dst: usize, from: &Samples, src: usize)
-        requires { (dst < 4) × (src < 4) }
-    {
-        self.q_q10[dst] = from.q_q10[src];
-        self.rd_q10[dst] = from.rd_q10[src];
-        self.xq_q14[dst] = from.xq_q14[src];
-        self.lf_ar_q14[dst] = from.lf_ar_q14[src];
-        self.diff_q14[dst] = from.diff_q14[src];
-        self.s_ltp_shp_q14[dst] = from.s_ltp_shp_q14[src];
-        self.lpc_exc_q14[dst] = from.lpc_exc_q14[src];
-    }
-}
-
-/// Sets lane `dst` of each row to lane `src`.
-#[inline(always)]
-fn copy_lane(rows: &mut [Lanes], dst: usize, src: usize)
-    requires { (dst < 4) × (src < 4) }
-{
-    for i in 0..rows.len() {
-        rows[i][dst] = rows[i][src];
-    }
-}
-
-/// Scales each lane of each row.
-#[inline(always)]
-fn scale_rows(rows: &mut [Lanes], gain_adj_q16: i32) {
-    for i in 0..rows.len() {
-        for s in 0..MAX_DEL_DEC_STATES {
-            rows[i][s] = smulww(gain_adj_q16, rows[i][s]);
-        }
-    }
-}
-
 /// The first of `states` paths with the lowest rate-distortion cost.
 #[inline(always)]
-fn best_path(rd_q10: &Lanes, states: usize) -> usize
+fn best_path(rd_q10: &[i32; MAX_DEL_DEC_STATES], states: usize) -> usize
     requires { states ≤ 4 }
     ensures { result < 4 }
 {
     let mut best = 0;
+    let mut least = rd_q10[0];
     for s in 1..states {
-        if rd_q10[s] < rd_q10[best % MAX_DEL_DEC_STATES] {
+        let rd_q10 = rd_q10[s];
+        if rd_q10 < least {
             best = s;
+            least = rd_q10;
         }
     }
     best % MAX_DEL_DEC_STATES
 }
 
+/// The first of `states` paths with the highest rate-distortion cost.
+#[inline(always)]
+fn worst_path(rd_q10: &[i32; MAX_DEL_DEC_STATES], states: usize) -> usize
+    requires { states ≤ 4 }
+    ensures { result < 4 }
+{
+    let mut worst = 0;
+    let mut most = rd_q10[0];
+    for s in 1..states {
+        let rd_q10 = rd_q10[s];
+        if rd_q10 > most {
+            worst = s;
+            most = rd_q10;
+        }
+    }
+    worst % MAX_DEL_DEC_STATES
+}
+
 impl Paths {
-    /// Replaces path `dst` with path `src` before sample `i`.
-    #[inline(always)]
+    /// The paths that start from `state`.
+    fn new(state: &QuantizerState, seed: i32, ltp_mem: usize) -> Paths
+        requires { (1 ≤ ltp_mem) × (ltp_mem ≤ 320) }
+    {
+        // Every lane starts as C starts a path, so the unread ones run like the rest.
+        let seed = (i32x4::splat(seed) + i32x4::from_array([0, 1, 2, 3])) & i32x4::splat(3);
+        let mut paths = Paths {
+            s_lpc_q14: [i32x4::splat(0); MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
+            s_ar2_q14: [i32x4::splat(0); MAX_SHAPE_LPC_ORDER],
+            lf_ar_q14: i32x4::splat(state.s_lf_ar_shp_q14),
+            diff_q14: i32x4::splat(state.s_diff_shp_q14),
+            shape_q14: i32x4::splat(state.s_ltp_shp_q14[ltp_mem - 1]),
+            seed,
+            seed_init: seed,
+            rd_q10: [0; MAX_DEL_DEC_STATES],
+        };
+        for i in 0..MAX_LPC_ORDER {
+            paths.s_lpc_q14[i] = i32x4::splat(state.s_lpc_q14[i]);
+        }
+        for i in 0..MAX_SHAPE_LPC_ORDER {
+            paths.s_ar2_q14[i] = i32x4::splat(state.s_ar2_q14[i]);
+        }
+        paths
+    }
+
+    /// Replaces path `dst` with path `src` before sample `i`, but for what the sample sets.
+    #[inline]
     fn copy_from(&mut self, dst: usize, src: usize, i: usize)
         requires { (dst < 4) × (src < 4) × (i < 80) }
     {
         // C copies the rest of the buffer, but only the next filter's history matters.
         copy_lane(part_mut(&mut self.s_lpc_q14, i, i + MAX_LPC_ORDER), dst, src);
-        copy_lane(&mut self.rand_state, dst, src);
-        copy_lane(&mut self.q_q10, dst, src);
-        copy_lane(&mut self.xq_q14, dst, src);
-        copy_lane(&mut self.pred_q15, dst, src);
-        copy_lane(&mut self.shape_q14, dst, src);
         copy_lane(&mut self.s_ar2_q14, dst, src);
-        self.lf_ar_q14[dst] = self.lf_ar_q14[src];
-        self.diff_q14[dst] = self.diff_q14[src];
-        self.seed[dst] = self.seed[src];
-        self.seed_init[dst] = self.seed_init[src];
-        self.rd_q10[dst] = self.rd_q10[src];
+        self.seed = replace_lane(self.seed, dst, self.seed[src]);
+        self.seed_init = replace_lane(self.seed_init, dst, self.seed_init[src]);
+    }
+
+    /// Scales the state by a change in gain.
+    fn scale(&mut self, gain_adj_q16: i32) {
+        scale_rows(part_mut(&mut self.s_lpc_q14, 0, MAX_LPC_ORDER), gain_adj_q16);
+        scale_rows(&mut self.s_ar2_q14, gain_adj_q16);
+        self.lf_ar_q14 = scale_lanes(self.lf_ar_q14, gain_adj_q16);
+        self.diff_q14 = scale_lanes(self.diff_q14, gain_adj_q16);
+        self.shape_q14 = scale_lanes(self.shape_q14, gain_adj_q16);
+    }
+}
+
+impl Backlog {
+    /// Scales the pending samples by a change in gain.
+    fn scale(&mut self, gain_adj_q16: i32) {
+        for s in 0..MAX_DEL_DEC_STATES {
+            for i in 0..DECISION_DELAY {
+                let sample = self.paths[s].samples[i];
+                self.paths[s].samples[i].pred_q15 = smulww(gain_adj_q16, sample.pred_q15);
+                self.paths[s].samples[i].shape_q14 = smulww(gain_adj_q16, sample.shape_q14);
+            }
+        }
     }
 
     /// Commits the `delay` pending samples of path `winner`, the last before `end` in the frame.
@@ -734,18 +851,18 @@ impl Paths {
         }
     {
         for i in 0..delay {
-            let slot = self.newest.before(delay - 1 - i).at;
+            let sample = self.paths[winner].samples[self.newest.before(delay - 1 - i).at];
             let out = end - delay + i;
-            pulses[out] = low8(rshift_round(self.q_q10[slot][winner], 10));
-            state.xq[ltp_mem + out] = sat16(rshift_round(smulww(self.xq_q14[slot][winner], gain), shift));
-            state.s_ltp_shp_q14[ltp_mem + out] = self.shape_q14[slot][winner];
+            pulses[out] = low8(rshift_round(sample.q_q10, 10));
+            state.xq[ltp_mem + out] = sat16(rshift_round(smulww(sample.xq_q14, gain), shift));
+            state.s_ltp_shp_q14[ltp_mem + out] = sample.shape_q14;
         }
     }
 }
 
 /// `silk_NSQ_del_dec_c`: quantizes the frame `x16`, keeping `states` candidate paths and deciding each sample up to
 /// `DECISION_DELAY` samples later. Gives the winning path's seed.
-fn quantize_del_dec<const ORDER: usize>(
+fn quantize_del_dec(
     layout: Layout,
     states: usize,
     state: &mut QuantizerState,
@@ -754,29 +871,14 @@ fn quantize_del_dec<const ORDER: usize>(
     pulses: &mut [i8; MAX_FRAME_LENGTH],
     params: &Params,
 ) -> i32
-    requires { (ORDER ≤ 16) × (layout.order ≡ ORDER) × (1 ≤ states) × (states ≤ 4) }
+    requires { (1 ≤ states) × (states ≤ 4) }
 {
     let Layout { subfr, ltp_mem, frame, nb_subfr, .. } = layout;
     let mut s_ltp_q15 = [0i32; BUF_LENGTH];
     // Unvoiced subframes keep the previous lag.
     let mut lag = state.lag_prev;
-
-    // Every lane starts as C starts a path, so the unread ones run like the rest.
-    let mut paths = NO_PATHS;
-    for s in 0..MAX_DEL_DEC_STATES {
-        let seed = (s as i32).wrapping_add(seed) & 3;
-        paths.seed[s] = seed;
-        paths.seed_init[s] = seed;
-        paths.lf_ar_q14[s] = state.s_lf_ar_shp_q14;
-        paths.diff_q14[s] = state.s_diff_shp_q14;
-        paths.shape_q14[0][s] = state.s_ltp_shp_q14[ltp_mem - 1];
-    }
-    for i in 0..MAX_LPC_ORDER {
-        paths.s_lpc_q14[i] = [state.s_lpc_q14[i]; MAX_DEL_DEC_STATES];
-    }
-    for i in 0..MAX_SHAPE_LPC_ORDER {
-        paths.s_ar2_q14[i] = [state.s_ar2_q14[i]; MAX_DEL_DEC_STATES];
-    }
+    let mut paths = Paths::new(state, seed, ltp_mem);
+    let mut backlog = NO_BACKLOG;
 
     let mut delay = DECISION_DELAY;
     // Keep the decision delay below the pitch lag.
@@ -807,7 +909,7 @@ fn quantize_del_dec<const ORDER: usize>(
                     }
                 }
                 // With C's gain and scale.
-                paths.flush(state, pulses, ltp_mem, 2 * subfr, delay, winner, params.gains_q16[1], 14);
+                backlog.flush(state, pulses, ltp_mem, 2 * subfr, delay, winner, params.gains_q16[1], 14);
             }
             rewhiten(state, layout, &sub, params, k, &mut s_ltp_q15);
         }
@@ -820,26 +922,20 @@ fn quantize_del_dec<const ORDER: usize>(
                 let at = ltp_mem + sub.start;
                 scale_long_term(&mut s_ltp_q15, at - sub.lag - LTP_ORDER / 2, at - delay, gain_adj_q16);
             }
-            scale_rows(part_mut(&mut paths.s_lpc_q14, 0, MAX_LPC_ORDER), gain_adj_q16);
-            scale_rows(&mut paths.s_ar2_q14, gain_adj_q16);
-            scale_rows(&mut paths.pred_q15, gain_adj_q16);
-            scale_rows(&mut paths.shape_q14, gain_adj_q16);
-            for s in 0..MAX_DEL_DEC_STATES {
-                paths.lf_ar_q14[s] = smulww(gain_adj_q16, paths.lf_ar_q14[s]);
-                paths.diff_q14[s] = smulww(gain_adj_q16, paths.diff_q14[s]);
-            }
+            paths.scale(gain_adj_q16);
+            backlog.scale(gain_adj_q16);
             state.prev_gain_q16 = gain_q16;
         }
 
         let fresh = k == 0 || (k == 2 && rewhitens);
-        noise_shape_quantizer_del_dec::<ORDER>(
-            state, &mut paths, states, layout, &sub, delay, fresh, &x_sc_q10, &mut s_ltp_q15, pulses,
+        noise_shape_quantizer_del_dec(
+            state, &mut paths, &mut backlog, states, layout, &sub, delay, fresh, &x_sc_q10, &mut s_ltp_q15, pulses,
         );
     }
 
     // Commit the best path's pending samples.
     let winner = best_path(&paths.rd_q10, states);
-    paths.flush(state, pulses, ltp_mem, frame, delay, winner, params.gains_q16[nb_subfr - 1] >> 6, 8);
+    backlog.flush(state, pulses, ltp_mem, frame, delay, winner, params.gains_q16[nb_subfr - 1] >> 6, 8);
     for i in 0..MAX_LPC_ORDER {
         state.s_lpc_q14[i] = paths.s_lpc_q14[i][winner];
     }
@@ -854,10 +950,10 @@ fn quantize_del_dec<const ORDER: usize>(
 
 /// `silk_noise_shape_quantizer_del_dec`: quantizes one subframe, extending each path by its best and second best
 /// candidates and keeping the best of those. The samples pending from before a `fresh` subframe are committed already.
-#[inline(always)]
-fn noise_shape_quantizer_del_dec<const ORDER: usize>(
+fn noise_shape_quantizer_del_dec(
     state: &mut QuantizerState,
     paths: &mut Paths,
+    backlog: &mut Backlog,
     states: usize,
     layout: Layout,
     sub: &Subframe,
@@ -868,15 +964,13 @@ fn noise_shape_quantizer_del_dec<const ORDER: usize>(
     pulses: &mut [i8; MAX_FRAME_LENGTH],
 )
     requires {
-        (ORDER ≤ 16) × (sub.now.start + layout.subfr ≤ layout.frame) × (2 ≤ sub.now.lag)
+        (sub.now.start + layout.subfr ≤ layout.frame) × (2 ≤ sub.now.lag)
         × (sub.now.lag ≤ 18 * layout.khz) × (delay ≤ 40) × (states ≤ 4) × (fresh ≡ false → 40 ≤ sub.now.start)
     }
 {
-    let a_q12 = core::slice::copy_chunk_at::<i16, ORDER>(&sub.a_q12, 0);
     let lag = sub.lag;
     let order = sub.shaping_order;
     let warping_q16 = sub.warping_q16;
-    let half_order = (order as u32 >> 1).cast_signed();
     let first = layout.ltp_mem + sub.start;
 
     for i in 0..layout.subfr {
@@ -893,140 +987,120 @@ fn noise_shape_quantizer_del_dec<const ORDER: usize>(
         };
 
         // Every path at once from here, each in its own lane.
-        for s in 0..MAX_DEL_DEC_STATES {
-            paths.seed[s] = rand(paths.seed[s]);
+        let history = core::slice::copy_chunk_at::<Lanes, MAX_LPC_ORDER>(&paths.s_lpc_q14, i);
+        let mut lpc_pred_q10 = Filtered::new(layout.order);
+        // The coefficients past the order are zero. A constant count unrolls.
+        for j in 0..MAX_LPC_ORDER {
+            lpc_pred_q10 = lpc_pred_q10.add(history[MAX_LPC_ORDER - 1 - j], sub.a_q12[j] as i32);
         }
-        // Starting at half the order avoids a bias, as silk_SMLAWB rounds toward minus infinity.
-        let mut lpc_pred_q10 = [(ORDER as u32 >> 1).cast_signed(); MAX_DEL_DEC_STATES];
-        for j in 0..ORDER {
-            lpc_pred_q10 = smlawb_lanes(lpc_pred_q10, paths.s_lpc_q14[MAX_LPC_ORDER + i - 1 - j], a_q12[j] as i32);
-        }
+        let lpc_pred_q14 = lpc_pred_q10.sum() << 4;
 
         // Noise shape feedback through the warped filter: a lowpass, then allpass sections.
         let ar2 = &mut paths.s_ar2_q14;
         let mut tmp2 = smlawb_lanes(paths.diff_q14, ar2[0], warping_q16);
-        let mut tmp1 = allpass_lanes(ar2[0], ar2[1], tmp2, warping_q16);
+        let mut tmp1 = smlawb_lanes(ar2[0], ar2[1] - tmp2, warping_q16);
         ar2[0] = tmp2;
-        let mut n_ar_q11 = smlawb_lanes([half_order; MAX_DEL_DEC_STATES], tmp2, sub.ar_shp_q13[0] as i32);
+        let mut n_ar_q11 = smlawb_lanes(i32x4::splat((order as u32 >> 1).cast_signed()), tmp2, sub.ar_shp_q13[0] as i32);
         for pair in 1..order / 2 {
             let j = 2 * pair;
-            tmp2 = allpass_lanes(ar2[j - 1], ar2[j], tmp1, warping_q16);
+            tmp2 = smlawb_lanes(ar2[j - 1], ar2[j] - tmp1, warping_q16);
             ar2[j - 1] = tmp1;
             n_ar_q11 = smlawb_lanes(n_ar_q11, tmp1, sub.ar_shp_q13[j - 1] as i32);
-            tmp1 = allpass_lanes(ar2[j], ar2[j + 1], tmp2, warping_q16);
+            tmp1 = smlawb_lanes(ar2[j], ar2[j + 1] - tmp2, warping_q16);
             ar2[j] = tmp2;
             n_ar_q11 = smlawb_lanes(n_ar_q11, tmp2, sub.ar_shp_q13[j] as i32);
         }
         ar2[order - 1] = tmp1;
         n_ar_q11 = smlawb_lanes(n_ar_q11, tmp1, sub.ar_shp_q13[order - 1] as i32);
 
-        let shape_q14 = paths.shape_q14[paths.newest.at];
-        let mut best = NO_SAMPLES;
-        let mut second = NO_SAMPLES;
+        let mut n_ar_q14 = smlawb_lanes(n_ar_q11 << 1, paths.lf_ar_q14, sub.tilt_q14) << 2;
+        let n_lf_q12 = smlawb_lanes(i32x4::splat(0), paths.shape_q14, sub.lf_shp_q14);
+        let mut n_lf_q14 = smlawb_lanes(n_lf_q12, paths.lf_ar_q14, sub.lf_shp_q14 >> 16) << 2;
+
+        // The input minus the predictions plus the noise feedback.
+        paths.seed = i32x4::splat(907_633_515) + paths.seed * i32x4::splat(196_314_165);
+        let sign = paths.seed >> 31;
+        let feedback = n_ar_q14.saturating_add(n_lf_q14);
+        let predicted_q14 = (i32x4::splat(n_ltp_q14) + lpc_pred_q14).saturating_sub(feedback);
+        let predicted_q10 = ((predicted_q14 >> 3) + i32x4::splat(1)) >> 1;
+        let r_q10 = negate_lanes(i32x4::splat(x_q10) - predicted_q10, sign)
+            .simd_max(i32x4::splat(-(31 << 10)))
+            .simd_min(i32x4::splat(30 << 10));
+        let [(best_q10, best_rd_q10), (second_q10, second_rd_q10)] = levels_lanes(r_q10, sub.offset_q10, sub.lambda_q10);
+        let mut q_q10 = best_q10;
+        // Relative to the dequantized level, the error before noise shaping. Only its first term waits on the filter.
+        let mut unquantized_q14 = lpc_pred_q14 + i32x4::splat(ltp_pred_q14.wrapping_sub(x_q10 << 4));
+        let (best_rd_q10, second_rd_q10) = (best_rd_q10.to_array(), second_rd_q10.to_array());
+        let mut best_costs_q10 = paths.rd_q10;
+        let mut second_costs_q10 = paths.rd_q10;
         for s in 0..MAX_DEL_DEC_STATES {
-            let lpc_pred_q14 = lpc_pred_q10[s] << 4;
-            let n_ar_q14 = smlawb(n_ar_q11[s] << 1, paths.lf_ar_q14[s], sub.tilt_q14) << 2;
-            let n_lf_q12 = smulwb(shape_q14[s], sub.lf_shp_q14);
-            let n_lf_q14 = smlawt(n_lf_q12, paths.lf_ar_q14[s], sub.lf_shp_q14) << 2;
-
-            // The input minus the predictions plus the noise feedback.
-            let feedback = add_sat32(n_ar_q14, n_lf_q14);
-            let predicted = rshift_round(n_ltp_q14.wrapping_add(lpc_pred_q14).saturating_sub(feedback), 4);
-            let negate = paths.seed[s] < 0;
-            let r_q10 = x_q10.wrapping_sub(predicted);
-            let r_q10 = (if negate { r_q10.wrapping_neg() } else { r_q10 }).clamp(-(31 << 10), 30 << 10);
-
-            let levels = levels(r_q10, sub.offset_q10, sub.lambda_q10);
-            let (rd1_q10, rd2_q10) = (levels.rd1_q20 >> 10, levels.rd2_q20 >> 10);
-            let first_wins = rd1_q10 < rd2_q10;
-            let (best_q10, best_rd_q10, second_q10, second_rd_q10) = if first_wins {
-                (levels.q1_q10, rd1_q10, levels.q2_q10, rd2_q10)
-            } else {
-                (levels.q2_q10, rd2_q10, levels.q1_q10, rd1_q10)
-            };
-
-            let excitation = |q_q10: i32| -> i32 {
-                let exc_q14 = q_q10 << 4;
-                (if negate { exc_q14.wrapping_neg() } else { exc_q14 }).wrapping_add(ltp_pred_q14)
-            };
-            let exc_q14 = excitation(best_q10);
-            let xq_q14 = exc_q14.wrapping_add(lpc_pred_q14);
-            let diff_q14 = xq_q14.wrapping_sub(x_q10 << 4);
-            let lf_ar_q14 = diff_q14.wrapping_sub(n_ar_q14);
-            best.rd_q10[s] = paths.rd_q10[s].wrapping_add(best_rd_q10);
-            best.q_q10[s] = best_q10;
-            best.diff_q14[s] = diff_q14;
-            best.s_ltp_shp_q14[s] = lf_ar_q14.saturating_sub(n_lf_q14);
-            best.lf_ar_q14[s] = lf_ar_q14;
-            best.lpc_exc_q14[s] = exc_q14;
-            best.xq_q14[s] = xq_q14;
-
-            let exc_q14 = excitation(second_q10);
-            let xq_q14 = exc_q14.wrapping_add(lpc_pred_q14);
-            let diff_q14 = xq_q14.wrapping_sub(x_q10 << 4);
-            let lf_ar_q14 = diff_q14.wrapping_sub(n_ar_q14);
-            second.rd_q10[s] = paths.rd_q10[s].wrapping_add(second_rd_q10);
-            second.q_q10[s] = second_q10;
-            second.diff_q14[s] = diff_q14;
-            second.s_ltp_shp_q14[s] = lf_ar_q14.saturating_sub(n_lf_q14);
-            second.lf_ar_q14[s] = lf_ar_q14;
-            second.lpc_exc_q14[s] = exc_q14;
-            second.xq_q14[s] = xq_q14;
+            best_costs_q10[s] = best_costs_q10[s].wrapping_add(best_rd_q10[s]);
+            second_costs_q10[s] = second_costs_q10[s].wrapping_add(second_rd_q10[s]);
         }
 
-        paths.newest = paths.newest.next();
-        let newest = paths.newest.at;
-        let oldest = paths.newest.before(delay).at;
-        let winner = best_path(&best.rd_q10, states);
+        backlog.newest = backlog.newest.next();
+        let newest = backlog.newest.at;
+        let oldest = backlog.newest.before(delay).at;
+        let winner = best_path(&best_costs_q10, states);
 
         // Penalize paths whose decision at the committed sample differs from the winner's.
-        let rand_state = paths.rand_state[oldest];
-        for s in 0..states {
-            if rand_state[s] != rand_state[winner] {
-                best.rd_q10[s] = best.rd_q10[s].wrapping_add(PENALTY_Q10);
-                second.rd_q10[s] = second.rd_q10[s].wrapping_add(PENALTY_Q10);
-            }
+        let rand_state = backlog.paths[winner].rand_state[oldest];
+        for s in 0..MAX_DEL_DEC_STATES {
+            let penalty_q10 = if backlog.paths[s].rand_state[oldest] == rand_state { 0 } else { PENALTY_Q10 };
+            best_costs_q10[s] = best_costs_q10[s].wrapping_add(penalty_q10);
+            second_costs_q10[s] = second_costs_q10[s].wrapping_add(penalty_q10);
         }
 
         // Replace the worst path if the best second candidate beats it.
-        let mut worst = 0;
-        for s in 1..states {
-            if best.rd_q10[s] > best.rd_q10[worst % MAX_DEL_DEC_STATES] {
-                worst = s;
-            }
-        }
-        let worst = worst % MAX_DEL_DEC_STATES;
-        let other = best_path(&second.rd_q10, states);
-        if second.rd_q10[other] < best.rd_q10[worst] {
+        let worst = worst_path(&best_costs_q10, states);
+        let other = best_path(&second_costs_q10, states);
+        if second_costs_q10[other] < best_costs_q10[worst] {
             paths.copy_from(worst, other, i);
-            best.copy_from(worst, &second, other);
+            backlog.paths[worst] = backlog.paths[other];
+            best_costs_q10[worst] = second_costs_q10[other];
+            q_q10 = replace_lane(q_q10, worst, second_q10[other]);
+            unquantized_q14 = replace_lane(unquantized_q14, worst, unquantized_q14[other]);
+            n_ar_q14 = replace_lane(n_ar_q14, worst, n_ar_q14[other]);
+            n_lf_q14 = replace_lane(n_lf_q14, worst, n_lf_q14[other]);
         }
+        paths.rd_q10 = best_costs_q10;
 
         // Commit the winner's oldest pending sample.
         if !fresh || i >= delay {
             let committed = at - delay;
-            pulses[sub.start + i - delay] = low8(rshift_round(paths.q_q10[oldest][winner], 10));
-            let xq_q14 = paths.xq_q14[oldest][winner];
-            state.xq[committed] = sat16(rshift_round(smulww(xq_q14, paths.delayed_gain_q10[oldest]), 8));
-            state.s_ltp_shp_q14[committed] = paths.shape_q14[oldest][winner];
-            s_ltp_q15[committed] = paths.pred_q15[oldest][winner];
+            let sample = backlog.paths[winner].samples[oldest];
+            pulses[sub.start + i - delay] = low8(rshift_round(sample.q_q10, 10));
+            state.xq[committed] = sat16(rshift_round(smulww(sample.xq_q14, backlog.gain_q10[oldest]), 8));
+            state.s_ltp_shp_q14[committed] = sample.shape_q14;
+            s_ltp_q15[committed] = sample.pred_q15;
         }
 
-        paths.lf_ar_q14 = best.lf_ar_q14;
-        paths.diff_q14 = best.diff_q14;
-        paths.s_lpc_q14[MAX_LPC_ORDER + i] = best.xq_q14;
-        paths.xq_q14[newest] = best.xq_q14;
-        paths.q_q10[newest] = best.q_q10;
-        paths.shape_q14[newest] = best.s_ltp_shp_q14;
-        let mut pred_q15 = NO_LANES;
+        // What each path's choice reconstructs.
+        let level_q14 = negate_lanes(q_q10 << 4, paths.seed >> 31);
+        let diff_q14 = level_q14 + unquantized_q14;
+        let exc_q14 = level_q14 + i32x4::splat(ltp_pred_q14);
+        let xq_q14 = diff_q14 + i32x4::splat(x_q10 << 4);
+        let lf_ar_q14 = diff_q14 - n_ar_q14;
+        let shape_q14 = lf_ar_q14.saturating_sub(n_lf_q14);
+        paths.s_lpc_q14[MAX_LPC_ORDER + i] = xq_q14;
+        paths.diff_q14 = diff_q14;
+        paths.lf_ar_q14 = lf_ar_q14;
+        paths.shape_q14 = shape_q14;
+        // Make the dither depend on the quantized signal.
+        paths.seed = paths.seed + (((q_q10 >> 9) + i32x4::splat(1)) >> 1);
+
+        // Transpose to each path's sample.
+        let (q_pred_low, q_pred_high) = q_q10.interleave(exc_q14 << 1);
+        let (xq_shape_low, xq_shape_high) = xq_q14.interleave(shape_q14);
+        let (sample0, sample1) = q_pred_low.interleave(xq_shape_low);
+        let (sample2, sample3) = q_pred_high.interleave(xq_shape_high);
+        let samples = [sample0, sample1, sample2, sample3];
         for s in 0..MAX_DEL_DEC_STATES {
-            pred_q15[s] = best.lpc_exc_q14[s] << 1;
-            paths.seed[s] = paths.seed[s].wrapping_add(rshift_round(best.q_q10[s], 10));
+            let [q_q10, xq_q14, pred_q15, shape_q14] = samples[s].to_array();
+            backlog.paths[s].samples[newest] = Pending { q_q10, xq_q14, pred_q15, shape_q14 };
+            backlog.paths[s].rand_state[newest] = paths.seed[s];
         }
-        paths.pred_q15[newest] = pred_q15;
-        paths.rand_state[newest] = paths.seed;
-        paths.rd_q10 = best.rd_q10;
-        paths.delayed_gain_q10[newest] = sub.gain_q10;
+        backlog.gain_q10[newest] = sub.gain_q10;
     }
 
     for i in 0..MAX_LPC_ORDER {
