@@ -8,7 +8,9 @@
 release_always = false
 dependencies_update = true
 git_release_enable = false
-# Non-default features (`internals` and `fuzz`) carry no semver promise, matching `just semver`.
+# Non-default features such as `internals` and `fuzz` carry no semver promise. A crate whose opt-in
+# feature is public API, such as kodecs-webrtc's `session`, adds a set for it in its `[[package]]`
+# entry. `just semver` checks the same sets.
 semver_check_features = [["default"]]
 # Tags name the crate, so they stay distinct however many crates the workspace has.
 git_tag_name = "{{ package }}-v{{ version }}"
@@ -19,7 +21,8 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # by hand from the landed tree with a short-lived token, tags that commit
 # `<package>-v<version>` (release-plz tags only what it publishes, and `just semver` fails
 # every breaking change without the tag), adds its crates.io trusted publisher (repository
-# moq-dev/kodecs, workflow release.yml, environment publish), then deletes its entry.
+# moq-dev/kodecs, workflow release.yml, environment publish), then removes `release = false`
+# (deleting the `[[package]]` entry only if it holds no other settings).
 
 [[package]]
 name = "kodecs-videotoolbox"
@@ -28,3 +31,4 @@ release = false
 [[package]]
 name = "kodecs-webrtc"
 release = false
+semver_check_features = [["default"], ["session"]]

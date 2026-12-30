@@ -15,9 +15,7 @@ streams delivering a PPS before its SPS decode cleanly (adding
 
 Non-goals: implementing HEVC inverse transforms, intra prediction, inter MC, or
 loop filters (owned by sibling quests); changing `kodecs-h264`'s public API or
-99/99 H.264 conformance output; hiding `kodecs-h265::decode` or making
-`ParseError` `#[non_exhaustive]` (owned by
-[prerelease-api-and-semver-hardening](/quest/m1/prerelease-api-and-semver-hardening.md)).
+99/99 H.264 conformance output.
 
 ## Plan
 
@@ -139,4 +137,3 @@ Decided 2026-12-30 (maintainer, `/quest-plan` 24h audit):
 
 - [h265-software-decoder](/quest/m2/h265-software-decoder/README.md)
 - [decoder-core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - Wave 3 H.264 slice decoder; imports the shared `rattle/rbsp` CABAC engine once this lands
-- [prerelease-api-and-semver-hardening](/quest/m1/prerelease-api-and-semver-hardening.md) - hides `kodecs-h265::decode` and marks `ParseError` `#[non_exhaustive]`

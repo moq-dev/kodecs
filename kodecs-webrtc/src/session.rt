@@ -3,6 +3,7 @@
 use crate::ice::IceState;
 
 /// Why a session ended. This is final.
+#[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum SessionFailure {
     /// No path was found, or the peer stopped consenting to one.

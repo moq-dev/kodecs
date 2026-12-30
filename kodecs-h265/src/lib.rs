@@ -47,7 +47,9 @@ pub(crate) use api::{
 #[doc(hidden)]
 pub use api::{dpb_cases, stream_cases};
 
+// Syntax plumbing for the software decoder in progress, not yet a stable API.
 #[cfg(feature = "decode")]
+#[doc(hidden)]
 #[forbid(unsafe_code)]
 pub mod decode;
 pub mod dpb;

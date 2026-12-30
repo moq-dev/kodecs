@@ -1,4 +1,5 @@
 //! RTSP/1.0 response heads. The caller retains at most one unfinished message.
+#[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Error {
     Header,

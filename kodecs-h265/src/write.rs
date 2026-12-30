@@ -83,6 +83,7 @@ impl Tools {
 
 /// A header configuration outside the supported Main-profile syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WriteError {
 	/// A field cannot be represented by the constrained syntax.
 	Range,

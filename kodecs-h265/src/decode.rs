@@ -5,29 +5,7 @@
 //! neither yet. The Rattle core proves that no input makes it panic, overflow or recurse without end, and that no unit
 //! allocates.
 //!
-//! ```no_run
-//! # fn main() -> Result<(), kodecs_h265::ParseError> {
-//! use kodecs_h265::{Parser, Unit, decode};
-//!
-//! # let mut stream: &[u8] = &[];
-//! let mut parser = Parser::new(1 << 24);
-//! let mut ctu = decode::CodingTreeUnit::new()?;
-//! let mut picture = None;
-//! while let Some(unit) = parser.next(&mut stream)? {
-//!     let Unit::Slice { nalu, header, sps, pps } = unit else { continue };
-//!     if header.first_slice_segment_in_pic_flag {
-//!         picture = Some(decode::Picture::new(&sps, &pps)?);
-//!     }
-//!     let Some(picture) = &mut picture else { continue };
-//!     let data = decode::SliceData::new(&nalu, &header)?;
-//!     let mut segment = picture.segment(&data)?;
-//!     while segment.read(&mut ctu)? {
-//!         println!("{} coding units", ctu.coding_units().count());
-//!     }
-//! }
-//! # Ok(())
-//! # }
-//! ```
+//! This is internal plumbing for that decoder, with no semver promise until it ships.
 
 use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -162,6 +140,7 @@ impl Sps {
 	/// Whether the software decoder takes this SPS's pictures: progressive 8-bit 4:2:0 of the Main
 	/// profile, within the limits of their level. Everything else is [`ParseError::Unsupported`], or
 	/// [`ParseError::Level`] for what a level forbids.
+	#[doc(hidden)]
 	pub fn check_decoder_scope(&self) -> Result<(), ParseError> {
 		api::check_scope(self.clone())
 	}

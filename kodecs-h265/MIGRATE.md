@@ -2,8 +2,13 @@
 
 ## kodecs-h265 0.6 -> 0.7
 
+- `ParseError` and `WriteError` are now `#[non_exhaustive]`. Add a wildcard arm to
+  exhaustive matches.
 - `ParseError` has a new variant, `OutOfMemory`, which the `decode` feature
-  returns when an allocation fails. Add it to exhaustive matches.
+  returns when an allocation fails.
+- The new `decode` feature is internal plumbing for a software decoder in
+  progress. Its module and `Sps::check_decoder_scope` are hidden from the docs
+  and are not yet a stable public API.
 
 ## kodecs-h265 0.5 -> 0.6
 

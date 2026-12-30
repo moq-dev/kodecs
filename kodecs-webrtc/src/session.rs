@@ -20,6 +20,7 @@ use std::{
 
 /// An error from a [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionError {
 	/// Only this call failed. The session goes on.
 	Packet(Error),

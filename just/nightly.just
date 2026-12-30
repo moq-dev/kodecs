@@ -80,7 +80,8 @@ sanitize:
 	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid:: vicodec::
 
 # Check every crate release-plz publishes against its last release on crates.io, by its default
-# features (the others, such as kodecs-h264's `internals`, carry no semver promise). A breaking
+# features and any other set its `semver_check_features` in .release-plz.toml lists, such as
+# kodecs-webrtc's `session` (the rest, such as kodecs-h264's `internals`, carry no semver promise). A breaking
 # change fails it unless a breaking commit (`!` or a `BREAKING CHANGE` footer) since that release
 # announces one, when it only warns. The Nightly runs it.
 [doc("Check public APIs against the latest crates.io releases.")]
@@ -93,6 +94,15 @@ semver:
 	# release-plz has not published these yet, so they have no baseline.
 	unreleased=$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { gsub(/"/, "", $3); name = $3 }
 		/^release = false/ { print name }' .release-plz.toml)
+	# Each line is a package and the features of one set beyond the default.
+	sets=$(python -c '
+	import tomllib
+	with open(".release-plz.toml", "rb") as stream:
+		for package in tomllib.load(stream).get("package", []):
+			for features in package.get("semver_check_features", []):
+				if features != ["default"]:
+					print(package["name"], ",".join(features))
+	')
 	# Assigned apart from the loop, so a failure stops the recipe.
 	crates=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[]
 		| select(.publish != [])
@@ -125,9 +135,23 @@ semver:
 			strict+=(--package "$name")
 		fi
 	done <<< "$crates"
-	check() { cargo semver-checks check-release --default-features "$@"; }
+	# cargo-semver-checks exits 100 on a breaking change, and otherwise on an error. Check every
+	# set despite a breaking change in one, but stop at an error.
+	check() {
+		local status=0 result=0 name features
+		cargo semver-checks check-release --default-features "$@" || status=$?
+		[[ $status -eq 0 || $status -eq 100 ]] || return "$status"
+		while read -r name features; do
+			[[ -n $name && " $* " == *" $name "* ]] || continue
+			result=0
+			cargo semver-checks check-release --only-explicit-features --features "$features" \
+				--package "$name" < /dev/null || result=$?
+			[[ $result -eq 0 || $result -eq 100 ]] || return "$result"
+			[[ $result -eq 0 ]] || status=$result
+		done <<< "$sets"
+		return "$status"
+	}
 	if [[ ${#announced[@]} -gt 0 ]]; then
-		# cargo-semver-checks exits 100 on a breaking change, and otherwise on an error.
 		status=0
 		check "${announced[@]}" || status=$?
 		if [[ $status -eq 100 ]]; then

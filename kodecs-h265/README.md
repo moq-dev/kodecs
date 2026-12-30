@@ -22,12 +22,10 @@ code while preserving `UnwindSafe` and `RefUnwindSafe` for the handle container.
   even an identical one. `SliceHeader::header_bit_size` locates the slice data.
 - `Sps::three_d_extension` is an `Option<()>` marker for the skipped SPS 3D
   extension syntax.
-- The opt-in `decode` feature adds the [`decode`] module, the first part of a
-  software decoder: a proven CABAC engine that reads the slice data of
-  progressive 8-bit 4:2:0 Main pictures into coding tree units, with their
-  modes, motion, quantization parameters and coefficient levels. It handles
-  tiles, wavefronts and dependent slice segments. It doesn't reconstruct
-  samples yet.
+- The opt-in `decode` feature builds internal plumbing for a software decoder in
+  progress: a proven CABAC engine that reads the slice data of progressive 8-bit
+  4:2:0 Main pictures into coding tree units. It reconstructs no samples, and its
+  module is hidden from the docs because it is not yet a stable public API.
 - `PocTracker` derives each picture's order count and output flags, and changes
   only when you `commit` the update of a picture you kept. `au_boundary` says
   whether a NAL unit can open a picture and whether it is a slice. A new access

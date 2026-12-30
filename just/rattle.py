@@ -263,6 +263,40 @@ def update_records(root, crates, files):
             shutil.copytree(records, dest, dirs_exist_ok=True)
 
 
+# mir2rs drops these attributes: https://github.com/kixel-ai/snek/issues/783
+# kodecs-h264 was published without them, so restoring its own is a breaking change: https://github.com/moq-dev/kodecs/issues/908
+EXHAUSTIVE = {"kodecs_h264"}
+
+
+def restore_non_exhaustive(crate, generated):
+    """mir2rs drops `#[non_exhaustive]` from the public enums it translates, so put it back."""
+    if name(crate) in EXHAUSTIVE:
+        return
+    api = generated / "api.rs"
+    text = api.read_text(encoding="utf-8")
+    if "#[non_exhaustive]" in text:
+        sys.exit(f"{api}: mir2rs keeps #[non_exhaustive] now, so delete restore_non_exhaustive")
+    source = crate / "src"
+    for path in sorted(source.rglob("*.rt")):
+        code = path.read_text(encoding="utf-8")
+        attributes = code.count("#[non_exhaustive]")
+        enums = re.findall(r"^#\[non_exhaustive\]\n(?:#\[.*\]\n)*pub enum (\w+)", code, re.MULTILINE)
+        if len(enums) != attributes:
+            sys.exit(f"{path}: put #[non_exhaustive] first among the attributes of a public enum")
+        module = "::".join([name(crate), *path.relative_to(source).with_suffix("").parts])
+        for enum in enums:
+            # mir2rs names the source of each type in the last line of its docs.
+            text, count = re.subn(
+                rf"^(/// `{module}::{enum}`\..*\n)((?:#\[.*\]\n)*pub enum {enum} )",
+                r"\1#[non_exhaustive]\n\2",
+                text,
+                flags=re.MULTILINE,
+            )
+            if count != 1:
+                sys.exit(f"{api}: expected one enum from {module}::{enum}, found {count}")
+    api.write_text(text, encoding="utf-8", newline="\n")
+
+
 def materialize(root, crates, snek, cleanup):
     packages = {}
     for crate, manifest in crates.items():
@@ -288,6 +322,7 @@ def materialize(root, crates, snek, cleanup):
         snek("rs", "materialize", name(crate))
         if root != Path("."):
             shutil.copytree(staged / "src/generated", generated, dirs_exist_ok=True)
+        restore_non_exhaustive(crate, generated)
         files = packages.setdefault(package, [])
         files.extend(
             [
@@ -440,6 +475,7 @@ def run(action, args, cleanup):
         program, out, *options = args
         snek("fetch", program)
         snek("rs", "emit", program, "--out", Path(out).resolve(), *options)
+        restore_non_exhaustive(next(crate for crate in crates if name(crate) == program), Path(out))
         return
 
     if action == "check":

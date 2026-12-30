@@ -107,6 +107,8 @@ with the number of NAL units in a picture or audio headers in a packet. No
 reorder queue or clock history grows with session length. Discard the receiver
 on error. Subsequent calls to both `rtp` and `rtcp` return `Error::State`.
 
+[Migration notes](MIGRATE.md) cover each breaking release.
+
 ## Verification
 
 The native Rattle modules for wire framing, authentication, SDP, sessions,

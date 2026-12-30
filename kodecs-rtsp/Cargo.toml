@@ -15,6 +15,7 @@ include = [
     "/mir/**",
     "/snek.toml",
     "/README.md",
+    "/MIGRATE.md",
     "/LICENSE*",
 ]
 keywords = ["rtsp", "sdp", "streaming", "sans-io"]

@@ -6,6 +6,7 @@
 //! what is written to the same rules.
 use crate::address::{Address, parse_address, usable};
 
+#[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum SdpError {
     Limit, Syntax, Origin, Media, Bundle, Mux, Ice, Fingerprint, Setup, Candidate, Mid,

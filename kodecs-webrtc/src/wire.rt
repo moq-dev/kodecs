@@ -1,3 +1,4 @@
+#[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Error { Short, Rtp, Extension, Rtcp, Payload, Limit, Sequence, Exhausted, Allocation,
     Stun, Fingerprint, Integrity, Credentials, Candidate, Transaction, Session,
