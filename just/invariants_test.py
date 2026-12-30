@@ -1,7 +1,9 @@
-"""Break each invariant in a scratch checkout, and check that invariants.py names it."""
+"""Check the gate's invariants in scratch directories."""
 
+import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -102,6 +104,76 @@ class Invariants(unittest.TestCase):
             self.assertEqual(len(invariants.mask(code)), len(code))
         for code in ("'\"' unsafe '\"'", "&'a str; unsafe 'b", r'"\\" unsafe ""', 'r"\\" unsafe ""'):
             self.assertIn("unsafe", invariants.mask(code), code)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Miri gate runs on Linux")
+class MiriSysroot(unittest.TestCase):
+    def test_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            env = dict(os.environ, HOME=tmp, XDG_CACHE_HOME=f"{tmp}/cache", PATH=f"{tmp}:{os.environ['PATH']}")
+            rustc = root / "rustc"
+            rustc.write_text("""#!/usr/bin/env bash
+case "$*" in
+    -vV) echo "host: x86_64-unknown-linux-gnu" ;;
+    "--print sysroot") echo "$TOOLCHAIN" ;;
+    *) exit 1 ;;
+esac
+""")
+            cargo = root / "cargo"
+            cargo.write_text("""#!/usr/bin/env bash
+set -eu
+[[ $XDG_CACHE_HOME == "$HOME/cache" ]]
+case "$*" in
+    "miri --version") echo miri ;;
+    "miri setup --print-sysroot --target x86_64-unknown-linux-gnu")
+        dir=$MIRI_SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu
+        [[ ! -e $dir/partial ]]
+        mkdir -p "$dir"
+        if [[ $MODE != incomplete ]]; then touch "$dir/.rustc-build-sysroot-hash"; fi
+        if [[ $MODE == wrong ]]; then echo elsewhere; else echo "$MIRI_SYSROOT"; fi ;;
+    "miri test "*) echo "$MIRI_SYSROOT" >> "$HOME/tested" ;;
+    *) exit 1 ;;
+esac
+""")
+            flock = root / "flock"
+            flock.write_text("""#!/usr/bin/env bash
+set -eu
+[[ $1 == --close ]]
+shift 2
+exec "$@"
+""")
+            rustc.chmod(0o755)
+            cargo.chmod(0o755)
+            flock.chmod(0o755)
+
+            def run(toolchain, mode="ok"):
+                result = subprocess.run(
+                    ["just", "miri", "kodecs-alsa"],
+                    env=dict(env, TOOLCHAIN=toolchain, MODE=mode),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, mode == "ok", result.stderr)
+
+            run("first")
+            tested = root / "tested"
+            first = pathlib.Path(tested.read_text().strip())
+            self.assertEqual(first.parent, root / "cache/kodecs/miri")
+            targets = first / "lib/rustlib"
+            host = targets / "x86_64-unknown-linux-gnu"
+            (host / ".rustc-build-sysroot-hash").unlink()
+            (host / "partial").touch()
+            sibling = targets / "armv7-unknown-linux-gnueabihf"
+            sibling.mkdir()
+            (sibling / "keep").touch()
+            run("first", "incomplete")
+            run("first", "wrong")
+            run("first")
+            run("second")
+            self.assertTrue((sibling / "keep").exists())
+            one, repeated, other = tested.read_text().splitlines()
+            self.assertEqual(one, repeated)
+            self.assertNotEqual(one, other)
 
 
 if __name__ == "__main__":

@@ -704,10 +704,33 @@ miri-crates *crates:
 			*) echo "just miri: $crate is not an FFI crate it runs" >&2; exit 2 ;;
 		esac
 	done
-	# The five gate tasks share Miri's per-user sysroot. Only setup needs the lock.
-	cache=${XDG_CACHE_HOME:-$HOME/.cache}/kodecs
+	# Nix nightlies otherwise overwrite each other's miri/non-rustup while tests run.
+	# Leave XDG_CACHE_HOME alone so snek and the test fixtures keep their caches.
+	compiler=$(rustc -vV)
+	miri_version=$(cargo miri --version)
+	sysroot=$(rustc --print sysroot)
+	key=$(printf '%s\n' "$compiler" "$miri_version" "$sysroot" | sha256sum | cut -d ' ' -f1)
+	cache=${XDG_CACHE_HOME:-$HOME/.cache}/kodecs/miri
 	mkdir -p "$cache"
-	flock --close "$cache/miri-setup.lock" cargo miri setup
+	export MIRI_SYSROOT="$cache/$key"
+	# Serialize only setup for this target. A sibling target may already be in use.
+	setup_miri() {
+		local target=$1
+		[[ $target =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "just miri: invalid target '$target'" >&2; exit 1; }
+		flock --close "$MIRI_SYSROOT.$target.lock" bash -euo pipefail -c '
+			dir="$MIRI_SYSROOT/lib/rustlib/$1"
+			marker="$dir/.rustc-build-sysroot-hash"
+			if [[ -d $dir && ! -f $marker ]]; then
+				rm -rf -- "$dir"
+			fi
+			actual=$(cargo miri setup --print-sysroot --target "$1")
+			if [[ $actual != "$MIRI_SYSROOT" || ! -f $marker ]]; then
+				echo "just miri: setup for $1 reported $actual, expected $MIRI_SYSROOT with $marker" >&2
+				exit 1
+			fi
+		' setup_miri "$target"
+	}
+	setup_miri "$(sed -n 's/^host: //p' <<< "$compiler")"
 	# These crates' tests decode with Rattle crates, whose NEON shifts Miri can't interpret on Arm:
 	# there it takes the translation's scalar loops, as the unsafe code under test is the FFI.
 	if [[ $(uname -m) == aarch64 ]]; then
