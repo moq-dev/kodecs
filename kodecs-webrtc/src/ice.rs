@@ -5,10 +5,10 @@ use crate::{
 	stun::{Address, Binding, Class, StunMessage, hmac_sha1, write_stun},
 };
 pub use api::{IceMode, IceSession, IceState};
-use std::{collections::HashMap, fmt, net::SocketAddr, num::NonZeroU32, time::Duration};
+use std::{collections::HashMap, fmt, net::SocketAddr, num::NonZeroU32, panic::RefUnwindSafe, time::Duration};
 
 /// The most bytes a reply takes: a Binding Success to an IPv6 address.
-const REPLY: usize = 76;
+pub(crate) const REPLY: usize = 76;
 
 /// One side's ICE username fragment and password.
 #[derive(Clone, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl IceConfig {
 /// A datagram to send: the first `len` bytes of the caller's buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct IceTransmit {
+pub struct Transmit {
 	pub local: SocketAddr,
 	pub remote: SocketAddr,
 	pub len: usize,
@@ -136,6 +136,9 @@ pub struct IceAgent {
 	counter: u64,
 	session: Option<IceSession>,
 }
+
+// The core is an opaque handle, which only `&mut self` changes, and it never panics.
+impl RefUnwindSafe for IceAgent {}
 
 impl fmt::Debug for IceAgent {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -283,7 +286,7 @@ impl IceAgent {
 
 	/// Write the next check that is due. Short `out` does not consume it. The
 	/// longest username, 512 bytes, needs 592.
-	pub fn poll(&mut self, now: Duration, out: &mut [u8]) -> Result<Option<IceTransmit>, Error> {
+	pub fn poll(&mut self, now: Duration, out: &mut [u8]) -> Result<Option<Transmit>, Error> {
 		let Some(probe) = self.core.next(millis(now)) else {
 			return Ok(None);
 		};
@@ -306,7 +309,7 @@ impl IceAgent {
 		)?;
 		self.counter += 1;
 		self.core.sent(probe, transaction, random.jitter);
-		Ok(Some(IceTransmit {
+		Ok(Some(Transmit {
 			local: probe.path.local.into(),
 			remote: probe.path.remote.into(),
 			len,
@@ -341,6 +344,9 @@ pub struct IceMux {
 	core: api::Mux,
 	owners: HashMap<Address, u32>,
 }
+
+// As for `IceAgent`.
+impl RefUnwindSafe for IceMux {}
 
 impl IceMux {
 	pub fn new(limit: NonZeroU32) -> Self {

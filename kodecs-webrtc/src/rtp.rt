@@ -26,7 +26,17 @@ fn one_byte(profile: u16) -> Result<bool, Error> {
     Ok(false)
 }
 
-pub fn parse_header(data: &[u8]) -> Result<Layout, Error> {
+/// The part of a packet that SRTP leaves clear. Padding is sealed, so only the flag shows.
+#[derive(Clone, Copy, Drop)]
+pub struct Prefix {
+    pub header: Header,
+    pub csrc_end: usize,
+    pub profile: u16,
+    pub start: usize,
+    pub padded: bool,
+}
+
+pub fn prefix(data: &[u8]) -> Result<Prefix, Error> {
     if data.len() > 65535 { return Err(Error::Limit); }
     let mut pos = 0;
     let flags = byte(data, &mut pos)?;
@@ -43,14 +53,19 @@ pub fn parse_header(data: &[u8]) -> Result<Layout, Error> {
         let n = short(data, &mut pos)?;
         skip(data, &mut pos, usize::from(n) * 4)?;
     }
+    Ok(Prefix { header, csrc_end, profile, start: pos, padded: flags & 32 != 0 })
+}
+
+pub fn parse_header(data: &[u8]) -> Result<Layout, Error> {
+    let Prefix { header, csrc_end, profile, start, padded } = prefix(data)?;
     let mut padding = 0;
-    if flags & 32 != 0 {
+    if padded {
         padding = *data.last().ok_or(Error::Short)?;
         if padding == 0 { return Err(Error::Rtp); }
     }
     let end = data.len().checked_sub(padding as usize).ok_or(Error::Rtp)?;
-    if end < pos { return Err(Error::Rtp); }
-    Ok(Layout { header, csrc_end, profile, start: pos, end, padding })
+    if end < start { return Err(Error::Rtp); }
+    Ok(Layout { header, csrc_end, profile, start, end, padding })
 }
 
 pub fn csrc(data: &[u8]) -> Result<u32, Error> {

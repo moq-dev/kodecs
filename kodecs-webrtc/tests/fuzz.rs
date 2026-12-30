@@ -2,7 +2,7 @@
 
 mod support;
 use std::path::Path;
-use support::{webrtc_codec, webrtc_rtcp, webrtc_rtp, webrtc_sdp, webrtc_stun};
+use support::{webrtc_codec, webrtc_demux, webrtc_rtcp, webrtc_rtp, webrtc_sdp, webrtc_srtp, webrtc_stun};
 
 #[test]
 fn seeds() {
@@ -23,6 +23,12 @@ fn seeds() {
 	assert!(!webrtc_stun(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]));
 	assert!(webrtc_sdp(include_bytes!("data/offers/firefox-162-whip.sdp")));
 	assert!(!webrtc_sdp(b"v=0"));
+	assert!(webrtc_demux(&[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2]));
+	assert!(!webrtc_demux(&[64]));
+	for config in [0, 1, 0xe0, 0xe1] {
+		assert!(webrtc_srtp(&[config, 128, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xf8]));
+		assert!(!webrtc_srtp(&[config, 128, 96]));
+	}
 	// A start without its end.
 	assert!(!webrtc_codec(&[0, 3, 124, 133, 129]));
 }
@@ -38,6 +44,8 @@ fn regressions() {
 		let target = match dir.file_name().to_str().unwrap() {
 			"webrtc_rtp" => webrtc_rtp,
 			"webrtc_rtcp" => webrtc_rtcp,
+			"webrtc_demux" => webrtc_demux,
+			"webrtc_srtp" => webrtc_srtp,
 			"webrtc_codec" => webrtc_codec,
 			"webrtc_stun" => webrtc_stun,
 			"webrtc_sdp" => webrtc_sdp,

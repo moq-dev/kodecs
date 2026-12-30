@@ -1,10 +1,48 @@
 # kodecs-webrtc
 
-`kodecs-webrtc` provides bounded, sans-I/O WebRTC media primitives. It parses
-and writes RTP and RTCP, packetizes common browser codecs, and fans out one
-immutable packetized payload history to independent viewers. It also reads and
-writes WHIP and WHEP descriptions and keeps an ICE path to each peer. Callers own
-sockets, clocks, randomness, SRTP keys and scheduling.
+`kodecs-webrtc` serves and receives browser media without doing any I/O. It reads and
+writes WHIP and WHEP descriptions, keeps an ICE path to each peer, agrees on keys over
+DTLS, and encrypts RTP and RTCP. It also packetizes common browser codecs, and fans out
+one immutable payload history to independent viewers. Callers own sockets, clocks,
+scheduling and the randomness for ICE.
+
+## Session
+
+With the `session` feature, a `Session` is one peer's whole connection:
+
+1. Exchange descriptions, with the `fingerprint` of a `DtlsIdentity` in yours. One
+   identity can serve every session.
+2. Create a `Session` from an `IceConfig`, the identity, the agreed `setup` and the peer's
+   fingerprint. Draw fresh bytes from the system's random numbers for the ICE credentials
+   and for the `secret` of each agent. A peer that can predict the secret can prove an
+   address it does not have, and aim your media at someone else.
+3. Pass each datagram to `handle_input`, which returns the media in it. Then call
+   `poll_transmit` until it returns `None`, and again when `deadline` passes.
+4. Once `state` is `Connected`, call `send` with the shared history and this viewer's
+   cursor, `send_rtp` for other packets, and `send_rtcp` for reports.
+
+A session never falls back: a certificate that is not the signaled one, a peer that agrees
+on no SRTP profile, or a path that loses consent ends it with a `SessionFailure`. A bad
+datagram is only `Dropped`, except that DTLS errors end the session. DTLS is read only
+from an address that ICE has proven.
+
+The feature is off by default. It adds an elliptic curve and X.509 stack, and it reads the
+system's random numbers, which `wasm32-unknown-unknown` has none of.
+
+## SRTP
+
+`SrtpSender` and `SrtpReceiver` work without the feature, for keys from elsewhere. They
+implement the two profiles that browsers agree on, `AEAD_AES_128_GCM` (RFC 7714) and
+`AES128_CM_SHA1_80` (RFC 3711).
+
+- A sequence number seals one packet only, as a second one would repeat its nonce. Send a
+  lost packet again with `retransmit`, which uses RTX. An RTX stream needs its own SSRC.
+- Start each stream at a `first_sequence` below 32768. If the first packets are lost, a
+  receiver cannot tell that a higher number has wrapped since.
+- A receiver refuses replays, and limits how many sources a peer can add.
+- Each viewer has its own key, so a packet is copied and encrypted once per viewer. On one
+  Neoverse core that takes about 0.55 µs for 1160 bytes with GCM and 1 µs with AES-CM, and
+  as long per viewer for 1,000 viewers as for one. `benches/fanout.rs` measures it.
 
 ## Signaling
 
@@ -21,15 +59,23 @@ sockets, clocks, randomness, SRTP keys and scheduling.
 A lite agent also checks the source of each authenticated request, at most twice, before
 it sends media there. A signature does not prove an address, so without this a peer could
 aim a stream at someone else. Peers have to answer these checks, as RFC 8445 requires of
-any full agent. TURN, trickled candidates, ICE restarts and link-local addresses are out
-of scope.
+any full agent. FFmpeg 9.0 does not when it publishes with `-whip_flags dtls_active`, so
+use its default mode.
+
+TURN, trickled candidates, ICE restarts, link-local addresses, data channels and SRTP key
+renewal are out of scope.
 
 ## Trust
 
-The wire formats, ring arithmetic, ICE state machine, mux policy and SDP grammar are
-native Rattle with checked MIR records, proven to end and never panic. STUN, RTP and
-RTCP never allocate, and SDP reports a failed allocation.
+The wire formats, ring arithmetic, ICE state machine, mux policy, SDP grammar, packet
+demultiplexing, SRTP layout, packet index, nonce and replay window, and the order in which
+a session may connect are native Rattle with checked MIR records, proven to end and never
+panic. STUN, RTP, RTCP and SRTP never allocate, and SDP reports a failed allocation.
 
 The Rust shell has no `unsafe` code. It supplies owned buffers, codec-specific
-packetization, the `bytes::Bytes` reference-counted payload storage, HMAC-SHA1 from the
-pure-Rust `hmac` and `sha1` crates, and the mux's address index.
+packetization, the `bytes::Bytes` reference-counted payload storage, and the mux's address index.
+
+The cryptography is not proven here. AES, GCM and HMAC-SHA1 come from the pure-Rust
+RustCrypto crates, certificates from `p256` and `x509-cert`, and the DTLS 1.2 and 1.3
+handshake from `dimpl` with its RustCrypto backend. No C or assembly library is linked.
+The tests check SRTP against the vectors of RFC 3711 and RFC 7714.

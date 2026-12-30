@@ -14,5 +14,8 @@ pub mod stun;
 pub mod ice;
 pub mod mux;
 pub mod sdp;
+pub mod demux;
+pub mod srtp;
+pub mod session;
 
 fn main() -> u8 { 0 }

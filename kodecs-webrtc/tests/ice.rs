@@ -67,7 +67,7 @@ fn answer(peer: u8, check: &[u8], error: Option<u16>) -> Vec<u8> {
 	sign(binding, &[], credentials(peer).password())
 }
 
-fn poll(agent: &mut IceAgent, now: Duration) -> Option<(IceTransmit, Vec<u8>)> {
+fn poll(agent: &mut IceAgent, now: Duration) -> Option<(Transmit, Vec<u8>)> {
 	let mut out = [0; 700];
 	let sent = agent.poll(now, &mut out).unwrap()?;
 	Some((sent, out[..sent.len].to_vec()))

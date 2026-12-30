@@ -1,7 +1,8 @@
 //! Fuzz target bodies, shared with the regression replay. Each returns whether the
 //! input parsed.
 use kodecs_webrtc::{
-	Codec, Payload, RtpPacket, StunMessage, depacketize, parse_answer, parse_offer, parse_rtcp, write_offer, write_stun,
+	Codec, Payload, Protocol, RtpPacket, SrtpKey, SrtpProfile, SrtpReceiver, SrtpSender, StunMessage, demux,
+	depacketize, parse_answer, parse_offer, parse_rtcp, write_offer, write_stun,
 };
 use std::num::NonZeroUsize;
 
@@ -88,4 +89,68 @@ pub fn webrtc_sdp(data: &[u8]) -> bool {
 		assert_eq!(parse_offer(&text), Ok(offer));
 	}
 	true
+}
+
+/// Parse a datagram as the protocol it routes to. No two protocols claim one.
+pub fn webrtc_demux(data: &[u8]) -> bool {
+	let protocol = demux(data);
+	assert!(!webrtc_rtp(data) || matches!(protocol, Some(Protocol::Rtp | Protocol::Rtcp)));
+	assert!(!webrtc_rtcp(data) || protocol == Some(Protocol::Rtcp));
+	assert!(!stun_round_trip(data) || protocol == Some(Protocol::Stun));
+	protocol.is_some()
+}
+
+/// A byte that picks the profile and an MKI length, then a packet. It is opened as it is, which has
+/// to fail, and then sealed and opened, which has to give it back once.
+pub fn webrtc_srtp(data: &[u8]) -> bool {
+	let Some((&config, clear)) = data.split_first() else {
+		return false;
+	};
+	let (profile, salt) = if config & 1 == 0 {
+		(SrtpProfile::AeadAes128Gcm, 12)
+	} else {
+		(SrtpProfile::Aes128CmSha1_80, 14)
+	};
+	let identifier = &[9; 7][..usize::from(config >> 5)];
+	let key = || {
+		let key = SrtpKey::new(profile, [1; 16], &[2; 14][..salt]).unwrap();
+		key.with_identifier(identifier).unwrap()
+	};
+	let mut sender = SrtpSender::new(key());
+	let mut receiver = SrtpReceiver::new(key(), NonZeroUsize::new(2).unwrap());
+	let mut sealed_any = false;
+	for rtcp in [false, true] {
+		let (protect, open): (fn(&mut SrtpSender, &mut [u8], usize) -> _, _) = if rtcp {
+			(SrtpSender::protect_rtcp, open_rtcp as Open)
+		} else {
+			(SrtpSender::protect_rtp, open_rtp as Open)
+		};
+		assert!(!open(&mut receiver, clear));
+		let mut sealed = clear.to_vec();
+		sealed.resize(clear.len() + 27, 0);
+		let Ok(len) = protect(&mut sender, &mut sealed, clear.len()) else {
+			continue;
+		};
+		sealed.truncate(len);
+		let mut opened = sealed.clone();
+		let result = if rtcp {
+			receiver.unprotect_rtcp(&mut opened)
+		} else {
+			receiver.unprotect_rtp(&mut opened)
+		};
+		assert_eq!(result, Ok(clear));
+		assert!(!open(&mut receiver, &sealed));
+		sealed_any = true;
+	}
+	sealed_any
+}
+
+type Open = fn(&mut SrtpReceiver, &[u8]) -> bool;
+
+fn open_rtp(receiver: &mut SrtpReceiver, data: &[u8]) -> bool {
+	receiver.unprotect_rtp(&mut data.to_vec()).is_ok()
+}
+
+fn open_rtcp(receiver: &mut SrtpReceiver, data: &[u8]) -> bool {
+	receiver.unprotect_rtcp(&mut data.to_vec()).is_ok()
 }

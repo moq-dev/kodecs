@@ -46,4 +46,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "webrtc_srtp"
+path = "fuzz_targets/webrtc_srtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_demux"
+path = "fuzz_targets/webrtc_demux.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

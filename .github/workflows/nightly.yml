@@ -131,7 +131,7 @@ jobs:
         run: exec nix develop .#release --command just semver
 
   interop:
-    name: RTMP and SRT interop
+    name: RTMP, SRT and WebRTC interop
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 30

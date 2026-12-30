@@ -1,0 +1,20 @@
+//! Which protocol a datagram on the one shared port speaks (RFC 7983, RFC 5761).
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Protocol { Stun, Dtls, Rtp, Rtcp }
+
+/// Only routes. Each protocol still parses and authenticates what it is given. None is a
+/// range that nothing here speaks, such as TURN channels.
+pub fn demux(data: &[u8]) -> Option<Protocol> {
+    let &first = data.first()?;
+    match first {
+        0..=3 => Some(Protocol::Stun),
+        20..=63 => Some(Protocol::Dtls),
+        128..=191 => {
+            // RFC 5761 section 4 keeps payload types 64 to 95 out of RTP for this.
+            let &second = data.get(1)?;
+            if second >= 192 && second <= 223 { Some(Protocol::Rtcp) } else { Some(Protocol::Rtp) }
+        }
+        _ => None,
+    }
+}

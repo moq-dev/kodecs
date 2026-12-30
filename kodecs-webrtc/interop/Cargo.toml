@@ -1,0 +1,21 @@
+# str0m plays from kodecs-webrtc. This is its own workspace since str0m brings in aws-lc, whose C
+# must stay out of kodecs-webrtc's tree and the gate's builds. `just interop` runs it.
+[package]
+name = "kodecs-webrtc-interop"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[dev-dependencies]
+kodecs-webrtc = { path = "..", features = ["session"] }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[workspace]

@@ -15,12 +15,15 @@ v4l2:
 pipewire-1_0:
 	nix develop .#pipewire-1_0 --command cargo test -p kodecs-pipewire --lib --locked
 
-# Run the ignored live interop tests of kodecs-rtmp and kodecs-srt against FFmpeg and libsrt's
-# srt-live-transmit over loopback, in the `.#interop` shell that has both. One thread: each test
-# runs its peers one at a time on host time.
-[doc("Run RTMP and SRT loopback tests with FFmpeg and libsrt.")]
+# Run the ignored live interop tests of kodecs-rtmp, kodecs-srt and kodecs-webrtc against FFmpeg and
+# libsrt's srt-live-transmit over loopback, in the `.#interop` shell that has both. One thread: each
+# test runs its peers one at a time on host time. Then play from kodecs-webrtc with str0m, whose
+# own workspace keeps its C dependency out of this one.
+[doc("Run RTMP, SRT and WebRTC interop tests with FFmpeg, libsrt and str0m.")]
 interop:
-	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt --features kodecs-srt/fuzz --test interop --locked -- --ignored --test-threads=1
+	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt -p kodecs-webrtc --features kodecs-srt/fuzz,kodecs-webrtc/session --test interop --locked -- --ignored --test-threads=1
+	# Not `--locked`, as a version bump of kodecs-webrtc changes this lockfile and no gate builds it.
+	nix develop .#interop --command cargo test --manifest-path kodecs-webrtc/interop/Cargo.toml --target-dir target/webrtc-interop
 
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
 # decode of every ITU H.264 stream in scope.

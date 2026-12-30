@@ -21,6 +21,10 @@ impl std::fmt::Display for Error {
 			Self::Candidate => "unusable or unknown transport address",
 			Self::Transaction => "answer to no outstanding check",
 			Self::Session => "ICE session ended or unknown",
+			Self::Protocol => "datagram of an unknown protocol",
+			Self::Authentication => "SRTP authentication failed",
+			Self::Replay => "SRTP packet replayed or too old",
+			Self::NotReady => "no path or keys yet, or output left to poll",
 		})
 	}
 }

@@ -101,7 +101,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Rattle MIR proofs, model tests, fuzz replay, FFmpeg interop | MIT |
 | [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rust, WebAssembly | Rattle MIR proofs, redacted errors, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle MIR proofs, model tests, fuzz replay, libsrt interop | Apache-2.0 |
-| [kodecs-webrtc](kodecs-webrtc) | Sans-IO RTP/RTCP, ICE, WHIP/WHEP SDP, browser codec packetizers and shared zero-copy fanout ring | Rust, WebAssembly | Rattle MIR proofs, property tests, model checks and fuzz targets | MIT or Apache-2.0 |
+| [kodecs-webrtc](kodecs-webrtc) | Sans-IO WHIP/WHEP sessions: ICE, DTLS-SRTP, RTP/RTCP, SDP, browser codec packetizers and a shared fanout ring | Rust, WebAssembly (all but DTLS) | Rattle MIR proofs, RFC vectors, model checks, fuzz targets, FFmpeg and str0m interop | MIT or Apache-2.0 |
 
 ### Platform devices
 
@@ -179,7 +179,7 @@ nix develop --command just nvidia          # kodecs-nvenc NVENC/NVDEC tests on N
 nix develop --command just vaapi           # kodecs-vaapi tests on each Intel and AMD GPU
 nix develop --command just v4l2            # kodecs-v4l tests against vivid and vicodec
 nix develop --command just pipewire-1_0    # kodecs-pipewire tests against libpipewire 1.0
-nix develop --command just interop         # kodecs-rtmp and kodecs-srt against FFmpeg and libsrt over loopback
+nix develop --command just interop         # RTMP, SRT and WebRTC against FFmpeg, libsrt and str0m
 ```
 
 `just v4l2` and `just sanitize` need Linux with the `vivid` and `vicodec` modules loaded as [`.github/load-vivid.sh`](.github/load-vivid.sh) does, and read-write access to their `/dev/video*` nodes; without them the V4L2 tests fail.

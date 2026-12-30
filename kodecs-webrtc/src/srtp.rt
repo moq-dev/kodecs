@@ -1,0 +1,203 @@
+//! SRTP and SRTCP (RFC 3711, RFC 7714) around the ciphers: where the parts of a packet are, which
+//! index it has, the nonce that gives, and whether it was seen before. The shell runs the
+//! ciphers and compares the tags.
+//!
+//! An index names one packet of one source for the life of a key, so it never repeats when
+//! sending. Sealing two packets under one nonce would reveal both, and for GCM the key too.
+use crate::rtp::prefix;
+use crate::wire::{Error, short, word};
+
+/// How packets are sealed (RFC 5764 section 4.1.2, RFC 7714 section 14.2).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SrtpProfile { AeadAes128Gcm, Aes128CmSha1_80 }
+
+fn tag_len(profile: SrtpProfile) -> usize {
+    match profile { SrtpProfile::AeadAes128Gcm => 16, SrtpProfile::Aes128CmSha1_80 => 10 }
+}
+
+/// AES-CM counter blocks whose key stream is the session key, authentication key and salt.
+#[derive(Clone, Copy, Drop)]
+pub struct Schedule { pub cipher: [u8; 16], pub auth: [u8; 16], pub salt: [u8; 16] }
+
+/// RFC 3711 section 4.3, with no key derivation rate. A 12-byte GCM salt is padded with zeros on
+/// the right (RFC 7714 section 11).
+pub fn schedule(salt: [u8; 14], rtcp: bool) -> Schedule {
+    let base = if rtcp { 3 } else { 0 };
+    Schedule { cipher: label(salt, base), auth: label(salt, base + 1), salt: label(salt, base + 2) }
+}
+
+fn label(salt: [u8; 14], label: u8) -> [u8; 16] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n] = salt;
+    [a, b, c, d, e, f, g, h ^ label, i, j, k, l, m, n, 0, 0]
+}
+
+/// The first AES-CM counter block of a packet (RFC 3711 section 4.1.1).
+pub fn counter(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n] = salt;
+    let [s0, s1, s2, s3] = ssrc.to_be_bytes();
+    let [_, _, i0, i1, i2, i3, i4, i5] = index.to_be_bytes();
+    [a, b, c, d, e ^ s0, f ^ s1, g ^ s2, h ^ s3, i ^ i0, j ^ i1, k ^ i2, l ^ i3, m ^ i4, n ^ i5, 0, 0]
+}
+
+/// The GCM nonce of a packet. A 31-bit SRTCP index lands where RFC 7714 section 9.1 puts it, as
+/// a 48-bit one does by section 8.1.
+pub fn nonce(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 12] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _] = salt;
+    let [s0, s1, s2, s3] = ssrc.to_be_bytes();
+    let [_, _, i0, i1, i2, i3, i4, i5] = index.to_be_bytes();
+    [a, b, c ^ s0, d ^ s1, e ^ s2, f ^ s3, g ^ i0, h ^ i1, i ^ i2, j ^ i3, k ^ i4, l ^ i5]
+}
+
+/// The rollover counter that authenticates an RTP packet but is not sent.
+pub fn rollover(index: u64) -> [u8; 4] {
+    let [_, _, a, b, c, d, _, _] = index.to_be_bytes();
+    [a, b, c, d]
+}
+
+/// Where the parts of a sealed packet are. The payload is `start..end`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Sealed {
+    pub ssrc: u32,
+    pub start: usize,
+    pub end: usize,
+    pub tag: usize,
+    pub tag_end: usize,
+    /// The master key identifier.
+    pub mki: usize,
+    pub mki_end: usize,
+    /// The E flag and index of SRTCP. For SRTP it is empty.
+    pub word: usize,
+    pub len: usize,
+}
+
+// GCM: payload, tag, SRTCP word, MKI. AES-CM: payload, SRTCP word, MKI, tag.
+fn sealed(profile: SrtpProfile, rtcp: bool, ssrc: u32, start: usize, end: usize, mki_len: usize) -> Result<Sealed, Error> {
+    let tag_len = tag_len(profile);
+    let mut word = end;
+    if profile == SrtpProfile::AeadAes128Gcm { word = end.checked_add(tag_len).ok_or(Error::Limit)?; }
+    let mki = word.checked_add(if rtcp { 4 } else { 0 }).ok_or(Error::Limit)?;
+    let mki_end = mki.checked_add(mki_len).ok_or(Error::Limit)?;
+    let tag = if profile == SrtpProfile::AeadAes128Gcm { end } else { mki_end };
+    let tag_end = tag.checked_add(tag_len).ok_or(Error::Limit)?;
+    let len = mki_end.max(tag_end);
+    if len > 65535 { return Err(Error::Limit); }
+    Ok(Sealed { ssrc, start, end, tag, tag_end, mki, mki_end, word, len })
+}
+
+fn overhead(profile: SrtpProfile, rtcp: bool, mki_len: usize) -> usize {
+    mki_len.saturating_add(tag_len(profile)).saturating_add(if rtcp { 4 } else { 0 })
+}
+
+// The RTCP header and first SSRC stay clear.
+fn control(data: &[u8]) -> Result<u32, Error> {
+    let &first = data.first().ok_or(Error::Short)?;
+    if first >> 6 != 2 { return Err(Error::Rtcp); }
+    let mut at = 4;
+    word(data, &mut at)
+}
+
+/// Lay out a clear packet to seal, with room in its buffer for the rest.
+pub fn seal_layout(clear: &[u8], room: usize, profile: SrtpProfile, rtcp: bool, mki_len: usize) -> Result<Sealed, Error> {
+    let (ssrc, start) = if rtcp { (control(clear)?, 8) } else {
+        let p = prefix(clear)?;
+        (p.header.ssrc, p.start)
+    };
+    let sealed = sealed(profile, rtcp, ssrc, start, clear.len(), mki_len)?;
+    if sealed.len > room { return Err(Error::Short); }
+    Ok(sealed)
+}
+
+/// Lay out a sealed packet to open.
+pub fn open_layout(data: &[u8], profile: SrtpProfile, rtcp: bool, mki_len: usize) -> Result<Sealed, Error> {
+    let end = data.len().checked_sub(overhead(profile, rtcp, mki_len)).ok_or(Error::Short)?;
+    let clear = data.get(..end).ok_or(Error::Short)?;
+    seal_layout(clear, data.len(), profile, rtcp, mki_len)
+}
+
+/// The sequence number of a packet that `seal_layout` or `open_layout` accepted.
+pub fn sequence(data: &[u8]) -> Result<u16, Error> {
+    let mut at = 2;
+    short(data, &mut at)
+}
+
+const LAST_RTP: u64 = 0xffff_ffff_ffff;
+const LAST_RTCP: u32 = 0x7fff_ffff;
+
+/// The index of the next packet to send. A source only counts up, by less than half a cycle.
+pub fn follow(last: Option<u64>, sequence: u16) -> Result<u64, Error> {
+    let Some(last) = last else { return Ok(sequence as u64) };
+    let step = sequence.wrapping_sub((last & 0xffff) as u16);
+    if step == 0 || step >= 32768 { return Err(Error::Sequence); }
+    let index = last.checked_add(step as u64).ok_or(Error::Exhausted)?;
+    if index > LAST_RTP { return Err(Error::Exhausted); }
+    Ok(index)
+}
+
+/// The E flag and an index to send, and the index after it.
+pub fn write_word(index: u32) -> Result<([u8; 4], u32), Error> {
+    if index > LAST_RTCP { return Err(Error::Exhausted); }
+    Ok(((index | 0x8000_0000).to_be_bytes(), index + 1))
+}
+
+/// The index of an SRTCP packet. One sent in the clear is refused, since DTLS-SRTP seals all.
+pub fn read_word(data: &[u8]) -> Result<u32, Error> {
+    let mut at = 0;
+    let word = word(data, &mut at)?;
+    if word <= LAST_RTCP { return Err(Error::Rtcp); }
+    Ok(word & LAST_RTCP)
+}
+
+/// Which of one source's indices arrived. It tells apart the latest 961 at least, and takes
+/// any older one for a replay (RFC 3711 section 3.3.2).
+#[derive(Clone, Copy, Drop)]
+pub struct Window {
+    /// After the highest index accepted. Zero when none was.
+    next: u64,
+    /// One bit for each index, in the 16 words up to the highest one's (RFC 6479).
+    seen: [u64; 16],
+}
+
+impl Window {
+    pub fn new() -> Window { Window { next: 0, seen: [0; 16] } }
+
+    /// Extend an RTP sequence number to the nearest index (RFC 3711 appendix A). The guess holds
+    /// if the tag then does.
+    pub fn estimate(&self, sequence: u16) -> Result<u64, Error> {
+        let sequence = sequence as u64;
+        let Some(last) = self.next.checked_sub(1) else { return Ok(sequence) };
+        let low = last & 0xffff;
+        let same = (last & !0xffff) | sequence;
+        let mut index = same;
+        if low < 32768 {
+            if sequence > low + 32768 { index = same.checked_sub(65536).ok_or(Error::Replay)?; }
+        } else if sequence < low - 32768 {
+            index = same.checked_add(65536).ok_or(Error::Exhausted)?;
+        }
+        if index > LAST_RTP { return Err(Error::Exhausted); }
+        Ok(index)
+    }
+
+    /// Refuse an index that arrived before, or is too old to tell.
+    pub fn check(&self, index: u64) -> Result<(), Error> {
+        if index >= self.next { return Ok(()); }
+        if (self.next - 1) / 64 - index / 64 >= 16 { return Err(Error::Replay); }
+        let &word = self.seen.get((index / 64 % 16) as usize).ok_or(Error::Replay)?;
+        if (word >> (index % 64)) & 1 != 0 { return Err(Error::Replay); }
+        Ok(())
+    }
+
+    /// Record an index whose packet passed authentication. Anything else would let a stranger
+    /// move the window past the real packets.
+    pub fn accept(&mut self, index: u64) {
+        let word = index / 64;
+        if index >= self.next {
+            // Words that the window moves onto still hold bits from 1024 indices ago.
+            let last = self.next.saturating_sub(1) / 64;
+            for step in 1..=(word.saturating_sub(last)).min(16) {
+                if let Some(slot) = self.seen.get_mut((last.saturating_add(step) % 16) as usize) { *slot = 0; }
+            }
+            self.next = index.saturating_add(1);
+        }
+        if let Some(slot) = self.seen.get_mut((word % 16) as usize) { *slot |= 1 << (index % 64); }
+    }
+}

@@ -1,0 +1,89 @@
+//! What one session may do. Media flows only over a path that the peer consents to, under keys
+//! from a finished handshake with the certificate that was signaled (RFC 8827 section 6.5).
+use crate::ice::IceState;
+
+/// Why a session ended. This is final.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SessionFailure {
+    /// No path was found, or the peer stopped consenting to one.
+    Ice,
+    /// The DTLS handshake failed or timed out.
+    Dtls,
+    /// The peer's certificate is not the one that was signaled.
+    Fingerprint,
+    /// The peer agreed on no SRTP profile.
+    Profile,
+    /// Either side closed the session.
+    Closed,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SessionState {
+    /// Finding a path to the peer.
+    Connecting,
+    /// Agreeing on keys over that path.
+    Securing,
+    /// Media can flow.
+    Connected,
+    Failed(SessionFailure),
+}
+
+/// What the DTLS engine reported.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DtlsStep {
+    /// The peer presented a certificate, and whether it was the signaled one.
+    Certificate(bool),
+    Keys,
+    Finished,
+    Failed,
+    Closed,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Gate {
+    ice: IceState,
+    certified: bool,
+    keyed: bool,
+    finished: bool,
+    failure: Option<SessionFailure>,
+}
+
+impl Gate {
+    pub fn new() -> Gate {
+        Gate { ice: IceState::Checking, certified: false, keyed: false, finished: false, failure: None }
+    }
+
+    fn fail(&mut self, failure: SessionFailure) {
+        if self.failure.is_none() { self.failure = Some(failure); }
+    }
+
+    pub fn ice(&mut self, state: IceState) {
+        self.ice = state;
+        if state == IceState::Failed { self.fail(SessionFailure::Ice); }
+    }
+
+    pub fn dtls(&mut self, step: DtlsStep) {
+        match step {
+            DtlsStep::Certificate(true) => self.certified = true,
+            DtlsStep::Certificate(false) => self.fail(SessionFailure::Fingerprint),
+            DtlsStep::Keys => self.keyed = true,
+            DtlsStep::Finished => self.finished = true,
+            DtlsStep::Failed => self.fail(SessionFailure::Dtls),
+            DtlsStep::Closed => self.fail(SessionFailure::Closed),
+        }
+    }
+
+    /// The engine reported everything it had. A handshake that finished without a certificate or
+    /// keys will never have them.
+    pub fn settle(&mut self) {
+        if !self.finished { return; }
+        if !self.certified { self.fail(SessionFailure::Fingerprint); }
+        if !self.keyed { self.fail(SessionFailure::Profile); }
+    }
+
+    pub fn state(&self) -> SessionState {
+        if let Some(failure) = self.failure { return SessionState::Failed(failure); }
+        if self.ice != IceState::Connected { return SessionState::Connecting; }
+        if self.certified && self.keyed && self.finished { SessionState::Connected } else { SessionState::Securing }
+    }
+}

@@ -17,8 +17,7 @@ m2 holds completing the native Rattle port of `kodecs-h264` and retiring Verus
 (`rattle-advanced-features/`), pruning dual Rattle layouts, compat crutches,
 and fat Rust shells (`shrink-rust-shells/`), adding Nightly
 mutation testing, owning the remaining platform hardware video backends
-(`platform-hw-backends/`), building clean-room native-Rattle `kodecs-webrtc`
-(`kodecs-webrtc/`), pushing the post-Rattle codec frontier
+(`platform-hw-backends/`), pushing the post-Rattle codec frontier
 (`h264-beat-x264-live/`, `h265-software-decoder/`, `opus-perf-parity/`),
 refreshing `BENCHMARKS.md`, and recurring upstream syncs.
 All pure-Rust crates run on native Rattle cores per `AGENTS.md`. Kodecs owns

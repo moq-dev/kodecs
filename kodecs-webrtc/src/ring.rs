@@ -132,16 +132,14 @@ impl ViewerCursor {
 		Ok(())
 	}
 
-	/// Stamp the next packet, with per-viewer header extensions as in `RtpPacket`
-	/// (profile 0 and no elements for none). Short scratch never consumes a packet. A
-	/// lagging cursor gets Sequence and must `resubscribe` at a suitable frame boundary.
-	pub fn send<'a, 'b>(
-		&mut self,
+	/// Write the next packet's header without consuming it. None at the live edge.
+	pub(crate) fn stage<'b>(
+		&self,
 		ring: &'b SharedRing,
 		profile: u16,
 		extensions: &[Extension<'_>],
-		scratch: &'a mut [u8],
-	) -> Result<Option<Transmission<'a, 'b>>, Error> {
+		out: &mut [u8],
+	) -> Result<Option<(usize, &'b bytes::Bytes)>, Error> {
 		self.check(ring)?;
 		if self.next == ring.next {
 			return Ok(None);
@@ -155,25 +153,25 @@ impl ViewerCursor {
 			self.time_offset,
 			packet.marker,
 		);
-		let n = stamp(scratch, header, profile, extensions)?;
-		self.next = api::advance(self.next)?;
-		Ok(Some(Transmission {
-			header: &scratch[..n],
-			payload: &packet.payload,
-			osn: None,
-		}))
+		let n = stamp(out, header, profile, extensions)?;
+		Ok(Some((n, &packet.payload)))
 	}
 
-	/// Retransmit only a previously sent packet still in history. The RTX
-	/// sequence advances independently and the OSN belongs to this viewer.
-	pub fn retransmit<'a, 'b>(
-		&mut self,
+	/// The staged packet left.
+	pub(crate) fn advance(&mut self) -> Result<(), Error> {
+		self.next = api::advance(self.next)?;
+		Ok(())
+	}
+
+	/// Write the header to retransmit `sequence` with, without consuming its RTX sequence number.
+	pub(crate) fn stage_retransmit<'b>(
+		&self,
 		ring: &'b SharedRing,
 		sequence: u16,
 		profile: u16,
 		extensions: &[Extension<'_>],
-		scratch: &'a mut [u8],
-	) -> Result<Option<Transmission<'a, 'b>>, Error> {
+		out: &mut [u8],
+	) -> Result<Option<(usize, &'b bytes::Bytes)>, Error> {
 		self.check(ring)?;
 		let Some(index) = api::lookup(
 			self.next,
@@ -192,13 +190,57 @@ impl ViewerCursor {
 			self.time_offset,
 			packet.marker,
 		);
-		let n = stamp(scratch, header, profile, extensions)?;
-		let osn = api::write_osn(sequence);
+		let n = stamp(out, header, profile, extensions)?;
+		Ok(Some((n, &packet.payload)))
+	}
+
+	/// The staged retransmission left.
+	pub(crate) fn advance_retransmit(&mut self) {
 		self.rtx.first_sequence = api::next_sequence(self.rtx.first_sequence);
+	}
+
+	/// Stamp the next packet, with per-viewer header extensions as in `RtpPacket`
+	/// (profile 0 and no elements for none). Short scratch never consumes a packet. A
+	/// lagging cursor gets Sequence and must `resubscribe` at a suitable frame boundary.
+	///
+	/// This is for a transport that needs no encryption. [`SrtpSender::send`](crate::SrtpSender::send)
+	/// seals as well.
+	pub fn send<'a, 'b>(
+		&mut self,
+		ring: &'b SharedRing,
+		profile: u16,
+		extensions: &[Extension<'_>],
+		scratch: &'a mut [u8],
+	) -> Result<Option<Transmission<'a, 'b>>, Error> {
+		let Some((n, payload)) = self.stage(ring, profile, extensions, scratch)? else {
+			return Ok(None);
+		};
+		self.advance()?;
 		Ok(Some(Transmission {
 			header: &scratch[..n],
-			payload: &packet.payload,
-			osn: Some(osn),
+			payload,
+			osn: None,
+		}))
+	}
+
+	/// Retransmit only a previously sent packet still in history. The RTX
+	/// sequence advances independently and the OSN belongs to this viewer.
+	pub fn retransmit<'a, 'b>(
+		&mut self,
+		ring: &'b SharedRing,
+		sequence: u16,
+		profile: u16,
+		extensions: &[Extension<'_>],
+		scratch: &'a mut [u8],
+	) -> Result<Option<Transmission<'a, 'b>>, Error> {
+		let Some((n, payload)) = self.stage_retransmit(ring, sequence, profile, extensions, scratch)? else {
+			return Ok(None);
+		};
+		self.advance_retransmit();
+		Ok(Some(Transmission {
+			header: &scratch[..n],
+			payload,
+			osn: Some(api::write_osn(sequence)),
 		}))
 	}
 }
