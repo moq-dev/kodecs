@@ -4,10 +4,12 @@
 use super::coder::Coder;
 use super::tables::{ALLOC_VECTORS, CACHE_BITS, CACHE_CAPS, CACHE_INDEX, LOG_N};
 use super::{BANDS, Bits, MAX_FINE_BITS, band_start, band_width, w, whole};
+use core::slice::copy_chunk_at;
 use std::num::Wrapping;
 
 const ALLOC_STEPS: usize = 6;
-const LOG_MAX_PSEUDO: usize = 6;
+/// More than the entries of any band's cache, the longest of which has 41.
+const MOST_ENTRIES: usize = 64;
 /// The fine energy offset from a band's fair share, in eighth bits per log2(N)/2.
 const FINE_OFFSET: Bits = Wrapping(21);
 const ALLOC_VECTOR_COUNT: usize = 11;
@@ -54,6 +56,17 @@ impl PulseCache {
     }
 }
 
+/// `CACHE_BITS`, with room to load `MOST_ENTRIES` from the start of any band's.
+static PADDED_BITS: [u8; 456] = padded();
+
+const fn padded() -> [u8; 456] {
+    let mut padded = [255; 456];
+    for i in 0..392 {
+        padded[i] = CACHE_BITS[i];
+    }
+    padded
+}
+
 /// The eighth bits that one codebook of the band takes at most.
 #[inline]
 pub fn most_bits(band: usize, depth: usize) -> Bits
@@ -75,17 +88,19 @@ pub fn bits2pulses(band: usize, depth: usize, bits: Bits) -> usize
     ensures { result < 256 }
 {
     let cache = PulseCache::new(band, depth);
-    let mut lo = 0;
-    let mut hi = cache.get(0);
     let bits = bits - w(1);
-    for _ in 0..LOG_MAX_PSEUDO {
-        let mid = ((lo & 255) + (hi & 255) + 1) >> 1;
-        if whole(cache.get(mid)) >= bits {
-            hi = mid;
-        } else {
-            lo = mid;
+    // The entries after the first never fall, so this finds what libopus's binary search does: the last below `bits`, if
+    // any, and the next.
+    let entries = copy_chunk_at::<u8, MOST_ENTRIES>(&PADDED_BITS, cache.at.min(392));
+    let most = entries[0] as usize;
+    let mut lo = 0;
+    for step in [32, 16, 8, 4, 2, 1] {
+        let next = (lo | step) & 63;
+        if next <= most && whole(entries[next] as usize) < bits {
+            lo = next;
         }
     }
+    let hi = ((lo & 63) + 1).min(most);
     let below = if lo == 0 { w(-1) } else { whole(cache.get(lo)) };
     (if bits - below <= whole(cache.get(hi)) - bits { lo } else { hi }) & 255
 }

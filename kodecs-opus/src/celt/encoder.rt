@@ -9,7 +9,6 @@ use super::bands::{
 };
 use super::coder::{Coder, Writer};
 use super::energy::{Coarse, amp2log2, quant_coarse, quant_finalise, quant_fine};
-use super::fft::Cpx;
 use super::math::ilog;
 use super::mdct::{Scratch, forward};
 use super::rate::{Choices, Frame, compute_allocation, init_caps};
@@ -990,7 +989,7 @@ fn preemphasis(
 fn compute_mdcts(short_blocks: bool, input: &Input, freq: &mut Spectra, shape: Shape) {
     let Shape { lm, coded, channels, upsample, .. } = shape;
     let frame = SHORT_MDCT_SIZE << lm;
-    let mut scratch: Scratch = [Cpx { r: ZERO, i: ZERO }; 480];
+    let mut scratch = Scratch::NONE;
     for ch in 0..channels {
         if short_blocks {
             let blocks = 1 << lm;

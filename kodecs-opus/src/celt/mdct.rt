@@ -2,13 +2,15 @@
 //! Copyright (c) 2007-2008 CSIRO, 2007-2008 Xiph.Org Foundation.
 
 use super::OVERLAP;
-use super::fft::{Cpx, bitrev, fft_impl};
+use super::fft::{Cpx, Points, Quad, first, first_input, rest};
 use super::tables::{MDCT_TWIDDLES, WINDOW};
-use crate::float::{Sample, f};
-use crate::silk::{part, part_mut};
+use crate::float::{Sample, f, lanes, samples};
+use crate::silk::part;
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::prelude::*;
 
 /// The FFT buffer of the longest MDCT. Each transform overwrites every element that it reads, so one serves every call.
-pub type Scratch = [Cpx; 480];
+pub type Scratch = Points;
 
 /// One size's plan: the points of its FFT, where its twiddles start, and its forward normalization.
 #[derive(Clone, Copy, Drop)]
@@ -35,6 +37,76 @@ fn plan(shift: usize) -> Plan
     }
 }
 
+#[inline(always)]
+fn load(from: &[Sample], at: usize) -> f32x4
+    requires { at + 4 ≤ length from.now }
+{
+    lanes(copy_chunk_at::<Sample, 4>(from, at))
+}
+
+#[inline(always)]
+fn store(to: &mut [Sample], at: usize, value: f32x4)
+    requires { at + 4 ≤ length to.old }
+    ensures { length to.new ≡ length to.old }
+{
+    *chunk_at_mut::<Sample, 4>(to, at) = samples(value);
+}
+
+/// The even and the odd ones of eight samples `stride` apart, from the one with this number on.
+#[inline(always)]
+fn load_pairs(from: &[Sample], first: usize, stride: usize) -> (f32x4, f32x4)
+    requires { (0 < stride) × (stride * (first + 7) < length from.now) }
+{
+    let [a, b, c, d, e, g, h, i] = if stride == 1 {
+        copy_chunk_at::<Sample, 8>(from, first)
+    } else {
+        let from = from.split_at(stride * first).1;
+        [
+            from[0],
+            from[stride],
+            from[2 * stride],
+            from[3 * stride],
+            from[4 * stride],
+            from[5 * stride],
+            from[6 * stride],
+            from[7 * stride],
+        ]
+    };
+    (lanes([a, c, e, h]), lanes([b, d, g, i]))
+}
+
+/// Writes them back.
+#[inline(always)]
+fn store_pairs(to: &mut [Sample], first: usize, stride: usize, even: f32x4, odd: f32x4)
+    requires { (0 < stride) × (stride * (first + 7) < length to.old) }
+    ensures { length to.new ≡ length to.old }
+{
+    let (low, high) = even.interleave(odd);
+    if stride == 1 {
+        store(to, first, low);
+        store(to, first + 4, high);
+    } else {
+        let to = to.split_at_mut(stride * first).1;
+        let ([a, b, c, d], [e, g, h, i]) = (samples(low), samples(high));
+        to[0] = a;
+        to[stride] = b;
+        to[2 * stride] = c;
+        to[3 * stride] = d;
+        to[4 * stride] = e;
+        to[5 * stride] = g;
+        to[6 * stride] = h;
+        to[7 * stride] = i;
+    }
+}
+
+/// The twiddles of the four points at `at`.
+#[inline(always)]
+fn turns(t0: &[f32], t1: &[f32], at: usize) -> (f32x4, f32x4)
+    requires { (at + 4 ≤ length t0.now) × (at + 4 ≤ length t1.now) }
+{
+    (f32x4::from_array(copy_chunk_at::<f32, 4>(t0, at)), f32x4::from_array(copy_chunk_at::<f32, 4>(t1, at)))
+}
+
 /// Inverse-transforms the `960 >> shift` coefficients `input[0], input[stride], ...` into `out`, mirroring the overlap
 /// for TDAC against the old `out[..60]`.
 ///
@@ -49,48 +121,59 @@ pub fn backward(input: &[Sample], stride: usize, out: &mut [Sample], shift: usiz
     let Plan { points: n4, twiddles, .. } = plan(shift);
     let n2 = 2 * n4;
     let (t0, t1) = part(&MDCT_TWIDDLES, twiddles, twiddles + n2).split_at(n4);
-    let order = bitrev(n4);
-    let scratch = scratch.split_at_mut(n4).0;
 
-    // Pre-rotate, storing in bit-reversed order with real and imaginary swapped, since this runs a forward FFT where an
-    // inverse one belongs. The bit reversal is a permutation, so this overwrites every element the FFT reads.
-    for i in 0..n4 {
-        let x1 = input[stride * (2 * i)];
-        let x2 = input[stride * (n2 - 1 - 2 * i)];
-        let (c, s) = (f(t0[i]), f(t1[i]));
-        let yr = x2 * c + x1 * s;
-        let yi = x1 * c - x2 * s;
-        scratch[order[i] as usize] = Cpx { r: yi, i: yr };
+    // Pre-rotate into the FFT's first stage.
+    let quarter = n4 / 4;
+    for quad in 0..(quarter + 3) / 4 {
+        let i = first_input(n4, quad);
+        let inputs = [
+            unfold(input, stride, t0, t1, i),
+            unfold(input, stride, t0, t1, i + quarter),
+            unfold(input, stride, t0, t1, i + 2 * quarter),
+            unfold(input, stride, t0, t1, i + 3 * quarter),
+        ];
+        first(scratch, n4, i, inputs);
     }
-    fft_impl(scratch);
+    rest(scratch, n4);
 
-    // Post-rotate from both ends at once, in place.
-    for i in 0..n4 / 2 {
-        let last = n4 - 1 - i;
-        let Cpx { r: im, i: re } = scratch[i];
-        let (c, s) = (f(t0[i]), f(t1[i]));
-        let yr = re * c + im * s;
-        let yi = re * s - im * c;
-        let Cpx { r: im, i: re } = scratch[last];
-        let (c, s) = (f(t0[last]), f(t1[last]));
-        scratch[last] = Cpx { r: re * c + im * s, i: yi };
-        scratch[i] = Cpx { r: yr, i: re * s - im * c };
-    }
-    let pairs = part_mut(out, OVERLAP / 2, OVERLAP / 2 + n2);
-    for i in 0..n4 {
-        pairs[2 * i] = scratch[i].r;
-        pairs[2 * i + 1] = scratch[i].i;
+    // Post-rotate. Each point gives one of the even samples, and one of the odd ones counting from the end.
+    for quad in 0..n4 / 4 {
+        let i = 4 * quad;
+        let Quad { r: im, i: re } = scratch.load(i);
+        let (c, s) = turns(t0, t1, i);
+        let even = re * c + im * s;
+        let mirror = n4 - 4 - i;
+        let Quad { r: im, i: re } = scratch.load(mirror);
+        let (c, s) = turns(t0, t1, mirror);
+        let odd = re * s - im * c;
+        store_pairs(out, OVERLAP / 2 + 2 * i, 1, even, odd.reverse());
     }
 
     // Mirror on both sides for TDAC.
-    for front in 0..OVERLAP / 2 {
-        let back = OVERLAP - 1 - front;
-        let (w1, w2) = (WINDOW[front], WINDOW[back]);
-        let x1 = out[back];
-        let x2 = out[front];
-        out[front] = x2 * w2 - x1 * w1;
-        out[back] = x2 * w1 + x1 * w2;
+    for quad in 0..OVERLAP / 8 {
+        let front = 4 * quad;
+        let back = OVERLAP - 4 - front;
+        let (w1, w2) = (load(&WINDOW, front), load(&WINDOW, back).reverse());
+        let x1 = load(out, back).reverse();
+        let x2 = load(out, front);
+        store(out, front, x2 * w2 - x1 * w1);
+        store(out, back, (x2 * w1 + x1 * w2).reverse());
     }
+}
+
+/// The FFT's inputs from `i` on, pre-rotated, for the inverse transform. Their real and imaginary parts are swapped, since
+/// this runs a forward FFT where an inverse one belongs.
+#[inline(always)]
+fn unfold(input: &[Sample], stride: usize, t0: &[f32], t1: &[f32], i: usize) -> Quad
+    requires {
+        (i + 4 ≤ length t0.now) × (length t1.now ≡ length t0.now) × (length t0.now ≤ 480) × (0 < stride)
+        × (stride * (2 * length t0.now - 1) < length input.now)
+    }
+{
+    let x1 = load_pairs(input, 2 * i, stride).0;
+    let x2 = load_pairs(input, 2 * t0.len() - 8 - 2 * i, stride).1.reverse();
+    let (c, s) = turns(t0, t1, i);
+    Quad { r: x1 * c - x2 * s, i: x2 * c + x1 * s }
 }
 
 /// Windows and transforms the `(960 >> shift) + 120` samples of `input` into `960 >> shift` coefficients at
@@ -106,41 +189,79 @@ pub fn forward(input: &[Sample], out: &mut [Sample], shift: usize, stride: usize
     let scale = f(scale);
     let n2 = 2 * n4;
     let (t0, t1) = part(&MDCT_TWIDDLES, twiddles, twiddles + n2).split_at(n4);
-    let order = bitrev(n4);
-    let scratch = scratch.split_at_mut(n4).0;
 
-    // Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them, then pre-rotate and scale, in
-    // bit-reversed order for the FFT.
-    let edge = OVERLAP / 4;
-    for i in 0..n4 {
-        let x1 = OVERLAP / 2 + 2 * i;
-        let x2 = n2 - 1 + OVERLAP / 2 - 2 * i;
-        let (re, im) = if i < edge {
-            // The real part is -d-cR, the imaginary -b+aR.
-            let w1 = WINDOW[OVERLAP / 2 + 2 * i];
-            let w2 = WINDOW[OVERLAP / 2 - 1 - 2 * i];
-            (input[x1 + n2] * w2 + input[x2] * w1, input[x1] * w1 - input[x2 - n2] * w2)
-        } else if i < n4 - edge {
-            // The real part is a-bR, the imaginary -c-dR, unwindowed.
-            (input[x2], input[x1])
-        } else {
-            let k = i - (n4 - edge);
-            let w1 = WINDOW[2 * k];
-            let w2 = WINDOW[OVERLAP - 1 - 2 * k];
-            (-(input[x1 - n2] * w1) + input[x2] * w2, input[x1] * w2 + input[x2 + n2] * w1)
-        };
-        let (c, s) = (f(t0[i]), f(t1[i]));
-        let yr = re * c - im * s;
-        let yi = im * c + re * s;
-        scratch[order[i] as usize] = Cpx { r: yr * scale, i: yi * scale };
+    // Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them, then pre-rotate and scale into the
+    // FFT's first stage.
+    let quarter = n4 / 4;
+    for quad in 0..(quarter + 3) / 4 {
+        let i = first_input(n4, quad);
+        let inputs = [
+            rotated(input, t0, t1, i, scale),
+            rotated(input, t0, t1, i + quarter, scale),
+            rotated(input, t0, t1, i + 2 * quarter, scale),
+            rotated(input, t0, t1, i + 3 * quarter, scale),
+        ];
+        first(scratch, n4, i, inputs);
     }
-    fft_impl(scratch);
+    rest(scratch, n4);
 
-    // Post-rotate, writing from both ends.
-    for i in 0..n4 {
-        let value = scratch[i];
-        let (c, s) = (f(t0[i]), f(t1[i]));
-        out[stride * (2 * i)] = value.i * s - value.r * c;
-        out[stride * (n2 - 1 - 2 * i)] = value.r * s + value.i * c;
+    // Post-rotate. Each point gives one of the even coefficients, and one of the odd ones counting from the end.
+    for quad in 0..n4 / 4 {
+        let i = 4 * quad;
+        let value = scratch.load(i);
+        let (c, s) = turns(t0, t1, i);
+        let even = value.i * s - value.r * c;
+        let mirror = n4 - 4 - i;
+        let value = scratch.load(mirror);
+        let (c, s) = turns(t0, t1, mirror);
+        let odd = value.r * s + value.i * c;
+        store_pairs(out, 2 * i, stride, even, odd.reverse());
+    }
+}
+
+/// The FFT's inputs from `i` on, folded, pre-rotated, and scaled, for the forward transform.
+#[inline(always)]
+fn rotated(input: &[Sample], t0: &[f32], t1: &[f32], i: usize, scale: Sample) -> Quad
+    requires {
+        (60 ≤ length t0.now) × (length t0.now ≤ 480) × (length t1.now ≡ length t0.now) × (i + 4 ≤ length t0.now)
+        × (120 + 2 * length t0.now ≤ length input.now)
+    }
+{
+    let n4 = t0.len();
+    let (re, im) = if i >= OVERLAP / 4 && i + 4 <= n4 - OVERLAP / 4 {
+        // The real part is a-bR, the imaginary -c-dR, unwindowed.
+        let re = load_pairs(input, 2 * n4 - 8 + OVERLAP / 2 - 2 * i, 1).1.reverse();
+        (re, load_pairs(input, OVERLAP / 2 + 2 * i, 1).0)
+    } else {
+        let (a, b) = (fold(input, n4, i), fold(input, n4, i + 1));
+        let (c, d) = (fold(input, n4, i + 2), fold(input, n4, i + 3));
+        (lanes([a.r, b.r, c.r, d.r]), lanes([a.i, b.i, c.i, d.i]))
+    };
+    let (c, s) = turns(t0, t1, i);
+    Quad { r: re * c - im * s, i: im * c + re * s }.scale(scale)
+}
+
+/// Point `i` of the folded input of an FFT of `n4` points.
+#[inline(always)]
+fn fold(input: &[Sample], n4: usize, i: usize) -> Cpx
+    requires { (60 ≤ n4) × (n4 ≤ 480) × (i < n4) × (120 + 2 * n4 ≤ length input.now) }
+{
+    let n2 = 2 * n4;
+    let edge = OVERLAP / 4;
+    let x1 = OVERLAP / 2 + 2 * i;
+    let x2 = n2 - 1 + OVERLAP / 2 - 2 * i;
+    if i < edge {
+        // The real part is -d-cR, the imaginary -b+aR.
+        let w1 = WINDOW[OVERLAP / 2 + 2 * i];
+        let w2 = WINDOW[OVERLAP / 2 - 1 - 2 * i];
+        Cpx { r: input[x1 + n2] * w2 + input[x2] * w1, i: input[x1] * w1 - input[x2 - n2] * w2 }
+    } else if i < n4 - edge {
+        // The real part is a-bR, the imaginary -c-dR, unwindowed.
+        Cpx { r: input[x2], i: input[x1] }
+    } else {
+        let k = i - (n4 - edge);
+        let w1 = WINDOW[2 * k];
+        let w2 = WINDOW[OVERLAP - 1 - 2 * k];
+        Cpx { r: -(input[x1 - n2] * w1) + input[x2] * w2, i: input[x1] * w2 + input[x2 + n2] * w1 }
     }
 }

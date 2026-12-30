@@ -77,14 +77,11 @@ pub(crate) fn xcorr() -> Run {
 /// The PVQ search of every band in [`PVQ`].
 pub(crate) fn pvq() -> Run {
 	let inputs: Vec<Vec<f32>> = PVQ.iter().zip(7..).map(|(&(n, _), seed)| noise(n, seed)).collect();
-	let mut x = vec![0.0; PVQ[PVQ.len() - 1].0];
-	let mut iy = vec![0; x.len()];
+	let mut iy = vec![0; PVQ[PVQ.len() - 1].0];
 	Box::new(move || {
 		let mut sum = 0;
 		for (&(n, k), input) in PVQ.iter().zip(&inputs) {
-			// The search leaves `x` holding its absolute values.
-			x[..n].copy_from_slice(input);
-			sum += u64::from(api::pvq_search(&mut x[..n], &mut iy[..n], k).to_bits());
+			sum += u64::from(api::pvq_search(input, &mut iy[..n], k).to_bits());
 		}
 		sum
 	})

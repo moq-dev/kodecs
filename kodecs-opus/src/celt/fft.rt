@@ -2,8 +2,10 @@
 //! Copyright (c) 2003-2004 Mark Borgerding, 2005-2007 Xiph.Org Foundation, and 2008 Gregory Maxwell.
 
 use super::tables::{BITREV120, BITREV240, BITREV480, BITREV60, FFT_TWIDDLES};
-use crate::float::{Sample, ZERO, f};
+use crate::float::{Sample, ZERO, f, lanes, plain};
 use crate::silk::part_mut;
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::prelude::*;
 
 ghost { from native.List use get_elem? };
 
@@ -16,218 +18,358 @@ pub struct Cpx {
 
 pub const NONE: Cpx = Cpx { r: ZERO, i: ZERO };
 
-impl Cpx {
-    #[inline(always)]
-    fn add(self, other: Cpx) -> Cpx {
-        Cpx { r: self.r + other.r, i: self.i + other.i }
-    }
+/// What a transform of up to 480 points works in, with real and imaginary parts apart so four of either load at once.
+#[derive(Clone, Copy, Drop)]
+pub struct Points {
+    re: [f32; 480],
+    im: [f32; 480],
+}
+
+impl Points {
+    pub const NONE: Points = Points { re: [0.0; 480], im: [0.0; 480] };
 
     #[inline(always)]
-    fn sub(self, other: Cpx) -> Cpx {
-        Cpx { r: self.r - other.r, i: self.i - other.i }
-    }
-
-    #[inline(always)]
-    fn mul(self, other: Cpx) -> Cpx {
-        Cpx { r: self.r * other.r - self.i * other.i, i: self.r * other.i + self.i * other.r }
+    pub fn load(&self, at: usize) -> Quad
+        requires { at + 4 ≤ 480 }
+    {
+        Quad::load(&self.re, &self.im, at)
     }
 }
 
-/// `e^(-2 pi i index / 480)`, which every size shares.
-#[inline(always)]
-fn twiddle(index: usize) -> Cpx
-    requires { index < 480 }
+/// Four complex samples at once. Each lane rounds as libopus's scalar code does.
+#[derive(Clone, Copy)]
+pub struct Quad {
+    pub r: f32x4,
+    pub i: f32x4,
+}
+
+impl Quad {
+    #[inline(always)]
+    fn load(re: &[f32], im: &[f32], at: usize) -> Quad
+        requires { (at + 4 ≤ length re.now) × (at + 4 ≤ length im.now) }
+    {
+        Quad {
+            r: f32x4::from_array(copy_chunk_at::<f32, 4>(re, at)),
+            i: f32x4::from_array(copy_chunk_at::<f32, 4>(im, at)),
+        }
+    }
+
+    #[inline(always)]
+    fn store(self, re: &mut [f32], im: &mut [f32], at: usize)
+        requires { (at + 4 ≤ length re.old) × (at + 4 ≤ length im.old) }
+        ensures { (length re.new ≡ length re.old) × (length im.new ≡ length im.old) }
+    {
+        *chunk_at_mut::<f32, 4>(re, at) = self.r.to_array();
+        *chunk_at_mut::<f32, 4>(im, at) = self.i.to_array();
+    }
+
+    #[inline(always)]
+    fn add(self, other: Quad) -> Quad {
+        Quad { r: self.r + other.r, i: self.i + other.i }
+    }
+
+    #[inline(always)]
+    fn sub(self, other: Quad) -> Quad {
+        Quad { r: self.r - other.r, i: self.i - other.i }
+    }
+
+    /// `self - i * other`.
+    #[inline(always)]
+    fn sub_turned(self, other: Quad) -> Quad {
+        Quad { r: self.r + other.i, i: self.i - other.r }
+    }
+
+    /// `self + i * other`.
+    #[inline(always)]
+    fn add_turned(self, other: Quad) -> Quad {
+        Quad { r: self.r - other.i, i: self.i + other.r }
+    }
+
+    /// Times one power's twiddles.
+    #[inline(always)]
+    fn turn(self, [r, i]: [[f32; 4]; 2]) -> Quad {
+        let (r, i) = (f32x4::from_array(r), f32x4::from_array(i));
+        Quad { r: self.r * r - self.i * i, i: self.r * i + self.i * r }
+    }
+
+    #[inline(always)]
+    pub fn scale(self, by: Sample) -> Quad {
+        let by = f32x4::splat(plain(by));
+        Quad { r: self.r * by, i: self.i * by }
+    }
+}
+
+/// The twiddles of a stage of radix `POWERS + 1` in the order it reads them: for each four points, the real and
+/// imaginary parts of each power.
+type Turns<const POWERS: usize, const QUADS: usize> = [[[[f32; 4]; 2]; POWERS]; QUADS];
+
+/// The twiddles `e^(-2 pi i k power stride / 480)` of the points `k`.
+const fn turns<const POWERS: usize, const QUADS: usize>(stride: usize) -> Turns<POWERS, QUADS> {
+    let mut turns = [[[[0.0; 4]; 2]; POWERS]; QUADS];
+    for quad in 0..QUADS {
+        for power in 0..POWERS {
+            for lane in 0..4 {
+                let k = quad.wrapping_mul(4).wrapping_add(lane);
+                let [r, i] = FFT_TWIDDLES[k.wrapping_mul(power.wrapping_add(1)).wrapping_mul(stride) % 480];
+                turns[quad][power][0][lane] = r;
+                turns[quad][power][1][lane] = i;
+            }
+        }
+    }
+    turns
+}
+
+static FOURS_480: Turns<3, 2> = turns(15);
+static FOURS_240: Turns<3, 1> = turns(30);
+static THREES_480: Turns<2, 8> = turns(5);
+static THREES_240: Turns<2, 4> = turns(10);
+static THREES_120: Turns<2, 2> = turns(20);
+static THREES_60: Turns<2, 1> = turns(40);
+static FIVES_480: Turns<4, 24> = turns(1);
+static FIVES_240: Turns<4, 12> = turns(2);
+static FIVES_120: Turns<4, 6> = turns(4);
+static FIVES_60: Turns<4, 3> = turns(8);
+
+/// Where the first stage's butterflies write, from bit-reversed order: the one at input `i` takes the inputs a quarter
+/// apart from there, and writes four points from entry `i` on.
+const fn starts<const POINTS: usize, const QUARTER: usize>(order: &[u16; POINTS]) -> [u16; QUARTER] {
+    let mut starts = [0; QUARTER];
+    for i in 0..QUARTER {
+        if i < POINTS {
+            starts[i] = order[i];
+        }
+    }
+    starts
+}
+
+static STARTS_480: [u16; 120] = starts(&BITREV480);
+static STARTS_240: [u16; 60] = starts(&BITREV240);
+static STARTS_120: [u16; 30] = starts(&BITREV120);
+static STARTS_60: [u16; 15] = starts(&BITREV60);
+
+/// The starts for a transform of 480, 240, 120, or 60 points.
+fn starts_of(points: usize) -> &'static [u16]
+    requires { (points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60) }
+    ensures size { 4 * length result.now ≡ points }
+    ensures inside { (i x : _) → get_elem? result.now i ≡ Some x → x + 3 < points }
 {
-    let [r, i] = FFT_TWIDDLES[index];
-    Cpx { r: f(r), i: f(i) }
+    match points {
+        480 => &STARTS_480,
+        240 => &STARTS_240,
+        120 => &STARTS_120,
+        _ => &STARTS_60,
+    }
 }
 
 /// libopus's `opus_fft` at its longest: the forward transform of `input`, scaled by 1/480.
 pub fn fft480(input: &[Cpx; 480], output: &mut [Cpx; 480]) {
     let scale = f(0.0020833334);
-    let order = bitrev(480);
+    let mut points = Points::NONE;
+    for quad in 0..30 {
+        let i = 4 * quad;
+        let read = [read(input, i, scale), read(input, i + 120, scale), read(input, i + 240, scale), read(input, i + 360, scale)];
+        first(&mut points, 480, i, read);
+    }
+    rest(&mut points, 480);
     for i in 0..480 {
-        let x = input[i];
-        output[order[i] as usize] = Cpx { r: x.r * scale, i: x.i * scale };
+        output[i] = Cpx { r: f(points.re[i]), i: f(points.im[i]) };
     }
-    fft_impl(output);
 }
 
-/// Where each point of a transform of 480, 240, 120, or 60 goes before it.
-pub fn bitrev(points: usize) -> &'static [u16]
+#[inline(always)]
+fn read(from: &[Cpx; 480], at: usize, scale: Sample) -> Quad
+    requires { at + 4 ≤ 480 }
+{
+    let [a, b, c, d] = copy_chunk_at::<Cpx, 4>(from, at);
+    Quad { r: lanes([a.r, b.r, c.r, d.r]), i: lanes([a.i, b.i, c.i, d.i]) }.scale(scale)
+}
+
+/// The first of the four inputs that butterflies of the first stage take at once from `quad` on. Its last four
+/// butterflies overlap the others where a quarter of the points isn't a multiple of 4.
+#[inline(always)]
+pub fn first_input(points: usize, quad: usize) -> usize
+    requires { ((points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60)) × (quad < 30) }
+    ensures { result + 4 ≤ points / 4 }
+{
+    (4 * quad).min(points / 4 - 4)
+}
+
+/// The first stage of a transform of 480, 240, 120, or 60 points, of radix 4 with twiddles of 1. It does four
+/// butterflies, on the inputs from `i` on and a quarter, half, and three quarters of the points past them, each of which
+/// lands where bit-reversed order puts it.
+#[inline(always)]
+pub fn first(to: &mut Points, points: usize, i: usize, inputs: [Quad; 4])
+    requires {
+        ((points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60)) × (i + 4 ≤ points / 4)
+    }
+{
+    let starts = starts_of(points);
+    let [a, b, c, d] = inputs;
+    let scratch0 = a.sub(c);
+    let sum = a.add(c);
+    let scratch1 = b.add(d);
+    let side = b.sub(d);
+    let results = [sum.add(scratch1), scratch0.sub_turned(side), sum.sub(scratch1), scratch0.add_turned(side)];
+    let [a, b, c, d] = results;
+    let re = turned([a.r, b.r, c.r, d.r]);
+    let im = turned([a.i, b.i, c.i, d.i]);
+    for k in 0..4 {
+        Quad { r: re[k], i: im[k] }.store(&mut to.re, &mut to.im, starts[i + k] as usize);
+    }
+}
+
+/// The first lanes of all, then the second, and so on.
+#[inline(always)]
+fn turned([a, b, c, d]: [f32x4; 4]) -> [f32x4; 4] {
+    // Interleaving twice.
+    let ((ac, ca), (bd, db)) = (a.interleave(c), b.interleave(d));
+    let ((first, second), (third, fourth)) = (ac.interleave(bd), ca.interleave(db));
+    [first, second, third, fourth]
+}
+
+/// The other stages.
+pub fn rest(data: &mut Points, points: usize)
     requires { (points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60) }
-    ensures size { length result.now ≡ points }
-    ensures inside { (i x : _) → get_elem? result.now i ≡ Some x → x < points }
 {
+    let (re, im) = (part_mut(&mut data.re, 0, points), part_mut(&mut data.im, 0, points));
     match points {
-        480 => &BITREV480,
-        240 => &BITREV240,
-        120 => &BITREV120,
-        _ => &BITREV60,
-    }
-}
-
-/// Transforms the 480, 240, 120, or 60 points of `data`, already in bit-reversed order, in place and unnormalized.
-pub fn fft_impl(data: &mut [Cpx])
-    ensures { length data.new ≡ length data.old }
-{
-    match data.len() {
         480 => {
-            bfly4_first(data);
-            bfly2(data);
-            bfly4(data, 15, 8, 15);
-            bfly3(data, 5, 32, 5);
-            bfly5(data, 1, 96);
+            bfly2(re, im);
+            bfly4(re, im, &FOURS_480, 15);
+            bfly3(re, im, &THREES_480, 5);
+            bfly5(re, im, &FIVES_480);
         }
         240 => {
-            bfly4_first(data);
-            bfly4(data, 30, 4, 15);
-            bfly3(data, 10, 16, 5);
-            bfly5(data, 2, 48);
+            bfly4(re, im, &FOURS_240, 15);
+            bfly3(re, im, &THREES_240, 5);
+            bfly5(re, im, &FIVES_240);
         }
         120 => {
-            bfly4_first(data);
-            bfly2(data);
-            bfly3(data, 20, 8, 5);
-            bfly5(data, 4, 24);
+            bfly2(re, im);
+            bfly3(re, im, &THREES_120, 5);
+            bfly5(re, im, &FIVES_120);
         }
-        60 => {
-            bfly4_first(data);
-            bfly3(data, 40, 4, 5);
-            bfly5(data, 8, 12);
+        _ => {
+            bfly3(re, im, &THREES_60, 5);
+            bfly5(re, im, &FIVES_60);
         }
-        _ => {}
     }
 }
 
 /// The radix-2 stage, which always follows the first of radix 4.
-fn bfly2(data: &mut [Cpx])
-    ensures { length data.new ≡ length data.old }
+fn bfly2(re: &mut [f32], im: &mut [f32])
+    requires { length im.old ≡ length re.old }
+    ensures { (length re.new ≡ length re.old) × (length im.new ≡ length im.old) }
 {
-    let tw = f(0.7071067812);
-    for block in 0..data.len() / 8 {
-        let it: &mut [Cpx; 8] = core::slice::chunk_at_mut::<Cpx, 8>(data, block * 8);
-        let t = it[4];
-        it[4] = it[0].sub(t);
-        it[0] = it[0].add(t);
-        let t = Cpx { r: (it[5].r + it[5].i) * tw, i: (it[5].i - it[5].r) * tw };
-        it[5] = it[1].sub(t);
-        it[1] = it[1].add(t);
-        let t = Cpx { r: it[6].i, i: -it[6].r };
-        it[6] = it[2].sub(t);
-        it[2] = it[2].add(t);
-        let t = Cpx { r: (it[7].i - it[7].r) * tw, i: -(it[7].i + it[7].r) * tw };
-        it[7] = it[3].sub(t);
-        it[3] = it[3].add(t);
+    let tw = f32x4::splat(0.7071067812);
+    for block in 0..re.len() / 8 {
+        let at = block * 8;
+        let from = Quad::load(re, im, at);
+        let Quad { r, i } = Quad::load(re, im, at + 4);
+        // Only the odd lanes turn by an eighth.
+        let (sum, turned) = (((r + i) * tw).to_array(), ((i - r) * tw).to_array());
+        let (r, i) = (r.to_array(), i.to_array());
+        let t = Quad {
+            r: f32x4::from_array([r[0], sum[1], i[2], turned[3]]),
+            i: f32x4::from_array([i[0], turned[1], -r[2], -sum[3]]),
+        };
+        from.add(t).store(re, im, at);
+        from.sub(t).store(re, im, at + 4);
     }
 }
 
-/// The first stage, whose twiddles are all 1.
-fn bfly4_first(data: &mut [Cpx])
-    ensures { length data.new ≡ length data.old }
-{
-    for block in 0..data.len() / 4 {
-        let it: &mut [Cpx; 4] = core::slice::chunk_at_mut::<Cpx, 4>(data, block * 4);
-        let scratch0 = it[0].sub(it[2]);
-        it[0] = it[0].add(it[2]);
-        let scratch1 = it[1].add(it[3]);
-        it[2] = it[0].sub(scratch1);
-        it[0] = it[0].add(scratch1);
-        let scratch1 = it[1].sub(it[3]);
-        it[1] = Cpx { r: scratch0.r + scratch1.i, i: scratch0.i - scratch1.r };
-        it[3] = Cpx { r: scratch0.r - scratch1.i, i: scratch0.i + scratch1.r };
+/// `n` butterflies of radix 4 over four points for each entry of `turns`.
+fn bfly4(re: &mut [f32], im: &mut [f32], turns: &[[[[f32; 4]; 2]; 3]], n: usize)
+    requires {
+        (length re.old ≡ n * (16 * length turns.now)) × (length im.old ≡ length re.old) × (length turns.now ≤ 30)
     }
-}
-
-/// `n` butterflies of radix 4 over `m` points each, whose twiddles are `stride` apart.
-fn bfly4(data: &mut [Cpx], stride: usize, m: usize, n: usize)
-    requires { (length data.old ≡ n * (4 * m)) × (4 * m * stride ≤ 480) × (0 < m) }
-    ensures { length data.new ≡ length data.old }
+    ensures { (length re.new ≡ length re.old) × (length im.new ≡ length im.old) }
 {
+    let quads = turns.len();
+    let m = 4 * quads;
     for block in 0..n {
-        let (a, rest) = part_mut(data, block * (4 * m), block * (4 * m) + 4 * m).split_at_mut(m);
-        let (b, rest) = rest.split_at_mut(m);
-        let (c, e) = rest.split_at_mut(m);
-        for k in 0..m {
-            let scratch0 = b[k].mul(twiddle(k * stride));
-            let scratch1 = c[k].mul(twiddle(2 * (k * stride)));
-            let scratch2 = e[k].mul(twiddle(3 * (k * stride)));
-            let scratch5 = a[k].sub(scratch1);
-            let sum = a[k].add(scratch1);
+        let at = block * (4 * m);
+        let (re, im) = (part_mut(re, at, at + 4 * m), part_mut(im, at, at + 4 * m));
+        for quad in 0..quads {
+            let k = 4 * quad;
+            let [turn1, turn2, turn3] = turns[quad];
+            let from = Quad::load(re, im, k);
+            let scratch0 = Quad::load(re, im, k + m).turn(turn1);
+            let scratch1 = Quad::load(re, im, k + 2 * m).turn(turn2);
+            let scratch2 = Quad::load(re, im, k + 3 * m).turn(turn3);
+            let scratch5 = from.sub(scratch1);
+            let sum = from.add(scratch1);
             let scratch3 = scratch0.add(scratch2);
             let scratch4 = scratch0.sub(scratch2);
-            c[k] = sum.sub(scratch3);
-            a[k] = sum.add(scratch3);
-            b[k] = Cpx { r: scratch5.r + scratch4.i, i: scratch5.i - scratch4.r };
-            e[k] = Cpx { r: scratch5.r - scratch4.i, i: scratch5.i + scratch4.r };
+            sum.add(scratch3).store(re, im, k);
+            scratch5.sub_turned(scratch4).store(re, im, k + m);
+            sum.sub(scratch3).store(re, im, k + 2 * m);
+            scratch5.add_turned(scratch4).store(re, im, k + 3 * m);
         }
     }
 }
 
 /// As [`bfly4`], of radix 3.
-fn bfly3(data: &mut [Cpx], stride: usize, m: usize, n: usize)
-    requires { (length data.old ≡ n * (3 * m)) × (3 * m * stride ≤ 480) × (0 < m) }
-    ensures { length data.new ≡ length data.old }
+fn bfly3(re: &mut [f32], im: &mut [f32], turns: &[[[[f32; 4]; 2]; 2]], n: usize)
+    requires {
+        (length re.old ≡ n * (12 * length turns.now)) × (length im.old ≡ length re.old) × (length turns.now ≤ 40)
+    }
+    ensures { (length re.new ≡ length re.old) × (length im.new ≡ length im.old) }
 {
-    let epi3 = twiddle(stride * m % 480).i;
+    let quads = turns.len();
+    let m = 4 * quads;
+    let [_, epi3] = FFT_TWIDDLES[160];
     for block in 0..n {
-        let (a, rest) = part_mut(data, block * (3 * m), block * (3 * m) + 3 * m).split_at_mut(m);
-        let (b, c) = rest.split_at_mut(m);
-        for k in 0..m {
-            let scratch1 = b[k].mul(twiddle(k * stride));
-            let scratch2 = c[k].mul(twiddle(2 * (k * stride)));
+        let at = block * (3 * m);
+        let (re, im) = (part_mut(re, at, at + 3 * m), part_mut(im, at, at + 3 * m));
+        for quad in 0..quads {
+            let k = 4 * quad;
+            let [turn1, turn2] = turns[quad];
+            let from = Quad::load(re, im, k);
+            let scratch1 = Quad::load(re, im, k + m).turn(turn1);
+            let scratch2 = Quad::load(re, im, k + 2 * m).turn(turn2);
             let scratch3 = scratch1.add(scratch2);
-            let scratch0 = scratch1.sub(scratch2);
-            let mid = Cpx { r: a[k].r - scratch3.r * f(0.5), i: a[k].i - scratch3.i * f(0.5) };
-            let turn = Cpx { r: scratch0.r * epi3, i: scratch0.i * epi3 };
-            a[k] = a[k].add(scratch3);
-            c[k] = Cpx { r: mid.r + turn.i, i: mid.i - turn.r };
-            b[k] = Cpx { r: mid.r - turn.i, i: mid.i + turn.r };
+            let mid = from.sub(scratch3.scale(f(0.5)));
+            let side = scratch1.sub(scratch2).scale(f(epi3));
+            from.add(scratch3).store(re, im, k);
+            mid.add_turned(side).store(re, im, k + m);
+            mid.sub_turned(side).store(re, im, k + 2 * m);
         }
     }
 }
 
-/// The last stage, one butterfly of radix 5 over `m` points.
-fn bfly5(data: &mut [Cpx], stride: usize, m: usize)
-    requires { (length data.old ≡ 5 * m) × (5 * m * stride ≡ 480) × (0 < m) }
-    ensures { length data.new ≡ length data.old }
+/// The last stage, one butterfly of radix 5.
+fn bfly5(re: &mut [f32], im: &mut [f32], turns: &[[[[f32; 4]; 2]; 4]])
+    requires { (length re.old ≡ 20 * length turns.now) × (length im.old ≡ length re.old) }
+    ensures { (length re.new ≡ length re.old) × (length im.new ≡ length im.old) }
 {
-    let ya = twiddle(96);
-    let yb = twiddle(192);
-    let (x0, rest) = data.split_at_mut(m);
-    let (x1, rest) = rest.split_at_mut(m);
-    let (x2, rest) = rest.split_at_mut(m);
-    let (x3, x4) = rest.split_at_mut(m);
-    for u in 0..m {
-        let scratch0 = x0[u];
-        let scratch1 = x1[u].mul(twiddle(u * stride));
-        let scratch2 = x2[u].mul(twiddle(2 * (u * stride)));
-        let scratch3 = x3[u].mul(twiddle(3 * (u * stride)));
-        let scratch4 = x4[u].mul(twiddle(4 * (u * stride)));
+    let quads = turns.len();
+    let m = 4 * quads;
+    let ([ya_r, ya_i], [yb_r, yb_i]) = (FFT_TWIDDLES[96], FFT_TWIDDLES[192]);
+    let (ya_r, ya_i, yb_r, yb_i) = (f(ya_r), f(ya_i), f(yb_r), f(yb_i));
+    for quad in 0..quads {
+        let u = 4 * quad;
+        let [turn1, turn2, turn3, turn4] = turns[quad];
+        let scratch0 = Quad::load(re, im, u);
+        let scratch1 = Quad::load(re, im, u + m).turn(turn1);
+        let scratch2 = Quad::load(re, im, u + 2 * m).turn(turn2);
+        let scratch3 = Quad::load(re, im, u + 3 * m).turn(turn3);
+        let scratch4 = Quad::load(re, im, u + 4 * m).turn(turn4);
         let scratch7 = scratch1.add(scratch4);
         let scratch10 = scratch1.sub(scratch4);
         let scratch8 = scratch2.add(scratch3);
         let scratch9 = scratch2.sub(scratch3);
-        x0[u] = Cpx { r: scratch0.r + (scratch7.r + scratch8.r), i: scratch0.i + (scratch7.i + scratch8.i) };
-        let scratch5 = Cpx {
-            r: scratch0.r + (scratch7.r * ya.r + scratch8.r * yb.r),
-            i: scratch0.i + (scratch7.i * ya.r + scratch8.i * yb.r),
-        };
-        let scratch6 = Cpx {
-            r: scratch10.i * ya.i + scratch9.i * yb.i,
-            i: -(scratch10.r * ya.i + scratch9.r * yb.i),
-        };
-        x1[u] = scratch5.sub(scratch6);
-        x4[u] = scratch5.add(scratch6);
-        let scratch11 = Cpx {
-            r: scratch0.r + (scratch7.r * yb.r + scratch8.r * ya.r),
-            i: scratch0.i + (scratch7.i * yb.r + scratch8.i * ya.r),
-        };
-        let scratch12 = Cpx {
-            r: scratch9.i * ya.i - scratch10.i * yb.i,
-            i: scratch10.r * yb.i - scratch9.r * ya.i,
-        };
-        x2[u] = scratch11.add(scratch12);
-        x3[u] = scratch11.sub(scratch12);
+        scratch0.add(scratch7.add(scratch8)).store(re, im, u);
+        let scratch5 = scratch0.add(scratch7.scale(ya_r).add(scratch8.scale(yb_r)));
+        // Turning this subtracts libopus's scratch6, which it negates.
+        let scratch6 = scratch10.scale(ya_i).add(scratch9.scale(yb_i));
+        scratch5.add_turned(scratch6).store(re, im, u + m);
+        scratch5.sub_turned(scratch6).store(re, im, u + 4 * m);
+        let scratch11 = scratch0.add(scratch7.scale(yb_r).add(scratch8.scale(ya_r)));
+        // Both parts subtract in libopus's order, as the other order can flip a zero's sign.
+        let (near, far) = (scratch9.scale(ya_i), scratch10.scale(yb_i));
+        let scratch12 = Quad { r: near.i - far.i, i: far.r - near.r };
+        scratch11.add(scratch12).store(re, im, u + 2 * m);
+        scratch11.sub(scratch12).store(re, im, u + 3 * m);
     }
 }

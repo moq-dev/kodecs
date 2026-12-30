@@ -2,7 +2,7 @@
 
 use crate::celt::fft::{Cpx, NONE, fft480};
 use crate::celt::{mdct, vq};
-use crate::float::{Sample, ZERO, floor_int};
+use crate::float::{Sample, ZERO, f, floor_int};
 use crate::opus::mlp::gemm_accum;
 use crate::opus::weights::LAYER1_WEIGHTS;
 use crate::silk::encoder::dsp;
@@ -15,7 +15,8 @@ pub struct Transforms {
     input: [Sample; 1080],
     out: [Sample; 1080],
     points: [Cpx; 480],
-    scratch: [Cpx; 480],
+    transformed: [Cpx; 480],
+    scratch: mdct::Scratch,
 }
 
 /// The transforms of these samples, as far as there are any.
@@ -28,7 +29,7 @@ pub fn transforms(samples: &[Sample]) -> Transforms {
     for i in 0..480 {
         points[i] = Cpx { r: input[2 * i], i: input[2 * i + 1] };
     }
-    Transforms { input, out: [ZERO; 1080], points, scratch: [NONE; 480] }
+    Transforms { input, out: [ZERO; 1080], points, transformed: [NONE; 480], scratch: mdct::Scratch::NONE }
 }
 
 impl Transforms {
@@ -47,8 +48,8 @@ impl Transforms {
 
     /// The complex FFT inside them, giving a middle point's real part.
     pub fn fft(&mut self) -> Sample {
-        fft480(&self.points, &mut self.scratch);
-        self.scratch[240].r
+        fft480(&self.points, &mut self.transformed);
+        self.transformed[240].r
     }
 }
 
@@ -60,19 +61,24 @@ pub fn pitch_xcorr(x: &[Sample], y: &[Sample], out: &mut [Sample]) {
 }
 
 /// CELT's PVQ search for the `k` pulses in 2 to 176 bins nearest to `x`, and their energy.
-pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample {
+pub fn pvq_search(x: &[Sample], iy: &mut [i32], k: usize) -> Sample {
     if x.len() < 2 || x.len() > 176 || iy.len() != x.len() {
         return ZERO;
     }
     vq::pvq_search(x, iy, k)
 }
 
-/// The greedy end of that search, from no pulses on.
-pub fn place_pulses(x: &[Sample], y: &mut [Sample], iy: &mut [i32], k: i32) -> Sample {
-    if x.is_empty() || y.len() != x.len() || iy.len() != x.len() {
+/// The greedy end of that search in 1 to 176 bins, from no pulses on.
+pub fn place_pulses(x: &[Sample], iy: &mut [i32], k: i32) -> Sample {
+    let n = x.len();
+    if n < 1 || n > 176 || iy.len() != n {
         return ZERO;
     }
-    vq::place_pulses(x, y, iy, ZERO, ZERO, k)
+    let mut sizes = [ZERO; 176];
+    let mut y = [f(f32::INFINITY); 176];
+    part_mut(&mut sizes, 0, n).copy_from_slice(x);
+    part_mut(&mut y, 0, n).fill(ZERO);
+    vq::place_pulses(&sizes, &mut y, iy, ZERO, ZERO, k)
 }
 
 /// One input product of the tonality analysis's recurrent layer, added to `out`.

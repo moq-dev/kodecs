@@ -7,9 +7,10 @@ use super::math::{atan2p_norm, cos_norm, rsqrt, sqrt};
 use super::pitch::inner_prod;
 use super::{MAX_BAND, SPREAD_NONE};
 use crate::decoder::Decoder;
-use crate::float::{ONE, Sample, ZERO, count, f, floor_int, lanes, plain, real};
-use std::simd::prelude::*;
+use crate::float::{ONE, Sample, ZERO, count, f, floor_int, lanes, plain, real, truncate};
 use crate::silk::part_mut;
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{LaneCount, SupportedLaneCount, prelude::*};
 
 /// Rotates the pair at `i` and `stride` past it by the angle whose cosine and sine are `c` and `s`.
 #[inline(always)]
@@ -17,38 +18,127 @@ fn rotate(x: &mut [Sample], i: usize, stride: usize, c: Sample, s: Sample)
     requires { i + stride < length x.old }
     ensures { length x.new ≡ length x.old }
 {
-    let ms = -s;
-    let x1 = x[i];
-    let x2 = x[i + stride];
+    let (x1, x2) = (x[i], x[i + stride]);
     x[i + stride] = c * x2 + s * x1;
-    x[i] = c * x1 + ms * x2;
+    x[i] = c * x1 - s * x2;
 }
 
-/// Rotates pairs `stride` apart, forward then back, as one spreading pass.
-fn exp_rotation1(x: &mut [Sample], stride: usize, c: Sample, s: Sample)
+/// Rotates neighbors, forward then back, as one spreading pass. Each pair shares a sample with the next, which stays in
+/// a register between them.
+fn rotate_neighbors(x: &mut [Sample], c: Sample, s: Sample)
     ensures { length x.new ≡ length x.old }
 {
     let len = x.len();
-    for i in 0..len.saturating_sub(stride) {
-        rotate(x, i, stride, c, s);
+    if len < 2 {
+        return;
     }
-    let back = len.saturating_sub(stride).saturating_sub(stride);
-    for done in 0..back {
-        rotate(x, back - 1 - done, stride, c, s);
+    let mut x1 = x[0];
+    for i in 0..len - 1 {
+        let x2 = x[i + 1];
+        x[i] = c * x1 - s * x2;
+        x1 = c * x2 + s * x1;
+    }
+    x[len - 1] = x1;
+    let mut x2 = x[len - 2];
+    for done in 0..len - 2 {
+        let i = len - 3 - done;
+        let x1 = x[i];
+        x[i + 1] = c * x2 + s * x1;
+        x2 = c * x1 - s * x2;
+    }
+    x[0] = x2;
+}
+
+/// Rotates pairs `stride` apart, forward then back, as one spreading pass. Samples a stride apart form a chain of pairs
+/// that shares none with the other chains, so this takes a few chains at a time, in any order.
+fn exp_rotation1(x: &mut [Sample], stride: usize, c: Sample, s: Sample)
+    requires { (0 < stride) × (stride ≤ 16) }
+    ensures { length x.new ≡ length x.old }
+{
+    let fours = stride / 4;
+    for four in 0..fours {
+        rotate_chains::<4>(x, 4 * four, stride, c, s);
+    }
+    match stride % 4 {
+        3 => rotate_chains::<3>(x, 4 * fours, stride, c, s),
+        2 => rotate_chains::<2>(x, 4 * fours, stride, c, s),
+        1 => rotate_chains::<1>(x, 4 * fours, stride, c, s),
+        _ => {}
+    }
+}
+
+/// Rotates the chains from `start` on. The samples that each pair shares with the next stay in registers.
+#[inline(always)]
+fn rotate_chains<const CHAINS: usize>(x: &mut [Sample], start: usize, stride: usize, c: Sample, s: Sample)
+    requires { (0 < CHAINS) × (start + CHAINS ≤ stride) × (stride ≤ 16) }
+    ensures { length x.new ≡ length x.old }
+{
+    let len = x.len();
+    // The pairs that every chain has.
+    let rows = len.saturating_sub(start + CHAINS) / stride;
+    if rows > 0 {
+        let mut x1 = copy_chunk_at::<Sample, CHAINS>(x, start);
+        for row in 0..rows {
+            let at = start + row * stride;
+            let x2 = copy_chunk_at::<Sample, CHAINS>(x, at + stride);
+            let mut turned = [ZERO; CHAINS];
+            for k in 0..CHAINS {
+                turned[k] = c * x1[k] - s * x2[k];
+                x1[k] = c * x2[k] + s * x1[k];
+            }
+            *chunk_at_mut::<Sample, CHAINS>(x, at) = turned;
+        }
+        *chunk_at_mut::<Sample, CHAINS>(x, start + rows * stride) = x1;
+    }
+    // The first chains can have one more.
+    let end = start + rows * stride;
+    for k in 0..CHAINS {
+        if end + k + stride < len {
+            rotate(x, end + k, stride, c, s);
+        }
+    }
+    if rows > 0 {
+        let last = start + (rows - 1) * stride;
+        for k in 0..CHAINS {
+            if last + k + 2 * stride < len {
+                rotate(x, last + k, stride, c, s);
+            }
+        }
+        let mut x2 = copy_chunk_at::<Sample, CHAINS>(x, last);
+        for done in 0..rows - 1 {
+            let at = start + (rows - 2 - done) * stride;
+            let x1 = copy_chunk_at::<Sample, CHAINS>(x, at);
+            let mut turned = [ZERO; CHAINS];
+            for k in 0..CHAINS {
+                turned[k] = c * x2[k] + s * x1[k];
+                x2[k] = c * x1[k] - s * x2[k];
+            }
+            *chunk_at_mut::<Sample, CHAINS>(x, at + stride) = turned;
+        }
+        *chunk_at_mut::<Sample, CHAINS>(x, start) = x2;
     }
 }
 
 static SPREAD_FACTOR: [usize; 4] = [0, 15, 10, 5];
 
 /// Spreads the energy of `k` pulses across `x`'s `stride` interleaved blocks, or takes the spreading `back`.
-pub fn exp_rotation(x: &mut [Sample], back: bool, stride: usize, k: usize, spread: usize)
+#[inline(always)]
+fn exp_rotation(x: &mut [Sample], back: bool, stride: usize, k: usize, spread: usize)
     requires { (length x.old ≤ 176) × (0 < stride) × (stride ≤ 16) }
     ensures { length x.new ≡ length x.old }
 {
     let len = x.len();
-    if k >= len || 2 * k >= len || spread == SPREAD_NONE {
-        return;
+    // Bands with many pulses for their width need none, which is most of them at high rates.
+    if k < len && 2 * k < len && spread != SPREAD_NONE {
+        rotate_blocks(x, back, stride, k, spread);
     }
+}
+
+fn rotate_blocks(x: &mut [Sample], back: bool, stride: usize, k: usize, spread: usize)
+    requires { (length x.old ≤ 176) × (0 < stride) × (stride ≤ 16) × (k < length x.old) }
+    ensures { length x.new ≡ length x.old }
+{
+    let len = x.len();
     let factor = SPREAD_FACTOR[spread.min(3)];
     let gain = (ONE * count(len)) / count(len + factor * k);
     let theta = f(0.5) * (gain * gain);
@@ -67,6 +157,7 @@ pub fn exp_rotation(x: &mut [Sample], back: bool, stride: usize, k: usize, sprea
             stride2 = next + 1;
         }
     }
+    let stride2 = stride2.min(16);
     let block = len / stride;
     for i in 0..stride {
         let x = part_mut(x, i * block, i * block + block);
@@ -74,9 +165,9 @@ pub fn exp_rotation(x: &mut [Sample], back: bool, stride: usize, k: usize, sprea
             if stride2 != 0 {
                 exp_rotation1(x, stride2, s, c);
             }
-            exp_rotation1(x, 1, c, s);
+            rotate_neighbors(x, c, s);
         } else {
-            exp_rotation1(x, 1, c, -s);
+            rotate_neighbors(x, c, -s);
             if stride2 != 0 {
                 exp_rotation1(x, stride2, s, -c);
             }
@@ -156,22 +247,30 @@ fn normalise_residual(iy: &[i32], x: &mut [Sample], ryy: Sample, gain: Sample)
     }
 }
 
-/// Finds the codeword of `k` pulses in `iy` nearest `x` in angle, giving its squared norm. `x` is left holding its
-/// absolute values.
-pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample
-    requires { (2 ≤ length x.old) × (length x.old ≤ 176) × (length iy.old ≡ length x.old) }
-    ensures { (length x.new ≡ length x.old) × (length iy.new ≡ length iy.old) }
+/// Finds the codeword of `k` pulses in `iy` nearest `x` in angle, giving its squared norm.
+pub fn pvq_search(x: &[Sample], iy: &mut [i32], k: usize) -> Sample
+    requires { (2 ≤ length x.now) × (length x.now ≤ 176) × (length iy.old ≡ length x.now) }
+    ensures { length iy.new ≡ length iy.old }
 {
     let n = x.len();
-    let mut y = [ZERO; MAX_BAND];
-    let y = y.split_at_mut(n).0;
-    let mut signx = [false; MAX_BAND];
+    // Both have a block's lanes past the band, which score lowest.
+    let mut sizes = [ZERO; MAX_BAND];
+    let mut y = [f(f32::INFINITY); MAX_BAND];
+    let mut flips = [0i32; MAX_BAND];
+    part_mut(&mut sizes, 0, n).copy_from_slice(x);
     // Get rid of the sign.
-    for j in 0..n {
-        signx[j] = x[j] < ZERO;
-        x[j] = x[j].abs();
-        iy[j] = 0;
+    for quad in 0..(n + 3) / 4 {
+        let bits = bits(lanes(copy_chunk_at::<Sample, 4>(&sizes, 4 * quad)).to_array());
+        // Below zero is from the least subnormal to infinity, neither a zero nor a NaN with that sign.
+        // `simd_lt` and `abs` on floats would run lane by lane, https://github.com/kixel-ai/snek/issues/727.
+        let below = (bits - u32x4::splat(0x8000_0001)).simd_lt(u32x4::splat(0x7f80_0000));
+        *chunk_at_mut::<i32, 4>(&mut flips, 4 * quad) = below.to_simd().to_array();
+        let [a, b, c, d] = (bits & u32x4::splat(0x7fff_ffff)).to_array();
+        *chunk_at_mut::<Sample, 4>(&mut sizes, 4 * quad) =
+            [f(f32::from_bits(a)), f(f32::from_bits(b)), f(f32::from_bits(c)), f(f32::from_bits(d))];
     }
+    iy.fill(0);
+    part_mut(&mut y, 0, n).fill(ZERO);
     let mut xy = ZERO;
     let mut yy = ZERO;
     let k = (k & 0xffff) as i32;
@@ -179,6 +278,7 @@ pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample
 
     // Pre-search by projecting onto the pyramid.
     if k > (n >> 1) as i32 {
+        let x = part_mut(&mut sizes, 0, n);
         let mut sum = ZERO;
         for j in 0..n {
             sum += x[j];
@@ -193,7 +293,8 @@ pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample
         // K plus less than one can never yield more than K pulses.
         let rcp = (real(k) + f(0.8)) * (ONE / sum);
         for j in 0..n {
-            let pulses = floor_int(rcp * x[j]);
+            // The floor, as this is never negative.
+            let pulses = truncate(rcp * x[j]);
             let size = real(pulses);
             iy[j] = pulses;
             yy += size * size;
@@ -212,78 +313,169 @@ pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample
         pulses_left = 0;
     }
 
-    let yy = place_pulses(x, y, iy, xy, yy, pulses_left);
+    let yy = place_pulses(&sizes, &mut y, iy, xy, yy, pulses_left);
 
     // Put the original sign back, without a branch on each sign.
     for j in 0..n {
-        let flip = if signx[j] { -1 } else { 0 };
-        iy[j] = (iy[j] ^ flip).wrapping_sub(flip);
+        iy[j] = (iy[j] ^ flips[j]).wrapping_sub(flips[j]);
     }
     yy
 }
 
-/// Positions tested at once.
-const LANES: usize = 8;
-
-/// The first position to beat the current score, before any change to that score.
 #[inline(always)]
-fn first_better(x: &[Sample; LANES], y: &[Sample; LANES], xy: Sample, yy: Sample, num: Sample, den: Sample) -> Option<usize> {
-    let rxy = f32x8::splat(plain(xy)) + lanes(*x);
-    let left = f32x8::splat(plain(den)) * (rxy * rxy);
-    let right = (f32x8::splat(plain(yy)) + lanes(*y)) * f32x8::splat(plain(num));
-    left.simd_gt(right).first_set()
+fn bits<const N: usize>(values: [f32; N]) -> Simd<u32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let mut array = [0; N];
+    for i in 0..N {
+        array[i] = values[i].to_bits();
+    }
+    Simd::from_array(array)
 }
 
+#[inline(always)]
+fn ordered<const N: usize>(values: Simd<f32, N>) -> Simd<i32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    bits(values.to_array()).cast_signed()
+}
+
+/// Positions scored at once, and the first of them.
+const LANES: usize = 8;
+const FIRST: [i32; LANES] = [0, 1, 2, 3, 4, 5, 6, 7];
+/// The most bins to search without a branch on each. In wider bands most blocks lose at once, so skipping them costs less.
+const NARROW: usize = 64;
+
 /// Adds `pulses` pulses to the codeword `iy`, one at a time where each most improves its correlation `xy` with `x`
-/// against its energy `yy`, giving the final energy. `y` holds twice each pulse.
-///
-/// Each pulse's search tests blocks of positions at once against the best so far, and scans a block in order only when
-/// one beats it, so it picks what the scan in order does.
-pub fn place_pulses(x: &[Sample], y: &mut [Sample], iy: &mut [i32], xy: Sample, yy: Sample, pulses: i32) -> Sample
-    requires { (0 < length x.now) × (length y.old ≡ length x.now) × (length iy.old ≡ length x.now) }
-    ensures { (length y.new ≡ length y.old) × (length iy.new ≡ length iy.old) }
+/// against its energy `yy`, giving the final energy. `y` holds twice each pulse, and infinity past the codeword.
+pub fn place_pulses(
+    x: &[Sample; MAX_BAND],
+    y: &mut [Sample; MAX_BAND],
+    iy: &mut [i32],
+    xy: Sample,
+    yy: Sample,
+    pulses: i32,
+) -> Sample
+    requires { (0 < length iy.old) × (length iy.old ≤ 176) }
+    ensures { length iy.new ≡ length iy.old }
 {
     let mut xy = xy;
     let mut yy = yy;
-    let n = x.len();
+    let n = iy.len();
+    let mut any = i32x8::splat(0);
+    for block in 0..MAX_BAND / LANES {
+        any |= ordered(lanes(copy_chunk_at::<Sample, LANES>(x, block * LANES)));
+    }
+    // With no size of 1024 or more, let alone a NaN, all that `best_position` compares is finite.
+    let guess = n <= NARROW && any.reduce_or() < 0x4480_0000;
     for _ in 0..pulses {
         // The squared magnitude term gets added anyway, so add it outside the loop.
         yy += ONE;
-        // Maximize Rxy/sqrt(Ryy), comparing without division.
-        let rxy = xy + x[0];
-        let mut best_num = rxy * rxy;
-        let mut best_den = yy + y[0];
-        let mut best_id = 0;
-        for block in 0..(n + 7) / LANES {
-            let start = block * LANES;
-            let mut scan = start;
-            if start + LANES <= n {
-                let xs = core::slice::copy_chunk_at::<Sample, LANES>(x, start);
-                let ys = core::slice::copy_chunk_at::<Sample, LANES>(y, start);
-                // Only skip the losing prefix. Once the best changes, compare the rest against it in order.
-                match first_better(&xs, &ys, xy, yy, best_num, best_den) {
-                    Some(lane) => scan = start + lane.min(LANES - 1),
-                    None => continue,
-                }
-            }
-            for j in scan..(start + LANES).min(n) {
-                let rxy = xy + x[j];
-                let num = rxy * rxy;
-                let den = yy + y[j];
-                if best_den * num > den * best_num {
-                    best_den = den;
-                    best_num = num;
-                    best_id = j;
-                }
-            }
-        }
-        let best_id = best_id.min(n - 1);
-        xy += x[best_id];
-        yy += y[best_id];
-        y[best_id] += f(2.0);
-        iy[best_id] = iy[best_id].wrapping_add(1);
+        let best = if guess { best_position(x, y, n, xy, yy) } else { None };
+        let best = match best {
+            Some(best) => best,
+            None => scan(x, y, n, xy, yy),
+        };
+        let best = best.min(n - 1);
+        xy += x[best];
+        yy += y[best];
+        y[best] += f(2.0);
+        iy[best] = iy[best].wrapping_add(1);
     }
     yy
+}
+
+/// The position that most improves the score, as libopus scans for it: in order, each against the best before it.
+///
+/// It compares a block at once and skips the losing prefix. A float compares like its bits here, but for a NaN: one from
+/// `x` counts as better, and the scan then rejects it.
+fn scan(x: &[Sample; MAX_BAND], y: &[Sample; MAX_BAND], n: usize, xy: Sample, yy: Sample) -> usize
+    requires { n ≤ 176 }
+{
+    // Maximize Rxy/sqrt(Ryy), comparing without division.
+    let rxy = xy + x[0];
+    let mut best_num = rxy * rxy;
+    let mut best_den = yy + y[0];
+    let mut best = 0;
+    for block in 0..(n + LANES - 1) / LANES {
+        let start = block * LANES;
+        let (num, den) = score(x, y, block, xy, yy);
+        let left = bits((f32x8::splat(plain(best_den)) * num).to_array());
+        let right = bits((den * f32x8::splat(plain(best_num))).to_array());
+        // Once the best changes, compare the rest against it in order.
+        let Some(lane) = left.simd_gt(right).first_set() else { continue };
+        for j in start + lane.min(LANES - 1)..(start + LANES).min(n) {
+            let rxy = xy + x[j];
+            let num = rxy * rxy;
+            let den = yy + y[j];
+            if best_den * num > den * best_num {
+                best_num = num;
+                best_den = den;
+                best = j;
+            }
+        }
+    }
+    best
+}
+
+/// The position that [`scan`] finds, without a branch on each, or None where rounding leaves that unclear. Needs finite
+/// `x` and `xy`, and `y` and `yy` of at least 0 and 1.
+///
+/// It guesses by dividing, then compares every position with the guess as the scan would. If the guess beats all before
+/// it, it beats whichever of them is best when the scan gets there, and if none after beats it, it stays the best.
+///
+/// No number here is below zero or -0.0, so they have the order of their bits. `simd_gt` on the floats would run lane by
+/// lane, https://github.com/kixel-ai/snek/issues/727.
+#[inline(always)]
+fn best_position(
+    x: &[Sample; MAX_BAND],
+    y: &[Sample; MAX_BAND],
+    n: usize,
+    xy: Sample,
+    yy: Sample,
+) -> Option<usize>
+    requires { n ≤ 176 }
+{
+    let blocks = (n + LANES - 1) / LANES;
+    let mut top = i32x8::splat(0);
+    // Each score's low bits make way for its position, counted from the end so that the first of equals wins.
+    let mut positions = i32x8::splat(255) - i32x8::from_array(FIRST);
+    for block in 0..blocks {
+        let (num, den) = score(x, y, block, xy, yy);
+        let score = (ordered(num / den) & i32x8::splat(!255)) | positions;
+        top = score.simd_gt(top).select(score, top);
+        positions = positions - i32x8::splat(LANES as i32);
+    }
+    let guess = 255 - (top.reduce_max() & 255) as usize;
+    if guess >= n {
+        return None;
+    }
+
+    let rxy = xy + x[guess];
+    let guess_num = f32x8::splat(plain(rxy * rxy));
+    let guess_den = f32x8::splat(plain(yy + y[guess]));
+    let mut unclear = i32x8::splat(0);
+    let mut positions = i32x8::from_array(FIRST);
+    for block in 0..blocks {
+        let (num, den) = score(x, y, block, xy, yy);
+        // A later position may tie, but not an earlier one, which counts for one more.
+        let earlier = i32x8::splat(guess as i32).simd_gt(positions).to_simd();
+        let theirs = ordered(num * guess_den) - earlier;
+        unclear |= theirs.simd_gt(ordered(den * guess_num)).to_simd();
+        positions = positions + i32x8::splat(LANES as i32);
+    }
+    if unclear.reduce_or() == 0 { Some(guess) } else { None }
+}
+
+/// The squared correlation and the energy with a pulse more at each position of a block.
+#[inline(always)]
+fn score(x: &[Sample; MAX_BAND], y: &[Sample; MAX_BAND], block: usize, xy: Sample, yy: Sample) -> (f32x8, f32x8)
+    requires { block < 22 }
+{
+    let rxy = f32x8::splat(plain(xy)) + lanes(copy_chunk_at::<Sample, LANES>(x, block * LANES));
+    (rxy * rxy, f32x8::splat(plain(yy)) + lanes(copy_chunk_at::<Sample, LANES>(y, block * LANES)))
 }
 
 /// The angle between the mid and side of `x` and `y` (or between `x` and `y` themselves when not `stereo`), with a

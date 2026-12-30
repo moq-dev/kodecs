@@ -123,8 +123,7 @@ fn codec_kernels_run() -> bool {
     let mut out = [up; 4];
     kernels::pitch_xcorr(&[up; 8], &[up; 12], &mut out);
     let mut iy = [0; 4];
-    let mut y = [up; 4];
-    let _ = (kernels::pvq_search(&mut [up; 4], &mut iy, 3), kernels::place_pulses(&[up; 4], &mut y, &mut iy, 2));
+    let _ = (kernels::pvq_search(&[up; 4], &mut iy, 3), kernels::place_pulses(&[up; 4], &mut iy, 2));
     let _ = kernels::gemm([up; 24], [up; 32]);
     kernels::floor_int_case(up) == 0 && float::float2int(up) == 0
 }

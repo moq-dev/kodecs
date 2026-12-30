@@ -1,4 +1,4 @@
-use crate::api::{cos_norm, float2int, float2int16, floor_int_case, gemm, pitch_xcorr, place_pulses};
+use crate::api::{cos_norm, float2int, float2int16, floor_int_case, gemm, pitch_xcorr, place_pulses, pvq_search};
 use crate::safe::{Application, Channels, Encoder, SampleRate, Signal, noise};
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -9,6 +9,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 fn lane_kernels_match_scalar() {
 	pitch_xcorr_matches_inner_products();
 	place_pulses_matches_scan_in_order();
+	pvq_search_matches_libopus();
 	gemm_sums_inputs_in_order();
 	super::silk::every_complexity_is_pinned();
 	let packets = celt_packets();
@@ -69,7 +70,6 @@ fn place_pulses_matches_scan_in_order() {
 	] {
 		let noisy: Vec<f32> = noise(n, seed).iter().map(|x| x.abs()).collect();
 		for x in [noisy, vec![0.25; n]] {
-			let bits = |yy: f32, y: &[f32]| (yy.to_bits(), bits(y));
 			let (mut y, mut iy) = (vec![0.0f32; n], vec![0i32; n]);
 			let (mut xy, mut yy) = (0.0f32, 0.0f32);
 			for _ in 0..k {
@@ -88,10 +88,119 @@ fn place_pulses_matches_scan_in_order() {
 				iy[best] += 1;
 			}
 
-			let (mut got_y, mut got_iy) = (vec![0.0f32; n], vec![0i32; n]);
-			let got_yy = place_pulses(&x, &mut got_y, &mut got_iy, k);
-			assert_eq!(bits(got_yy, &got_y), bits(yy, &y), "n {n} k {k}");
+			let mut got_iy = vec![0i32; n];
+			let got_yy = place_pulses(&x, &mut got_iy, k);
+			assert_eq!(got_yy.to_bits(), yy.to_bits(), "n {n} k {k}");
 			assert_eq!(got_iy, iy, "n {n} k {k}");
+		}
+	}
+}
+
+/// libopus's scalar `op_pvq_search_c`, giving the codeword and its energy.
+fn op_pvq_search(x: &[f32], k: i32) -> (Vec<i32>, f32) {
+	let n = x.len();
+	let sizes: Vec<f32> = x.iter().map(|x| x.abs()).collect();
+	let (mut sizes, mut y, mut iy) = (sizes, vec![0.0f32; n], vec![0i32; n]);
+	let (mut xy, mut yy, mut left) = (0.0f32, 0.0f32, k);
+	if k > (n >> 1) as i32 {
+		let mut sum = sizes.iter().fold(0.0, |sum, x| sum + x);
+		if !(sum > 1e-15 && sum < 64.0) {
+			sizes.fill(0.0);
+			sizes[0] = 1.0;
+			sum = 1.0;
+		}
+		let rcp = (k as f32 + 0.8) * (1.0 / sum);
+		for j in 0..n {
+			iy[j] = (rcp * sizes[j]).floor() as i32;
+			y[j] = iy[j] as f32;
+			yy += y[j] * y[j];
+			xy += sizes[j] * y[j];
+			y[j] *= 2.0;
+			left -= iy[j];
+		}
+	}
+	if left > n as i32 + 3 {
+		let tmp = left as f32;
+		yy += tmp * tmp;
+		yy += tmp * y[0];
+		iy[0] += left;
+		left = 0;
+	}
+	for _ in 0..left {
+		yy += 1.0;
+		let rxy = xy + sizes[0];
+		let (mut best, mut best_num, mut best_den) = (0, rxy * rxy, yy + y[0]);
+		for j in 1..n {
+			let (rxy, den) = (xy + sizes[j], yy + y[j]);
+			if best_den * (rxy * rxy) > den * best_num {
+				(best, best_num, best_den) = (j, rxy * rxy, den);
+			}
+		}
+		xy += sizes[best];
+		yy += y[best];
+		y[best] += 2.0;
+		iy[best] += 1;
+	}
+	for (iy, x) in iy.iter_mut().zip(x) {
+		if *x < 0.0 {
+			*iy = -*iy;
+		}
+	}
+	(iy, yy)
+}
+
+/// Searching without branches picks the pulses that libopus's scan does, from any input: signed zeros, subnormals, ties
+/// and near ties, silence, and numbers that overflow or aren't finite.
+fn pvq_search_matches_libopus() {
+	let odd = [
+		0.0,
+		-0.0,
+		f32::from_bits(1),
+		-f32::from_bits(1),
+		1.0,
+		-1.0,
+		1.0 + f32::EPSILON,
+		-1023.0,
+		1024.0,
+		1e19,
+		f32::MAX,
+		f32::INFINITY,
+		f32::NEG_INFINITY,
+		f32::NAN,
+		-f32::NAN,
+	];
+	let mut rng = 0x9e37_79b9u32;
+	for round in 0..40u32 {
+		for n in [2, 3, 4, 7, 8, 9, 16, 22, 44, 64, 65, 88, 176] {
+			let mut x = noise(n, round * 1000 + n as u32 + 1);
+			// Every other round has a unit norm, as the codec's bands do.
+			let norm = x.iter().map(|x| x * x).sum::<f32>().sqrt();
+			match round % 5 {
+				0 => x.iter_mut().for_each(|x| *x /= norm),
+				// Coarse steps tie often.
+				1 => x.iter_mut().for_each(|x| *x = (*x * 3.0).round() * 0.1),
+				// Within a few roundings of each other.
+				2 => x
+					.iter_mut()
+					.for_each(|x| *x = 0.3f32.copysign(*x) + *x * 4.0 * f32::EPSILON),
+				3 => x.iter_mut().for_each(|x| *x *= 1e-20),
+				_ => {}
+			}
+			let clean = x.clone();
+			for value in std::iter::once(None).chain(odd.map(Some)) {
+				x.copy_from_slice(&clean);
+				if let Some(value) = value {
+					rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+					x[(rng >> 16) as usize % n] = value;
+				}
+				for k in [1, 2, n / 2, n / 2 + 1, n + 5] {
+					let (expected, expected_yy) = op_pvq_search(&x, k as i32);
+					let mut got = vec![7i32; n];
+					let got_yy = pvq_search(&x, &mut got, k);
+					assert_eq!(got, expected, "n {n} k {k} round {round} with {value:?}");
+					assert_eq!(got_yy.to_bits(), expected_yy.to_bits(), "n {n} k {k} round {round}");
+				}
+			}
 		}
 	}
 }

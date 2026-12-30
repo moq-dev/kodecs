@@ -34,12 +34,12 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
      `floor_int` emulations in `float.rt` and `player.rt` (`pcm16` /
      `float2int16`) with `round_ties_even`, `floor`, and `saturating_narrow`
      (`i32x4 -> i16x4`).
-3. **Retire `pvq_search` bitcast workaround and add `cold_path()` (`kodecs-opus/src/celt/vq.rt:230-275`)**:
-   - Replace the temporary `u32x4` unsigned-bit comparison workaround in
-     `first_better` with native `f32x4`/`f32x8::simd_gt` (now lowered to
-     hardware float SIMD compare by `kixel-ai/snek#727`) and add
-     `core::hint::cold_path()` to the rare best-candidate update branch in
-     `place_pulses` so small bands do not serialize on `fcsel`.
+3. **Retire the `pvq_search` bitcast workaround (`kodecs-opus/src/celt/vq.rt`)**:
+   - Replace the integer comparisons of float bits (`bits` and `ordered`) in
+     `pvq_search`, `scan`, and `best_position` with native float compares and
+     `abs` (lowered to hardware by `kixel-ai/snek#727`), and add
+     `core::hint::cold_path()` where `place_pulses` falls back to `scan`, if
+     A/B benches show a win.
 4. **Verify proved `noalias`/`inbounds` impact & prune redundant `.rt` workarounds**:
    - Inspect `objdump` / `perf` after `mir2rs` consumes proved
      `noalias`/`inbounds` (`kixel-ai/snek#728`) and verify pointer reloads in
@@ -91,7 +91,6 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 ## Required
 
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - settles per-function x86-64 AVX2 evaluation on `kodecs-opus` before measuring the x86-64 closing gate
-- [celt-rotation-fft-and-pvq](/quest/m2/opus-perf-parity/celt-rotation-fft-and-pvq.md) - establishes the `.rt` CELT baseline and temporary `pvq_search` workaround to retire
 
 ## Related
 

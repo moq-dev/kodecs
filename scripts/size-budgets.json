@@ -32,7 +32,7 @@
 			"brotli": 105000
 		},
 		"opus-decode-simd128": {
-			"opt": 145000,
+			"opt": 164000,
 			"brotli": 69000
 		},
 		"opus-decode-encode-simd128": {
