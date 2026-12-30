@@ -65,7 +65,7 @@ pub enum Event<'a> {
 
 /// Forward-only fMP4 reader. Keeps a bounded metadata box, one cursor per
 /// nonempty run and track defaults. No media survives a call to push.
-/// After any error all calls return [Error::Eof].
+/// After any error all calls return [Error::State].
 pub struct Demux {
 	stream: super::Stream,
 }
@@ -119,7 +119,7 @@ impl Demux {
 	/// Accept any split, including inside headers and samples. Earlier events
 	/// may already have been delivered on error.
 	pub fn push(&mut self, mut input: &[u8], mut emit: impl FnMut(Event<'_>)) -> Result<()> {
-		let mut inner = self.stream.inner.take().ok_or(Error::Eof)?;
+		let mut inner = self.stream.inner.take().ok_or(Error::State)?;
 		while !input.is_empty() {
 			let (used, signal) = inner.step(input).map_err(Error::fault)?;
 			let (bytes, rest) = input.split_at_checked(used).ok_or(Error::Eof)?;

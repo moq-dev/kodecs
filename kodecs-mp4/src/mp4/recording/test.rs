@@ -319,7 +319,8 @@ fn invalid_inputs_are_terminal_and_empty_files_request_no_bytes() {
 	let mut damaged = Repair::new(100, LIMITS);
 	assert!(damaged.push(b"short").is_err());
 	assert!(damaged.next_range().is_none());
-	assert!(damaged.finish(&[]).is_err());
+	assert_eq!(damaged.push(b"more"), Err(Error::State));
+	assert_eq!(damaged.finish(&[]).unwrap_err(), Error::State);
 
 	let (mut writer, mut file) = Writer::new(&init(1, true), LIMITS, None).unwrap();
 	let f = fragment(1, 0, &[Input::new(b"x", 300, 0)]);
@@ -351,8 +352,8 @@ fn invalid_inputs_are_terminal_and_empty_files_request_no_bytes() {
 	assert!(writer.finish(&marks).is_err());
 
 	assert!(writer.fragment(b"short", &[]).is_err());
-	assert!(writer.fragment(&f, &[]).is_err());
-	assert!(writer.finish(&[]).is_err());
+	assert_eq!(writer.fragment(&f, &[]), Err(Error::State));
+	assert_eq!(writer.finish(&[]).unwrap_err(), Error::State);
 }
 
 #[test]

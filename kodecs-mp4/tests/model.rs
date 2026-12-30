@@ -16,7 +16,7 @@ use kodecs_mp4::{
 use std::num::NonZeroU32;
 
 /// What every call returns once an error has ended its reader or writer.
-const POISONED: Error = Error::Eof;
+const POISONED: Error = Error::State;
 
 const LIMITS: Limits = Limits {
 	metadata: 8192,

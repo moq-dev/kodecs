@@ -120,7 +120,8 @@ impl History for Model {
 			if error.is_none() {
 				let Some(data) = slice(&file, &indexer) else {
 					it.ranges = failing;
-					cx.require(indexer.push(b"x") == Err(POISONED), "nothing is left to push");
+					cx.require(indexer.push(b"x") == Err(Error::Eof), "nothing is left to push");
+					cx.require(indexer.push(b"") == Err(POISONED), "poisoned by a push past the end");
 					break;
 				};
 				cx.require(indexer.push(&data[1..]).is_err(), "an index takes whole ranges");

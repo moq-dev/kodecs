@@ -56,7 +56,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, and `just semver`.
-
-## Required
-
-- [h265-writer-and-mp4-poison-fixes](/quest/m1/h265-writer-and-mp4-poison-fixes.md) - lands the `kodecs-vaapi` `.max(1)` migration and `SpsBuilder` validation fixes first (open PR `#847`)

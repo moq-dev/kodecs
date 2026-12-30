@@ -26,7 +26,8 @@ impl EncodedHeader {
 		self.bytes
 	}
 
-	/// The packed-header bit length, including the start code and excluding RBSP padding.
+	/// The complete Annex-B length in bits, including the start code, emulation-prevention
+	/// bytes, and RBSP trailing bits or slice header byte alignment.
 	pub fn bit_length(&self) -> u32 {
 		self.bit_length
 	}
@@ -87,7 +88,7 @@ impl Tools {
 pub enum WriteError {
 	/// A field cannot be represented by the constrained syntax.
 	Range,
-	/// Visible dimensions cannot be cropped from the coded dimensions.
+	/// Coded dimensions are invalid or cannot be cropped to the visible dimensions.
 	Dimensions,
 	/// Allocating the header failed.
 	OutOfMemory,
@@ -97,7 +98,7 @@ impl std::fmt::Display for WriteError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str(match self {
 			Self::Range => "H.265 header field is outside the supported range",
-			Self::Dimensions => "visible dimensions cannot be cropped from coded dimensions",
+			Self::Dimensions => "invalid H.265 coded dimensions or crop",
 			Self::OutOfMemory => "out of memory",
 		})
 	}
@@ -106,8 +107,10 @@ impl std::fmt::Display for WriteError {
 impl std::error::Error for WriteError {}
 
 fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
-	// The builders check every field, so only an allocation can fail.
-	let bytes = written.map_err(|_| WriteError::OutOfMemory)?;
+	let bytes = written.map_err(|error| match error {
+		ParseError::OutOfMemory => WriteError::OutOfMemory,
+		_ => WriteError::Range,
+	})?;
 	let bit_length = bytes.len() as u32 * 8;
 	Ok(EncodedHeader { bytes, bit_length })
 }
@@ -127,6 +130,7 @@ impl VpsBuilder {
 		}
 	}
 
+	/// A zero value is accepted for compatibility and writes `time_scale = 1`.
 	pub fn framerate(mut self, framerate: u32) -> Self {
 		self.framerate = framerate;
 		self
@@ -169,12 +173,15 @@ impl SpsBuilder {
 		}
 	}
 
+	/// Coded dimensions must be multiples of the minimum coding block size
+	/// (`1 << tools.log2_min_cb`). The 4:2:0 crop must be even on each axis.
 	pub fn resolution(mut self, coded_width: u32, coded_height: u32, visible_width: u32, visible_height: u32) -> Self {
 		self.coded = (coded_width, coded_height);
 		self.visible = (visible_width, visible_height);
 		self
 	}
 
+	/// A zero value is accepted for compatibility and writes `time_scale = 1`.
 	pub fn framerate(mut self, framerate: u32) -> Self {
 		self.framerate = framerate;
 		self
@@ -190,8 +197,11 @@ impl SpsBuilder {
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
 		self.tools.check()?;
-		if self.level_idc == 0
-			|| self.coded.0 == 0
+		if self.level_idc == 0 {
+			return Err(WriteError::Range);
+		}
+		let alignment = 1u32 << self.tools.log2_min_cb;
+		if self.coded.0 == 0
 			|| self.coded.1 == 0
 			|| self.visible.0 == 0
 			|| self.visible.1 == 0
@@ -201,6 +211,8 @@ impl SpsBuilder {
 			|| !(self.coded.1 - self.visible.1).is_multiple_of(2)
 			|| self.coded.0 > u32::from(u16::MAX)
 			|| self.coded.1 > u32::from(u16::MAX)
+			|| !self.coded.0.is_multiple_of(alignment)
+			|| !self.coded.1.is_multiple_of(alignment)
 		{
 			return Err(WriteError::Dimensions);
 		}
@@ -407,6 +419,77 @@ mod tests {
 	}
 
 	#[test]
+	fn zero_level_is_out_of_range() {
+		assert_eq!(VpsBuilder::new(0).build(), Err(WriteError::Range));
+		assert_eq!(
+			SpsBuilder::new(0, tools()).resolution(1280, 720, 1280, 720).build(),
+			Err(WriteError::Range)
+		);
+	}
+
+	#[test]
+	fn coded_size_must_align_to_the_minimum_coding_block() {
+		let builder = SpsBuilder::new(93, tools());
+		for (width, height) in [(1288, 720), (1280, 728)] {
+			assert_eq!(
+				builder.resolution(width, height, 1280, 720).build(),
+				Err(WriteError::Dimensions)
+			);
+		}
+		// The same crop is valid with 8-sample minimum coding blocks.
+		let smaller = Tools {
+			log2_min_cb: 3,
+			..tools()
+		};
+		let header = SpsBuilder::new(93, smaller)
+			.resolution(1288, 728, 1280, 720)
+			.build()
+			.unwrap();
+		let mut parser = Parser::new(1 << 20);
+		let Unit::Sps { sps, .. } = parser.parse(&header.bytes()[4..]).unwrap() else {
+			panic!("expected SPS");
+		};
+		assert_eq!(
+			(sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples),
+			(1288, 728)
+		);
+	}
+
+	#[test]
+	fn zero_framerate_writes_a_time_scale_of_one() {
+		let vps = VpsBuilder::new(93).framerate(0).build().unwrap();
+		let sps = SpsBuilder::new(93, tools())
+			.resolution(1280, 720, 1280, 720)
+			.framerate(0)
+			.build()
+			.unwrap();
+		let mut parser = Parser::new(1 << 20);
+		let Unit::Vps { vps, .. } = parser.parse(&vps.bytes()[4..]).unwrap() else {
+			panic!("expected VPS");
+		};
+		assert_eq!(vps.timing.unwrap().time_scale, 1);
+		let Unit::Sps { sps, .. } = parser.parse(&sps.bytes()[4..]).unwrap() else {
+			panic!("expected SPS");
+		};
+		assert_eq!(sps.vui.as_ref().unwrap().timing.as_ref().unwrap().time_scale, 1);
+	}
+
+	#[test]
+	fn raw_writers_refuse_unrepresentable_fields() {
+		let sps = |width, depth| {
+			api::write_sps(
+				width, 720, 1280, 720, 93, 30, 4, 5, 2, 5, depth, 3, true, false, false, 1, 1, 1, false,
+			)
+		};
+		let rejected = |written| encoded(written) == Err(WriteError::Range);
+		assert!(rejected(sps(u32::MAX, 3)));
+		assert!(rejected(sps(1280, u32::MAX)));
+		assert!(rejected(api::write_pps(false, true, u32::MAX)));
+		assert!(rejected(api::write_slice(TRAIL_R, 3, 1, false, false)));
+		assert_eq!(encoded(Err(ParseError::OutOfMemory)), Err(WriteError::OutOfMemory));
+	}
+
+	#[test]
 	fn headers_round_trip_through_parser() {
 		parse_all(tools(), SliceType::I, IDR_W_RADL);
 		parse_all(tools(), SliceType::P, TRAIL_R);
@@ -449,6 +532,7 @@ mod tests {
 		let mut escapes = 0;
 		let mut check = |header: EncodedHeader| {
 			let bytes = header.bytes();
+			assert_eq!(header.bit_length() as usize, bytes.len() * 8);
 			let mut zeros = 0;
 			for &byte in &bytes[6..] {
 				if zeros >= 2 && byte <= 2 {

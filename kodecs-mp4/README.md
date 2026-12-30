@@ -53,7 +53,7 @@ the stream until you step again.
 
 Call `finish()` at EOF to check for truncation. It consumes either reader.
 If `push`, `step` or `set_defaults` fails, keep the original error. All
-later calls return `Error::Eof`, even if earlier events were delivered.
+later calls return `Error::State`, even if earlier events were delivered.
 
 Use `Demux::standalone(limits)` for fragments received without a file
 origin. Supply cached track defaults with `set_defaults`. This reader
@@ -133,6 +133,8 @@ fn record(file: &mut std::fs::File, init: &[u8], fragment: &[u8])
 
 Open a new, empty file for reading and writing, without append mode. If a
 fragment append fails, discard the writer and recover with `Repair`.
+After a failed `Writer::fragment`, `Repair::push`, or `Indexer::push`, further
+writes, pushes and finish calls on that handle return `Error::State`.
 Both `Writer::finish` and `Repair::finish` borrow the index, so you can
 correct rejected chapters and retry. Complete
 the operations in order. The trailer must be durable before switching the

@@ -1348,26 +1348,31 @@ impl VaApi for Mock {
 		if self.check(dpy).lacks_vpp && entrypoint == VAEntrypoint::VAEntrypointVideoProc {
 			return status(true);
 		}
-		ensure!(num_attribs == 1, "the crate asks for attributes one at a time");
-		// Safe because libva's contract makes `num_attribs` attributes at `attrib_list` writable.
-		let attrib = unsafe { &mut *attrib_list };
-		attrib.value = match attrib.type_ {
-			VAConfigAttribType::VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
-			VAConfigAttribType::VAConfigAttribRateControl => VA_RC_CBR,
-			VAConfigAttribType::VAConfigAttribEncPackedHeaders => {
-				VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE
-			}
-			VAConfigAttribType::VAConfigAttribMaxPictureWidth => {
-				self.check(dpy).max_picture_width.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
-			}
-			VAConfigAttribType::VAConfigAttribMaxPictureHeight => {
-				self.check(dpy).max_picture_height.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
-			}
-			other => {
-				ensure!(false, "a query for attribute {other}, which the fake does not answer");
-				VA_ATTRIB_NOT_SUPPORTED
-			}
-		};
+		// Safe because libva's contract makes all num_attribs entries readable and writable.
+		let attributes = unsafe { std::slice::from_raw_parts_mut(attrib_list, num_attribs.try_into().unwrap()) };
+		for attrib in attributes {
+			attrib.value = match attrib.type_ {
+				VAConfigAttribType::VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
+				VAConfigAttribType::VAConfigAttribRateControl => VA_RC_CBR,
+				VAConfigAttribType::VAConfigAttribEncPackedHeaders => {
+					VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE
+				}
+				VAConfigAttribType::VAConfigAttribMaxPictureWidth => {
+					self.check(dpy).max_picture_width.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
+				}
+				VAConfigAttribType::VAConfigAttribMaxPictureHeight => {
+					self.check(dpy).max_picture_height.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
+				}
+				VAConfigAttribType::VAConfigAttribEncHEVCFeatures
+				| VAConfigAttribType::VAConfigAttribEncHEVCBlockSizes
+				| VAConfigAttribType::VAConfigAttribEncMaxRefFrames
+				| VAConfigAttribType::VAConfigAttribPredictionDirection => VA_ATTRIB_NOT_SUPPORTED,
+				other => {
+					ensure!(false, "a query for attribute {other}, which the fake does not answer");
+					VA_ATTRIB_NOT_SUPPORTED
+				}
+			};
+		}
 		status(false)
 	}
 

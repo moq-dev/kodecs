@@ -43,7 +43,8 @@ fn marks<'a>(chapters: &[Chapter<'a>]) -> Vec<api::Mark<'a>> {
 ///
 /// Only sample metadata and track descriptions are retained. Use one writer per
 /// file. Discard the writer after a fragment error or a failed append to the
-/// file. [Repair] can recover up to the last complete fragment. You can
+/// file. After a [Self::fragment] error, further calls return [Error::State].
+/// [Repair] can recover up to the last complete fragment. You can
 /// correct a rejected chapter list and retry [Self::finish].
 pub struct Writer(Option<api::Recording>);
 
@@ -75,7 +76,7 @@ impl Writer {
 	/// pass `&[]`. The latest description applies to the track's entire recording.
 	#[must_use = "append the returned prefix before the original fragment"]
 	pub fn fragment(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>> {
-		let mut recording = self.0.take().ok_or(Error::Eof)?;
+		let mut recording = self.0.take().ok_or(Error::State)?;
 		let prefix = recording.append(fragment, updates).map_err(Error::fault)?;
 		self.0 = Some(recording);
 		Ok(prefix)
@@ -86,7 +87,7 @@ impl Writer {
 	pub fn finish(&self, chapters: &[Chapter<'_>]) -> Result<Finish> {
 		self.0
 			.as_ref()
-			.ok_or(Error::Eof)?
+			.ok_or(Error::State)?
 			.finish(marks(chapters))
 			.map(Finish)
 			.map_err(Error::fault)
@@ -96,7 +97,8 @@ impl Writer {
 /// Rebuilds a [Writer] finish from a seekable file, skipping media payloads.
 ///
 /// Supply exactly each requested range from one stable snapshot. A failed
-/// push ends recovery. Rejected replacement chapters can be corrected and retried.
+/// push ends recovery. Subsequent pushes and [Self::finish] return [Error::State].
+/// Rejected replacement chapters can be corrected and retried.
 /// A complete chapter trailer is kept only if the text,
 /// references and sample tables match the recovered recording byte for byte.
 pub struct Repair(Option<api::Recovery>);
@@ -107,14 +109,14 @@ impl Repair {
 		Self(Some(api::Recovery::new(len, limits.into())))
 	}
 
-	/// Next range to read, or `None` once ready to finish.
+	/// Next range to read, or `None` once ready to finish or after a failed push.
 	pub fn next_range(&self) -> Option<Range<u64>> {
 		self.0.as_ref()?.range().map(|(start, end)| start..end)
 	}
 
 	/// Supply all bytes of [Self::next_range]. An error ends recovery.
 	pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-		let mut recovery = self.0.take().ok_or(Error::Eof)?;
+		let mut recovery = self.0.take().ok_or(Error::State)?;
 		recovery.push(bytes).map_err(Error::fault)?;
 		self.0 = Some(recovery);
 		Ok(())
@@ -125,7 +127,7 @@ impl Repair {
 	pub fn finish(&self, chapters: &[Chapter<'_>]) -> Result<Option<Finish>> {
 		self.0
 			.as_ref()
-			.ok_or(Error::Eof)?
+			.ok_or(Error::State)?
 			.finish(marks(chapters))
 			.map(|it| it.map(Finish))
 			.map_err(Error::fault)

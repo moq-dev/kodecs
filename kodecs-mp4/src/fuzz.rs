@@ -108,8 +108,8 @@ pub fn fmp4(data: &[u8]) {
 		if data.chunks(97).all(|chunk| demux.push(chunk, |_| {}).is_ok()) {
 			let _ = demux.finish();
 		} else {
-			assert_eq!(demux.push(&[], |_| unreachable!()), Err(crate::Error::Eof));
-			assert_eq!(demux.finish(), Err(crate::Error::Eof));
+			assert_eq!(demux.push(&[], |_| unreachable!()), Err(crate::Error::State));
+			assert_eq!(demux.finish(), Err(crate::Error::State));
 		}
 	}
 }

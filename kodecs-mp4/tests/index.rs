@@ -85,8 +85,9 @@ fn an_indexer_ends_with_its_first_error() {
 	assert_eq!(indexer.next_range(), Some(0..16));
 	assert_eq!(indexer.push(&[0; 15]), Err(Error::Eof));
 	assert_eq!(indexer.next_range(), None);
-	assert_eq!(indexer.push(&[]), Err(Error::Eof));
-	assert_eq!(indexer.finish().unwrap_err(), Error::Eof);
+	assert_eq!(indexer.push(&[0; 16]), Err(Error::State));
+	assert_eq!(indexer.push(&[]), Err(Error::State));
+	assert_eq!(indexer.finish().unwrap_err(), Error::State);
 	for file in [&[][..], b"\r\n", &mdat(1)] {
 		assert_eq!(Index::parse(file).unwrap_err(), Error::Missing(kind(b"moov")));
 	}

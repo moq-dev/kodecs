@@ -43,7 +43,7 @@ pub enum Signal<'a> {
 }
 
 /// Proven forward-only engine for transport code that wants explicit byte
-/// counts instead of callback events. After any error all calls return [Error::Eof].
+/// counts instead of callback events. After any error all calls return [Error::State].
 pub struct Stream {
 	inner: Option<api::Stream>,
 }
@@ -59,7 +59,7 @@ impl Stream {
 	/// Supply one track's `trex` defaults when reading standalone fragments.
 	/// Once defaults are supplied, only tracks with supplied defaults are emitted.
 	pub fn set_defaults(&mut self, defaults: crate::Defaults) -> Result<()> {
-		let mut inner = self.inner.take().ok_or(Error::Eof)?;
+		let mut inner = self.inner.take().ok_or(Error::State)?;
 		inner.set_defaults(defaults.into()).map_err(Error::fault)?;
 		self.inner = Some(inner);
 		Ok(())
@@ -78,7 +78,7 @@ impl Stream {
 	/// # }
 	/// ```
 	pub fn step(&mut self, input: &[u8]) -> Result<(usize, Signal<'_>)> {
-		let mut inner = self.inner.take().ok_or(Error::Eof)?;
+		let mut inner = self.inner.take().ok_or(Error::State)?;
 		let (used, signal) = inner.step(input).map_err(Error::fault)?;
 		let inner = self.inner.insert(inner);
 		let signal = match signal {
@@ -104,7 +104,7 @@ impl Stream {
 	/// # }
 	/// ```
 	pub fn finish(self) -> Result<()> {
-		self.inner.ok_or(Error::Eof)?.finish().map_err(Error::fault)
+		self.inner.ok_or(Error::State)?.finish().map_err(Error::fault)
 	}
 }
 

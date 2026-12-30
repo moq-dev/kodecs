@@ -187,7 +187,8 @@ impl core::fmt::Display for UnsupportedEdit {
 ///
 /// It reads the headers of the file's boxes, then the whole `moov`, then each `moof`, and never the
 /// media. A `moov` after the media costs a seek. The caller holds each range, so check its length
-/// first to limit how much metadata to accept.
+/// first to limit how much metadata to accept. After a failed [Self::push], [Self::next_range]
+/// returns `None` and further pushes and [Self::finish] return [Error::State].
 ///
 /// ```
 /// use kodecs_mp4::mp4::{Index, Indexer};
@@ -275,7 +276,7 @@ impl Indexer {
 	}
 
 	/// The bytes of the file to [`push`](Self::push) next, which is never an empty range, or `None` when it is time to
-	/// [`finish`](Self::finish).
+	/// [`finish`](Self::finish) or a push failed.
 	pub fn next_range(&self) -> Option<Range<u64>> {
 		match self.step {
 			Step::Header(at) => Some(at..self.len.min(at.saturating_add(16))),
@@ -288,11 +289,9 @@ impl Indexer {
 	/// Take the bytes of [`next_range`](Self::next_range), all of them. An error ends the index.
 	pub fn push(&mut self, data: &[u8]) -> Result<()> {
 		let range = self.next_range().unwrap_or_default();
-		let step = core::mem::replace(&mut self.step, Step::Failed);
-		if u64::try_from(data.len()).ok() != range.end.checked_sub(range.start) {
-			return Err(Error::Eof);
-		}
-		self.step = match step {
+		self.step = match core::mem::replace(&mut self.step, Step::Failed) {
+			Step::Failed => return Err(Error::State),
+			_ if u64::try_from(data.len()).ok() != range.end.checked_sub(range.start) => return Err(Error::Eof),
 			Step::Header(at) => self.header(at, data)?,
 			Step::Movie => {
 				self.movie(data)?;
@@ -302,14 +301,16 @@ impl Indexer {
 				self.fragment(range.start, data)?;
 				Step::Fragment(number.saturating_add(1))
 			}
-			Step::Failed => return Err(Error::Eof),
 		};
 		Ok(())
 	}
 
-	/// The index, once every range was pushed.
+	/// The index, or [Error::Eof] if a requested range is still outstanding.
 	pub fn finish(self) -> Result<Index> {
-		if self.next_range().is_some() || matches!(self.step, Step::Failed) {
+		if matches!(self.step, Step::Failed) {
+			return Err(Error::State);
+		}
+		if self.next_range().is_some() {
 			return Err(Error::Eof);
 		}
 		if self.movie.is_none() {

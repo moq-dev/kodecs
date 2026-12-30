@@ -84,6 +84,8 @@ pub enum Error {
 	TimeOverflow,
 	/// The bounded MP4 output allocation failed.
 	OutOfMemory,
+	/// The handle was reused after a previous error made it unusable.
+	State,
 }
 
 /// Result of inspecting or encoding MP4 metadata.
@@ -137,6 +139,7 @@ impl Error {
 impl core::fmt::Display for Error {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 		match self {
+			Self::State => f.write_str("MP4 handle is unusable after a previous error"),
 			Self::Eof => f.write_str("truncated MP4 field"),
 			Self::Truncated(k) => write!(f, "truncated MP4 box {k}"),
 			Self::Invalid(k) => write!(f, "invalid MP4 box {k}"),

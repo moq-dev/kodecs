@@ -217,14 +217,12 @@ impl Stream {
 			headers: Vec::new(),
 		};
 		let header_tools = stream.header_tools();
+		let framerate = config.framerate.max(1);
 		stream.headers = [
-			VpsBuilder::new(level_idc)
-				.framerate(config.framerate)
-				.build()?
-				.into_bytes(),
+			VpsBuilder::new(level_idc).framerate(framerate).build()?.into_bytes(),
 			SpsBuilder::new(level_idc, header_tools)
 				.resolution(stream.coded.0, stream.coded.1, config.width, config.height)
-				.framerate(config.framerate)
+				.framerate(framerate)
 				.colour(
 					config.color.vui().0,
 					config.color.vui().1,
@@ -861,7 +859,6 @@ mod tests {
 
 	#[test]
 	fn migrated_headers_match_the_legacy_writer_for_all_tools_and_colours() {
-		let coded = (1280, 736);
 		let visible = (1278, 734);
 		let colours = [(6, 1, 6, false), (6, 1, 6, true), (1, 1, 1, false), (1, 1, 1, true)];
 		// The native test covers the full cross-product. Miri executes every allocation and
@@ -870,6 +867,7 @@ mod tests {
 		let min_cb_values: &[u32] = if cfg!(miri) { &[3] } else { &[3, 4, 5, 6] };
 		let depth_values: &[u32] = if cfg!(miri) { &[0, 3] } else { &[0, 1, 2, 3] };
 		for &min_cb in min_cb_values {
+			let coded = (1280, 736u32.next_multiple_of(1 << min_cb));
 			let ctb_end = if cfg!(miri) { min_cb } else { 6 };
 			for ctb in min_cb..=ctb_end {
 				let min_tb_end = if cfg!(miri) { 2 } else { min_cb - 1 };
@@ -962,6 +960,26 @@ mod tests {
 		// A sliver within level 3's area but longer than its widest side, and level 3.1's.
 		assert_eq!(level((4096, 64), 30), Some(120));
 		assert_eq!(level((16384, 16384), 30), None);
+	}
+
+	#[test]
+	fn an_unknown_framerate_still_builds_the_parameter_sets() {
+		use crate::mock::{Mock, State};
+
+		let (display, _mock) = Mock::open(State::default());
+		let config = Config {
+			codec: crate::Codec::H265,
+			framerate: 0,
+			..crate::testing::encode_config(640, 480, 1_000_000, 30)
+		};
+		let build = |config: &Config| {
+			Stream::new(&display, VAEntrypoint::VAEntrypointEncSlice, &[], config)
+				.unwrap()
+				.headers
+		};
+		let headers = build(&config);
+		assert!(!headers.is_empty());
+		assert_eq!(headers, build(&Config { framerate: 1, ..config }));
 	}
 
 	/// The coded size rounds up to whole minimum coding blocks, and the SPS crops it back.

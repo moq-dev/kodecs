@@ -56,23 +56,19 @@ impl BitWriter {
         }
     }
 
-    fn ue(&mut self, value: u32) {
-        // Every caller is range checked by the shell. Keeping the invalid
-        // maximum out of this total writer avoids wrapping value + 1.
-        if value == 0xffff_ffff {
-            return;
-        }
+    fn ue(&mut self, value: u32)
+        requires { value < 4294967295 }
+    {
         let coded = value + 1;
         let length = ue_length(coded);
         self.bits(length, 0);
         self.bits(length + 1, coded);
     }
 
-    fn se(&mut self, value: i32) {
+    fn se(&mut self, value: i32)
+        requires { specs.Within 2147483647 2147483647 value }
+    {
         let magnitude = value.unsigned_abs();
-        if magnitude > 0x7fff_ffff {
-            return;
-        }
         let mapped = if value > 0 { 2 * magnitude - 1 } else { 2 * magnitude };
         self.ue(mapped);
     }
@@ -214,6 +210,14 @@ pub fn write_sps(
     matrix_coeffs: u8,
     full_range: bool,
 ) -> Result<Vec<u8>, ParseError> {
+    if coded_width == 0xffff_ffff || coded_height == 0xffff_ffff
+        || depth_inter == 0xffff_ffff || depth_intra == 0xffff_ffff
+        || log2_min_cb < 3 || log2_ctb < log2_min_cb
+        || log2_min_tb < 2 || log2_max_tb < log2_min_tb
+        || visible_width > coded_width || visible_height > coded_height
+    {
+        return Err(ParseError::Invalid("SPS field"));
+    }
     let mut w = BitWriter::new();
     w.bits(4, 0);
     w.bits(3, 0);
@@ -224,8 +228,8 @@ pub fn write_sps(
     w.ue(coded_width);
     w.ue(coded_height);
     let crop = (
-        if coded_width >= visible_width { coded_width - visible_width } else { 0 },
-        if coded_height >= visible_height { coded_height - visible_height } else { 0 },
+        coded_width - visible_width,
+        coded_height - visible_height,
     );
     w.bit(crop.0 != 0 || crop.1 != 0);
     if crop.0 != 0 || crop.1 != 0 {
@@ -239,10 +243,10 @@ pub fn write_sps(
     w.ue(LOG2_MAX_POC_LSB_MINUS4);
     w.bit(false);
     ordering(&mut w);
-    w.ue(if log2_min_cb >= 3 { log2_min_cb - 3 } else { 0 });
-    w.ue(if log2_ctb >= log2_min_cb { log2_ctb - log2_min_cb } else { 0 });
-    w.ue(if log2_min_tb >= 2 { log2_min_tb - 2 } else { 0 });
-    w.ue(if log2_max_tb >= log2_min_tb { log2_max_tb - log2_min_tb } else { 0 });
+    w.ue(log2_min_cb - 3);
+    w.ue(log2_ctb - log2_min_cb);
+    w.ue(log2_min_tb - 2);
+    w.ue(log2_max_tb - log2_min_tb);
     w.ue(depth_inter);
     w.ue(depth_intra);
     w.bit(false);
@@ -289,6 +293,9 @@ pub fn write_sps(
 
 /// Writes the VA-API PPS.
 pub fn write_pps(transform_skip: bool, cu_qp_delta: bool, diff_cu_qp_delta_depth: u32) -> Result<Vec<u8>, ParseError> {
+    if cu_qp_delta && diff_cu_qp_delta_depth == 0xffff_ffff {
+        return Err(ParseError::Invalid("diff_cu_qp_delta_depth"));
+    }
     let mut w = BitWriter::new();
     w.ue(0);
     w.ue(0);
@@ -326,7 +333,7 @@ pub fn write_pps(transform_skip: bool, cu_qp_delta: bool, diff_cu_qp_delta_depth
     nal(PPS, &rbsp)
 }
 
-/// Writes an IDR, P, or generalized-B one-slice header and returns its packed-header bit length.
+/// Writes an IDR, P, or generalized-B one-slice header as Annex-B bytes.
 pub fn write_slice(
     nal_type: u8,
     slice_type: u8,
@@ -334,6 +341,9 @@ pub fn write_slice(
     temporal_mvp: bool,
     sao: bool,
 ) -> Result<Vec<u8>, ParseError> {
+    if (nal_type != IDR_W_RADL && nal_type != TRAIL_R) || slice_type > SLICE_I {
+        return Err(ParseError::Invalid("slice type"));
+    }
     let mut w = BitWriter::new();
     w.bit(true);
     if nal_type == IDR_W_RADL {

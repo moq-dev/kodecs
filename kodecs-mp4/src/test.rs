@@ -945,7 +945,7 @@ fn fmp4_limits_and_bad_sample_ranges_fail() {
 	encoded[trun + 12..trun + 16].copy_from_slice(&i32::MAX.to_be_bytes());
 	let mut bad = Demux::new();
 	assert!(bad.push(&encoded, |_| {}).is_err());
-	assert_eq!(bad.finish(), Err(Error::Eof));
+	assert_eq!(bad.finish(), Err(Error::State));
 }
 
 #[test]
@@ -1008,9 +1008,9 @@ fn fmp4_reader_errors_are_terminal() {
 		} else {
 			assert_eq!(stream.step(&mdat), Err(missing.clone()));
 		}
-		assert_eq!(stream.step(&valid), Err(Error::Eof));
-		assert_eq!(stream.set_defaults(defaults), Err(Error::Eof));
-		assert_eq!(stream.finish(), Err(Error::Eof));
+		assert_eq!(stream.step(&valid), Err(Error::State));
+		assert_eq!(stream.set_defaults(defaults), Err(Error::State));
+		assert_eq!(stream.finish(), Err(Error::State));
 
 		for mut demux in [Demux::new(), Demux::standalone(limits)] {
 			if from_defaults {
@@ -1018,10 +1018,10 @@ fn fmp4_reader_errors_are_terminal() {
 			} else {
 				assert_eq!(demux.push(&mdat, |_| panic!()), Err(missing.clone()));
 			}
-			assert_eq!(demux.push(&[], |_| panic!()), Err(Error::Eof));
-			assert_eq!(demux.push(&valid, |_| panic!()), Err(Error::Eof));
-			assert_eq!(demux.set_defaults(defaults), Err(Error::Eof));
-			assert_eq!(demux.finish(), Err(Error::Eof));
+			assert_eq!(demux.push(&[], |_| panic!()), Err(Error::State));
+			assert_eq!(demux.push(&valid, |_| panic!()), Err(Error::State));
+			assert_eq!(demux.set_defaults(defaults), Err(Error::State));
+			assert_eq!(demux.finish(), Err(Error::State));
 		}
 	}
 }
@@ -1039,8 +1039,8 @@ fn fmp4_demux_metadata_inspection_errors_are_terminal() {
 		reader.push(&boxed(b"moov", &moov), |_| panic!()),
 		Err(Error::Duplicate(FourCC::new(*b"chpl")))
 	);
-	assert_eq!(reader.push(&init, |_| panic!()), Err(Error::Eof));
-	assert_eq!(reader.finish(), Err(Error::Eof));
+	assert_eq!(reader.push(&init, |_| panic!()), Err(Error::State));
+	assert_eq!(reader.finish(), Err(Error::State));
 }
 
 #[test]
