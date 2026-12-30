@@ -123,17 +123,6 @@ scalar-chroma = record {
   columns-measure = λ now. now.width - now.x;
 }
 
-abbrev pub engine-peek_end {𝓁} : given.engine-peek_end-given {𝓁, _}
-engine-peek_end = record { bytes = λ now. now.i ≤ 8; bytes-measure = λ now. 8 - now.i }
-
-abbrev pub engine-impl-Engine-a-exp_golomb {𝓁} : given.engine-impl-Engine-a-exp_golomb-given {𝓁, _}
-engine-impl-Engine-a-exp_golomb = record {
-  prefix = λ now. (now.order ≤ 16) × (now.value < 2 ^ now.order);
-  prefix-measure = λ now. 17 - now.order;
-  suffix = λ now. (now.order ≤ 16) × (now.value + 2 ^ now.order ≤ 2 ^ 18);
-  suffix-measure = λ now. now.order;
-}
-
 abbrev pub dpb-remark {𝓁} : given.dpb-remark-given {𝓁, _}
 dpb-remark = record {
   frames = λ now. now.all ++ specs.remark now.which now.to now.frames-iterator ≡ specs.remark now.which now.to now.args.frames.now

@@ -1,6 +1,6 @@
 //! Typed builders for the proven H.265 hardware-encoder headers.
 
-use crate::{SliceType, api};
+use crate::{ParseError, SliceType, api};
 
 const TRAIL_R: u8 = 1;
 const IDR_W_RADL: u8 = 19;
@@ -89,6 +89,8 @@ pub enum WriteError {
 	Range,
 	/// Visible dimensions cannot be cropped from the coded dimensions.
 	Dimensions,
+	/// Allocating the header failed.
+	OutOfMemory,
 }
 
 impl std::fmt::Display for WriteError {
@@ -96,14 +98,18 @@ impl std::fmt::Display for WriteError {
 		f.write_str(match self {
 			Self::Range => "H.265 header field is outside the supported range",
 			Self::Dimensions => "visible dimensions cannot be cropped from coded dimensions",
+			Self::OutOfMemory => "out of memory",
 		})
 	}
 }
 
 impl std::error::Error for WriteError {}
 
-fn encoded(bytes: Vec<u8>, bit_length: u32) -> EncodedHeader {
-	EncodedHeader { bytes, bit_length }
+fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
+	// The builders check every field, so only an allocation can fail.
+	let bytes = written.map_err(|_| WriteError::OutOfMemory)?;
+	let bit_length = bytes.len() as u32 * 8;
+	Ok(EncodedHeader { bytes, bit_length })
 }
 
 /// Builds the VPS used by the low-latency Main-profile writer.
@@ -130,9 +136,7 @@ impl VpsBuilder {
 		if self.level_idc == 0 {
 			return Err(WriteError::Range);
 		}
-		let bytes = api::write_vps(self.level_idc, self.framerate);
-		let bits = bytes.len() as u32 * 8;
-		Ok(encoded(bytes, bits))
+		encoded(api::write_vps(self.level_idc, self.framerate))
 	}
 }
 
@@ -200,7 +204,7 @@ impl SpsBuilder {
 		{
 			return Err(WriteError::Dimensions);
 		}
-		let bytes = api::write_sps(
+		encoded(api::write_sps(
 			self.coded.0,
 			self.coded.1,
 			self.visible.0,
@@ -220,9 +224,7 @@ impl SpsBuilder {
 			self.transfer_characteristics,
 			self.matrix_coeffs,
 			self.full_range,
-		);
-		let bits = bytes.len() as u32 * 8;
-		Ok(encoded(bytes, bits))
+		))
 	}
 }
 
@@ -244,9 +246,7 @@ impl PpsBuilder {
 		} else {
 			0
 		};
-		let bytes = api::write_pps(self.tools.transform_skip, self.tools.cu_qp_delta, depth);
-		let bits = bytes.len() as u32 * 8;
-		Ok(encoded(bytes, bits))
+		encoded(api::write_pps(self.tools.transform_skip, self.tools.cu_qp_delta, depth))
 	}
 }
 
@@ -284,15 +284,13 @@ impl SliceHeaderBuilder {
 			SliceType::P => SLICE_P,
 			SliceType::I => SLICE_I,
 		};
-		let bytes = api::write_slice(
+		encoded(api::write_slice(
 			self.nal_type,
 			slice_type,
 			self.count,
 			self.tools.temporal_mvp,
 			self.tools.sao,
-		);
-		let bits = bytes.len() as u32 * 8;
-		Ok(encoded(bytes, bits))
+		))
 	}
 }
 

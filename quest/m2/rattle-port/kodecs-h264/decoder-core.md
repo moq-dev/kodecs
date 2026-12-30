@@ -24,10 +24,8 @@ focused Wave 3 `[M]` quest. The encoder's half is completed.
 - Port `kodecs-h264/src/decode/{slice,slice/cabac,slice/inter}.rs` (CABAC
   macroblock-layer parsing, MV/direct/colocated prediction, edge-emulated
   luma/chroma interpolation, explicit/implicit weighting, and macroblock
-  reconstruction over `intra.rt`, `deblock.rt`, the shared CABAC engine
-  (`engine.rt`, or `rattle/rbsp` once
-  [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md)
-  lands), `mc`, `transform`, and the entropy/MB/picture/state `.rt` cores) into
+  reconstruction over `intra.rt`, `deblock.rt`, `rattle/rbsp`'s shared CABAC
+  engine, `mc`, `transform`, and the entropy/MB/picture/state `.rt` cores) into
   `#![total]` / `#![never_panics]` `.rt` modules.
 - Port pure level/NAL-budget, scope-check, reorder, and access-unit state
   policy from `kodecs-h264/src/decode/decoder.rs` into `.rt`, while keeping
@@ -55,7 +53,3 @@ focused Wave 3 `[M]` quest. The encoder's half is completed.
 
 - linux - run decoder, conformance, reference, sanitizer, and Rattle proof
   checks here.
-
-## Related
-
-- [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md) - moves `kodecs-h264/src/engine.rt` into `rattle/rbsp`

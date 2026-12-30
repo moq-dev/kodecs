@@ -1,9 +1,11 @@
-//! The arithmetic decoding engine (9.3.4.3). H.264 has the same one, so this and its proofs are those of `kodecs-h264`.
+//! The CABAC arithmetic decoding engine that H.264 (9.3.1.2, 9.3.3.2) and H.265 (9.3.2.6, 9.3.4.3) share. They name some of its
+//! variables apart: H.265's `ivlCurrRange` and `ivlOffset` are H.264's `codIRange` and `codIOffset`. The contexts, how they start and
+//! the binarizations are each codec's own.
 
-use crate::decode::states::STATES;
+use crate::states::STATES;
 use core::slice::copy_chunk_at;
 
-/// Where `ivlCurrRange` and `ivlOffset` are in the engine's words: their 9 bits lead.
+/// Where `codIRange` and `codIOffset` are in the engine's words: their 9 bits lead.
 const ALIGN: u32 = 55;
 
 /// No data has as many bytes. An engine past the data's end counts the zeros that it reads up to here, and then stops counting,
@@ -12,18 +14,19 @@ const FAR: u64 = 1 << 60;
 
 /// The arithmetic decoding engine over the data of a slice, between two bins.
 ///
-/// After a `terminate` of 1, 9.3.2.6 needs a new one, at the byte after those that [`Engine::consumed`] counts.
+/// It has no way to go on after [`Terminated::End`], which `terminate` gives instead of an engine: a decoder then needs a new one.
+/// So that no caller keeps the old one, it isn't `Clone`.
 #[derive(Drop)]
 pub struct Engine<'a> {
     data: &'a [u8],
     /// The byte after the last one that `bits` counts. Zeros follow the data.
     pos: u64,
-    /// `ivlOffset`, and then the stream's next bits.
+    /// `codIOffset`, and then the stream's next bits.
     value: u64,
-    /// How many of the bits below `ivlOffset` count as loaded. Any past those are the stream's too, or zero, so to load them
+    /// How many of the bits below `codIOffset` count as loaded. Any past those are the stream's too, or zero, so to load them
     /// again changes nothing.
     bits: u32,
-    /// `ivlCurrRange`, and then zeros. It is 256 or more, so the first bit is set.
+    /// `codIRange`, and then zeros. It is 256 or more, so the first bit is set.
     range: u64,
     ghost renormalized: { (2 ^ 63 ≤ range) × (range % 2 ^ 55 ≡ 0) },
     ghost inside: { value < range },
@@ -31,15 +34,15 @@ pub struct Engine<'a> {
     ghost near: { (pos ≤ 2 ^ 60 + 8) × (length data.now < 2 ^ 60) },
 }
 
-/// A context variable (9.3.2.2), and the last bin that it decoded.
+/// A context variable (H.264 9.3.1.1, H.265 9.3.2.2), and the last bin that it decoded.
 #[derive(Clone, Copy, Drop)]
 pub struct Context {
-    /// `pStateIdx << 1 | valMps`, and then the bin above those 7 bits.
+    /// `pStateIdx << 1 | valMPS`, and then the bin above those 7 bits.
     word: u8,
 }
 
 impl Context {
-    /// The one of this `pStateIdx << 1 | valMps`, of which it takes the low 7 bits.
+    /// The one of this `pStateIdx << 1 | valMPS`, of which it takes the low 7 bits.
     #[inline]
     pub fn new(state: u8) -> Context
         ensures { result.word ≡ state % 128 }
@@ -47,13 +50,22 @@ impl Context {
         Context { word: state & 0x7f }
     }
 
-    /// `pStateIdx << 1 | valMps`.
+    /// `pStateIdx << 1 | valMPS`.
     #[inline]
     pub fn state(&self) -> u8
         ensures { result ≡ self.now.word % 128 }
     {
         self.word & 0x7f
     }
+}
+
+/// What a terminating bin leaves, such as that of `end_of_slice_flag`, `pcm_flag` or an `mb_type` of `I_PCM`.
+#[derive(Drop)]
+pub enum Terminated<'a> {
+    /// The bin was 0, and the engine goes on.
+    Next(Engine<'a>),
+    /// The bin was 1. This many bits of the data were read, and the engine is gone.
+    End(u64),
 }
 
 /// The 8 bytes from `pos`, with zeros past the data's end.
@@ -80,7 +92,7 @@ fn peek_end(data: &[u8], pos: u64) -> u64
 }
 
 impl<'a> Engine<'a> {
-    /// The engine at the byte `at` (9.3.2.6). It is `None` for a `ivlOffset` of 510 or 511, which no stream has there, and for
+    /// The engine at the byte `at` (H.264 9.3.1.2, H.265 9.3.2.6). It is `None` for a `codIOffset` of 510 or 511, which no stream has there, and for
     /// data of 2^60 bytes.
     pub fn start(data: &'a [u8], at: usize) -> Option<Engine<'a>>
         ensures { (it : _) → result ≡ Some it → specs.range it ≡ 510 }
@@ -110,7 +122,7 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// How many bits it has taken, with those in `ivlOffset`, and the zeros past the data's end.
+    /// How many bits it has taken, with those in `codIOffset`, and the zeros past the data's end.
     #[inline]
     pub fn consumed(&self) -> u64
         ensures { result ≡ specs.consumed self.now }
@@ -118,7 +130,7 @@ impl<'a> Engine<'a> {
         8 * self.pos - self.bits as u64
     }
 
-    /// `ivlOffset`.
+    /// `codIOffset`.
     #[inline]
     pub fn offset(&self) -> u64
         ensures { (result ≡ specs.offset self.now) × (result < specs.range self.now) }
@@ -126,7 +138,7 @@ impl<'a> Engine<'a> {
         self.value >> ALIGN
     }
 
-    /// `ivlCurrRange`.
+    /// `codIRange`.
     #[inline]
     pub fn range(&self) -> u64
         ensures { (result ≡ specs.range self.now) × (256 ≤ result) × (result < 512) }
@@ -147,7 +159,7 @@ impl<'a> Engine<'a> {
         *self = Engine { data: self.data, pos, value: word, bits: self.bits + 8 * bytes, range: self.range };
     }
 
-    /// `DecodeDecision` (9.3.4.3.2) with this context.
+    /// `DecodeDecision` (H.264 9.3.3.2.1, H.265 9.3.4.3.2) with this context.
     #[inline(always)]
     pub fn decision(&mut self, ctx: &mut Context) -> bool
         ensures bin { result ≡ specs.bin ctx.old.word (specs.range self.old) (specs.offset self.old) }
@@ -159,7 +171,7 @@ impl<'a> Engine<'a> {
             self.refill();
         }
         let state = STATES[(ctx.word & 0x7f) as usize];
-        // Bits 7 and 6 of `ivlCurrRange`, times 8.
+        // Bits 7 and 6 of `codIRange`, times 8.
         let quarter = (self.range >> (ALIGN + 3)) as u32 & 0x18;
         let lps = ((state << quarter) >> ALIGN & 0xff) << ALIGN;
         let mps = self.range - lps;
@@ -173,7 +185,7 @@ impl<'a> Engine<'a> {
         next >= 0x80
     }
 
-    /// Renormalizes (9.3.4.3.3) at once: as many steps as `range` has zeros before it, and never over 7.
+    /// Renormalizes (H.264 9.3.3.2.2, H.265 9.3.4.3.3) at once: as many steps as `range` has zeros before it, and never over 7.
     #[inline(always)]
     fn shifted(&self, value: u64, range: u64) -> Engine<'a>
         requires { (8 ≤ self.now.bits) × (2 ^ 56 ≤ range) × (range % 2 ^ 55 ≡ 0) × (value < range) × (range < 2 ^ 64) }
@@ -189,7 +201,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// `DecodeBypass` (9.3.4.3.4).
+    /// `DecodeBypass` (H.264 9.3.3.2.3, H.265 9.3.4.3.4).
     #[inline(always)]
     pub fn bypass(&mut self) -> bool
         ensures range { specs.range self.new ≡ specs.range self.old }
@@ -198,7 +210,7 @@ impl<'a> Engine<'a> {
         if self.bits < 8 {
             self.refill();
         }
-        // To double `ivlOffset` would overflow the word, so this halves `ivlCurrRange` first.
+        // To double `codIOffset` would overflow the word, so this halves `codIRange` first.
         let half = self.range >> 1;
         let (rest, is_zero) = self.value.overflowing_sub(half);
         let value = core::hint::select_unpredictable(is_zero, self.value, rest) << 1;
@@ -206,29 +218,27 @@ impl<'a> Engine<'a> {
         !is_zero
     }
 
-    /// `DecodeTerminate` (9.3.4.3.5). A 1 leaves the engine as it was, since the last bit in `ivlOffset` is then the last that it reads.
+    /// `DecodeTerminate` (H.264 9.3.3.2.4, H.265 9.3.4.3.5). After a 1 it doesn't renormalize, so the last bit in `codIOffset` is the last that it reads.
     #[inline]
-    pub fn terminate(&mut self) -> bool
+    pub fn terminate(self) -> Terminated<'a>
         ensures goes_on {
-            result ≡ false
-            → (specs.offset self.old < specs.range self.old - 2) × (specs.range self.new ≡ specs.renormalized (specs.range self.old - 2))
-              × (specs.consumed self.new ≤ specs.consumed self.old + 1)
+            (it : _) → result ≡ types.Next it
+            → (specs.offset self < specs.range self - 2) × (specs.range it ≡ specs.renormalized (specs.range self - 2))
+              × (specs.consumed it ≤ specs.consumed self + 1)
         }
-        ensures ends { result ≡ true → (specs.range self.old - 2 ≤ specs.offset self.old) × (specs.consumed self.new ≡ specs.consumed self.old) }
+        ensures ends { (consumed : _) → result ≡ types.End consumed → (specs.range self - 2 ≤ specs.offset self) × (consumed ≡ specs.consumed self) }
     {
-        let range = self.range - (2 << ALIGN);
-        if self.value >> ALIGN >= range >> ALIGN {
-            return true;
+        let consumed = self.consumed();
+        let mut it = self;
+        if it.bits < 8 {
+            it.refill();
         }
-        if self.bits < 8 {
-            self.refill();
-        }
-        *self = self.shifted(self.value, range);
-        false
+        let range = it.range - (2 << ALIGN);
+        if it.value >= range { Terminated::End(consumed) } else { Terminated::Next(it.shifted(it.value, range)) }
     }
 
-    /// This many bypass bins, the first of which is the most significant.
-    #[inline]
+    /// A fixed-length code of this many bypass bins.
+    #[inline(always)]
     pub fn bypasses(&mut self, count: u32) -> u32
         requires { count ≤ 31 }
         ensures { result < 2 ^ count }
@@ -240,8 +250,8 @@ impl<'a> Engine<'a> {
         value
     }
 
-    /// An EGk code (9.3.3.3), in bypass bins. It is `None` for one with a 1 at 2^16 or more, and
-    /// for an order over 16.
+    /// The suffix of order `k` of H.264's UEGk code (9.3.2.3), or H.265's EGk code (9.3.3.3), in bypass bins. It is `None` for one
+    /// with a 1 at 2^16 or more, and for an order over 16.
     pub fn exp_golomb(&mut self, k: u32) -> Option<u32> {
         if k > 16 {
             return None;

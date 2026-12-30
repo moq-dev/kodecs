@@ -12,15 +12,9 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next, written_
 from native.List use get_elem?-eq-none, take-take, take_of_length-le
 from Rattle.alloc.specs.Lemmas.Rules use joining
 
-pub mod Bins
 pub mod Blend
-pub mod Decision
-pub mod EncodeCabac
 pub mod EncodeKernels
 pub mod Frames
-pub mod Registers
-pub mod States
-pub mod Steps
 pub mod Chroma
 pub mod Lanes
 pub mod Luma
@@ -50,7 +44,6 @@ pub mod Unescape
 pub mod DecodeCabac
 
 pub ruleset default_tactic = (auto)
-pub ruleset engine-default_tactic = (with_powers)
 pub ruleset luma-default_tactic = (with_powers, lanes)
 pub ruleset chroma-default_tactic = (with_powers, lanes, weighted)
 pub ruleset blend-default_tactic = (with_powers, lanes)

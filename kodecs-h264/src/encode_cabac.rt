@@ -1,6 +1,6 @@
 //! Macroblock binarization (7.3.5, 9.3.2) in each worker, then arithmetic coding
 //! (9.3.4) in slice order. Only the latter depends on all earlier rows.
-use crate::states::STATES;
+use rbsp::states::{normalize, transition};
 
 // Each operation holds a context over its bin, a terminating bin (ctxIdx 276),
 // or up to eight bypass bins with their count above the low byte.
@@ -13,29 +13,6 @@ const BYPASS: u16 = 0x8000;
 const PCM_BITS: usize = 3072 + 24;
 const PCM_BINS: usize = 96 + PCM_BITS * 32 / 24;
 pub(crate) const MAX_MB_BITS: usize = 128 + 3072;
-
-/// The bytes of Tables 9-44 and 9-45 shared with the decoder.
-#[inline(always)]
-pub fn transition(state: u8, quarter: u32, bin: bool) -> (u32, u8)
-    ensures { (2 ≤ result.0) × (result.0 ≤ 240) }
-{
-    let word = STATES[(state & 127) as usize];
-    let lps = (word << (8 * (quarter & 3)) >> 55) as u32 & 255;
-    let mps = bin == (state & 1 != 0);
-    let next = if mps { word >> 8 } else { word };
-    (lps, (next & 127) as u8)
-}
-
-/// Renormalization puts the leading one back in bit 8.
-#[inline(always)]
-fn normalize(range: u32) -> (u32, u32)
-    requires { (2 ≤ range) × (range < 512) }
-    ensures { (256 ≤ result.0) × (result.0 < 512) × (result.1 ≤ 7) }
-{
-    let aligned = (range as u64) << 55;
-    let shift = aligned.leading_zeros();
-    ((aligned << shift >> 55) as u32, shift)
-}
 
 #[derive(Clone, Copy, Drop)]
 pub struct States {

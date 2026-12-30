@@ -143,7 +143,7 @@ fn rust_stream_cases(bytes: &[u8]) -> u64 {
 								independent = Some(header);
 							} else if let Some(from) = independent.as_ref() {
 								let mut whole = header;
-								whole.inherit(from);
+								whole.inherit(from).unwrap();
 								whole.hash(&mut hash);
 							}
 						}
@@ -183,7 +183,7 @@ fn rust_parser_replays_all_recorded_streams() {
 		// keeping the generated translation parity check above as the wire-level oracle.
 		digest.write(&rust_stream_cases(&input).to_le_bytes());
 	}
-	assert_eq!(digest.finish(), 0x0885_4e49_c118_1822);
+	assert_eq!(digest.finish(), 0x4cb7_1810_9eb3_5b1a);
 }
 
 fn sps_from(bytes: &[u8]) -> Result<Sps, ParseError> {
@@ -1297,7 +1297,7 @@ fn fixtures_read_their_fields() {
 	assert!(parser.vps(0).is_some());
 }
 
-/// A slice or PPS naming a parameter set the parser lacks is refused, and a changed SPS reads
+/// A slice naming a parameter set the parser lacks is refused, and a changed SPS reads
 /// the PPSes parsed against the old one again.
 #[test]
 fn parameter_sets_bind() {
@@ -1306,8 +1306,9 @@ fn parameter_sets_bind() {
 	let (sps, pps, idr) = (find(33), find(34), find(20));
 
 	let mut parser = Parser::new(MAX_BYTES);
-	assert_eq!(parser.parse_pps(pps).unwrap_err(), ParseError::MissingSps(0));
 	assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::MissingPps(0));
+	assert_eq!(parser.parse_pps(pps), Ok(0));
+	assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::MissingSps(0));
 	assert_eq!(parser.parse_slice(sps).unwrap_err(), ParseError::NalType(33));
 
 	parser.parse_sps(sps).unwrap();
@@ -1348,6 +1349,86 @@ fn parameter_sets_bind() {
 	parser.parse_sps(sps).unwrap();
 	assert!(Arc::ptr_eq(&staged_sps, &staged.sps(0).unwrap()));
 	assert!(Arc::ptr_eq(&staged_pps, &staged.pps(0).unwrap()));
+}
+
+/// A PPS before its SPS waits for it, and reads as it does after it.
+#[test]
+fn pps_before_its_sps() {
+	let units = units("main_64x64_bframes_10f.h265");
+	let find = |kind: u8| *units.iter().find(|nalu| nalu.kind() == kind).unwrap();
+	let (sps, pps, idr) = (find(33), find(34), find(20));
+	let mut ordered = Parser::new(MAX_BYTES);
+	ordered.parse_sps(&sps).unwrap();
+	ordered.parse_pps(&pps).unwrap();
+	let expected = (ordered.pps(0), ordered.parse_slice(&idr));
+	assert!(expected.0.is_some() && expected.1.is_ok());
+
+	let mut parser = Parser::new(MAX_BYTES);
+	match parser.parse(pps.data()).unwrap() {
+		Unit::PendingPps { id, sps_id, nalu } => assert_eq!((id, sps_id, nalu.data()), (0, 0, pps.data())),
+		_ => panic!("the PPS waits for its SPS"),
+	}
+	assert!(parser.pps(0).is_none());
+	assert_eq!(parser.parse_slice(&idr).unwrap_err(), ParseError::MissingSps(0));
+	// An SPS of another id leaves it waiting.
+	let other = synthetic(&[&HEAD[..7], &[Ue(3)], &HEAD[8..], BLOCKS, &[U(1, 0)], END]);
+	assert_eq!(parser.parse_sps(&Nalu::new(&other, MAX_BYTES).unwrap()), Ok(3));
+	assert!(parser.pps(0).is_none());
+	let waiting = parser.clone();
+
+	assert_eq!(parser.parse_sps(&sps), Ok(0));
+	assert_eq!((parser.pps(0), parser.parse_slice(&idr)), expected);
+	assert!(waiting.pps(0).is_none());
+	assert!(matches!(parser.parse(pps.data()), Ok(Unit::Pps { .. })));
+}
+
+/// A PPS that is malformed against the SPS it waited for is dropped, and the SPS stays.
+#[test]
+fn malformed_pending_pps() {
+	let units = units("main_64x64_bframes_10f.h265");
+	let find = |kind: u8| *units.iter().find(|nalu| nalu.kind() == kind).unwrap();
+	let (sps, pps, idr) = (find(33), find(34), find(20));
+
+	// Both of its ids read, but it ends inside its other fields.
+	let short = Nalu::new(&pps.data()[..3], MAX_BYTES).unwrap();
+	let mut parser = Parser::new(MAX_BYTES);
+	assert_eq!(parser.parse_pps(&short), Ok(0));
+	assert_eq!(parser.parse_sps(&sps), Ok(0));
+	assert!(parser.sps(0).is_some() && parser.pps(0).is_none());
+	assert_eq!(parser.parse_slice(&idr).unwrap_err(), ParseError::MissingPps(0));
+	// After the SPS it is refused at once.
+	assert!(parser.parse_pps(&short).is_err());
+	parser.parse_pps(&pps).unwrap();
+	parser.parse_slice(&idr).unwrap();
+
+	// A forbidden byte sequence is refused before the SPS comes, and removes what waited.
+	let damaged = [pps.data(), &[0, 0, 0, 0xff]].concat();
+	let mut parser = Parser::new(MAX_BYTES);
+	parser.parse_pps(&pps).unwrap();
+	assert!(parser.parse_pps(&Nalu::new(&damaged, MAX_BYTES).unwrap()).is_err());
+	parser.parse_sps(&sps).unwrap();
+	assert_eq!(parser.parse_slice(&idr).unwrap_err(), ParseError::MissingPps(0));
+}
+
+/// PPSs that wait together hold no more bytes than one NAL unit may.
+#[test]
+fn pending_pps_budget() {
+	const LIMIT: usize = 100;
+	// PPS `id` of SPS 0, with a payload of `len` bytes.
+	let pps = |id: u32, len: usize| {
+		let mut payload = rbsp(&[&[Ue(id), Ue(0)]]).0;
+		payload.resize(len, 0xff);
+		[&[0x44, 0x01][..], &payload].concat()
+	};
+	let mut parser = Parser::new(LIMIT);
+	let mut parse = |id, len| parser.parse_pps(&Nalu::new(&pps(id, len), LIMIT).unwrap());
+	assert_eq!(parse(0, 60), Ok(0));
+	assert_eq!(parse(1, 40), Ok(1));
+	assert_eq!(parse(2, 4), Err(ParseError::Budget));
+	// One that replaces another frees its bytes, and a refused one leaves none.
+	assert_eq!(parse(0, 60), Ok(0));
+	assert_eq!(parse(0, 61), Err(ParseError::Budget));
+	assert_eq!(parse(2, 60), Ok(2));
 }
 
 #[test]
@@ -1761,7 +1842,7 @@ fn dependent_segments_inherit() {
 
 	slice.dependent_slice_segment_flag = true;
 	slice.segment_address = 3;
-	slice.inherit(&independent);
+	slice.inherit(&independent).unwrap();
 	assert_eq!(slice.type_, independent.type_);
 	assert_eq!(slice.segment_address, 3);
 	assert_eq!(slice.pic_order_cnt_lsb, independent.pic_order_cnt_lsb);

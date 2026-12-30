@@ -4,8 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod Decision {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.kodecs_h264.crate.contracts {𝓁} use states-STATES-value as STATES
-from Rattle.kodecs_h264.crate.proofs.States {𝓁} use Row, least, on_lps, on_mps, packed, row
+from Rattle.rbsp.crate.contracts {𝓁} use states-STATES-value as STATES
+from Rattle.rbsp.crate.proofs.States {𝓁} use Row, least, on_lps, on_mps, packed, row
 from native.Bits use bit_and-two-pow-sub-one
 from native.Bool use eq_of_all_below, ltb
 from native.List use get_or

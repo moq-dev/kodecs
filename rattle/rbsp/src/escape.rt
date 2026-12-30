@@ -1,11 +1,16 @@
 //! The bytes that keep start codes out of a unit.
 use core::slice::words::find_byte;
 
+use crate::Error;
+
 /// The payload without those bytes, up to the first place that is wrong, and whether there is none.
-pub fn unescape(payload: &[u8]) -> (Vec<u8>, bool)
-    ensures { length result.0 ≤ length payload.now }
+pub fn unescape(payload: &[u8]) -> Result<(Vec<u8>, bool), Error>
+    ensures { (it : _) → result ≡ Ok it → length it.0 ≤ length payload.now }
 {
-    let mut out = Vec::with_capacity(payload.len());
+    let mut out = Vec::new();
+    if out.try_reserve_exact(payload.len()).is_err() {
+        return Err(Error::OutOfMemory);
+    }
     // Where what isn't copied yet starts.
     let mut from = 0;
     let mut at = 0;
@@ -20,49 +25,59 @@ pub fn unescape(payload: &[u8]) -> (Vec<u8>, bool)
         } else if payload[at] != 0 || payload[at + 1] != 0 {
             at += 1;
         } else {
-            out.extend_from_slice(&payload[from..at + 2]);
+            append(&mut out, &payload[from..at + 2])?;
             if third != 3 || payload.len() - at > 3 && payload[at + 3] > 3 {
-                return (out, false);
+                return Ok((out, false));
             }
             at += 3;
             from = at;
         }
     }
-    out.extend_from_slice(&payload[from..]);
-    (out, true)
+    append(&mut out, &payload[from..])?;
+    Ok((out, true))
 }
 
-/// Appends a payload with those bytes.
-pub fn escape(payload: &[u8], out: &mut Vec<u8>) {
+/// Appends a payload with those bytes. Without memory `out` keeps a part of them.
+pub fn escape(payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     let mut zeros: u32 = 0;
     let mut from = 0;
     'bytes: while from < payload.len() {
         let Some(relative) = find_byte(0, &payload[from..]) else {
             let byte = payload[from];
-            if zeros == 2 && byte <= 3 { out.push(3); }
-            out.extend_from_slice(&payload[from..]);
+            if zeros == 2 && byte <= 3 { out.try_push(3).map_err(|_| Error::OutOfMemory)?; }
+            append(out, &payload[from..])?;
             zeros = 0;
             break;
         };
         let zero = from + relative;
         if zero > from {
             let byte = payload[from];
-            if zeros == 2 && byte <= 3 { out.push(3); }
-            out.extend_from_slice(&payload[from..zero]);
+            if zeros == 2 && byte <= 3 { out.try_push(3).map_err(|_| Error::OutOfMemory)?; }
+            append(out, &payload[from..zero])?;
             zeros = 0;
             from = zero;
         } else {
             if zeros == 2 {
-                out.push(3);
+                out.try_push(3).map_err(|_| Error::OutOfMemory)?;
                 zeros = 0;
             }
-            out.push(0);
+            out.try_push(0).map_err(|_| Error::OutOfMemory)?;
             zeros += 1;
             from += 1;
         }
     }
     // Zeros at the end would count as padding.
     if zeros == 2 {
-        out.push(3);
+        out.try_push(3).map_err(|_| Error::OutOfMemory)?;
     }
+    Ok(())
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ Ok _ → length out.new ≡ length out.old + length bytes.now }
+{
+    if out.try_extend_from_copies(bytes).is_err() {
+        return Err(Error::OutOfMemory);
+    }
+    Ok(())
 }

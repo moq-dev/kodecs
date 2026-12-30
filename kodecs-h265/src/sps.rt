@@ -179,7 +179,7 @@ struct Pcm {
 }
 
 /// The conformance window (7.4.3.2.1), in chroma samples.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct ConformanceWindow {
     pub left: u32,
     pub right: u32,
@@ -188,7 +188,7 @@ pub struct ConformanceWindow {
 }
 
 /// PCM sample syntax, present when `pcm_enabled_flag` is set.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct PcmInfo {
     pub sample_bit_depth_luma_minus1: u8,
     pub sample_bit_depth_chroma_minus1: u8,
@@ -198,7 +198,7 @@ pub struct PcmInfo {
 }
 
 /// The long-term reference pictures signalled by an SPS.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct LongTermRefPics {
     pub count: u8,
     pub poc_lsb: [u32; 32],
@@ -206,7 +206,7 @@ pub struct LongTermRefPics {
 }
 
 /// The SPS multilayer extension (F.7.3.2.2.4).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct SpsMultilayerExtension {
     pub inter_view_mv_vert_constraint_flag: bool,
 }
@@ -297,13 +297,13 @@ fn read_colours(r: &mut BitReader<'_>, count: u8, depth: u32) -> Result<Vec<u16>
 {
     let mut all = Vec::new();
     'colours: for _ in 0..count {
-        all.push(r.bits16(depth)?);
+        all.try_push(r.bits16(depth)?).map_err(|_| ParseError::OutOfMemory)?;
     }
     Ok(all)
 }
 
 /// `sps_range_extension` (7.3.2.2.2).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct SpsRangeExtension {
     /// `transform_skip_rotation_enabled_flag`.
     pub transform_skip_rotation_enabled_flag: bool,
@@ -356,7 +356,7 @@ impl SpsRangeExtension {
 }
 
 /// `sps_scc_extension` (7.3.2.2.3), for screen content.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct SpsSccExtension {
     /// `sps_curr_pic_ref_enabled_flag`.
     pub curr_pic_ref_enabled_flag: bool,
@@ -495,7 +495,7 @@ fn weight_offsets(high_precision: bool, depth_minus8: u8) -> u32
 }
 
 /// A corner of a [`Rect`].
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Point {
     /// From the left.
     pub x: u32,
@@ -504,7 +504,7 @@ pub struct Point {
 }
 
 /// A part of a picture, in luma samples.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Rect {
     /// Its first sample.
     pub min: Point,
@@ -513,7 +513,7 @@ pub struct Rect {
 }
 
 /// A sequence parameter set (7.3.2.2.1), with what 7.4.3.2.1 derives from it.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Sps {
     /// `sps_video_parameter_set_id`.
     pub video_parameter_set_id: u8,
@@ -635,7 +635,7 @@ impl Sps {
     /// Reads the id from the escaped SPS payload without validating the rest of the SPS.
     pub fn peek_id(nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::SPS)?;
-        let (payload, _) = unescape(nalu.payload());
+        let (payload, _) = unescape(nalu.payload())?;
         let mut r = BitReader::new(&payload)?;
         r.skip(4)?;
         let max_sub_layers_minus1 = r.bits8(3)?;
@@ -804,7 +804,7 @@ impl Sps {
 
 /// Catalog fields from an SPS, retaining them when its VUI or trailing syntax
 /// is damaged. The decoder-facing [`Sps::parse`] remains strict.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct SpsMetadata {
     pub video_parameter_set_id: u8,
     pub max_sub_layers_minus1: u8,
@@ -833,7 +833,7 @@ impl SpsMetadata {
     pub fn parse(nalu: &Nalu<'_>) -> Result<SpsMetadata, ParseError> {
         nalu.expect(nal::SPS)?;
         ensure(nalu.temporal_id() == 0, "nuh_temporal_id_plus1")?;
-        let (payload, valid) = unescape(nalu.payload());
+        let (payload, valid) = unescape(nalu.payload())?;
         let mut r = BitReader::new(&payload)?;
 
         let video_parameter_set_id = r.bits8(4)?;
@@ -950,7 +950,7 @@ fn read_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> Result<(bool, V
     ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it.1.hrd_parameters }
 {
     if !r.flag()? {
-        return Ok((false, Vui::inferred()));
+        return Ok((false, Vui::inferred()?));
     }
     let read = Vui::read(r, max_sub_layers_minus1, true)?;
     Ok((true, read))
@@ -977,7 +977,7 @@ fn read_sets(r: &mut BitReader<'_>, max_pics: u8) -> Result<Vec<ShortTermRefPicS
     let mut all = Vec::new();
     'sets: for i in 0..count {
         let set = ShortTermRefPicSet::read(r, &all, i, count, max_pics)?;
-        all.push(set);
+        all.try_push(set).map_err(|_| ParseError::OutOfMemory)?;
     }
     Ok(all)
 }

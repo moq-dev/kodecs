@@ -70,7 +70,7 @@ struct Prediction {
 }
 
 /// `st_ref_pic_set` (7.3.7), with the pictures that 7.4.8 derives.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct ShortTermRefPicSet {
     /// `inter_ref_pic_set_prediction_flag`.
     pub inter_ref_pic_set_prediction_flag: bool,

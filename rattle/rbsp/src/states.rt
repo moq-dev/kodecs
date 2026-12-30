@@ -1,10 +1,10 @@
-//! Tables 9-52 and 9-53, packed.
+//! The state transitions of CABAC, which are the same in H.264 (tables 9-44 and 9-45) and H.265 (tables 9-52 and 9-53), packed.
 
-/// What a bin needs of its context `pStateIdx << 1 | valMps`, in one word. The first byte is the context after an LPS, and the
+/// What a bin needs of its context `pStateIdx << 1 | valMPS`, in one word. The first byte is the context after an LPS, and the
 /// second after an MPS, each with the bin itself above it. The four bytes from bit 31 on are the ranges of an LPS, so that a
-/// shift by 8 times `qRangeIdx` puts that range where `ivlCurrRange` is. The invariant on `Engine` rests on them, and
-/// `proofs/Decode/States.antt` shows that they are the standard's.
-pub const STATES: [u64; 128] = [
+/// shift by 8 times `qCodIRangeIdx` puts that range where `codIRange` is. The invariant on `Engine` rests on them, and
+/// `proofs/States.antt` shows that they are the standard's.
+pub(crate) const STATES: [u64; 128] = [
     0x4058687800000281, 0x4058687800008300, 0x4053e2f180000480, 0x4053e2f180008501, 0x404f5dec00000682, 0x404f5dec00008703,
     0x3dcb596680000884, 0x3dcb596680008905, 0x3a4754e180000a84, 0x3a4754e180008b05, 0x37c3d05c80000c88, 0x37c3d05c80008d09,
     0x34c04c5780000e88, 0x34c04c5780008f09, 0x323d48530000108a, 0x323d48530000910b, 0x2fba44cf0000128c, 0x2fba44cf0000930d,
@@ -28,3 +28,27 @@ pub const STATES: [u64; 128] = [
     0x0304048580007aca, 0x030404858000fb4b, 0x0303848500007ccc, 0x030384850000fd4d, 0x0303840480007ccc, 0x030384048000fd4d,
     0x0101010100007efe, 0x010101010000ff7f,
 ];
+
+/// The range of an LPS and the next context for an encoder's bin, by the table that `Engine` decodes with. `quarter` is
+/// `qCodIRangeIdx`, of which it takes the low 2 bits.
+#[inline(always)]
+pub fn transition(state: u8, quarter: u32, bin: bool) -> (u32, u8)
+    ensures { (2 ≤ result.0) × (result.0 ≤ 240) }
+{
+    let word = STATES[(state & 127) as usize];
+    let lps = (word << (8 * (quarter & 3)) >> 55) as u32 & 255;
+    let mps = bin == (state & 1 != 0);
+    let next = if mps { word >> 8 } else { word };
+    (lps, (next & 127) as u8)
+}
+
+/// Renormalizes an encoder's range, whose leading one goes back to bit 8, and gives how many bits that shifts out.
+#[inline(always)]
+pub fn normalize(range: u32) -> (u32, u32)
+    requires { (2 ≤ range) × (range < 512) }
+    ensures { (256 ≤ result.0) × (result.0 < 512) × (result.1 ≤ 7) }
+{
+    let aligned = (range as u64) << 55;
+    let shift = aligned.leading_zeros();
+    ((aligned << shift >> 55) as u32, shift)
+}

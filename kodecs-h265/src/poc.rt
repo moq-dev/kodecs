@@ -25,7 +25,7 @@ pub fn au_boundary(nal: &[u8]) -> Result<(bool, bool), ParseError> {
 }
 
 /// The derived picture order count.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct PocOutput {
     /// `PicOrderCntMsb`, which fits an `i32`.
     pub pic_order_cnt_msb: i64,

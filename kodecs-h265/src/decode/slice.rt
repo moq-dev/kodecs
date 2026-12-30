@@ -2,6 +2,7 @@
 //! segments (9.3.1).
 
 use rbsp::bits::MAX_BYTES;
+use rbsp::engine::{Context, Engine};
 
 use crate::error::{ensure, ParseError};
 use crate::nal::Nalu;
@@ -12,7 +13,6 @@ use crate::sps::Sps;
 use super::cabac::Cabac;
 use super::contexts::{self, CONTEXTS};
 use super::ctu::{Ctu, Sao};
-use super::engine::{Context, Engine};
 use super::params::{Params, Slice};
 use super::syntax::{padded, Edge, Syntax};
 
@@ -245,7 +245,7 @@ impl Picture {
         Ok(Segment {
             syntax: Syntax {
                 data: data.bytes.as_slice(),
-                cabac: Cabac { engine, contexts },
+                cabac: Cabac::new(engine, contexts),
                 params: self.params,
                 slice,
                 width: 0,
@@ -299,8 +299,8 @@ impl Picture {
             self.wavefront = syntax.cabac.contexts;
         }
 
-        let last = syntax.cabac.engine.terminate();
-        ensure(syntax.cabac.engine.consumed().div_ceil(8) <= syntax.data.len() as u64, "slice_segment_data")?;
+        let last = syntax.cabac.terminate();
+        ensure(syntax.cabac.consumed().div_ceil(8) <= syntax.data.len() as u64, "slice_segment_data")?;
         let next = self.after(place);
         if last {
             self.end(segment, next)?;
@@ -324,8 +324,8 @@ impl Picture {
     /// Ends the substream, and starts that of a tile or of a row.
     fn substream(&self, segment: &mut Segment<'_>, next: Place) -> Result<(), ParseError> {
         let syntax = &mut segment.syntax;
-        ensure(syntax.cabac.engine.terminate(), "end_of_subset_one_bit")?;
-        let at = padded(syntax.data, syntax.cabac.engine.consumed(), "alignment_bit_equal_to_zero")?;
+        ensure(syntax.cabac.terminate(), "end_of_subset_one_bit")?;
+        let at = padded(syntax.data, syntax.cabac.consumed(), "alignment_bit_equal_to_zero")?;
         // The entry points count the bytes that are gone (7.4.7.1).
         let mut size = at.saturating_sub(segment.start) as u64;
         let escapes = segment.escapes;
@@ -341,7 +341,7 @@ impl Picture {
         segment.start = at;
         let Some(engine) = Engine::start(syntax.data, at) else { return Err(ParseError::Invalid("ivlOffset")) };
         let slice = syntax.slice;
-        syntax.cabac = Cabac { engine, contexts: self.contexts(next, slice, false) };
+        syntax.cabac = Cabac::new(engine, self.contexts(next, slice, false));
         syntax.qp = slice.qp.max(0).min(51) as u8;
         Ok(())
     }
@@ -353,7 +353,7 @@ impl Picture {
             ensure(!segment.crossed || self.starts_tile(next), "end_of_slice_segment_flag")?;
         }
         let syntax = &segment.syntax;
-        let mut at = padded(syntax.data, syntax.cabac.engine.consumed(), "rbsp_alignment_zero_bit")?;
+        let mut at = padded(syntax.data, syntax.cabac.consumed(), "rbsp_alignment_zero_bit")?;
         // `cabac_zero_words` may follow.
         'zeros: while at < syntax.data.len() {
             ensure(syntax.data[at] == 0, "cabac_zero_words")?;

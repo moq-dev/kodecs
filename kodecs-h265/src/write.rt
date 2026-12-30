@@ -6,6 +6,8 @@
 
 use rbsp::escape::escape;
 
+use crate::error::{copied, ParseError};
+
 const TRAIL_R: u8 = 1;
 const IDR_W_RADL: u8 = 19;
 const VPS: u8 = 32;
@@ -22,12 +24,14 @@ struct BitWriter {
     bytes: Vec<u8>,
     current: u8,
     filled: u32,
+    /// Whether there was no memory for a byte. Then `finish` fails.
+    failed: bool,
     ghost within: { filled ≤ 7 },
 }
 
 impl BitWriter {
     fn new() -> BitWriter {
-        BitWriter { bytes: Vec::new(), current: 0, filled: 0 }
+        BitWriter { bytes: Vec::new(), current: 0, filled: 0, failed: false }
     }
 
     fn bit(&mut self, value: bool) {
@@ -36,7 +40,7 @@ impl BitWriter {
         }
         self.filled += 1;
         if self.filled == 8 {
-            self.bytes.push(self.current);
+            self.failed |= self.bytes.try_push(self.current).is_err();
             self.current = 0;
             self.filled = 0;
         }
@@ -84,20 +88,19 @@ impl BitWriter {
         padding
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> Result<Vec<u8>, ParseError> {
         if self.filled != 0 {
-            self.bytes.push(self.current);
+            self.failed |= self.bytes.try_push(self.current).is_err();
         }
-        self.bytes
+        if self.failed { Err(ParseError::OutOfMemory) } else { Ok(self.bytes) }
     }
 }
 
-fn nal(kind: u8, rbsp: &[u8]) -> Vec<u8> {
+fn nal(kind: u8, rbsp: &[u8]) -> Result<Vec<u8>, ParseError> {
     // forbidden_zero_bit, nal_unit_type, nuh_layer_id 0, temporal_id_plus1 1.
-    let mut out = Vec::with_capacity(rbsp.len() + 8);
-    out.extend_from_slice(&[0, 0, 0, 1, kind << 1, 1]);
-    escape(rbsp, &mut out);
-    out
+    let mut out = copied(&[0, 0, 0, 1, kind << 1, 1])?;
+    escape(rbsp, &mut out)?;
+    Ok(out)
 }
 
 fn ue_length(coded: u32) -> u32
@@ -166,7 +169,7 @@ fn profile_tier_level(w: &mut BitWriter, level_idc: u8) {
 }
 
 /// Writes the VA-API VPS for one temporal layer.
-pub fn write_vps(level_idc: u8, framerate: u32) -> Vec<u8> {
+pub fn write_vps(level_idc: u8, framerate: u32) -> Result<Vec<u8>, ParseError> {
     let mut w = BitWriter::new();
     w.bits(4, 0);
     w.bit(true);
@@ -185,7 +188,7 @@ pub fn write_vps(level_idc: u8, framerate: u32) -> Vec<u8> {
     w.ue(0);
     w.bit(false);
     w.trailing();
-    let rbsp = w.finish();
+    let rbsp = w.finish()?;
     nal(VPS, &rbsp)
 }
 
@@ -210,7 +213,7 @@ pub fn write_sps(
     transfer_characteristics: u8,
     matrix_coeffs: u8,
     full_range: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ParseError> {
     let mut w = BitWriter::new();
     w.bits(4, 0);
     w.bits(3, 0);
@@ -280,12 +283,12 @@ pub fn write_sps(
     w.ue(15);
     w.bit(false);
     w.trailing();
-    let rbsp = w.finish();
+    let rbsp = w.finish()?;
     nal(SPS, &rbsp)
 }
 
 /// Writes the VA-API PPS.
-pub fn write_pps(transform_skip: bool, cu_qp_delta: bool, diff_cu_qp_delta_depth: u32) -> Vec<u8> {
+pub fn write_pps(transform_skip: bool, cu_qp_delta: bool, diff_cu_qp_delta_depth: u32) -> Result<Vec<u8>, ParseError> {
     let mut w = BitWriter::new();
     w.ue(0);
     w.ue(0);
@@ -319,7 +322,7 @@ pub fn write_pps(transform_skip: bool, cu_qp_delta: bool, diff_cu_qp_delta_depth
     w.bit(false);
     w.bit(false);
     w.trailing();
-    let rbsp = w.finish();
+    let rbsp = w.finish()?;
     nal(PPS, &rbsp)
 }
 
@@ -330,7 +333,7 @@ pub fn write_slice(
     count: u32,
     temporal_mvp: bool,
     sao: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ParseError> {
     let mut w = BitWriter::new();
     w.bit(true);
     if nal_type == IDR_W_RADL {
@@ -367,6 +370,6 @@ pub fn write_slice(
     w.se(0);
     w.bit(false);
     w.trailing();
-    let rbsp = w.finish();
+    let rbsp = w.finish()?;
     nal(nal_type, &rbsp)
 }

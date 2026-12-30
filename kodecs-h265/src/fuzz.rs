@@ -49,7 +49,7 @@ pub fn stream(data: &[u8]) {
 				if !header.dependent_slice_segment_flag {
 					independent = Some(slice);
 				} else if let Some(header) = &independent {
-					slice.inherit(header);
+					slice.inherit(header).expect("memory for a slice header");
 					assert_eq!(slice.type_, header.type_);
 				}
 			}

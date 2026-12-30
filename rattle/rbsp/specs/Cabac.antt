@@ -1,6 +1,6 @@
--- What the CABAC engine computes (9.3.4.3).
+-- What the CABAC engine computes (H.264 9.3.3.2, H.265 9.3.4.3).
 from Prim.Native.Nat use log2, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.kodecs_h265.types use decode-engine-Engine as Engine
+from Rattle.rbsp.types use engine-Engine as Engine
 from native.Bool use eqb, ltb
 from native.List use get_or
 from std.Bool use Bool, cond

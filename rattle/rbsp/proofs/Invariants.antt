@@ -83,3 +83,17 @@ start_code-rest = record {
   rest = λ now. now.at ≤ length now.bytes.now × NoneBefore now.bytes.now now.at;
   rest-measure = λ now. length now.bytes - now.at;
 }
+
+abbrev pub engine-peek_end {𝓁} : given.engine-peek_end-given {𝓁, _}
+engine-peek_end = record { bytes = λ now. now.i ≤ 8; bytes-measure = λ now. 8 - now.i }
+
+abbrev pub engine-impl-Engine-a-bypasses {𝓁} : given.engine-impl-Engine-a-bypasses-given {𝓁, _}
+engine-impl-Engine-a-bypasses = record { bins = λ now. now.value < 2 ^ now._i }
+
+abbrev pub engine-impl-Engine-a-exp_golomb {𝓁} : given.engine-impl-Engine-a-exp_golomb-given {𝓁, _}
+engine-impl-Engine-a-exp_golomb = record {
+  prefix = λ now. (now.order ≤ 16) × (now.value < 2 ^ now.order);
+  prefix-measure = λ now. 17 - now.order;
+  suffix = λ now. (now.order ≤ 16) × (now.value + 2 ^ now.order ≤ 2 ^ 18);
+  suffix-measure = λ now. now.order;
+}

@@ -7,7 +7,6 @@ from Rattle.alloc.specs.Lemmas.Rules use joining, zeroing
 from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
 from Rattle.kodecs_h265.crate.needs use slice-impl-Order-read-entries-preserved-goal
 from Rattle.core.specs.Sequences.Array use Each
-from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use with_powers
 from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-goal, slice-impl-SliceHeader-read-prove-goal, sps-impl-Sps-read-prove-goal,
@@ -33,7 +32,6 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some-injective
 from std.Path use subst, sym, ◌∙◌, ◌≡◌
 
-pub mod Decode
 pub mod Frames
 
 
@@ -188,10 +186,10 @@ slice-impl-SliceHeader-read-prove known =
     (known.read_address-address.ensures.inside _ known.in_ok-address.is, grind_qf, grind_qf,
         known.read-independent.ensures.named _ known.in_ok-independent.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf,
         elim known.if-present.branch [
-            | inl way ↦ grind (equal_clones, way.to_vec.ensures.value)
+            | inl way ↦ grind (way.copied.ensures.value _ way.in_ok-copied.is)
             | inr way ↦ grind ],
         elim known.if-present-2.branch [
-            | inl way ↦ grind (equal_clones, way.to_vec-then-present.ensures.value)
+            | inl way ↦ grind (way.copied-then-present.ensures.value _ way.in_ok-copied-2.is)
             | inr way ↦ grind ], grind_qf, grind_qf)
 
 -- ---- Header writer

@@ -2,14 +2,14 @@ ghost { from native.List use take };
 //! Slice segment headers.
 
 use rbsp::bits::{ceil_log2, BitReader};
-use crate::error::{ensure, ParseError};
+use crate::error::{copied, ensure, ParseError};
 use crate::nal::{self, Nalu};
 use crate::pps::{Deblocking, Pps};
 use crate::rps::{count_used, ShortTermRefPicSet};
 use crate::sps::Sps;
 
 /// `slice_type` (table 7-7).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum SliceType {
     /// It predicts from one or two pictures for each block.
     B,
@@ -549,7 +549,7 @@ fn read_deblocking(r: &mut BitReader<'_>, pps: &Pps) -> Result<Deblocking, Parse
 }
 
 /// `ref_pic_lists_modification` (7.3.6.2): another order for the pictures of each list.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct RefPicListModification {
     /// `ref_pic_list_modification_flag_l0`.
     pub ref_pic_list_modification_flag_l0: bool,
@@ -562,7 +562,7 @@ pub struct RefPicListModification {
 }
 
 /// `pred_weight_table` (7.3.6.3).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct PredWeightTable {
     /// `luma_log2_weight_denom`.
     pub luma_log2_weight_denom: u8,
@@ -620,7 +620,7 @@ impl PredWeightTable {
 }
 
 /// `slice_segment_header` (7.3.6.1), with what 7.4.7.1 derives from it.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct SliceHeader {
     /// `first_slice_segment_in_pic_flag`.
     pub first_slice_segment_in_pic_flag: bool,
@@ -733,8 +733,10 @@ pub struct SliceHeader {
 }
 
 impl SliceHeader {
-    /// Takes what a dependent segment leaves out from the independent one before it.
-    pub fn inherit(&mut self, from: &SliceHeader) {
+    /// Takes what a dependent segment leaves out from the independent one before it. Without memory for its lists it takes nothing.
+    pub fn inherit(&mut self, from: &SliceHeader) -> Result<(), ParseError> {
+        let list_entry_l0 = copied(&from.ref_pic_list_modification.list_entry_l0)?;
+        let list_entry_l1 = copied(&from.ref_pic_list_modification.list_entry_l1)?;
         self.type_ = from.type_;
         self.pic_output_flag = from.pic_output_flag;
         self.colour_plane_id = from.colour_plane_id;
@@ -757,9 +759,9 @@ impl SliceHeader {
         self.num_ref_idx_l1_active_minus1 = from.num_ref_idx_l1_active_minus1;
         self.num_pic_total_curr = from.num_pic_total_curr;
         self.ref_pic_list_modification.ref_pic_list_modification_flag_l0 = from.ref_pic_list_modification.ref_pic_list_modification_flag_l0;
-        self.ref_pic_list_modification.list_entry_l0 = from.ref_pic_list_modification.list_entry_l0.clone();
+        self.ref_pic_list_modification.list_entry_l0 = list_entry_l0;
         self.ref_pic_list_modification.ref_pic_list_modification_flag_l1 = from.ref_pic_list_modification.ref_pic_list_modification_flag_l1;
-        self.ref_pic_list_modification.list_entry_l1 = from.ref_pic_list_modification.list_entry_l1.clone();
+        self.ref_pic_list_modification.list_entry_l1 = list_entry_l1;
         self.mvd_l1_zero_flag = from.mvd_l1_zero_flag;
         self.cabac_init_flag = from.cabac_init_flag;
         self.collocated_from_l0_flag = from.collocated_from_l0_flag;
@@ -781,6 +783,7 @@ impl SliceHeader {
         self.loop_filter_across_slices_enabled_flag = from.loop_filter_across_slices_enabled_flag;
         self.curr_rps_idx = from.curr_rps_idx;
         self.st_rps_bits = from.st_rps_bits;
+        Ok(())
     }
 
     /// The header from its first bit. `pps` is the one that it names, and `sps` the one that this names.
@@ -837,11 +840,11 @@ impl SliceHeader {
             ref_pic_list_modification: RefPicListModification {
                 ref_pic_list_modification_flag_l0: inter.l0_order.present,
                 list_entry_l0: if inter.l0_order.present {
-                    inter.l0_order.entries[..(inter.l0_order.len as usize)].to_vec()
+                    copied(&inter.l0_order.entries[..(inter.l0_order.len as usize)])?
                 } else { Vec::new() },
                 ref_pic_list_modification_flag_l1: inter.l1_order.present,
                 list_entry_l1: if inter.l1_order.present {
-                    inter.l1_order.entries[..(inter.l1_order.len as usize)].to_vec()
+                    copied(&inter.l1_order.entries[..(inter.l1_order.len as usize)])?
                 } else { Vec::new() },
             },
             mvd_l1_zero_flag: inter.mvd_l1_zero,
@@ -935,7 +938,7 @@ fn read_entry_points(r: &mut BitReader<'_>, count: u32, bits: u32) -> Result<Vec
     let mut all = Vec::new();
     // Each takes a bit or more, so that the unit's length limits them.
     'entry_points: for i in 0..count {
-        all.push(r.bits(bits)?);
+        all.try_push(r.bits(bits)?).map_err(|_| ParseError::OutOfMemory)?;
     }
     Ok(all)
 }

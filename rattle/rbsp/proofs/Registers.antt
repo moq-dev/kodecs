@@ -2,7 +2,7 @@
 
 from Prim.Native.Nat use bit_or, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use LeadingZeros
-from Rattle.kodecs_h264.specs use renormalized, steps
+from Rattle.rbsp.specs use renormalized, steps
 from native.Bits use bit_or-div-two-pow, bit_or-zero, log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
 from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul, mul-le-mul_right, pow-add
 from std.Logic use inl, inr, ◌⊎◌

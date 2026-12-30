@@ -398,7 +398,7 @@ impl DecodeError {
 			Error::MissingReference(_)
 			| Error::FailedReference(..)
 			| Error::H265(Hevc::MissingPps(_) | Hevc::MissingSps(_)) => MissingReference,
-			Error::Limit(_) | Error::H265(Hevc::Level | Hevc::Budget) => Limit,
+			Error::Limit(_) | Error::H265(Hevc::Level | Hevc::Budget | Hevc::OutOfMemory) => Limit,
 			Error::Picture(_, status) | Error::Driver(status) => match status.va_status() as u32 {
 				bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE => Unsupported,
 				bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED => Limit,

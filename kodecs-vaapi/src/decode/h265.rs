@@ -55,7 +55,7 @@ impl Slice<'_> {
 				"dependent slice segment changes parameter sets".into(),
 			));
 		}
-		self.header.inherit(&independent.header);
+		self.header.inherit(&independent.header)?;
 		Ok(())
 	}
 }
@@ -223,6 +223,7 @@ impl Decoder {
 				Unit::Vps { .. }
 				| Unit::Sps { .. }
 				| Unit::Pps { .. }
+				| Unit::PendingPps { .. }
 				| Unit::Unsupported { .. }
 				| Unit::Other { .. } => {}
 			}

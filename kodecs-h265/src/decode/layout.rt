@@ -13,7 +13,7 @@ const PADDING: u32 = 80;
 const ALIGN: u32 = 64;
 
 /// The coding tree blocks of a picture.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Grid {
     width: u32,
     height: u32,
@@ -86,7 +86,7 @@ impl Grid {
 }
 
 /// Where the samples of a plane are, with the padding that a reference picture has around them.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Layout {
     width: u32,
     height: u32,

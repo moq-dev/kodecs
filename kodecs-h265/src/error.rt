@@ -1,6 +1,6 @@
 /// Why a NAL unit isn't valid, as `kodecs-h265` names it.
 #[non_exhaustive]
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum ParseError {
     /// It ends inside a value.
     Eof,
@@ -17,11 +17,11 @@ pub enum ParseError {
     NalType(u8),
     MissingSps(u8),
     MissingPps(u8),
-    /// It is longer than the caller allows, or than [`rbsp::bits::MAX_BYTES`].
+    /// It is longer than the caller allows, or than [`rbsp::bits::MAX_BYTES`], or the PPSs that wait for an SPS are together.
     Budget,
     /// The picture is larger than its level allows.
     Level,
-    /// The allocator has no room for a picture.
+    /// The allocator has no room.
     OutOfMemory,
 }
 
@@ -29,6 +29,17 @@ pub fn ensure(valid: bool, field: &'static str) -> Result<(), ParseError>
     ensures { result ≡ Ok _ → valid ≡ true }
 {
     if valid { Ok(()) } else { Err(ParseError::Invalid(field)) }
+}
+
+/// A copy of these.
+pub(crate) fn copied<T: Copy + Drop>(items: &[T]) -> Result<Vec<T>, ParseError>
+    ensures { (it : _) → result ≡ Ok it → it ≡ items.now }
+{
+    let mut all = Vec::new();
+    if all.try_extend_from_copies(items).is_err() {
+        return Err(ParseError::OutOfMemory);
+    }
+    Ok(all)
 }
 
 impl From<rbsp::Error> for ParseError {
@@ -40,6 +51,7 @@ impl From<rbsp::Error> for ParseError {
             rbsp::Error::NoStopBit => ParseError::Invalid("rbsp_stop_one_bit"),
             rbsp::Error::Trailing => ParseError::Invalid("data after rbsp_trailing_bits"),
             rbsp::Error::Budget => ParseError::Budget,
+            rbsp::Error::OutOfMemory => ParseError::OutOfMemory,
         }
     }
 }

@@ -3,7 +3,7 @@
 use rbsp::annex_b;
 use rbsp::bits::BitReader;
 
-use crate::error::Error;
+use crate::error::{out_of_memory, Error};
 
 /// `nal_unit_type` (Table 7-1).
 #[non_exhaustive]
@@ -197,7 +197,7 @@ pub fn unescape(payload: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error>
     if payload.len() > max_bytes {
         return Err(Error::Budget);
     }
-    let (out, whole) = rbsp::escape::unescape(payload);
+    let (out, whole) = unescape_prefix(payload);
     if whole { Ok(out) } else { Err(Error::Range) }
 }
 
@@ -205,12 +205,18 @@ pub fn unescape(payload: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error>
 pub fn unescape_prefix(payload: &[u8]) -> (Vec<u8>, bool)
     ensures { length result.0 ≤ length payload.now }
 {
-    rbsp::escape::unescape(payload)
+    match rbsp::escape::unescape(payload) {
+        Ok(it) => it,
+        // It has no other error, and aborts as `Vec` does.
+        Err(_) => out_of_memory(),
+    }
 }
 
 /// Appends an RBSP to `out` with emulation prevention (7.4.1).
 pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
-    rbsp::escape::escape(rbsp, out);
+    if rbsp::escape::escape(rbsp, out).is_err() {
+        out_of_memory();
+    }
 }
 
 /// Reads an RBSP, refusing one without a stop bit. Only a slice's may end in zero bytes, its `cabac_zero_word`s (7.3.2.10).

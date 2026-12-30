@@ -18,7 +18,7 @@ const INTER: [u8; 64] = [
 ];
 
 /// `scaling_list_data` (7.3.4), or the lists that stand for it. No coefficient is 0.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct ScalingLists {
     /// `scaling_list_dc_coef_minus8` of the 16x16 lists, by matrix.
     pub scaling_list_dc_coef_minus8_16x16: [i16; 6],

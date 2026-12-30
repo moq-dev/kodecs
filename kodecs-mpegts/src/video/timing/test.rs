@@ -191,6 +191,32 @@ fn hevc_times_only_a_first_slice_segment() {
 	assert!(clock.hevc.is_some());
 }
 
+/// PPSs whose SPS never comes outlive their access units, so together they stay within the staging budget.
+#[test]
+fn hevc_bounds_waiting_pps() {
+	const BYTES: usize = 9 << 20;
+	// PPSs 1 and 2 of SPS 0.
+	let pps = |first: u8| {
+		let mut nal = vec![0xff; BYTES];
+		nal[..3].copy_from_slice(&[0x44, 0x01, first]);
+		nal
+	};
+	let mut clock = Clock::default();
+	let unit = Unit {
+		data: [&[0, 0, 0, 1], pps(0x5f).as_slice()].concat().into(),
+		pts: Some(Timestamp::Micros(0)),
+		reorder: None,
+		end_sequence: false,
+		_retained: super::super::Retained::new(Arc::default()),
+	};
+	clock.hevc(&unit, std::iter::empty()).unwrap();
+	clock.commit();
+	let mut ctx = clock.hevc_ctx.expect("the parser outlives the unit");
+	let second = pps(0x7f);
+	let second = kodecs_h265::Nalu::new(&second, usize::MAX).unwrap();
+	assert_eq!(ctx.parse_pps(&second), Err(kodecs_h265::ParseError::Budget));
+}
+
 #[test]
 fn mmco5_reanchors_the_next_picture_at_zero_in_microseconds() {
 	let mut clock = Clock::default();

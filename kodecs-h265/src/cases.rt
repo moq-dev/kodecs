@@ -11,6 +11,7 @@ use crate::error::ParseError;
 use crate::nal::{self, Nalu, Units};
 use crate::parser::CaseParser;
 use crate::poc::{au_boundary, PocTracker};
+use crate::record;
 use crate::slice::SliceHeader;
 use crate::sps::{Sps, SpsMetadata};
 use crate::vps::Vps;
@@ -20,7 +21,7 @@ const MAX_BYTES: usize = 0x100_0000;
 
 /// FNV-1a.
 #[derive(Clone, Copy, Drop)]
-struct Fnv(u64);
+pub(crate) struct Fnv(u64);
 
 impl Hasher for Fnv {
     fn finish(&self) -> u64 {
@@ -98,10 +99,12 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
     );
     let pps = crate::write::write_pps(transform_skip, cu_qp_delta, ctb - min_cb);
     let slice = crate::write::write_slice(1, if seed & 64 != 0 { 0 } else { 1 }, seed, temporal_mvp, sao);
-    vps.hash(&mut hash);
-    sps.hash(&mut hash);
-    pps.hash(&mut hash);
-    slice.hash(&mut hash);
+    'headers: for header in [&vps, &sps, &pps, &slice] {
+        match header {
+            Ok(bytes) => bytes.as_slice().hash(&mut hash),
+            Err(error) => error.hash(&mut hash),
+        }
+    }
     hash.finish()
 }
 
@@ -119,29 +122,58 @@ fn unit(
     au_boundary(nalu.data()).hash(hash);
     let kind = nalu.kind();
     if kind == nal::VPS {
-        Vps::parse(nalu).hash(hash);
+        match Vps::parse(nalu) {
+            Ok(it) => {
+                record::variant(false, hash);
+                record::hash_vps(&it, hash);
+            }
+            Err(error) => record::failed(&error, hash),
+        }
         parser.parse_vps(nalu).hash(hash);
-        parser.vps(0).hash(hash);
+        let vps = parser.vps(0);
+        record::variant(vps.is_some(), hash);
+        if let Some(it) = vps {
+            record::hash_vps(it, hash);
+        }
     } else if kind == nal::SPS {
-        Sps::parse(nalu).hash(hash);
-        SpsMetadata::parse(nalu).hash(hash);
+        match Sps::parse(nalu) {
+            Ok(it) => {
+                record::variant(false, hash);
+                record::hash_sps(&it, hash);
+            }
+            Err(error) => record::failed(&error, hash),
+        }
+        match SpsMetadata::parse(nalu) {
+            Ok(it) => {
+                record::variant(false, hash);
+                record::hash_metadata(&it, hash);
+            }
+            Err(error) => record::failed(&error, hash),
+        }
         let id = parser.parse_sps(nalu);
         id.hash(hash);
         if let Some(sps) = parser.sps(id.unwrap_or(0)) {
-            sps.hash(hash);
+            record::hash_sps(sps, hash);
             sps.visible_rectangle().hash(hash);
             sps.max_dpb_size().hash(hash);
         }
     } else if kind == nal::PPS {
         let id = parser.parse_pps(nalu);
         id.hash(hash);
-        parser.pps(id.unwrap_or(0)).hash(hash);
+        let pps = parser.pps(id.unwrap_or(0));
+        record::variant(pps.is_some(), hash);
+        if let Some(it) = pps {
+            record::hash_pps(it, hash);
+        }
     } else if nalu.is_slice() {
-        let header = parser.parse_slice(nalu);
-        header.hash(hash);
-        if let Ok(header) = header {
-            picture(nalu, &header, parser, tracker, hash);
-            slice(header, independent, hash);
+        match parser.parse_slice(nalu) {
+            Ok(header) => {
+                record::variant(false, hash);
+                record::hash_slice(&header, hash);
+                picture(nalu, &header, parser, tracker, hash);
+                slice(header, independent, hash);
+            }
+            Err(error) => record::failed(&error, hash),
         }
     } else if kind == nal::END_OF_SEQUENCE {
         tracker.end_of_sequence();
@@ -172,8 +204,10 @@ fn slice(header: SliceHeader, independent: &mut Option<SliceHeader>, hash: &mut 
     }
     if let Some(from) = independent {
         let mut whole = header;
-        whole.inherit(from);
-        whole.hash(hash);
+        match whole.inherit(from) {
+            Ok(()) => record::hash_slice(&whole, hash),
+            Err(error) => error.hash(hash),
+        }
     }
 }
 
@@ -194,7 +228,7 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
         } else if kind == nal::PPS {
             parser.parse_pps(&nalu).hash(&mut hash);
         } else if kind == nal::END_OF_SEQUENCE {
-            out.extend_from_copies(core.flush().as_slice());
+            if out.try_extend_from_copies(core.flush().as_slice()).is_err() { return 0; }
             tracker.end_of_sequence();
         } else if nalu.is_slice() {
             let Ok(header) = parser.parse_slice(&nalu) else { break };
@@ -210,7 +244,7 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
                 Err(fault) => Err(fault),
             };
             if let Ok((_, slots)) = &prepared {
-                out.extend_from_copies(slots.as_slice());
+                if out.try_extend_from_copies(slots.as_slice()).is_err() { return 0; }
             }
             let sets = match &prepared {
                 Ok((rps, _)) => Ok((
@@ -234,7 +268,7 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
             let Ok(value) = i32::try_from(poc.pic_order_cnt) else { break };
             let stored = core.store(value, header.pic_output_flag);
             if let Ok((_, slots)) = &stored {
-                out.extend_from_copies(slots.as_slice());
+                if out.try_extend_from_copies(slots.as_slice()).is_err() { return 0; }
             }
             let stored = match stored {
                 Ok((slot, _)) => Ok(slot),
@@ -243,11 +277,11 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
             stored.hash(&mut hash);
             if stored.is_err() { break; }
             tracker.commit(update);
-            out.hash(&mut hash);
+            out.as_slice().hash(&mut hash);
         }
     }
-    out.extend_from_copies(core.flush().as_slice());
-    out.hash(&mut hash);
+    if out.try_extend_from_copies(core.flush().as_slice()).is_err() { return 0; }
+    out.as_slice().hash(&mut hash);
     hash.finish()
 }
 

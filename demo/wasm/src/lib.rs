@@ -121,6 +121,9 @@ impl Parser {
 					p.pic_parameter_set_id, p.seq_parameter_set_id, p.tiles.is_some()
 				)
 			}
+			hevc::Unit::PendingPps { id, sps_id, .. } => {
+				format!("PPS · {id}\nWaiting for SPS  {sps_id}")
+			}
 			hevc::Unit::Slice { header: h, nalu, .. } => {
 				let name = if h.dependent_slice_segment_flag {
 					"Dependent".to_string()

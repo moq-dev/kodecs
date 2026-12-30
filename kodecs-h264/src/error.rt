@@ -33,6 +33,11 @@ pub enum Error {
     SecondPicture,
 }
 
+/// Aborts as `Vec` does. `Error` has no name for it.
+pub(crate) fn out_of_memory() -> ! {
+    std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>())
+}
+
 impl From<rbsp::Error> for Error {
     fn from(error: rbsp::Error) -> Error {
         match error {
@@ -41,6 +46,8 @@ impl From<rbsp::Error> for Error {
             rbsp::Error::Range(_, _, _) | rbsp::Error::Trailing => Error::Range,
             rbsp::Error::NoStopBit => Error::NoStopBit,
             rbsp::Error::Budget => Error::Budget,
+            // Only escaping gives it, and `nal` takes it there.
+            rbsp::Error::OutOfMemory => out_of_memory(),
         }
     }
 }

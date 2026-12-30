@@ -5,13 +5,13 @@
 //! came last in each row and in each column.
 
 use rbsp::bits::BitReader;
+use rbsp::engine::Engine;
 
 use crate::error::{ensure, ParseError};
 
 use super::cabac::Cabac;
 use super::contexts;
 use super::ctu::{CodingUnit, Ctu, Mode, Motion, Mvd, Partition, PredictionUnit, ListMotion, Sao, TransformUnit};
-use super::engine::Engine;
 use super::params::{Params, Pcm, Slice};
 use super::residual::{residual, Block};
 
@@ -321,7 +321,7 @@ impl<'a> Syntax<'a> {
                 }
                 let pcm = match self.params.pcm {
                     Some(pcm) if partition == Partition::Whole && log2_size >= pcm.min_log2_size && log2_size <= pcm.max_log2_size => {
-                        if self.cabac.engine.terminate() { Some(pcm) } else { None }
+                        if self.cabac.terminate() { Some(pcm) } else { None }
                     }
                     _ => None,
                 };
@@ -435,7 +435,7 @@ impl<'a> Syntax<'a> {
     fn pcm(&mut self, ctu: &mut Ctu, log2_size: u32, pcm: Pcm) -> Result<(), ParseError>
         requires { (3 ≤ log2_size) × (log2_size ≤ 5) }
     {
-        let at = padded(self.data, self.cabac.engine.consumed(), "pcm_alignment_zero_bit")?;
+        let at = padded(self.data, self.cabac.consumed(), "pcm_alignment_zero_bit")?;
         let mut reader = BitReader::new(self.data.split_at(at).1)?;
         let luma = 1u32 << 2 * log2_size;
         'luma: for _i in 0..luma {
@@ -448,7 +448,7 @@ impl<'a> Syntax<'a> {
         let Some(engine) = Engine::start(self.data, at.saturating_add(reader.position() as usize / 8)) else {
             return Err(ParseError::Invalid("ivlOffset"));
         };
-        self.cabac.engine = engine;
+        self.cabac.restart(engine);
         Ok(())
     }
 
@@ -539,7 +539,7 @@ impl<'a> Syntax<'a> {
         if !some {
             return Ok(0);
         }
-        let more = if far { self.cabac.engine.exp_golomb(1) } else { None };
+        let more = if far { self.cabac.exp_golomb(1) } else { None };
         let size = match more {
             Some(more) => more.saturating_add(2),
             None if far => return Err(ParseError::Invalid("abs_mvd_minus2")),
@@ -627,7 +627,7 @@ impl<'a> Syntax<'a> {
             size += 1;
         }
         if size == 5 {
-            let Some(more) = self.cabac.engine.exp_golomb(0) else { return Err(ParseError::Invalid("cu_qp_delta_abs")) };
+            let Some(more) = self.cabac.exp_golomb(0) else { return Err(ParseError::Invalid("cu_qp_delta_abs")) };
             size = more.saturating_add(5);
         }
         if size > 0 {

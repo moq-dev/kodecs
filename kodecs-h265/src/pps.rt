@@ -27,7 +27,7 @@ pub struct Tiles {
 /// The tile syntax, present when `tiles_enabled_flag` is set. Widths and
 /// heights contain the inferred single tile when tiles are disabled so users
 /// can always construct VA-API's tile arrays from this value.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct TilesInfo {
     pub columns_minus1: u8,
     pub rows_minus1: u8,
@@ -38,7 +38,7 @@ pub struct TilesInfo {
 }
 
 /// The PPS deblocking syntax, present when `deblocking_filter_control_present_flag` is set.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct DeblockingFilter {
     pub override_enabled_flag: bool,
     pub disabled_flag: bool,
@@ -142,7 +142,7 @@ impl Deblocking {
 }
 
 /// `pps_range_extension` (7.3.2.3.2).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct PpsRangeExtension {
     /// `log2_max_transform_skip_block_size_minus2`.
     pub log2_max_transform_skip_block_size_minus2: u8,
@@ -208,7 +208,7 @@ impl PpsRangeExtension {
 }
 
 /// `pps_scc_extension` (7.3.2.3.3), for screen content.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct PpsSccExtension {
     /// `pps_curr_pic_ref_enabled_flag`.
     pub curr_pic_ref_enabled_flag: bool,
@@ -304,8 +304,7 @@ struct Extensions {
     present: bool,
     has_range: bool,
     range: PpsRangeExtension,
-    has_screen: bool,
-    screen: PpsSccExtension,
+    screen: Option<PpsSccExtension>,
     /// Bits for more extensions.
     more: u8,
 }
@@ -325,8 +324,8 @@ impl Extensions {
         if three_d {
             return Err(ParseError::Unsupported("pps_3d_extension"));
         }
-        let screen = if has_screen { PpsSccExtension::read(r, sps)? } else { PpsSccExtension::inferred() };
-        Ok(Extensions { present, has_range, range, has_screen, screen, more })
+        let screen = if has_screen { Some(PpsSccExtension::read(r, sps)?) } else { None };
+        Ok(Extensions { present, has_range, range, screen, more })
     }
 }
 
@@ -371,7 +370,7 @@ impl Qp {
 }
 
 /// A picture parameter set (7.3.2.3.1).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Pps {
     /// `pps_pic_parameter_set_id`.
     pub pic_parameter_set_id: u8,
@@ -449,8 +448,8 @@ impl Pps {
             return None;
         }
         match (&self.scaling_list, &sps.scaling_list) {
-            (Some(lists), _) => Some(lists.clone()),
-            (None, Some(lists)) => Some(lists.clone()),
+            (Some(lists), _) => Some(*lists),
+            (None, Some(lists)) => Some(*lists),
             (None, None) => Some(ScalingLists::inferred()),
         }
     }
@@ -458,7 +457,7 @@ impl Pps {
     /// The id of a set that may be wrong after it.
     pub fn peek_id(nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::PPS)?;
-        let (payload, _) = unescape(nalu.payload());
+        let (payload, _) = unescape(nalu.payload())?;
         let mut r = BitReader::new(&payload)?;
         Ok(r.upto8(63)?)
     }
@@ -548,8 +547,8 @@ impl Pps {
             log2_parallel_merge_level_minus2,
             slice_segment_header_extension_present_flag,
             extension_present_flag: extensions.present,
-            range: if extensions.has_range { Some(extensions.range.clone()) } else { None },
-            scc: if extensions.has_screen { Some(extensions.screen.clone()) } else { None },
+            range: if extensions.has_range { Some(extensions.range) } else { None },
+            scc: extensions.screen,
             extension_4bits: extensions.more,
             qp_bd_offset_y: qp.depth_offset,
         })

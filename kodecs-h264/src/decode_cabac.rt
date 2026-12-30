@@ -1,7 +1,7 @@
 //! CABAC decoding (9.3).
 use crate::decode_tables::{INIT, LAST_8X8, SIGNIFICANT_8X8, ZIGZAG_8X8};
-use crate::engine::{Context, Engine as Registers};
 use crate::error::Error;
+use rbsp::engine::{Context, Engine as Registers, Terminated};
 
 const MVD_MIN: i32 = -32768;
 const MVD_MAX: i32 = 32767;
@@ -162,11 +162,11 @@ impl<'a> CabacEngine<'a> {
     pub fn terminate(&mut self) -> bool {
         let Some(engine) = self.arith.take() else { return true; };
         match engine.terminate() {
-            crate::engine::Terminated::Next(next) => {
+            Terminated::Next(next) => {
                 self.arith = Some(next);
                 false
             }
-            crate::engine::Terminated::End(bits) => {
+            Terminated::End(bits) => {
                 self.terminated = true;
                 self.end_bits = bits;
                 true

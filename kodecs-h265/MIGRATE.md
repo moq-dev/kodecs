@@ -4,8 +4,19 @@
 
 - `ParseError` and `WriteError` are now `#[non_exhaustive]`. Add a wildcard arm to
   exhaustive matches.
-- `ParseError` has a new variant, `OutOfMemory`, which the `decode` feature
-  returns when an allocation fails.
+- `ParseError` has a new variant, `OutOfMemory`, which the parser and the
+  `decode` feature return when an allocation fails. `WriteError` has one too,
+  which the header builders return.
+- A PPS may come before its SPS. `Parser::parse_pps` returns its id instead of
+  `ParseError::MissingSps`, and `Parser::pps(id)` stays `None` until
+  `parse_sps` stores the SPS. `parse`, `parse_unit` and `next` return the new
+  `Unit::PendingPps { id, sps_id, nalu }` for it. Add it to exhaustive matches,
+  and call `pps(id)` after the SPS if you need the parsed PPS. `parse_sps` drops
+  a waiting PPS that is malformed. A slice whose SPS never came still fails with
+  `MissingSps`. PPSs that wait may together hold as many bytes as the parser's
+  limit for one NAL unit, and one beyond that fails with `Budget`.
+- `SliceHeader::inherit` returns `Result<(), ParseError>`, since it copies the
+  reference lists. On `OutOfMemory` the header is unchanged.
 - The new `decode` feature is internal plumbing for a software decoder in
   progress. Its module and `Sps::check_decoder_scope` are hidden from the docs
   and are not yet a stable public API.

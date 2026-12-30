@@ -1,14 +1,14 @@
 //! Parameters of the hypothetical reference decoder.
 
 use rbsp::bits::BitReader;
-use crate::error::{ensure, ParseError};
+use crate::error::{copied, ensure, ParseError};
 use crate::ptl::MAX_SUB_LAYERS;
 
 /// The largest value of a buffer, 2^32 - 2.
 const MAX: u32 = 0xffff_fffe;
 
 /// What a coded picture buffer is fed with (E.2.3).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct CpbSpec {
     /// `bit_rate_value_minus1`.
     pub bit_rate_value_minus1: u32,
@@ -23,7 +23,7 @@ pub struct CpbSpec {
 }
 
 /// The parameters of a sub-layer (E.2.2).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct SubLayerHrd {
     /// `fixed_pic_rate_general_flag`.
     pub fixed_pic_rate_general_flag: bool,
@@ -42,7 +42,7 @@ pub struct SubLayerHrd {
 }
 
 /// `hrd_parameters` (E.2.2).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Hrd {
     /// `nal_hrd_parameters_present_flag`.
     pub nal_hrd_parameters_present_flag: bool,
@@ -178,9 +178,18 @@ impl Hrd {
         ensure((max_sub_layers_minus1 as usize) < MAX_SUB_LAYERS, "max_sub_layers_minus1")?;
         let mut sub_layers = Vec::new();
         'sub_layers: for i in 0..max_sub_layers_minus1 as u32 + 1 {
-            sub_layers.push(SubLayerHrd::read(r, &common, check)?);
+            sub_layers.try_push(SubLayerHrd::read(r, &common, check)?).map_err(|_| ParseError::OutOfMemory)?;
         }
         Ok(Hrd::new(common, sub_layers))
+    }
+
+    pub(crate) fn try_clone(&self) -> Result<Hrd, ParseError> {
+        let mut sub_layers = Vec::new();
+        'sub_layers: for it in self.sub_layers.iter() {
+            let copy = SubLayerHrd { nal: copied(&it.nal)?, vcl: copied(&it.vcl)?, ..*it };
+            sub_layers.try_push(copy).map_err(|_| ParseError::OutOfMemory)?;
+        }
+        Ok(Hrd { sub_layers, ..*self })
     }
 }
 
@@ -223,13 +232,14 @@ fn read_buffers(
         return Ok(all);
     }
     'buffers: for i in 0..count_minus1 as u32 + 1 {
-        all.push(CpbSpec {
+        let buffer = CpbSpec {
             bit_rate_value_minus1: r.checked(MAX, check)?,
             cpb_size_value_minus1: r.checked(MAX, check)?,
             cpb_size_du_value_minus1: if sub_pic { r.checked(MAX, check)? } else { 0 },
             bit_rate_du_value_minus1: if sub_pic { r.checked(MAX, check)? } else { 0 },
             cbr_flag: r.flag()?,
-        });
+        };
+        all.try_push(buffer).map_err(|_| ParseError::OutOfMemory)?;
     }
     Ok(all)
 }

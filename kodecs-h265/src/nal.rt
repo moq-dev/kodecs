@@ -130,7 +130,7 @@ impl<'a> Units<'a> {
 
 /// The payload of a unit that has to be right to its end.
 pub fn unescape_all(payload: &[u8]) -> Result<Vec<u8>, ParseError> {
-    let (out, valid) = unescape(payload);
+    let (out, valid) = unescape(payload)?;
     ensure(valid, "emulation_prevention_three_byte")?;
     Ok(out)
 }

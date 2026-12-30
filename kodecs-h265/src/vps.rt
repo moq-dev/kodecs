@@ -61,7 +61,7 @@ struct Timing {
 }
 
 /// VPS timing information, when `vps_timing_info_present_flag` is set.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct VpsTiming {
     pub num_units_in_tick: u32,
     pub time_scale: u32,
@@ -81,7 +81,7 @@ struct Hrds {
 }
 
 /// A video parameter set (7.3.2.1).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Vps {
     /// `vps_video_parameter_set_id`, up to 15.
     pub video_parameter_set_id: u8,
@@ -242,14 +242,14 @@ impl Hrds {
         let mut parameters = Vec::new();
         let mut last: Option<Common> = None;
         'hrds: for i in 0..count {
-            layer_sets.push(r.between(first, num_layer_sets_minus1 as u32)? as u16);
+            layer_sets.try_push(r.between(first, num_layer_sets_minus1 as u32)? as u16).map_err(|_| ParseError::OutOfMemory)?;
             let (common, present) = match last {
                 Some(common) => if r.flag()? { (Common::read(r)?, true) } else { (common, false) },
                 None => (Common::read(r)?, true),
             };
             last = Some(common);
-            common_present.push(present);
-            parameters.push(Hrd::read(r, common, max_sub_layers_minus1, true)?);
+            common_present.try_push(present).map_err(|_| ParseError::OutOfMemory)?;
+            parameters.try_push(Hrd::read(r, common, max_sub_layers_minus1, true)?).map_err(|_| ParseError::OutOfMemory)?;
         }
         Ok(Hrds { layer_sets, common_present, parameters })
     }

@@ -4,8 +4,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod States {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.kodecs_h264.specs use after_lps, after_mps, range_lps
-from Rattle.kodecs_h264.crate.contracts {𝓁} use states-STATES-value as STATES
+from Rattle.rbsp.specs use after_lps, after_mps, range_lps
+from Rattle.rbsp.crate.contracts {𝓁} use states-STATES-value as STATES
 from native.Bool use eqb, leb, ltb, of_all_below
 from native.List use get_or
 from std.Bool use Bool, cond, true, ◌&&◌

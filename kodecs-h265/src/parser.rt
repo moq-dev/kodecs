@@ -1,10 +1,10 @@
 //! The parameter sets of a stream, and the slices that they describe.
 
-use std::collections::BTreeMap;
+use core::array::from_fn;
 
 use rbsp::bits::{BitReader, MAX_BYTES};
 use rbsp::escape::unescape;
-use crate::error::ParseError;
+use crate::error::{copied, ParseError};
 use crate::nal::{self, Nalu};
 use crate::pps::Pps;
 use crate::slice::SliceHeader;
@@ -28,10 +28,10 @@ pub struct CheckedPps {
     ghost within: { specs.PpsWithin pps },
 }
 
-/// Read the SPS once and make the public snapshot at insertion.
+/// The public snapshot comes from the same bytes, since a copy of the checked one could abort without memory.
 pub fn checked_sps(nalu: &Nalu<'_>) -> Result<(CheckedSps, Sps), ParseError> {
     let sps = Sps::parse(nalu)?;
-    let view = sps.clone();
+    let view = Sps::parse(nalu)?;
     Ok((CheckedSps { sps }, view))
 }
 
@@ -49,16 +49,15 @@ pub fn pps_syntax(nalu: &Nalu<'_>) -> Result<(u8, Vec<u8>), ParseError> {
 pub fn checked_pps(payload: &[u8], sps: &CheckedSps) -> Result<(CheckedPps, Pps, Vec<u8>), ParseError> {
     let mut r = BitReader::new(payload)?;
     let checked = read_pps(&mut r, sps)?;
-    let syntax = r.read_bytes().to_vec();
+    let syntax = copied(r.read_bytes())?;
     checked.pps.finish(r)?;
-    let view = checked.pps.clone();
+    let view = read_pps(&mut BitReader::new(&syntax)?, sps)?.pps;
     Ok((checked, view, syntax))
 }
 
 pub fn reread_pps(syntax: &[u8], sps: &CheckedSps) -> Result<(CheckedPps, Pps), ParseError> {
-    let mut r = BitReader::new(syntax)?;
-    let checked = read_pps(&mut r, sps)?;
-    let view = checked.pps.clone();
+    let checked = read_pps(&mut BitReader::new(syntax)?, sps)?;
+    let view = read_pps(&mut BitReader::new(syntax)?, sps)?.pps;
     Ok((checked, view))
 }
 
@@ -115,27 +114,59 @@ struct StoredPps {
 }
 
 #[derive(Drop)]
+enum CasePps {
+    /// Its SPS, which didn't come yet, and its payload.
+    Pending(u8, Vec<u8>),
+    Parsed(StoredPps),
+}
+
+#[derive(Drop)]
 pub(crate) struct CaseParser {
-    vps: BTreeMap<u8, Vps>,
-    sps: BTreeMap<u8, CheckedSps>,
-    pps: BTreeMap<u8, StoredPps>,
+    vps: [Option<Vps>; 16],
+    sps: [Option<CheckedSps>; 16],
+    pps: [Option<CasePps>; 64],
 }
 
 impl CaseParser {
     pub(crate) fn new() -> CaseParser {
-        CaseParser { vps: BTreeMap::new(), sps: BTreeMap::new(), pps: BTreeMap::new() }
+        CaseParser { vps: from_fn(|_| None), sps: from_fn(|_| None), pps: from_fn(|_| None) }
     }
 
     pub(crate) fn vps(&self, id: u8) -> Option<&Vps> {
-        self.vps.get(&id)
+        self.vps.get(id as usize)?.as_ref()
     }
 
     pub(crate) fn sps(&self, id: u8) -> Option<&Sps> {
-        self.sps.get(&id).map(|it| &it.sps)
+        self.checked_sps(id).map(|it| &it.sps)
     }
 
     pub(crate) fn pps(&self, id: u8) -> Option<&Pps> {
-        self.pps.get(&id).map(|it| &it.checked.pps)
+        match self.pps.get(id as usize)?.as_ref()? {
+            CasePps::Parsed(stored) => Some(&stored.checked.pps),
+            CasePps::Pending(_, _) => None,
+        }
+    }
+
+    fn checked_sps(&self, id: u8) -> Option<&CheckedSps> {
+        self.sps.get(id as usize)?.as_ref()
+    }
+
+    fn set_vps(&mut self, id: u8, vps: Option<Vps>) {
+        if let Some(slot) = self.vps.get_mut(id as usize) {
+            *slot = vps;
+        }
+    }
+
+    fn set_sps(&mut self, id: u8, sps: Option<CheckedSps>) {
+        if let Some(slot) = self.sps.get_mut(id as usize) {
+            *slot = sps;
+        }
+    }
+
+    fn set_pps(&mut self, id: u8, pps: Option<CasePps>) {
+        if let Some(slot) = self.pps.get_mut(id as usize) {
+            *slot = pps;
+        }
     }
 
     fn admit(&self, nalu: &Nalu<'_>) -> Result<(), ParseError> {
@@ -149,12 +180,12 @@ impl CaseParser {
         match Vps::parse(nalu) {
             Ok(vps) => {
                 let id = vps.video_parameter_set_id;
-                self.vps.insert(id, vps);
+                self.set_vps(id, Some(vps));
                 Ok(id)
             }
             Err(error) => {
                 if let Some(first) = nalu.payload().first() {
-                    self.vps.remove(&(*first / 16));
+                    self.set_vps(*first / 16, None);
                 }
                 Err(error)
             }
@@ -168,55 +199,75 @@ impl CaseParser {
         match Sps::parse(nalu) {
             Ok(sps) => {
                 let id = sps.seq_parameter_set_id;
-                self.sps.insert(id, CheckedSps { sps });
-                'stale: for (_, stored) in self.pps.iter_mut() {
-                    if stored.checked.pps.seq_parameter_set_id == id {
-                        stored.stale = true;
-                    }
+                let sps = CheckedSps { sps };
+                'waiting: for i in 0..64u8 {
+                    self.activate(i, id, &sps);
                 }
+                self.set_sps(id, Some(sps));
                 Ok(id)
             }
             Err(error) => {
                 if let Ok(id) = Sps::peek_id(nalu) {
-                    self.sps.remove(&id);
+                    self.set_sps(id, None);
                 }
                 Err(error)
             }
         }
     }
 
-    /// Stores a PPS and gives its id. A wrong one removes the one that it would replace.
+    /// Reads a PPS that waited for this SPS, and drops one that is wrong. One that was read before is read again when a slice needs it.
+    fn activate(&mut self, id: u8, named: u8, sps: &CheckedSps) {
+        let Some(slot) = self.pps.get_mut(id as usize) else { return };
+        let read = match slot {
+            Some(CasePps::Pending(waits_for, payload)) if *waits_for == named => match checked_pps(payload, sps) {
+                Ok((checked, _, syntax)) => Some(CasePps::Parsed(StoredPps { checked, syntax, stale: false })),
+                Err(_) => None,
+            },
+            Some(CasePps::Parsed(stored)) => {
+                if stored.checked.pps.seq_parameter_set_id == named {
+                    stored.stale = true;
+                }
+                return;
+            }
+            _ => return,
+        };
+        *slot = read;
+    }
+
+    /// Stores a PPS and gives its id. A wrong one removes the one that it would replace, and one before its SPS waits for it.
     pub(crate) fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::PPS)?;
         self.admit(nalu)?;
+        let id = Pps::peek_id(nalu)?;
         match self.read_whole_pps(nalu) {
             Ok(stored) => {
-                let id = stored.checked.pps.pic_parameter_set_id;
-                self.pps.insert(id, stored);
+                self.set_pps(id, Some(stored));
                 Ok(id)
             }
             Err(error) => {
-                if let Ok(id) = Pps::peek_id(nalu) {
-                    self.pps.remove(&id);
-                }
+                self.set_pps(id, None);
                 Err(error)
             }
         }
     }
 
-    fn read_whole_pps(&self, nalu: &Nalu<'_>) -> Result<StoredPps, ParseError> {
+    fn read_whole_pps(&self, nalu: &Nalu<'_>) -> Result<CasePps, ParseError> {
         let (named, payload) = pps_syntax(nalu)?;
-        let Some(sps) = self.sps.get(&named) else { return Err(ParseError::MissingSps(named)) };
+        let Some(sps) = self.checked_sps(named) else { return Ok(CasePps::Pending(named, payload)) };
         let (checked, _, syntax) = checked_pps(&payload, sps)?;
-        Ok(StoredPps { checked, syntax, stale: false })
+        Ok(CasePps::Parsed(StoredPps { checked, syntax, stale: false }))
     }
 
     pub(crate) fn parse_slice(&mut self, nalu: &Nalu<'_>) -> Result<SliceHeader, ParseError> {
         self.admit(nalu)?;
         let id = slice_pps_id(nalu)?;
-        let Some(stored) = self.pps.get_mut(&id) else { return Err(ParseError::MissingPps(id)) };
+        let stored = match self.pps.get_mut(id as usize) {
+            Some(Some(CasePps::Parsed(stored))) => stored,
+            Some(Some(CasePps::Pending(named, _))) => return Err(ParseError::MissingSps(*named)),
+            _ => return Err(ParseError::MissingPps(id)),
+        };
         let named = stored.checked.pps.seq_parameter_set_id;
-        let Some(sps) = self.sps.get(&named) else { return Err(ParseError::MissingSps(named)) };
+        let Some(Some(sps)) = self.sps.get(named as usize) else { return Err(ParseError::MissingSps(named)) };
         if stored.stale {
             let (checked, _) = reread_pps(&stored.syntax, sps)?;
             stored.checked = checked;

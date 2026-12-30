@@ -1,6 +1,6 @@
 //! The context variables of a slice, and how they start (9.3.2.2).
 
-use crate::decode::engine::Context;
+use rbsp::engine::Context;
 
 /// How many contexts the Main profile uses.
 pub const CONTEXTS: usize = 154;

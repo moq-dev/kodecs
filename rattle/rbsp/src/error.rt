@@ -13,4 +13,6 @@ pub enum Error {
     Trailing,
     /// It is longer than the caller allows, or than [`crate::bits::MAX_BYTES`].
     Budget,
+    /// The allocator has no room for the bytes.
+    OutOfMemory,
 }

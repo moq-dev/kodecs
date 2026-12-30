@@ -1,7 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Bins
 pub mod Codes
+pub mod Decision
+pub mod Lists
+pub mod Registers
+pub mod States
+pub mod Steps
+pub mod Transitions
 
 from Prim.Native.Nat use log2, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use with_powers
@@ -76,6 +83,8 @@ first_code word zeros is few =
     ((le-div_iff_mul-le unit).1 (omega (least, log2_self-le word some)), omega (below, short))
 
 pub ruleset default_tactic = (with_powers, lanes, elements)
+pub ruleset engine-default_tactic = (with_powers)
+pub ruleset states-default_tactic = (with_powers)
 
 pub bits-last_bit-returns {𝓁} : bits-last_bit-returns-goal {𝓁}
 bits-last_bit-returns known =

@@ -20,7 +20,7 @@ use kodecs_h264_harness::{Decoder as _, Picture as Frame};
 use kodecs_h265::decode::{
 	CodingTreeUnit, CodingUnit, Coefficient, Mode, Partition, Picture, SliceData, TransformUnit,
 };
-use kodecs_h265::{ParseError, Parser, Pps, ScalingLists, Sps, Unit, Units};
+use kodecs_h265::{Parser, Pps, ScalingLists, Sps, Unit, Units};
 
 use crate::ffmpeg::Ffmpeg;
 
@@ -82,7 +82,7 @@ pub fn compare(stream: &[u8]) -> Result<Compared, String> {
 			parsed.insert(id as u64, picture);
 		}
 		ffmpeg
-			.send(access_unit, id as u64)
+			.send(&sets_in_order(access_unit)?, id as u64)
 			.map_err(|err| format!("access unit {id}: {err}"))?;
 		receive(&mut ffmpeg, &mut parsed, &mut compared)?;
 	}
@@ -129,6 +129,27 @@ fn access_units(stream: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 	Ok(all)
 }
 
+/// An access unit with its VPSs, SPSs and PPSs first, in that order. FFmpeg refuses a PPS before its
+/// SPS, which the specification allows as long as both come before a slice activates them (7.4.2.4.2).
+fn sets_in_order(access_unit: &[u8]) -> Result<Vec<u8>, String> {
+	let mut units = Units::new(access_unit);
+	let mut all = Vec::new();
+	while let Some(nalu) = units.next(MAX_BYTES).map_err(|err| err.to_string())? {
+		all.push(nalu);
+	}
+	// Stable, so of several with one id the last still wins.
+	all.sort_by_key(|nalu| match nalu.kind() {
+		// The access unit delimiter stays in front.
+		35 => 0,
+		kind @ 32..=34 => kind,
+		_ => u8::MAX,
+	});
+	Ok(all
+		.iter()
+		.flat_map(|nalu| [&[0, 0, 0, 1], nalu.data()].concat())
+		.collect())
+}
+
 /// A coding tree unit as kodecs-h265 read it.
 struct Tree {
 	x: usize,
@@ -161,8 +182,6 @@ fn parse(parser: &mut Parser, access_unit: &[u8]) -> Result<Option<Parsed>, Stri
 			Ok(None) => break,
 			Ok(Some(Unit::Slice { nalu, header, sps, pps })) => (nalu, header, sps, pps),
 			Ok(Some(_)) => continue,
-			// A PPS of an SPS that only another layer has, which FFmpeg drops too.
-			Err(ParseError::MissingSps(_)) => continue,
 			Err(err) => return Err(err.to_string()),
 		};
 		if header.first_slice_segment_in_pic_flag {

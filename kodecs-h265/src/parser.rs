@@ -26,6 +26,13 @@ pub enum Unit<'a> {
 		pps: Arc<Pps>,
 		nalu: Nalu<'a>,
 	},
+	/// A PPS that came before its SPS. The parser reads it once [`Parser::parse_sps`] stores that
+	/// SPS, and drops it then if it is malformed.
+	PendingPps {
+		id: u8,
+		sps_id: u8,
+		nalu: Nalu<'a>,
+	},
 	Slice {
 		nalu: Nalu<'a>,
 		header: SliceHeader,
@@ -62,10 +69,20 @@ struct StoredPps {
 }
 
 #[derive(Clone)]
+enum PpsSlot {
+	/// The payload of a PPS whose SPS hasn't come yet.
+	Pending {
+		payload: Arc<Vec<u8>>,
+		sps_id: u8,
+	},
+	Parsed(StoredPps),
+}
+
+#[derive(Clone)]
 struct ParserState {
 	vps: [Option<Arc<Vps>>; 16],
 	sps: [Option<StoredSps>; 16],
-	pps: [Option<StoredPps>; 64],
+	pps: [Option<PpsSlot>; 64],
 }
 
 impl ParserState {
@@ -75,6 +92,30 @@ impl ParserState {
 			sps: std::array::from_fn(|_| None),
 			pps: std::array::from_fn(|_| None),
 		}
+	}
+
+	/// The bytes that every pending PPS but `id` holds.
+	fn pending_bytes(&self, id: u8) -> usize {
+		let others = self.pps.iter().enumerate().filter(|(i, _)| *i != id as usize);
+		others
+			.map(|(_, slot)| match slot {
+				Some(PpsSlot::Pending { payload, .. }) => payload.len(),
+				_ => 0,
+			})
+			.sum()
+	}
+}
+
+impl StoredPps {
+	fn read(payload: &[u8], sps: &StoredSps, sps_id: u8) -> Result<Self, ParseError> {
+		let (checked, view, syntax) = crate::checked_pps(payload, &sps.checked)?;
+		Ok(Self {
+			syntax: Arc::new(syntax),
+			sps_id,
+			checked: Arc::new(checked),
+			parsed: Arc::new(view),
+			stale: false,
+		})
 	}
 }
 
@@ -126,11 +167,12 @@ impl Parser {
 			.and_then(|it| it.as_ref().map(|it| Arc::clone(&it.parsed)))
 	}
 
+	/// The PPS of this id, or `None` while it waits for its SPS.
 	pub fn pps(&self, id: u8) -> Option<Arc<Pps>> {
-		self.state
-			.pps
-			.get(id as usize)
-			.and_then(|it| it.as_ref().map(|it| Arc::clone(&it.parsed)))
+		match self.state.pps.get(id as usize)?.as_ref()? {
+			PpsSlot::Parsed(stored) => Some(Arc::clone(&stored.parsed)),
+			PpsSlot::Pending { .. } => None,
+		}
 	}
 
 	/// Frames and parses the next Annex B unit.
@@ -202,6 +244,8 @@ impl Parser {
 		Ok(id)
 	}
 
+	/// Stores an SPS, and reads each PPS that waited for it. A malformed one of those is dropped
+	/// without failing the SPS.
 	pub fn parse_sps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
 		expect_kind(nalu, SPS)?;
 		if nalu.data().len() > self.max_bytes {
@@ -213,30 +257,44 @@ impl Parser {
 		let (checked, view) = match crate::checked_sps(nalu) {
 			Ok(value) => value,
 			Err(error) => {
-				if nalu.layer() == 0
-					&& let Ok(id) = Sps::peek_id(nalu)
-				{
+				if let Ok(id) = Sps::peek_id(nalu) {
 					Arc::make_mut(&mut self.state).sps[id as usize] = None;
 				}
 				return Err(error);
 			}
 		};
 		let id = view.seq_parameter_set_id;
-		let sps = Arc::new(view);
-		if let Some(slot) = Arc::make_mut(&mut self.state).sps.get_mut(id as usize) {
-			*slot = Some(StoredSps {
-				checked: Arc::new(checked),
-				parsed: Arc::clone(&sps),
-			});
-		}
-		for stored in Arc::make_mut(&mut self.state).pps.iter_mut().flatten() {
-			if stored.sps_id == id {
-				stored.stale = true;
+		let sps = StoredSps {
+			checked: Arc::new(checked),
+			parsed: Arc::new(view),
+		};
+		let state = Arc::make_mut(&mut self.state);
+		for slot in &mut state.pps {
+			match slot {
+				Some(PpsSlot::Parsed(stored)) if stored.sps_id == id => stored.stale = true,
+				Some(PpsSlot::Pending { payload, sps_id }) if *sps_id == id => {
+					*slot = match StoredPps::read(payload, &sps, id) {
+						Ok(stored) => Some(PpsSlot::Parsed(stored)),
+						// The PPS may be fine, so it keeps waiting for the SPS to come again.
+						Err(ParseError::OutOfMemory) => {
+							state.sps[id as usize] = None;
+							return Err(ParseError::OutOfMemory);
+						}
+						Err(_) => None,
+					};
+				}
+				_ => {}
 			}
 		}
+		state.sps[id as usize] = Some(sps);
 		Ok(id)
 	}
 
+	/// Stores a PPS and returns its id. One whose SPS hasn't come yet waits for it, and
+	/// [`Parser::pps`] returns `None` until then.
+	///
+	/// Waiting PPSs may together hold as many bytes as one NAL unit. One beyond that is
+	/// [`ParseError::Budget`].
 	pub fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
 		expect_kind(nalu, PPS)?;
 		if nalu.data().len() > self.max_bytes {
@@ -246,41 +304,32 @@ impl Parser {
 			return Err(ParseError::Unsupported("a layer above the base layer"));
 		}
 		let id = Pps::peek_id(nalu)?;
-		let (sps_id, payload) = match crate::pps_syntax(nalu) {
-			Ok(value) => value,
+		let read = self.read_pps(id, nalu);
+		let state = Arc::make_mut(&mut self.state);
+		match read {
+			Ok(slot) => {
+				state.pps[id as usize] = Some(slot);
+				Ok(id)
+			}
 			Err(error) => {
-				if nalu.layer() == 0 {
-					Arc::make_mut(&mut self.state).pps[id as usize] = None;
-				}
-				return Err(error);
+				state.pps[id as usize] = None;
+				Err(error)
 			}
-		};
-		let Some(sps) = self.state.sps.get(sps_id as usize).and_then(|it| it.as_ref()) else {
-			if nalu.layer() == 0 {
-				Arc::make_mut(&mut self.state).pps[id as usize] = None;
-			}
-			return Err(ParseError::MissingSps(sps_id));
-		};
-		let (checked, view, syntax) = match crate::checked_pps(&payload, &sps.checked) {
-			Ok(value) => value,
-			Err(error) => {
-				if nalu.layer() == 0 {
-					Arc::make_mut(&mut self.state).pps[id as usize] = None;
-				}
-				return Err(error);
-			}
-		};
-		let pps = Arc::new(view);
-		if let Some(slot) = Arc::make_mut(&mut self.state).pps.get_mut(id as usize) {
-			*slot = Some(StoredPps {
-				syntax: Arc::new(syntax),
-				sps_id,
-				checked: Arc::new(checked),
-				parsed: Arc::clone(&pps),
-				stale: false,
-			});
 		}
-		Ok(id)
+	}
+
+	fn read_pps(&self, id: u8, nalu: &Nalu<'_>) -> Result<PpsSlot, ParseError> {
+		let (sps_id, payload) = crate::pps_syntax(nalu)?;
+		if let Some(sps) = &self.state.sps[sps_id as usize] {
+			return StoredPps::read(&payload, sps, sps_id).map(PpsSlot::Parsed);
+		}
+		if payload.len() > self.max_bytes.saturating_sub(self.state.pending_bytes(id)) {
+			return Err(ParseError::Budget);
+		}
+		Ok(PpsSlot::Pending {
+			payload: Arc::new(payload),
+			sps_id,
+		})
 	}
 
 	pub fn parse_slice(&mut self, nalu: &Nalu<'_>) -> Result<SliceHeader, ParseError> {
@@ -306,10 +355,18 @@ impl Parser {
 
 	fn parse_pps_unit<'a>(&mut self, nalu: Nalu<'a>) -> Result<Unit<'a>, ParseError> {
 		let id = self.parse_pps(&nalu)?;
-		Ok(Unit::Pps {
-			pps: self.pps(id).expect("stored PPS"),
-			nalu,
-		})
+		match &self.state.pps[id as usize] {
+			Some(PpsSlot::Parsed(stored)) => Ok(Unit::Pps {
+				pps: Arc::clone(&stored.parsed),
+				nalu,
+			}),
+			Some(PpsSlot::Pending { sps_id, .. }) => Ok(Unit::PendingPps {
+				id,
+				sps_id: *sps_id,
+				nalu,
+			}),
+			None => Err(ParseError::MissingPps(id)),
+		}
 	}
 
 	fn parse_slice_unit<'a>(&mut self, nalu: Nalu<'a>, _kind: u8) -> Result<Unit<'a>, ParseError> {
@@ -328,48 +385,32 @@ impl Parser {
 			return Err(ParseError::Unsupported("a layer above the base layer"));
 		}
 		let pps_id = crate::slice_pps_id(nalu)?;
-		self.refresh_pps(pps_id)?;
-		let pps = self
-			.state
-			.pps
-			.get(pps_id as usize)
-			.and_then(|it| it.as_ref())
-			.ok_or(ParseError::MissingPps(pps_id))?;
-		let sps = self
-			.state
-			.sps
-			.get(pps.sps_id as usize)
-			.and_then(|it| it.as_ref())
-			.ok_or(ParseError::MissingSps(pps.sps_id))?;
+		let state = &self.state;
+		let slot = state.pps.get(pps_id as usize).and_then(|it| it.as_ref());
+		let (sps_id, stale) = match slot.ok_or(ParseError::MissingPps(pps_id))? {
+			PpsSlot::Parsed(stored) => (stored.sps_id, stored.stale),
+			PpsSlot::Pending { sps_id, .. } => return Err(ParseError::MissingSps(*sps_id)),
+		};
+		let sps = state.sps[sps_id as usize]
+			.clone()
+			.ok_or(ParseError::MissingSps(sps_id))?;
+		if stale {
+			self.refresh_pps(pps_id, &sps)?;
+		}
+		let Some(PpsSlot::Parsed(pps)) = &self.state.pps[pps_id as usize] else {
+			return Err(ParseError::MissingPps(pps_id));
+		};
 		let header = crate::parse_slice(nalu, &sps.checked, &pps.checked)?;
-		Ok((header, Arc::clone(&sps.parsed), Arc::clone(&pps.parsed)))
+		Ok((header, sps.parsed, Arc::clone(&pps.parsed)))
 	}
 
-	fn refresh_pps(&mut self, id: u8) -> Result<(), ParseError> {
-		let Some(stored) = self.state.pps.get(id as usize).and_then(|it| it.as_ref()) else {
-			return Err(ParseError::MissingPps(id));
-		};
-		if !stored.stale {
-			return Ok(());
-		}
-		let syntax = Arc::clone(&stored.syntax);
-		let sps_id = stored.sps_id;
-		let sps = self
-			.state
-			.sps
-			.get(sps_id as usize)
-			.and_then(|it| it.as_ref())
-			.ok_or(ParseError::MissingSps(sps_id))?;
-		let (checked, view) = crate::reread_pps(&syntax, &sps.checked)?;
-		let parsed = Arc::new(view);
-		if let Some(slot) = Arc::make_mut(&mut self.state).pps.get_mut(id as usize) {
-			*slot = Some(StoredPps {
-				syntax,
-				sps_id,
-				checked: Arc::new(checked),
-				parsed,
-				stale: false,
-			});
+	/// Reads a PPS again against the SPS that replaced its own, and keeps it stale on an error.
+	fn refresh_pps(&mut self, id: u8, sps: &StoredSps) -> Result<(), ParseError> {
+		if let Some(PpsSlot::Parsed(stored)) = &mut Arc::make_mut(&mut self.state).pps[id as usize] {
+			let (checked, view) = crate::reread_pps(&stored.syntax, &sps.checked)?;
+			stored.checked = Arc::new(checked);
+			stored.parsed = Arc::new(view);
+			stored.stale = false;
 		}
 		Ok(())
 	}

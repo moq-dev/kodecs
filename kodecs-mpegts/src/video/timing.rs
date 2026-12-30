@@ -6,6 +6,7 @@
 use super::Unit;
 use crate::engine::{self, Moment, Rate, TimeError, Timeline, TimingNal};
 use crate::error::{Error, Result, VideoTimingKind, malformed};
+use crate::pes::STAGING_BYTES_MAX;
 use bytes::Bytes;
 
 /// Keep explicit PTS in the source scale and inferred POC times in microseconds.
@@ -173,11 +174,11 @@ impl Clock {
 
 	/// Time one HEVC access unit and stage parameter sets until [`Self::commit`].
 	pub fn hevc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
-		// The assembly already bounds an access unit, so the parser needs no budget of its own.
+		// The assembly bounds an access unit, but a PPS that waits for its SPS outlives its unit.
 		let mut ctx = self
 			.hevc_ctx
 			.clone()
-			.unwrap_or_else(|| kodecs_h265::Parser::new(usize::MAX));
+			.unwrap_or_else(|| kodecs_h265::Parser::new(STAGING_BYTES_MAX));
 		let parsed = (|| {
 			let bootstrap: Vec<_> = if self.hevc_ctx.is_none() {
 				params.cloned().collect()
@@ -236,6 +237,7 @@ impl Clock {
 					kodecs_h265::Unit::Vps { .. }
 					| kodecs_h265::Unit::Sps { .. }
 					| kodecs_h265::Unit::Pps { .. }
+					| kodecs_h265::Unit::PendingPps { .. }
 					| kodecs_h265::Unit::EndOfSequence { .. }
 					| kodecs_h265::Unit::EndOfBitstream { .. }
 					| kodecs_h265::Unit::Unsupported { .. }

@@ -58,7 +58,7 @@ struct Restriction {
 }
 
 /// `vui_timing_info` when signalled.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct VuiTiming {
     pub num_units_in_tick: u32,
     pub time_scale: u32,
@@ -67,7 +67,7 @@ pub struct VuiTiming {
 }
 
 /// `default_display_window` when signalled.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct DefaultDisplayWindow {
     pub left: u32,
     pub right: u32,
@@ -76,7 +76,7 @@ pub struct DefaultDisplayWindow {
 }
 
 /// `video_signal_type` when signalled.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct VideoSignal {
     pub video_format: u8,
     pub video_full_range_flag: bool,
@@ -87,7 +87,7 @@ pub struct VideoSignal {
 }
 
 /// `bitstream_restriction` when signalled.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct BitstreamRestriction {
     pub tiles_fixed_structure_flag: bool,
     pub motion_vectors_over_pic_boundaries_flag: bool,
@@ -100,7 +100,7 @@ pub struct BitstreamRestriction {
 }
 
 /// `vui_parameters` (E.2.1).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Vui {
     /// `aspect_ratio_info_present_flag`.
     pub aspect_ratio_info_present_flag: bool,
@@ -142,8 +142,8 @@ pub struct Vui {
 
 impl Vui {
     /// What is inferred without a VUI (E.3.1).
-    pub(crate) fn inferred() -> Vui
-        ensures { specs.HrdWithin result.hrd_parameters }
+    pub(crate) fn inferred() -> Result<Vui, ParseError>
+        ensures { (it : _) → result ≡ Ok it → specs.HrdWithin it.hrd_parameters }
     {
         let display =
             Display { neutral_chroma: false, field_seq: false, frame_field_info: false, has_window: false, window: [0; 4] };
@@ -164,12 +164,12 @@ impl Vui {
             None
         };
         let restriction = Restriction::read(r, check)?;
-        Ok(Vui::new(signal, display, timing, hrd, restriction))
+        Vui::new(signal, display, timing, hrd, restriction)
     }
 
-    fn new(signal: Signal, display: Display, timing: Timing, hrd: Option<Hrd>, restriction: Restriction) -> Vui
+    fn new(signal: Signal, display: Display, timing: Timing, hrd: Option<Hrd>, restriction: Restriction) -> Result<Vui, ParseError>
         requires within { (it : _) → hrd ≡ Some it → specs.HrdWithin it }
-        ensures { specs.HrdWithin result.hrd_parameters }
+        ensures { (it : _) → result ≡ Ok it → specs.HrdWithin it.hrd_parameters }
     {
         let [left, right, top, bottom] = display.window;
         let hrd_parameters_present_flag = hrd.is_some();
@@ -177,7 +177,7 @@ impl Vui {
             Some(hrd) => hrd,
             None => Hrd::inferred(),
         };
-        Vui {
+        Ok(Vui {
             aspect_ratio_info_present_flag: signal.aspect_ratio_present,
             aspect_ratio_idc: signal.aspect_ratio_idc,
             sar_width: signal.sar_width,
@@ -205,7 +205,7 @@ impl Vui {
             } else {
                 None
             },
-            hrd: if hrd_parameters_present_flag { Some(hrd.clone()) } else { None },
+            hrd: if hrd_parameters_present_flag { Some(hrd.try_clone()?) } else { None },
             hrd_parameters: hrd,
             bitstream_restriction: if restriction.present {
                 Some(BitstreamRestriction {
@@ -233,7 +233,7 @@ impl Vui {
             } else {
                 None
             },
-        }
+        })
     }
 }
 

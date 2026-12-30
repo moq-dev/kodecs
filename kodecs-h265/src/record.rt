@@ -1,0 +1,411 @@
+//! Hashes of what owns lists, for the cases. `Vec`'s own `Hash` may allocate as far as its contract says, so none of these types has
+//! one here, and each list goes in as a slice. The patterns name every field, so none can be left out. The Rust types derive theirs.
+
+use std::hash::Hash;
+
+use crate::cases::Fnv;
+use crate::error::ParseError;
+use crate::hrd::{Hrd, SubLayerHrd};
+use crate::pps::{Pps, PpsSccExtension};
+use crate::slice::{RefPicListModification, SliceHeader};
+use crate::sps::{Sps, SpsMetadata, SpsSccExtension};
+use crate::vps::Vps;
+use crate::vui::Vui;
+
+/// Which of two variants there is, as an `Option` or a `Result` hashes it.
+pub(crate) fn variant(second: bool, hash: &mut Fnv) {
+    let it = if second { Some(()) } else { None };
+    it.hash(hash);
+}
+
+/// What was read, or why it couldn't be.
+pub(crate) fn failed(error: &ParseError, hash: &mut Fnv) {
+    variant(true, hash);
+    error.hash(hash);
+}
+
+pub(crate) fn hash_sub_layer(it: &SubLayerHrd, hash: &mut Fnv) {
+    let SubLayerHrd {
+        fixed_pic_rate_general_flag, fixed_pic_rate_within_cvs_flag, elemental_duration_in_tc_minus1,
+        low_delay_hrd_flag, cpb_cnt_minus1, nal, vcl,
+    } = it;
+    fixed_pic_rate_general_flag.hash(hash);
+    fixed_pic_rate_within_cvs_flag.hash(hash);
+    elemental_duration_in_tc_minus1.hash(hash);
+    low_delay_hrd_flag.hash(hash);
+    cpb_cnt_minus1.hash(hash);
+    nal.as_slice().hash(hash);
+    vcl.as_slice().hash(hash);
+}
+
+pub(crate) fn hash_hrd(it: &Hrd, hash: &mut Fnv) {
+    let Hrd {
+        nal_hrd_parameters_present_flag, vcl_hrd_parameters_present_flag, sub_pic_hrd_params_present_flag,
+        tick_divisor_minus2, du_cpb_removal_delay_increment_length_minus1, sub_pic_cpb_params_in_pic_timing_sei_flag,
+        dpb_output_delay_du_length_minus1, bit_rate_scale, cpb_size_scale, cpb_size_du_scale,
+        initial_cpb_removal_delay_length_minus1, au_cpb_removal_delay_length_minus1, dpb_output_delay_length_minus1,
+        sub_layers,
+    } = it;
+    nal_hrd_parameters_present_flag.hash(hash);
+    vcl_hrd_parameters_present_flag.hash(hash);
+    sub_pic_hrd_params_present_flag.hash(hash);
+    tick_divisor_minus2.hash(hash);
+    du_cpb_removal_delay_increment_length_minus1.hash(hash);
+    sub_pic_cpb_params_in_pic_timing_sei_flag.hash(hash);
+    dpb_output_delay_du_length_minus1.hash(hash);
+    bit_rate_scale.hash(hash);
+    cpb_size_scale.hash(hash);
+    cpb_size_du_scale.hash(hash);
+    initial_cpb_removal_delay_length_minus1.hash(hash);
+    au_cpb_removal_delay_length_minus1.hash(hash);
+    dpb_output_delay_length_minus1.hash(hash);
+    sub_layers.len().hash(hash);
+    'sub_layers: for it in sub_layers.iter() {
+        hash_sub_layer(it, hash);
+    }
+}
+
+pub(crate) fn hash_vui(it: &Vui, hash: &mut Fnv) {
+    let Vui {
+        aspect_ratio_info_present_flag, aspect_ratio_idc, sar_width, sar_height, overscan_info_present_flag,
+        overscan_appropriate_flag, chroma_loc_info_present_flag, chroma_sample_loc_type_top_field,
+        chroma_sample_loc_type_bottom_field, neutral_chroma_indication_flag, field_seq_flag,
+        frame_field_info_present_flag, default_display_window, timing, hrd, bitstream_restriction, video_signal,
+        hrd_parameters,
+    } = it;
+    aspect_ratio_info_present_flag.hash(hash);
+    aspect_ratio_idc.hash(hash);
+    sar_width.hash(hash);
+    sar_height.hash(hash);
+    overscan_info_present_flag.hash(hash);
+    overscan_appropriate_flag.hash(hash);
+    chroma_loc_info_present_flag.hash(hash);
+    chroma_sample_loc_type_top_field.hash(hash);
+    chroma_sample_loc_type_bottom_field.hash(hash);
+    neutral_chroma_indication_flag.hash(hash);
+    field_seq_flag.hash(hash);
+    frame_field_info_present_flag.hash(hash);
+    default_display_window.hash(hash);
+    timing.hash(hash);
+    variant(hrd.is_some(), hash);
+    if let Some(it) = hrd {
+        hash_hrd(it, hash);
+    }
+    bitstream_restriction.hash(hash);
+    video_signal.hash(hash);
+    hash_hrd(hrd_parameters, hash);
+}
+
+pub(crate) fn hash_vps(it: &Vps, hash: &mut Fnv) {
+    let Vps {
+        video_parameter_set_id, base_layer_internal_flag, base_layer_available_flag, max_layers_minus1,
+        max_sub_layers_minus1, temporal_id_nesting_flag, profile_tier_level, sub_layer_ordering_info_present_flag,
+        max_dec_pic_buffering_minus1, max_num_reorder_pics, max_latency_increase_plus1, max_layer_id,
+        num_layer_sets_minus1, timing, hrd_layer_set_idx, cprms_present_flag, hrd_parameters, extension_flag,
+    } = it;
+    video_parameter_set_id.hash(hash);
+    base_layer_internal_flag.hash(hash);
+    base_layer_available_flag.hash(hash);
+    max_layers_minus1.hash(hash);
+    max_sub_layers_minus1.hash(hash);
+    temporal_id_nesting_flag.hash(hash);
+    profile_tier_level.hash(hash);
+    sub_layer_ordering_info_present_flag.hash(hash);
+    max_dec_pic_buffering_minus1.hash(hash);
+    max_num_reorder_pics.hash(hash);
+    max_latency_increase_plus1.hash(hash);
+    max_layer_id.hash(hash);
+    num_layer_sets_minus1.hash(hash);
+    timing.hash(hash);
+    hrd_layer_set_idx.as_slice().hash(hash);
+    cprms_present_flag.as_slice().hash(hash);
+    hrd_parameters.len().hash(hash);
+    'hrd_parameters: for it in hrd_parameters.iter() {
+        hash_hrd(it, hash);
+    }
+    extension_flag.hash(hash);
+}
+
+pub(crate) fn hash_sps_screen(it: &SpsSccExtension, hash: &mut Fnv) {
+    let SpsSccExtension {
+        curr_pic_ref_enabled_flag, palette_mode_enabled_flag, palette_max_size, delta_palette_max_predictor_size,
+        palette_predictor_initializers_present_flag, num_palette_predictor_initializers_minus1,
+        palette_predictor_initializer, motion_vector_resolution_control_idc, intra_boundary_filtering_disabled_flag,
+    } = it;
+    curr_pic_ref_enabled_flag.hash(hash);
+    palette_mode_enabled_flag.hash(hash);
+    palette_max_size.hash(hash);
+    delta_palette_max_predictor_size.hash(hash);
+    palette_predictor_initializers_present_flag.hash(hash);
+    num_palette_predictor_initializers_minus1.hash(hash);
+    palette_predictor_initializer.len().hash(hash);
+    'components: for it in palette_predictor_initializer.iter() {
+        it.as_slice().hash(hash);
+    }
+    motion_vector_resolution_control_idc.hash(hash);
+    intra_boundary_filtering_disabled_flag.hash(hash);
+}
+
+pub(crate) fn hash_sps(it: &Sps, hash: &mut Fnv) {
+    let Sps {
+        video_parameter_set_id, max_sub_layers_minus1, temporal_id_nesting_flag, profile_tier_level,
+        seq_parameter_set_id, chroma_format_idc, separate_colour_plane_flag, pic_width_in_luma_samples,
+        pic_height_in_luma_samples, conformance_window, bit_depth_luma_minus8, bit_depth_chroma_minus8,
+        log2_max_pic_order_cnt_lsb_minus4, sub_layer_ordering_info_present_flag, max_dec_pic_buffering_minus1,
+        max_num_reorder_pics, max_latency_increase_plus1, log2_min_luma_coding_block_size_minus3,
+        log2_diff_max_min_luma_coding_block_size, log2_min_luma_transform_block_size_minus2,
+        log2_diff_max_min_luma_transform_block_size, max_transform_hierarchy_depth_inter,
+        max_transform_hierarchy_depth_intra, scaling_list_enabled, scaling_list, amp_enabled_flag,
+        sample_adaptive_offset_enabled_flag, pcm, short_term_ref_pic_set, long_term_ref_pics,
+        temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag, vui, extension_present_flag, range,
+        multilayer_extension, three_d_extension, scc, extension_4bits, min_cb_log2_size_y, ctb_log2_size_y,
+        ctb_size_y, pic_height_in_ctbs_y, pic_width_in_ctbs_y, pic_size_in_ctbs_y, chroma_array_type,
+        wp_offset_half_range_y, wp_offset_half_range_c, max_tb_log2_size_y, pic_size_in_samples_y,
+    } = it;
+    video_parameter_set_id.hash(hash);
+    max_sub_layers_minus1.hash(hash);
+    temporal_id_nesting_flag.hash(hash);
+    profile_tier_level.hash(hash);
+    seq_parameter_set_id.hash(hash);
+    chroma_format_idc.hash(hash);
+    separate_colour_plane_flag.hash(hash);
+    pic_width_in_luma_samples.hash(hash);
+    pic_height_in_luma_samples.hash(hash);
+    conformance_window.hash(hash);
+    bit_depth_luma_minus8.hash(hash);
+    bit_depth_chroma_minus8.hash(hash);
+    log2_max_pic_order_cnt_lsb_minus4.hash(hash);
+    sub_layer_ordering_info_present_flag.hash(hash);
+    max_dec_pic_buffering_minus1.hash(hash);
+    max_num_reorder_pics.hash(hash);
+    max_latency_increase_plus1.hash(hash);
+    log2_min_luma_coding_block_size_minus3.hash(hash);
+    log2_diff_max_min_luma_coding_block_size.hash(hash);
+    log2_min_luma_transform_block_size_minus2.hash(hash);
+    log2_diff_max_min_luma_transform_block_size.hash(hash);
+    max_transform_hierarchy_depth_inter.hash(hash);
+    max_transform_hierarchy_depth_intra.hash(hash);
+    scaling_list_enabled.hash(hash);
+    scaling_list.hash(hash);
+    amp_enabled_flag.hash(hash);
+    sample_adaptive_offset_enabled_flag.hash(hash);
+    pcm.hash(hash);
+    short_term_ref_pic_set.as_slice().hash(hash);
+    long_term_ref_pics.hash(hash);
+    temporal_mvp_enabled_flag.hash(hash);
+    strong_intra_smoothing_enabled_flag.hash(hash);
+    variant(vui.is_some(), hash);
+    if let Some(it) = vui {
+        hash_vui(it, hash);
+    }
+    extension_present_flag.hash(hash);
+    range.hash(hash);
+    multilayer_extension.hash(hash);
+    three_d_extension.hash(hash);
+    variant(scc.is_some(), hash);
+    if let Some(it) = scc {
+        hash_sps_screen(it, hash);
+    }
+    extension_4bits.hash(hash);
+    min_cb_log2_size_y.hash(hash);
+    ctb_log2_size_y.hash(hash);
+    ctb_size_y.hash(hash);
+    pic_height_in_ctbs_y.hash(hash);
+    pic_width_in_ctbs_y.hash(hash);
+    pic_size_in_ctbs_y.hash(hash);
+    chroma_array_type.hash(hash);
+    wp_offset_half_range_y.hash(hash);
+    wp_offset_half_range_c.hash(hash);
+    max_tb_log2_size_y.hash(hash);
+    pic_size_in_samples_y.hash(hash);
+}
+
+pub(crate) fn hash_metadata(it: &SpsMetadata, hash: &mut Fnv) {
+    let SpsMetadata {
+        video_parameter_set_id, max_sub_layers_minus1, temporal_id_nesting_flag, profile_tier_level,
+        seq_parameter_set_id, chroma_format_idc, separate_colour_plane_flag, pic_width_in_luma_samples,
+        pic_height_in_luma_samples, conformance_window, bit_depth_luma_minus8, bit_depth_chroma_minus8,
+        log2_max_pic_order_cnt_lsb_minus4, sub_layer_ordering_info_present_flag, max_dec_pic_buffering_minus1,
+        max_num_reorder_pics, max_latency_increase_plus1, vui,
+    } = it;
+    video_parameter_set_id.hash(hash);
+    max_sub_layers_minus1.hash(hash);
+    temporal_id_nesting_flag.hash(hash);
+    profile_tier_level.hash(hash);
+    seq_parameter_set_id.hash(hash);
+    chroma_format_idc.hash(hash);
+    separate_colour_plane_flag.hash(hash);
+    pic_width_in_luma_samples.hash(hash);
+    pic_height_in_luma_samples.hash(hash);
+    conformance_window.hash(hash);
+    bit_depth_luma_minus8.hash(hash);
+    bit_depth_chroma_minus8.hash(hash);
+    log2_max_pic_order_cnt_lsb_minus4.hash(hash);
+    sub_layer_ordering_info_present_flag.hash(hash);
+    max_dec_pic_buffering_minus1.hash(hash);
+    max_num_reorder_pics.hash(hash);
+    max_latency_increase_plus1.hash(hash);
+    match vui {
+        Ok(it) => {
+            variant(false, hash);
+            variant(it.is_some(), hash);
+            if let Some(it) = it {
+                hash_vui(it, hash);
+            }
+        }
+        Err(error) => failed(error, hash),
+    }
+}
+
+pub(crate) fn hash_pps_screen(it: &PpsSccExtension, hash: &mut Fnv) {
+    let PpsSccExtension {
+        curr_pic_ref_enabled_flag, residual_adaptive_colour_transform_enabled_flag, slice_act_qp_offsets_present_flag,
+        act_y_qp_offset_plus5, act_cb_qp_offset_plus5, act_cr_qp_offset_plus3,
+        palette_predictor_initializers_present_flag, num_palette_predictor_initializers, monochrome_palette_flag,
+        luma_bit_depth_entry_minus8, chroma_bit_depth_entry_minus8, palette_predictor_initializer,
+    } = it;
+    curr_pic_ref_enabled_flag.hash(hash);
+    residual_adaptive_colour_transform_enabled_flag.hash(hash);
+    slice_act_qp_offsets_present_flag.hash(hash);
+    act_y_qp_offset_plus5.hash(hash);
+    act_cb_qp_offset_plus5.hash(hash);
+    act_cr_qp_offset_plus3.hash(hash);
+    palette_predictor_initializers_present_flag.hash(hash);
+    num_palette_predictor_initializers.hash(hash);
+    monochrome_palette_flag.hash(hash);
+    luma_bit_depth_entry_minus8.hash(hash);
+    chroma_bit_depth_entry_minus8.hash(hash);
+    palette_predictor_initializer.len().hash(hash);
+    'components: for it in palette_predictor_initializer.iter() {
+        it.as_slice().hash(hash);
+    }
+}
+
+pub(crate) fn hash_pps(it: &Pps, hash: &mut Fnv) {
+    let Pps {
+        pic_parameter_set_id, seq_parameter_set_id, dependent_slice_segments_enabled_flag, output_flag_present_flag,
+        num_extra_slice_header_bits, sign_data_hiding_enabled_flag, cabac_init_present_flag,
+        num_ref_idx_l0_default_active_minus1, num_ref_idx_l1_default_active_minus1, init_qp_minus26,
+        constrained_intra_pred_flag, transform_skip_enabled_flag, diff_cu_qp_delta_depth, cb_qp_offset, cr_qp_offset,
+        slice_chroma_qp_offsets_present_flag, weighted_pred_flag, weighted_bipred_flag,
+        transquant_bypass_enabled_flag, tiles, entropy_coding_sync_enabled_flag,
+        loop_filter_across_slices_enabled_flag, deblocking_filter, scaling_list, lists_modification_present_flag,
+        log2_parallel_merge_level_minus2, slice_segment_header_extension_present_flag, extension_present_flag, range,
+        scc, extension_4bits, qp_bd_offset_y,
+    } = it;
+    pic_parameter_set_id.hash(hash);
+    seq_parameter_set_id.hash(hash);
+    dependent_slice_segments_enabled_flag.hash(hash);
+    output_flag_present_flag.hash(hash);
+    num_extra_slice_header_bits.hash(hash);
+    sign_data_hiding_enabled_flag.hash(hash);
+    cabac_init_present_flag.hash(hash);
+    num_ref_idx_l0_default_active_minus1.hash(hash);
+    num_ref_idx_l1_default_active_minus1.hash(hash);
+    init_qp_minus26.hash(hash);
+    constrained_intra_pred_flag.hash(hash);
+    transform_skip_enabled_flag.hash(hash);
+    diff_cu_qp_delta_depth.hash(hash);
+    cb_qp_offset.hash(hash);
+    cr_qp_offset.hash(hash);
+    slice_chroma_qp_offsets_present_flag.hash(hash);
+    weighted_pred_flag.hash(hash);
+    weighted_bipred_flag.hash(hash);
+    transquant_bypass_enabled_flag.hash(hash);
+    tiles.hash(hash);
+    entropy_coding_sync_enabled_flag.hash(hash);
+    loop_filter_across_slices_enabled_flag.hash(hash);
+    deblocking_filter.hash(hash);
+    scaling_list.hash(hash);
+    lists_modification_present_flag.hash(hash);
+    log2_parallel_merge_level_minus2.hash(hash);
+    slice_segment_header_extension_present_flag.hash(hash);
+    extension_present_flag.hash(hash);
+    range.hash(hash);
+    variant(scc.is_some(), hash);
+    if let Some(it) = scc {
+        hash_pps_screen(it, hash);
+    }
+    extension_4bits.hash(hash);
+    qp_bd_offset_y.hash(hash);
+}
+
+pub(crate) fn hash_lists(it: &RefPicListModification, hash: &mut Fnv) {
+    let RefPicListModification {
+        ref_pic_list_modification_flag_l0, list_entry_l0, ref_pic_list_modification_flag_l1, list_entry_l1,
+    } = it;
+    ref_pic_list_modification_flag_l0.hash(hash);
+    list_entry_l0.as_slice().hash(hash);
+    ref_pic_list_modification_flag_l1.hash(hash);
+    list_entry_l1.as_slice().hash(hash);
+}
+
+pub(crate) fn hash_slice(it: &SliceHeader, hash: &mut Fnv) {
+    let SliceHeader {
+        first_slice_segment_in_pic_flag, no_output_of_prior_pics_flag, pic_parameter_set_id,
+        dependent_slice_segment_flag, segment_address, type_, pic_output_flag, colour_plane_id, pic_order_cnt_lsb,
+        short_term_ref_pic_set_sps_flag, short_term_ref_pic_set, short_term_ref_pic_set_idx, num_long_term_sps,
+        num_long_term_pics, lt_idx_sps, poc_lsb_lt, used_by_curr_pic_lt, delta_poc_msb_present_flag,
+        delta_poc_msb_cycle_lt, temporal_mvp_enabled_flag, sao_luma_flag, sao_chroma_flag,
+        num_ref_idx_active_override_flag, num_ref_idx_l0_active_minus1, num_ref_idx_l1_active_minus1,
+        ref_pic_list_modification, mvd_l1_zero_flag, cabac_init_flag, collocated_from_l0_flag, collocated_ref_idx,
+        pred_weight_table, five_minus_max_num_merge_cand, use_integer_mv_flag, qp_delta, cb_qp_offset, cr_qp_offset,
+        slice_act_y_qp_offset, slice_act_cb_qp_offset, slice_act_cr_qp_offset, cu_chroma_qp_offset_enabled_flag,
+        deblocking_filter_override_flag, deblocking_filter_disabled_flag, beta_offset_div2, tc_offset_div2,
+        loop_filter_across_slices_enabled_flag, num_entry_point_offsets, offset_len_minus1, entry_point_offset_minus1,
+        num_pic_total_curr, header_bit_size, n_emulation_prevention_bytes, curr_rps_idx, st_rps_bits,
+    } = it;
+    first_slice_segment_in_pic_flag.hash(hash);
+    no_output_of_prior_pics_flag.hash(hash);
+    pic_parameter_set_id.hash(hash);
+    dependent_slice_segment_flag.hash(hash);
+    segment_address.hash(hash);
+    type_.hash(hash);
+    pic_output_flag.hash(hash);
+    colour_plane_id.hash(hash);
+    pic_order_cnt_lsb.hash(hash);
+    short_term_ref_pic_set_sps_flag.hash(hash);
+    short_term_ref_pic_set.hash(hash);
+    short_term_ref_pic_set_idx.hash(hash);
+    num_long_term_sps.hash(hash);
+    num_long_term_pics.hash(hash);
+    lt_idx_sps.hash(hash);
+    poc_lsb_lt.hash(hash);
+    used_by_curr_pic_lt.hash(hash);
+    delta_poc_msb_present_flag.hash(hash);
+    delta_poc_msb_cycle_lt.hash(hash);
+    temporal_mvp_enabled_flag.hash(hash);
+    sao_luma_flag.hash(hash);
+    sao_chroma_flag.hash(hash);
+    num_ref_idx_active_override_flag.hash(hash);
+    num_ref_idx_l0_active_minus1.hash(hash);
+    num_ref_idx_l1_active_minus1.hash(hash);
+    hash_lists(ref_pic_list_modification, hash);
+    mvd_l1_zero_flag.hash(hash);
+    cabac_init_flag.hash(hash);
+    collocated_from_l0_flag.hash(hash);
+    collocated_ref_idx.hash(hash);
+    pred_weight_table.hash(hash);
+    five_minus_max_num_merge_cand.hash(hash);
+    use_integer_mv_flag.hash(hash);
+    qp_delta.hash(hash);
+    cb_qp_offset.hash(hash);
+    cr_qp_offset.hash(hash);
+    slice_act_y_qp_offset.hash(hash);
+    slice_act_cb_qp_offset.hash(hash);
+    slice_act_cr_qp_offset.hash(hash);
+    cu_chroma_qp_offset_enabled_flag.hash(hash);
+    deblocking_filter_override_flag.hash(hash);
+    deblocking_filter_disabled_flag.hash(hash);
+    beta_offset_div2.hash(hash);
+    tc_offset_div2.hash(hash);
+    loop_filter_across_slices_enabled_flag.hash(hash);
+    num_entry_point_offsets.hash(hash);
+    offset_len_minus1.hash(hash);
+    entry_point_offset_minus1.as_slice().hash(hash);
+    num_pic_total_curr.hash(hash);
+    header_bit_size.hash(hash);
+    n_emulation_prevention_bytes.hash(hash);
+    curr_rps_idx.hash(hash);
+    st_rps_bits.hash(hash);
+}

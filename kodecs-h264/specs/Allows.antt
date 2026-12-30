@@ -7,7 +7,6 @@ abbrev pub allowances : List (String × Allowance)
 allowances = [
   ("", allocations),
   ("dpb", no_more),
-  ("engine", no_more),
   ("luma", no_more),
   ("chroma", no_more),
   ("blend", no_more),

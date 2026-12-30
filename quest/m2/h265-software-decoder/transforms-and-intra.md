@@ -58,10 +58,6 @@ deblocking and SAO filters
 
 - linux - run `just rattle-prove`, SIMD/scalar parity, FFmpeg differential checks, `just ci`, and `just rattle-package`.
 
-## Required
-
-- [shared-cabac-allows-and-pps-order](/quest/m2/h265-software-decoder/shared-cabac-allows-and-pps-order.md) - deduplicates the CABAC engine into `rattle/rbsp`, tightens `kodecs-h265` `Allows.antt`, and fixes PPS-before-SPS before transforms and intra build on top
-
 ## Related
 
 - [h265-software-decoder](/quest/m2/h265-software-decoder/README.md)

@@ -88,6 +88,9 @@ pub fn differential(data: &[u8]) -> usize {
 			Unit::Pps { pps, nalu } => {
 				ppses.insert(pps.pic_parameter_set_id, nalu.data());
 			}
+			Unit::PendingPps { id, nalu, .. } => {
+				ppses.insert(id, nalu.data());
+			}
 			Unit::Slice {
 				nalu,
 				header: slice,

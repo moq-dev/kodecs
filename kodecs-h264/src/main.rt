@@ -16,7 +16,6 @@ pub mod encode_halves;
 pub mod encode_intra;
 pub mod encode_slice;
 pub mod encode_transform;
-pub mod engine;
 pub mod engine_cases;
 pub mod intra;
 mod luma;
@@ -26,7 +25,6 @@ pub mod pixel_cases;
 mod rows;
 pub mod reader;
 mod scalar;
-mod states;
 
 // H.264 syntax parsing, ported from the proven native Rattle program.
 pub mod error;

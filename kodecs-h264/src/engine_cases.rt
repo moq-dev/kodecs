@@ -1,6 +1,6 @@
 //! What Rattle's interpreter runs on each line of `mir/cases.txt`. A test compares the generated Rust with its answers.
 
-use crate::engine::{Context, Engine, Terminated};
+use rbsp::engine::{Context, Engine, Terminated};
 
 #[derive(Clone, Copy)]
 struct Hash(u64);

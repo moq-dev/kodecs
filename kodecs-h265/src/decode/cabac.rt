@@ -1,27 +1,69 @@
 //! The engine with the context variables of a slice segment, and the bin strings that several syntax elements share (9.3.3).
 
+use rbsp::engine::{Context, Engine, Terminated};
+
 use super::contexts::CONTEXTS;
-use super::engine::{Context, Engine};
 
 #[derive(Drop)]
 pub struct Cabac<'a> {
-    pub(crate) engine: Engine<'a>,
+    /// `None` after a terminating bin of 1, until 9.3.2.6 starts another. The grammar reads no bin in between, and there each is 0.
+    engine: Option<Engine<'a>>,
+    /// How many bits the last engine took, once it ended.
+    ended: u64,
     pub(crate) contexts: [Context; CONTEXTS],
 }
 
 impl<'a> Cabac<'a> {
+    pub fn new(engine: Engine<'a>, contexts: [Context; CONTEXTS]) -> Cabac<'a> {
+        Cabac { engine: Some(engine), ended: 0, contexts }
+    }
+
+    /// Goes on with another engine and the same contexts, as after PCM samples.
+    pub fn restart(&mut self, engine: Engine<'a>) {
+        self.engine = Some(engine);
+    }
+
+    /// How many bits it has taken, with the zeros past the data's end.
+    pub fn consumed(&self) -> u64 {
+        match &self.engine {
+            Some(engine) => engine.consumed(),
+            None => self.ended,
+        }
+    }
+
+    /// A terminating bin. A 1 ends the engine.
+    pub fn terminate(&mut self) -> bool {
+        let Some(engine) = self.engine.take() else { return true };
+        match engine.terminate() {
+            Terminated::Next(next) => {
+                self.engine = Some(next);
+                false
+            }
+            Terminated::End(consumed) => {
+                self.ended = consumed;
+                true
+            }
+        }
+    }
+
     /// A bin of this context.
     #[inline(always)]
     pub fn bin(&mut self, context: usize) -> bool
         requires { context < 154 }
     {
-        self.engine.decision(&mut self.contexts[context])
+        match &mut self.engine {
+            Some(engine) => engine.decision(&mut self.contexts[context]),
+            None => false,
+        }
     }
 
     /// A bypass bin.
     #[inline(always)]
     pub fn flag(&mut self) -> bool {
-        self.engine.bypass()
+        match &mut self.engine {
+            Some(engine) => engine.bypass(),
+            None => false,
+        }
     }
 
     /// A fixed-length code of this many bypass bins.
@@ -30,7 +72,15 @@ impl<'a> Cabac<'a> {
         requires { count ≤ 31 }
         ensures { result < 2 ^ count }
     {
-        self.engine.bypasses(count)
+        match &mut self.engine {
+            Some(engine) => engine.bypasses(count),
+            None => 0,
+        }
+    }
+
+    /// An EGk code, or `None` for one of a value that no element has.
+    pub fn exp_golomb(&mut self, order: u32) -> Option<u32> {
+        self.engine.as_mut()?.exp_golomb(order)
     }
 
     /// A truncated unary code of bypass bins, for a value of at most `max`.

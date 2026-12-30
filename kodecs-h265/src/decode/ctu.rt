@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use crate::error::ParseError;
 
 /// The sample adaptive offset of a coding tree block (7.4.9.3), with what it merges from its neighbours.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Sao {
     /// `SaoTypeIdx` of Y, Cb and Cr: none, band or edge.
     pub kind: [u8; 3],
@@ -22,7 +22,7 @@ impl Sao {
 }
 
 /// How a coding unit is predicted.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Mode {
     /// Intra prediction, by the modes of the unit.
     Intra,
@@ -35,7 +35,7 @@ pub enum Mode {
 }
 
 /// `PartMode` (table 7-10).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Partition {
     Whole,
     /// `PART_2NxN`.
@@ -54,7 +54,7 @@ pub enum Partition {
     Right,
 }
 
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct CodingUnit {
     pub x: u8,
     pub y: u8,
@@ -76,14 +76,14 @@ pub struct CodingUnit {
 }
 
 /// A vector difference.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Mvd {
     pub x: i16,
     pub y: i16,
 }
 
 /// What a prediction unit says of one list of pictures.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct ListMotion {
     /// `ref_idx_lX`.
     pub index: u8,
@@ -92,7 +92,7 @@ pub struct ListMotion {
     pub mvd: Mvd,
 }
 
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Motion {
     /// `merge_idx`.
     Merge(u8),
@@ -100,7 +100,7 @@ pub enum Motion {
     Explicit(Option<ListMotion>, Option<ListMotion>),
 }
 
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct PredictionUnit {
     pub x: u8,
     pub y: u8,
@@ -110,7 +110,7 @@ pub struct PredictionUnit {
 }
 
 /// A transform unit. Its levels are those of Y, then Cb and then Cr.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct TransformUnit {
     pub x: u8,
     pub y: u8,
@@ -127,7 +127,7 @@ pub struct TransformUnit {
 }
 
 /// A coefficient that isn't 0, at its place in its transform block.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Coefficient {
     /// `yC << 5 | xC`.
     pub at: u16,

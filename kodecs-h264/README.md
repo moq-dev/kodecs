@@ -208,7 +208,7 @@ moving the `dpb` handles. Unit tests, `klaw` models, and the conformance streams
 check the `dpb` wrapper. On 64-bit targets the translation leaves out the bounds
 and overflow checks that the proofs make redundant.
 
-The `no_more` entries in `specs/Allows.antt` rule out heap allocation and
+The `no_more` entries in its and `rbsp`'s `specs/Allows.antt` rule out heap allocation and
 system calls in the Rattle MIR for the decoded picture buffer, the CABAC engine,
 motion compensation, transform and quantization, and the other encoder kernels. The syntax parser and
 encoder writers still allow allocation. So does the Rust `dpb` wrapper, which boxes
