@@ -1,0 +1,297 @@
+//! What a coding tree unit says, in decoding order. Positions are in luma samples from the top left of its coding tree block, and a
+//! range of a list ends where that of the next item starts.
+
+use std::hash::{Hash, Hasher};
+
+use crate::error::ParseError;
+
+/// The sample adaptive offset of a coding tree block (7.4.9.3), with what it merges from its neighbours.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Sao {
+    /// `SaoTypeIdx` of Y, Cb and Cr: none, band or edge.
+    pub kind: [u8; 3],
+    /// `sao_band_position`, or `SaoEoClass` of an edge offset.
+    pub class: [u8; 3],
+    /// `SaoOffsetVal[1..5]`.
+    pub offsets: [[i8; 4]; 3],
+}
+
+impl Sao {
+    /// That of a block with none.
+    pub const NONE: Sao = Sao { kind: [0; 3], class: [0; 3], offsets: [[0; 4]; 3] };
+}
+
+/// How a coding unit is predicted.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// Intra prediction, by the modes of the unit.
+    Intra,
+    /// Its samples are in the stream.
+    Pcm,
+    /// Inter prediction.
+    Inter,
+    /// Inter prediction by merging, without a residual.
+    Skip,
+}
+
+/// `PartMode` (table 7-10).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Partition {
+    Whole,
+    /// `PART_2NxN`.
+    Rows,
+    /// `PART_Nx2N`.
+    Columns,
+    /// `PART_NxN`.
+    Quarters,
+    /// `PART_2NxnU`.
+    Up,
+    /// `PART_2NxnD`.
+    Down,
+    /// `PART_nLx2N`.
+    Left,
+    /// `PART_nRx2N`.
+    Right,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct CodingUnit {
+    pub x: u8,
+    pub y: u8,
+    pub log2_size: u8,
+    pub mode: Mode,
+    pub partition: Partition,
+    /// `cu_transquant_bypass_flag`.
+    pub bypass: bool,
+    /// `IntraPredModeY` of each quarter, which are all the same without `Partition::Quarters`.
+    pub luma_modes: [u8; 4],
+    /// `IntraPredModeC`.
+    pub chroma_mode: u8,
+    /// `QpY`.
+    pub qp: i8,
+    /// Where its items of each list start.
+    pub prediction_units: u16,
+    pub transform_units: u16,
+    pub samples: u16,
+}
+
+/// A vector difference.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Mvd {
+    pub x: i16,
+    pub y: i16,
+}
+
+/// What a prediction unit says of one list of pictures.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct ListMotion {
+    /// `ref_idx_lX`.
+    pub index: u8,
+    /// `mvp_lX_flag`.
+    pub predictor: bool,
+    pub mvd: Mvd,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Motion {
+    /// `merge_idx`.
+    Merge(u8),
+    /// What it takes of each list, of which there is at least one.
+    Explicit(Option<ListMotion>, Option<ListMotion>),
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct PredictionUnit {
+    pub x: u8,
+    pub y: u8,
+    pub width: u8,
+    pub height: u8,
+    pub motion: Motion,
+}
+
+/// A transform unit. Its levels are those of Y, then Cb and then Cr.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct TransformUnit {
+    pub x: u8,
+    pub y: u8,
+    /// That of luma. Chroma has half the size, or 4 samples when luma has 4.
+    pub log2_size: u8,
+    /// Whether it has blocks of chroma. Of 4 units with 4 luma samples the last has those of all 4, from the first's position.
+    pub chroma: bool,
+    /// `transform_skip_flag` of each component.
+    pub skip: [bool; 3],
+    /// Where its levels start.
+    pub levels: u16,
+    /// How many each component has. A block has none if and only if its `cbf` is 0.
+    pub counts: [u16; 3],
+}
+
+/// A coefficient that isn't 0, at its place in its transform block.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Coefficient {
+    /// `yC << 5 | xC`.
+    pub at: u16,
+    /// `TransCoeffLevel`.
+    pub value: i16,
+}
+
+/// How many levels a coding tree unit has at most: the samples of 64x64 luma, and half as many of chroma.
+pub const MAX_LEVELS: usize = 6144;
+const MAX_CODING_UNITS: usize = 64;
+const MAX_PREDICTION_UNITS: usize = 128;
+const MAX_TRANSFORM_UNITS: usize = 256;
+
+/// A list with room for all that a coding tree unit has.
+#[derive(Drop)]
+struct List<T> {
+    items: Vec<T>,
+    len: u16,
+}
+
+impl<T: Copy + Drop> List<T> {
+    fn new(len: usize, none: T) -> Result<List<T>, ParseError> {
+        let mut items = Vec::new();
+        if items.try_reserve_exact(len).is_err() || items.try_resize(len, none).is_err() {
+            return Err(ParseError::OutOfMemory);
+        }
+        Ok(List { items, len: 0 })
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn as_slice(&self) -> &[T] {
+        &self.items[..(self.len as usize).min(self.items.len())]
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<T> {
+        let items = self.as_slice();
+        if index < items.len() { Some(items[index]) } else { None }
+    }
+
+    /// Adds an item. It fails if there is no room, which the grammar never lets happen.
+    #[inline]
+    fn push(&mut self, item: T) -> Result<(), ParseError> {
+        if self.len as usize >= self.items.len() || self.len == u16::MAX {
+            return Err(ParseError::Budget);
+        }
+        self.items[self.len as usize] = item;
+        self.len += 1;
+        Ok(())
+    }
+}
+
+/// A coding tree unit. One is made for a picture and then holds each of its units in turn, so that they need no memory.
+#[derive(Drop)]
+pub struct Ctu {
+    pub(crate) column: u32,
+    pub(crate) row: u32,
+    pub(crate) sao: Sao,
+    coding_units: List<CodingUnit>,
+    prediction_units: List<PredictionUnit>,
+    transform_units: List<TransformUnit>,
+    levels: List<Coefficient>,
+    samples: List<u8>,
+}
+
+impl Ctu {
+    pub fn new() -> Result<Ctu, ParseError> {
+        let coding_unit = CodingUnit {
+            x: 0,
+            y: 0,
+            log2_size: 0,
+            mode: Mode::Skip,
+            partition: Partition::Whole,
+            bypass: false,
+            luma_modes: [0; 4],
+            chroma_mode: 0,
+            qp: 0,
+            prediction_units: 0,
+            transform_units: 0,
+            samples: 0,
+        };
+        let prediction_unit = PredictionUnit { x: 0, y: 0, width: 0, height: 0, motion: Motion::Merge(0) };
+        let transform_unit = TransformUnit { x: 0, y: 0, log2_size: 0, chroma: false, skip: [false; 3], levels: 0, counts: [0; 3] };
+        Ok(Ctu {
+            column: 0,
+            row: 0,
+            sao: Sao::NONE,
+            coding_units: List::new(MAX_CODING_UNITS, coding_unit)?,
+            prediction_units: List::new(MAX_PREDICTION_UNITS, prediction_unit)?,
+            transform_units: List::new(MAX_TRANSFORM_UNITS, transform_unit)?,
+            levels: List::new(MAX_LEVELS, Coefficient { at: 0, value: 0 })?,
+            samples: List::new(MAX_LEVELS, 0)?,
+        })
+    }
+
+    /// Its column in the picture, in coding tree blocks.
+    pub fn column(&self) -> u32 { self.column }
+
+    /// Its row.
+    pub fn row(&self) -> u32 { self.row }
+
+    pub fn sao(&self) -> Sao { self.sao }
+
+    pub fn coding_units(&self) -> &[CodingUnit] { self.coding_units.as_slice() }
+
+    pub fn prediction_units(&self) -> &[PredictionUnit] { self.prediction_units.as_slice() }
+
+    pub fn transform_units(&self) -> &[TransformUnit] { self.transform_units.as_slice() }
+
+    pub fn levels(&self) -> &[Coefficient] { self.levels.as_slice() }
+
+    // Rust can't take these slices, so it asks for each item.
+    pub fn coding_unit(&self, index: usize) -> Option<CodingUnit> { self.coding_units.get(index) }
+
+    pub fn prediction_unit(&self, index: usize) -> Option<PredictionUnit> { self.prediction_units.get(index) }
+
+    pub fn transform_unit(&self, index: usize) -> Option<TransformUnit> { self.transform_units.get(index) }
+
+    pub fn level(&self, index: usize) -> Option<Coefficient> { self.levels.get(index) }
+
+    /// The samples of its PCM units, in 8 bits: those of Y, then Cb and then Cr of each unit, by row.
+    pub fn samples(&self) -> &[u8] { self.samples.as_slice() }
+
+    /// A hash of all of it, for the cases.
+    pub(crate) fn record<H: Hasher>(&self, hash: &mut H) {
+        self.column.hash(hash);
+        self.row.hash(hash);
+        self.sao.hash(hash);
+        self.coding_units().hash(hash);
+        self.prediction_units().hash(hash);
+        self.transform_units().hash(hash);
+        self.levels().hash(hash);
+        self.samples().hash(hash);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.sao = Sao::NONE;
+        self.coding_units.clear();
+        self.prediction_units.clear();
+        self.transform_units.clear();
+        self.levels.clear();
+        self.samples.clear();
+    }
+
+    /// Where the next items of a coding unit go: its prediction units, transform units and samples.
+    pub(crate) fn starts(&self) -> [u16; 3] {
+        [self.prediction_units.len, self.transform_units.len, self.samples.len]
+    }
+
+    pub(crate) fn add_coding_unit(&mut self, it: CodingUnit) -> Result<(), ParseError> { self.coding_units.push(it) }
+
+    pub(crate) fn add_prediction_unit(&mut self, it: PredictionUnit) -> Result<(), ParseError> { self.prediction_units.push(it) }
+
+    pub(crate) fn add_transform_unit(&mut self, it: TransformUnit) -> Result<(), ParseError> { self.transform_units.push(it) }
+
+    #[inline]
+    pub(crate) fn add_level(&mut self, it: Coefficient) -> Result<(), ParseError> { self.levels.push(it) }
+
+    #[inline]
+    pub(crate) fn add_sample(&mut self, it: u8) -> Result<(), ParseError> { self.samples.push(it) }
+
+    /// How many levels it has so far.
+    pub(crate) fn level_count(&self) -> u16 { self.levels.len }
+}

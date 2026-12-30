@@ -1,0 +1,203 @@
+//! Where the samples and the coding tree blocks of a picture are.
+
+use crate::error::ParseError;
+
+/// The widest and highest picture of level 6.2.
+pub const MAX_SIZE: u32 = 16888;
+
+/// How many luma samples are around a picture, on each side: a prediction block of 64 samples and the 8 taps of its filter fit there. The
+/// padding of chroma is half of it.
+const PADDING: u32 = 80;
+
+/// The rows of a plane start at multiples of this many bytes.
+const ALIGN: u32 = 64;
+
+/// The coding tree blocks of a picture.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Grid {
+    width: u32,
+    height: u32,
+    log2_size: u32,
+    columns: u32,
+    rows: u32,
+    ghost sized: { (1 ≤ width) × (width ≤ 16888) × (1 ≤ height) × (height ≤ 16888) × (4 ≤ log2_size) × (log2_size ≤ 6) },
+    ghost across: { (width ≤ columns * 2 ^ log2_size) × (columns * 2 ^ log2_size < width + 2 ^ log2_size) },
+    ghost down: { (height ≤ rows * 2 ^ log2_size) × (rows * 2 ^ log2_size < height + 2 ^ log2_size) },
+    ghost few: { (1 ≤ columns) × (columns ≤ 1056) × (1 ≤ rows) × (rows ≤ 1056) },
+}
+
+/// How many blocks of `2^log2_size` samples it takes to cover this many.
+#[inline]
+fn blocks(samples: u32, log2_size: u32) -> u32
+    requires { (1 ≤ samples) × (samples ≤ 16888) × (4 ≤ log2_size) × (log2_size ≤ 6) }
+    ensures { (samples ≤ result * 2 ^ log2_size) × (result * 2 ^ log2_size < samples + 2 ^ log2_size) × (1 ≤ result) × (result ≤ 1056) }
+{
+    match log2_size {
+        4 => (samples + 15) / 16,
+        5 => (samples + 31) / 32,
+        _ => (samples + 63) / 64,
+    }
+}
+
+impl Grid {
+    /// That of a picture of this size, with blocks of `2^log2_size` samples. It is `None` for a size that no picture of Main has.
+    pub fn new(width: u32, height: u32, log2_size: u32) -> Option<Grid> {
+        if width == 0 || width > MAX_SIZE || height == 0 || height > MAX_SIZE || log2_size < 4 || log2_size > 6 {
+            return None;
+        }
+        Some(Grid { width, height, log2_size, columns: blocks(width, log2_size), rows: blocks(height, log2_size) })
+    }
+
+    /// The width in luma samples.
+    #[inline]
+    pub fn width(&self) -> u32
+        ensures { (result ≡ self.now.width) × (1 ≤ result) × (result ≤ 16888) }
+    { self.width }
+
+    /// The height in luma samples.
+    #[inline]
+    pub fn height(&self) -> u32
+        ensures { (result ≡ self.now.height) × (1 ≤ result) × (result ≤ 16888) }
+    { self.height }
+
+    /// `CtbLog2SizeY`.
+    #[inline]
+    pub fn log2_size(&self) -> u32
+        ensures { (result ≡ self.now.log2_size) × (4 ≤ result) × (result ≤ 6) }
+    { self.log2_size }
+
+    /// `PicWidthInCtbsY`.
+    #[inline]
+    pub fn columns(&self) -> u32
+        ensures { (result ≡ self.now.columns) × (1 ≤ result) × (result ≤ 1056) }
+    { self.columns }
+
+    /// `PicHeightInCtbsY`.
+    #[inline]
+    pub fn rows(&self) -> u32
+        ensures { (result ≡ self.now.rows) × (1 ≤ result) × (result ≤ 1056) }
+    { self.rows }
+
+    /// `PicSizeInCtbsY`.
+    #[inline]
+    pub fn len(&self) -> u32
+        ensures { (result ≡ self.now.columns * self.now.rows) × (1 ≤ result) × (result ≤ 1115136) }
+    { self.columns * self.rows }
+}
+
+/// Where the samples of a plane are, with the padding that a reference picture has around them.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Layout {
+    width: u32,
+    height: u32,
+    padding: u32,
+    stride: u32,
+    ghost sized: { (1 ≤ width) × (width ≤ 16888) × (1 ≤ height) × (height ≤ 16888) × (padding ≤ 80) },
+    ghost apart: { (width + 2 * padding ≤ stride) × (stride < width + 2 * padding + 64) },
+}
+
+impl Layout {
+    /// That of the luma of a picture.
+    pub fn luma(grid: &Grid) -> Layout {
+        Layout::new(grid.width(), grid.height(), PADDING)
+    }
+
+    /// That of each plane of its chroma.
+    pub fn chroma(grid: &Grid) -> Layout {
+        Layout::new((grid.width() + 1) / 2, (grid.height() + 1) / 2, PADDING / 2)
+    }
+
+    fn new(width: u32, height: u32, padding: u32) -> Layout
+        requires { (1 ≤ width) × (width ≤ 16888) × (1 ≤ height) × (height ≤ 16888) × (padding ≤ 80) }
+    {
+        Layout { width, height, padding, stride: (width + 2 * padding + ALIGN - 1) / ALIGN * ALIGN }
+    }
+
+    /// How many samples each row shows.
+    #[inline]
+    pub fn width(&self) -> u32
+        ensures { result ≤ 16888 }
+    { self.width }
+
+    /// How many rows are shown.
+    #[inline]
+    pub fn height(&self) -> u32
+        ensures { result ≤ 16888 }
+    { self.height }
+
+    /// How many samples are around the shown ones, on each side.
+    #[inline]
+    pub fn padding(&self) -> u32
+        ensures { result ≤ 80 }
+    { self.padding }
+
+    /// How far apart the rows start.
+    #[inline]
+    pub fn stride(&self) -> u32
+        ensures { result ≡ self.now.stride }
+    { self.stride }
+
+    /// How many bytes the plane has.
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.stride * (self.now.height + 2 * self.now.padding) }
+    {
+        self.stride as usize * (self.height + 2 * self.padding) as usize
+    }
+
+    /// Where a sample is, or `None` outside of the plane and its padding.
+    #[inline]
+    pub fn at(&self, x: i32, y: i32) -> Option<usize>
+        ensures inside { (it : _) → result ≡ Some it → it < self.now.stride * (self.now.height + 2 * self.now.padding) }
+    {
+        let padding = self.padding as i32;
+        if x < -padding || y < -padding || x >= self.width as i32 + padding || y >= self.height as i32 + padding {
+            return None;
+        }
+        let (column, row) = ((x + padding) as u32, (y + padding) as u32);
+        prove! { (row ≤ 17047) × (column ≤ 17047) × (self.now.stride ≤ 17111) };
+        prove! { row * self.now.stride ≤ 17047 * 17111 };
+        Some((row * self.stride + column) as usize)
+    }
+}
+
+/// The samples of a picture, with their padding.
+#[derive(Drop)]
+pub struct Planes {
+    layouts: [Layout; 2],
+    samples: [Vec<u8>; 3],
+}
+
+impl Planes {
+    /// Those of a picture, all 0. It fails if there is no memory for them.
+    pub fn new(grid: &Grid) -> Result<Planes, ParseError> {
+        let (luma, chroma) = (Layout::luma(grid), Layout::chroma(grid));
+        Ok(Planes { layouts: [luma, chroma], samples: [zeros(luma.len())?, zeros(chroma.len())?, zeros(chroma.len())?] })
+    }
+
+    /// The layout of luma, or of each plane of chroma.
+    pub fn layout(&self, chroma: bool) -> Layout {
+        self.layouts[chroma as usize]
+    }
+
+    /// The bytes of a plane: luma, Cb and then Cr. No others have any.
+    pub fn plane(&self, component: u8) -> &[u8] {
+        if component < 3 { &self.samples[component as usize] } else { &[] }
+    }
+
+    /// The same, to write.
+    pub fn plane_mut(&mut self, component: u8) -> &mut [u8] {
+        self.samples[(component % 3) as usize].as_mut_slice()
+    }
+}
+
+/// This many zeros, or an error if there is no memory for them.
+pub(crate) fn zeros<T: Copy + Default + Drop>(len: usize) -> Result<Vec<T>, ParseError>
+    ensures { (it : _) → result ≡ Ok it → length it ≡ len }
+{
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() || out.try_resize(len, T::default()).is_err() {
+        return Err(ParseError::OutOfMemory);
+    }
+    Ok(out)
+}

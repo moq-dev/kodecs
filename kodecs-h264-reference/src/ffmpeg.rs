@@ -1,4 +1,4 @@
-//! FFmpeg's H.264 decoder, through the system libavcodec.
+//! FFmpeg's H.264 and H.265 decoders, through the system libavcodec.
 
 use std::ffi::{CStr, c_int};
 use std::ptr;
@@ -7,7 +7,7 @@ use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result};
 
 use crate::sys;
 
-/// An FFmpeg H.264 decoder on one thread.
+/// An FFmpeg decoder on one thread.
 pub struct Ffmpeg {
 	decoder: Context,
 	frame: Frame,
@@ -17,22 +17,28 @@ pub struct Ffmpeg {
 impl Ffmpeg {
 	/// Creates a decoder that conceals errors, as FFmpeg does by default.
 	pub fn new() -> Result<Self> {
-		Self::open(false)
+		Self::open(sys::AVCodecID_AV_CODEC_ID_H264, false, false)
 	}
 
 	/// Creates a decoder that fails on any error it detects instead of concealing it, as a
 	/// reference must to say a stream decoded cleanly.
 	pub fn strict() -> Result<Self> {
-		Self::open(true)
+		Self::open(sys::AVCodecID_AV_CODEC_ID_H264, true, false)
 	}
 
-	fn open(strict: bool) -> Result<Self> {
+	/// Creates a strict H.265 decoder that leaves out the in-loop filters and the cropping, so that
+	/// its pictures hold the samples intra prediction reads. Those of inter prediction drift.
+	pub fn h265_unfiltered() -> Result<Self> {
+		Self::open(sys::AVCodecID_AV_CODEC_ID_HEVC, true, true)
+	}
+
+	fn open(codec: sys::AVCodecID, strict: bool, unfiltered: bool) -> Result<Self> {
 		// Keep stderr quiet without suppressing warnings the HEVC parser checks.
 		crate::h265::hook_log();
 		// SAFETY: the codec id is valid and FFmpeg owns the static descriptor.
-		let codec = unsafe { sys::avcodec_find_decoder(sys::AVCodecID_AV_CODEC_ID_H264) };
+		let codec = unsafe { sys::avcodec_find_decoder(codec) };
 		if codec.is_null() {
-			return Err(Error::Decoder("FFmpeg has no H.264 decoder".into()));
+			return Err(Error::Decoder("FFmpeg lacks the decoder".into()));
 		}
 		// SAFETY: codec is the descriptor returned above.
 		let decoder = unsafe { Context::new(codec) }?;
@@ -46,12 +52,20 @@ impl Ffmpeg {
 			(*raw).strict_std_compliance = sys::FF_COMPLIANCE_STRICT as c_int;
 			// Crop exactly as the SPS says, where the default rounds a left crop to alignment.
 			(*raw).flags |= sys::AV_CODEC_FLAG_UNALIGNED as c_int;
+			if unfiltered {
+				(*raw).skip_loop_filter = sys::AVDiscard_AVDISCARD_ALL;
+				(*raw).apply_cropping = 0;
+			}
 			if strict {
 				(*raw).err_recognition = (sys::AV_EF_EXPLODE
 					| sys::AV_EF_BITSTREAM
 					| sys::AV_EF_BUFFER
 					| sys::AV_EF_CAREFUL
 					| sys::AV_EF_CRCCHECK) as c_int;
+			}
+			if unfiltered {
+				// The picture hashes in the stream are of filtered pictures.
+				(*raw).err_recognition &= !(sys::AV_EF_CRCCHECK as c_int);
 			}
 			check(sys::avcodec_open2(raw, codec, ptr::null_mut()))?;
 		}

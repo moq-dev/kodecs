@@ -1,0 +1,368 @@
+//! `slice_segment_data` (7.3.8.1): the coding tree units of a picture's slice segments, over tiles (6.5.1), wavefronts and dependent
+//! segments (9.3.1).
+
+use rbsp::bits::MAX_BYTES;
+
+use crate::error::{ensure, ParseError};
+use crate::nal::Nalu;
+use crate::pps::Pps;
+use crate::slice::SliceHeader;
+use crate::sps::Sps;
+
+use super::cabac::Cabac;
+use super::contexts::{self, CONTEXTS};
+use super::ctu::{Ctu, Sao};
+use super::engine::{Context, Engine};
+use super::params::{Params, Slice};
+use super::syntax::{padded, Edge, Syntax};
+
+/// A picture, for Rust, which can only give its snapshots of parameter sets by value.
+pub fn start_picture(sps: Sps, pps: Pps) -> Result<Picture, ParseError> {
+    Picture::new(&sps, &pps)
+}
+
+/// A slice segment's header, and its NAL unit without its emulation prevention bytes, and where they were.
+#[derive(Drop)]
+pub struct SliceData {
+    header: SliceHeader,
+    bytes: Vec<u8>,
+    /// How many of `bytes` came before each one that is gone.
+    escapes: Vec<u32>,
+}
+
+impl SliceData {
+    /// The header is that of the NAL unit. A dependent segment's needs nothing of its slice's.
+    pub fn new(nalu: &Nalu<'_>, header: SliceHeader) -> Result<SliceData, ParseError> {
+        ensure(nalu.is_slice(), "nal_unit_type")?;
+        let data = nalu.data();
+        if data.len() > MAX_BYTES {
+            return Err(ParseError::Budget);
+        }
+        let mut bytes = Vec::new();
+        let mut escapes = Vec::new();
+        if bytes.try_reserve_exact(data.len()).is_err() {
+            return Err(ParseError::OutOfMemory);
+        }
+        let mut zeros = 0u32;
+        'bytes: for i in 0..data.len() {
+            let byte = data[i];
+            if zeros == 2 && byte <= 3 {
+                ensure(byte == 3 && (i + 1 == data.len() || data[i + 1] <= 3), "emulation_prevention_three_byte")?;
+                if escapes.try_push(bytes.len() as u32).is_err() {
+                    return Err(ParseError::OutOfMemory);
+                }
+                zeros = 0;
+                continue;
+            }
+            if bytes.try_push(byte).is_err() {
+                return Err(ParseError::OutOfMemory);
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        Ok(SliceData { header, bytes, escapes })
+    }
+}
+
+/// A coding tree block, and the tile that it is in.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+struct Place {
+    column: u32,
+    row: u32,
+    tile_column: u32,
+    tile_row: u32,
+}
+
+/// What a coding tree block leaves for the one below it.
+#[derive(Clone, Copy, Drop)]
+struct Above {
+    depth: [u8; 8],
+    skip: [bool; 8],
+    sao: Sao,
+}
+
+/// The state that a picture's slice segments share. It takes them in decoding order, and without any missing.
+#[derive(Drop)]
+pub struct Picture {
+    params: Params,
+    /// The next coding tree block, or `None` after the last.
+    next: Option<Place>,
+    slice: Option<Slice>,
+    /// Whether a segment started that didn't end, or failed. Nothing can follow it.
+    open: bool,
+    /// Whether the slice started at the start of a tile, and whether it left the tile where it started.
+    tile_start: bool,
+    crossed: bool,
+    left: Edge,
+    left_sao: Sao,
+    above: Vec<Above>,
+    /// `QpY` of the last coding unit.
+    qp: u8,
+    /// `TableStateIdxWpp` and `TableStateIdxDs`, with what goes with them.
+    wavefront: [Context; CONTEXTS],
+    dependent: [Context; CONTEXTS],
+    ghost quantized: { qp ≤ 51 },
+}
+
+/// A slice segment that is being read.
+#[derive(Drop)]
+pub struct Segment<'a> {
+    syntax: Syntax<'a>,
+    escapes: &'a [u32],
+    /// `entry_point_offset_minus1`.
+    entries: &'a [u32],
+    /// How many of those there were so far.
+    entry: usize,
+    escape: usize,
+    /// Where the substream starts.
+    start: usize,
+    /// As in `Picture`, for this segment.
+    tile_start: bool,
+    crossed: bool,
+    ended: bool,
+}
+
+impl Picture {
+    /// Starts a picture. It fails for one that the decoder doesn't take.
+    pub fn new(sps: &Sps, pps: &Pps) -> Result<Picture, ParseError> {
+        let params = Params::new(sps, pps)?;
+        let columns = params.grid.columns() as usize;
+        let mut above = Vec::new();
+        let none = Above { depth: [0; 8], skip: [false; 8], sao: Sao::NONE };
+        if above.try_reserve_exact(columns).is_err() || above.try_resize(columns, none).is_err() {
+            return Err(ParseError::OutOfMemory);
+        }
+        Ok(Picture {
+            params,
+            next: Some(Place { column: 0, row: 0, tile_column: 0, tile_row: 0 }),
+            slice: None,
+            open: false,
+            tile_start: false,
+            crossed: false,
+            left: Edge::NONE,
+            left_sao: Sao::NONE,
+            above,
+            qp: 0,
+            wavefront: [Context::new(0); CONTEXTS],
+            dependent: [Context::new(0); CONTEXTS],
+        })
+    }
+
+    pub fn params(&self) -> &Params { &self.params }
+
+    /// Whether it has all its coding tree units.
+    pub fn is_complete(&self) -> bool {
+        self.next.is_none() && !self.open
+    }
+
+    fn address(&self, place: Place) -> u64
+        ensures { result < 2 ^ 44 }
+    {
+        place.row as u64 * self.params.grid.columns() as u64 + place.column as u64
+    }
+
+    /// Whether a place is the first of its tile.
+    fn starts_tile(&self, place: Place) -> bool {
+        place.column == self.params.tiles.columns[(place.tile_column % 24) as usize]
+            && place.row == self.params.tiles.rows[(place.tile_row % 24) as usize]
+    }
+
+    /// The place after this one in tile scan.
+    fn after(&self, place: Place) -> Option<Place> {
+        let tiles = &self.params.tiles;
+        let (across, down) = (place.tile_column.min(22) as usize, place.tile_row.min(22) as usize);
+        if place.column.saturating_add(1) < tiles.columns[across + 1] {
+            return Some(Place { column: place.column.saturating_add(1), ..place });
+        }
+        if place.row.saturating_add(1) < tiles.rows[down + 1] {
+            return Some(Place { column: tiles.columns[across], row: place.row.saturating_add(1), ..place });
+        }
+        if across as u32 + 1 < tiles.across {
+            let tile_column = across as u32 + 1;
+            return Some(Place { column: tiles.columns[across + 1], row: tiles.rows[down], tile_column, ..place });
+        }
+        if down as u32 + 1 < tiles.down {
+            return Some(Place { column: 0, row: tiles.rows[down + 1], tile_column: 0, tile_row: down as u32 + 1 });
+        }
+        None
+    }
+
+    /// The contexts at a place where a tile, a row of a wavefront or a segment starts (9.3.2.1).
+    fn contexts(&self, place: Place, slice: Slice, resumed: bool) -> [Context; CONTEXTS] {
+        if !self.starts_tile(place) {
+            if self.params.wavefront && place.column == 0 {
+                // The block above and to the right, which is available if the slice has it.
+                let columns = self.params.grid.columns() as u64;
+                if columns > 1 && place.row > 0 && self.address(place) + 1 >= slice.address as u64 + columns {
+                    return self.wavefront;
+                }
+            } else if resumed {
+                return self.dependent;
+            }
+        }
+        contexts::start(slice.init_type, slice.qp)
+    }
+
+    /// Starts the next slice segment.
+    pub fn segment<'a>(&mut self, data: &'a SliceData) -> Result<Segment<'a>, ParseError> {
+        let header = &data.header;
+        ensure(!self.open, "a slice segment after one that didn't end")?;
+        let Some(place) = self.next else { return Err(ParseError::Invalid("slice_segment_address")) };
+        let address = self.address(place);
+        ensure(header.segment_address as u64 == address, "slice_segment_address")?;
+        ensure(header.first_slice_segment_in_pic_flag == (address == 0), "first_slice_segment_in_pic_flag")?;
+        let tile_start = self.starts_tile(place);
+        let resumed = header.dependent_slice_segment_flag;
+        let slice = if resumed {
+            ensure(self.params.dependent, "dependent_slice_segment_flag")?;
+            match self.slice {
+                Some(slice) => slice,
+                None => return Err(ParseError::Invalid("dependent_slice_segment_flag")),
+            }
+        } else {
+            // A slice with blocks of several tiles has all of theirs (6.3.1).
+            ensure(!self.crossed || tile_start, "slice_segment_address")?;
+            Slice::new(&self.params, header)?
+        };
+        ensure(header.header_bit_size % 8 == 0, "header_bit_size")?;
+        let start = header.header_bit_size as usize / 8;
+        let Some(engine) = Engine::start(data.bytes.as_slice(), start) else { return Err(ParseError::Invalid("ivlOffset")) };
+        ensure(engine.consumed().div_ceil(8) <= data.bytes.len() as u64, "slice_segment_data")?;
+        let contexts = self.contexts(place, slice, resumed);
+        if !resumed {
+            self.slice = Some(slice);
+            self.tile_start = tile_start;
+            self.crossed = false;
+        }
+        if !resumed || tile_start || self.params.wavefront && place.column == 0 {
+            self.qp = slice.qp.max(0).min(51) as u8;
+        }
+        self.open = true;
+        // The bytes that are gone from the header.
+        let mut escape = 0;
+        'header: while escape < data.escapes.len() && (data.escapes[escape] as usize) < start {
+            escape += 1;
+        }
+        Ok(Segment {
+            syntax: Syntax {
+                data: data.bytes.as_slice(),
+                cabac: Cabac { engine, contexts },
+                params: self.params,
+                slice,
+                width: 0,
+                height: 0,
+                left: Edge::NONE,
+                above: Edge::NONE,
+                qp: self.qp,
+                qp_predicted: self.qp,
+                qp_delta: 26,
+                qp_coded: false,
+            },
+            escapes: data.escapes.as_slice(),
+            entries: header.entry_point_offset_minus1.as_slice(),
+            entry: 0,
+            escape,
+            start,
+            tile_start,
+            crossed: false,
+            ended: false,
+        })
+    }
+
+    /// Reads the segment's next coding tree unit into `ctu`, or says that it has no more. After an error the picture takes no more.
+    pub fn unit(&mut self, segment: &mut Segment<'_>, ctu: &mut Ctu) -> Result<bool, ParseError> {
+        if segment.ended {
+            return Ok(false);
+        }
+        let Some(place) = self.next else { return Err(ParseError::Invalid("slice_segment_address")) };
+        ensure(self.open && (place.column as usize) < self.above.len(), "slice_segment_address")?;
+        let columns = self.params.grid.columns() as u64;
+        let address = self.address(place);
+        let first = segment.syntax.slice.address as u64;
+        // What is before the slice isn't available, and neither is another tile (6.4.1).
+        let tiles = &self.params.tiles;
+        let has_left = place.column > tiles.columns[(place.tile_column % 24) as usize] && address > first;
+        let has_above = place.row > tiles.rows[(place.tile_row % 24) as usize] && address >= first + columns;
+        let above = self.above[place.column as usize];
+        let log2_size = self.params.grid.log2_size();
+        let syntax = &mut segment.syntax;
+        syntax.width = self.params.grid.width().saturating_sub(place.column.min(2047) << log2_size);
+        syntax.height = self.params.grid.height().saturating_sub(place.row.min(2047) << log2_size);
+        syntax.left = if has_left { self.left } else { Edge::NONE };
+        syntax.above = if has_above { Edge::above(above.depth, above.skip) } else { Edge::NONE };
+        ctu.column = place.column;
+        ctu.row = place.row;
+        syntax.unit(ctu, if has_left { Some(self.left_sao) } else { None }, if has_above { Some(above.sao) } else { None })?;
+        self.left = syntax.left;
+        self.left_sao = ctu.sao;
+        self.above[place.column as usize] = Above { depth: syntax.above.depth, skip: syntax.above.skip, sao: ctu.sao };
+        if self.params.wavefront && place.column == 1 {
+            self.wavefront = syntax.cabac.contexts;
+        }
+
+        let last = syntax.cabac.engine.terminate();
+        ensure(syntax.cabac.engine.consumed().div_ceil(8) <= syntax.data.len() as u64, "slice_segment_data")?;
+        let next = self.after(place);
+        if last {
+            self.end(segment, next)?;
+        } else {
+            let Some(next) = next else { return Err(ParseError::Invalid("end_of_slice_segment_flag")) };
+            let tile = self.starts_tile(next);
+            if tile {
+                // Tiles are whole in a slice and in a segment that have blocks of several (6.3.1).
+                ensure(self.tile_start && segment.tile_start, "end_of_slice_segment_flag")?;
+                self.crossed = true;
+                segment.crossed = true;
+            }
+            if tile || self.params.wavefront && next.column == 0 {
+                self.substream(segment, next)?;
+            }
+        }
+        self.next = next;
+        Ok(true)
+    }
+
+    /// Ends the substream, and starts that of a tile or of a row.
+    fn substream(&self, segment: &mut Segment<'_>, next: Place) -> Result<(), ParseError> {
+        let syntax = &mut segment.syntax;
+        ensure(syntax.cabac.engine.terminate(), "end_of_subset_one_bit")?;
+        let at = padded(syntax.data, syntax.cabac.engine.consumed(), "alignment_bit_equal_to_zero")?;
+        // The entry points count the bytes that are gone (7.4.7.1).
+        let mut size = at.saturating_sub(segment.start) as u64;
+        let escapes = segment.escapes;
+        let mut escape = segment.escape;
+        'escapes: while escape < escapes.len() && (escapes[escape] as usize) < at {
+            escape += 1;
+            size = size.saturating_add(1);
+        }
+        segment.escape = escape;
+        ensure(segment.entry < segment.entries.len(), "num_entry_point_offsets")?;
+        ensure(size == segment.entries[segment.entry] as u64 + 1, "entry_point_offset_minus1")?;
+        segment.entry += 1;
+        segment.start = at;
+        let Some(engine) = Engine::start(syntax.data, at) else { return Err(ParseError::Invalid("ivlOffset")) };
+        let slice = syntax.slice;
+        syntax.cabac = Cabac { engine, contexts: self.contexts(next, slice, false) };
+        syntax.qp = slice.qp.max(0).min(51) as u8;
+        Ok(())
+    }
+
+    /// Ends the segment.
+    fn end(&mut self, segment: &mut Segment<'_>, next: Option<Place>) -> Result<(), ParseError> {
+        ensure(segment.entry == segment.entries.len(), "num_entry_point_offsets")?;
+        if let Some(next) = next {
+            ensure(!segment.crossed || self.starts_tile(next), "end_of_slice_segment_flag")?;
+        }
+        let syntax = &segment.syntax;
+        let mut at = padded(syntax.data, syntax.cabac.engine.consumed(), "rbsp_alignment_zero_bit")?;
+        // `cabac_zero_words` may follow.
+        'zeros: while at < syntax.data.len() {
+            ensure(syntax.data[at] == 0, "cabac_zero_words")?;
+            at += 1;
+        }
+        self.dependent = syntax.cabac.contexts;
+        self.qp = syntax.qp;
+        self.open = false;
+        segment.ended = true;
+        Ok(())
+    }
+}

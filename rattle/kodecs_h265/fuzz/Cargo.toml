@@ -8,12 +8,19 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-kodecs-h265 = { path = ".." }
+kodecs-h265 = { path = "..", features = ["decode"] }
 libfuzzer-sys = "0.4"
 
 [[bin]]
 name = "h265"
 path = "fuzz_targets/h265.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h265_decode"
+path = "fuzz_targets/h265_decode.rs"
 test = false
 doc = false
 bench = false

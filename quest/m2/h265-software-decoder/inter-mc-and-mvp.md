@@ -47,10 +47,6 @@ deblocking and SAO filters
 
 - linux - run `just rattle-prove`, SIMD/scalar parity, FFmpeg differential checks, `just ci`, and `just rattle-package`.
 
-## Required
-
-- [cabac-and-ctu-syntax](/quest/m2/h265-software-decoder/cabac-and-ctu-syntax.md) - supplies HEVC CABAC, CTU/PU syntax, and differential harness
-
 ## Related
 
 - [h265-software-decoder](/quest/m2/h265-software-decoder/README.md)

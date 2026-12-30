@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::write_cases;
+use crate::api::{decode_cases, write_cases};
 use std::{
 	hash::{Hash, Hasher},
 	sync::Arc,
@@ -10,10 +10,15 @@ use std::{
 fn translation_matches_the_interpreter() {
 	let mut compared = 0;
 	let mut writer_compared = 0;
+	let mut decode_compared = 0;
 	for (index, line) in include_str!("../mir/cases.txt").lines().enumerate() {
 		let fields: Vec<_> = line.split(' ').collect();
 		let (program, hex, expected) = match fields.as_slice() {
-			[program @ ("stream_cases" | "write_cases"), hex, expected]
+			[
+				program @ ("stream_cases" | "write_cases" | "decode_cases"),
+				hex,
+				expected,
+			]
 			| [program @ ("stream_cases" | "write_cases"), hex, expected, "miri"] => (*program, *hex, *expected),
 			["dpb_cases", ..] => continue,
 
@@ -26,16 +31,18 @@ fn translation_matches_the_interpreter() {
 		let actual = match program {
 			"stream_cases" => stream_cases(&input),
 			"write_cases" => write_cases(&input),
+			"decode_cases" => decode_cases(&input),
 			_ => unreachable!(),
 		};
 		assert_eq!(actual, expected.parse::<u64>().unwrap(), "line {}", index + 1);
-		if program == "stream_cases" {
-			compared += 1;
-		} else {
-			writer_compared += 1;
+		match program {
+			"stream_cases" => compared += 1,
+			"write_cases" => writer_compared += 1,
+			_ => decode_compared += 1,
 		}
 	}
 	assert_eq!(compared, 181);
+	assert_eq!(decode_compared, 3);
 	assert!(writer_compared > 0);
 }
 
@@ -62,7 +69,7 @@ fn translation_matches_dpb_cases() {
 		let (hex, expected) = match fields.as_slice() {
 			["dpb_cases", hex, expected] | ["dpb_cases", hex, expected, "miri"] => (*hex, *expected),
 			["stream_cases", ..] => continue,
-			["write_cases", ..] => continue,
+			["write_cases" | "decode_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
 		};
 		let input: Vec<_> = (0..hex.len())
@@ -163,8 +170,7 @@ fn rust_parser_replays_all_recorded_streams() {
 		let fields: Vec<_> = line.split(' ').collect();
 		let hex = match fields.as_slice() {
 			["stream_cases", hex, ..] => *hex,
-			["write_cases", ..] => continue,
-			["dpb_cases", ..] => continue,
+			["write_cases" | "dpb_cases" | "decode_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
 		};
 		let input: Vec<_> = (0..hex.len())

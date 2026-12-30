@@ -107,6 +107,7 @@ inputs = [
     "inputs/h264-conformance.txt",
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
+    "inputs/h265-conformance.txt",
 ]
 run = "just reference"
 

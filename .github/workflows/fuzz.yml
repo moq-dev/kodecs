@@ -64,9 +64,9 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      # h265 lives under rattle/, whose own steps cache its corpus.
+      # h265 and h265_decode live under rattle/, whose own steps cache their corpora.
       - name: Restore corpus
-        if: matrix.target != 'h265'
+        if: matrix.target != 'h265' && matrix.target != 'h265_decode'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: "*/fuzz/corpus/${{ matrix.target }}"
@@ -136,7 +136,7 @@ jobs:
         run: exec nix develop .#just --command just fuzz --minimize "$TARGET"
 
       - name: Save corpus
-        if: matrix.target != 'h265'
+        if: matrix.target != 'h265' && matrix.target != 'h265_decode'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: "*/fuzz/corpus/${{ matrix.target }}"

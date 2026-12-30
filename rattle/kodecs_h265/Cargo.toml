@@ -25,6 +25,12 @@ edition.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# The software decoder, of which there is the slice data's syntax so far. Without it the crate is the
+# syntax of headers and the decoded picture buffer.
+decode = []
+
 [dev-dependencies]
 klaw = "0.8"
 

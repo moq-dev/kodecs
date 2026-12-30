@@ -33,6 +33,7 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some-injective
 from std.Path use subst, sym, ◌∙◌, ◌≡◌
 
+pub mod Decode
 pub mod Frames
 
 
@@ -121,6 +122,22 @@ pub upto_zeros : (count : ℕ) → Upto15 (replicate count 0)
 unfolding replicate
 upto_zeros zero = tt
 upto_zeros (suc count) = (omega, upto_zeros count)
+
+pub below_at : (limit : ℕ) (all : List ℕ) (i it : ℕ) → Below limit all → get_elem? all i ≡ Some it → it < limit
+below_at limit = each_at (λ it. it < limit)
+
+pub below_set : (limit : ℕ) (all : List ℕ) (i it : ℕ) → Below limit all → it < limit → Below limit (set all i it)
+unfolding set
+below_set limit [] i it _ few = tt
+below_set limit (first ∷ rest) zero it within few = (few, within.1)
+below_set limit (first ∷ rest) (suc i) it within few = (within.0, below_set limit rest i it within.1 few)
+
+pub below_repeated : (limit it count : ℕ) → it < limit → Below limit (replicate count it)
+unfolding replicate
+below_repeated limit it zero few = tt
+below_repeated limit it (suc count) few = (few, below_repeated limit it count few)
+
+pub ruleset decode-default_tactic = (with_powers, below_at, below_set, below_repeated)
 
 pub ruleset default_tactic =
     (with_powers, next_tile, tile_end, layers_snoc, hrds_snoc, sets_snoc, sets_at, below_snoc,

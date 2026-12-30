@@ -31,12 +31,12 @@ deblocking and SAO filters
      (with boundary filter), and Angular modes 2..34 (with 1/32-pel
      interpolation and post-filtering for modes 10 and 26) across 4x4 to 32x32
      TBs, consuming the derived luma/chroma intra modes from
-     [cabac-and-ctu-syntax](/quest/m2/h265-software-decoder/cabac-and-ctu-syntax.md).
+     `kodecs_h265::decode` (`rattle/kodecs_h265/src/decode/`).
    - Verify SIMD vs scalar bit-exactness across every mode and block size.
 3. **End-to-end intra-only decode verification**:
-   - Wire transforms + intra prediction onto
-     [cabac-and-ctu-syntax](/quest/m2/h265-software-decoder/cabac-and-ctu-syntax.md)
-     so intra-only HEVC streams (with `deblocking_filter_disabled_flag = 1`,
+   - Wire transforms + intra prediction onto the coding tree units of
+     `decode/syntax.rt`, checking them against the scalar reconstruction in
+     `kodecs-h264-reference/src/h265_intra.rs`, so intra-only HEVC streams (with `deblocking_filter_disabled_flag = 1`,
      `sample_adaptive_offset_enabled_flag = 0`) decode bit-exact against FFmpeg
      across all block sizes, scaling lists, PCM, and transform-skip cases.
 4. **Verification**:
@@ -48,10 +48,6 @@ deblocking and SAO filters
 ## Hosts
 
 - linux - run `just rattle-prove`, SIMD/scalar parity, FFmpeg differential checks, `just ci`, and `just rattle-package`.
-
-## Required
-
-- [cabac-and-ctu-syntax](/quest/m2/h265-software-decoder/cabac-and-ctu-syntax.md) - supplies HEVC CABAC, CTU/TU syntax, and differential harness
 
 ## Related
 

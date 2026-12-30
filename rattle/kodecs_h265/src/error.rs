@@ -14,6 +14,7 @@ impl std::fmt::Display for ParseError {
 			Self::MissingPps(value) => write!(f, "missing PPS {value}"),
 			Self::Budget => f.write_str("the NAL unit exceeds the byte budget"),
 			Self::Level => f.write_str("the picture exceeds its level's limits"),
+			Self::OutOfMemory => f.write_str("out of memory"),
 		}
 	}
 }

@@ -47,6 +47,9 @@ pub(crate) use api::{
 #[doc(hidden)]
 pub use api::{dpb_cases, stream_cases};
 
+#[cfg(feature = "decode")]
+#[forbid(unsafe_code)]
+pub mod decode;
 pub mod dpb;
 
 #[forbid(unsafe_code)]

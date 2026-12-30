@@ -1,0 +1,656 @@
+//! `coding_tree_unit` and what is in it (7.3.8.2 to 7.3.8.10), with what the grammar needs of the blocks around: intra modes (8.4.2,
+//! 8.4.3) and quantization parameters (8.6.1).
+//!
+//! A block comes after all those to its left in its rows, and after all those above it in its columns. So it is enough to keep what
+//! came last in each row and in each column.
+
+use rbsp::bits::BitReader;
+
+use crate::error::{ensure, ParseError};
+
+use super::cabac::Cabac;
+use super::contexts;
+use super::ctu::{CodingUnit, Ctu, Mode, Motion, Mvd, Partition, PredictionUnit, ListMotion, Sao, TransformUnit};
+use super::engine::Engine;
+use super::params::{Params, Pcm, Slice};
+use super::residual::{residual, Block};
+
+/// `INTRA_PLANAR`, `INTRA_DC`, and the horizontal and vertical modes.
+const PLANAR: u8 = 0;
+const DC: u8 = 1;
+const HORIZONTAL: u8 = 10;
+const VERTICAL: u8 = 26;
+
+/// What came last in each row or column of a coding tree block.
+#[derive(Clone, Copy, Drop)]
+pub struct Edge {
+    /// `CtDepth` and `cu_skip_flag`, for each 8 samples.
+    pub(crate) depth: [u8; 8],
+    pub(crate) skip: [bool; 8],
+    /// `QpY`, for each 8 samples of this block.
+    qp: [u8; 8],
+    /// `IntraPredModeY`, or DC for what isn't predicted by one, for each 4 samples.
+    mode: [u8; 16],
+    ghost quantized: { specs.Below 52 qp },
+    ghost directed: { specs.Below 35 mode },
+}
+
+impl Edge {
+    /// That of blocks that aren't available.
+    pub(crate) const NONE: Edge = Edge { depth: [0; 8], skip: [false; 8], qp: [0; 8], mode: [DC; 16] };
+
+    /// Those of the block above, where the modes don't count (8.4.2).
+    pub(crate) fn above(depth: [u8; 8], skip: [bool; 8]) -> Edge {
+        Edge { depth, skip, qp: [0; 8], mode: [DC; 16] }
+    }
+
+    /// The end of a coding unit from `at`.
+    fn unit(&mut self, at: u32, size: u32, depth: u32, skip: bool, qp: u8)
+        requires { (at + size ≤ 64) × (depth ≤ 6) × (qp ≤ 51) }
+    {
+        'units: for i in at / 8..(at + size) / 8 {
+            self.depth[i as usize] = depth as u8;
+            self.skip[i as usize] = skip;
+            self.qp[i as usize] = qp;
+        }
+    }
+
+    /// The end of a prediction block.
+    fn modes(&mut self, at: u32, size: u32, mode: u8)
+        requires { (at + size ≤ 64) × (mode ≤ 34) }
+    {
+        'modes: for i in at / 4..(at + size) / 4 {
+            self.mode[i as usize] = mode;
+        }
+    }
+}
+
+/// What the transform tree needs of its coding unit.
+#[derive(Clone, Copy, Drop)]
+struct Unit {
+    x: u32,
+    y: u32,
+    log2_size: u32,
+    intra: bool,
+    bypass: bool,
+    /// Whether the first level of the tree splits without a flag.
+    split: bool,
+    /// `MaxTrafoDepth`.
+    depth: u32,
+    luma_modes: [u8; 4],
+    chroma_mode: u8,
+}
+
+/// A coding tree unit's reader.
+#[derive(Drop)]
+pub struct Syntax<'a> {
+    /// The unescaped NAL unit.
+    pub(crate) data: &'a [u8],
+    pub(crate) cabac: Cabac<'a>,
+    pub(crate) params: Params,
+    pub(crate) slice: Slice,
+    /// The luma samples right of the coding tree block's left edge and below its top, in the picture.
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) left: Edge,
+    pub(crate) above: Edge,
+    /// `QpY` of the last coding unit.
+    pub(crate) qp: u8,
+    /// `qPY_PRED` of the quantization group.
+    pub(crate) qp_predicted: u8,
+    /// `CuQpDeltaVal` plus 26, and `IsCuQpDeltaCoded`.
+    pub(crate) qp_delta: u8,
+    pub(crate) qp_coded: bool,
+    ghost quantized: { (qp ≤ 51) × (qp_predicted ≤ 51) × (qp_delta ≤ 51) },
+}
+
+/// `2^log2_size`.
+#[inline(always)]
+fn samples(log2_size: u32) -> u32
+    requires { log2_size ≤ 6 }
+    ensures { (result ≡ 2 ^ log2_size) × (result ≤ 64) × (1 ≤ result) }
+{
+    1 << log2_size
+}
+
+/// The scan of an intra block of 4 or 8 samples (7.4.9.11).
+fn scan(mode: u8) -> usize
+    ensures { result ≤ 2 }
+{
+    match mode {
+        6..=14 => 2,
+        22..=30 => 1,
+        _ => 0,
+    }
+}
+
+/// `candModeList` of the modes to the left and above (8.4.2).
+fn candidates(left: u8, above: u8) -> [u8; 3]
+    requires { (left ≤ 34) × (above ≤ 34) }
+    ensures { specs.Below 35 result }
+{
+    if left == above {
+        return if left < 2 { [PLANAR, DC, VERTICAL] } else { [left, 2 + (left + 29) % 32, 2 + (left - 1) % 32] };
+    }
+    let other = if left != PLANAR && above != PLANAR {
+        PLANAR
+    } else if left != DC && above != DC {
+        DC
+    } else {
+        VERTICAL
+    };
+    [left, above, other]
+}
+
+/// The mode that `rem_intra_luma_pred_mode` gives, which skips the candidates.
+fn other_mode(list: [u8; 3], rest: u8) -> u8
+    requires { rest ≤ 31 }
+    ensures { result ≤ 34 }
+{
+    let least = list[0].min(list[1]).min(list[2]);
+    let most = list[0].max(list[1]).max(list[2]);
+    let middle = list[0].max(list[1]).min(list[0].min(list[1]).max(list[2]));
+    let mut mode = rest;
+    if mode >= least {
+        mode += 1;
+    }
+    if mode >= middle {
+        mode += 1;
+    }
+    if mode >= most {
+        mode += 1;
+    }
+    mode
+}
+
+/// `IntraPredModeC` (8.4.3) of what `intra_chroma_pred_mode` names, or of the luma mode if it is 4.
+fn chroma_mode(name: u32, luma: u8) -> u8
+    requires { luma ≤ 34 }
+    ensures { result ≤ 34 }
+{
+    let mode = match name {
+        0 => PLANAR,
+        1 => VERTICAL,
+        2 => HORIZONTAL,
+        3 => DC,
+        _ => return luma,
+    };
+    if mode == luma { 34 } else { mode }
+}
+
+impl<'a> Syntax<'a> {
+    /// The whole unit. The neighbours are those that its offsets can merge from.
+    pub(crate) fn unit(&mut self, ctu: &mut Ctu, left: Option<Sao>, above: Option<Sao>) -> Result<(), ParseError> {
+        ctu.clear();
+        if self.slice.sao_luma || self.slice.sao_chroma {
+            ctu.sao = self.sao(left, above);
+        }
+        self.quadtree(ctu, 0, 0, self.params.grid.log2_size(), 0)
+    }
+
+    /// `sao` (7.3.8.3).
+    fn sao(&mut self, left: Option<Sao>, above: Option<Sao>) -> Sao {
+        if let Some(left) = left {
+            if self.cabac.bin(contexts::SAO_MERGE) {
+                return left;
+            }
+        }
+        if let Some(above) = above {
+            if self.cabac.bin(contexts::SAO_MERGE) {
+                return above;
+            }
+        }
+        let mut out = Sao::NONE;
+        'components: for i in 0..3usize {
+            if !(if i == 0 { self.slice.sao_luma } else { self.slice.sao_chroma }) {
+                continue;
+            }
+            // Cr has the type and the class of Cb.
+            let kind = if i == 2 {
+                out.kind[1]
+            } else if !self.cabac.bin(contexts::SAO_TYPE) {
+                0
+            } else {
+                1 + self.cabac.flag() as u8
+            };
+            out.kind[i] = kind;
+            if kind == 0 {
+                continue;
+            }
+            let mut offsets = [0i8; 4];
+            'sizes: for j in 0..4usize {
+                offsets[j] = self.cabac.unary(7) as i8;
+            }
+            if kind == 1 {
+                'signs: for j in 0..4usize {
+                    if offsets[j] != 0 && self.cabac.flag() {
+                        offsets[j] = offsets[j].wrapping_neg();
+                    }
+                }
+                out.class[i] = self.cabac.bits(5) as u8;
+            } else {
+                offsets[2] = offsets[2].wrapping_neg();
+                offsets[3] = offsets[3].wrapping_neg();
+                out.class[i] = if i == 2 { out.class[1] } else { self.cabac.bits(2) as u8 };
+            }
+            out.offsets[i] = offsets;
+        }
+        out
+    }
+
+    /// `coding_quadtree` (7.3.8.4).
+    fn quadtree(&mut self, ctu: &mut Ctu, x: u32, y: u32, log2_size: u32, depth: u32) -> Result<(), ParseError>
+        requires { (3 ≤ log2_size) × (depth + log2_size ≤ 6) × (x + 2 ^ log2_size ≤ 64) × (y + 2 ^ log2_size ≤ 64) }
+    {
+        let size = samples(log2_size);
+        let split = if log2_size <= self.params.min_cb {
+            false
+        } else if x + size <= self.width && y + size <= self.height {
+            let left = self.left.depth[(y / 8) as usize] as u32 > depth;
+            let above = self.above.depth[(x / 8) as usize] as u32 > depth;
+            self.cabac.bin(contexts::SPLIT_CU + left as usize + above as usize)
+        } else {
+            true
+        };
+        if log2_size >= self.params.qp_group {
+            self.group(x, y);
+        }
+        if !split {
+            return self.coding_unit(ctu, x, y, log2_size, depth);
+        }
+        let half = samples(log2_size - 1);
+        let (right, down) = (x + half, y + half);
+        self.quadtree(ctu, x, y, log2_size - 1, depth + 1)?;
+        if right < self.width {
+            self.quadtree(ctu, right, y, log2_size - 1, depth + 1)?;
+        }
+        if down < self.height {
+            self.quadtree(ctu, x, down, log2_size - 1, depth + 1)?;
+        }
+        if right < self.width && down < self.height {
+            self.quadtree(ctu, right, down, log2_size - 1, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Starts a quantization group (8.6.1).
+    fn group(&mut self, x: u32, y: u32)
+        requires { (x < 64) × (y < 64) }
+    {
+        let left = if x > 0 { self.left.qp[(y / 8) as usize] } else { self.qp };
+        let above = if y > 0 { self.above.qp[(x / 8) as usize] } else { self.qp };
+        self.qp_predicted = (left + above + 1) / 2;
+        self.qp_delta = 26;
+        self.qp_coded = false;
+    }
+
+    /// `coding_unit` (7.3.8.5).
+    fn coding_unit(&mut self, ctu: &mut Ctu, x: u32, y: u32, log2_size: u32, depth: u32) -> Result<(), ParseError>
+        requires { (3 ≤ log2_size) × (depth + log2_size ≤ 6) × (x + 2 ^ log2_size ≤ 64) × (y + 2 ^ log2_size ≤ 64) }
+    {
+        let size = samples(log2_size);
+        let [prediction_units, transform_units, samples] = ctu.starts();
+        let bypass = self.params.bypass && self.cabac.bin(contexts::BYPASS);
+        let mut mode = Mode::Intra;
+        let mut partition = Partition::Whole;
+        let mut luma_modes = [DC; 4];
+        let mut chroma = DC;
+        // Whether it is one unit that merges, which a missing residual would make a skipped one.
+        let mut merged = false;
+        if self.slice.inter {
+            let left = self.left.skip[(y / 8) as usize];
+            let above = self.above.skip[(x / 8) as usize];
+            if self.cabac.bin(contexts::SKIP + left as usize + above as usize) {
+                mode = Mode::Skip;
+            } else if !self.cabac.bin(contexts::PRED_MODE) {
+                mode = Mode::Inter;
+            }
+        }
+        match mode {
+            Mode::Skip => {
+                let index = self.merge_index();
+                self.prediction_unit(ctu, x, y, size, size, Motion::Merge(index))?;
+            }
+            Mode::Inter => {
+                partition = self.partition(log2_size);
+                merged = self.prediction_units(ctu, x, y, size, depth, partition)?;
+            }
+            _ => {
+                if log2_size == self.params.min_cb && !self.cabac.bin(contexts::PART_MODE) {
+                    partition = Partition::Quarters;
+                }
+                let pcm = match self.params.pcm {
+                    Some(pcm) if partition == Partition::Whole && log2_size >= pcm.min_log2_size && log2_size <= pcm.max_log2_size => {
+                        if self.cabac.engine.terminate() { Some(pcm) } else { None }
+                    }
+                    _ => None,
+                };
+                if let Some(pcm) = pcm {
+                    mode = Mode::Pcm;
+                    self.pcm(ctu, log2_size, pcm)?;
+                } else {
+                    luma_modes = self.luma_modes(x, y, size, partition == Partition::Quarters);
+                    let name = if self.cabac.bin(contexts::INTRA_CHROMA) { self.cabac.bits(2) } else { 4 };
+                    chroma = chroma_mode(name, luma_modes[0]);
+                }
+            }
+        }
+        let intra = mode == Mode::Intra;
+        if !intra {
+            // What isn't intra, or is PCM, counts as DC.
+            self.left.modes(y, size, DC);
+            self.above.modes(x, size, DC);
+        }
+        if intra || mode == Mode::Inter && (merged || self.cabac.bin(contexts::RQT_ROOT)) {
+            let quarters = intra && partition == Partition::Quarters;
+            let unit = Unit {
+                x,
+                y,
+                log2_size,
+                intra,
+                bypass,
+                split: quarters || !intra && self.params.inter_depth == 0 && partition != Partition::Whole,
+                depth: if intra { self.params.intra_depth + quarters as u32 } else { self.params.inter_depth },
+                luma_modes,
+                chroma_mode: chroma,
+            };
+            self.transform_tree(ctu, unit, x, y, log2_size, 0, 0, [true; 2])?;
+        }
+        // (8-283), where 8 bits have no `QpBdOffsetY`.
+        self.qp = (self.qp_predicted + self.qp_delta + 26) % 52;
+        self.left.unit(y, size, depth, mode == Mode::Skip, self.qp);
+        self.above.unit(x, size, depth, mode == Mode::Skip, self.qp);
+        ctu.add_coding_unit(CodingUnit {
+            x: x as u8,
+            y: y as u8,
+            log2_size: log2_size as u8,
+            mode,
+            partition,
+            bypass,
+            luma_modes,
+            chroma_mode: chroma,
+            qp: self.qp as i8,
+            prediction_units,
+            transform_units,
+            samples,
+        })
+    }
+
+    /// `part_mode` of an inter unit (table 9-45).
+    fn partition(&mut self, log2_size: u32) -> Partition {
+        if self.cabac.bin(contexts::PART_MODE) {
+            return Partition::Whole;
+        }
+        let rows = self.cabac.bin(contexts::PART_MODE + 1);
+        if log2_size == self.params.min_cb {
+            if rows {
+                return Partition::Rows;
+            }
+            if log2_size == 3 || self.cabac.bin(contexts::PART_MODE + 2) {
+                return Partition::Columns;
+            }
+            return Partition::Quarters;
+        }
+        if !self.params.amp || self.cabac.bin(contexts::PART_MODE + 3) {
+            return if rows { Partition::Rows } else { Partition::Columns };
+        }
+        match (rows, self.cabac.flag()) {
+            (true, false) => Partition::Up,
+            (true, true) => Partition::Down,
+            (false, false) => Partition::Left,
+            (false, true) => Partition::Right,
+        }
+    }
+
+    /// The intra modes of a unit's quarters.
+    fn luma_modes(&mut self, x: u32, y: u32, size: u32, quarters: bool) -> [u8; 4]
+        requires { (x + size ≤ 64) × (y + size ≤ 64) × (8 ≤ size) }
+        ensures { specs.Below 35 result }
+    {
+        let count = if quarters { 4usize } else { 1 };
+        let mut listed = [false; 4];
+        'flags: for i in 0..count {
+            listed[i] = self.cabac.bin(contexts::PREV_INTRA);
+        }
+        let block = if quarters { size / 2 } else { size };
+        let mut modes = [DC; 4];
+        'modes: for i in 0..count {
+            let at_x = if i & 1 != 0 { x + block } else { x };
+            let at_y = if i & 2 != 0 { y + block } else { y };
+            let list = candidates(self.left.mode[(at_y / 4 & 15) as usize], self.above.mode[(at_x / 4 & 15) as usize]);
+            let mode = if listed[i] {
+                // `mpm_idx`.
+                list[self.cabac.unary(2) as usize]
+            } else {
+                other_mode(list, self.cabac.bits(5) as u8)
+            };
+            self.left.modes(at_y, block, mode);
+            self.above.modes(at_x, block, mode);
+            modes[i] = mode;
+        }
+        if quarters { modes } else { [modes[0]; 4] }
+    }
+
+    /// `pcm_sample` (7.3.8.7), after a `pcm_flag` that ended the engine.
+    fn pcm(&mut self, ctu: &mut Ctu, log2_size: u32, pcm: Pcm) -> Result<(), ParseError>
+        requires { (3 ≤ log2_size) × (log2_size ≤ 5) }
+    {
+        let at = padded(self.data, self.cabac.engine.consumed(), "pcm_alignment_zero_bit")?;
+        let mut reader = BitReader::new(self.data.split_at(at).1)?;
+        let luma = 1u32 << 2 * log2_size;
+        'luma: for _i in 0..luma {
+            ctu.add_sample((reader.bits(pcm.luma_bits)? << (8 - pcm.luma_bits)) as u8)?;
+        }
+        'chroma: for _i in 0..luma / 2 {
+            ctu.add_sample((reader.bits(pcm.chroma_bits)? << (8 - pcm.chroma_bits)) as u8)?;
+        }
+        // The samples of a unit fill whole bytes.
+        let Some(engine) = Engine::start(self.data, at.saturating_add(reader.position() as usize / 8)) else {
+            return Err(ParseError::Invalid("ivlOffset"));
+        };
+        self.cabac.engine = engine;
+        Ok(())
+    }
+
+    /// `merge_idx`.
+    fn merge_index(&mut self) -> u8 {
+        let most = self.slice.merge_candidates - 1;
+        if most == 0 || !self.cabac.bin(contexts::MERGE_IDX) { 0 } else { 1 + self.cabac.unary(most - 1) as u8 }
+    }
+
+    fn prediction_unit(&mut self, ctu: &mut Ctu, x: u32, y: u32, width: u32, height: u32, motion: Motion) -> Result<(), ParseError>
+        requires { (x ≤ 64) × (y ≤ 64) × (width ≤ 64) × (height ≤ 64) }
+    {
+        ctu.add_prediction_unit(PredictionUnit { x: x as u8, y: y as u8, width: width as u8, height: height as u8, motion })
+    }
+
+    /// The prediction units of an inter unit. It says whether it is a single one that merges.
+    fn prediction_units(&mut self, ctu: &mut Ctu, x: u32, y: u32, size: u32, depth: u32, partition: Partition) -> Result<bool, ParseError>
+        requires { (8 ≤ size) × (x + size ≤ 64) × (y + size ≤ 64) × (depth ≤ 3) }
+    {
+        let (half, quarter) = (size / 2, size / 4);
+        // The size of the first, and then how many are in a row and in a column.
+        let (width, height, across, down) = match partition {
+            Partition::Whole => (size, size, 1u32, 1u32),
+            Partition::Rows => (size, half, 1, 2),
+            Partition::Columns => (half, size, 2, 1),
+            Partition::Quarters => (half, half, 2, 2),
+            Partition::Up => (size, quarter, 1, 2),
+            Partition::Down => (size, size - quarter, 1, 2),
+            Partition::Left => (quarter, size, 2, 1),
+            Partition::Right => (size - quarter, size, 2, 1),
+        };
+        let mut merged = false;
+        'rows: for j in 0..down {
+            let (at_y, tall) = if j == 0 { (y, height) } else { (y + height, size - height) };
+            'columns: for i in 0..across {
+                let (at_x, wide) = if i == 0 { (x, width) } else { (x + width, size - width) };
+                merged = self.cabac.bin(contexts::MERGE_FLAG);
+                let motion = if merged { Motion::Merge(self.merge_index()) } else { self.motion(wide + tall == 12, depth)? };
+                self.prediction_unit(ctu, at_x, at_y, wide, tall, motion)?;
+            }
+        }
+        Ok(merged && partition == Partition::Whole)
+    }
+
+    /// What a prediction unit that doesn't merge says of each list (7.3.8.6). A small one takes only one of them.
+    fn motion(&mut self, small: bool, depth: u32) -> Result<Motion, ParseError>
+        requires { depth ≤ 3 }
+    {
+        let (first, second) = if !self.slice.bi {
+            (true, false)
+        } else if !small && self.cabac.bin(contexts::INTER_PRED + depth as usize) {
+            (true, true)
+        } else {
+            let second = self.cabac.bin(contexts::INTER_PRED + 4);
+            (!second, second)
+        };
+        let one = if first { Some(self.reference(0, false)?) } else { None };
+        let two = if second { Some(self.reference(1, first && self.slice.mvd_l1_zero)?) } else { None };
+        Ok(Motion::Explicit(one, two))
+    }
+
+    fn reference(&mut self, list: usize, still: bool) -> Result<ListMotion, ParseError>
+        requires { list ≤ 1 }
+    {
+        // `ref_idx_lX`: two bins with a context each, and then bypass bins.
+        let most = self.slice.references[list].max(1).min(16) - 1;
+        let mut index = 0u32;
+        if most > 0 && self.cabac.bin(contexts::REF_IDX) {
+            index = 1;
+            if most > 1 && self.cabac.bin(contexts::REF_IDX + 1) {
+                index = 2 + self.cabac.unary(most - 2);
+            }
+        }
+        let mvd = if still { Mvd { x: 0, y: 0 } } else { self.mvd()? };
+        Ok(ListMotion { index: index as u8, predictor: self.cabac.bin(contexts::MVP), mvd })
+    }
+
+    /// `mvd_coding` (7.3.8.9).
+    fn mvd(&mut self) -> Result<Mvd, ParseError> {
+        let x = self.cabac.bin(contexts::MVD);
+        let y = self.cabac.bin(contexts::MVD);
+        let far_x = x && self.cabac.bin(contexts::MVD + 1);
+        let far_y = y && self.cabac.bin(contexts::MVD + 1);
+        Ok(Mvd { x: self.component(x, far_x)?, y: self.component(y, far_y)? })
+    }
+
+    fn component(&mut self, some: bool, far: bool) -> Result<i16, ParseError> {
+        if !some {
+            return Ok(0);
+        }
+        let more = if far { self.cabac.engine.exp_golomb(1) } else { None };
+        let size = match more {
+            Some(more) => more.saturating_add(2),
+            None if far => return Err(ParseError::Invalid("abs_mvd_minus2")),
+            None => 1,
+        };
+        let negative = self.cabac.flag();
+        ensure(size <= 32767 + negative as u32, "abs_mvd_minus2")?;
+        Ok(if negative { (0 - size as i32) as i16 } else { size as i16 })
+    }
+
+    /// `transform_tree` (7.3.8.8). `index` is `blkIdx`, and `coded` has `cbf_cb` and `cbf_cr` of the tree above it.
+    fn transform_tree(&mut self, ctu: &mut Ctu, unit: Unit, x: u32, y: u32, log2_size: u32, depth: u32, index: u32, coded: [bool; 2]) -> Result<(), ParseError>
+        requires { (2 ≤ log2_size) × (depth + log2_size ≤ 6) × (x + 2 ^ log2_size ≤ 64) × (y + 2 ^ log2_size ≤ 64) × (depth ≡ 0 → 3 ≤ log2_size) }
+    {
+        let split = if depth == 0 && unit.split || log2_size > self.params.max_tb {
+            true
+        } else if log2_size > self.params.min_tb && depth < unit.depth {
+            self.cabac.bin(contexts::SPLIT_TRANSFORM + 5 - log2_size as usize)
+        } else {
+            false
+        };
+        let mut chroma = coded;
+        if log2_size > 2 {
+            let context = contexts::CBF_CHROMA + depth as usize;
+            chroma[0] = coded[0] && self.cabac.bin(context);
+            chroma[1] = coded[1] && self.cabac.bin(context);
+        }
+        if split {
+            let half = samples(log2_size - 1);
+            'quarters: for i in 0..4u32 {
+                let at_x = if i & 1 != 0 { x + half } else { x };
+                let at_y = if i & 2 != 0 { y + half } else { y };
+                self.transform_tree(ctu, unit, at_x, at_y, log2_size - 1, depth + 1, i, chroma)?;
+            }
+            return Ok(());
+        }
+        let luma = !(unit.intra || depth != 0 || chroma[0] || chroma[1]) || self.cabac.bin(contexts::CBF_LUMA + (depth == 0) as usize);
+        self.transform_unit(ctu, unit, x, y, log2_size, index, luma, chroma)
+    }
+
+    /// `transform_unit` (7.3.8.10).
+    fn transform_unit(&mut self, ctu: &mut Ctu, unit: Unit, x: u32, y: u32, log2_size: u32, index: u32, luma: bool, chroma: [bool; 2]) -> Result<(), ParseError>
+        requires { (2 ≤ log2_size) × (log2_size ≤ 5) × (x < 64) × (y < 64) }
+    {
+        if luma || chroma[0] || chroma[1] {
+            self.delta_qp()?;
+        }
+        let skippable = self.params.transform_skip && !unit.bypass;
+        let hiding = self.params.sign_hiding && !unit.bypass;
+        let levels = ctu.level_count();
+        let mut skip = [false; 3];
+        if luma {
+            let half = samples(unit.log2_size.min(6)) / 2;
+            let quarter = (x >= unit.x.saturating_add(half)) as usize + 2 * (y >= unit.y.saturating_add(half)) as usize;
+            let scan = if unit.intra && log2_size <= 3 { scan(unit.luma_modes[quarter]) } else { 0 };
+            skip[0] = residual(&mut self.cabac, Block { log2_size, chroma: false, scan, skippable: skippable && log2_size == 2, hiding }, ctu)?;
+        }
+        let mut last = ctu.level_count();
+        let mut counts = [last.saturating_sub(levels), 0, 0];
+        let has_chroma = log2_size > 2 || index == 3;
+        if has_chroma {
+            let log2_size = if log2_size > 2 { log2_size - 1 } else { 2 };
+            let scan = if unit.intra && log2_size == 2 { scan(unit.chroma_mode) } else { 0 };
+            let block = Block { log2_size, chroma: true, scan, skippable: skippable && log2_size == 2, hiding };
+            'components: for i in 0..2usize {
+                if chroma[i] {
+                    skip[1 + i] = residual(&mut self.cabac, block, ctu)?;
+                    let next = ctu.level_count();
+                    counts[1 + i] = next.saturating_sub(last);
+                    last = next;
+                }
+            }
+        }
+        ctu.add_transform_unit(TransformUnit { x: x as u8, y: y as u8, log2_size: log2_size as u8, chroma: has_chroma, skip, levels, counts })
+    }
+
+    /// `delta_qp` (7.3.8.14).
+    fn delta_qp(&mut self) -> Result<(), ParseError> {
+        if !self.params.qp_delta || self.qp_coded {
+            return Ok(());
+        }
+        self.qp_coded = true;
+        let mut size = 0u32;
+        'prefix: while size < 5 && self.cabac.bin(contexts::QP_DELTA + (size > 0) as usize) {
+            size += 1;
+        }
+        if size == 5 {
+            let Some(more) = self.cabac.engine.exp_golomb(0) else { return Err(ParseError::Invalid("cu_qp_delta_abs")) };
+            size = more.saturating_add(5);
+        }
+        if size > 0 {
+            let negative = self.cabac.flag();
+            ensure(size <= 25 + negative as u32, "cu_qp_delta_abs")?;
+            self.qp_delta = if negative { 26 - size as u8 } else { 26 + size as u8 };
+        }
+        Ok(())
+    }
+}
+
+/// The byte after the bits up to `consumed`, all of which are 0 up to there. It is an error if the data has fewer.
+pub(crate) fn padded(data: &[u8], consumed: u64, what: &'static str) -> Result<usize, ParseError>
+    ensures { (it : _) → result ≡ Ok it → it ≤ length data.now }
+{
+    let at = consumed.div_ceil(8);
+    if at > data.len() as u64 {
+        return Err(ParseError::Eof);
+    }
+    let at = at as usize;
+    let used = (consumed % 8) as u32;
+    if used > 0 && at > 0 {
+        ensure(data[at - 1] & (0xff >> used) == 0, what)?;
+    }
+    Ok(at)
+}

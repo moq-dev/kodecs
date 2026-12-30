@@ -20,6 +20,8 @@ pub enum ParseError {
     Budget,
     /// The picture is larger than its level allows.
     Level,
+    /// The allocator has no room for a picture.
+    OutOfMemory,
 }
 
 pub fn ensure(valid: bool, field: &'static str) -> Result<(), ParseError>

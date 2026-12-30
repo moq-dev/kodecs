@@ -288,6 +288,9 @@ clippy *crates:
 		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features dpb --locked -- -D warnings
 		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
 	fi
+	if selected kodecs-h265; then
+		cargo clippy -p kodecs-h265 --all-targets --no-default-features --features decode --locked -- -D warnings
+	fi
 	# Every pure-Rust crate, and those with SIMD kernels under +simd128 too.
 	if ! command -v cygpath > /dev/null; then
 		wasm=()
@@ -312,6 +315,9 @@ clippy *crates:
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked
 			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked
 		fi
+		if selected kodecs-h265; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --no-default-features --features decode --locked
+		fi
 	fi
 	RUSTDOCFLAGS="-D warnings" just test-cargo doc "${packages[@]}" --no-deps --all-features --locked
 
@@ -334,15 +340,16 @@ clippy-reference:
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
 # libvmaf: it checks both decoders against the conformance streams, cross-checks them on the
-# benchmark clips, replays the differential and h265_differential fuzz targets' corpora, and
-# checks every reference encoder's streams on the raw sources against its reconstruction, in the
-# flake's .#reference shell, which alone builds OpenH264. The Linux merge queue runs it when a
-# codec it compares changes, and the Nightly always.
+# benchmark clips, compares kodecs-h265's coding tree units with FFmpeg's samples, replays the
+# differential and h265_differential fuzz targets' corpora, and checks every reference encoder's
+# streams on the raw sources against its reconstruction, in the flake's .#reference shell, which
+# alone builds OpenH264. The Linux merge queue runs it when a codec it compares changes, and the
+# Nightly always.
 [doc("Check codecs against reference implementations.")]
 reference:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cat inputs/h264-*.txt | just fetch -
+	cat inputs/h26[45]-*.txt | just fetch -
 	# Quest shares the host's cores between the tasks it runs at once.
 	if [ -n "${QUEST_WORKERS:-}" ]; then export RUST_TEST_THREADS=$QUEST_WORKERS; fi
 	shell=()

@@ -399,7 +399,7 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
-      # The key covers what `just fetch-bench` fetches: all but the source- inputs. Only this
+      # The key covers what `just fetch-bench` fetches: all but the source- and h265- inputs. Only this
       # job saves it, on a first attempt; `just bench` fetches whatever a bench job's restore lacks.
       - name: Key the inputs cache
         id: inputs
@@ -407,7 +407,7 @@ jobs:
         shell: bash
         env:
           BENCH_BASE: ${{ steps.baseline.outputs.sha }}
-        run: echo "key=$(bash .github/inputs-cache.sh key '^source-' "$BENCH_BASE")" >> "$GITHUB_OUTPUT"
+        run: echo "key=$(bash .github/inputs-cache.sh key '^(source|h265)-' "$BENCH_BASE")" >> "$GITHUB_OUTPUT"
 
       - name: Restore inputs
         id: restore
@@ -733,10 +733,10 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
-      # The key covers what `just fetch-tests` fetches: all but the clip- and source- inputs.
+      # The key covers what `just fetch-tests` fetches: all but the clip-, source- and h265- inputs.
       - name: Key the inputs cache
         id: inputs
-        run: echo "key=$(bash .github/inputs-cache.sh key '^(clip|source)-')" >> "$GITHUB_OUTPUT"
+        run: echo "key=$(bash .github/inputs-cache.sh key '^(clip|source|h265)-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore inputs
         id: restore

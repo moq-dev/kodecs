@@ -1,0 +1,13 @@
+-- An element of a list, however it is named.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from native.List use get_elem?, get_or
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub gets : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → x ≡ get_or xs i 0
+unfolding get_elem? get_or
+gets [] i is = absurd (grind only is)
+gets (x ∷ xs) zero is = grind only is
+gets (x ∷ xs) (suc i) is = gets xs i is

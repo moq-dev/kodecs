@@ -149,36 +149,61 @@ impl Archive {
 	}
 
 	fn entry<T>(&self, name: &str, read: impl FnOnce(&mut dyn Read) -> std::io::Result<T>) -> Result<T> {
-		let zip = |source| Error::Zip {
-			path: self.path.clone(),
-			source,
-		};
-		let file = File::open(&self.path).map_err(|source| io(&self.path, source))?;
-		let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
-		let archive = rawzip::ZipArchive::from_file(file, &mut buffer).map_err(zip)?;
-		let mut entries = archive.entries(&mut buffer);
-		while let Some(header) = entries.next_entry().map_err(zip)? {
-			if header.file_path().as_bytes() != name.as_bytes() {
-				continue;
-			}
-			let path = self.path.join(name);
-			if header.flags().is_encrypted() {
-				return Err(io(&path, std::io::Error::other("encrypted ZIP entry")));
-			}
-			let entry = archive.get_entry(header.wayfinder()).map_err(zip)?;
-			// Both callers read to EOF on success, so rawzip verifies the size and CRC.
-			return match header.compression_method() {
-				CompressionMethod::STORE => read(&mut entry.verifying_reader(entry.reader())),
-				CompressionMethod::DEFLATE => {
-					let decoder = flate2::read::DeflateDecoder::new(entry.reader());
-					read(&mut entry.verifying_reader(decoder))
-				}
-				method => Err(std::io::Error::other(format!("unsupported ZIP compression {method:?}"))),
-			}
-			.map_err(|source| io(&path, source));
-		}
-		Err(Error::Missing(format!("{} has no entry {name}", self.path.display())))
+		entry(&self.path, name, |path| path == name.as_bytes(), read)
 	}
+}
+
+/// The bitstream of an H.265 conformance archive, the only `.bit` or `.bin` in the input with this hash, where
+/// `just fetch` downloaded it.
+pub fn h265_bitstream(sha256: &str) -> Result<Vec<u8>> {
+	let path = inputs::file(inputs::cached(sha256)?.join("archive.zip"))?;
+	let mut bytes = Vec::new();
+	let matches = |name: &[u8]| (name.ends_with(b".bit") || name.ends_with(b".bin")) && !name.starts_with(b"__MACOSX/");
+	entry(&path, "of a bitstream", matches, |entry| {
+		entry.read_to_end(&mut bytes).map(drop)
+	})?;
+	Ok(bytes)
+}
+
+/// Reads the first entry of an archive whose path matches, named `name` in errors.
+fn entry<T>(
+	archive_path: &Path,
+	name: &str,
+	matches: impl Fn(&[u8]) -> bool,
+	read: impl FnOnce(&mut dyn Read) -> std::io::Result<T>,
+) -> Result<T> {
+	let zip = |source| Error::Zip {
+		path: archive_path.to_path_buf(),
+		source,
+	};
+	let file = File::open(archive_path).map_err(|source| io(archive_path, source))?;
+	let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+	let archive = rawzip::ZipArchive::from_file(file, &mut buffer).map_err(zip)?;
+	let mut entries = archive.entries(&mut buffer);
+	while let Some(header) = entries.next_entry().map_err(zip)? {
+		if !matches(header.file_path().as_bytes()) {
+			continue;
+		}
+		let path = archive_path.join(name);
+		if header.flags().is_encrypted() {
+			return Err(io(&path, std::io::Error::other("encrypted ZIP entry")));
+		}
+		let entry = archive.get_entry(header.wayfinder()).map_err(zip)?;
+		// Both callers read to EOF on success, so rawzip verifies the size and CRC.
+		return match header.compression_method() {
+			CompressionMethod::STORE => read(&mut entry.verifying_reader(entry.reader())),
+			CompressionMethod::DEFLATE => {
+				let decoder = flate2::read::DeflateDecoder::new(entry.reader());
+				read(&mut entry.verifying_reader(decoder))
+			}
+			method => Err(std::io::Error::other(format!("unsupported ZIP compression {method:?}"))),
+		}
+		.map_err(|source| io(&path, source));
+	}
+	Err(Error::Missing(format!(
+		"{} has no entry {name}",
+		archive_path.display()
+	)))
 }
 
 /// Decodes every access unit and compares each picture, in output order, with the next one the

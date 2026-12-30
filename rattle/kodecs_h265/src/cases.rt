@@ -3,7 +3,11 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::decode::ctu::Ctu;
+use crate::decode::layout::Layout;
+use crate::decode::slice::{Picture, SliceData};
 use crate::dpb::{Core, Sequence};
+use crate::error::ParseError;
 use crate::nal::{self, Nalu, Units};
 use crate::parser::CaseParser;
 use crate::poc::{au_boundary, PocTracker};
@@ -245,4 +249,71 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
     out.extend_from_copies(core.flush().as_slice());
     out.hash(&mut hash);
     hash.finish()
+}
+
+/// A hash of what the software decoder reads of each picture.
+pub fn decode_cases(bytes: &[u8]) -> u64 {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut parser = CaseParser::new();
+    let Ok(mut ctu) = Ctu::new() else { return 0 };
+    let mut picture: Option<Picture> = None;
+    let mut units = Units::new(bytes);
+    'units: loop {
+        let Ok(Some(nalu)) = units.next(MAX_BYTES) else { break };
+        let kind = nalu.kind();
+        if kind == nal::SPS {
+            parser.parse_sps(&nalu).hash(&mut hash);
+        } else if kind == nal::PPS {
+            parser.parse_pps(&nalu).hash(&mut hash);
+        } else if nalu.is_slice() {
+            let Ok(header) = parser.parse_slice(&nalu) else { break };
+            if header.first_slice_segment_in_pic_flag {
+                let Some(pps) = parser.pps(header.pic_parameter_set_id) else { break };
+                let Some(sps) = parser.sps(pps.seq_parameter_set_id) else { break };
+                picture = match Picture::new(sps, pps) {
+                    Ok(picture) => {
+                        layouts(&picture, &mut hash);
+                        Some(picture)
+                    }
+                    Err(error) => {
+                        error.hash(&mut hash);
+                        None
+                    }
+                };
+            }
+            if let Some(picture) = picture.as_mut() {
+                if let Err(error) = segment(&nalu, header, picture, &mut ctu, &mut hash) {
+                    error.hash(&mut hash);
+                }
+                picture.is_complete().hash(&mut hash);
+            }
+        }
+    }
+    hash.finish()
+}
+
+fn layouts(picture: &Picture, hash: &mut Fnv) {
+    let grid = &picture.params().grid;
+    'planes: for layout in [Layout::luma(grid), Layout::chroma(grid)] {
+        layout.hash(hash);
+        layout.len().hash(hash);
+        let (width, height, padding) = (layout.width() as i32, layout.height() as i32, layout.padding() as i32);
+        layout.at(padding.wrapping_neg(), padding.wrapping_neg()).hash(hash);
+        layout.at(0, 0).hash(hash);
+        layout.at(width.wrapping_add(padding).wrapping_sub(1), height.wrapping_add(padding).wrapping_sub(1)).hash(hash);
+        layout.at(width.wrapping_add(padding), 0).hash(hash);
+    }
+}
+
+/// The units of a segment, which are no more than those of the picture.
+fn segment(nalu: &Nalu<'_>, header: SliceHeader, picture: &mut Picture, ctu: &mut Ctu, hash: &mut Fnv) -> Result<(), ParseError> {
+    let data = SliceData::new(nalu, header)?;
+    let mut segment = picture.segment(&data)?;
+    'units: for _i in 0..=picture.params().grid.len() {
+        if !picture.unit(&mut segment, ctu)? {
+            break;
+        }
+        ctu.record(hash);
+    }
+    Ok(())
 }

@@ -20,8 +20,8 @@ kernels are proven and benchmarked).
 Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
 - ✅ Build a clean-room native-Rattle software H.265 Main-profile decoder in
-  `kodecs-h265` across four right-sized `[M]` children (`cabac-and-ctu-syntax`,
-  then parallel `transforms-and-intra` and `inter-mc-and-mvp`, then
+  `kodecs-h265` across right-sized `[M]` children (on the landed CABAC and CTU
+  syntax, parallel `transforms-and-intra` and `inter-mc-and-mvp`, then
   `loop-filters-and-conformance`), reusing `kodecs-h265`'s existing proven
   parser, `PocTracker`, and `Dpb<H>` (rejected: leaving `kodecs-h265`
   permanently parser-only and relying on C/FFmpeg for software HEVC decode).
@@ -51,7 +51,6 @@ Shared rules for every child quest:
 
 ## Related
 
-- [cabac-and-ctu-syntax](/quest/m2/h265-software-decoder/cabac-and-ctu-syntax.md)
 - [transforms-and-intra](/quest/m2/h265-software-decoder/transforms-and-intra.md)
 - [inter-mc-and-mvp](/quest/m2/h265-software-decoder/inter-mc-and-mvp.md)
 - [loop-filters-and-conformance](/quest/m2/h265-software-decoder/loop-filters-and-conformance.md)

@@ -23,6 +23,10 @@ shell, which leaves out OpenH264.
 - `h265_differential` compares selected picture properties that kodecs-h265 and FFmpeg
   derive from parameter sets and independent slice segment headers.
   `tests/h265_differential.rs` replays its corpus.
+- `tests/h265_intra.rs` parses the H.265 conformance streams in
+  [`inputs/h265-conformance.txt`](../inputs/h265-conformance.txt) with kodecs-h265's `decode` module, rebuilds
+  each intra block from what it read and FFmpeg's samples around it, and compares the block with FFmpeg's,
+  which leaves out the in-loop filters. Its body is `h265_intra::compare`.
 - `tests/clips.rs` checks that every benchmark capture is in kodecs-h264's scope and that
   kodecs-h264 produces the same pictures in the same order as FFmpeg. It also compares
   OpenH264 with FFmpeg and checks the exact list of captures OpenH264 decodes incorrectly.

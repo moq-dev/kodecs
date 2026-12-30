@@ -202,3 +202,77 @@ dpb-impl-Core-output = record {
 
 abbrev pub cases-dpb_cases {𝓁} : given.cases-dpb_cases-given {𝓁, _}
 cases-dpb_cases = record { pictures = λ now. specs.Sound now.core; pictures-measure = λ now. length now.units.rest.now }
+
+-- ---- Software decoder
+
+abbrev pub decode-engine-peek_end {𝓁} : given.decode-engine-peek_end-given {𝓁, _}
+decode-engine-peek_end = record { bytes = λ now. now.i ≤ 8; bytes-measure = λ now. 8 - now.i }
+
+abbrev pub decode-engine-impl-Engine-a-bypasses {𝓁} : given.decode-engine-impl-Engine-a-bypasses-given {𝓁, _}
+decode-engine-impl-Engine-a-bypasses = record { bins = λ now. now.value < 2 ^ now._i }
+
+abbrev pub decode-engine-impl-Engine-a-exp_golomb {𝓁} : given.decode-engine-impl-Engine-a-exp_golomb-given {𝓁, _}
+decode-engine-impl-Engine-a-exp_golomb = record {
+  prefix = λ now. (now.order ≤ 16) × (now.value < 2 ^ now.order);
+  prefix-measure = λ now. 17 - now.order;
+  suffix = λ now. (now.order ≤ 16) × (now.value + 2 ^ now.order ≤ 2 ^ 18);
+  suffix-measure = λ now. now.order;
+}
+
+abbrev pub decode-params-boundaries {𝓁} : given.decode-params-boundaries-given {𝓁, _}
+decode-params-boundaries = record { tiles = λ now. now.start ≤ now.args.total }
+
+abbrev pub decode-cabac-impl-Cabac-a-unary {𝓁} : given.decode-cabac-impl-Cabac-a-unary-given {𝓁, _}
+decode-cabac-impl-Cabac-a-unary = record { bins = λ now. now.value ≤ now.max; bins-measure = λ now. now.max - now.value }
+
+abbrev pub decode-residual-last_prefix {𝓁} : given.decode-residual-last_prefix-given {𝓁, _}
+decode-residual-last_prefix = record { bins = λ now. now.prefix ≤ now.most; bins-measure = λ now. now.most - now.prefix }
+
+abbrev pub decode-residual-residual {𝓁} : given.decode-residual-residual-given {𝓁, _}
+decode-residual-residual = record {
+  blocks = λ now. (now.left ≤ 64) × (now.greater1 ≤ 3);
+  blocks-measure = λ now. now.left;
+  significant = λ now. now.count + now.place ≤ 16;
+  significant-measure = λ now. now.place;
+  greater = λ now. (now.greater1 ≤ 3) × (now.first_greater ≤ 16);
+  levels = λ now. (now.rice ≤ 4) × (now.sum ≤ 1);
+}
+
+abbrev pub decode-syntax-impl-Syntax-a-delta_qp {𝓁} : given.decode-syntax-impl-Syntax-a-delta_qp-given {𝓁, _}
+decode-syntax-impl-Syntax-a-delta_qp = record { prefix = λ now. now.size ≤ 5; prefix-measure = λ now. 5 - now.size }
+
+abbrev pub decode-syntax-impl-Edge-unit {𝓁} : given.decode-syntax-impl-Edge-unit-given {𝓁, _}
+decode-syntax-impl-Edge-unit = record { units = λ now. Below 52 now.self.old.qp }
+
+abbrev pub decode-syntax-impl-Edge-modes {𝓁} : given.decode-syntax-impl-Edge-modes-given {𝓁, _}
+decode-syntax-impl-Edge-modes = record { modes = λ now. Below 35 now.self.old.mode }
+
+abbrev pub decode-syntax-impl-Syntax-a-luma_modes {𝓁} : given.decode-syntax-impl-Syntax-a-luma_modes-given {𝓁, _}
+decode-syntax-impl-Syntax-a-luma_modes = record { flags = λ now. ⊤; modes = λ now. Below 35 now.modes }
+
+-- Each level of a tree halves its blocks.
+abbrev pub decode-syntax-impl-Syntax-a-quadtree-size {𝓁} : given.decode-syntax-impl-Syntax-a-quadtree-size-type {𝓁}
+decode-syntax-impl-Syntax-a-quadtree-size self ctu x y log2_size depth = log2_size
+
+abbrev pub decode-syntax-impl-Syntax-a-transform_tree-size {𝓁} : given.decode-syntax-impl-Syntax-a-transform_tree-size-type {𝓁}
+decode-syntax-impl-Syntax-a-transform_tree-size self ctu unit x y log2_size depth index coded = log2_size
+
+abbrev pub decode-syntax-impl-Syntax-a-transform_tree {𝓁} : given.decode-syntax-impl-Syntax-a-transform_tree-given {𝓁, _}
+decode-syntax-impl-Syntax-a-transform_tree = record {
+  quarters = λ now. (now.self.old.qp ≤ 51) × (now.self.old.qp_predicted ≤ 51) × (now.self.old.qp_delta ≤ 51);
+}
+
+abbrev pub decode-slice-impl-SliceData-new {𝓁} : given.decode-slice-impl-SliceData-new-given {𝓁, _}
+decode-slice-impl-SliceData-new = record { bytes = λ now. (length now.bytes ≤ now.i) × (now.zeros ≤ now.i) }
+
+abbrev pub decode-slice-impl-Picture-segment {𝓁} : given.decode-slice-impl-Picture-segment-given {𝓁, _}
+decode-slice-impl-Picture-segment = record { header = λ now. ⊤; header-measure = λ now. length now.data.escapes - now.escape }
+
+abbrev pub decode-slice-impl-Picture-substream {𝓁} : given.decode-slice-impl-Picture-substream-given {𝓁, _}
+decode-slice-impl-Picture-substream = record { escapes = λ now. ⊤; escapes-measure = λ now. length now.escapes - now.escape }
+
+abbrev pub decode-slice-impl-Picture-end {𝓁} : given.decode-slice-impl-Picture-end-given {𝓁, _}
+decode-slice-impl-Picture-end = record { zeros = λ now. ⊤; zeros-measure = λ now. length now.syntax.data.now - now.at }
+
+abbrev pub cases-decode_cases {𝓁} : given.cases-decode_cases-given {𝓁, _}
+cases-decode_cases = record { units = λ now. ⊤; units-measure = λ now. length now.units.rest.now }

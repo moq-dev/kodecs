@@ -50,24 +50,33 @@ impl Input {
 				return Ok(staged);
 			}
 		}
-		let cache = match std::env::var_os("XDG_CACHE_HOME") {
-			Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-			_ => std::env::home_dir()
-				.ok_or_else(|| Error::Missing("no home directory for the input cache".into()))?
-				.join(".cache"),
-		};
-		Ok(cache.join("kodecs").join(self.sha256))
+		cached(self.sha256)
 	}
 
 	/// The file `just fetch` keeps in [`dir`](Self::dir), failing if it has not.
 	pub fn file(&self, name: &str) -> Result<PathBuf> {
-		let path = self.dir()?.join(name);
-		if !path.is_file() {
-			return Err(Error::Missing(format!(
-				"{} is missing: run `just fetch`",
-				path.display()
-			)));
-		}
-		Ok(path)
+		file(self.dir()?.join(name))
 	}
+}
+
+/// Where `just fetch` keeps the input with this hash.
+pub(crate) fn cached(sha256: &str) -> Result<PathBuf> {
+	let cache = match std::env::var_os("XDG_CACHE_HOME") {
+		Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+		_ => std::env::home_dir()
+			.ok_or_else(|| Error::Missing("no home directory for the input cache".into()))?
+			.join(".cache"),
+	};
+	Ok(cache.join("kodecs").join(sha256))
+}
+
+/// The path, failing if `just fetch` has not kept a file there.
+pub(crate) fn file(path: PathBuf) -> Result<PathBuf> {
+	if !path.is_file() {
+		return Err(Error::Missing(format!(
+			"{} is missing: run `just fetch`",
+			path.display()
+		)));
+	}
+	Ok(path)
 }

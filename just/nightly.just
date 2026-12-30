@@ -15,7 +15,7 @@ fetch-bench base="": fetch-decoders
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [[ -n $1 ]]; then
-		bash .github/inputs-cache.sh manifest "$1" | awk '!/^source-/' | just fetch -
+		bash .github/inputs-cache.sh manifest "$1" | awk '!/^(source|h265)-/' | just fetch -
 	fi
 
 # Print each encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every raw source,

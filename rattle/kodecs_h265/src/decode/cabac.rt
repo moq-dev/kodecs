@@ -1,0 +1,46 @@
+//! The engine with the context variables of a slice segment, and the bin strings that several syntax elements share (9.3.3).
+
+use super::contexts::CONTEXTS;
+use super::engine::{Context, Engine};
+
+#[derive(Drop)]
+pub struct Cabac<'a> {
+    pub(crate) engine: Engine<'a>,
+    pub(crate) contexts: [Context; CONTEXTS],
+}
+
+impl<'a> Cabac<'a> {
+    /// A bin of this context.
+    #[inline(always)]
+    pub fn bin(&mut self, context: usize) -> bool
+        requires { context < 154 }
+    {
+        self.engine.decision(&mut self.contexts[context])
+    }
+
+    /// A bypass bin.
+    #[inline(always)]
+    pub fn flag(&mut self) -> bool {
+        self.engine.bypass()
+    }
+
+    /// A fixed-length code of this many bypass bins.
+    #[inline(always)]
+    pub fn bits(&mut self, count: u32) -> u32
+        requires { count ≤ 31 }
+        ensures { result < 2 ^ count }
+    {
+        self.engine.bypasses(count)
+    }
+
+    /// A truncated unary code of bypass bins, for a value of at most `max`.
+    pub fn unary(&mut self, max: u32) -> u32
+        ensures { result ≤ max }
+    {
+        let mut value = 0;
+        'bins: while value < max && self.flag() {
+            value += 1;
+        }
+        value
+    }
+}

@@ -1,16 +1,22 @@
 # Fuzzing kodecs-h265
 
-One target, `h265`, parses an Annex B stream's parameter sets and slice segment
+The `h265` target parses an Annex B stream's parameter sets and slice segment
 headers and checks what the parses must agree on. Its body is
 `kodecs_h265::fuzz::stream`, which the crate's tests also run over `tests/data`.
 
+`h265_decode` reads the slice data of each picture into coding tree units, and
+checks that each unit covers its block and that its levels fit their transform
+blocks. Its body is `kodecs_h265::fuzz::decode`, and the crate's tests run it
+over `tests/data` too, damaged and whole.
+
 ```bash
 just fuzz h265 -- -max_total_time=300
+just fuzz h265_decode -- -max_total_time=300
 ```
 
 `tests/data` seeds the corpus with libx265 streams and a camera's; libFuzzer
-writes what it discovers to `corpus/h265/`, which `.gitignore` keeps out of git.
-A crashing input, once fixed, goes in `regressions/h265/` (empty until the first), which `just test` replays.
+writes what it discovers to `corpus/<target>/`, which `.gitignore` keeps out of git.
+A crashing input, once fixed, goes in `regressions/<target>/` (empty until the first), which `just test` replays.
 
 Snek includes the fuzz manifest and regression inputs in the source hashes.
 After changing either, run `just rattle-prove` on x86-64 or ARM64 Linux and commit

@@ -1,0 +1,226 @@
+//! What the slice data needs of the parameter sets and of the slice header, with each value checked again: the public snapshots of
+//! those can be edited.
+
+use crate::error::{ensure, ParseError};
+use crate::pps::Pps;
+use crate::slice::{SliceHeader, SliceType};
+use crate::sps::Sps;
+
+use super::layout::Grid;
+use super::scope;
+
+/// The sizes and depths of PCM samples (7.4.3.2.1).
+#[derive(Clone, Copy, Drop)]
+pub struct Pcm {
+    pub(crate) min_log2_size: u32,
+    pub(crate) max_log2_size: u32,
+    pub(crate) luma_bits: u32,
+    pub(crate) chroma_bits: u32,
+    ghost sized: { (3 ≤ min_log2_size) × (max_log2_size ≤ 5) },
+    ghost deep: { (1 ≤ luma_bits) × (luma_bits ≤ 8) × (1 ≤ chroma_bits) × (chroma_bits ≤ 8) },
+}
+
+/// Where the tiles are (6.5.1), in coding tree blocks: tile `i` starts at `columns[i]`, and `columns[i + 1]` ends it.
+#[derive(Clone, Copy, Drop)]
+pub struct Tiles {
+    pub(crate) columns: [u32; 24],
+    pub(crate) rows: [u32; 24],
+    pub(crate) across: u32,
+    pub(crate) down: u32,
+    ghost few: { (1 ≤ across) × (across ≤ 22) × (1 ≤ down) × (down ≤ 22) },
+}
+
+/// Those of a picture.
+#[derive(Clone, Copy, Drop)]
+pub struct Params {
+    pub(crate) grid: Grid,
+    pub(crate) tiles: Tiles,
+    /// `MinCbLog2SizeY`.
+    pub(crate) min_cb: u32,
+    /// `MinTbLog2SizeY` and `MaxTbLog2SizeY`.
+    pub(crate) min_tb: u32,
+    pub(crate) max_tb: u32,
+    /// `max_transform_hierarchy_depth_inter` and `max_transform_hierarchy_depth_intra`.
+    pub(crate) inter_depth: u32,
+    pub(crate) intra_depth: u32,
+    /// `Log2MinCuQpDeltaSize`.
+    pub(crate) qp_group: u32,
+    pub(crate) init_qp: i32,
+    pub(crate) pcm: Option<Pcm>,
+    pub(crate) qp_delta: bool,
+    pub(crate) amp: bool,
+    pub(crate) sao: bool,
+    pub(crate) sign_hiding: bool,
+    pub(crate) transform_skip: bool,
+    pub(crate) bypass: bool,
+    pub(crate) wavefront: bool,
+    pub(crate) dependent: bool,
+    ghost blocks: { (3 ≤ min_cb) × (min_cb ≤ 6) × (2 ≤ min_tb) × (min_tb < min_cb) × (min_tb ≤ max_tb) × (max_tb ≤ 5) },
+    ghost depths: { (inter_depth ≤ 4) × (intra_depth ≤ 4) },
+    ghost quantized: { (3 ≤ qp_group) × (qp_group ≤ 6) × (pos 0 ≤ℤ init_qp) × (init_qp ≤ℤ pos 51) },
+}
+
+/// The boundaries of tiles that have the same size, or of those of these sizes minus 1. The last one takes what is left.
+fn boundaries(count: u32, uniform: bool, sizes: &[u32; 22], total: u32, least: u32) -> Result<[u32; 24], ParseError>
+    requires { (1 ≤ count) × (count ≤ 22) × (total ≤ 1056) }
+{
+    let mut out = [0u32; 24];
+    let mut start = 0u32;
+    'tiles: for i in 0..count {
+        let end = if i + 1 == count {
+            total
+        } else if uniform {
+            (i + 1) * total / count
+        } else {
+            start + sizes[i as usize].min(1056) + 1
+        };
+        ensure(end <= total && end > start, "column_width_minus1 or row_height_minus1")?;
+        // A.4.1 has a least size for the tiles of Main.
+        if end - start < least {
+            return Err(ParseError::Unsupported("a tile under 256 by 64 luma samples"));
+        }
+        out[i as usize + 1] = end;
+        start = end;
+    }
+    Ok(out)
+}
+
+impl Tiles {
+    fn new(pps: &Pps, grid: &Grid) -> Result<Tiles, ParseError> {
+        let Some(tiles) = pps.tiles.as_ref() else {
+            let (mut columns, mut rows) = ([0u32; 24], [0u32; 24]);
+            columns[1] = grid.columns();
+            rows[1] = grid.rows();
+            return Ok(Tiles { columns, rows, across: 1, down: 1 });
+        };
+        let (across, down) = (tiles.columns_minus1 as u32 + 1, tiles.rows_minus1 as u32 + 1);
+        ensure(across <= 22, "num_tile_columns_minus1")?;
+        ensure(down <= 22, "num_tile_rows_minus1")?;
+        let uniform = tiles.uniform_spacing_flag;
+        // One tile in a direction is as large as the picture.
+        let size = grid.log2_size();
+        let widest = if across == 1 { 1 } else { 256 >> size };
+        let highest = if down == 1 { 1 } else { 64 >> size };
+        Ok(Tiles {
+            columns: boundaries(across, uniform, &tiles.column_width_minus1, grid.columns(), widest)?,
+            rows: boundaries(down, uniform, &tiles.row_height_minus1, grid.rows(), highest)?,
+            across,
+            down,
+        })
+    }
+}
+
+impl Params {
+    /// Those of the pictures of these parameter sets. It fails for what the decoder doesn't take.
+    pub fn new(sps: &Sps, pps: &Pps) -> Result<Params, ParseError> {
+        scope::check_sps(sps)?;
+        scope::check_pps(sps, pps)?;
+        let ctb = sps.ctb_log2_size_y;
+        let (width, height) = (sps.pic_width_in_luma_samples as u32, sps.pic_height_in_luma_samples as u32);
+        let Some(grid) = Grid::new(width, height, ctb) else { return Err(ParseError::Level) };
+        let min_cb = sps.log2_min_luma_coding_block_size_minus3 as u32 + 3;
+        ensure(min_cb <= grid.log2_size(), "log2_min_luma_coding_block_size_minus3")?;
+        let mask = (1u32 << min_cb) - 1;
+        ensure(width & mask == 0, "pic_width_in_luma_samples")?;
+        ensure(height & mask == 0, "pic_height_in_luma_samples")?;
+        let min_tb = sps.log2_min_luma_transform_block_size_minus2 as u32 + 2;
+        let max_tb = min_tb + sps.log2_diff_max_min_luma_transform_block_size as u32;
+        ensure(min_tb < min_cb, "log2_min_luma_transform_block_size_minus2")?;
+        ensure(max_tb <= 5 && max_tb <= grid.log2_size(), "log2_diff_max_min_luma_transform_block_size")?;
+        let inter_depth = sps.max_transform_hierarchy_depth_inter as u32;
+        let intra_depth = sps.max_transform_hierarchy_depth_intra as u32;
+        ensure(inter_depth <= 4 && inter_depth <= grid.log2_size() - min_tb, "max_transform_hierarchy_depth_inter")?;
+        ensure(intra_depth <= 4 && intra_depth <= grid.log2_size() - min_tb, "max_transform_hierarchy_depth_intra")?;
+        let depth = match pps.diff_cu_qp_delta_depth {
+            Some(depth) => depth as u32,
+            None => 0,
+        };
+        ensure(depth <= grid.log2_size() - min_cb, "diff_cu_qp_delta_depth")?;
+        let init_qp = 26 + pps.init_qp_minus26 as i32;
+        ensure(init_qp >= 0 && init_qp <= 51, "init_qp_minus26")?;
+        let pcm = match sps.pcm.as_ref() {
+            Some(it) => {
+                let min_log2_size = it.log2_min_luma_coding_block_size_minus3 as u32 + 3;
+                let max_log2_size = min_log2_size + it.log2_diff_max_min_luma_coding_block_size as u32;
+                ensure(max_log2_size <= 5 && max_log2_size <= grid.log2_size(), "log2_diff_max_min_pcm_luma_coding_block_size")?;
+                let luma_bits = it.sample_bit_depth_luma_minus1 as u32 + 1;
+                let chroma_bits = it.sample_bit_depth_chroma_minus1 as u32 + 1;
+                ensure(luma_bits <= 8, "pcm_sample_bit_depth_luma_minus1")?;
+                ensure(chroma_bits <= 8, "pcm_sample_bit_depth_chroma_minus1")?;
+                Some(Pcm { min_log2_size, max_log2_size, luma_bits, chroma_bits })
+            }
+            None => None,
+        };
+        Ok(Params {
+            grid,
+            tiles: Tiles::new(pps, &grid)?,
+            min_cb,
+            min_tb,
+            max_tb,
+            inter_depth,
+            intra_depth,
+            qp_group: grid.log2_size() - depth,
+            init_qp,
+            pcm,
+            qp_delta: pps.diff_cu_qp_delta_depth.is_some(),
+            amp: sps.amp_enabled_flag,
+            sao: sps.sample_adaptive_offset_enabled_flag,
+            sign_hiding: pps.sign_data_hiding_enabled_flag,
+            transform_skip: pps.transform_skip_enabled_flag,
+            bypass: pps.transquant_bypass_enabled_flag,
+            wavefront: pps.entropy_coding_sync_enabled_flag,
+            dependent: pps.dependent_slice_segments_enabled_flag,
+        })
+    }
+}
+
+/// What a slice says for all of its segments.
+#[derive(Clone, Copy, Drop)]
+pub struct Slice {
+    /// `SliceAddrRs`.
+    pub(crate) address: u32,
+    /// `initType` (9-7).
+    pub(crate) init_type: u8,
+    /// `SliceQpY`.
+    pub(crate) qp: i32,
+    /// Whether it has blocks that predict from other pictures, and from two of them.
+    pub(crate) inter: bool,
+    pub(crate) bi: bool,
+    pub(crate) sao_luma: bool,
+    pub(crate) sao_chroma: bool,
+    pub(crate) mvd_l1_zero: bool,
+    /// `MaxNumMergeCand`.
+    pub(crate) merge_candidates: u32,
+    /// How many pictures each list has.
+    pub(crate) references: [u32; 2],
+    ghost quantized: { (pos 0 ≤ℤ qp) × (qp ≤ℤ pos 51) },
+    ghost merged: { (1 ≤ merge_candidates) × (merge_candidates ≤ 5) },
+}
+
+impl Slice {
+    /// That of the header of an independent slice segment.
+    pub(crate) fn new(params: &Params, header: &SliceHeader) -> Result<Slice, ParseError> {
+        let qp = params.init_qp + header.qp_delta as i32;
+        ensure(qp >= 0 && qp <= 51, "slice_qp_delta")?;
+        let (inter, bi) = match header.type_ {
+            SliceType::I => (false, false),
+            SliceType::P => (true, false),
+            SliceType::B => (true, true),
+        };
+        ensure(header.five_minus_max_num_merge_cand <= 4, "five_minus_max_num_merge_cand")?;
+        let references = [header.num_ref_idx_l0_active_minus1 as u32 + 1, header.num_ref_idx_l1_active_minus1 as u32 + 1];
+        ensure(references[0] <= 16 && references[1] <= 16, "num_ref_idx_active_minus1")?;
+        Ok(Slice {
+            address: header.segment_address,
+            init_type: if !inter { 0 } else if bi != header.cabac_init_flag { 2 } else { 1 },
+            qp,
+            inter,
+            bi,
+            sao_luma: params.sao && header.sao_luma_flag,
+            sao_chroma: params.sao && header.sao_chroma_flag,
+            mvd_l1_zero: header.mvd_l1_zero_flag,
+            merge_candidates: 5 - header.five_minus_max_num_merge_cand as u32,
+            references,
+        })
+    }
+}

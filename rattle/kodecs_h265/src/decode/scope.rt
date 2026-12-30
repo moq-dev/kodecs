@@ -1,0 +1,131 @@
+//! What the software decoder takes: progressive 8-bit 4:2:0 pictures of the Main profile (A.3.2), within the limits of their level
+//! (tables A.8 and A.9).
+
+use crate::error::ParseError;
+use crate::pps::Pps;
+use crate::sps::Sps;
+
+/// The limits of table A.8 that hold for a sequence.
+#[derive(Clone, Copy, Drop)]
+struct Limits {
+    luma_samples: u32,
+    tile_rows: u32,
+    tile_columns: u32,
+}
+
+/// Those of `general_level_idc`, or `None` for one that table A.8 doesn't have, or that is above level 6.2.
+fn limits(level: u8) -> Option<Limits>
+    ensures { (it : _) → result ≡ Some it → it.luma_samples ≤ 35651584 }
+{
+    let (luma_samples, tile_rows, tile_columns) = match level {
+        30 => (36_864, 1, 1),
+        60 => (122_880, 1, 1),
+        63 => (245_760, 1, 1),
+        90 => (552_960, 2, 2),
+        93 => (983_040, 3, 3),
+        120 | 123 => (2_228_224, 5, 5),
+        150 | 153 | 156 => (8_912_896, 11, 10),
+        180 | 183 | 186 => (35_651_584, 22, 20),
+        _ => return None,
+    };
+    Some(Limits { luma_samples, tile_rows, tile_columns })
+}
+
+/// Whether it is valid, or what isn't supported.
+fn support(supported: bool, what: &'static str) -> Result<(), ParseError>
+    ensures { result ≡ Ok _ → supported ≡ true }
+{
+    if supported { Ok(()) } else { Err(ParseError::Unsupported(what)) }
+}
+
+/// Whether the decoder takes the pictures of this SPS.
+pub fn check_sps(sps: &Sps) -> Result<(), ParseError> {
+    let general = &sps.profile_tier_level.general;
+    let flags = &general.profile_compatibility_flag;
+    // Main, and Main Still Picture, which is Main with one picture.
+    support(
+        general.profile_space == 0 && (general.profile_idc == 1 || general.profile_idc == 3 || flags[1] || flags[3]),
+        "general_profile_idc",
+    )?;
+    support(sps.chroma_format_idc == 1 && sps.chroma_array_type == 1, "chroma_format_idc")?;
+    support(sps.bit_depth_luma_minus8 == 0, "bit_depth_luma_minus8")?;
+    support(sps.bit_depth_chroma_minus8 == 0, "bit_depth_chroma_minus8")?;
+    support(general.progressive_source_flag || !general.interlaced_source_flag, "general_interlaced_source_flag")?;
+    support(!sps.vui.as_ref().map_or(false, |it| it.field_seq_flag), "field_seq_flag")?;
+    if let Some(range) = sps.range.as_ref() {
+        support(
+            !(range.transform_skip_rotation_enabled_flag
+                || range.transform_skip_context_enabled_flag
+                || range.implicit_rdpcm_enabled_flag
+                || range.explicit_rdpcm_enabled_flag
+                || range.extended_precision_processing_flag
+                || range.intra_smoothing_disabled_flag
+                || range.high_precision_offsets_enabled_flag
+                || range.persistent_rice_adaptation_enabled_flag
+                || range.cabac_bypass_alignment_enabled_flag),
+            "sps_range_extension",
+        )?;
+    }
+    support(sps.multilayer_extension.is_none(), "sps_multilayer_extension")?;
+    support(sps.three_d_extension.is_none(), "sps_3d_extension")?;
+    if let Some(screen) = sps.scc.as_ref() {
+        support(
+            !(screen.curr_pic_ref_enabled_flag
+                || screen.palette_mode_enabled_flag
+                || screen.motion_vector_resolution_control_idc != 0
+                || screen.intra_boundary_filtering_disabled_flag),
+            "sps_scc_extension",
+        )?;
+    }
+    support(sps.ctb_log2_size_y >= 4 && sps.ctb_log2_size_y <= 6, "CtbLog2SizeY")?;
+    let level = sps.profile_tier_level.general_level_idc;
+    let Some(limits) = limits(level) else { return Err(ParseError::Unsupported("general_level_idc")) };
+    let (width, height) = (sps.pic_width_in_luma_samples as u32, sps.pic_height_in_luma_samples as u32);
+    let most = 8 * limits.luma_samples as u64;
+    let within = width as u64 * height as u64 <= limits.luma_samples as u64
+        && width as u64 * width as u64 <= most
+        && height as u64 * height as u64 <= most;
+    if !within {
+        return Err(ParseError::Level);
+    }
+    support(level < 150 || sps.ctb_log2_size_y >= 5, "CtbSizeY")?;
+    let highest = (sps.max_sub_layers_minus1 as usize).min(6);
+    if sps.max_dec_pic_buffering_minus1[highest] as usize >= sps.max_dpb_size() {
+        return Err(ParseError::Level);
+    }
+    Ok(())
+}
+
+/// Whether the decoder takes the pictures of this PPS, whose SPS it takes.
+pub fn check_pps(sps: &Sps, pps: &Pps) -> Result<(), ParseError> {
+    if let Some(range) = pps.range.as_ref() {
+        support(
+            range.log2_max_transform_skip_block_size_minus2 == 0
+                && !range.cross_component_prediction_enabled_flag
+                && !range.chroma_qp_offset_list_enabled_flag
+                && range.log2_sao_offset_scale_luma == 0
+                && range.log2_sao_offset_scale_chroma == 0,
+            "pps_range_extension",
+        )?;
+    }
+    if let Some(screen) = pps.scc.as_ref() {
+        support(
+            !screen.curr_pic_ref_enabled_flag && !screen.residual_adaptive_colour_transform_enabled_flag,
+            "pps_scc_extension",
+        )?;
+    }
+    let Some(tiles) = pps.tiles.as_ref() else { return Ok(()) };
+    support(!pps.entropy_coding_sync_enabled_flag, "entropy_coding_sync_enabled_flag with tiles")?;
+    let Some(limits) = limits(sps.profile_tier_level.general_level_idc) else {
+        return Err(ParseError::Unsupported("general_level_idc"));
+    };
+    if tiles.columns_minus1 as u32 >= limits.tile_columns || tiles.rows_minus1 as u32 >= limits.tile_rows {
+        return Err(ParseError::Level);
+    }
+    Ok(())
+}
+
+/// `check_sps`, for Rust, which can only give its snapshot by value.
+pub fn check_scope(sps: Sps) -> Result<(), ParseError> {
+    check_sps(&sps)
+}

@@ -1,5 +1,10 @@
 # Migrating kodecs-h265
 
+## kodecs-h265 0.6 -> 0.7
+
+- `ParseError` has a new variant, `OutOfMemory`, which the `decode` feature
+  returns when an allocation fails. Add it to exhaustive matches.
+
 ## kodecs-h265 0.5 -> 0.6
 
 This release keeps the HEVC wire format unchanged while making the parser API

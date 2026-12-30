@@ -1,0 +1,642 @@
+use super::*;
+use crate::tests::{FIXTURES, MAX_BYTES, fixture};
+use crate::{Parser, PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools, Unit, Units, VpsBuilder};
+use encoder::{Context, Encoder};
+
+mod encoder;
+
+/// The context variables of what inter slices say outside of residuals (tables 9-5 to 9-37).
+#[derive(Clone, Copy)]
+struct Contexts {
+	sao_merge: Context,
+	sao_type: Context,
+	split: [Context; 3],
+	skip: [Context; 3],
+	pred_mode: Context,
+	part_mode: [Context; 4],
+	root: Context,
+	merge: Context,
+	merge_index: Context,
+	inter_pred: [Context; 5],
+	reference: [Context; 2],
+	predictor: Context,
+	mvd: [Context; 2],
+}
+
+impl Contexts {
+	/// Those of `initType` 1 or 2.
+	fn new(init_type: usize, qp: i32) -> Self {
+		let one = |values: [i32; 2]| Context::new(values[init_type - 1], qp);
+		let same = |value| Context::new(value, qp);
+		Self {
+			sao_merge: same(153),
+			sao_type: one([185, 160]),
+			split: [107, 139, 126].map(same),
+			skip: [197, 185, 201].map(same),
+			pred_mode: one([149, 134]),
+			part_mode: [154, 139, 154, 154].map(same),
+			root: same(79),
+			merge: one([110, 154]),
+			merge_index: one([122, 137]),
+			inter_pred: [95, 79, 63, 31, 31].map(same),
+			reference: [153, 153].map(same),
+			predictor: same(168),
+			mvd: [one([140, 169]), same(198)],
+		}
+	}
+}
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+	fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+		let mut it = self.0;
+		it = (it ^ it >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		it = (it ^ it >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+		it ^ it >> 31
+	}
+
+	fn below(&mut self, end: u32) -> u32 {
+		(self.next() % u64::from(end)) as u32
+	}
+
+	fn flag(&mut self) -> bool {
+		self.below(2) != 0
+	}
+}
+
+/// What a test unit has to give back.
+#[derive(Debug, Default, PartialEq)]
+struct Expected {
+	sao: Option<Sao>,
+	coding_units: Vec<CodingUnit>,
+	prediction_units: Vec<PredictionUnit>,
+}
+
+/// Writes random coding tree units without residuals.
+struct Writer {
+	random: Random,
+	encoder: Encoder,
+	contexts: Contexts,
+	tools: Tools,
+	bi: bool,
+	mvd_l1_zero: bool,
+	merge_candidates: u32,
+	references: [u32; 2],
+	qp: i8,
+	width: u32,
+	height: u32,
+	/// The depth of the coding unit at each 8x8 block that has one, and whether it is skipped.
+	blocks: Vec<Option<(u32, bool)>>,
+	unit: Expected,
+}
+
+impl Writer {
+	fn block(&self, x: Option<u32>, y: Option<u32>) -> Option<(u32, bool)> {
+		self.blocks[(y? / 8 * self.width.div_ceil(8) + x? / 8) as usize]
+	}
+
+	fn neighbours(&self, x: u32, y: u32) -> [Option<(u32, bool)>; 2] {
+		[
+			self.block(x.checked_sub(1), Some(y)),
+			self.block(Some(x), y.checked_sub(1)),
+		]
+	}
+
+	fn sao(&mut self, left: Option<Sao>, above: Option<Sao>) -> Sao {
+		for other in [left, above].into_iter().flatten() {
+			let merge = self.random.flag();
+			self.encoder.bin(&mut self.contexts.sao_merge, merge);
+			if merge {
+				return other;
+			}
+		}
+		let mut sao = Sao {
+			kind: [0; 3],
+			class: [0; 3],
+			offsets: [[0; 4]; 3],
+		};
+		for component in 0..3 {
+			if component == 2 {
+				sao.kind[2] = sao.kind[1];
+			} else {
+				sao.kind[component] = self.random.below(3) as u8;
+				self.encoder.bin(&mut self.contexts.sao_type, sao.kind[component] != 0);
+				if sao.kind[component] != 0 {
+					self.encoder.bypass(sao.kind[component] == 2);
+				}
+			}
+			if sao.kind[component] == 0 {
+				continue;
+			}
+			let sizes = [(); 4].map(|()| self.random.below(8));
+			for size in sizes {
+				self.encoder.unary(size, 7);
+			}
+			let mut signs = [false, false, true, true];
+			if sao.kind[component] == 1 {
+				for (sign, size) in signs.iter_mut().zip(sizes) {
+					*sign = size != 0 && self.random.flag();
+					if size != 0 {
+						self.encoder.bypass(*sign);
+					}
+				}
+				sao.class[component] = self.random.below(32) as u8;
+				self.encoder.fixed(sao.class[component].into(), 5);
+			} else if component == 2 {
+				sao.class[2] = sao.class[1];
+			} else {
+				sao.class[component] = self.random.below(4) as u8;
+				self.encoder.fixed(sao.class[component].into(), 2);
+			}
+			for (at, size) in sizes.into_iter().enumerate() {
+				sao.offsets[component][at] = if signs[at] { -(size as i8) } else { size as i8 };
+			}
+		}
+		sao
+	}
+
+	/// `at` is the corner of the coding tree block, and `x` and `y` are in the picture.
+	fn quadtree(&mut self, at: (u32, u32), x: u32, y: u32, log2_size: u32, depth: u32) {
+		if x >= self.width || y >= self.height {
+			return;
+		}
+		let size = 1 << log2_size;
+		let inside = x + size <= self.width && y + size <= self.height;
+		let mut split = log2_size > self.tools.log2_min_cb;
+		if split && inside {
+			split = self.random.flag();
+			let deeper = self
+				.neighbours(x, y)
+				.iter()
+				.filter(|it| it.is_some_and(|(other, _)| other > depth))
+				.count();
+			self.encoder.bin(&mut self.contexts.split[deeper], split);
+		}
+		if !split {
+			return self.coding_unit(at, x, y, log2_size, depth);
+		}
+		let half = size / 2;
+		for (x, y) in [(x, y), (x + half, y), (x, y + half), (x + half, y + half)] {
+			self.quadtree(at, x, y, log2_size - 1, depth + 1);
+		}
+	}
+
+	fn coding_unit(&mut self, at: (u32, u32), x: u32, y: u32, log2_size: u32, depth: u32) {
+		let size = 1 << log2_size;
+		let first = self.unit.prediction_units.len();
+		let skip = self.random.flag();
+		let skipped = self
+			.neighbours(x, y)
+			.iter()
+			.filter(|it| it.is_some_and(|(_, skip)| skip))
+			.count();
+		self.encoder.bin(&mut self.contexts.skip[skipped], skip);
+		let mut partition = Partition::Whole;
+		let (left, top) = (x - at.0, y - at.1);
+		if skip {
+			let motion = self.merge();
+			self.prediction_unit(left, top, size, size, motion);
+		} else {
+			self.encoder.bin(&mut self.contexts.pred_mode, false);
+			partition = self.partition(log2_size);
+			let (half, quarter) = (size / 2, size / 4);
+			let units = match partition {
+				Partition::Whole => vec![(0, 0, size, size)],
+				Partition::Rows => vec![(0, 0, size, half), (0, half, size, half)],
+				Partition::Columns => vec![(0, 0, half, size), (half, 0, half, size)],
+				Partition::Quarters => vec![
+					(0, 0, half, half),
+					(half, 0, half, half),
+					(0, half, half, half),
+					(half, half, half, half),
+				],
+				Partition::Up => vec![(0, 0, size, quarter), (0, quarter, size, 3 * quarter)],
+				Partition::Down => vec![(0, 0, size, 3 * quarter), (0, 3 * quarter, size, quarter)],
+				Partition::Left => vec![(0, 0, quarter, size), (quarter, 0, 3 * quarter, size)],
+				Partition::Right => vec![(0, 0, 3 * quarter, size), (3 * quarter, 0, quarter, size)],
+			};
+			for (dx, dy, width, height) in units {
+				// A whole unit that merges has a residual, or it would be skipped.
+				let merge = partition != Partition::Whole && self.random.flag();
+				self.encoder.bin(&mut self.contexts.merge, merge);
+				let motion = if merge {
+					self.merge()
+				} else {
+					self.motion(width + height == 12, depth)
+				};
+				self.prediction_unit(left + dx, top + dy, width, height, motion);
+			}
+			self.encoder.bin(&mut self.contexts.root, false);
+		}
+		for y in (y..y + size).step_by(8) {
+			for x in (x..x + size).step_by(8) {
+				self.blocks[(y / 8 * self.width.div_ceil(8) + x / 8) as usize] = Some((depth, skip));
+			}
+		}
+		self.unit.coding_units.push(CodingUnit {
+			x: left as u8,
+			y: top as u8,
+			log2_size: log2_size as u8,
+			mode: if skip { Mode::Skip } else { Mode::Inter },
+			partition,
+			bypass: false,
+			luma_modes: [1; 4],
+			chroma_mode: 1,
+			qp: self.qp,
+			prediction_units: first as u16,
+			transform_units: 0,
+			samples: 0,
+		});
+	}
+
+	fn prediction_unit(&mut self, x: u32, y: u32, width: u32, height: u32, motion: Motion) {
+		self.unit.prediction_units.push(PredictionUnit {
+			x: x as u8,
+			y: y as u8,
+			width: width as u8,
+			height: height as u8,
+			motion,
+		});
+	}
+
+	/// Table 9-45.
+	fn partition(&mut self, log2_size: u32) -> Partition {
+		let smallest = log2_size == self.tools.log2_min_cb;
+		let (partition, bins, bypass): (_, &[bool], _) = match self.random.below(8) {
+			1 => (
+				Partition::Rows,
+				if smallest { &[false, true] } else { &[false, true, true] },
+				None,
+			),
+			2 if !smallest => (Partition::Columns, &[false, false, true], None),
+			2 if log2_size == 3 => (Partition::Columns, &[false, false], None),
+			2 => (Partition::Columns, &[false, false, true], None),
+			3 if smallest && log2_size > 3 => (Partition::Quarters, &[false, false, false], None),
+			4 if !smallest => (Partition::Up, &[false, true, false], Some(false)),
+			5 if !smallest => (Partition::Down, &[false, true, false], Some(true)),
+			6 if !smallest => (Partition::Left, &[false, false, false], Some(false)),
+			7 if !smallest => (Partition::Right, &[false, false, false], Some(true)),
+			_ => (Partition::Whole, &[true], None),
+		};
+		for (at, &bin) in bins.iter().enumerate() {
+			// The third bin has a context of its own where the unit is the smallest.
+			let context = if at == 2 && !smallest { 3 } else { at };
+			self.encoder.bin(&mut self.contexts.part_mode[context], bin);
+		}
+		if let Some(bin) = bypass {
+			self.encoder.bypass(bin);
+		}
+		partition
+	}
+
+	fn merge(&mut self) -> Motion {
+		let index = self.random.below(self.merge_candidates);
+		if self.merge_candidates > 1 {
+			self.encoder.bin(&mut self.contexts.merge_index, index != 0);
+			if index != 0 {
+				self.encoder.unary(index - 1, self.merge_candidates - 2);
+			}
+		}
+		Motion::Merge(index as u8)
+	}
+
+	fn motion(&mut self, small: bool, depth: u32) -> Motion {
+		let mut lists = [true, false];
+		if self.bi {
+			let both = !small && self.random.flag();
+			if !small {
+				self.encoder.bin(&mut self.contexts.inter_pred[depth as usize], both);
+			}
+			if both {
+				lists = [true; 2];
+			} else {
+				let second = self.random.flag();
+				self.encoder.bin(&mut self.contexts.inter_pred[4], second);
+				lists = [!second, second];
+			}
+		}
+		let first = lists[0].then(|| self.reference(0, false));
+		let second = lists[1].then(|| self.reference(1, lists[0] && self.mvd_l1_zero));
+		Motion::Explicit(first, second)
+	}
+
+	fn reference(&mut self, list: usize, still: bool) -> ListMotion {
+		let count = self.references[list];
+		let index = self.random.below(count);
+		// Truncated rice, of which the first two bins have contexts.
+		for bin in 0..index.saturating_add(1).min(count - 1) {
+			match self.contexts.reference.get_mut(bin as usize) {
+				Some(context) => self.encoder.bin(context, bin < index),
+				None => self.encoder.bypass(bin < index),
+			}
+		}
+		let mvd = if still { Mvd { x: 0, y: 0 } } else { self.mvd() };
+		let predictor = self.random.flag();
+		self.encoder.bin(&mut self.contexts.predictor, predictor);
+		ListMotion {
+			index: index as u8,
+			predictor,
+			mvd,
+		}
+	}
+
+	fn mvd(&mut self) -> Mvd {
+		let mvd = [(); 2].map(|()| match self.random.below(8) {
+			0 => 0,
+			1 => 1,
+			2 => -1,
+			3 => i16::MIN,
+			4 => i16::MAX,
+			5 => self.random.next() as i16,
+			_ => self.random.next() as i16 >> 8,
+		});
+		for it in mvd {
+			self.encoder.bin(&mut self.contexts.mvd[0], it != 0);
+		}
+		for it in mvd.into_iter().filter(|&it| it != 0) {
+			self.encoder.bin(&mut self.contexts.mvd[1], it.unsigned_abs() > 1);
+		}
+		for it in mvd.into_iter().filter(|&it| it != 0) {
+			if it.unsigned_abs() > 1 {
+				self.encoder.exp_golomb(u32::from(it.unsigned_abs()) - 2, 1);
+			}
+			self.encoder.bypass(it < 0);
+		}
+		Mvd { x: mvd[0], y: mvd[1] }
+	}
+}
+
+/// Adds emulation prevention to an Annex B unit.
+fn escape(header: &[u8], data: &[u8]) -> Vec<u8> {
+	let mut out = header.to_vec();
+	let mut zeros = header.iter().rev().take_while(|&&byte| byte == 0).count();
+	for &byte in data {
+		if zeros >= 2 && byte <= 3 {
+			out.push(3);
+			zeros = 0;
+		}
+		out.push(byte);
+		zeros = if byte == 0 { zeros + 1 } else { 0 };
+	}
+	out
+}
+
+/// The offsets, merges, references and vector differences that a random slice was written with come back. A wrong sign or order
+/// of these leaves the arithmetic decoder in step, so a stream that parses says little of them.
+#[test]
+fn inter_units_read_back() {
+	let mut vectors = 0;
+	for seed in 0..300 {
+		let mut random = Random(seed);
+		let bi = random.flag();
+		let log2_min_cb = 3 + random.below(2);
+		let tools = Tools {
+			log2_min_cb,
+			log2_ctb: 4 + random.below(3).max(log2_min_cb - 3),
+			log2_min_tb: 2,
+			log2_max_tb: 4,
+			depth_inter: random.below(3),
+			depth_intra: random.below(3),
+			sao: true,
+			..Tools::FALLBACK
+		};
+		let (width, height) = (208, 176);
+		let mut parser = Parser::new(MAX_BYTES);
+		let sets = [
+			VpsBuilder::new(93).build(),
+			SpsBuilder::new(93, tools)
+				.resolution(width, height, width, height)
+				.build(),
+			PpsBuilder::new(tools).build(),
+		];
+		for set in sets {
+			parser.parse(&set.unwrap().bytes()[4..]).unwrap();
+		}
+		let type_ = if bi { SliceType::B } else { SliceType::P };
+		let written = SliceHeaderBuilder::new(1, type_, tools).count(1).build().unwrap();
+		// The parser wants data after the header.
+		let with_data = [&written.bytes()[4..], &[0xff, 0x80]].concat();
+		let Unit::Slice {
+			mut header, sps, pps, ..
+		} = parser.parse(&with_data).unwrap()
+		else {
+			panic!("not a slice");
+		};
+		assert_eq!(header.type_, type_);
+		// The decoder takes these from the header alone.
+		let references = [1 + random.below(16), 1 + random.below(16)];
+		header.num_ref_idx_l0_active_minus1 = references[0] as u8 - 1;
+		header.num_ref_idx_l1_active_minus1 = references[1] as u8 - 1;
+		header.five_minus_max_num_merge_cand = random.below(5) as u8;
+		header.mvd_l1_zero_flag = random.flag();
+		header.cabac_init_flag = random.flag();
+		let qp = 26 + pps.init_qp_minus26 + header.qp_delta;
+		let init_type = if bi != header.cabac_init_flag { 2 } else { 1 };
+
+		let mut writer = Writer {
+			encoder: Encoder::new(),
+			contexts: Contexts::new(init_type, qp.into()),
+			tools,
+			bi,
+			mvd_l1_zero: header.mvd_l1_zero_flag,
+			merge_candidates: 5 - u32::from(header.five_minus_max_num_merge_cand),
+			references,
+			qp,
+			width,
+			height,
+			blocks: vec![None; (width.div_ceil(8) * height.div_ceil(8)) as usize],
+			unit: Expected::default(),
+			random,
+		};
+		let size = 1 << tools.log2_ctb;
+		let (columns, rows) = (width.div_ceil(size), height.div_ceil(size));
+		let mut expected: Vec<Expected> = Vec::new();
+		for index in 0..columns * rows {
+			let (column, row) = (index % columns, index / columns);
+			let before = |back: u32| expected[(index - back) as usize].sao;
+			let left = if column > 0 { before(1) } else { None };
+			let above = if row > 0 { before(columns) } else { None };
+			writer.unit.sao = Some(writer.sao(left, above));
+			let at = (column * size, row * size);
+			writer.quadtree(at, at.0, at.1, tools.log2_ctb, 0);
+			writer.encoder.terminate(index + 1 == columns * rows);
+			expected.push(std::mem::take(&mut writer.unit));
+		}
+		let nal = escape(&written.bytes()[4..], &writer.encoder.finish());
+
+		let nalu = Nalu::new(&nal, MAX_BYTES).unwrap();
+		let data = SliceData::new(&nalu, &header).unwrap();
+		let mut picture = Picture::new(&sps, &pps).unwrap();
+		let mut segment = picture.segment(&data).unwrap();
+		let mut unit = CodingTreeUnit::new().unwrap();
+		for (index, expected) in expected.iter().enumerate() {
+			assert!(segment.read(&mut unit).unwrap(), "seed {seed}, unit {index}");
+			let actual = Expected {
+				sao: Some(unit.sao()),
+				coding_units: unit.coding_units().collect(),
+				prediction_units: unit.prediction_units().collect(),
+			};
+			assert_eq!(&actual, expected, "seed {seed}, unit {index}");
+			assert_eq!(unit.transform_units().count(), 0);
+			vectors += actual.prediction_units.len();
+		}
+		assert!(!segment.read(&mut unit).unwrap());
+		assert!(picture.is_complete());
+	}
+	assert!(vectors > 10_000, "{vectors}");
+}
+
+/// Every Main fixture parses to its end, and each other one is refused.
+#[test]
+fn fixtures_decode() {
+	/// Main 10, 4:4:4, and a lossless stream whose only profile is that of the range extensions.
+	const REFUSED: [&str; 3] = [
+		"main10_64x64_hdr10_5f.h265",
+		"main444_64x64_scaling_5f.h265",
+		"main_32x32_lossless_2f.h265",
+	];
+	for name in FIXTURES {
+		let data = fixture(name);
+		let mut parser = Parser::new(MAX_BYTES);
+		let mut rest = &data[..];
+		let mut picture: Option<Picture> = None;
+		let mut unit = CodingTreeUnit::new().unwrap();
+		let mut units = 0;
+		while let Some(next) = parser.next(&mut rest).unwrap() {
+			let Unit::Slice { nalu, header, sps, pps } = next else {
+				continue;
+			};
+			if REFUSED.contains(&name) {
+				assert!(
+					matches!(sps.check_decoder_scope(), Err(ParseError::Unsupported(_))),
+					"{name}"
+				);
+				assert!(
+					matches!(Picture::new(&sps, &pps), Err(ParseError::Unsupported(_))),
+					"{name}"
+				);
+				units = 1;
+				break;
+			}
+			sps.check_decoder_scope().unwrap();
+			if header.first_slice_segment_in_pic_flag {
+				assert!(picture.as_ref().is_none_or(Picture::is_complete), "{name}");
+				picture = Some(Picture::new(&sps, &pps).unwrap());
+			}
+			let data = SliceData::new(&nalu, &header).unwrap();
+			let mut segment = picture.as_mut().unwrap().segment(&data).unwrap();
+			while segment.read(&mut unit).unwrap() {
+				units += 1;
+			}
+		}
+		assert!(units > 0, "{name}");
+	}
+}
+
+/// A segment that is missing, repeated or cut short fails, and nothing follows it.
+#[test]
+fn segments_must_continue() {
+	let data = fixture("main_200x130_wpp_slices_5f.h265");
+	let mut parser = Parser::new(MAX_BYTES);
+	let mut rest = &data[..];
+	let mut segments = Vec::new();
+	let mut sets = None;
+	while let Some(next) = parser.next(&mut rest).unwrap() {
+		let Unit::Slice { nalu, header, sps, pps } = next else {
+			continue;
+		};
+		if header.first_slice_segment_in_pic_flag && !segments.is_empty() {
+			break;
+		}
+		sets = Some((sps, pps));
+		segments.push((nalu, header));
+	}
+	assert!(segments.len() > 1);
+	let (sps, pps) = sets.unwrap();
+	let mut unit = CodingTreeUnit::new().unwrap();
+	let mut read = |picture: &mut Picture, data: &SliceData| -> Result<(), ParseError> {
+		let mut segment = picture.segment(data)?;
+		while segment.read(&mut unit)? {}
+		Ok(())
+	};
+	let data: Vec<_> = segments
+		.iter()
+		.map(|(nalu, header)| SliceData::new(nalu, header).unwrap())
+		.collect();
+
+	let mut picture = Picture::new(&sps, &pps).unwrap();
+	assert!(read(&mut picture, &data[1]).is_err(), "the first segment is missing");
+	for data in &data {
+		read(&mut picture, data).unwrap();
+	}
+	assert!(picture.is_complete());
+	assert!(read(&mut picture, &data[0]).is_err(), "the picture is complete");
+
+	let mut picture = Picture::new(&sps, &pps).unwrap();
+	read(&mut picture, &data[0]).unwrap();
+	assert!(read(&mut picture, &data[0]).is_err(), "a segment comes twice");
+
+	let (nalu, header) = &segments[0];
+	let short = Nalu::new(&nalu.data()[..nalu.data().len() - 4], MAX_BYTES).unwrap();
+	let short = SliceData::new(&short, header).unwrap();
+	let mut picture = Picture::new(&sps, &pps).unwrap();
+	assert!(read(&mut picture, &short).is_err(), "a segment is cut short");
+	assert!(read(&mut picture, &data[1]).is_err(), "nothing follows a failure");
+	assert!(!picture.is_complete());
+
+	let mut picture = Picture::new(&sps, &pps).unwrap();
+	drop(picture.segment(&data[0]).unwrap());
+	assert!(read(&mut picture, &data[1]).is_err(), "nothing follows what isn't read");
+}
+
+/// Flipped bits and lost bytes never panic, and what still parses holds together.
+#[test]
+fn damaged_streams() {
+	let mut random = Random(265);
+	for name in FIXTURES {
+		let data = fixture(name);
+		for _ in 0..200 {
+			let mut data = data.clone();
+			for _ in 0..1 + random.below(4) {
+				let at = random.below(data.len() as u32) as usize;
+				data[at] ^= 1 << random.below(8);
+			}
+			if random.below(4) == 0 {
+				data.truncate(random.below(data.len() as u32) as usize);
+			}
+			crate::fuzz::decode(&data);
+		}
+	}
+}
+
+/// The scope is progressive 8-bit 4:2:0 Main within its level.
+#[test]
+fn scope() {
+	let mut parser = Parser::new(MAX_BYTES);
+	let data = fixture("main_64x64_bframes_10f.h265");
+	let mut units = Units::new(&data);
+	while let Some(nalu) = units.next(MAX_BYTES).unwrap() {
+		if nalu.kind() <= 34 && nalu.kind() >= 32 {
+			parser.parse_unit(nalu, nalu.data().len()).unwrap();
+		}
+	}
+	let sps = (*parser.sps(0).unwrap()).clone();
+	sps.check_decoder_scope().unwrap();
+	let refused = |change: &dyn Fn(&mut Sps)| {
+		let mut sps = sps.clone();
+		change(&mut sps);
+		assert!(sps.check_decoder_scope().is_err());
+	};
+	refused(&|sps| sps.bit_depth_luma_minus8 = 2);
+	refused(&|sps| sps.bit_depth_chroma_minus8 = 2);
+	refused(&|sps| sps.chroma_format_idc = 2);
+	refused(&|sps| {
+		sps.profile_tier_level.general.profile_idc = 2;
+		sps.profile_tier_level.general.profile_compatibility_flag = [false; 32];
+	});
+	refused(&|sps| sps.profile_tier_level.general_level_idc = 0);
+	refused(&|sps| (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples) = (8192, 8192));
+}
