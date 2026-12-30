@@ -27,6 +27,7 @@ md-5 = "0.11"
 sha2 = "0.11"
 
 [dev-dependencies]
+klaw = "0.8"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints]

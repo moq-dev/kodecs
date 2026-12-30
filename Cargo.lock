@@ -744,6 +744,9 @@ dependencies = [
 [[package]]
 name = "kodecs-mp4"
 version = "0.2.0"
+dependencies = [
+ "klaw",
+]
 
 [[package]]
 name = "kodecs-mpegts"
@@ -763,6 +766,7 @@ name = "kodecs-nvenc"
 version = "0.9.0"
 dependencies = [
  "cudarc",
+ "klaw",
  "kodecs-h264-harness",
  "libloading 0.9.1",
  "thiserror",
@@ -819,6 +823,7 @@ version = "0.2.0"
 dependencies = [
  "base64",
  "bytes",
+ "klaw",
  "md-5",
  "proptest",
  "sha2",

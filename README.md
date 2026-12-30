@@ -96,10 +96,10 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | Crate | Capability | Platform | Safety and verification | License |
 | --- | --- | --- | --- | --- |
 | [kodecs-flv](kodecs-flv) [↗](https://crates.io/crates/kodecs-flv "crates.io") | Read and write FLV files and typed audio, video and script bodies for Enhanced RTMP | Rust | Rattle MIR proofs, wire round trips, fuzz targets | MIT or Apache-2.0 |
-| [kodecs-mp4](kodecs-mp4) [↗](https://crates.io/crates/kodecs-mp4 "crates.io") | Mux and read fMP4/CMAF with typed tracks and sample flags. Index, record or repair MP4 files | Rust, WebAssembly | Rattle MIR proofs, wire fixtures, fuzz targets | MIT or Apache-2.0 |
+| [kodecs-mp4](kodecs-mp4) [↗](https://crates.io/crates/kodecs-mp4 "crates.io") | Mux and read fMP4/CMAF with typed tracks and sample flags. Index, record or repair MP4 files | Rust, WebAssembly | Rattle MIR proofs, model tests, wire fixtures, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-mpegts](kodecs-mpegts) [↗](https://crates.io/crates/kodecs-mpegts "crates.io") | Demux, packetize, recover clocks and schedule transport streams | Rust | Rattle MIR proofs, property tests, fuzz replay | MIT or Apache-2.0 |
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Rattle MIR proofs, model tests, fuzz replay, FFmpeg interop | MIT |
-| [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rust, WebAssembly | Rattle MIR proofs, redacted errors, fuzz targets | MIT or Apache-2.0 |
+| [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rust, WebAssembly | Rattle MIR proofs, model tests, redacted errors, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle MIR proofs, model tests, fuzz replay, libsrt interop | Apache-2.0 |
 | [kodecs-webrtc](kodecs-webrtc) | Sans-IO WHIP/WHEP sessions: ICE, DTLS-SRTP, RTP/RTCP, SDP, browser codec packetizers and a shared fanout ring | Rust, WebAssembly (all but DTLS) | Rattle MIR proofs, RFC vectors, model checks, fuzz targets, FFmpeg and str0m interop | MIT or Apache-2.0 |
 
@@ -111,7 +111,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-pipewire](kodecs-pipewire) [↗](https://crates.io/crates/kodecs-pipewire "crates.io") | Stream media, inspect the registry and handle SPA types | Linux | Miri, fuzz replay, local daemon tests | MIT |
 | [kodecs-v4l](kodecs-v4l) [↗](https://crates.io/crates/kodecs-v4l "crates.io") | Capture video and drive memory-to-memory codecs | Linux | Safe wrappers, Miri, vivid and vicodec tests | MIT |
 | [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, Rattle DPBs, fuzz replay, GPU tests | BSD-3-Clause |
-| [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, Miri, fuzz replay, GPU tests | MIT |
+| [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, model tests, Miri, fuzz replay, GPU tests | MIT |
 | [kodecs-videotoolbox](kodecs-videotoolbox) | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing/config tests, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
 
 ## Browser lab

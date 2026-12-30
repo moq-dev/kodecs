@@ -609,4 +609,6 @@ fn check_size(session: &Session, config: &Config) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+mod model;
+#[cfg(test)]
 mod test;

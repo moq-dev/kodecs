@@ -420,4 +420,6 @@ impl Failure {
 }
 
 #[cfg(test)]
+mod model;
+#[cfg(test)]
 mod test;

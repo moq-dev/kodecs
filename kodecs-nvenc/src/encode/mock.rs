@@ -39,8 +39,13 @@ pub(super) struct Driver {
 	pub(super) flags: Vec<u32>,
 	/// What an output lock returns: the bytes, none for a null address, and the picture type.
 	pub(super) picture: (Option<Vec<u8>>, NV_ENC_PIC_TYPE),
+	/// Whether an output lock returns what was encoded into that output instead: the picture's place
+	/// in `flags`, as an IDR picture if one was forced.
+	pub(super) echo: bool,
 	/// Unread outputs and whether each is locked.
-	outputs: BTreeMap<usize, bool>,
+	pub(super) outputs: BTreeMap<usize, bool>,
+	/// The place in `flags` of the last picture encoded into each output.
+	encoded: BTreeMap<usize, usize>,
 	/// The sessions destroyed, in order.
 	pub(super) destroyed: Vec<usize>,
 	handles: usize,
@@ -62,7 +67,9 @@ impl Default for Driver {
 			inputs: BTreeMap::new(),
 			flags: Vec::new(),
 			picture: (Some(vec![1, 2, 3]), NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P),
+			echo: false,
 			outputs: BTreeMap::new(),
+			encoded: BTreeMap::new(),
 			destroyed: Vec::new(),
 			handles: 0,
 		}
@@ -227,6 +234,14 @@ unsafe extern "C" fn lock_output(_: *mut c_void, params: *mut NV_ENC_LOCK_BITSTR
 			.get_mut(&params.outputBitstream.addr())
 			.expect("locked an output without a picture");
 		assert!(!std::mem::replace(locked, true), "locked an output twice");
+		if driver.echo {
+			let place = driver.encoded[&params.outputBitstream.addr()];
+			let picture_type = match driver.flags[place] & NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR.0 {
+				0 => NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P,
+				_ => NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR,
+			};
+			driver.picture = (Some(vec![place as u8]), picture_type);
+		}
 		let (data, picture_type) = &mut driver.picture;
 		params.pictureType = *picture_type;
 		(params.bitstreamBufferPtr, params.bitstreamSizeInBytes) = match data {
@@ -325,6 +340,9 @@ unsafe extern "C" fn encode(_: *mut c_void, params: *mut NV_ENC_PIC_PARAMS) -> N
 		if status == OK {
 			let unread = driver.outputs.insert(params.outputBitstream.addr(), false);
 			assert!(unread.is_none(), "encoded into an output that was not read");
+			driver
+				.encoded
+				.insert(params.outputBitstream.addr(), driver.flags.len() - 1);
 		}
 		status
 	})
