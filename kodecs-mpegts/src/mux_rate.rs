@@ -3,9 +3,13 @@
 //! A constant-rate multiplexer paces its packets on the PCR clock, so the packets
 //! between two PCRs over the ticks between them is the rate of the whole
 //! multiplex, stuffing included. [`Meter`] takes every PCR on the clock PID, with
-//! the input's packet count at it. A window publishes a rate only if its samples agree
-//! and bursts or dips outside the sample pace do not recur: frame-paced VBR can have
-//! identical sample averages despite bursts and dips between PCRs.
+//! the input's packet count at it. Every half second of the PCR's own time ends a sample, and
+//! the last two seconds of them are a window. Receivers that join the same stream at different PCRs
+//! thus judge the same windows.
+//!
+//! A window publishes a rate only if its samples agree and few PCR intervals are bursts or dips
+//! outside their sample's pace. Hardware jitter makes some, but frame-paced VBR, which can have
+//! identical sample averages, makes one in every cadence.
 //! A window that holds no constant rate finds the multiplex [`Variable`](Verdict::Variable).
 //! A clock break restarts measurement but keeps the verdict until the next window
 //! confirms or replaces it.
@@ -19,12 +23,14 @@ const PCR_HZ: u64 = 27_000_000;
 pub const PACKET_BITS: u64 = 188 * 8;
 /// The 33-bit base times 300 plus the 9-bit extension: the PCR wraps here.
 pub const PCR_WRAP: u64 = (1 << 33) * 300;
-/// How much PCR time one window spans before it is judged.
-const WINDOW: u64 = 2 * PCR_HZ;
-/// How long a consumer that needs the rate waits for one to be recorded: the window that measures
-/// it. A source that has not recorded one by then has none, or the consumer takes it up when it
+/// A sample ends at each multiple of this PCR time.
+const SAMPLE: u64 = PCR_HZ / 2;
+/// How much PCR time one window spans.
+const WINDOW: u64 = 4 * SAMPLE;
+/// How long a consumer that needs the rate waits for one to be recorded: the rest of the sample that
+/// it joins in, and then the window that measures it. A source that has not recorded one by then has none, or the consumer takes it up when it
 /// does.
-pub const WAIT: std::time::Duration = std::time::Duration::from_nanos(WINDOW * 1_000_000_000 / PCR_HZ);
+pub const WAIT: std::time::Duration = std::time::Duration::from_nanos((SAMPLE + WINDOW) * 1_000_000_000 / PCR_HZ);
 /// A PCR interval longer than this is a gap or a wrap gone wrong, not a sample:
 /// TR 101 290 already flags anything over 100 ms.
 pub const MAX_INTERVAL: u64 = PCR_HZ;

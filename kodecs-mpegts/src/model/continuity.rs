@@ -26,6 +26,8 @@ enum Event {
 	Damage,
 	/// A packet without a payload arrives, which repeats the counter.
 	Clock,
+	/// One arrives whose counter is always 0.
+	Stuck,
 	/// The sender declares a break: another section starts, at another counter.
 	Break,
 }
@@ -60,16 +62,20 @@ impl Sender {
 }
 
 struct Run {
-	/// Whether a counter is known, to see a gap by.
-	chained: bool,
-	/// The payloads lost since the last packet that arrived.
+	/// The counter of the last payload that arrived, if known, to see a gap by.
+	chained: Option<u8>,
+	/// The payloads lost since then.
 	lost: u8,
+	/// The other counter that the last packet without a payload had since then.
+	stray: Option<u8>,
 	/// The last event's packet, if it may arrive again, and how often it did.
 	repeat: Option<(TsPacket, u64)>,
 	sections: Vec<Vec<u8>>,
 	/// Continuity errors as the sender knows them.
 	gaps: u64,
 	copies: u64,
+	/// The packets whose counter was stuck at another.
+	stuck: u64,
 }
 
 struct Transport;
@@ -80,7 +86,7 @@ impl History for Transport {
 
 	fn events(&self, _: &[Event], _: &Run, out: &mut Vec<Event>) {
 		use Event::*;
-		out.extend([Send, Lose(1), Lose(15), Repeat, Damage, Clock, Break]);
+		out.extend([Send, Lose(1), Lose(15), Repeat, Damage, Clock, Stuck, Break]);
 	}
 
 	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Run, Disabled> {
@@ -92,12 +98,14 @@ impl History for Transport {
 		let mut multiplex = Multiplex::default();
 		let mut reader = SectionReassembler::default();
 		let mut run = Run {
-			chained: false,
+			chained: None,
 			lost: 0,
+			stray: None,
 			repeat: None,
 			sections: Vec::new(),
 			gaps: 0,
 			copies: 0,
+			stuck: 0,
 		};
 		for &event in history {
 			let repeat = run.repeat.take();
@@ -116,8 +124,10 @@ impl History for Transport {
 				Event::Send => {
 					let packet = sender.next(false);
 					run.repeat = Some((packet, 0));
-					let gap = run.chained && run.lost > 0;
-					run.gaps += u64::from(gap);
+					let gap = run.chained.is_some() && run.lost > 0;
+					// A clock just before it already showed the loss.
+					let shown = run.stray.is_some_and(|cc| (cc + 1) % 16 == sender.cc);
+					run.gaps += u64::from(gap && !shown);
 					let expected = if gap {
 						Continuation::Broken
 					} else {
@@ -136,17 +146,19 @@ impl History for Transport {
 					packet[1] |= 0x80;
 					(packet, Continuation::Corrupt)
 				}
-				Event::Clock => {
+				Event::Clock | Event::Stuck => {
+					let cc = if event == Event::Clock { sender.cc } else { 0 };
 					let mut packet = adaptation_packet(PID, None);
-					packet[3] |= sender.cc;
-					let gap = run.chained && run.lost > 0;
-					run.gaps += u64::from(gap);
-					let expected = if gap {
-						Continuation::Broken
-					} else {
-						Continuation::Contiguous
-					};
-					(packet, expected)
+					packet[3] |= cc;
+					run.stuck += u64::from(cc != sender.cc);
+					// Counted, but no payload is known to be missing around it.
+					if run.chained.is_some_and(|last| last != cc) && run.stray != Some(cc) {
+						run.gaps += 1;
+						run.stray = Some(cc);
+					}
+					// The payload before it may still arrive again.
+					run.repeat = repeat;
+					(packet, Continuation::Contiguous)
 				}
 				Event::Break => {
 					if sender.packet > 0 {
@@ -159,8 +171,13 @@ impl History for Transport {
 			let continuation = multiplex.packet(&packet);
 			cx.require(continuation == expected, "Verdict");
 			reader.push(&packet, continuation, &mut run.sections);
-			run.chained = event != Event::Damage;
+			match event {
+				Event::Send | Event::Break => run.chained = Some(sender.cc),
+				Event::Damage => run.chained = None,
+				_ => continue,
+			}
 			run.lost = 0;
+			run.stray = None;
 		}
 		let errors = multiplex.errors().totals().continuity_count_error;
 		cx.require(errors == run.gaps + run.copies, "ErrorCount");
@@ -181,6 +198,9 @@ fn chains() {
 		.cover("two sections", |_, run| run.sections.len() == 2)
 		.cover("a section after a loss", |_, run| {
 			run.gaps > 0 && !run.sections.is_empty()
+		})
+		.cover("a section around stuck clocks", |_, run| {
+			!run.sections.is_empty() && run.stuck > 1
 		})
 		.cover("a third copy", |_, run| run.copies > 0)
 		.check()

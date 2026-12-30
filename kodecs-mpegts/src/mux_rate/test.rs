@@ -64,6 +64,9 @@ const CBR: (u64, u64) = (44, 714_701);
 /// starts and ends on a window boundary.
 const PER_WINDOW: usize = 4 * SAMPLE.div_ceil(CBR.1) as usize;
 
+/// Those that measure a rate from wherever they start, with the rest of the sample there.
+const PER_JOIN: usize = PER_WINDOW + PER_WINDOW / 4;
+
 #[test]
 fn cbr_publishes_once_per_window() {
 	let mut meter = Source::default();
@@ -101,7 +104,8 @@ fn upward_rounding_of_one_packet_holds() {
 	);
 	assert_eq!(
 		feed(&mut meter, [(25_001, ticks); 4]),
-		vec![Some(rate(100_004, ticks * 4))]
+		vec![Some(rate(100_002, ticks * 4)), Some(rate(100_004, ticks * 4))],
+		"two packets more than the last"
 	);
 }
 
@@ -163,8 +167,10 @@ fn a_glitch_holds_the_rate_and_a_new_rate_replaces_it() {
 	assert!(feed(&mut meter, noise).is_empty());
 
 	// A stable window at a clearly different rate replaces the published one.
-	let faster = std::iter::repeat_n((88, 714_701), PER_WINDOW);
-	assert_eq!(feed(&mut meter, faster), vec![Some(4_999_998)]);
+	let faster = std::iter::repeat_n((88, 714_701), PER_JOIN);
+	let changes = feed(&mut meter, faster);
+	assert!(changes.iter().all(Option::is_some), "never unmeasured in between");
+	assert_eq!(changes.last(), Some(&Some(4_999_998)));
 }
 
 #[test]
@@ -181,7 +187,8 @@ fn instability_clears_and_a_fresh_window_republishes() {
 	assert_eq!(meter.verdict(), Verdict::Variable);
 
 	// The stream settles again: published after one fresh stable window, not before.
-	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW - 1));
+	// Its half seconds are the clock's own, so it is one interval shorter.
+	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW - 2));
 	assert!(changes.is_empty(), "no publish before the window fills");
 	assert_eq!(feed(&mut meter, [CBR]), vec![Some(2_499_999)]);
 }
@@ -208,7 +215,7 @@ fn a_clock_break_keeps_the_rate_until_a_window_judges_it() {
 
 	// A window after the break that no longer agrees clears it, as any window would.
 	meter.discontinuity();
-	let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
+	let vbr = (0..PER_JOIN as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
 	assert_eq!(feed(&mut meter, vbr), vec![None]);
 }
 
@@ -218,7 +225,7 @@ fn survives_the_pcr_wrap() {
 		pcr: PCR_WRAP - CBR.1 * 3,
 		..Default::default()
 	};
-	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW));
+	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_JOIN));
 	assert_eq!(changes, vec![Some(2_499_999)]);
 }
 
@@ -272,4 +279,158 @@ fn a_lost_datagram_keeps_a_constant_rate() {
 	let vbr = vbr.map(|packets| (packets, PCR.1));
 	assert_eq!(feed(&mut meter, vbr), vec![None]);
 	assert_eq!(meter.verdict(), Verdict::Variable);
+}
+
+/// The packets between consecutive PCRs of `scte35/kyrion_dirtystart.ts` in `moq-dev/moq`, a
+/// hardware encoder's capture joined mid-stream, less 41, as letters: a capital one is
+/// 690_336 ticks long, any other 676_800.
+const KYRION: &str = "\
+	CccDbcCcbCcBcbCbcCcbDbcDcBdbBcbDcbDcCcbDbcBcbDbCcbDbbCccDbaDbDbcCcbDbbDbDbcCcbEdcDddDcDe\
+	cDccEccFbDccDdbEcdEbEccCddGbcEdcDgDbcDccCddDcDbdDdbCcbDbDecFadDdcDcdDcCcbDcbCccCbCdcDcc";
+
+fn kyrion() -> Vec<(u64, u64)> {
+	let interval = |step: u8| match step {
+		b'A'..=b'Z' => (41 + u64::from(step - b'A'), 690_336),
+		_ => (41 + u64::from(step - b'a'), 676_800),
+	};
+	KYRION.bytes().map(interval).collect()
+}
+
+/// The verdict after each of `intervals`, from a clock that starts at `pcr`.
+fn verdicts(pcr: u64, intervals: &[(u64, u64)]) -> Vec<Verdict> {
+	let mut source = Source {
+		pcr,
+		..Default::default()
+	};
+	let mut verdicts = Vec::new();
+	for &interval in intervals {
+		feed(&mut source, [interval]);
+		verdicts.push(source.verdict());
+	}
+	verdicts
+}
+
+/// Wherever a receiver joins, and wherever the clock's half seconds fall in the stream.
+#[test]
+fn a_capture_is_constant_from_every_pcr() {
+	let intervals = kyrion();
+	let total: u64 = intervals.iter().map(|(_, ticks)| ticks).sum();
+	for phase in (0..SAMPLE).step_by(675_000) {
+		let mut before = 0;
+		let mut rates = Vec::new();
+		let mut starts = 0;
+		for start in 0..intervals.len() {
+			let from = phase + before;
+			before += intervals[start].1;
+			// Less may hold no window.
+			if total - (from - phase) < SAMPLE + WINDOW + 690_336 {
+				break;
+			}
+			let verdicts = verdicts(from, &intervals[start..]);
+			assert!(!verdicts.contains(&Verdict::Variable), "{phase} {start}");
+			rates.push(verdicts.last().unwrap().constant().expect("measured"));
+			starts += 1;
+		}
+		assert!(starts > 70);
+		// A drop of a hundredth is held.
+		let (low, high) = (rates.iter().min().unwrap(), rates.iter().max().unwrap());
+		assert!((high - low) * 100 <= *high, "{phase}: {low}..{high}");
+	}
+}
+
+/// Wherever in a sample a constant rate gives way to another, the old one stands until then.
+#[test]
+fn a_new_rate_replaces_the_old_without_a_gap() {
+	for (old, new) in [(100, 200), (200, 100), (100, 104), (104, 100), (100, 1000)] {
+		for step in 0..=25 {
+			let old = vec![(old, PCR_HZ / 50); 150 + step];
+			let intervals = [old, vec![(new, PCR_HZ / 50); 150]].concat();
+			let verdicts = verdicts(0, &intervals);
+			assert!(!verdicts.contains(&Verdict::Variable), "{new} {step}");
+			let settled = verdicts.last().unwrap().constant().unwrap();
+			let new = rate(new, PCR_HZ / 50);
+			assert!(settled.abs_diff(new) * 100 <= new, "{new} {step}: {settled}");
+		}
+	}
+}
+
+/// The rare outliers of a hardware multiplexer are no cadence, even a slow one.
+#[test]
+fn a_slow_cadence_is_variable_at_every_phase() {
+	for cadence in [[25; 11].as_slice(), &[87; 7], &[12; 5]] {
+		for odd in [cadence[0] + 3 + cadence[0] / 40, cadence[0] / 2] {
+			let intervals: Vec<_> = cadence
+				.iter()
+				.chain([&odd])
+				.cycle()
+				.take(240)
+				.map(|&packets| (packets, PCR_HZ / 60))
+				.collect();
+			for phase in (0..SAMPLE).step_by(900_000) {
+				let verdicts = verdicts(phase, &intervals);
+				assert_eq!(verdicts.last(), Some(&Verdict::Variable), "{cadence:?} {odd} {phase}");
+				assert!(verdicts.iter().all(|verdict| verdict.constant().is_none()));
+			}
+		}
+	}
+}
+
+/// A key frame each second is seldom, but no jitter.
+#[test]
+fn a_rare_large_burst_is_variable() {
+	let intervals: Vec<_> = (0..180)
+		.map(|at| (if at % 60 == 0 { 100 } else { 20 }, PCR_HZ / 60))
+		.collect();
+	assert_eq!(verdicts(0, &intervals).last(), Some(&Verdict::Variable));
+}
+
+/// PCRs so close that a sample has more outliers than it keeps.
+#[test]
+fn a_dense_cadence_is_variable() {
+	let intervals: Vec<_> = (0..3000)
+		.map(|at| (if at % 6 == 0 { 200 } else { 160 }, PCR_HZ / 250))
+		.collect();
+	assert_eq!(verdicts(0, &intervals).last(), Some(&Verdict::Variable));
+	let constant = vec![(160, PCR_HZ / 250); 3000];
+	assert_eq!(
+		verdicts(0, &constant).last(),
+		Some(&Verdict::Constant(rate(160, PCR_HZ / 250)))
+	);
+}
+
+/// [`WAIT`] from any PCR, and an interval more, measures a rate, over the wrap too.
+#[test]
+fn a_rate_takes_no_longer_than_the_wait() {
+	let wait = WAIT.as_nanos() as u64 * 27 / 1000;
+	let intervals = vec![CBR; wait.div_ceil(CBR.1) as usize + 1];
+	for step in 0..200 {
+		let pcr = (PCR_WRAP - 3 * PCR_HZ / 2 + step * 300_007) % PCR_WRAP;
+		// The last sample before the wrap is up to a half second longer.
+		let longer = usize::from(pcr >= PCR_WRAP - 2 * SAMPLE || pcr + wait >= PCR_WRAP) * 19;
+		let intervals = [intervals.as_slice(), &vec![CBR; longer]].concat();
+		assert_eq!(verdicts(pcr, &intervals).last(), Some(&Verdict::Constant(2_499_999)));
+	}
+}
+
+proptest::proptest! {
+	/// Whatever the packets do, receivers that join between the same half seconds agree on every
+	/// verdict from the first.
+	#[test]
+	fn the_starting_pcr_changes_no_verdict(
+		pcr in proptest::prelude::prop_oneof![0..PCR_WRAP, PCR_WRAP - 4 * PCR_HZ..PCR_WRAP],
+		steady in 1u64..200,
+		intervals in proptest::collection::vec((0u64..8, 1..PCR_HZ / 10), 60..200),
+	) {
+		let intervals: Vec<_> = intervals.into_iter().map(|(more, ticks)| (steady + more / 7, ticks)).collect();
+		let slot = |pcr: u64| (pcr % PCR_WRAP / SAMPLE).min(PCR_WRAP / SAMPLE - 1);
+		let whole = verdicts(pcr, &intervals);
+		let mut from = pcr;
+		for start in 1..intervals.len() {
+			from += intervals[start - 1].1;
+			if slot(from) != slot(pcr) || pcr % SAMPLE == 0 {
+				break;
+			}
+			proptest::prop_assert_eq!(&whole[start..], &verdicts(from % PCR_WRAP, &intervals[start..])[..]);
+		}
+	}
 }

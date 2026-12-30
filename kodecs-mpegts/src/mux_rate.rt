@@ -17,17 +17,17 @@ pub fn measure(last: u64, pcr: u64, packets: u64) -> Option<(u64, u64, Option<u6
     Some((ticks, floor, ceil))
 }
 
-// Half-second samples allow 20 parts per thousand wandering. A stable
-// window must drop by more than 10 parts per thousand to lower the rate.
+// Half-second samples allow 20 parts per thousand wandering, and hardware jitter a peak of a
+// sixteenth. A stable window must drop by more than 10 parts per thousand to lower the rate.
 pub fn agrees(floor: u64, sample: u64, target: u64) -> bool {
     sample.saturating_sub(target).max(target.saturating_sub(sample)) as u128 * 1000 <= target as u128 * 20
-        && floor.saturating_sub(sample) as u128 * 1000 <= sample as u128 * 20
+        && floor.saturating_sub(sample) as u128 * SELDOM as u128 <= sample as u128
 }
 
-pub fn publish(previous: Option<u64>, measured: u64, ticks: u64, bursts: usize, dips: usize,
+pub fn publish(previous: Option<u64>, measured: u64, ticks: u64, bursts: bool, dips: bool,
                consistent: bool, supported: bool) -> Option<u64> {
-    if bursts > 1 || dips > 1 || !consistent {
-        return if bursts > 1 || !supported { None } else { previous };
+    if bursts || dips || !consistent {
+        return if bursts || !supported { None } else { previous };
     }
     let Some(old) = previous else { return Some(measured) };
     let drifted = if measured > old {
@@ -39,54 +39,131 @@ pub fn publish(previous: Option<u64>, measured: u64, ticks: u64, bursts: usize, 
 }
 
 const SECOND: u64 = 27_000_000;
-const WINDOW: u64 = 2 * SECOND;
-const SAMPLE: u64 = WINDOW / 4;
+const SAMPLE: u64 = SECOND / 2;
+
+// Samples end at the half seconds of the PCR itself, so whoever joins the stream judges the
+// same ones. The last takes the rest up to the wrap.
+const SLOTS: u64 = crate::clock::PCR_WRAP / SAMPLE;
+
+pub fn slot(pcr: u64) -> u64
+    ensures { result < 190887 }
+{
+    (pcr / SAMPLE).min(SLOTS - 1)
+}
+
+// Only a PCR at its half second itself is sure to be the first in it.
+fn begins(pcr: u64) -> bool { pcr == slot(pcr) * SAMPLE }
+
+// Hardware jitter strays from the pace in 1 of 26 PCR intervals at most, by 5 parts per hundred.
+// Frame-paced VBR does so once per cadence.
+const SELDOM: u64 = 16;
 
 /// What the windows judged so far say of the rate.
 #[derive(Clone, Copy, Drop)]
 pub enum Pace { Unmeasured, Variable, Constant(u64) }
 
-// Packets over the ticks that they were paced across. `floor` and `ceil`
-// bound the rate that carries every PCR interval in it.
-#[derive(Clone, Copy, Drop)]
-struct Interval { packets: u64, ticks: u64, floor: u64, ceil: Option<u64> }
+// Enough for a sixteenth of a window of PCRs 8 ms apart, all in one sample.
+const KEPT: usize = 16;
 
-const EMPTY: Interval = Interval { packets: 0, ticks: 0, floor: 0, ceil: None };
-
-fn join(a: Interval, b: Interval) -> Interval {
-    let ceil = match (a.ceil, b.ceil) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, y) => y,
-    };
-    Interval {
-        packets: a.packets.saturating_add(b.packets),
-        ticks: a.ticks.saturating_add(b.ticks),
-        floor: a.floor.max(b.floor),
-        ceil,
+// The largest values, in descending order. `value` displaces the least.
+fn keep(kept: &mut [u64; 16], value: u64) {
+    if value <= kept[KEPT - 1] { return; }
+    let mut value = value;
+    for i in 0..KEPT {
+        let held = kept[i];
+        if value > held {
+            kept[i] = value;
+            value = held;
+        }
     }
 }
 
-fn paced(s: Interval) -> u64 { rate(s.packets, s.ticks) }
+// How many of the intervals are above `limit`. All, if that is more than were kept.
+fn above(kept: &[u64; 16], limit: u64, intervals: u64) -> u64 {
+    if kept[KEPT - 1] > limit { return intervals; }
+    let mut count = 0u64;
+    for i in 0..KEPT { if kept[i] > limit { count = count.saturating_add(1); } }
+    count
+}
 
-fn dips(s: Interval) -> bool { match s.ceil { Some(ceil) => paced(s) > ceil, None => false } }
+// The PCR intervals since the last half second. An interval is a burst if its rate is above the
+// whole sample's however the PCRs were rounded, and a dip if it is below. The pace is known only
+// at the end, so the fastest and the slowest are kept, the latter as distances from the maximum.
+#[derive(Clone, Copy, Drop)]
+struct Sample { packets: u64, ticks: u64, intervals: u64, fast: [u64; 16], slow: [u64; 16] }
 
-/// Each sample but the last lasts half a second, so a window never has more than four.
+const EMPTY: Sample = Sample { packets: 0, ticks: 0, intervals: 0, fast: [0; 16], slow: [0; 16] };
+
+impl Sample {
+    fn add(&mut self, packets: u64, ticks: u64, floor: u64, ceil: Option<u64>) {
+        self.packets = self.packets.saturating_add(packets);
+        self.ticks = self.ticks.saturating_add(ticks);
+        self.intervals = self.intervals.saturating_add(1);
+        keep(&mut self.fast, floor);
+        if let Some(ceil) = ceil { keep(&mut self.slow, u64::MAX - ceil); }
+    }
+
+    fn close(&self, slots: u64) -> Closed {
+        let pace = rate(self.packets, self.ticks);
+        Closed {
+            slots, packets: self.packets, ticks: self.ticks, intervals: self.intervals,
+            floor: self.fast[0],
+            bursts: above(&self.fast, pace, self.intervals),
+            dips: above(&self.slow, u64::MAX - pace, self.intervals),
+        }
+    }
+}
+
+// A whole sample, which took this many half seconds.
+#[derive(Clone, Copy, Drop)]
+struct Closed {
+    slots: u64,
+    packets: u64,
+    ticks: u64,
+    intervals: u64,
+    floor: u64,
+    bursts: u64,
+    dips: u64,
+}
+
+const NONE: Closed = Closed { slots: 0, packets: 0, ticks: 0, intervals: 0, floor: 0, bursts: 0, dips: 0 };
+
+// Outliers in one sample may be one event, such as a lost datagram or a new rate.
+fn recur(samples: u64, outliers: u64, intervals: u64) -> bool {
+    samples > 1 && outliers as u128 * SELDOM as u128 > intervals as u128
+}
+
+// Hardware muxes drift between samples, so each interval has the pace of its own.
+fn steady(samples: &[Closed]) -> bool {
+    let mut packets = 0u64;
+    let mut ticks = 0u64;
+    for s in samples {
+        packets = packets.saturating_add(s.packets);
+        ticks = ticks.saturating_add(s.ticks);
+    }
+    let target = rate(packets, ticks);
+    let mut steady = true;
+    for s in samples { if !agrees(s.floor, rate(s.packets, s.ticks), target) { steady = false; } }
+    steady
+}
+
+/// Every half second it judges the last two seconds.
 #[derive(Clone, Copy, Drop)]
 pub struct Meter {
     last: Option<u64>,
     mark: u64,
-    sample: Interval,
-    window: [Interval; 4],
-    filled: usize,
-    spanned: u64,
+    // The sample began at its half second, not where the stream was joined.
+    whole: bool,
+    sample: Sample,
+    // The latest first. Each has a half second at least, so four are a window.
+    window: [Closed; 4],
     pace: Pace,
 }
 
 impl Meter {
     pub fn judged(pace: Pace) -> Self {
         let pace = match pace { Pace::Constant(0) => Pace::Unmeasured, other => other };
-        Self { last: None, mark: 0, sample: EMPTY, window: [EMPTY; 4], filled: 0, spanned: 0, pace }
+        Self { last: None, mark: 0, whole: false, sample: EMPTY, window: [NONE; 4], pace }
     }
 
     pub fn pace(&self) -> Pace { self.pace }
@@ -102,58 +179,74 @@ impl Meter {
         let packets = packets.saturating_sub(mark);
         let previous = self.last;
         self.last = Some(pcr);
-        let Some(last) = previous else { return false };
+        let Some(last) = previous else {
+            self.whole = begins(pcr);
+            return false;
+        };
         let Some((ticks, floor, ceil)) = measure(last, pcr, packets) else {
             self.discontinuity();
             self.last = Some(pcr);
+            self.whole = begins(pcr);
             return false;
         };
-        self.sample = join(self.sample, Interval { packets, ticks, floor, ceil });
-        let spanned = self.spanned.saturating_add(self.sample.ticks);
-        if self.sample.ticks < SAMPLE && spanned < WINDOW { return false; }
-        if self.filled < 4 {
-            self.window[self.filled] = self.sample;
-            self.filled += 1;
-        }
+        self.sample.add(packets, ticks, floor, ceil);
+        let (from, to) = (slot(last), slot(pcr));
+        if from == to { return false; }
+        let closed = self.sample.close(if to > from { to - from } else { to + (SLOTS - from) });
+        let whole = self.whole;
         self.sample = EMPTY;
-        self.spanned = spanned;
-        if spanned < WINDOW { return false; }
+        self.whole = true;
+        if !whole { return false; }
+        self.window = [closed, self.window[0], self.window[1], self.window[2]];
         self.judge()
     }
 
     /// No interval spans it, but the verdict stands until a window judges it.
     pub fn discontinuity(&mut self) {
         self.last = None;
+        self.whole = false;
         self.sample = EMPTY;
-        self.filled = 0;
-        self.spanned = 0;
+        self.window = [NONE; 4];
     }
 
     fn judge(&mut self) -> bool {
         let window = self.window;
-        let samples = &window[..self.filled.min(4)];
-        self.filled = 0;
-        self.spanned = 0;
-        let before = match self.pace { Pace::Constant(old) => Some(old), _ => None };
-        let mut whole = EMPTY;
-        for s in samples { whole = join(whole, *s); }
-        let target = paced(whole);
-        let mut bursts = 0usize;
-        let mut dipped = 0usize;
-        let mut consistent = true;
-        let mut supported = false;
-        for s in samples {
-            let pace = paced(*s);
-            let dip = dips(*s);
-            if s.floor > pace { bursts = bursts.saturating_add(1); }
-            if dip { dipped = dipped.saturating_add(1); }
-            // Hardware muxes drift between samples, so each interval has the pace of its own.
-            if !agrees(s.floor, pace, target) { consistent = false; }
-            if let Some(old) = before {
-                if !dip && agrees(s.floor, pace, old) { supported = true; }
+        let mut used = 0usize;
+        let mut slots = 0u64;
+        let mut packets = 0u64;
+        let mut ticks = 0u64;
+        let mut intervals = 0u64;
+        for s in &window {
+            if slots < 4 {
+                used = used.saturating_add(1);
+                slots = slots.saturating_add(s.slots);
+                packets = packets.saturating_add(s.packets);
+                ticks = ticks.saturating_add(s.ticks);
+                intervals = intervals.saturating_add(s.intervals);
             }
         }
-        let next = publish(before, target, whole.ticks, bursts, dipped, consistent, supported);
+        if slots < 4 { return false; }
+        let before = match self.pace { Pace::Constant(old) => Some(old), _ => None };
+        let target = rate(packets, ticks);
+        let mut bursting = 0u64;
+        let mut bursts = 0u64;
+        let mut dipping = 0u64;
+        let mut dips = 0u64;
+        let mut supported = false;
+        for s in &window[..used.min(4)] {
+            if s.bursts > 0 { bursting = bursting.saturating_add(1); }
+            if s.dips > 0 { dipping = dipping.saturating_add(1); }
+            bursts = bursts.saturating_add(s.bursts);
+            dips = dips.saturating_add(s.dips);
+            if let Some(old) = before {
+                if s.dips == 0 && agrees(s.floor, rate(s.packets, s.ticks), old) { supported = true; }
+            }
+        }
+        let dips = recur(dipping, dips, intervals);
+        // A new rate leaves the sample that it began in for last. One sample alone agrees on nothing.
+        if !dips && used > 2 && steady(&window[..(used - 1).min(4)]) { supported = true; }
+        let next = publish(before, target, ticks, recur(bursting, bursts, intervals),
+                           dips, steady(&window[..used.min(4)]), supported);
         self.pace = match next { Some(rate) => Pace::Constant(rate), None => Pace::Variable };
         next != before
     }

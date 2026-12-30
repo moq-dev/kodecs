@@ -78,25 +78,22 @@ fn duplicate(last: &[u8], p: &[u8]) -> bool {
     end != 6 && end <= field && field <= 188 && last[end..] == p[end..]
 }
 
+// Without a payload the counter says nothing of the bytes around it: some encoders stamp any there.
 pub fn continuity(cc: Option<u8>, last: &[u8], p: &[u8]) -> Chain {
     if p.len() != 188 || p[1] & 128 != 0 { return Chain::Corrupt; }
     let control = p[3] / 16 % 4;
     if control % 2 != 0 && duplicate(last, p) { return Chain::Duplicate; }
-    let expected = match control {
-        0 => None,
-        2 => cc,
-        _ => cc.map(|n| n.wrapping_add(1) % 16),
-    };
-    if packet::indicator(p, 128) || expected.is_some_and(|n| n != p[3] % 16) {
-        Chain::Broken
-    } else { Chain::Contiguous }
+    let gap = control % 2 != 0 && cc.is_some_and(|n| n.wrapping_add(1) % 16 != p[3] % 16);
+    if packet::indicator(p, 128) || gap { Chain::Broken } else { Chain::Contiguous }
 }
 
 /// One PID's packets, as whoever joins bytes out of them has to know.
 #[derive(Clone, Copy, Drop)]
 pub struct Continuity {
-    // Advances only on packets with a payload.
+    // Set only by packets with a payload.
     cc: Option<u8>,
+    // What a packet without one had instead since then, which was counted.
+    stray: Option<u8>,
     // The last of those, if any, and how often it was repeated.
     held: bool,
     last: [u8; 188],
@@ -104,7 +101,7 @@ pub struct Continuity {
 }
 
 impl Continuity {
-    pub fn new() -> Self { Self { cc: None, held: false, last: [0; 188], repeats: 0 } }
+    pub fn new() -> Self { Self { cc: None, stray: None, held: false, last: [0; 188], repeats: 0 } }
 
     /// What a packet would be if it came next.
     pub fn judge(&self, p: &[u8]) -> Chain {
@@ -123,6 +120,7 @@ impl Continuity {
             // Without a counter, the next clean packet doesn't look like a gap too.
             Chain::Corrupt => {
                 self.cc = None;
+                self.stray = None;
                 self.held = false;
             }
             // ISO/IEC 13818-1 2.4.3.3 permits one duplicate.
@@ -131,19 +129,22 @@ impl Continuity {
                 error = self.repeats > 1;
             }
             Chain::Broken | Chain::Contiguous => {
-                let broken = matches!(chain, Chain::Broken);
-                error = broken && !declared;
                 if control % 2 != 0 {
+                    // One that follows on a stray counter shows the same loss again.
+                    let counted = self.stray.is_some_and(|n| n.wrapping_add(1) % 16 == cc);
+                    error = matches!(chain, Chain::Broken) && !declared && !counted;
                     self.cc = Some(cc);
+                    self.stray = None;
                     self.last = *p;
                     self.held = true;
                     self.repeats = 0;
-                } else if broken {
-                    // The next payload must not count the same gap again.
-                    self.cc = if declared { None } else { Some(cc) };
+                } else if declared {
+                    self.cc = None;
+                    self.stray = None;
                     self.held = false;
-                } else if control == 2 {
-                    self.cc = Some(cc);
+                } else if control == 2 && self.cc.is_some_and(|n| n != cc) && self.stray != Some(cc) {
+                    error = true;
+                    self.stray = Some(cc);
                 }
             }
         }

@@ -448,9 +448,11 @@ impl Sync {
 pub enum Continuation {
 	/// A retransmission, which may refresh PCR/OPCR. Ignore it entirely to avoid duplicate bytes.
 	Duplicate,
-	/// Contiguous with the previous payload packet.
+	/// Contiguous with the previous payload packet, or without a payload of its own. The counter of
+	/// a packet without one is graded, but says nothing of the bytes on either side: a payload lost
+	/// before it is [`Continuation::Broken`] at the next payload.
 	Contiguous,
-	/// A counter gap or a declared discontinuity. Whatever was accumulating for this PID is
+	/// A counter gap before a payload, or a declared discontinuity. Whatever was accumulating for this PID is
 	/// lost, but this packet's own payload is intact and still worth routing.
 	Broken,
 	/// The demodulator flagged this packet corrupt. The partial is lost like [`Continuation::Broken`], and
@@ -494,6 +496,8 @@ pub struct Totals {
 	/// 1.4 `Continuity_count_error`, on every PID but the null PID: a counter gap, or a third
 	/// copy of a packet. A gap declared by `discontinuity_indicator`, the one duplicate ISO/IEC
 	/// 13818-1 2.4.3.3 permits, and a payload-less packet repeating its counter are not errors.
+	/// A payload-less packet with another counter is one, once however often it recurs before the
+	/// next payload, and that payload is not a second if it follows on that counter.
 	/// A loss of exactly 16 packets leaves the counter in step, and only a byte comparison
 	/// tells a loss of 15 from a duplicate, so the count is a floor.
 	pub continuity_count_error: u64,
