@@ -72,7 +72,7 @@ pub fn crc32(bytes: &[u8]) -> u32
     crc
 }
 
-pub fn table_header(s: &[u8]) -> Option<(u16, u8, bool, u8, u8)> {
+fn table_header(s: &[u8]) -> Option<(u16, u8, bool, u8, u8)> {
     if s.len() < 12 || s[1] & 0x80 == 0 || section_size(s)? != s.len() || crc32(s) != 0 { return None; }
     Some((u16::from_be_bytes([s[3], s[4]]), s[5] / 2 % 32, s[5] % 2 == 1, s[6], s[7]))
 }
@@ -85,4 +85,161 @@ pub fn info(data: &[u8], stream: bool) -> Option<(u16, usize)> {
     let pid = u16::from_be_bytes([data[i], data[i+1]]) % 8192;
     let end = i + 4 + (data[i+2] as usize % 16) * 256 + data[i+3] as usize;
     if end > data.len() { None } else { Some((pid, end)) }
+}
+
+// The longest section_length of a PAT or PMT (ISO/IEC 13818-1 2.4.4.4 and 2.4.4.9).
+const LONGEST: usize = 1021;
+
+/// One section of a PAT that is in force, whose associations take 4 bytes each.
+#[derive(Clone, Copy, Drop)]
+pub struct PatSection { pub stream: u16, pub version: u8, pub number: u8, pub last: u8 }
+
+fn current(s: &[u8], table: u8) -> Option<PatSection> {
+    if s.len() > 3 + LONGEST || s.first() != Some(&table) { return None; }
+    let (stream, version, current, number, last) = table_header(s)?;
+    if !current || number > last { return None; }
+    Some(PatSection { stream, version, number, last })
+}
+
+pub fn pat_section(s: &[u8]) -> Option<PatSection> {
+    let header = current(s, 0)?;
+    if s.len() % 4 != 0 { return None; }
+    Some(header)
+}
+
+/// The program of a PMT that is in force. A PMT never has a second section.
+pub fn pmt_program(s: &[u8]) -> Option<u16> {
+    let header = current(s, 2)?;
+    if header.last != 0 { return None; }
+    Some(header.stream)
+}
+
+/// Which sections of one PAT version are there. The shell has their associations.
+#[derive(Clone, Copy, Drop)]
+pub struct Collection {
+    stream: u16,
+    version: u8,
+    last: u8,
+    held: [bool; 256],
+    count: usize,
+}
+
+/// What the shell does with a section's associations.
+#[derive(Clone, Copy, Drop)]
+pub enum Fold { Repeats, Adds, Replaces }
+
+impl Collection {
+    pub fn new(first: PatSection) -> Self {
+        let mut held = [false; 256];
+        held[first.number as usize] = true;
+        Self { stream: first.stream, version: first.version, last: first.last, held, count: 1 }
+    }
+
+    /// `same` says that the associations held under the section's number are these. A revision has
+    /// another version, so others under the same one start the table over.
+    pub fn fold(&mut self, s: PatSection, same: bool) -> Fold {
+        if s.stream == self.stream && s.version == self.version && s.last == self.last {
+            if !self.held[s.number as usize] {
+                self.held[s.number as usize] = true;
+                self.count = self.count.saturating_add(1);
+                return Fold::Adds;
+            }
+            if same { return Fold::Repeats; }
+        }
+        *self = Collection::new(s);
+        Fold::Replaces
+    }
+
+    pub fn complete(&self) -> bool { self.count > self.last as usize }
+}
+
+/// Whether a stream has still pictures, which a receiver holds for longest.
+#[derive(Clone, Copy, Drop)]
+pub enum Stills {
+    Never,
+    /// Nothing declares that it has none.
+    Always,
+    /// A descriptor with this tag says so.
+    Declared(u8),
+}
+
+/// How many seconds a receiver holds a stream's data (H.222.0 (08/2023) 2.4.2.7), but for stills.
+/// The stream types are those of table 2-34.
+pub fn hold(stream: u8) -> (u64, Stills) {
+    match stream {
+        // MPEG-1 and MPEG-2 video may have stills even if still_picture_flag is 0 (2.6.3).
+        0x01 | 0x02 | 0x22 => (1, Stills::Always),
+        // AVC and its extensions.
+        0x1b | 0x1f | 0x20 | 0x23 | 0x26 => (10, Stills::Declared(40)),
+        // HEVC and its extensions.
+        0x24 | 0x25 | 0x28..=0x2b | 0x31 => (10, Stills::Declared(56)),
+        // VVC, and EVC.
+        0x33 | 0x34 => (10, Stills::Declared(57)),
+        0x35 => (10, Stills::Declared(58)),
+        // The rest of ISO/IEC 14496, and LCEVC.
+        0x10..=0x13 | 0x1c | 0x1d | 0x36 => (10, Stills::Never),
+        // JPEG 2000, and JPEG XS by an extension descriptor.
+        0x21 => (1, Stills::Declared(50)),
+        0x32 => (1, Stills::Declared(63)),
+        _ => (1, Stills::Never),
+    }
+}
+
+/// Whether a descriptor with a tag that [`hold`] gives says that there are stills.
+pub fn stills(tag: u8, data: &[u8]) -> bool {
+    let (at, mask) = match tag {
+        // AVC_still_present (2.6.64), and HEVC_still_present_flag (2.6.95).
+        40 => (3, 0x80u8),
+        56 => (12, 0x40),
+        // VVC_still_present_flag, after a list of 4-byte sub-profiles (2.6.129).
+        57 => (4 + 4 * data.get(1).copied().unwrap_or(0) as usize, 0x40),
+        // EVC_still_present_flag (2.6.133), and JPEG 2000's still_mode (2.6.80).
+        58 => (10, 0x02),
+        50 => (23, 0x80),
+        // JPEG XS' still_mode (2.6.127).
+        63 if data.first() == Some(&0x14) => (29, 0x80),
+        _ => return false,
+    };
+    match data.get(at) { Some(byte) => *byte & mask != 0, None => false }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum SectionError { Descriptor, Loop, Length, OutOfMemory }
+
+fn put(out: &mut Vec<u8>, data: &[u8]) -> Result<(), SectionError> {
+    out.try_extend_from_copies(data).map_err(|_| SectionError::OutOfMemory)
+}
+
+/// Starts a PAT or a PMT of one section.
+pub fn begin_section(out: &mut Vec<u8>, table: u8, extension: u16, version: u8) -> Result<(), SectionError> {
+    let id = extension.to_be_bytes();
+    put(out, &[table, 0xb0, 0, id[0], id[1], 0xc1 | version % 32 * 2, 0, 0])
+}
+
+/// A PID behind three reserved bits, which are ones.
+pub fn put_pid(out: &mut Vec<u8>, pid: u16) -> Result<(), SectionError> {
+    put(out, &(0xe000 | pid).to_be_bytes())
+}
+
+/// The length of the loop of descriptors that follow.
+pub fn put_loop(out: &mut Vec<u8>, length: usize) -> Result<(), SectionError> {
+    if length > 0x0fff { return Err(SectionError::Loop); }
+    put(out, &(0xf000 | length as u16).to_be_bytes())
+}
+
+pub fn put_descriptor(out: &mut Vec<u8>, tag: u8, data: &[u8]) -> Result<(), SectionError> {
+    if data.len() > 255 { return Err(SectionError::Descriptor); }
+    put(out, &[tag, data.len() as u8])?;
+    put(out, data)
+}
+
+/// Writes the length and the CRC.
+pub fn finish_section(out: &mut Vec<u8>) -> Result<(), SectionError> {
+    let length = out.len().saturating_add(1);
+    if out.len() < 3 || length > LONGEST { return Err(SectionError::Length); }
+    let [high, low] = (length as u16).to_be_bytes();
+    out[1] = out[1] & 0xf0 | high;
+    out[2] = low;
+    let crc = crc32(out.as_slice()).to_be_bytes();
+    put(out, &crc)
 }

@@ -10,7 +10,7 @@
 //! A clock break restarts measurement but keeps the verdict until the next window
 //! confirms or replaces it.
 
-use crate::engine::rate;
+use crate::engine;
 use crate::work::work;
 
 /// The PCR clock, in Hz.
@@ -25,53 +25,9 @@ const WINDOW: u64 = 2 * PCR_HZ;
 /// it. A source that has not recorded one by then has none, or the consumer takes it up when it
 /// does.
 pub const WAIT: std::time::Duration = std::time::Duration::from_nanos(WINDOW * 1_000_000_000 / PCR_HZ);
-/// Intervals are pooled into samples this long before they are compared. One
-/// packet of rounding, or a clock a hardware muxer stamps at half-millisecond
-/// granularity, is a few percent of one 25 ms interval but well inside the
-/// tolerance over half a second.
-const SAMPLE: u64 = WINDOW / 4;
 /// A PCR interval longer than this is a gap or a wrap gone wrong, not a sample:
 /// TR 101 290 already flags anything over 100 ms.
 pub const MAX_INTERVAL: u64 = PCR_HZ;
-
-/// Packets over the PCR ticks they were paced across.
-#[derive(Clone, Copy, Default)]
-struct Interval {
-	packets: u64,
-	ticks: u64,
-	/// Bounds on the rate that can carry every PCR interval in this sample.
-	floor: u64,
-	ceil: Option<u64>,
-}
-
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "intervals partition one monotonic packet count and one bounded measurement window, with ratios widened to u128"
-)]
-impl Interval {
-	fn add(&mut self, other: Interval) {
-		self.packets += other.packets;
-		self.ticks += other.ticks;
-		self.floor = self.floor.max(other.floor);
-		self.ceil = self.ceil.into_iter().chain(other.ceil).min();
-	}
-
-	fn rate(&self) -> u64 {
-		rate(self.packets, self.ticks)
-	}
-
-	fn agrees(&self, rate: u64) -> bool {
-		// Hardware muxes drift between samples. Judge every interval against the
-		// pace of its own sample, then check that pace against the window.
-		let sample = self.rate();
-		crate::engine::agrees(self.floor, sample, rate)
-	}
-
-	/// Whether an interval carried fewer packets than the sample's pace.
-	fn dips(&self) -> bool {
-		self.ceil.is_some_and(|ceil| self.rate() > ceil)
-	}
-}
 
 /// What the windows judged so far say of the multiplex's rate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,24 +51,34 @@ impl Verdict {
 	}
 }
 
-/// Tracks the multiplex rate and the verdict currently recorded for it.
-#[derive(Clone, Default)]
-pub struct Meter {
-	/// The last PCR seen, in 27 MHz ticks.
-	last: Option<u64>,
-	/// The input's packet count at `last`.
-	mark: u64,
-	/// The sample being pooled from PCR intervals.
-	sample: Interval,
-	/// The completed samples of the window being collected.
-	window: Vec<Interval>,
-	verdict: Verdict,
+impl Verdict {
+	pub(crate) fn of(pace: engine::Pace) -> Self {
+		match pace {
+			engine::Pace::Unmeasured => Self::Unmeasured,
+			engine::Pace::Variable => Self::Variable,
+			engine::Pace::Constant(rate) => Self::Constant(rate),
+		}
+	}
+
+	pub(crate) fn pace(self) -> engine::Pace {
+		match self {
+			Self::Unmeasured => engine::Pace::Unmeasured,
+			Self::Variable => engine::Pace::Variable,
+			Self::Constant(rate) => engine::Pace::Constant(rate),
+		}
+	}
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "samples cover at most one window plus MAX_INTERVAL, with PCRs reduced modulo PCR_WRAP and ratios widened to u128"
-)]
+/// Tracks the multiplex rate and the verdict currently recorded for it.
+#[derive(Clone)]
+pub struct Meter(engine::Meter);
+
+impl Default for Meter {
+	fn default() -> Self {
+		Self::judged(Verdict::Unmeasured)
+	}
+}
+
 impl Meter {
 	/// A meter whose caller already recorded `published`, measured on this multiplex before,
 	/// which the next windows confirm or replace. `None` or zero is [`Verdict::Unmeasured`].
@@ -123,64 +89,31 @@ impl Meter {
 	/// A meter whose caller already recorded `verdict` on this multiplex, which the next windows
 	/// confirm or replace. A constant rate of zero is [`Verdict::Unmeasured`].
 	pub fn judged(verdict: Verdict) -> Self {
-		Self {
-			verdict: match verdict {
-				Verdict::Constant(0) => Verdict::Unmeasured,
-				verdict => verdict,
-			},
-			..Default::default()
-		}
+		Self(engine::Meter::judged(verdict.pace()))
 	}
 
 	/// The constant rate measured on the transport, `None` before a window completes and on a
 	/// multiplex without one: [`verdict`](Self::verdict) tells them apart.
 	pub fn published(&self) -> Option<u64> {
-		self.verdict.constant()
+		self.verdict().constant()
 	}
 
 	/// What the windows judged so far say of the rate.
 	pub fn verdict(&self) -> Verdict {
-		self.verdict
+		Verdict::of(self.0.pace())
 	}
 
 	/// Whether a PCR has started measurement on this import's clock.
 	pub fn started(&self) -> bool {
-		self.last.is_some()
+		self.0.started()
 	}
 
 	/// A PCR arrived on the clock PID, carried by packet number `packets` of the input,
 	/// counting every PID and null stuffing. Returns whether [`published`](Self::published)
 	/// changed.
 	pub fn pcr(&mut self, pcr: u64, packets: u64) -> bool {
-		let pcr = pcr % PCR_WRAP;
-		work(self.window.len().saturating_add(1));
-		let last_mark = std::mem::replace(&mut self.mark, packets);
-		if packets <= last_mark {
-			self.discontinuity();
-		}
-		let packets = packets.saturating_sub(last_mark);
-		let Some(last) = self.last.replace(pcr) else {
-			return false;
-		};
-		let Some((ticks, floor, ceil)) = crate::engine::measure(last, pcr, packets) else {
-			self.discontinuity();
-			self.last = Some(pcr);
-			return false;
-		};
-		self.sample.add(Interval {
-			packets,
-			ticks,
-			floor,
-			ceil,
-		});
-		if self.sample.ticks < SAMPLE && self.sample.ticks + self.window.iter().map(|s| s.ticks).sum::<u64>() < WINDOW {
-			return false;
-		}
-		self.window.push(std::mem::take(&mut self.sample));
-		if self.window.iter().map(|s| s.ticks).sum::<u64>() < WINDOW {
-			return false;
-		}
-		self.judge()
+		work(1);
+		self.0.pcr(pcr, packets)
 	}
 
 	/// The clock PID declared a system time-base discontinuity, or the clock PID
@@ -188,26 +121,7 @@ impl Meter {
 	/// stands until a window after it judges it: the multiplex's packets keep their pace across a
 	/// break of the clock stamping them.
 	pub fn discontinuity(&mut self) {
-		self.last = None;
-		self.sample = Interval::default();
-		self.window.clear();
-	}
-
-	/// Judge the full window and discard it.
-	fn judge(&mut self) -> bool {
-		let window = std::mem::take(&mut self.window);
-		let mut whole = Interval::default();
-		window.iter().for_each(|s| whole.add(*s));
-		let rate = whole.rate();
-		let bursts = window.iter().filter(|s| s.floor > s.rate()).count();
-		let dips = window.iter().filter(|s| s.dips()).count();
-		let consistent = window.iter().all(|s| s.agrees(rate));
-		let before = self.verdict.constant();
-		let supported = before.is_some_and(|old| window.iter().any(|s| !s.dips() && s.agrees(old)));
-		let next = crate::engine::publish(before, rate, whole.ticks, bursts, dips, consistent, supported);
-		// A completed window without a constant rate is a measurement of its own.
-		self.verdict = next.map_or(Verdict::Variable, Verdict::Constant);
-		before != next
+		self.0.discontinuity();
 	}
 }
 

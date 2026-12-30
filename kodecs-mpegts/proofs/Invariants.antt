@@ -34,3 +34,24 @@ schedule-transport_busy = record {
   clocks = λ now. now.args.arrived ≤ℤ now.busy;
   clocks-measure = λ now. 2 ^ 128 - now.next;
 }
+
+abbrev pub si-service {𝓁} : given.si-service-given {𝓁, _}
+si-service = record { services = λ _. ⊤; services-measure = λ now. now.end - now.at }
+
+abbrev pub health-impl-Grid-walk {𝓁} : given.health-impl-Grid-walk-given {𝓁, _}
+health-impl-Grid-walk = record { grid = λ _. ⊤; grid-measure = λ now. now.end - now.at }
+
+abbrev pub schedule-demanded {𝓁} : given.schedule-demanded-given {𝓁, _}
+schedule-demanded = record {
+  sums = λ _. ⊤;
+  windows = λ _. ⊤;
+  slide = λ _. ⊤;
+  slide-measure = λ now. now.last - now.end;
+}
+
+abbrev pub schedule-with_pcr {𝓁} : given.schedule-with_pcr-given {𝓁, _}
+schedule-with_pcr = record {
+  read = λ _. ⊤;
+  write = λ _. ⊤;
+  write-measure = λ now. length now.whole - now.at;
+}

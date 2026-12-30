@@ -10,14 +10,18 @@ The pure-integer cores for framing, demux, video timing, clocks, health,
 rate and scheduling use native Rattle with `#![total]` and `#![never_panics]`.
 Rattle proves termination and panic freedom on the 64-bit `core` and `alloc`
 MIR. This includes the packet cursor, PAT and PMT routing, access-unit
-boundaries and PES timestamp ownership, and conversion from picture order
-counts to presentation time.
+boundaries and PES timestamp ownership, conversion from picture order counts to
+presentation time, continuity verdicts and TR 101 290 timers, section and
+descriptor layout, and the slot lattice, transport buffers and Bsys behind the
+schedule. `specs/Allows.antt` holds the header, clock and scheduling cores to no
+allocation and the rest to fallible allocation.
 
 The Rust shells forbid `unsafe`. They retain the `bytes::Bytes` buffers,
 `std::time::Instant` arrivals and public APIs, search for Annex B start codes,
 and call `kodecs-h264` and `kodecs-h265` for NAL classification, parameter
 sets and picture order. The generated `mir2rs` runtime contains isolated
-`unsafe` code. Rust tests, property tests, conformance checks and fuzz replay
+`unsafe` code. Rust tests, property tests, conformance checks, fuzz replay and
+`klaw` models of every bounded history of a multiplex, a clock and a schedule
 cover the translation, `rustc`, shells and codec integration outside the
 MIR proof.
 

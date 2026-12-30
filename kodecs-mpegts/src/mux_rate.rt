@@ -37,3 +37,124 @@ pub fn publish(previous: Option<u64>, measured: u64, ticks: u64, bursts: usize, 
     };
     if drifted { Some(measured) } else { previous }
 }
+
+const SECOND: u64 = 27_000_000;
+const WINDOW: u64 = 2 * SECOND;
+const SAMPLE: u64 = WINDOW / 4;
+
+/// What the windows judged so far say of the rate.
+#[derive(Clone, Copy, Drop)]
+pub enum Pace { Unmeasured, Variable, Constant(u64) }
+
+// Packets over the ticks that they were paced across. `floor` and `ceil`
+// bound the rate that carries every PCR interval in it.
+#[derive(Clone, Copy, Drop)]
+struct Interval { packets: u64, ticks: u64, floor: u64, ceil: Option<u64> }
+
+const EMPTY: Interval = Interval { packets: 0, ticks: 0, floor: 0, ceil: None };
+
+fn join(a: Interval, b: Interval) -> Interval {
+    let ceil = match (a.ceil, b.ceil) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, y) => y,
+    };
+    Interval {
+        packets: a.packets.saturating_add(b.packets),
+        ticks: a.ticks.saturating_add(b.ticks),
+        floor: a.floor.max(b.floor),
+        ceil,
+    }
+}
+
+fn paced(s: Interval) -> u64 { rate(s.packets, s.ticks) }
+
+fn dips(s: Interval) -> bool { match s.ceil { Some(ceil) => paced(s) > ceil, None => false } }
+
+/// Each sample but the last lasts half a second, so a window never has more than four.
+#[derive(Clone, Copy, Drop)]
+pub struct Meter {
+    last: Option<u64>,
+    mark: u64,
+    sample: Interval,
+    window: [Interval; 4],
+    filled: usize,
+    spanned: u64,
+    pace: Pace,
+}
+
+impl Meter {
+    pub fn judged(pace: Pace) -> Self {
+        let pace = match pace { Pace::Constant(0) => Pace::Unmeasured, other => other };
+        Self { last: None, mark: 0, sample: EMPTY, window: [EMPTY; 4], filled: 0, spanned: 0, pace }
+    }
+
+    pub fn pace(&self) -> Pace { self.pace }
+
+    pub fn started(&self) -> bool { self.last.is_some() }
+
+    /// Gives whether the constant rate changed.
+    pub fn pcr(&mut self, pcr: u64, packets: u64) -> bool {
+        let pcr = pcr % crate::clock::PCR_WRAP;
+        let mark = self.mark;
+        self.mark = packets;
+        if packets <= mark { self.discontinuity(); }
+        let packets = packets.saturating_sub(mark);
+        let previous = self.last;
+        self.last = Some(pcr);
+        let Some(last) = previous else { return false };
+        let Some((ticks, floor, ceil)) = measure(last, pcr, packets) else {
+            self.discontinuity();
+            self.last = Some(pcr);
+            return false;
+        };
+        self.sample = join(self.sample, Interval { packets, ticks, floor, ceil });
+        let spanned = self.spanned.saturating_add(self.sample.ticks);
+        if self.sample.ticks < SAMPLE && spanned < WINDOW { return false; }
+        if self.filled < 4 {
+            self.window[self.filled] = self.sample;
+            self.filled += 1;
+        }
+        self.sample = EMPTY;
+        self.spanned = spanned;
+        if spanned < WINDOW { return false; }
+        self.judge()
+    }
+
+    /// No interval spans it, but the verdict stands until a window judges it.
+    pub fn discontinuity(&mut self) {
+        self.last = None;
+        self.sample = EMPTY;
+        self.filled = 0;
+        self.spanned = 0;
+    }
+
+    fn judge(&mut self) -> bool {
+        let window = self.window;
+        let samples = &window[..self.filled.min(4)];
+        self.filled = 0;
+        self.spanned = 0;
+        let before = match self.pace { Pace::Constant(old) => Some(old), _ => None };
+        let mut whole = EMPTY;
+        for s in samples { whole = join(whole, *s); }
+        let target = paced(whole);
+        let mut bursts = 0usize;
+        let mut dipped = 0usize;
+        let mut consistent = true;
+        let mut supported = false;
+        for s in samples {
+            let pace = paced(*s);
+            let dip = dips(*s);
+            if s.floor > pace { bursts = bursts.saturating_add(1); }
+            if dip { dipped = dipped.saturating_add(1); }
+            // Hardware muxes drift between samples, so each interval has the pace of its own.
+            if !agrees(s.floor, pace, target) { consistent = false; }
+            if let Some(old) = before {
+                if !dip && agrees(s.floor, pace, old) { supported = true; }
+            }
+        }
+        let next = publish(before, target, whole.ticks, bursts, dipped, consistent, supported);
+        self.pace = match next { Some(rate) => Pace::Constant(rate), None => Pace::Variable };
+        next != before
+    }
+}

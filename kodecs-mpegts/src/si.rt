@@ -20,3 +20,30 @@ pub fn identity(section: &[u8]) -> Option<(u16, u32)> {
     };
     Some((u16::from_be_bytes([section[3], section[4]]), scope))
 }
+
+/// Where an SDT section has a service's entry. Its services come after 11 bytes and before the CRC.
+/// Gives also how many entries were read.
+pub fn service(section: &[u8], number: u16) -> (Option<(usize, usize)>, usize) {
+    let end = section.len().saturating_sub(4);
+    let mut at: usize = 11;
+    let mut read: usize = 0;
+    'services: while at < end {
+        let Some(&[a, b, _, high, low]) = section.get(at..).and_then(|rest| rest.first_chunk::<5>()) else { break };
+        read = read.saturating_add(1);
+        let Some(next) = at.checked_add(5 + (high as usize % 16) * 256 + low as usize) else { break };
+        if next > end { break; }
+        if u16::from_be_bytes([a, b]) == number { return (Some((at, next)), read); }
+        at = next;
+    }
+    (None, read)
+}
+
+/// Section 0 of 0, with the length that it has without its CRC.
+pub fn alone(header: &mut [u8], length: usize) {
+    if header.len() < 8 { return; }
+    let [high, low] = (length.saturating_add(1).min(0xfff) as u16).to_be_bytes();
+    header[1] = header[1] & 0xf0 | high % 16;
+    header[2] = low;
+    header[6] = 0;
+    header[7] = 0;
+}

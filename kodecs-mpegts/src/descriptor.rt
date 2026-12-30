@@ -5,7 +5,7 @@ pub fn descriptor(data: &[u8]) -> Option<(u8, usize)> {
     if end > data.len() { None } else { Some((data[0], end)) }
 }
 
-pub fn bits(data: &[u8], start: usize, width: u8) -> Option<(usize, u32)> {
+fn bits(data: &[u8], start: usize, width: u8) -> Option<(usize, u32)> {
     let end = start.checked_add(width as usize)?;
     let mut i = start;
     let mut value = 0u32;
@@ -42,4 +42,134 @@ pub fn opus_control(data: &[u8]) -> Result<(usize, usize), OpusError>
     }
     if pos > data.len() { return Err(OpusError::Payload); }
     Ok((pos, size))
+}
+
+/// The channels and streams that a DVB extension descriptor declares. Family 0 has no table.
+#[derive(Clone, Copy, Drop)]
+pub struct Layout {
+    pub channels: u8,
+    pub family: u8,
+    pub streams: u8,
+    pub coupled: u8,
+    /// The first `channels` map each to a decoded channel, or to silence as 255.
+    pub table: [u8; 255],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum LayoutError {
+    NoCode,
+    Reserved(u8),
+    TrailingCode(u8),
+    Truncated,
+    NoChannels,
+    TrailingPlain,
+    Plain(u8),
+    /// More streams than channels, and more coupled ones than streams.
+    Streams(u32, u8),
+    Coupled(u32, u32),
+    Decoded(u32),
+    Padding,
+    Trailing,
+    Family,
+    Ambisonic,
+    Mapping,
+}
+
+fn plain(channels: u8) -> Layout { Layout { channels, family: 0, streams: 1, coupled: 0, table: [0; 255] } }
+
+// The orders of Vorbis in libopus and RFC 7845 5.1.1.2, for 3 to 8 channels.
+fn vorbis(channels: u8) -> Layout {
+    let (streams, coupled, order) = match channels {
+        3 => (2, 1, [0u8, 2, 1, 0, 0, 0, 0, 0]),
+        4 => (2, 2, [0, 1, 2, 3, 0, 0, 0, 0]),
+        5 => (3, 2, [0, 4, 1, 2, 3, 0, 0, 0]),
+        6 => (4, 2, [0, 4, 1, 2, 3, 5, 0, 0]),
+        7 => (4, 3, [0, 4, 1, 2, 3, 5, 6, 0]),
+        _ => (5, 3, [0, 6, 1, 2, 3, 4, 5, 7]),
+    };
+    let mut table = [0u8; 255];
+    'order: for i in 0..8 { table[i] = order[i]; }
+    Layout { channels, family: 1, streams, coupled, table }
+}
+
+// Each channel is a stream of its own.
+fn separate(channels: u8, family: u8) -> Layout {
+    let mut table = [0u8; 255];
+    'identity: for i in 0..8 { table[i] = i as u8; }
+    Layout { channels, family, streams: channels, coupled: 0, table }
+}
+
+// ceil(log2(n)), which is 0 bits for a single value.
+fn width(n: u32) -> u8
+    ensures { result ≤ 32 }
+{
+    (32 - n.saturating_sub(1).leading_zeros()) as u8
+}
+
+fn read(data: &[u8], at: &mut usize, width: u8) -> Result<u32, LayoutError> {
+    let (end, value) = bits(data, *at, width).ok_or(LayoutError::Truncated)?;
+    *at = end;
+    Ok(value)
+}
+
+// What follows channel_config_code 0x81 (table 4-2 of the Opus-in-TS draft). A field takes
+// ceil(log2) bits. GStreamer writes one more for a power of two, which we refuse, since a second
+// try with its widths could misread what others wrote to the draft.
+fn explicit(data: &[u8]) -> Result<Layout, LayoutError> {
+    if data.len() < 2 { return Err(LayoutError::Truncated); }
+    let channels = data[0];
+    let family = data[1];
+    let rest = &data[2..];
+    if channels == 0 { return Err(LayoutError::NoChannels); }
+    if family == 0 {
+        if !rest.is_empty() { return Err(LayoutError::TrailingPlain); }
+        if channels > 2 { return Err(LayoutError::Plain(channels)); }
+        return Ok(plain(channels));
+    }
+    let mut at: usize = 0;
+    let streams = read(rest, &mut at, width(channels as u32))?.saturating_add(1);
+    if streams > channels as u32 { return Err(LayoutError::Streams(streams, channels)); }
+    let coupled = read(rest, &mut at, width(streams + 1))?;
+    if coupled > streams { return Err(LayoutError::Coupled(coupled, streams)); }
+    let decoded = streams + coupled;
+    if decoded > 255 { return Err(LayoutError::Decoded(decoded)); }
+    let bits_each = width(decoded + 1);
+    let mut table = [0u8; 255];
+    let mut mapped = true;
+    'channels: for i in 0..channels as usize {
+        let entry = read(rest, &mut at, bits_each)?;
+        // All ones is silence.
+        let silent = entry.saturating_add(1).is_power_of_two() && width(entry.saturating_add(1)) == bits_each;
+        if !silent && entry >= decoded { mapped = false; }
+        if let Some(slot) = table.get_mut(i) { *slot = if silent { 255 } else { (entry & 0xff) as u8 }; }
+    }
+    let bytes = at.div_ceil(8);
+    // Zeros fill the last byte.
+    let pad = (8 - at % 8) % 8;
+    if pad != 0 && read(rest, &mut at, pad as u8)? != 0 { return Err(LayoutError::Padding); }
+    if bytes != rest.len() { return Err(LayoutError::Trailing); }
+    if family == 3 || (family == 1 && channels > 8) { return Err(LayoutError::Family); }
+    if family == 2 && !matches!(channels, 4 | 9 | 16 | 25 | 36 | 49 | 64 | 81 | 100 | 121 | 144 | 169 | 196 | 225) {
+        return Err(LayoutError::Ambisonic);
+    }
+    if !mapped { return Err(LayoutError::Mapping); }
+    Ok(Layout { channels, family, streams: streams as u8, coupled: coupled as u8, table })
+}
+
+/// A DVB extension descriptor for Opus, which starts with its tag 0x80. Codes 0 to 8 are those of
+/// the plain table, where 0 is dual mono in one coupled stream.
+pub fn layout(data: &[u8]) -> Result<Layout, LayoutError> {
+    let Some(&code) = data.get(1) else { return Err(LayoutError::NoCode) };
+    match code {
+        0 => Ok(plain(2)),
+        1 | 2 => Ok(plain(code)),
+        3..=8 => Ok(vorbis(code)),
+        0x81 => explicit(&data[2..]),
+        // Table 4-3 of the draft: two mono streams, and family 1 without coupling.
+        0x80 | 0x82..=0x88 => {
+            if data.len() != 2 { return Err(LayoutError::TrailingCode(code)); }
+            Ok(if code == 0x80 { separate(2, 255) } else { separate(code - 0x80, 1) })
+        }
+        _ => Err(LayoutError::Reserved(code)),
+    }
 }

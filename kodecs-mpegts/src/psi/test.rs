@@ -133,28 +133,27 @@ struct Rebuilding {
 
 impl Rebuilding {
 	fn section(&mut self, section: &[u8]) -> Option<Pat> {
-		let header = Header::parse(section)?;
-		if !header.current || header.number > header.last {
+		let (version, number, last) = (section[5] >> 1 & 31, section[6], section[7]);
+		if section[5] & 1 == 0 || number > last {
 			return None;
 		}
-		let programs = header
-			.body
+		let programs = body(section)?
 			.as_chunks::<4>()
 			.0
 			.iter()
 			.map(|entry| Association {
 				program_number: u16::from_be_bytes([entry[0], entry[1]]),
-				pmt_pid: pid([entry[2], entry[3]]),
+				pmt_pid: Pid::field([entry[2], entry[3]]),
 			})
 			.collect();
-		let table = (header.version, header.extension, header.last);
+		let table = (version, u16::from_be_bytes([section[3], section[4]]), last);
 		if self.table != Some(table) {
 			self.table = Some(table);
 			self.sections.clear();
 		}
-		self.sections.insert(header.number, programs);
-		(self.sections.len() > usize::from(header.last)).then(|| Pat {
-			transport_stream_id: header.extension,
+		self.sections.insert(number, programs);
+		(self.sections.len() > usize::from(last)).then(|| Pat {
+			transport_stream_id: table.1,
 			programs: self.sections.values().flatten().copied().collect(),
 		})
 	}
@@ -292,10 +291,10 @@ fn pmt_refuses_a_section_past_the_length_limit() {
 		}
 		section(PMT_TABLE_ID, 1, 0, 0, 0, &out)
 	};
-	let longest = streams(SECTION_LENGTH_MAX - 9);
-	assert_eq!(longest.len(), SECTION_HEADER + SECTION_LENGTH_MAX);
+	let longest = streams(1021 - 9);
+	assert_eq!(longest.len(), 1024);
 	assert!(Pmt::parse(&longest).is_some());
-	for body in [SECTION_LENGTH_MAX - 8, 4_002] {
+	for body in [1021 - 8, 4_002] {
 		assert_eq!(Pmt::parse(&streams(body)), None);
 	}
 }

@@ -11,7 +11,8 @@ use super::health::Multiplex;
 use super::mux_rate::PCR_WRAP;
 use super::psi;
 use crate::Error;
-use crate::clock::{PCR_OFFSET, Sample, locate};
+use crate::clock::PCR_OFFSET;
+use crate::engine::{BadInterval, Follow, Recovery};
 use crate::packet::{PatReader, PmtReader, adaptation_valid, discontinuity_indicator, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
@@ -71,15 +72,16 @@ pub struct Clock<T = ()> {
 	offset: u64,
 	pending_break: bool,
 	after_loss: bool,
-	// The samples straddle the pending runs, except at a loss, a restart, or EOF.
-	samples: VecDeque<Sample>,
-	last: Option<(Pid, u64, Sample)>,
-	last_micros: Option<u64>,
+	// Its samples straddle the pending runs, except at a loss, a restart, or EOF.
+	recovery: Recovery,
 	pending: VecDeque<(u64, Timed<T>)>,
 	ready: VecDeque<Timed<T>>,
 	pending_bytes: u64,
 	input: VecDeque<Cursor<T>>,
-	restarts: u64,
+}
+
+fn bad_interval(_: BadInterval) -> Error {
+	unsupported!("invalid PCR interval")
 }
 
 impl<T> Default for Clock<T> {
@@ -97,14 +99,11 @@ impl<T> Default for Clock<T> {
 			offset: 0,
 			pending_break: false,
 			after_loss: false,
-			samples: VecDeque::new(),
-			last: None,
-			last_micros: None,
+			recovery: Recovery::new(),
 			pending: VecDeque::new(),
 			ready: VecDeque::new(),
 			pending_bytes: 0,
 			input: VecDeque::new(),
-			restarts: 0,
 		}
 	}
 }
@@ -158,7 +157,7 @@ impl<T> Clock<T> {
 
 	/// Clock restarts since the first sample.
 	pub fn restarts(&self) -> u64 {
-		self.restarts
+		self.recovery.restarts()
 	}
 
 	/// The packets of every run on hand, in order, with the time of those the clock has placed.
@@ -200,7 +199,7 @@ impl<T> Clock<T> {
 		if packets.is_empty() || !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
 			return Err(Error::InvalidObject);
 		}
-		if self.last.is_none() && self.pid().is_none() {
+		if !self.recovery.started() && self.pid().is_none() {
 			for packet in packets {
 				// All inputs contain at least one packet. Limit the byte span so read
 				// granularity cannot change whether an otherwise valid stream fits.
@@ -233,7 +232,7 @@ impl<T> Clock<T> {
 
 	/// End the current interpolation interval after dropped packets.
 	pub fn loss(&mut self) -> crate::Result<()> {
-		if self.last.is_none() && self.pid().is_none() {
+		if !self.recovery.started() && self.pid().is_none() {
 			self.probe_loss = true;
 			return Ok(());
 		}
@@ -243,7 +242,7 @@ impl<T> Clock<T> {
 	fn gap(&mut self) -> crate::Result<()> {
 		// The byte positions on the two sides of a loss do not share a rate.
 		self.drain(false, false)?;
-		self.samples.clear();
+		self.recovery.lose();
 		self.after_loss = true;
 		Ok(())
 	}
@@ -254,7 +253,7 @@ impl<T> Clock<T> {
 			if let Some(ready) = self.ready.pop_front() {
 				return Ok(Some(ready));
 			}
-			if self.last.is_none() && self.pid().is_none() {
+			if !self.recovery.started() && self.pid().is_none() {
 				return Ok(None);
 			}
 			let Some(mut input) = self.input.pop_front() else {
@@ -306,7 +305,7 @@ impl<T> Clock<T> {
 			return Ok(());
 		}
 		// A PAT that moves the PMT forgets the PID, but a sampled clock still times the tail.
-		if self.last.is_none() {
+		if !self.recovery.started() {
 			if self.pid().is_none() {
 				return Err(Error::MissingClock { when: "input ended" });
 			}
@@ -317,7 +316,7 @@ impl<T> Clock<T> {
 
 	/// Discard packets that cannot be paced after input ends before the first PCR.
 	pub fn discard_unclocked(&mut self) -> bool {
-		if self.last.is_some() || self.is_empty() {
+		if self.recovery.started() || self.is_empty() {
 			return false;
 		}
 		self.input.clear();
@@ -331,7 +330,7 @@ impl<T> Clock<T> {
 	/// The opening packet run's provisional time if the next sample has yet to arrive.
 	pub fn estimate(&self) -> crate::Result<Option<(Duration, &Timed<T>)>> {
 		// A sample from before missing packets says nothing about their successor's rate.
-		if self.samples.is_empty() {
+		if self.recovery.empty() {
 			return Ok(None);
 		}
 		let Some((at, item)) = self.pending.front() else {
@@ -345,10 +344,7 @@ impl<T> Clock<T> {
 
 	/// Whether the current interval contains two advancing samples.
 	pub fn has_rate(&self) -> bool {
-		self.samples
-			.front()
-			.zip(self.samples.back())
-			.is_some_and(|(first, last)| first.ticks < last.ticks)
+		self.recovery.has_rate()
 	}
 
 	/// Commit the next run's extrapolated time once its deadline leaves no time for another PCR.
@@ -382,10 +378,10 @@ impl<T> Clock<T> {
 				timestamp: Duration::ZERO,
 				arrived: input.arrived,
 				read: input.read,
-				restart: self.restarts,
+				restart: self.recovery.restarts(),
 				after_loss: std::mem::take(&mut self.after_loss),
 				provisional: false,
-				pcr_pid: self.last.map(|(pid, ..)| pid).or(self.pid()),
+				pcr_pid: self.recovery.pid().map(Pid).or(self.pid()),
 				attached: input.attached.take(),
 			},
 		));
@@ -395,57 +391,24 @@ impl<T> Clock<T> {
 
 	fn sample(&mut self, pid: Pid, raw: u64, at: u64) -> crate::Result<()> {
 		let flagged = std::mem::take(&mut self.pending_break);
-		let mut ticks = raw;
-		if let Some((last_pid, last_raw, last)) = self.last {
-			if let Some(by) =
-				crate::engine::sample_step(last_raw, raw, last_pid != pid, flagged, self.samples.len() == 1)
-			{
-				ticks = last
-					.ticks
-					.checked_add(by)
-					.ok_or_else(|| unsupported!("invalid PCR interval"))?;
-			} else {
-				self.drain(false, false)?;
-				// The packet count at the boundary is known unless the transport lost bytes.
-				let located = match self.samples.is_empty() {
-					true => last.ticks,
-					false => locate(at, &self.samples).ok_or_else(|| unsupported!("invalid PCR interval"))?,
-				};
-				ticks = crate::engine::restart_ticks(located, self.last_micros)
-					.ok_or_else(|| unsupported!("invalid PCR interval"))?;
-				self.samples.clear();
-				self.restarts += 1;
-				self.after_loss = true;
-			}
+		let follow = self.recovery.follow(pid.as_u16(), raw, flagged);
+		if matches!(follow, Follow::Restarts) {
+			self.drain(false, false)?;
+			self.after_loss = true;
 		}
-
-		// A subscriber can start just before wrap, with its first sample just after zero.
-		// Choose the next era while no timestamp has been committed, so the opening
-		// bytes retain their spacing rather than all extrapolating to zero.
-		if self.last_micros.is_none()
-			&& let [first] = self.samples.make_contiguous()
-			&& let Some((opening, _)) = self.pending.front()
-		{
-			(first.ticks, ticks) = crate::engine::lift(*opening, first.at, at, first.ticks, ticks)
-				.ok_or_else(|| unsupported!("invalid PCR interval"))?;
-		}
-		let sample = Sample { at, ticks };
-		self.last = Some((pid, raw, sample));
-		self.samples.push_back(sample);
+		let opening = self.pending.front().map(|(at, _)| *at);
+		self.recovery
+			.sample(pid.as_u16(), raw, at, follow, opening)
+			.map_err(bad_interval)?;
 		self.drain(true, false)?;
-		if self.samples.len() > 2 {
-			self.samples.pop_front();
-		}
+		self.recovery.trim();
 		Ok(())
 	}
 
 	fn drain(&mut self, interpolating: bool, immediate: bool) -> crate::Result<()> {
-		let Some((_, _, last)) = self.last else {
-			return Ok(());
-		};
 		while let Some((at, _)) = self.pending.front() {
 			work(1);
-			if !crate::engine::releasable(*at, last.at, self.samples.len(), interpolating, immediate) {
+			if !self.recovery.releases(*at, interpolating, immediate) {
 				break;
 			}
 			let timestamp = self.timestamp(*at)?.ok_or_else(|| unsupported!("missing PCR sample"))?;
@@ -455,21 +418,13 @@ impl<T> Clock<T> {
 	}
 
 	fn timestamp(&self, at: u64) -> crate::Result<Option<Duration>> {
-		let Some((_, _, last)) = self.last else {
-			return Ok(None);
-		};
-		let ticks = if self.samples.is_empty() {
-			last.ticks
-		} else {
-			locate(at, &self.samples).ok_or_else(|| unsupported!("invalid PCR interval"))?
-		};
-		let micros = crate::engine::release_micros(ticks, self.last_micros.unwrap_or_default());
-		Ok(Some(Duration::from_micros(micros)))
+		let micros = self.recovery.micros(at).map_err(bad_interval)?;
+		Ok(micros.map(Duration::from_micros))
 	}
 
 	fn make_ready(&mut self, timestamp: Duration) -> crate::Result<()> {
 		let (_, mut item) = self.pending.pop_front().ok_or_else(|| unsupported!("no pending run"))?;
-		self.last_micros = Some(timestamp.as_micros() as u64);
+		self.recovery.commit(timestamp.as_micros() as u64);
 		item.timestamp = timestamp;
 		item.provisional = !self.has_rate();
 		self.pending_bytes -= item.payload.len() as u64;

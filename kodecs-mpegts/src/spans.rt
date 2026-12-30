@@ -1,0 +1,54 @@
+//! The PES spans that an assembler's bytes came from, oldest first. A `Vec` whose spent front is
+//! reused before it grows, since only that reports a failed allocation.
+use crate::video::Span;
+
+#[derive(Drop)]
+pub struct Spans {
+    items: Vec<Span>,
+    // How many at the front are spent.
+    head: usize,
+}
+
+impl Spans {
+    pub fn new() -> Self { Self { items: Vec::new(), head: 0 } }
+
+    pub fn len(&self) -> usize { self.items.len().saturating_sub(self.head) }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Span> {
+        self.items.get_mut(self.head.checked_add(index)?)
+    }
+
+    pub fn back_mut(&mut self) -> Option<&mut Span> {
+        let last = self.len().checked_sub(1)?;
+        self.get_mut(last)
+    }
+
+    /// Gives whether there was memory for it.
+    pub fn push_back(&mut self, span: Span) -> bool {
+        // Moving no more than what was spent keeps this constant on average.
+        if self.head > 0 && self.head >= self.len() {
+            let live = self.len();
+            'compact: for i in 0..live {
+                let Some(from) = self.head.checked_add(i) else { break };
+                let Some(&item) = self.items.get(from) else { break };
+                if let Some(to) = self.items.get_mut(i) { *to = item; }
+            }
+            self.items.truncate(live);
+            self.head = 0;
+        }
+        self.items.try_push(span).is_ok()
+    }
+
+    pub fn pop_front(&mut self) {
+        if self.head < self.items.len() { self.head += 1; }
+    }
+
+    /// Puts one back in place of the last that was popped.
+    pub fn push_front(&mut self, span: Span) {
+        let Some(at) = self.head.checked_sub(1) else { return };
+        if let Some(slot) = self.items.get_mut(at) {
+            *slot = span;
+            self.head = at;
+        }
+    }
+}

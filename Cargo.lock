@@ -753,6 +753,7 @@ name = "kodecs-mpegts"
 version = "0.6.0"
 dependencies = [
  "bytes",
+ "klaw",
  "kodecs-h264",
  "kodecs-h265",
  "proptest",

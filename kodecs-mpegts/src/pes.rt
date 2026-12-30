@@ -1,4 +1,7 @@
 //! PES framing and accounting. Keep Rust's diagnostic strings in the shell.
+use crate::health::Chain;
+use crate::packet::{adaptation_valid, payload};
+
 #[derive(Clone, Copy, Drop)]
 pub enum PesError { Prefix, Marker, Dts, Length, Truncated, TimePrefix, TimeMarker, Extension }
 
@@ -71,4 +74,88 @@ pub fn append(held: usize, offered: usize, declared: Option<usize>) -> usize
     ensures bounded { (n : _) → declared ≡ Some n → held ≤ n → held + result ≤ n }
 {
     match declared { Some(n) => offered.min(n.saturating_sub(held)), None => offered }
+}
+
+/// What a packet does to the PES header that its PID has begun.
+#[derive(Clone, Copy, Drop)]
+pub enum Fragment { Keep, Drop, Start(usize), Join(usize) }
+
+/// `begun` says that the PID has a header. A loss can't join two halves, and a scrambled payload
+/// or a damaged adaptation field has none.
+pub fn fragment(p: &[u8], chain: Chain, begun: bool) -> Fragment
+    ensures { (at : _) → result ≡ types.Join at → (begun ≡ true) × (chain ≡ types.health-Chain.Contiguous) }
+{
+    let contiguous = match chain {
+        Chain::Duplicate => return Fragment::Keep,
+        Chain::Corrupt => return Fragment::Drop,
+        Chain::Broken => false,
+        Chain::Contiguous => true,
+    };
+    let Some(p) = p.first_chunk::<188>() else { return Fragment::Drop };
+    if !adaptation_valid(p) || p[3] & 0xc0 != 0 { return Fragment::Drop; }
+    match payload(p) {
+        Ok(Some(at)) => {
+            if p[1] & 0x40 != 0 { Fragment::Start(at) }
+            else if contiguous && begun { Fragment::Join(at) }
+            else { Fragment::Drop }
+        }
+        _ => if contiguous { Fragment::Keep } else { Fragment::Drop },
+    }
+}
+
+/// Clock fields that nobody can move along with PTS and DTS.
+#[derive(Clone, Copy, Drop)]
+pub enum ClockField { Escr, Pack, Tref }
+
+#[derive(Clone, Copy, Drop)]
+pub enum WholeError {
+    Truncated,
+    /// Only video may leave out its length.
+    Unbounded,
+    Extension,
+    /// The optional fields take this many bytes of so many.
+    Fields(usize, usize),
+}
+
+/// Checks all optional fields of a whole header (ISO/IEC 13818-1 table 2-21), and gives the first
+/// clock besides PTS and DTS.
+pub fn whole(header: &[u8], stream: u8) -> Result<Option<ClockField>, WholeError> {
+    if header.len() < 6 { return Err(WholeError::Truncated); }
+    let id = header[3];
+    let is_video = matches!(id, 0xe0..=0xef) || (id == 0xfd && video(stream));
+    if header[4] == 0 && header[5] == 0 && !is_video { return Err(WholeError::Unbounded); }
+    let Some(fields) = header.get(9..) else { return Ok(None) };
+    let flags = header[7];
+    let mut at: usize = 0;
+    if flags & 0x80 != 0 { at += 5; }
+    if flags & 0x40 != 0 { at += 5; }
+    if flags & 0x20 != 0 { at += 6; }
+    if flags & 0x10 != 0 { at += 3; }
+    if flags & 0x08 != 0 { at += 1; }
+    if flags & 0x04 != 0 { at += 1; }
+    if flags & 0x02 != 0 { at += 2; }
+    let mut clock = if flags & 0x20 != 0 { Some(ClockField::Escr) } else { None };
+    if flags & 0x01 != 0 {
+        let extension = *fields.get(at).ok_or(WholeError::Extension)?;
+        at += 1;
+        // PES_private_data, then pack_header_field behind a length of its own.
+        if extension & 0x80 != 0 { at += 16; }
+        if extension & 0x40 != 0 {
+            clock = clock.or(Some(ClockField::Pack));
+            at += 1 + *fields.get(at).ok_or(WholeError::Extension)? as usize;
+        }
+        // program_packet_sequence_counter and P-STD_buffer.
+        if extension & 0x20 != 0 { at += 2; }
+        if extension & 0x10 != 0 { at += 2; }
+        if extension & 0x01 != 0 {
+            let len = (*fields.get(at).ok_or(WholeError::Extension)? & 0x7f) as usize;
+            // A stream_id_extension_flag that is set, and a tref_extension_flag that isn't.
+            if len > 0 && *fields.get(at + 1).ok_or(WholeError::Extension)? & 0x81 == 0x80 {
+                clock = clock.or(Some(ClockField::Tref));
+            }
+            at += 1 + len;
+        }
+    }
+    if at > fields.len() { return Err(WholeError::Fields(at, fields.len())); }
+    Ok(clock)
 }

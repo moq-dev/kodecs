@@ -1,6 +1,6 @@
 //! Annex B access-unit assembly. The shell searches for the common 00 00 01
 //! suffix, calls each codec's boundary parser, and moves the bytes we select.
-use std::collections::VecDeque;
+use crate::spans::Spans;
 use core::slice::words::find_byte;
 
 #[derive(Clone, Copy, Drop)]
@@ -36,15 +36,15 @@ fn reorder(pts: Option<u64>, dts: Option<u64>) -> Option<u64>
 }
 
 #[derive(Clone, Copy, Drop)]
-struct Span {
-    len: usize,
-    stamp: Stamp,
+pub struct Span {
+    pub len: usize,
+    pub stamp: Stamp,
 }
 
 #[derive(Drop)]
 pub struct Pictures {
     hevc: bool,
-    spans: VecDeque<Span>,
+    spans: Spans,
     // None means no opener. Even an unstamped opener owns its picture.
     stamp: Option<Stamp>,
     slice: bool,
@@ -54,7 +54,7 @@ pub struct Pictures {
 }
 
 #[derive(Clone, Copy, Drop)]
-pub enum AssemblyError { MissingCode, InvalidCode, Unassigned, MissingSpan, MissingStart }
+pub enum AssemblyError { MissingCode, InvalidCode, Unassigned, MissingSpan, MissingStart, OutOfMemory }
 
 #[derive(Clone, Copy, Drop)]
 pub enum Header { Wait, Discard(usize), Read(usize) }
@@ -74,20 +74,22 @@ fn prefix(data: &[u8], core: usize) -> usize
 
 impl Pictures {
     pub fn new(hevc: bool) -> Self {
-        Self { hevc, spans: VecDeque::new(), stamp: None, slice: false,
+        Self { hevc, spans: Spans::new(), stamp: None, slice: false,
                partition_a: false, acquiring: true, searched: 0 }
     }
 
-    pub fn push(&mut self, len: usize, continuation: bool, pts: Option<u64>, dts: Option<u64>) {
-        if len == 0 { return; }
+    pub fn push(&mut self, len: usize, continuation: bool, pts: Option<u64>, dts: Option<u64>)
+        -> Result<(), AssemblyError>
+    {
+        if len == 0 { return Ok(()); }
         if continuation {
             if let Some(span) = self.spans.back_mut() {
                 span.len = span.len.saturating_add(len);
-                return;
+                return Ok(());
             }
         }
         let stamp = Stamp { pts, reorder: reorder(pts, dts) };
-        self.spans.push_back(Span { len, stamp });
+        if self.spans.push_back(Span { len, stamp }) { Ok(()) } else { Err(AssemblyError::OutOfMemory) }
     }
 
     pub fn charges(&self, tail: usize, current: usize) -> (usize, usize) {
@@ -98,7 +100,7 @@ impl Pictures {
     fn spend(&mut self, mut len: usize) -> Result<(), AssemblyError> {
         for _ in 0..self.spans.len() {
             if len == 0 { return Ok(()); }
-            let Some(span) = self.spans.front_mut() else { break };
+            let Some(span) = self.spans.get_mut(0) else { break };
             if len < span.len {
                 span.len -= len;
                 return Ok(());
@@ -159,7 +161,7 @@ impl Pictures {
         if first && self.stamp.is_none() {
             // Only a single optional zero can precede the required prefix.
             let skip = start.saturating_sub(3);
-            let head = self.spans.front().ok_or(AssemblyError::Unassigned)?;
+            let head = self.spans.get_mut(0).ok_or(AssemblyError::Unassigned)?;
             let index = if skip < head.len { 0 } else { 1 };
             let owner = self.spans.get_mut(index).ok_or(AssemblyError::Unassigned)?;
             self.stamp = Some(owner.stamp);
@@ -180,7 +182,7 @@ impl Pictures {
         self.searched = from.max(len.saturating_sub(3));
         let mut scanned = 0usize;
         for _ in 1..self.spans.len() {
-            let Some(span) = self.spans.front() else { break };
+            let Some(span) = self.spans.get_mut(0) else { break };
             let next = scanned.saturating_add(span.len);
             if next > self.searched { break; }
             scanned = next;

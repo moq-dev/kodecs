@@ -14,8 +14,7 @@ Non-goals: eliminating the last handwritten SIMD `unsafe` in
 `kodecs-h264/src/encode/kernels.rs` (owned by
 [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)); adding
 `specs/Allows.antt` to the remaining uncertified crates (owned by
-[srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md)
-and [shrink-rust-shells](/quest/m2/shrink-rust-shells/kodecs-mpegts.md));
+[srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md));
 changing `just/nightly.just`'s full-workspace `just semver` semantics on
 breaking-commit detection.
 

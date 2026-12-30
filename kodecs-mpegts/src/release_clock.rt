@@ -1,19 +1,19 @@
 //! Advance on the source PCR until a splice. The Rust byte queue drains
 //! the old run before beginning the new timebase.
-use crate::clock::{forward, splice, PCR_WRAP};
+use crate::clock::{along, forward, splice, Sample, PCR_WRAP};
 
-pub fn sample_step(last: u64, raw: u64, changed: bool, flagged: bool, single: bool) -> Option<u64> {
+fn sample_step(last: u64, raw: u64, changed: bool, flagged: bool, single: bool) -> Option<u64> {
     let by = forward(last, raw, true);
     if changed || splice(by, flagged && !(single && last == raw)) { None } else { Some(by) }
 }
 
-pub fn restart_ticks(located: u64, last_micros: Option<u64>) -> Option<u64> {
+fn restart_ticks(located: u64, last_micros: Option<u64>) -> Option<u64> {
     Some(located.max(last_micros.unwrap_or(0).checked_mul(27)?))
 }
 
 // Back-project the first run with the first measured rate. Lift both
 // samples by whole PCR periods if the opening byte would precede zero.
-pub fn lift(opening: u64, first: u64, at: u64, start: u64, ticks: u64) -> Option<(u64, u64)> {
+fn lift(opening: u64, first: u64, at: u64, start: u64, ticks: u64) -> Option<(u64, u64)> {
     if first <= opening || first - opening <= 10 { return Some((start, ticks)); }
     if at <= first || ticks < start { return None; }
     let back = ((first - opening) as u128 * (ticks - start) as u128).div_ceil((at - first) as u128);
@@ -23,12 +23,145 @@ pub fn lift(opening: u64, first: u64, at: u64, start: u64, ticks: u64) -> Option
     Some((start.checked_add(add)?, ticks.checked_add(add)?))
 }
 
-pub fn releasable(at: u64, last: u64, samples: usize, interpolate: bool, immediate: bool) -> bool {
+fn releasable(at: u64, last: u64, samples: usize, interpolate: bool, immediate: bool) -> bool {
     !interpolate || immediate || (samples >= 2 && last >= 10 && at <= last - 10)
 }
 
-pub fn release_micros(ticks: u64, previous: u64) -> u64
+fn release_micros(ticks: u64, previous: u64) -> u64
     ensures { previous ≤ result }
 {
     previous.max(ticks / 27)
+}
+
+/// The clock that times runs of packets. Only the newest samples count: two around the runs that
+/// wait, and a third just until the runs before the second are out.
+#[derive(Clone, Copy, Drop)]
+pub struct Recovery {
+    // The last PCR's PID, its value on the wire and its sample, which outlive a loss.
+    last: Option<(u16, u64, Sample)>,
+    // The last time that a run got, which none after it may precede.
+    micros: Option<u64>,
+    first: Option<Sample>,
+    second: Option<Sample>,
+    third: Option<Sample>,
+    restarts: u64,
+}
+
+/// How a PCR follows the last one.
+#[derive(Clone, Copy, Drop)]
+pub enum Follow { Extends(u64), Restarts }
+
+/// PCRs that no timeline holds.
+#[derive(Clone, Copy, Drop)]
+pub struct BadInterval {}
+
+fn through(at: u64, a: Sample, b: Sample) -> Option<u64> { along(at, a.at, a.ticks, b.at, b.ticks) }
+
+impl Recovery {
+    pub fn new() -> Self {
+        Self { last: None, micros: None, first: None, second: None, third: None, restarts: 0 }
+    }
+
+    pub fn started(&self) -> bool { self.last.is_some() }
+
+    pub fn pid(&self) -> Option<u16> { match self.last { Some((pid, _, _)) => Some(pid), None => None } }
+
+    pub fn restarts(&self) -> u64 { self.restarts }
+
+    /// The bytes on the two sides of a loss don't share a rate.
+    pub fn lose(&mut self) {
+        self.first = None;
+        self.second = None;
+        self.third = None;
+    }
+
+    pub fn empty(&self) -> bool { self.first.is_none() }
+
+    fn newest(&self) -> Option<Sample> { self.third.or(self.second).or(self.first) }
+
+    pub fn has_rate(&self) -> bool {
+        match (self.first, self.newest()) { (Some(a), Some(b)) => a.ticks < b.ticks, _ => false }
+    }
+
+    /// What the next PCR does. Before it restarts the clock, all runs that wait have to go.
+    pub fn follow(&self, pid: u16, raw: u64, flagged: bool) -> Follow {
+        let Some((last, previous, _)) = self.last else { return Follow::Extends(0) };
+        let single = self.first.is_some() && self.second.is_none();
+        match sample_step(previous, raw, last != pid, flagged, single) {
+            Some(by) => Follow::Extends(by),
+            None => Follow::Restarts,
+        }
+    }
+
+    // Between the samples around it, or on the line through the nearest two.
+    fn locate(&self, at: u64) -> Result<u64, BadInterval> {
+        let ticks = match (self.first, self.second, self.third) {
+            (Some(a), Some(b), Some(c)) => if at < b.at { through(at, a, b) } else { through(at, b, c) },
+            (Some(a), Some(b), None) => through(at, a, b),
+            (Some(a), None, _) => Some(a.ticks),
+            _ => match self.last { Some((_, _, sample)) => Some(sample.ticks), None => None },
+        };
+        ticks.ok_or(BadInterval {})
+    }
+
+    /// Takes the PCR at byte `at`. `opening` is where the runs that wait begin. Call [`Recovery::trim`]
+    /// once those that it times are out.
+    pub fn sample(&mut self, pid: u16, raw: u64, at: u64, follow: Follow, opening: Option<u64>)
+        -> Result<(), BadInterval>
+    {
+        let mut ticks = raw;
+        if let Some((_, _, last)) = self.last {
+            match follow {
+                Follow::Extends(by) => ticks = last.ticks.checked_add(by).ok_or(BadInterval {})?,
+                Follow::Restarts => {
+                    // The packets up to here are known, unless the transport lost some.
+                    ticks = restart_ticks(self.locate(at)?, self.micros).ok_or(BadInterval {})?;
+                    self.lose();
+                    self.restarts = self.restarts.saturating_add(1);
+                }
+            }
+        }
+        // The input can start just before the wrap, with its first sample just after. While no
+        // run has a time, the next era keeps the opening bytes apart.
+        if self.micros.is_none() && self.second.is_none() {
+            if let (Some(first), Some(opening)) = (self.first, opening) {
+                let (start, lifted) = lift(opening, first.at, at, first.ticks, ticks).ok_or(BadInterval {})?;
+                self.first = Some(Sample { at: first.at, ticks: start });
+                ticks = lifted;
+            }
+        }
+        let sample = Sample { at, ticks };
+        self.last = Some((pid, raw, sample));
+        if self.first.is_none() { self.first = Some(sample); }
+        else if self.second.is_none() { self.second = Some(sample); }
+        else {
+            self.trim();
+            self.third = Some(sample);
+        }
+        Ok(())
+    }
+
+    /// Forgets the oldest of three samples.
+    pub fn trim(&mut self) {
+        if self.third.is_some() {
+            self.first = self.second;
+            self.second = self.third;
+            self.third = None;
+        }
+    }
+
+    /// Whether a run at `at` can go. One that isn't interpolated waits for nothing.
+    pub fn releases(&self, at: u64, interpolate: bool, immediate: bool) -> bool {
+        let Some((_, _, last)) = self.last else { return false };
+        releasable(at, last.at, if self.second.is_some() { 2 } else { 1 }, interpolate, immediate)
+    }
+
+    /// The time of the byte at `at` in microseconds, or `None` before any PCR.
+    pub fn micros(&self, at: u64) -> Result<Option<u64>, BadInterval> {
+        if self.last.is_none() { return Ok(None); }
+        Ok(Some(release_micros(self.locate(at)?, self.micros.unwrap_or(0))))
+    }
+
+    /// A run got this time.
+    pub fn commit(&mut self, micros: u64) { self.micros = Some(micros); }
 }

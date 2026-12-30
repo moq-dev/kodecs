@@ -133,6 +133,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 fn list(programs: &[u16]) -> String {
 	programs.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
 }
+/// The allocator refused a core, which ends the process as it does for the standard collections.
+#[cold]
+pub(crate) fn exhausted() -> ! {
+	std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>())
+}
+
 /// [`Error::Malformed`], formatted.
 macro_rules! malformed {
 	($($arg:tt)*) => {
@@ -163,23 +169,7 @@ macro_rules! ensure {
 	};
 }
 
-/// Return [`Error::Unsupported`], formatted.
-macro_rules! bail_unsupported {
-	($($arg:tt)*) => {
-		return Err($crate::error::unsupported!($($arg)*))
-	};
-}
-
-/// Return [`Error::Unsupported`], formatted, unless `cond` holds.
-macro_rules! ensure_supported {
-	($cond:expr, $($arg:tt)*) => {
-		if !$cond {
-			$crate::error::bail_unsupported!($($arg)*);
-		}
-	};
-}
-
-pub(crate) use {bail, bail_unsupported, ensure, ensure_supported, malformed, unsupported};
+pub(crate) use {bail, ensure, malformed, unsupported};
 
 /// A missing value as [`Error::Malformed`].
 pub(crate) trait Context<T> {

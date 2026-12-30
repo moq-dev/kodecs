@@ -1,7 +1,7 @@
 //! DVB audio descriptors and the Opus-in-TS control header.
 use crate::{
 	Result,
-	error::{Context, bail, ensure},
+	error::{Context, malformed},
 };
 use bytes::Bytes;
 
@@ -56,43 +56,51 @@ pub fn dvb_dolby(descriptors: &[Descriptor]) -> Option<Dolby> {
 /// descriptor (channel count, mapping family, then the stream counts and table,
 /// bit-packed). A reserved code, or an explicit layout that does not parse, refuses this
 /// stream. A stream with no extension descriptor stays stereo.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "the second byte was read above and the channel code selects at most eight entries"
-)]
 pub fn opus_config(descriptors: &[Descriptor]) -> Result<OpusConfig> {
+	use crate::engine::LayoutError::*;
 	let Some(data) = descriptors
 		.iter()
 		.find(|d| d.tag == 0x7f && d.data.first() == Some(&0x80))
 		.map(|d| d.data.as_ref())
 	else {
-		return Ok(OpusConfig::plain(2));
+		return Ok(OpusConfig {
+			channels: 2,
+			mapping: None,
+		});
 	};
-	let Some(&code) = data.get(1) else {
-		bail!("Opus extension descriptor has no channel_config_code");
-	};
-
-	match code {
-		0 => Ok(OpusConfig::plain(2)),
-		1..=2 => Ok(OpusConfig::plain(u32::from(code))),
-		3..=8 => vorbis(code),
-		0x80 => {
-			ensure!(data.len() == 2, "trailing bytes after Opus channel_config_code 0x80");
-			mapped(2, 255, 2, 0, &[0, 1])
+	let layout = crate::engine::layout(data).map_err(|error| match error {
+		NoCode => malformed!("Opus extension descriptor has no channel_config_code"),
+		Reserved(code) => malformed!("reserved Opus channel_config_code 0x{code:02x}"),
+		TrailingCode(code) => malformed!("trailing bytes after Opus channel_config_code 0x{code:02x}"),
+		Truncated => malformed!("truncated Opus channel configuration"),
+		NoChannels => malformed!("Opus channel_count is zero"),
+		TrailingPlain => malformed!("trailing bytes after a family 0 Opus channel configuration"),
+		Plain(channels) => malformed!("channel mapping family 0 does not allow {channels} channels"),
+		Streams(streams, channels) => malformed!("Opus stream_count {streams} exceeds channel_count {channels}"),
+		Coupled(coupled, streams) => {
+			malformed!("Opus coupled_stream_count {coupled} exceeds stream_count {streams}")
 		}
-		0x81 => explicit_layout(&data[2..]),
-		0x82..=0x88 => {
-			ensure!(
-				data.len() == 2,
-				"trailing bytes after Opus channel_config_code 0x{code:02x}"
-			);
-			let channels = code - 0x80;
-			const IDENTITY: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-			mapped(u32::from(channels), 1, channels, 0, &IDENTITY[..channels as usize])
-		}
-		_ => bail!("reserved Opus channel_config_code 0x{code:02x}"),
-	}
+		Decoded(decoded) => malformed!("Opus channel configuration has {decoded} coded channels"),
+		Padding => malformed!("nonzero reserved bits in Opus channel configuration"),
+		Trailing => malformed!("trailing bytes in Opus channel configuration"),
+		Family => malformed!("unsupported Opus mapping family or channel count"),
+		Ambisonic => malformed!("unsupported Opus ambisonic layout"),
+		Mapping => malformed!("invalid Opus mapping table"),
+	})?;
+	Ok(OpusConfig {
+		channels: u32::from(layout.channels),
+		mapping: (layout.family != 0).then(|| self::Mapping {
+			family: layout.family,
+			streams: layout.streams,
+			coupled: layout.coupled,
+			table: layout
+				.table
+				.iter()
+				.take(usize::from(layout.channels))
+				.copied()
+				.collect(),
+		}),
+	})
 }
 
 /// Channel layout signalled in a DVB Opus extension.
@@ -103,14 +111,6 @@ pub struct OpusConfig {
 	pub channels: u32,
 	/// Mapping of output channels to decoded channels, absent for family zero.
 	pub mapping: Option<Mapping>,
-}
-impl OpusConfig {
-	fn plain(channels: u32) -> Self {
-		Self {
-			channels,
-			mapping: None,
-		}
-	}
 }
 /// Explicit stream counts and mapping in OpusHead order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,148 +125,6 @@ pub struct Mapping {
 	/// Output channel indices, with 255 indicating silence.
 	pub table: Vec<u8>,
 }
-/// The family 1 stream counts and table for 1 to 8 channels, as libopus and
-/// RFC 7845 §5.1.1.2 lay out the Vorbis channel orders.
-const VORBIS: [(u8, u8, &[u8]); 8] = [
-	(1, 0, &[0]),
-	(1, 1, &[0, 1]),
-	(2, 1, &[0, 2, 1]),
-	(2, 2, &[0, 1, 2, 3]),
-	(3, 2, &[0, 4, 1, 2, 3]),
-	(4, 2, &[0, 4, 1, 2, 3, 5]),
-	(4, 3, &[0, 4, 1, 2, 3, 5, 6]),
-	(5, 3, &[0, 6, 1, 2, 3, 4, 5, 7]),
-];
-
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "Vorbis codes are 3 through 8"
-)]
-fn vorbis(channels: u8) -> Result<OpusConfig> {
-	let (streams, coupled, table) = VORBIS[usize::from(channels - 1)];
-	mapped(u32::from(channels), 1, streams, coupled, table)
-}
-#[expect(clippy::arithmetic_side_effects, reason = "two u8 stream counts fit u16")]
-fn mapped(channels: u32, family: u8, streams: u8, coupled: u8, table: &[u8]) -> Result<OpusConfig> {
-	ensure!(
-		family != 3 && (family != 1 || channels <= 8),
-		"unsupported Opus mapping family or channel count"
-	);
-	ensure!(
-		family != 2 || (channels >= 4 && channels.isqrt().pow(2) == channels),
-		"unsupported Opus ambisonic layout"
-	);
-	let decoded = u16::from(streams) + u16::from(coupled);
-	ensure!(
-		table.iter().all(|&entry| entry == 255 || u16::from(entry) < decoded),
-		"invalid Opus mapping table"
-	);
-	Ok(OpusConfig {
-		channels,
-		mapping: Some(Mapping {
-			family,
-			streams,
-			coupled,
-			table: table.to_vec(),
-		}),
-	})
-}
-
-/// The bit-packed layout after `channel_config_code` 0x81 (Opus-in-TS draft Table 4-2).
-///
-/// `channel_count` and `mapping_family` are bytes. Family 0 stops there. Otherwise
-/// `stream_count - 1`, `coupled_stream_count`, and each `channel_mapping` entry follow
-/// at `ceil(log2(...))` bits, MSB first, then zero pad to a byte. The all-ones mapping
-/// value is silence, which an OpusHead stores as 255.
-///
-/// gstreamer sizes each field with `g_bit_storage(n)`, one bit wider than the draft
-/// whenever `n` is a power of two. Those descriptors fail the trailing or pad check and
-/// are refused. Retrying with gstreamer's widths could misread a descriptor written to
-/// the draft, so there is no fallback.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "channel counts are encoded in at most eight bits and their sum needs nine"
-)]
-fn explicit_layout(data: &[u8]) -> Result<OpusConfig> {
-	let (&channel_count, rest) = data.split_first().context("truncated Opus channel configuration")?;
-	let (&family, rest) = rest.split_first().context("truncated Opus channel configuration")?;
-	ensure!(channel_count > 0, "Opus channel_count is zero");
-	if family == 0 {
-		ensure!(
-			rest.is_empty(),
-			"trailing bytes after a family 0 Opus channel configuration"
-		);
-		ensure!(
-			(1..=2).contains(&channel_count),
-			"channel mapping family 0 does not allow {channel_count} channels"
-		);
-		return Ok(OpusConfig::plain(u32::from(channel_count)));
-	}
-
-	let mut bits = Bits { data: rest, pos: 0 };
-	let stream_count = bits.read(ceil_log2(u32::from(channel_count)))? + 1;
-	ensure!(
-		stream_count <= u32::from(channel_count),
-		"Opus stream_count {stream_count} exceeds channel_count {channel_count}"
-	);
-	let coupled = bits.read(ceil_log2(stream_count + 1))?;
-	ensure!(
-		coupled <= stream_count,
-		"Opus coupled_stream_count {coupled} exceeds stream_count {stream_count}"
-	);
-	let decoded = stream_count + coupled;
-	ensure!(
-		decoded <= 255,
-		"Opus channel configuration has {decoded} coded channels"
-	);
-	let width = ceil_log2(decoded + 1);
-	let silence = (1u32 << width) - 1;
-	let mut table = Vec::with_capacity(channel_count as usize);
-	for _ in 0..channel_count {
-		let entry = bits.read(width)?;
-		table.push(if entry == silence { 255 } else { entry as u8 });
-	}
-	while !bits.pos.is_multiple_of(8) {
-		let reserved = bits.read(1)?;
-		ensure!(reserved == 0, "nonzero reserved bits in Opus channel configuration");
-	}
-	ensure!(
-		bits.pos / 8 == rest.len(),
-		"trailing bytes in Opus channel configuration"
-	);
-
-	mapped(
-		u32::from(channel_count),
-		family,
-		stream_count as u8,
-		coupled as u8,
-		&table,
-	)
-}
-
-/// `ceil(log2(n))` for `n >= 1`. `ceil(log2(1))` is 0, a zero-width field.
-#[expect(clippy::arithmetic_side_effects, reason = "the bit count is at most 32")]
-fn ceil_log2(n: u32) -> u8 {
-	debug_assert!(n >= 1);
-	(u32::BITS - (n - 1).leading_zeros()) as u8
-}
-
-struct Bits<'a> {
-	data: &'a [u8],
-	pos: usize,
-}
-
-impl Bits<'_> {
-	/// MSB first. A single channel has a zero-width stream count field.
-	fn read(&mut self, width: u8) -> Result<u32> {
-		let (pos, value) =
-			crate::engine::bits(self.data, self.pos, width).context("truncated Opus channel configuration")?;
-		self.pos = pos;
-		Ok(value)
-	}
-}
-
 /// Validate the complete PES before exposing any of its declared Opus units.
 pub fn opus_packets(mut data: &[u8]) -> Result<Vec<&[u8]>> {
 	let mut packets = Vec::new();

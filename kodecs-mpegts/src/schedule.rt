@@ -241,3 +241,491 @@ pub fn in_time(done: i128, decode: i128) -> bool
     ensures on_time { result ≡ true → done ≤ℤ decode }
     ensures late { result ≡ false → decode <ℤ done }
 { done <= decode }
+
+const SECOND: u128 = 1_000_000_000;
+
+/// A multiplex rate, and where its packets count from. A rate that takes over from another goes on
+/// where the last byte of the old one ends, so each byte keeps one clock.
+#[derive(Clone, Copy, Drop)]
+pub struct Phase {
+    /// In bits per second.
+    pub rate: u64,
+    /// The first slot at the rate.
+    pub from: u128,
+    /// When that slot's first byte goes out, in nanoseconds times the rate.
+    pub at: u128,
+}
+
+/// The rate from the start of a timeline that is `origin` ahead of the media. The packets are where
+/// a count from the media's zero puts them, whatever the origin.
+pub fn starts(rate: u64, origin: u128) -> Phase
+    ensures { (result.at < 1504000000000) × (result.rate ≡ rate) }
+{
+    Phase { rate, from: 0, at: (origin % PACKET) * rate as u128 % PACKET }
+}
+
+/// When the first byte of slot `index` goes out, before a PCR's step back by one slot.
+pub fn opens_at(phase: Phase, index: u128) -> u128 {
+    packet_time(before(index, phase.from, phase.at, phase.rate), phase.at, phase.rate)
+}
+
+pub fn takes_over(phase: Phase, rate: u64, from: u128) -> Phase {
+    Phase { rate, from, at: opens_at(phase, from).saturating_mul(rate as u128) }
+}
+
+/// The most that a slot's first byte trails its boundary by: a packet at the rate, or for the first
+/// slot at the one before.
+pub fn trails(phase: Phase, index: u128) -> u128 {
+    let rate = phase.rate.max(1) as u128;
+    let packet = PACKET.div_ceil(rate);
+    if index != phase.from { return packet; }
+    packet.max(phase.from.saturating_mul(SLOT).saturating_sub(phase.at / rate))
+}
+
+/// The packets of one padded slot. Times are those that a receiver reads off the PCR, which is one
+/// slot behind.
+#[derive(Clone, Copy, Drop)]
+pub struct Lattice { phase: Phase, index: u128, first: u128, count: usize }
+
+fn signed(nanos: u128) -> i128 { nanos.min(i128::MAX as u128) as i128 }
+
+impl Lattice {
+    pub fn new(phase: Phase, index: u128) -> Self
+        ensures { 1 ≤ result.count }
+    {
+        let first = before(index, phase.from, phase.at, phase.rate);
+        let next = before(index.saturating_add(1), phase.from, phase.at, phase.rate);
+        // A slot at MAX_MUX_RATE has fewer than 17,000 packets.
+        let count = next.saturating_sub(first).max(1).min(0xffff_ffff) as usize;
+        Self { phase, index, first, count }
+    }
+
+    pub fn count(&self) -> usize { self.count }
+
+    /// When the packet at `position` starts.
+    pub fn time(&self, position: usize) -> i128 {
+        let packet = self.first.saturating_add(position as u128);
+        signed(packet_time(packet, self.phase.at, self.phase.rate)).saturating_sub(SLOT as i128)
+    }
+
+    /// The first position after `position` that starts at `time` or later.
+    pub fn position(&self, time: i128, position: usize) -> usize {
+        let nanos = time.saturating_add(SLOT as i128).max(0) as u128;
+        let packet = packet_at(nanos, self.phase.at, self.phase.rate).saturating_sub(self.first);
+        (packet.min(self.count as u128) as usize).max(position.saturating_add(1))
+    }
+}
+
+/// How fast a receiver passes a PID's packets on.
+#[derive(Clone, Copy, Drop)]
+pub struct Rx { pub rate: u64, pub leak: Option<u64>, pub transport: usize }
+
+/// How long the transport buffer takes for one packet, rounded up.
+pub fn passes(rx: Rx) -> u128 { PACKET.div_ceil(rx.rate.max(1) as u128) }
+
+/// How long a full transport buffer takes, rounded down. One packet fits an empty one only if this
+/// is no less than [`passes`].
+pub fn capacity(rx: Rx) -> u128 {
+    (rx.transport as u128).saturating_mul(8 * SECOND) / rx.rate.max(1) as u128
+}
+
+/// The rate that whole packets pass on at. MB passes on only the payload.
+pub fn drains(rx: Rx) -> u128 {
+    let whole = rx.rate as u128;
+    match rx.leak { Some(leak) => whole.min(leak as u128 * 188 / 184), None => whole }
+}
+
+/// When a transport buffer is empty again, and since when it isn't.
+#[derive(Clone, Copy, Drop)]
+pub struct Line { pub empty: i128, pub since: i128 }
+
+/// The least Rxsys, and how long a packet takes at it (ISO/IEC 13818-1 2.4.2.3).
+const RSYS: u128 = 80_000;
+const FLOOR_HOLD: i128 = 18_800_000;
+
+fn system_rate(rate: u64) -> u128
+    ensures { 80000 ≤ result }
+{
+    (rate as u128 / 500).max(RSYS)
+}
+
+fn system_hold(rsys: u128) -> i128 { signed(PACKET.div_ceil(rsys.max(1))) }
+
+// How long what is left until `empty` takes, at another rate.
+fn rescale(empty: i128, start: i128, before: u128, rate: u128) -> i128 {
+    let left = empty.saturating_sub(start).max(0) as u128;
+    start.saturating_add(signed(left.saturating_mul(before).div_ceil(rate.max(1))))
+}
+
+/// Bsys. A slower rate could begin anywhere in this slot, so each packet also has to fit as if Rsys
+/// had fallen to its least at the start of the slot.
+#[derive(Clone, Copy, Drop)]
+pub struct System { empty: Option<i128>, rate: u128, floored: Option<i128> }
+
+impl System {
+    pub fn new() -> Self { Self { empty: None, rate: RSYS, floored: None } }
+
+    /// A slot at `rate` starts. Bsys keeps the bytes that it has.
+    pub fn open(&mut self, rate: u64, start: i128) {
+        let rsys = system_rate(rate);
+        if let Some(empty) = self.empty {
+            let empty = if self.rate == rsys { empty } else { rescale(empty, start, self.rate, rsys) };
+            self.empty = Some(empty);
+            self.floored = Some(rescale(empty, start, rsys, RSYS));
+        }
+        self.rate = rsys;
+    }
+
+    /// When it has passed on all that it got.
+    pub fn empty(&self) -> Option<i128> { self.empty }
+
+    /// A clock packet entered from TBsys at `start`.
+    pub fn clock(&mut self, start: i128) {
+        self.empty = Some(self.empty.unwrap_or(i128::MIN).max(start).saturating_add(system_hold(self.rate)));
+        self.floored = Some(self.floored.unwrap_or(i128::MIN).max(start).saturating_add(FLOOR_HOLD));
+    }
+}
+
+/// What the receiver's buffers hold if a packet goes.
+#[derive(Clone, Copy, Drop)]
+pub struct Entered { pub line: Line, pub leaked: Option<i128>, pub done: i128, pub system: System }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Entry { Wait(i128), Skip, Enter(Entered) }
+
+/// Tries a packet at `position` in the transport buffer that `line` is of, where `clock` says how
+/// long each slot's PCR stays if it shares that buffer. `tables` says that it goes on into Bsys.
+pub fn enter(slot: &Lattice, position: usize, rx: Option<Rx>, line: Option<Line>, mb: Option<i128>,
+             elementary: usize, clock: Option<i128>, tables: bool, system: System) -> Entry {
+    let now = slot.time(position);
+    let line = line.unwrap_or(Line { empty: now, since: now });
+    let duration = match rx { Some(rx) => signed(passes(rx)), None => 0 };
+    let transfer = match transport(Candidate {
+        now,
+        next: slot.time(position.saturating_add(1)),
+        end: slot.time(slot.count),
+        last: line.empty,
+        since: line.since,
+        duration,
+        capacity: match rx { Some(rx) => Some(signed(capacity(rx))), None => None },
+        clocked: clock.is_some(),
+        leak: match rx { Some(rx) => rx.leak, None => None },
+        elementary,
+        mb,
+    }) {
+        Admission::Wait(ready) => return Entry::Wait(ready),
+        Admission::Skip => return Entry::Skip,
+        Admission::Send(transfer) => transfer,
+    };
+    let mut after = system;
+    if tables {
+        let (empty, floored, ready) = system_buffer(
+            line.empty.max(now), transfer.arrived, slot.time(slot.count), duration,
+            system.empty.unwrap_or(i128::MIN), system.floored.unwrap_or(i128::MIN),
+            system_hold(system.rate), clock.is_some());
+        if let Some(ready) = ready { return Entry::Wait(ready); }
+        after.empty = Some(empty);
+        after.floored = Some(floored);
+    }
+    // It waits for an empty buffer if this packet and the PCRs after it keep it busy too long.
+    let phase = slot.phase;
+    if transport_busy(transfer.arrived, transfer.since, clock, slot.index, phase.from, phase.at, phase.rate).is_none() {
+        return Entry::Wait(line.empty.saturating_add(38));
+    }
+    Entry::Enter(Entered {
+        line: Line { empty: transfer.arrived, since: transfer.since },
+        leaked: transfer.leaked,
+        done: transfer.done,
+        system: after,
+    })
+}
+
+/// A clock packet of its own opens the slot. Gives also when it starts to leave.
+pub fn opening(slot: &Lattice, line: Option<Line>, duration: i128) -> (Line, i128) {
+    let now = slot.time(0);
+    let line = line.unwrap_or(Line { empty: now, since: now });
+    let since = if line.empty.saturating_add(38) <= now { now } else { line.since };
+    let start = line.empty.max(now);
+    (Line { empty: start.saturating_add(duration).max(slot.time(1)), since }, start)
+}
+
+/// When the packet with a placed byte may go, `header` bytes ahead of it.
+pub fn placed_at(place: u128, header: usize, rate: u64) -> i128 {
+    signed(place).saturating_sub(signed((header as u128).saturating_mul(8 * SECOND) / rate.max(1) as u128))
+}
+
+// The grid repeats the program tables every 4 slots, a fifth of the 500 ms that TR 101 290 allows.
+const REPEAT: u128 = 4;
+const LIMIT: u128 = 20;
+
+pub fn repeat_period(index: u128) -> u128 { index / REPEAT }
+
+/// Whether the grid's copy gives way to one that changes the tables. That one is due soon enough
+/// after the copy that `began`, or is free to go already.
+pub fn yields(index: u128, began: u128, needed: u128, from: u128) -> bool {
+    needed <= began.saturating_add(LIMIT - REPEAT).max(index.saturating_add(REPEAT))
+        || (from <= index && index < began.saturating_add(3 * REPEAT))
+}
+
+/// Whether an SI table has no copy in its period, or its version was never sent.
+pub fn si_missing(index: u128, began: Option<u128>, period: Option<u128>) -> bool
+    ensures { began ≡ None → result ≡ true }
+{
+    let Some(began) = began else { return true };
+    let Some(period) = period else { return false };
+    index / period.max(1) > began / period.max(1)
+}
+
+/// The most packets that copies of the program tables take within `count` slots, one led each 500 ms
+/// included. Bsys keeps the starts of copies apart, but the rest of an earlier one may follow.
+pub fn tables_within(packets: u128, count: u128, rate: u64) -> u128 {
+    let hold = (packets.saturating_mul(PACKET) / system_rate(rate).max(1)).max(1);
+    let started = count.saturating_mul(SLOT).div_ceil(hold);
+    let copies = copies_within(REPEAT, count).saturating_add(copies_within(LIMIT, count));
+    packets.saturating_mul(copies)
+        .min(packets.saturating_mul(started).saturating_add(packets.saturating_sub(1)))
+}
+
+/// One copy may trail from the period before.
+pub fn copies_within(period: u128, count: u128) -> u128 {
+    count.div_ceil(period.max(1)).saturating_add(1)
+}
+
+/// The packets of a PES, and the time until the next one decodes.
+#[derive(Clone, Copy, Drop)]
+pub struct Pes { pub packets: u64, pub secs: u64, pub nanos: u32 }
+
+fn until(pes: Pes) -> u128 { pes.secs as u128 * SECOND + pes.nanos as u128 }
+
+fn takes(pes: Pes) -> u128 { pes.packets.max(1) as u128 }
+
+/// The most packets of PESs that are released and due within `count` slots, each with `slots` to go
+/// out in, or one more than `most` if they pass it.
+pub fn demanded(cycle: &[Pes], count: u128, slots: u128, most: u128) -> u128 {
+    // PESs due in as many slots decode less than one more slot apart.
+    let span = count.saturating_add(1).saturating_sub(slots).saturating_mul(SLOT);
+    let over = most.saturating_add(1);
+    if span == 0 || cycle.is_empty() { return 0; }
+    let mut total = 0u128;
+    let mut period = 0u128;
+    'sums: for i in 0..cycle.len() {
+        total = total.saturating_add(takes(cycle[i]));
+        period = period.saturating_add(until(cycle[i]));
+    }
+    if period == 0 { return over; }
+    // Whole cycles, then the most that any part of one adds.
+    let cycles = (span - 1) / period;
+    let rest = span.saturating_sub(cycles.saturating_mul(period));
+    let mut part = 0u128;
+    let mut packets = 0u128;
+    let mut time = 0u128;
+    let mut end: usize = 0;
+    'windows: for from in 0..cycle.len() {
+        let last = from.saturating_add(cycle.len());
+        'slide: while time < rest && end < last {
+            let pes = cycle[end % cycle.len()];
+            packets = packets.saturating_add(takes(pes));
+            time = time.saturating_add(until(pes));
+            end += 1;
+        }
+        part = part.max(packets);
+        packets = packets.saturating_sub(takes(cycle[from]));
+        time = time.saturating_sub(until(cycle[from]));
+    }
+    cycles.saturating_mul(total).saturating_add(part).min(over)
+}
+
+/// How many positions pass while a PID's buffers drain `sent` packets.
+pub fn waits(sent: u128, rate: u64, drains: u128) -> u128 {
+    let drain = drains.min(rate as u128).max(1);
+    sent.saturating_mul((rate as u128).saturating_sub(drain)).div_ceil(drain)
+}
+
+pub fn positions_within(count: u128, rate: u64) -> u128 {
+    count.saturating_mul(rate as u128) / (PACKET / SLOT)
+}
+
+/// The rate that would have carried a backlog of packets that built up over `slots`.
+pub fn needed_rate(rate: u64, backlog: u128, slots: u128) -> u128 {
+    (rate as u128).saturating_add(backlog.saturating_mul(PACKET).div_ceil(slots.saturating_mul(SLOT).max(1)))
+}
+
+fn pid_of(packets: &[u8], packet: usize) -> Option<u16> {
+    let at = packet.checked_mul(188)?;
+    Some(u16::from_be_bytes([*packets.get(at.checked_add(1)?)?, *packets.get(at.checked_add(2)?)?]) & 0x1fff)
+}
+
+/// Where a packet's payload starts, or its end without one.
+pub fn body(p: &[u8]) -> usize
+    ensures { result ≤ length p.now }
+{
+    let Some(p) = p.first_chunk::<188>() else { return p.len() };
+    if p[3] & 0x10 == 0 { return 188; }
+    if p[3] & 0x20 == 0 { return 4; }
+    (5 + p[4] as usize).min(188)
+}
+
+/// Where the bytes that MB passes on start, behind any PES header.
+pub fn elementary(p: &[u8]) -> usize
+    ensures { result ≤ length p.now }
+{
+    let at = body(p);
+    let Some(p) = p.first_chunk::<188>() else { return at };
+    if p[1] & 0x40 == 0 { return at; }
+    match p.get(at..).and_then(|rest| rest.first_chunk::<9>()) {
+        Some(&[0, 0, 1, _, _, _, _, _, length]) => (at + 9 + length as usize).min(188),
+        _ => at,
+    }
+}
+
+/// There is no memory for the slot.
+#[derive(Clone, Copy, Drop)]
+pub struct Full {}
+
+#[derive(Clone, Copy, Drop)]
+struct Lane { pid: u16, first: usize, last: usize, weight: i64, credit: i64 }
+
+fn ahead(lane: Lane) -> i64 { lane.credit.saturating_add(lane.weight) }
+
+fn link(chain: &mut Lane, links: &mut [usize], i: usize) {
+    if let Some(before) = links.get_mut(chain.last) { *before = i; } else { chain.first = i; }
+    chain.last = i;
+    chain.weight = chain.weight.saturating_add(1);
+}
+
+/// Orders an unpadded slot after its clock packet by smooth weighted round-robin: each PID, and the
+/// nulls, take positions as evenly as they can. The tables on the PIDs in `system` go just ahead of
+/// the first packet that was muxed after them. A null's position has the packet count, which is one
+/// past the last index.
+pub fn arrange(packets: &[u8], clock: u16, system: &[u16], nulls: usize, order: &mut Vec<usize>) -> Result<(), Full> {
+    let count = packets.len() / 188;
+    // No packet has this index. A `usize::MAX` would not translate for 32-bit targets.
+    let none = count;
+    let mut links: Vec<usize> = Vec::new();
+    links.try_resize(count, none).map_err(|_| Full {})?;
+    let empty = Lane { pid: clock, first: none, last: none, weight: 0, credit: 0 };
+    let mut tables = empty;
+    let mut lanes: Vec<Lane> = Vec::new();
+    lanes.try_push(empty).map_err(|_| Full {})?;
+    'packets: for i in 0..count {
+        let Some(pid) = pid_of(packets, i) else { break };
+        if system.contains(&pid) {
+            link(&mut tables, links.as_mut_slice(), i);
+            continue;
+        }
+        let mut found = lanes.len();
+        'lanes: for k in 0..lanes.len() {
+            if lanes[k].pid == pid { found = k; break; }
+        }
+        if found == lanes.len() {
+            lanes.try_push(Lane { pid, first: none, last: none, weight: 0, credit: 0 }).map_err(|_| Full {})?;
+        }
+        if let Some(lane) = lanes.get_mut(found) { link(lane, links.as_mut_slice(), i); }
+    }
+    let weight = nulls.min(0xffff_ffff) as i64;
+    lanes.try_push(Lane { pid: 0x1fff, first: none, last: none, weight, credit: 0 }).map_err(|_| Full {})?;
+    // The clock took the first position.
+    if let Some(lane) = lanes.first_mut() { lane.weight = lane.weight.saturating_add(1); }
+    let mut total: i64 = 0;
+    for lane in lanes.as_slice() { total = total.saturating_add(lane.weight); }
+    'credits: for k in 0..lanes.len() {
+        if let Some(lane) = lanes.get_mut(k) { lane.credit = if k == 0 { lane.weight.saturating_sub(total) } else { lane.weight }; }
+    }
+    let mut left = total.saturating_sub(1);
+    order.try_reserve(count.saturating_add(nulls)).map_err(|_| Full {})?;
+    'positions: for _ in 0..count.saturating_add(nulls) {
+        let mut pick: usize = 0;
+        let mut most = match lanes.first() { Some(lane) => ahead(*lane), None => 0 };
+        'furthest: for k in 1..lanes.len() {
+            let furthest = ahead(lanes[k]);
+            if furthest > most {
+                pick = k;
+                most = furthest;
+            }
+        }
+        let next = match lanes.get(pick) { Some(lane) => lane.first, None => none };
+        if tables.first != none && (left <= 0 || (next != none && tables.first < next)) {
+            let table = tables.first;
+            order.try_push(table).map_err(|_| Full {})?;
+            tables.first = links.get(table).copied().unwrap_or(none);
+            continue;
+        }
+        'pay: for k in 0..lanes.len() {
+            if let Some(lane) = lanes.get_mut(k) {
+                lane.credit = ahead(*lane);
+                if k == pick {
+                    lane.credit = lane.credit.saturating_sub(total);
+                    lane.first = links.get(next).copied().unwrap_or(none);
+                }
+            }
+        }
+        left = left.saturating_sub(1);
+        order.try_push(next).map_err(|_| Full {})?;
+    }
+    Ok(())
+}
+
+/// A PCR as the adaptation field has it. Its six reserved bits are ones.
+pub fn pcr_field(ticks: u64) -> [u8; 6] {
+    let base = ticks / 300 % 0x2_0000_0000;
+    let extension = ticks % 300;
+    let [_, _, _, a, b, c, d, e] = (base * 128).to_be_bytes();
+    let [_, _, _, _, _, _, high, low] = extension.to_be_bytes();
+    [a, b, c, d, e | 0x7e | high, low]
+}
+
+// The flags of a packet that the export could have written: nothing but flags and stuffing in the
+// adaptation field, and a payload.
+fn flags(p: &[u8]) -> Option<u8> {
+    let p: &[u8; 188] = p.first_chunk()?;
+    if p[3] & 0x10 == 0 { return None; }
+    if p[3] & 0x20 == 0 || p[4] == 0 { return Some(0); }
+    if p[4] > 183 || p[5] & 0x3f != 0 { return None; }
+    Some(p[5])
+}
+
+/// Rewrites the rest of a PES so that its first packet has the PCR. The payload moves on, into the
+/// stuffing at the end or into one more packet. Gives `false` if the packets are not the export's own.
+pub fn with_pcr(packets: &[u8], ticks: u64, out: &mut Vec<u8>) -> Result<bool, Full> {
+    let count = packets.len() / 188;
+    let Some(first) = packets.first_chunk::<188>() else { return Ok(false) };
+    let mut joined: Vec<u8> = Vec::new();
+    joined.try_reserve(packets.len()).map_err(|_| Full {})?;
+    'read: for i in 0..count {
+        let Some(p) = packets.get(i * 188..).and_then(|rest| rest.first_chunk::<188>()) else { return Ok(false) };
+        if (p[1] ^ first[1]) & 0x1f != 0 || p[2] != first[2] || (i != 0 && p[1] & 0x40 != 0) || flags(p).is_none() {
+            return Ok(false);
+        }
+        joined.try_extend_from_copies(&p[body(p)..]).map_err(|_| Full {})?;
+    }
+    let field = pcr_field(ticks);
+    let whole = joined.as_slice();
+    let mut at: usize = 0;
+    let mut k: usize = 0;
+    out.try_reserve(packets.len().saturating_add(188)).map_err(|_| Full {})?;
+    'write: while at < whole.len() {
+        let flag = k.checked_mul(188).and_then(|at| packets.get(at..)).and_then(|p| flags(p)).unwrap_or(0);
+        // The adaptation field's bytes after its length, before stuffing.
+        let used: usize = if k == 0 { 7 } else if flag != 0 { 1 } else { 0 };
+        let room: usize = if used == 0 { 184 } else { 183 - used };
+        let take = room.min(whole.len() - at);
+        let mut p = [0xffu8; 188];
+        p[0] = first[0];
+        p[1] = if k == 0 { first[1] } else { first[1] & 0xbf };
+        p[2] = first[2];
+        if take == 184 {
+            p[3] = 0x10;
+        } else {
+            p[3] = 0x30;
+            p[4] = (183 - take) as u8;
+            // A field without flags still has their byte, unless the length alone fills it.
+            if take < 183 { p[5] = if k == 0 { flag | 0x10 } else { flag }; }
+            if k == 0 { p[6..12].copy_from_slice(&field); }
+        }
+        p[188 - take..].copy_from_slice(&whole[at..at + take]);
+        out.try_extend_from_copies(&p).map_err(|_| Full {})?;
+        at += take;
+        k = k.saturating_add(1);
+    }
+    Ok(at > 0)
+}

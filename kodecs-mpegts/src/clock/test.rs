@@ -245,7 +245,6 @@ fn a_pts_before_zero_leaves_the_unwrap_history() {
 	let mut pts = super::PtsUnwrap::default();
 	assert_eq!(pts.pts(90_000), Some(90_000));
 	assert_eq!(pts.pts(WRAP - 90_000), None, "a straggler behind the wrap");
-	assert_eq!((pts.last, pts.offset), (Some(90_000), 0));
 	assert_eq!(pts.pts(180_000), Some(180_000));
 	// A genuine wrap still carries into the next one.
 	assert_eq!(pts.pts(WRAP / 2 + 180_000), Some(WRAP / 2 + 180_000));

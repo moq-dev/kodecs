@@ -1,6 +1,7 @@
 //! ISO/IEC 13818-1. Framing grades sync, field readers also work on a
 //! damaged sync byte so callers can diagnose adaptation errors separately.
 use core::slice::words::find_byte;
+use crate::health::Chain;
 pub fn indicator(packet: &[u8], flag: u8) -> bool {
     packet.len() == 188 && packet[3] & 32 != 0 && packet[4] != 0 && packet[5] & flag != 0
 }
@@ -77,4 +78,89 @@ pub fn frame(data: &[u8], offset: usize, synced: bool) -> (usize, bool, Option<u
 
 pub fn framed(stream: u8, cuei: bool) -> bool {
     matches!(stream, 5 | 10..=13) || (cuei && stream == 0x86)
+}
+
+/// What a packet does to the section that its PID has begun.
+#[derive(Clone, Copy, Drop)]
+pub enum Take {
+    Nothing,
+    /// Its payload from here on goes on with the section, if there is one.
+    Join(usize),
+    /// The rest of the old section is between these, and the next one starts at the second.
+    Start(usize, usize),
+}
+
+/// `fresh` says that the PID's reader has read nothing yet, so a duplicate repeats what it never
+/// got. Gives whether the section is lost first, and then what is taken.
+pub fn section(p: &[u8], chain: Chain, fresh: bool) -> (bool, Take)
+    ensures corrupt { chain ≡ types.health-Chain.Corrupt → result ≡ (true, types.Nothing) }
+    ensures duplicate { chain ≡ types.health-Chain.Duplicate → fresh ≡ false → result ≡ (false, types.Nothing) }
+{
+    let lost = match chain {
+        Chain::Duplicate if !fresh => return (false, Take::Nothing),
+        // The packet's own payload can't be trusted either.
+        Chain::Corrupt => return (true, Take::Nothing),
+        Chain::Broken => true,
+        Chain::Duplicate | Chain::Contiguous => false,
+    };
+    let Some(p) = p.first_chunk::<188>() else { return (true, Take::Nothing) };
+    let at = match payload(p) {
+        Ok(Some(at)) => at,
+        Ok(None) => return (lost, Take::Nothing),
+        Err(()) => return (true, Take::Nothing),
+    };
+    if p[1] & 0x40 == 0 { return (lost, Take::Join(at)); }
+    match crate::psi::pointer(&p[at..]) {
+        Some(start) => (lost, Take::Start(at + 1, at + start)),
+        None => (true, Take::Nothing),
+    }
+}
+
+// A sync byte can recur at 188 bytes, at BDAV's 192, and at 204 with Reed-Solomon parity.
+const RUN: usize = 4;
+const WINDOW: usize = 204 * (RUN - 1) + 1;
+
+// Whether there are `run` sync bytes, each `size` after the last.
+fn syncs(data: &[u8], at: usize, size: usize, run: usize) -> bool {
+    let mut k = at;
+    'run: for _ in 0..run {
+        if data.get(k) != Some(&0x47) { return false; }
+        k = k.saturating_add(size);
+    }
+    true
+}
+
+// At the end, all that still fit have to be there, and at least two.
+fn sized(data: &[u8], at: usize, size: usize, whole: bool) -> bool
+    requires { 0 < size }
+{
+    let run = if whole { RUN } else { data.len().saturating_sub(at).div_ceil(size) };
+    run >= 2 && syncs(data, at, size, run)
+}
+
+fn grid(data: &[u8], at: usize, whole: bool) -> Option<usize> {
+    if data.len().saturating_sub(at) < 188 { return None; }
+    if sized(data, at, 188, whole) { Some(188) }
+    else if sized(data, at, 192, whole) { Some(192) }
+    else if sized(data, at, 204, whole) { Some(204) }
+    else { None }
+}
+
+/// Looks for a sustained grid. Gives the packets' size, if there is one, how many bytes of junk
+/// come before it, and how many positions were tried.
+pub fn probe(data: &[u8], eof: bool) -> (Option<usize>, usize, usize) {
+    let whole = (data.len().saturating_add(1)).saturating_sub(WINDOW);
+    let tried = if eof { data.len() } else { whole };
+    'positions: for at in 0..tried {
+        if data[at] != 0x47 { continue; }
+        if let Some(size) = grid(data, at, at < whole) { return (Some(size), at, at + 1); }
+    }
+    (None, whole, tried)
+}
+
+/// The version after this one, of five bits.
+pub fn next_version(version: u8) -> u8
+    ensures { result < 32 }
+{
+    version.wrapping_add(1) & 31
 }

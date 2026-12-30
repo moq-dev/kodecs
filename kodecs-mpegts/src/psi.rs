@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use crate::Pid;
 
-use super::error::{Context, Result, ensure, ensure_supported, unsupported};
+use super::error::{Context, Result, exhausted, malformed, unsupported};
 use crate::descriptor::Descriptor;
+use crate::engine::{self, Collection, Fold, SectionError, Stills};
 use crate::work::work;
 
 /// CRC-32/MPEG-2 (ISO/IEC 13818-1 Annex A), MSB first with no final XOR.
@@ -26,117 +27,65 @@ pub fn crc_ok(section: &[u8]) -> bool {
 	section.len() >= 4 && checksum(section) == 0
 }
 
+fn section_error(error: SectionError) -> crate::Error {
+	match error {
+		SectionError::Descriptor => unsupported!("PSI descriptor exceeds 255 bytes"),
+		SectionError::Loop => unsupported!("PSI descriptor loop exceeds 4095 bytes"),
+		SectionError::Length => unsupported!("PAT/PMT section exceeds 1021 bytes"),
+		SectionError::OutOfMemory => exhausted(),
+	}
+}
+
 /// Encode the exporter's single-program PAT independently of TS packet boundaries.
 pub fn encode_pat(pat: &Pat, version: crate::packet::VersionNumber) -> Result<bytes::Bytes> {
-	let mut section = vec![PAT_TABLE_ID, 0xb0, 0];
-	section.extend_from_slice(&pat.transport_stream_id.to_be_bytes());
-	section.extend_from_slice(&[0xc1 | (version.as_u8() << 1), 0, 0]);
-	for entry in &pat.programs {
-		section.extend_from_slice(&entry.program_number.to_be_bytes());
-		section.extend_from_slice(&(0xe000 | entry.pmt_pid.as_u16()).to_be_bytes());
-	}
-	finish_section(section)
+	let mut section = Vec::new();
+	let encoded = (|| {
+		engine::begin_section(&mut section, PAT_TABLE_ID, pat.transport_stream_id, version.as_u8())?;
+		for entry in &pat.programs {
+			section.extend_from_slice(&entry.program_number.to_be_bytes());
+			engine::put_pid(&mut section, entry.pmt_pid.as_u16())?;
+		}
+		engine::finish_section(&mut section)
+	})();
+	encoded.map_err(section_error)?;
+	Ok(section.into())
 }
 
 /// Encode a PMT at `version`, rejecting descriptor or table lengths that MPEG-TS cannot represent.
 pub fn encode_pmt(pmt: &Pmt, version: crate::packet::VersionNumber) -> Result<bytes::Bytes> {
-	let mut section = vec![PMT_TABLE_ID, 0xb0, 0];
-	section.extend_from_slice(&pmt.program_number.to_be_bytes());
-	section.extend_from_slice(&[0xc1 | (version.as_u8() << 1), 0, 0]);
-	section.extend_from_slice(&(0xe000 | pmt.pcr_pid.unwrap_or(Pid::NULL).as_u16()).to_be_bytes());
-	encode_descriptors(&mut section, &pmt.program_info)?;
-	for stream in &pmt.streams {
-		section.push(stream.stream_type);
-		section.extend_from_slice(&(0xe000 | stream.pid.as_u16()).to_be_bytes());
-		encode_descriptors(&mut section, &stream.descriptors)?;
-	}
-	finish_section(section)
-}
-
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "each descriptor has a two-byte prefix and a slice length no greater than isize::MAX"
-)]
-fn encode_descriptors(out: &mut Vec<u8>, descriptors: &[Descriptor]) -> Result<()> {
-	let length = descriptors
-		.iter()
-		.try_fold(0usize, |sum, d| sum.checked_add(2 + d.data.len()))
-		.ok_or_else(|| unsupported!("descriptor length overflow"))?;
-	ensure_supported!(length <= 0x0fff, "PSI descriptor loop exceeds 4095 bytes");
-	out.extend_from_slice(&(0xf000 | length as u16).to_be_bytes());
-	for descriptor in descriptors {
-		let length =
-			u8::try_from(descriptor.data.len()).map_err(|_| unsupported!("PSI descriptor exceeds 255 bytes"))?;
-		out.extend_from_slice(&[descriptor.tag, length]);
-		out.extend_from_slice(&descriptor.data);
-	}
-	Ok(())
-}
-
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "the encoder always starts with a three-byte section header"
-)]
-fn finish_section(mut section: Vec<u8>) -> Result<bytes::Bytes> {
-	let length = section.len() - 3 + 4;
-	ensure_supported!(
-		length <= SECTION_LENGTH_MAX,
-		"PAT/PMT section exceeds {SECTION_LENGTH_MAX} bytes"
-	);
-	section[1] |= (length >> 8) as u8;
-	section[2] = length as u8;
-	let crc = checksum(&section);
-	section.extend_from_slice(&crc.to_be_bytes());
+	let mut section = Vec::new();
+	let encoded = (|| {
+		engine::begin_section(&mut section, PMT_TABLE_ID, pmt.program_number, version.as_u8())?;
+		engine::put_pid(&mut section, pmt.pcr_pid.unwrap_or(Pid::NULL).as_u16())?;
+		encode_descriptors(&mut section, &pmt.program_info)?;
+		for stream in &pmt.streams {
+			section.push(stream.stream_type);
+			engine::put_pid(&mut section, stream.pid.as_u16())?;
+			encode_descriptors(&mut section, &stream.descriptors)?;
+		}
+		engine::finish_section(&mut section)
+	})();
+	encoded.map_err(section_error)?;
 	Ok(section.into())
 }
 
-/// The bytes before those section_length counts.
-const SECTION_HEADER: usize = 3;
-/// The longest section_length of a PAT or PMT section (ISO/IEC 13818-1 2.4.4.4 and 2.4.4.9).
-const SECTION_LENGTH_MAX: usize = 1021;
+fn encode_descriptors(out: &mut Vec<u8>, descriptors: &[Descriptor]) -> Result<(), SectionError> {
+	let lengths = descriptors.iter().map(|d| d.data.len().saturating_add(2));
+	engine::put_loop(out, lengths.fold(0, usize::saturating_add))?;
+	for descriptor in descriptors {
+		engine::put_descriptor(out, descriptor.tag, &descriptor.data)?;
+	}
+	Ok(())
+}
 
 /// The table_id of a PAT section.
 pub const PAT_TABLE_ID: u8 = 0x00;
 /// The table_id of a PMT section.
 pub const PMT_TABLE_ID: u8 = 0x02;
 
-/// The long-form section header a PAT or PMT carries (ISO/IEC 13818-1 2.4.4.4).
-struct Header<'a> {
-	/// transport_stream_id on a PAT, program_number on a PMT.
-	extension: u16,
-	version: u8,
-	/// Clear on a table announced ahead of use, which is not in force yet.
-	current: bool,
-	number: u8,
-	last: u8,
-	/// Everything between the header and the CRC.
-	body: &'a [u8],
-}
-
-impl<'a> Header<'a> {
-	/// A whole section as the reassembler delivers it: exactly `3 + section_length` bytes.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		clippy::indexing_slicing,
-		reason = "a long section must contain the eight-byte header and four-byte CRC before field access"
-	)]
-	fn parse(section: &'a [u8]) -> Option<Self> {
-		let (extension, version, current, number, last) = crate::engine::table_header(section)?;
-		Some(Self {
-			extension,
-			version,
-			current,
-			number,
-			last,
-			body: &section[8..section.len() - 4],
-		})
-	}
-}
-
-/// A 13-bit PID behind three reserved bits.
-fn pid(bytes: [u8; 2]) -> Pid {
-	Pid::field(bytes)
+/// What a PAT or PMT section carries between its header and its CRC.
+fn body(section: &[u8]) -> Option<&[u8]> {
+	section.get(8..section.len().checked_sub(4)?)
 }
 
 /// One program the PAT lists.
@@ -170,18 +119,13 @@ pub enum PatUpdate {
 /// The sections of one PAT version collected so far.
 #[derive(Clone)]
 struct Sections {
-	version: u8,
+	collection: Collection,
 	transport_stream_id: u16,
-	last: u8,
 	/// By section_number, each shared with every clone.
 	entries: BTreeMap<u8, Arc<[Association]>>,
 }
 
 impl Sections {
-	fn complete(&self) -> bool {
-		self.entries.len() > usize::from(self.last)
-	}
-
 	fn table(&self) -> Pat {
 		work(self.entries.values().map(|entries| entries.len()).sum());
 		Pat {
@@ -220,7 +164,7 @@ impl PatAssembler {
 			let Some(new) = self.section(section) else {
 				continue;
 			};
-			if let Some(sections) = self.sections.as_ref().filter(|sections| sections.complete()) {
+			if let Some(sections) = self.sections.as_ref().filter(|sections| sections.collection.complete()) {
 				changed |= new;
 				whole = Some(sections.clone());
 			}
@@ -234,42 +178,33 @@ impl PatAssembler {
 
 	/// Collect one section, returning whether it was new, or `None` for one the table in force
 	/// has no use for.
-	#[expect(clippy::indexing_slicing, reason = "Header::parse requires a whole section")]
 	fn section(&mut self, section: &[u8]) -> Option<bool> {
-		if section.len() > SECTION_HEADER + SECTION_LENGTH_MAX {
-			return None;
-		}
-		let header = Header::parse(section)?;
-		if section[0] != PAT_TABLE_ID || !header.current || header.number > header.last {
-			return None;
-		}
-		let (entries, []) = header.body.as_chunks::<4>() else {
-			return None;
-		};
+		let header = engine::pat_section(section)?;
+		let (entries, _) = body(section)?.as_chunks::<4>();
 		work(entries.len());
 		let entries = entries.iter().map(|entry| Association {
 			program_number: u16::from_be_bytes([entry[0], entry[1]]),
-			pmt_pid: pid([entry[2], entry[3]]),
+			pmt_pid: Pid::field([entry[2], entry[3]]),
 		});
-
-		if let Some(sections) = self.sections.as_mut().filter(|sections| {
-			(sections.version, sections.transport_stream_id, sections.last)
-				== (header.version, header.extension, header.last)
-		}) {
-			match sections.entries.get(&header.number) {
-				Some(held) if held.iter().copied().eq(entries.clone()) => return Some(false),
-				Some(_) => {}
-				None => {
+		if let Some(sections) = &mut self.sections {
+			let held = sections.entries.get(&header.number);
+			let same = held.is_some_and(|held| held.iter().copied().eq(entries.clone()));
+			let mut collection = sections.collection;
+			match collection.fold(header, same) {
+				Fold::Repeats => return Some(false),
+				Fold::Adds => {
 					// Another clone still holding these sections costs a copy of at most 256 pointers.
-					Arc::make_mut(sections).entries.insert(header.number, entries.collect());
+					let sections = Arc::make_mut(sections);
+					sections.collection = collection;
+					sections.entries.insert(header.number, entries.collect());
 					return Some(true);
 				}
+				Fold::Replaces => {}
 			}
 		}
 		self.sections = Some(Arc::new(Sections {
-			version: header.version,
-			transport_stream_id: header.extension,
-			last: header.last,
+			collection: Collection::new(header),
+			transport_stream_id: header.stream,
 			entries: BTreeMap::from([(header.number, entries.collect())]),
 		}));
 		Some(true)
@@ -296,50 +231,14 @@ impl Es {
 	/// descriptors: H.222.0 (08/2023) 2.4.2.7 allows [`HOLD`] in general, 10 s for ISO/IEC 14496,
 	/// HEVC, VVC, EVC and LCEVC, and 60 s for still pictures.
 	pub(crate) fn hold(&self) -> Duration {
-		let coded = Duration::from_secs(10);
-		// Whether a descriptor of `tag` sets the bit `mask` of the byte that `at` finds in it.
-		let flagged = |tag: u8, at: fn(&[u8]) -> usize, mask: u8| {
-			(self.descriptors.iter())
-				.filter(|descriptor| descriptor.tag == tag)
-				.any(|descriptor| {
-					descriptor
-						.data
-						.get(at(&descriptor.data))
-						.is_some_and(|byte| byte & mask != 0)
-				})
+		let (hold, stills) = engine::hold(self.stream_type);
+		let still = match stills {
+			Stills::Never => false,
+			Stills::Always => true,
+			Stills::Declared(tag) => (self.descriptors.iter())
+				.any(|descriptor| descriptor.tag == tag && engine::stills(tag, &descriptor.data)),
 		};
-		// The stream types are Table 2-34's. Each codec's descriptor says whether it has stills.
-		let (hold, still) = match self.stream_type {
-			// MPEG-1 and MPEG-2 video "may contain either moving or still picture data" even where
-			// still_picture_flag is 0 (2.6.3), so nothing declares that it has none.
-			0x01 | 0x02 | 0x22 => (HOLD, true),
-			// AVC and its extensions: AVC_still_present (2.6.64).
-			0x1b | 0x1f | 0x20 | 0x23 | 0x26 => (coded, flagged(40, |_| 3, 0x80)),
-			// HEVC and its extensions: HEVC_still_present_flag (2.6.95).
-			0x24 | 0x25 | 0x28..=0x2b | 0x31 => (coded, flagged(56, |_| 12, 0x40)),
-			// VVC: VVC_still_present_flag, past a list of 4-byte sub-profiles (2.6.129).
-			0x33 | 0x34 => {
-				let at = |data: &[u8]| {
-					usize::from(data.get(1).copied().unwrap_or_default())
-						.saturating_mul(4)
-						.saturating_add(4)
-				};
-				(coded, flagged(57, at, 0x40))
-			}
-			// EVC: EVC_still_present_flag (2.6.133).
-			0x35 => (coded, flagged(58, |_| 10, 0x02)),
-			// The other parts of ISO/IEC 14496, and LCEVC.
-			0x10..=0x13 | 0x1c | 0x1d | 0x36 => (coded, false),
-			// JPEG 2000: still_mode (2.6.80).
-			0x21 => (HOLD, flagged(50, |_| 23, 0x80)),
-			// JPEG XS: still_mode, in an extension descriptor (2.6.127).
-			0x32 => {
-				let xs = |data: &[u8]| if data.first() == Some(&0x14) { 29 } else { usize::MAX };
-				(HOLD, flagged(63, xs, 0x80))
-			}
-			_ => (HOLD, false),
-		};
-		if still { Duration::from_secs(60) } else { hold }
+		Duration::from_secs(if still { 60 } else { hold })
 	}
 }
 
@@ -370,14 +269,8 @@ impl Pmt {
 		reason = "program and stream headers are checked before reading, loops are length-checked and indices refer to inserted streams"
 	)]
 	pub fn parse(section: &[u8]) -> Option<Self> {
-		if section.len() > SECTION_HEADER + SECTION_LENGTH_MAX {
-			return None;
-		}
-		let header = Header::parse(section)?;
-		if section[0] != PMT_TABLE_ID || !header.current || header.number != 0 || header.last != 0 {
-			return None;
-		}
-		let body = header.body;
+		let program_number = engine::pmt_program(section)?;
+		let body = body(section)?;
 		let (clock, end) = crate::engine::info(body, false)?;
 		let pcr_pid = Some(Pid(clock)).filter(|&pid| pid != Pid::NULL);
 		let program_info = descriptors(&body[4..end])?;
@@ -403,7 +296,7 @@ impl Pmt {
 			rest = &rest[end..];
 		}
 		Some(Self {
-			program_number: header.extension,
+			program_number,
 			pcr_pid,
 			program_info,
 			streams,
@@ -502,68 +395,24 @@ impl PesStart<'_> {
 	/// [`crate::write::rebase`] cannot adjust alongside PTS and DTS, such as
 	/// ESCR, a `pack_header_field`, or a TREF (ISO 13818-1 2.4.3.7). Refuses an unbounded PES
 	/// that is not video, and a flagged optional field that runs past `PES_header_data_length`.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		clippy::indexing_slicing,
-		reason = "the parsed header contains six fixed bytes and all optional field sizes are at most one byte wide"
-	)]
 	pub fn whole(&self, stream_type: u8) -> Result<Option<&'static str>> {
-		let stream_id = self.stream_id;
-		let video = matches!(stream_id, 0xe0..=0xef) || (stream_id == 0xfd && is_video_stream_type(stream_type));
-		ensure!(
-			self.header.get(4..6).context("truncated PES header")? != [0, 0] || video,
-			"PES_packet_length 0 on stream_id {stream_id:#04x}, which only a video stream may leave unbounded"
-		);
-		let Some(fields) = self.header.get(9..) else {
-			return Ok(None);
-		};
-		let flags = self.header[7];
-		// Each flagged field in order (Table 2-21): PTS, DTS, ESCR, ES_rate, DSM trick mode,
-		// additional_copy_info, previous_PES_CRC; stuffing fills the rest.
-		let mut at = [
-			(0x80, 5),
-			(0x40, 5),
-			(0x20, 6),
-			(0x10, 3),
-			(0x08, 1),
-			(0x04, 1),
-			(0x02, 2),
-		]
-		.iter()
-		.filter(|&&(flag, _)| flags & flag != 0)
-		.map(|&(_, len)| len)
-		.sum::<usize>();
-		let mut clock = (flags & 0x20 != 0).then_some("ESCR");
-		if flags & 0x01 != 0 {
-			let read = |at: usize| fields.get(at).copied().context("PES extension runs past its header");
-			let extension = read(at)?;
-			at += 1;
-			// PES_private_data, then pack_header_field behind its own length byte.
-			if extension & 0x80 != 0 {
-				at += 16;
+		use crate::engine::{ClockField, WholeError};
+		let clock = engine::whole(self.header, stream_type).map_err(|error| match error {
+			WholeError::Truncated => malformed!("truncated PES header"),
+			WholeError::Unbounded => malformed!(
+				"PES_packet_length 0 on stream_id {:#04x}, which only a video stream may leave unbounded",
+				self.stream_id
+			),
+			WholeError::Extension => malformed!("PES extension runs past its header"),
+			WholeError::Fields(at, given) => {
+				malformed!("PES optional fields need {at} bytes where PES_header_data_length gives {given}")
 			}
-			if extension & 0x40 != 0 {
-				clock = clock.or(Some("pack_header_field"));
-				at += 1 + usize::from(read(at)?);
-			}
-			// program_packet_sequence_counter and P-STD_buffer.
-			at += 2 * usize::from(extension & 0x20 != 0) + 2 * usize::from(extension & 0x10 != 0);
-			if extension & 0x01 != 0 {
-				let len = usize::from(read(at)? & 0x7f);
-				// A set stream_id_extension_flag with a clear tref_extension_flag says a TREF
-				// follows.
-				if len > 0 && read(at + 1)? & 0x81 == 0x80 {
-					clock = clock.or(Some("TREF"));
-				}
-				at += 1 + len;
-			}
-		}
-		ensure!(
-			at <= fields.len(),
-			"PES optional fields need {at} bytes where PES_header_data_length gives {}",
-			fields.len()
-		);
-		Ok(clock)
+		})?;
+		Ok(clock.map(|field| match field {
+			ClockField::Escr => "ESCR",
+			ClockField::Pack => "pack_header_field",
+			ClockField::Tref => "TREF",
+		}))
 	}
 }
 

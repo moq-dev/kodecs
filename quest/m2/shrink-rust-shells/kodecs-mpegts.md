@@ -1,46 +1,36 @@
-# [M] Shrink kodecs-mpegts Rust shell into proven Rattle cores with Allows.antt and klaw model
+# [M] Move kodecs-mpegts's scheduler queues and slot admission into its Rattle core
 
 ## Goal
 
-Move the bulk of `kodecs-mpegts`'s ~8.1k LoC of unproven handwritten Rust
-(`clock.rs`, `demux.rs`, `demux/programs.rs`, `descriptor.rs`, `packet.rs`,
-`pes.rs`, `psi.rs`, `schedule.rs` pure state logic) into proven native-Rattle
-`.rt` modules certified by `kodecs-mpegts/specs/Allows.antt`, shrinking the
-Rust shell to thin `bytes::Bytes`, `std::time::Instant`, and `kodecs-h264`/
-`kodecs-h265` call glue, and add a `klaw` exhaustive state-machine model
-covering demux continuity, PCR clock recovery, and T-STD scheduling.
+Own `kodecs-mpegts/src/schedule.rs`'s queue state and slot layout (~2,200 lines
+of production Rust) in a proven Rattle core, so the Rust `Schedule` only keeps
+the `bytes::Bytes` payloads, the caller's completions, errors, and
+`std::time::Duration` adapters.
 
-Non-goals: changing `kodecs-mpegts`'s public API or MPEG-TS wire behavior;
-duplicating `kodecs-h264` or `kodecs-h265` NAL parsing inside `kodecs-mpegts`
-(keep delegating to those crates).
+The arithmetic behind it (slot lattice, transport buffers, Bsys, release slots,
+unpadded packet order, and PCR insertion) already runs in `schedule.rt`, as do
+the crate's clock, health, PSI, PES, descriptor, and packet kernels, all under
+`specs/Allows.antt`.
+
+Non-goals: changing the public API or wire behavior, or moving `Bytes` storage
+and the `kodecs-h264`/`kodecs-h265` calls out of the shell.
 
 ## Plan
 
-1. **Audit and port pure stateful logic to `.rt`**:
-   - Move pure packet/section/PES state transitions, descriptor parsing,
-     program-table (`PAT`/`PMT`) state management, PCR/mux-rate clock math,
-     TR 101 290 error accounting, and T-STD buffer/slot scheduling arithmetic
-     from `kodecs-mpegts/src/{clock,demux,demux/programs,descriptor,packet,pes,psi,schedule}.rs`
-     into `#![total]` / `#![never_panics]` `.rt` modules with `.antt` bounds
-     and invariant proofs.
-   - Keep `bytes::Bytes` zero-copy payload storage, `std::time::Instant`
-     adapters, `tracing`, and calls into `kodecs-h264`/`kodecs-h265` in the
-     thin `#[forbid(unsafe_code)]` Rust shell.
-   - Add `kodecs-mpegts/specs/Allows.antt` (`no_more` on fixed-size packet/
-     clock/header kernels, `fallible_allocations` on dynamic section/schedule
-     builders), removing `kodecs-mpegts` from `just lint`'s `Allows.antt`
-     allowlist once [mechanical-lints-and-semver-gate](/quest/m1/mechanical-lints-and-semver-gate.md)
-     lands.
-2. **Add `klaw` exhaustive state-machine model**:
-   - Add `klaw = "0.8"` dev-dependency to `kodecs-mpegts/Cargo.toml` and write
-     bounded `klaw` models verifying continuity-counter chains, PAT/PMT version
-     transitions, PCR wrap/discontinuity recovery, and T-STD buffer/slot
-     invariants without panics or unbounded buffering.
-3. **Verification**:
-   - Run `just rattle-prove` on Linux, commit refreshed `kodecs-mpegts/mir/`
-     records, verify `nix develop --command just ci`, `just rattle-package`,
-     all property tests and fuzz replays, and compare `just bench main -- -p kodecs-mpegts`
-     and before/after production Rust LoC in PR `## Validation`.
+1. Keep each unit's metadata (sequence, PID, deadlines, packets sent, frames,
+   placement, and copy kind) in a core-owned queue, and name its payload by
+   sequence number, so no `Bytes` crosses the boundary.
+2. Move what works on that metadata alone: lanes, `Holding`, `Passing`,
+   `occupancy`, `hurry`, `longest`, `supersede`, `repeat`, `repeat_si`, and
+   `covered`.
+3. Move the `padded` and `unpadded` admission loops last. They need a
+   termination measure over positions and queued packets, and the core has to
+   learn each next packet's PID and payload sizes as units are pushed.
+4. Allocate fallibly, and keep the `klaw` models in `src/model/`, the property
+   models, and the fuzz replays passing unchanged.
+5. Record before/after production Rust lines and
+   `just bench main -- -p kodecs-mpegts` in the PR. Its `export` and `burst`
+   benchmarks cover these loops.
 
 ## Hosts
 

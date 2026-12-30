@@ -63,7 +63,7 @@ impl VersionNumber {
 	}
 	/// Advance to the next table revision, wrapping after 31.
 	pub fn increment(&mut self) {
-		self.0 = (self.0.wrapping_add(1)) & 31;
+		self.0 = crate::engine::next_version(self.0);
 	}
 }
 
@@ -373,64 +373,41 @@ impl SectionReassembler {
 		source: Option<(u64, Option<&ProgramClock>)>,
 		out: &mut Vec<(Option<Span>, Vec<u8>)>,
 	) {
-		match continuation {
-			Continuation::Duplicate if self.started => return,
-			// The first packet since a reader began following the PID repeats one it never got.
-			Continuation::Duplicate => {}
-			// A packet flagged corrupt takes its own payload down with the partial: this is
-			// the one case where the packet itself must not be processed.
-			Continuation::Corrupt => {
-				self.acc.clear();
-				return;
-			}
-			Continuation::Broken => self.acc.clear(),
-			Continuation::Contiguous => {}
+		use crate::engine::Take;
+		let (lost, take) = crate::engine::section(pkt, continuation.chain(), !self.started);
+		// The first packet since a reader began following the PID may repeat one it never got.
+		self.started |= continuation != Continuation::Corrupt;
+		if lost {
+			self.acc.clear();
 		}
-		self.started = true;
-
-		let pusi = pkt[1] & 0x40 != 0;
-		let payload = match payload(pkt) {
-			Payload::None => return,
-			Payload::Bytes(payload) => payload,
-			// A section can't be found in it, so like a counter gap it costs the partial.
-			Payload::Malformed => {
-				self.acc.clear();
-				return;
-			}
-		};
-
 		let end = source.map_or(crate::packet::PACKET_SIZE as u64, |(at, _)| {
 			at.saturating_add(crate::packet::PACKET_SIZE as u64)
 		});
 		let clock = source.and_then(|(_, clock)| clock);
-		if pusi {
-			// pointer_field: payload[1..1+ptr] is the tail of the section already in
-			// progress; a fresh section starts at 1+ptr.
-			let Some(start) = crate::engine::pointer(payload) else {
+		match take {
+			Take::Nothing => {}
+			Take::Start(tail, start) => {
+				if !self.acc.is_empty() {
+					// Complete the section in progress with its tail. With nothing in
+					// progress (stream just joined, or a reset dropped the partial) these
+					// bytes are an orphaned fragment, so skip straight to the pointer_field.
+					self.acc.extend_from_slice(&pkt[tail..start]);
+					self.drain(out, clock, end - (pkt.len() - start) as u64);
+				}
+				// The pointer_field is a hard section boundary: drop any leftover partial
+				// and start the section it points to.
 				self.acc.clear();
-				return;
-			};
-			if !self.acc.is_empty() {
-				// Complete the section in progress with its tail. With nothing in
-				// progress (stream just joined, or a reset dropped the partial) these
-				// bytes are an orphaned fragment, so skip straight to the pointer_field.
-				self.acc.extend_from_slice(&payload[1..start]);
-				self.drain(out, clock, end - (payload.len() - start) as u64);
+				self.acc.extend_from_slice(&pkt[start..]);
+				self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
+				self.drain(out, clock, end);
 			}
-			// The pointer_field is a hard section boundary: drop any leftover partial
-			// and start the section it points to.
-			self.acc.clear();
-			self.acc.extend_from_slice(&payload[start..]);
-			self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
-			self.drain(out, clock, end);
-		} else if !self.acc.is_empty() {
-			// Continuation of the section in progress. A non-PUSI packet with nothing
-			// in progress is unaligned (no pointer_field to resync on), so it is
-			// ignored until the next PUSI. This keeps us desynced after a gap,
-			// discontinuity, or corrupt pointer dropped the partial, rather than
-			// resuming on stray bytes that merely look like a section.
-			self.acc.extend_from_slice(payload);
-			self.drain(out, clock, end);
+			// A packet that starts no section and follows on none is unaligned, so it is ignored until
+			// the next start, rather than resuming on stray bytes that merely look like a section.
+			Take::Join(_) if self.acc.is_empty() => {}
+			Take::Join(at) => {
+				self.acc.extend_from_slice(&pkt[at..]);
+				self.drain(out, clock, end);
+			}
 		}
 	}
 
@@ -459,59 +436,19 @@ impl SectionReassembler {
 pub fn random_access_indicator(pkt: &[u8; crate::packet::PACKET_SIZE]) -> bool {
 	crate::engine::indicator(pkt, 0x40)
 }
-/// The packet sizes a sync byte can recur at: 188, BDAV's 192, and 204 with Reed-Solomon parity.
-const PACKET_SIZES: [usize; 3] = [crate::packet::PACKET_SIZE, 192, 204];
-
-/// The sync bytes in a row, at one stride, that settle the packet size: payload rarely fakes that.
-const SYNC_RUN: usize = 4;
-
-/// The bytes from a candidate first sync byte to the last one a run of the widest stride needs.
-const SYNC_WINDOW: usize = 204 * (SYNC_RUN - 1) + 1;
-
 impl Framer {
 	/// Probe for a sustained sync grid, discarding leading junk. Call until true before
 	/// framing a byte-exact stream. At EOF two syncs suffice. Reject M2TS and RS parity.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "only offsets with a complete probe window or a counted tail are tested"
-	)]
 	pub fn probe(scratch: &mut Vec<u8>, eof: bool) -> Result<bool> {
-		let syncs = |k: usize, size: usize, run: usize| (0..run).all(|i| scratch.get(k + i * size) == Some(&0x47));
-		let checkable = (scratch.len() + 1).saturating_sub(SYNC_WINDOW);
-		work(checkable + if eof { scratch.len() } else { 0 });
-
-		let mut found = (0..checkable).find_map(|k| {
-			PACKET_SIZES
-				.iter()
-				.find(|&&size| syncs(k, size, SYNC_RUN))
-				.map(|&size| (k, size))
-		});
-		if found.is_none() && eof {
-			// Every sync byte at the stride that still fits in what is left.
-			let fits = |k: usize, size: usize| (scratch.len() - k).div_ceil(size);
-			found = (checkable..scratch.len())
-				.filter(|&k| scratch.len() - k >= crate::packet::PACKET_SIZE)
-				.find_map(|k| {
-					PACKET_SIZES
-						.iter()
-						.find(|&&size| fits(k, size) >= 2 && syncs(k, size, fits(k, size)))
-						.map(|&size| (k, size))
-				});
+		let (size, junk, tried) = crate::engine::probe(scratch, eof);
+		work(tried);
+		if let Some(size) = size
+			&& size != PACKET_SIZE
+		{
+			return Err(Error::PacketSize(size));
 		}
-
-		match found {
-			Some((k, crate::packet::PACKET_SIZE)) => {
-				scratch.drain(..k);
-				return Ok(true);
-			}
-			Some((_, size)) => return Err(Error::PacketSize(size)),
-			// No grid starts at any offset tried: leading junk.
-			None => {
-				scratch.drain(..checkable);
-			}
-		}
-
-		Ok(false)
+		scratch.drain(..junk);
+		Ok(size.is_some())
 	}
 }
 

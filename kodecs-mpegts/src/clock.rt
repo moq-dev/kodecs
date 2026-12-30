@@ -1,4 +1,7 @@
-//! The two modular clocks in ISO/IEC 13818-1, in their native tick units.
+//! The two modular clocks in ISO/IEC 13818-1, in their native tick units,
+//! and the state that unwraps them. The shell keeps arrival times and PIDs' maps.
+use crate::mux_rate::{Meter, Pace};
+
 pub const PCR_WRAP: u64 = 2576980377600;
 const PTS_WRAP: u64 = 8589934592;
 const SECOND: u64 = 27000000;
@@ -64,4 +67,232 @@ pub fn advance_clock(elapsed: u64, floor: u64, ticks: u64, total: u64, packets: 
     }
     let now = elapsed.saturating_add(spanned).max(floor);
     if broken { (now, 0, 0) } else { (now, ticks, total) }
+}
+
+// A byte position and the unwrapped PCR there.
+#[derive(Clone, Copy, Drop)]
+pub struct Sample { pub at: u64, pub ticks: u64 }
+
+fn line(at: u64, a: Sample, b: Sample) -> Option<u64> { along(at, a.at, a.ticks, b.at, b.ticks) }
+
+/// What one PCR says of the clock since the last.
+#[derive(Clone, Copy, Drop)]
+pub enum Step { Start, Frozen, Forward(u64), Back }
+
+// The last two PCRs on one timeline, unwrapped from its first.
+#[derive(Clone, Copy, Drop)]
+struct Timebase { generation: u64, before: Option<Sample>, last: Option<Sample> }
+
+fn timebase(generation: u64) -> Timebase { Timebase { generation, before: None, last: None } }
+
+/// The clock that one PID's PCRs count.
+#[derive(Clone, Copy, Drop)]
+pub struct Program {
+    raw: Option<u64>,
+    // The step to the next PCR measures nothing.
+    broken: bool,
+    elapsed: u64,
+    floor: u64,
+    // The packet count when the value last changed. A repeated value leaves the interval open.
+    since: u64,
+    // Over every valid interval since the last break.
+    ticks: u64,
+    packets: u64,
+    timebase: Timebase,
+    ended: Option<Timebase>,
+    meter: Meter,
+}
+
+impl Program {
+    pub fn new(pid: u16, elapsed: u64, pace: Pace) -> Self {
+        Self {
+            raw: None, broken: false, elapsed, floor: 0, since: 0, ticks: 0, packets: 0,
+            timebase: timebase((pid as u64) << 48), ended: None, meter: Meter::judged(pace),
+        }
+    }
+
+    pub fn moved(&self, pid: u16) -> Self {
+        let mut to = *self;
+        to.timebase = timebase((pid as u64) << 48);
+        to.ended = None;
+        to.discontinuity();
+        to
+    }
+
+    /// Goes on from the clock that a program read until packet `count`, and never runs back.
+    pub fn catch_up(&mut self, from: &Self, count: u64) {
+        let elapsed = from.at(count);
+        // It stood still meanwhile. Its own pace would charge every packet since again.
+        if elapsed.saturating_sub(self.elapsed) > SECOND {
+            self.elapsed = from.elapsed;
+            self.since = from.since;
+            self.ticks = from.ticks;
+            self.packets = from.packets;
+        }
+        self.floor = self.floor.max(elapsed);
+    }
+
+    pub fn step(&mut self, raw: u64, at: u64, count: u64) -> Step {
+        let last = self.raw;
+        let broken = self.broken;
+        self.raw = Some(raw);
+        self.broken = false;
+        let by = match last { Some(previous) => forward(previous, raw, true), None => 0 };
+        let kind = if last.is_none() || broken { Step::Start }
+            else if by == 0 { Step::Frozen }
+            else if by <= PCR_WRAP / 2 { Step::Forward(by) }
+            else { Step::Back };
+        // Nothing measures time or a rate on a clock that stands still.
+        if !matches!(kind, Step::Frozen) {
+            let packets = if last.is_some() { count.saturating_sub(self.since) } else { 0 };
+            let step = match kind { Step::Forward(by) => Some(by), _ => None };
+            let (elapsed, ticks, total) = advance_clock(
+                self.elapsed, self.floor, self.ticks, self.packets, packets, step, broken);
+            self.elapsed = elapsed;
+            self.ticks = ticks;
+            self.packets = total;
+            self.since = count;
+            self.meter.pcr(raw, count);
+        }
+        if self.timebase.last.is_some() && splice(by, false) { self.end(); }
+        let ticks = match self.timebase.last {
+            Some(sample) => sample.ticks.saturating_add(by),
+            None => raw % PCR_WRAP,
+        };
+        self.timebase.before = self.timebase.last;
+        self.timebase.last = Some(Sample { at, ticks });
+        kind
+    }
+
+    pub fn discontinuity(&mut self) {
+        self.broken = true;
+        self.meter.discontinuity();
+        self.end();
+    }
+
+    pub fn end(&mut self) {
+        // One without a PCR placed nothing, so the one before it is still the last.
+        if self.timebase.last.is_some() { self.ended = Some(self.timebase); }
+        self.timebase = timebase(self.timebase.generation.wrapping_add(1));
+    }
+
+    pub fn elapsed(&self) -> u64 { self.elapsed.max(self.floor) }
+
+    pub fn at(&self, count: u64) -> u64
+        ensures { self.now.floor ≤ result }
+    {
+        let open = if self.raw.is_some() {
+            paced(self.ticks, self.packets, count.saturating_sub(self.since))
+        } else { 0 };
+        self.elapsed.saturating_add(open.saturating_sub(SECOND)).max(self.floor)
+    }
+
+    pub fn pace(&self) -> Pace { self.meter.pace() }
+
+    pub fn generation(&self) -> u64 { self.timebase.generation }
+
+    pub fn span(&self, at: u64) -> Option<Place> {
+        Some(Place { at, before: self.timebase.last?, generation: self.timebase.generation, ticks: None })
+    }
+}
+
+/// Where a PES or section starts, and the clock there once known.
+#[derive(Clone, Copy, Drop)]
+pub struct Place { at: u64, before: Sample, generation: u64, ticks: Option<u64> }
+
+impl Place {
+    pub fn generation(&self) -> u64 { self.generation }
+
+    pub fn ticks(&self) -> Option<u64> { self.ticks }
+
+    pub fn place(&mut self, clock: &Program) {
+        if self.ticks.is_some() { return; }
+        if self.generation == clock.timebase.generation { self.ticks = self.between(&clock.timebase); }
+        else { self.settle(clock); }
+    }
+
+    /// No PCR follows, so extrapolate from the last two.
+    pub fn settle(&mut self, clock: &Program) {
+        if self.ticks.is_some() { return; }
+        let timebase = if self.generation == clock.timebase.generation { clock.timebase }
+            else {
+                let Some(ended) = clock.ended else { return };
+                if ended.generation != self.generation { return; }
+                ended
+            };
+        self.ticks = match self.between(&timebase) {
+            Some(ticks) => Some(ticks),
+            None => match (timebase.before, timebase.last) {
+                (Some(a), Some(b)) => line(self.at, a, b),
+                _ => None,
+            },
+        };
+    }
+
+    fn between(&self, timebase: &Timebase) -> Option<u64> {
+        let after = timebase.last?;
+        if after.at <= self.before.at { return None; }
+        line(self.at, self.before, after)
+    }
+}
+
+/// How long a stream has gone without a unit, on its program's clock.
+#[derive(Clone, Copy, Drop)]
+pub struct Quiet { units: u64, last: Option<u64>, retired: bool }
+
+impl Quiet {
+    pub fn new(now: Option<u64>) -> Self { Self { units: 0, last: now, retired: false } }
+
+    pub fn register(&mut self, now: Option<u64>) {
+        if self.retired { self.last = now; }
+        self.retired = false;
+    }
+
+    pub fn retire(&mut self) { self.retired = true; }
+
+    pub fn delivered(&mut self, units: u64, now: Option<u64>) {
+        self.units = self.units.saturating_add(units);
+        self.last = now;
+    }
+
+    pub fn units(&self) -> u64 { self.units }
+
+    /// In nanoseconds. A stream that is gone isn't quiet.
+    pub fn nanos(&self, now: Option<u64>) -> Option<u64> {
+        if self.retired { return None; }
+        let ticks = now?.saturating_sub(self.last?);
+        Some((ticks as u128 * 1000 / 27).min(u64::MAX as u128) as u64)
+    }
+}
+
+/// The wraps of a 33-bit PTS.
+#[derive(Clone, Copy, Drop)]
+pub struct Unwrap { last: Option<u64>, offset: i64 }
+
+impl Unwrap {
+    pub fn new() -> Self { Self { last: None, offset: 0 } }
+
+    pub fn unwrap(&mut self, raw: u64) -> i64 {
+        let raw = raw % PTS_WRAP;
+        self.offset = era(self.last, self.offset, raw);
+        self.last = Some(raw);
+        self.offset.saturating_add(raw as i64)
+    }
+
+    /// `None` before the broadcast clock's zero, which changes nothing.
+    pub fn pts(&mut self, raw: u64) -> Option<u64> {
+        let raw = raw % PTS_WRAP;
+        let ticks = era(self.last, self.offset, raw).checked_add(raw as i64)?;
+        if ticks < 0 { return None; }
+        self.unwrap(raw);
+        Some(ticks as u64)
+    }
+
+    /// A PCR in the wrap nearest the last PTS.
+    pub fn pcr(&self, raw: u64) -> i128 {
+        let period = PCR_WRAP as i128;
+        let reference = (self.offset as i128 + self.last.unwrap_or(raw / 300) as i128) * 300;
+        let raw = raw as i128;
+        raw + (reference - raw + period / 2).div_euclid(period) * period
+    }
 }

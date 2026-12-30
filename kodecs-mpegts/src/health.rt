@@ -1,5 +1,9 @@
-//! ETSI TR 101 290. A shared interval survives removal of other clock
+//! ETSI TR 101 290. The shell keeps the maps by PID, and says when input arrived in
+//! nanoseconds since any instant of its own. A shared interval survives removal of other clock
 //! PIDs. Only the next advancing PCR (or declared break) opens a new one.
+use crate::clock::Step;
+use crate::packet;
+
 const PCR_LIMIT: u64 = 2_700_000;
 
 pub fn lapsed(now: u64, last: u64, shared: bool, missing: bool) -> bool
@@ -83,7 +87,307 @@ pub fn continuity(cc: Option<u8>, last: &[u8], p: &[u8]) -> Chain {
         2 => cc,
         _ => cc.map(|n| n.wrapping_add(1) % 16),
     };
-    if crate::packet::indicator(p, 128) || expected.is_some_and(|n| n != p[3] % 16) {
+    if packet::indicator(p, 128) || expected.is_some_and(|n| n != p[3] % 16) {
         Chain::Broken
     } else { Chain::Contiguous }
+}
+
+/// One PID's packets, as whoever joins bytes out of them has to know.
+#[derive(Clone, Copy, Drop)]
+pub struct Continuity {
+    // Advances only on packets with a payload.
+    cc: Option<u8>,
+    // The last of those, if any, and how often it was repeated.
+    held: bool,
+    last: [u8; 188],
+    repeats: u8,
+}
+
+impl Continuity {
+    pub fn new() -> Self { Self { cc: None, held: false, last: [0; 188], repeats: 0 } }
+
+    /// What a packet would be if it came next.
+    pub fn judge(&self, p: &[u8]) -> Chain {
+        continuity(self.cc, if self.held { &self.last[..] } else { &[] }, p)
+    }
+
+    /// Takes a packet into the chain. Gives also whether it is a continuity error.
+    pub fn observe(&mut self, p: &[u8]) -> (Chain, bool) {
+        let Some(p) = p.first_chunk::<188>() else { return (Chain::Corrupt, false) };
+        let chain = self.judge(p);
+        let control = p[3] / 16 % 4;
+        let cc = p[3] % 16;
+        let declared = packet::indicator(p, 128);
+        let mut error = false;
+        match chain {
+            // Without a counter, the next clean packet doesn't look like a gap too.
+            Chain::Corrupt => {
+                self.cc = None;
+                self.held = false;
+            }
+            // ISO/IEC 13818-1 2.4.3.3 permits one duplicate.
+            Chain::Duplicate => {
+                self.repeats = self.repeats.saturating_add(1);
+                error = self.repeats > 1;
+            }
+            Chain::Broken | Chain::Contiguous => {
+                let broken = matches!(chain, Chain::Broken);
+                error = broken && !declared;
+                if control % 2 != 0 {
+                    self.cc = Some(cc);
+                    self.last = *p;
+                    self.held = true;
+                    self.repeats = 0;
+                } else if broken {
+                    // The next payload must not count the same gap again.
+                    self.cc = if declared { None } else { Some(cc) };
+                    self.held = false;
+                } else if control == 2 {
+                    self.cc = Some(cc);
+                }
+            }
+        }
+        (chain, error)
+    }
+}
+
+/// What a packet on a table's PID says of the table.
+#[derive(Clone, Copy, Drop)]
+pub enum Table { Other, Occurs, Wrong }
+
+// Nothing but a PAT belongs on PID 0, while other tables may share a PMT's PID.
+pub fn table(p: &[u8], pat: bool) -> Table {
+    let Some(p) = p.first_chunk::<188>() else { return Table::Other };
+    if p[3] & 0xc0 != 0 { return Table::Wrong; }
+    if p[1] & 0x40 == 0 { return Table::Other; }
+    let Ok(Some(at)) = packet::payload(p) else { return Table::Other };
+    let Some(&pointer) = p.get(at) else { return Table::Other };
+    match p.get(at + 1 + pointer as usize).copied() {
+        None | Some(0xff) => Table::Other,
+        Some(0) if pat => Table::Occurs,
+        Some(_) if pat => Table::Wrong,
+        Some(2) => Table::Occurs,
+        Some(_) => Table::Other,
+    }
+}
+
+/// Where a packet is in the input: how many there were, and when its chunk came.
+#[derive(Clone, Copy, Drop)]
+pub struct At { pub count: u64, pub arrival: i64 }
+
+/// The multiplex's health clock: one program's PCR, carried on by the packets after it.
+///
+/// At a rate that the PCR measured, each packet adds its time. Without one the clock goes by
+/// arrivals, and only when a chunk was read whole. It never runs back.
+#[derive(Clone, Copy, Drop)]
+pub struct Health {
+    // The PID that it follows, and the one whose PCR is the anchor.
+    pid: Option<u16>,
+    anchored: Option<u16>,
+    beats: u64,
+    floor: u64,
+    anchor: Option<(u64, At)>,
+    read: Option<At>,
+    settled: Option<i64>,
+    rate: Option<u64>,
+}
+
+fn later(a: Option<i64>, b: i64) -> Option<i64> {
+    match a { Some(a) => Some(a.max(b)), None => Some(b) }
+}
+
+impl Health {
+    pub fn new() -> Self {
+        Self { pid: None, anchored: None, beats: 0, floor: 0, anchor: None, read: None, settled: None, rate: None }
+    }
+
+    /// The input reached a packet. If a later chunk starts, the one before was read whole.
+    pub fn advance(&mut self, count: u64, arrival: i64) {
+        let at = At { count, arrival };
+        if let Some(read) = self.read {
+            if arrival > read.arrival { self.settled = later(self.settled, read.arrival); }
+        }
+        if self.anchor.is_none() { self.anchor = Some((0, at)); }
+        self.read = Some(at);
+    }
+
+    /// All packets that the last chunk completed were read.
+    pub fn settle(&mut self) {
+        if let Some(read) = self.read { self.settled = later(self.settled, read.arrival); }
+    }
+
+    fn read_at(&self, arrival: Option<i64>) -> u64
+        ensures { self.now.floor ≤ result }
+    {
+        let Some((ticks, from)) = self.anchor else { return self.floor };
+        let Some(read) = self.read else { return self.floor };
+        let nanos = match arrival {
+            Some(arrival) => (arrival as i128 - from.arrival as i128).max(0) as u128,
+            None => 0,
+        };
+        reading(self.floor, ticks, read.count.saturating_sub(from.count), self.rate, nanos)
+    }
+
+    /// Through when the input is graded.
+    pub fn graded(&self) -> u64 { self.read_at(self.settled) }
+
+    /// When the latest packet occurred, as if its chunk had been read whole.
+    pub fn now(&self) -> u64 {
+        self.read_at(match self.read { Some(read) => later(self.settled, read.arrival), None => self.settled })
+    }
+
+    pub fn reference(&self) -> Option<u16> { self.pid }
+
+    // The PCR at the packet just read. A counted outage restarts at the reading,
+    // but ordinary jitter must not add up to extra PCR time.
+    fn beat(&mut self, pid: u16, step: Option<u64>, outage: bool, rate: Option<u64>) -> u64 {
+        self.beats = self.beats.saturating_add(1);
+        let extends = self.anchored == Some(pid);
+        self.anchored = Some(pid);
+        let previous = match self.anchor { Some((ticks, _)) => ticks, None => 0 };
+        let (floor, reading) = anchor(self.graded(), previous, if extends { step } else { None }, outage);
+        self.floor = floor;
+        self.anchor = match self.read { Some(read) => Some((reading, read)), None => None };
+        self.rate = rate;
+        reading
+    }
+}
+
+/// How the PCR on one PID advances.
+#[derive(Clone, Copy, Drop)]
+pub struct Progress {
+    // The health clock at the last PCR that advanced, or when a table named the PID.
+    last: u64,
+    // Another clock was there during this interval, even if it left since.
+    shared: bool,
+    // An outage counts once, until the value advances or a flagged PCR resets it.
+    missing: bool,
+    started: bool,
+    // How far it ran since the followed clock had this many PCRs.
+    beats: u64,
+    ran: u64,
+}
+
+impl Progress {
+    pub fn new(clock: &Health, shared: bool) -> Self {
+        Self { last: clock.now(), shared, missing: false, started: false, beats: clock.beats, ran: 0 }
+    }
+
+    pub fn lapsed(&self, clock: &Health) -> bool {
+        lapsed(clock.graded(), self.last, self.shared, self.missing)
+    }
+
+    /// Whether the health clock has to look for another one to follow.
+    pub fn idle(&self, clock: &Health) -> bool { !self.started || self.missing || self.lapsed(clock) }
+
+    /// A second clock comes. Gives whether this one's time ran out before its limit widens.
+    pub fn share(&mut self, clock: &Health) -> bool {
+        let late = self.lapsed(clock);
+        if late { self.missing = true; }
+        self.shared = true;
+        late
+    }
+
+    /// Grades a PCR as repeated too late, and as discontinuous. `idle` says that nothing runs
+    /// that the health clock follows.
+    pub fn grade(&mut self, clock: &mut Health, pid: u16, step: Step, multiple: bool, idle: bool,
+                 rate: Option<u64>) -> (bool, bool) {
+        let step = if self.started { step } else { Step::Start };
+        self.started = true;
+        let frozen = matches!(step, Step::Frozen);
+        let ahead = match step { Step::Forward(by) => Some(by), _ => None };
+        let (shared, outage, repeated, jumped, forward) = grade_pcr(
+            clock.graded(), self.last, self.shared, self.missing, multiple, frozen,
+            matches!(step, Step::Back), ahead);
+        let (ran, idle) = run_clock(self.ran, self.beats == clock.beats, forward, idle);
+        self.beats = clock.beats;
+        self.ran = ran;
+        self.shared = shared;
+        self.missing = outage && frozen;
+        if frozen { return (repeated, jumped); }
+        if idle { clock.pid = Some(pid); }
+        self.last = if clock.pid == Some(pid) { clock.beat(pid, forward, outage, rate) } else { clock.now() };
+        (repeated, jumped)
+    }
+}
+
+/// When a table or a PTS last occurred.
+#[derive(Clone, Copy, Drop)]
+pub struct Timer { last: u64 }
+
+impl Timer {
+    pub fn new(clock: &Health) -> Self { Self { last: clock.now() } }
+
+    /// How often `limit` ran out since. An outage counts once for each limit that it lasts.
+    pub fn late(&self, clock: &Health, limit: u64) -> u64 { late_intervals(self.last, clock.graded(), limit) }
+
+    /// It occurred at the packet just read.
+    pub fn restart(&mut self, clock: &Health, limit: u64) -> u64 {
+        let late = self.late(clock, limit);
+        self.last = clock.now();
+        late
+    }
+}
+
+/// The sync bytes on a grid of its own. The framer scans again at the first bad one, but
+/// ISO/IEC 13818-1 G.1 goes on along the old grid until it lost sync.
+#[derive(Clone, Copy, Drop)]
+pub struct Grid {
+    // The next position in the shell's buffer. `None` until the framer locks.
+    next: Option<usize>,
+    acquired: bool,
+    run: u8,
+}
+
+/// How often a sync byte was bad, and how often sync was lost.
+#[derive(Clone, Copy, Drop)]
+pub struct Slips { pub bytes: u64, pub losses: u64 }
+
+impl Grid {
+    pub fn new() -> Self { Self { next: None, acquired: false, run: 0 } }
+
+    /// The framer found a packet at `at`, which is on this grid if the grid has nothing else.
+    pub fn routed(&mut self, data: &[u8], at: usize) -> Slips {
+        let mut slips = self.walk(data, at);
+        // One at another phase leaves the grid as it is, inside that packet's payload.
+        if self.next.is_none() || self.next == Some(at) {
+            self.byte(true, &mut slips);
+            self.next = at.checked_add(188);
+        }
+        slips
+    }
+
+    /// Checks the positions before `off`, which the shell then drops.
+    pub fn drained(&mut self, data: &[u8], off: usize) -> Slips {
+        let slips = self.walk(data, off);
+        self.next = match self.next { Some(next) => next.checked_sub(off), None => None };
+        slips
+    }
+
+    fn walk(&mut self, data: &[u8], end: usize) -> Slips {
+        let mut slips = Slips { bytes: 0, losses: 0 };
+        let Some(mut at) = self.next else { return slips };
+        'grid: while at < end {
+            let good = data.get(at) == Some(&0x47);
+            if self.byte(good, &mut slips) {
+                self.next = None;
+                return slips;
+            }
+            let Some(next) = at.checked_add(188) else { break };
+            at = next;
+        }
+        self.next = Some(at);
+        slips
+    }
+
+    // Gives whether there is no grid any more.
+    fn byte(&mut self, good: bool, slips: &mut Slips) -> bool {
+        let was = self.acquired;
+        let (acquired, run) = sync_byte(was, self.run, good);
+        self.acquired = acquired;
+        self.run = run;
+        if was && !good { slips.bytes = slips.bytes.saturating_add(1); }
+        if was && !acquired { slips.losses = slips.losses.saturating_add(1); }
+        !good && !acquired
+    }
 }

@@ -88,37 +88,19 @@ pub fn split_sections(payload: &Bytes) -> Vec<Bytes> {
 /// entry sat among `sections`. The header (transport_stream_id, version_number,
 /// original_network_id) is kept, the numbering reset to section 0 of 0, and the
 /// length and CRC recomputed. `None` when no section lists the service.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "the five-byte service header and its descriptor loop must fit before the CRC"
-)]
 pub fn sdt_service<'a>(sections: impl IntoIterator<Item = &'a Bytes>, service: u16) -> Option<Vec<u8>> {
-	for section in sections {
-		// The service loop runs from the 11-byte header to the CRC.
-		let end = section.len().saturating_sub(4);
-		let mut off = 11;
-		while off + 5 <= end {
-			work(1);
-			let len = 5 + ((usize::from(section[off + 3] & 0x0f) << 8) | usize::from(section[off + 4]));
-			if off + len > end {
-				break;
-			}
-			if u16::from_be_bytes([section[off], section[off + 1]]) == service {
-				let mut out = section[..11].to_vec();
-				out.extend_from_slice(&section[off..off + len]);
-				let section_length = out.len() - 3 + 4;
-				out[1] = (out[1] & 0xf0) | (section_length >> 8) as u8;
-				out[2] = section_length as u8;
-				out[6] = 0;
-				out[7] = 0;
-				out.extend_from_slice(&checksum(&out).to_be_bytes());
-				return Some(out);
-			}
-			off += len;
-		}
-	}
-	None
+	let (section, entry) = sections.into_iter().find_map(|section| {
+		let (entry, read) = crate::engine::service(section, service);
+		work(read);
+		let (start, end) = entry?;
+		Some((section, section.get(start..end)?))
+	})?;
+	let mut header = *section.first_chunk::<11>()?;
+	let length = header.len().saturating_add(entry.len());
+	crate::engine::alone(&mut header, length);
+	let mut out = [&header, entry].concat();
+	out.extend_from_slice(&checksum(&out).to_be_bytes());
+	Some(out)
 }
 
 /// One section-framed verbatim frame must be exactly one section: at least the

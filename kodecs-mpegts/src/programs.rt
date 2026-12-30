@@ -1,5 +1,6 @@
 //! PAT/PMT routing. Apply a whole table before the next packet, handing the
 //! shell changes to its section readers, clocks and timed health checks.
+use core::mem;
 use std::collections::BTreeMap;
 
 #[derive(Drop)]
@@ -7,6 +8,7 @@ struct Program {
     table: u16,
     clock: Option<u16>,
     streams: Vec<u16>,
+    round: u64,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -14,12 +16,21 @@ struct Table {
     // Only a single-program table can accept an unstated program number.
     sole: Option<u16>,
     stated: bool,
+    // The round before had several programs here, and stated their numbers.
+    shared: bool,
+    round: u64,
 }
 
+// The library can only add to a map without risking an abort. So an entry
+// stays, and is in force if the last PAT's round is its own. The 16-bit program
+// numbers and 13-bit PIDs bound them. The lists have what is in force.
 #[derive(Drop)]
 pub struct Routes {
+    round: u64,
     programs: BTreeMap<u16, Program>,
+    numbers: Vec<u16>,
     tables: BTreeMap<u16, Table>,
+    pids: Vec<u16>,
     carried: BTreeMap<u16, usize>,
     clocked: BTreeMap<u16, usize>,
 }
@@ -34,102 +45,146 @@ pub enum Change {
     NameClock(u16),
 }
 
-fn add(uses: &mut BTreeMap<u16, usize>, pid: u16) -> bool {
-    if let Some(count) = uses.get_mut(&pid) {
-        *count = count.saturating_add(1);
-        false
-    } else {
-        uses.insert(pid, 1);
-        true
-    }
+/// The allocator refused, and part of the table may be missing.
+#[derive(Clone, Copy, Drop)]
+pub struct OutOfMemory {}
+
+fn put<V: Drop>(map: &mut BTreeMap<u16, V>, key: u16, value: V) -> Result<(), OutOfMemory> {
+    match map.try_put(key, value) { Ok(_) => Ok(()), Err(_) => Err(OutOfMemory {}) }
 }
 
+fn note(changes: &mut Vec<Change>, change: Change) -> Result<(), OutOfMemory> {
+    changes.try_push(change).map_err(|_| OutOfMemory {})
+}
+
+// Gives whether this is the first use.
+fn add(uses: &mut BTreeMap<u16, usize>, pid: u16) -> Result<bool, OutOfMemory> {
+    if let Some(count) = uses.get_mut(&pid) {
+        let first = *count == 0;
+        *count = count.saturating_add(1);
+        return Ok(first);
+    }
+    put(uses, pid, 1)?;
+    Ok(true)
+}
+
+// Gives whether this was the last use.
 fn remove(uses: &mut BTreeMap<u16, usize>, pid: u16) -> bool {
     let Some(count) = uses.get_mut(&pid) else { return false };
-    if *count > 1 {
-        *count -= 1;
-        false
-    } else {
-        uses.remove(&pid);
-        true
-    }
+    if *count == 0 { return false; }
+    *count -= 1;
+    *count == 0
 }
 
-fn unlist(carried: &mut BTreeMap<u16, usize>, streams: &[u16], changes: &mut Vec<Change>) {
+fn unlist(carried: &mut BTreeMap<u16, usize>, streams: &[u16], changes: &mut Vec<Change>)
+    -> Result<(), OutOfMemory>
+{
     for &pid in streams {
-        if remove(carried, pid) { changes.push(Change::DropPts(pid)); }
+        if remove(carried, pid) { note(changes, Change::DropPts(pid))?; }
     }
+    Ok(())
 }
 
 impl Routes {
     pub fn new() -> Self {
-        Self { programs: BTreeMap::new(), tables: BTreeMap::new(),
-               carried: BTreeMap::new(), clocked: BTreeMap::new() }
+        Self { round: 0, programs: BTreeMap::new(), numbers: Vec::new(), tables: BTreeMap::new(),
+               pids: Vec::new(), carried: BTreeMap::new(), clocked: BTreeMap::new() }
     }
 
-    pub fn carries(&self, pid: u16) -> bool { self.carried.contains_key(&pid) }
+    pub fn carries(&self, pid: u16) -> bool { self.carried.get(&pid).is_some_and(|count| *count > 0) }
 
-    pub fn follow(&mut self, entries: &[[u16; 2]]) -> Vec<Change> {
-        let mut programs = BTreeMap::new();
-        let mut tables = BTreeMap::new();
+    pub fn follow(&mut self, entries: &[[u16; 2]]) -> Result<Vec<Change>, OutOfMemory> {
+        let before = self.round;
+        let round = before.saturating_add(1);
+        self.round = round;
+        let numbers = mem::take(&mut self.numbers);
+        let pids = mem::take(&mut self.pids);
         let mut changes = Vec::new();
         for &[number, pid] in entries {
             // Zero is the network PID. Keep the first usable association.
-            if number == 0 || pid == 0 || pid == 0x1fff || programs.contains_key(&number) { continue; }
-            let mut program = self.programs.remove(&number).unwrap_or(Program {
-                table: pid, clock: None, streams: Vec::new(),
-            });
-            // A surviving program keeps its last PMT even if its PID moved.
-            program.table = pid;
-            programs.insert(number, program);
-            let sole = if tables.contains_key(&pid) { None } else { Some(number) };
-            let stated = self.tables.get(&pid).is_some_and(|old| old.sole == sole && old.stated);
-            tables.insert(pid, Table { sole, stated });
+            if number == 0 || pid == 0 || pid == 0x1fff { continue; }
+            if let Some(program) = self.programs.get_mut(&number) {
+                if program.round == round { continue; }
+                // A surviving program keeps its last PMT even if its PID moved.
+                program.round = round;
+                program.table = pid;
+            } else {
+                put(&mut self.programs, number, Program { table: pid, clock: None, streams: Vec::new(), round })?;
+            }
+            self.numbers.try_push(number).map_err(|_| OutOfMemory {})?;
+            self.table(pid, number, before, &mut changes)?;
         }
-        for &pid in self.tables.keys() {
-            if !tables.contains_key(&pid) { changes.push(Change::DropTable(pid)); }
-        }
-        for &pid in tables.keys() {
-            if !self.tables.contains_key(&pid) { changes.push(Change::NameTable(pid)); }
-        }
-        self.tables = tables;
-        for (_, program) in &self.programs {
-            unlist(&mut self.carried, program.streams.as_slice(), &mut changes);
-            if let Some(pid) = program.clock {
-                if remove(&mut self.clocked, pid) { changes.push(Change::DropClock(pid)); }
+        for &pid in &pids {
+            if !self.tables.get(&pid).is_some_and(|table| table.round == round) {
+                note(&mut changes, Change::DropTable(pid))?;
             }
         }
-        self.programs = programs;
-        changes
+        for &number in &numbers {
+            let Some(program) = self.programs.get_mut(&number) else { continue };
+            if program.round == round { continue; }
+            unlist(&mut self.carried, program.streams.as_slice(), &mut changes)?;
+            program.streams = Vec::new();
+            if let Some(pid) = program.clock.take() {
+                if remove(&mut self.clocked, pid) { note(&mut changes, Change::DropClock(pid))?; }
+            }
+        }
+        Ok(changes)
     }
 
-    pub fn describe(&mut self, pid: u16, stated: u16, clock: Option<u16>, streams: &[u16]) -> Vec<Change> {
+    // One more program on a table's PID in this round.
+    fn table(&mut self, pid: u16, number: u16, before: u64, changes: &mut Vec<Change>) -> Result<(), OutOfMemory> {
+        let round = self.round;
+        if let Some(table) = self.tables.get_mut(&pid) {
+            if table.round == round {
+                if table.sole.is_some() { table.stated = table.shared; }
+                table.sole = None;
+                return Ok(());
+            }
+            let kept = table.round == before;
+            let same = kept && table.stated;
+            table.stated = same && table.sole == Some(number);
+            let shared = same && table.sole.is_none();
+            table.sole = Some(number);
+            table.round = round;
+            table.shared = shared;
+            if !kept { note(changes, Change::NameTable(pid))?; }
+        } else {
+            put(&mut self.tables, pid, Table { sole: Some(number), stated: false, shared: false, round })?;
+            note(changes, Change::NameTable(pid))?;
+        }
+        self.pids.try_push(pid).map_err(|_| OutOfMemory {})
+    }
+
+    pub fn describe(&mut self, pid: u16, stated: u16, clock: Option<u16>, streams: &[u16])
+        -> Result<Vec<Change>, OutOfMemory>
+    {
         let mut changes = Vec::new();
-        let Some(table) = self.tables.get_mut(&pid) else { return changes };
+        let Some(table) = self.tables.get_mut(&pid) else { return Ok(changes) };
+        if table.round != self.round { return Ok(changes); }
         table.stated |= table.sole == Some(stated);
         let number = if table.stated { stated } else { table.sole.unwrap_or(stated) };
-        let Some(program) = self.programs.get_mut(&number) else { return changes };
-        if program.table != pid { return changes; }
+        let Some(program) = self.programs.get_mut(&number) else { return Ok(changes) };
+        if program.round != self.round || program.table != pid { return Ok(changes); }
         // Add before removing so a PID listed again keeps its PTS timer.
         if program.streams.as_slice() != streams {
-            for &stream in streams { add(&mut self.carried, stream); }
-            unlist(&mut self.carried, program.streams.as_slice(), &mut changes);
+            for &stream in streams { add(&mut self.carried, stream)?; }
+            unlist(&mut self.carried, program.streams.as_slice(), &mut changes)?;
             program.streams.clear();
-            program.streams.extend_from_slice(streams);
+            program.streams.try_extend_from_copies(streams).map_err(|_| OutOfMemory {})?;
         }
         let old = program.clock;
-        if old == clock { return changes; }
+        if old == clock { return Ok(changes); }
         program.clock = clock;
         // Transfer timing before retiring the old clock. Retire before
         // naming so a lone replacement never gets a shared interval.
-        if let Some(next) = clock { changes.push(Change::Transfer(old, next)); }
+        if let Some(next) = clock { note(&mut changes, Change::Transfer(old, next))?; }
         if let Some(was) = old {
-            if remove(&mut self.clocked, was) { changes.push(Change::DropClock(was)); }
+            if remove(&mut self.clocked, was) { note(&mut changes, Change::DropClock(was))?; }
         }
         if let Some(next) = clock {
-            if add(&mut self.clocked, next) { changes.push(Change::NameClock(next)); }
+            if add(&mut self.clocked, next)? { note(&mut changes, Change::NameClock(next))?; }
         }
-        changes
+        Ok(changes)
     }
 }
 

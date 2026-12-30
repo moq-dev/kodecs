@@ -31,7 +31,7 @@ use super::psi::{Pat, PatUpdate, PesStart, Pmt};
 use crate::clock::PCR_HZ;
 use crate::clock::ProgramClock;
 use crate::engine::{Ballot, Motion, Outcome, Vote};
-use crate::packet::{Listing, PatReader, Payload, PmtReader, adaptation_valid, discontinuity_indicator, payload, pcr};
+use crate::packet::{Listing, PatReader, PmtReader, adaptation_valid, discontinuity_indicator, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
 
@@ -248,29 +248,17 @@ impl Headers {
 		pkt: &[u8; crate::packet::PACKET_SIZE],
 		continuation: Continuation,
 	) -> (Begun, Option<u64>) {
-		let begun = match continuation {
-			// The import ignores a retransmission entirely.
-			Continuation::Duplicate => return (Begun::Kept, None),
-			Continuation::Corrupt => return (Begun::Dropped, None),
-			// The bytes joined so far are lost, as the import's partial PES is.
-			Continuation::Broken => None,
-			Continuation::Contiguous => self.0.get(&pid),
-		};
-		// The import ends on a malformed adaptation field and cannot read a scrambled payload.
-		if !adaptation_valid(pkt) || pkt[3] & 0xc0 != 0 {
-			return (Begun::Dropped, None);
-		}
-		let Payload::Bytes(payload) = payload(pkt) else {
-			return match continuation {
-				Continuation::Broken => (Begun::Dropped, None),
-				_ => (Begun::Kept, None),
-			};
-		};
-		// A PES start abandons whatever header was begun before it, where the import ends.
-		let header = match begun {
-			_ if pkt[1] & 0x40 != 0 => payload.to_vec(),
-			Some(begun) => [begun, payload].concat(),
-			None => return (Begun::Dropped, None),
+		use crate::engine::Fragment;
+		let begun = self.0.get(&pid);
+		let header = match (
+			crate::engine::fragment(pkt, continuation.chain(), begun.is_some()),
+			begun,
+		) {
+			(Fragment::Keep, _) => return (Begun::Kept, None),
+			// A PES start abandons whatever header was begun before it, where the import ends.
+			(Fragment::Start(at), _) => pkt.get(at..).unwrap_or_default().to_vec(),
+			(Fragment::Join(at), Some(begun)) => [begun, pkt.get(at..).unwrap_or_default()].concat(),
+			(Fragment::Drop | Fragment::Join(_), _) => return (Begun::Dropped, None),
 		};
 		// The optional fields are at most 255 bytes, so a held header stays small.
 		match PesStart::header_len(&header) {

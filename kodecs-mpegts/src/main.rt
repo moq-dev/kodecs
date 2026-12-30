@@ -14,6 +14,7 @@ pub mod mux_rate;
 pub mod schedule;
 pub mod step;
 pub mod timing;
+pub mod spans;
 pub mod video;
 pub mod programs;
 pub mod demux;

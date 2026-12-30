@@ -1,7 +1,9 @@
 //! The program clock, and what is timed on it.
 use crate::Pid;
-use crate::mux_rate::{MAX_INTERVAL, Meter, PCR_WRAP, Verdict};
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::engine;
+pub(crate) use crate::engine::Step;
+use crate::mux_rate::Verdict;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 /// The PCR clock, in Hz.
 pub const PCR_HZ: u64 = 27_000_000;
@@ -52,27 +54,6 @@ pub fn splice(step: u64, flagged: bool) -> bool {
 	crate::engine::splice(step, flagged)
 }
 
-/// The step between two readings of a clock that wraps: forward by up to half the range,
-/// otherwise back, so a wrap reads as the small forward step it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Delta {
-	/// Ahead by this many ticks.
-	Forward(u64),
-	/// Behind by this many ticks.
-	Back(u64),
-}
-
-impl Delta {
-	/// From `last` to `value`, both below `wrap`.
-	pub fn between(last: u64, value: u64, wrap: u64) -> Self {
-		debug_assert!(wrap == PCR_WRAP || wrap == 1 << 33);
-		match crate::engine::delta(last, value, wrap == PCR_WRAP) {
-			(true, ticks) => Self::Forward(ticks),
-			(false, ticks) => Self::Back(ticks),
-		}
-	}
-}
-
 /// A PCR, and the packet that carried it.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -103,37 +84,6 @@ impl Pcr {
 	}
 }
 
-/// What one PCR says of the clock since the last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-	/// The first PCR, or the first since a break, which measures nothing.
-	Start,
-	/// The same value again, which is no progress.
-	Frozen,
-	/// Ahead by this many ticks.
-	Forward(u64),
-	Back,
-}
-
-/// The last two PCRs on one timeline, unwrapped from its first.
-#[derive(Clone, Copy, Debug, Default)]
-struct Timebase {
-	generation: u64,
-	before: Option<Sample>,
-	last: Option<Sample>,
-}
-
-impl Timebase {
-	fn push(&mut self, sample: Sample) {
-		self.before = self.last.replace(sample);
-	}
-
-	/// The clock at input offset `at`, past the last PCR, at the rate of the interval before it.
-	fn extrapolate(&self, at: u64) -> Option<u64> {
-		along(at, self.before?, self.last?)
-	}
-}
-
 /// The clock one PID's PCRs count, which everything a program times shares.
 ///
 /// A [`Demux`](crate::demux::Demux) keeps one for each PID that carries a PCR or that a PMT names,
@@ -146,24 +96,16 @@ impl Timebase {
 ///   the wrap, a break or one corrupt value never jumps it. A step that measures nothing counts
 ///   the packets it spans, at the pace measured since the last break, once that covers 1 s.
 /// - **How fast is the multiplex?** [`rate`](Self::rate) is its constant rate, if it has one.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ProgramClock {
 	last: Option<Pcr>,
-	/// Whether the clock broke since `last`, so that the step to the next measures nothing.
-	broken: bool,
-	/// The reading at `last`, and the least it reads from then on: what a program brought from the
-	/// clock it left, which covers part of the interval still open.
-	elapsed: u64,
-	floor: u64,
-	/// [`Pcr::count`] when the value last changed: one sent again is no progress, and leaves the
-	/// interval open.
-	since: u64,
-	/// Ticks and packets over every valid interval since the last break.
-	pace: (u64, u64),
-	timebase: Timebase,
-	/// The timebase before, for what began in it.
-	ended: Option<Timebase>,
-	meter: Meter,
+	core: engine::Program,
+}
+
+impl Default for ProgramClock {
+	fn default() -> Self {
+		Self::new(Pid::PAT, 0, Verdict::Unmeasured)
+	}
 }
 
 impl ProgramClock {
@@ -171,36 +113,22 @@ impl ProgramClock {
 	/// has a `verdict`. Its generations are its own among the clocks of other PIDs.
 	pub(crate) fn new(pid: Pid, elapsed: u64, verdict: Verdict) -> Self {
 		Self {
-			elapsed,
-			meter: Meter::judged(verdict),
-			timebase: Timebase {
-				generation: u64::from(pid.as_u16()) << 48,
-				..Default::default()
-			},
-			..Default::default()
+			last: None,
+			core: engine::Program::new(pid.as_u16(), elapsed, verdict.pace()),
 		}
 	}
 
 	/// This clock moved to `pid`, whose first PCR reads as one after a break.
 	pub(crate) fn moved(&self, pid: Pid) -> Self {
-		let mut to = Self {
-			timebase: Self::new(pid, 0, Verdict::Unmeasured).timebase,
-			ended: None,
-			..self.clone()
-		};
-		to.discontinuity();
-		to
+		Self {
+			last: self.last,
+			core: self.core.moved(pid.as_u16()),
+		}
 	}
 
 	/// A program that read `from` until packet `count` now reads this clock, which never runs back.
 	pub(crate) fn catch_up(&mut self, from: &Self, count: u64) {
-		let elapsed = from.at(count);
-		if elapsed.saturating_sub(self.elapsed) > MAX_INTERVAL {
-			// It stood still meanwhile: go on as the other did, or its own pace would charge every
-			// packet since again.
-			(self.elapsed, self.since, self.pace) = (from.elapsed, from.since, from.pace);
-		}
-		self.floor = self.floor.max(elapsed);
+		self.core.catch_up(&from.core, count);
 	}
 
 	/// The next PCR. Call [`discontinuity`](Self::discontinuity) first if its packet flags one.
@@ -210,74 +138,18 @@ impl ProgramClock {
 
 	/// [`pcr`](Self::pcr), saying how it stepped.
 	pub(crate) fn step(&mut self, pcr: Pcr) -> Step {
-		let last = self.last.replace(pcr);
-		let broken = std::mem::take(&mut self.broken);
-		let forward = last.map_or(0, |last| step(last.raw, pcr.raw));
-		let kind = match last.filter(|_| !broken) {
-			None => Step::Start,
-			Some(_) if forward == 0 => Step::Frozen,
-			Some(last) => match Delta::between(last.raw, pcr.raw, PCR_WRAP) {
-				Delta::Forward(step) => Step::Forward(step),
-				Delta::Back(_) => Step::Back,
-			},
-		};
-
-		// Nothing measures time or a rate on a clock that stands still.
-		if kind != Step::Frozen {
-			let packets = match last {
-				Some(_) => pcr.count.saturating_sub(self.since),
-				None => 0,
-			};
-			let step = match kind {
-				Step::Forward(by) => Some(by),
-				_ => None,
-			};
-			(self.elapsed, self.pace.0, self.pace.1) = crate::engine::advance_clock(
-				self.elapsed,
-				self.floor,
-				self.pace.0,
-				self.pace.1,
-				packets,
-				step,
-				broken,
-			);
-			self.since = pcr.count;
-			self.meter.pcr(pcr.raw, pcr.count);
-		}
-
-		let raw = pcr.raw % PCR_WRAP;
-		if self.timebase.last.is_some() && splice(forward, false) {
-			self.end();
-		}
-		let ticks = (self.timebase.last).map_or(raw, |last| last.ticks.saturating_add(forward));
-		self.timebase.push(Sample { at: pcr.at, ticks });
-		kind
+		self.last = Some(pcr);
+		self.core.step(pcr.raw, pcr.at, pcr.count)
 	}
 
 	/// The clock's PID flagged a `discontinuity_indicator`: the next PCR starts another timebase.
 	pub fn discontinuity(&mut self) {
-		self.broken = true;
-		self.meter.discontinuity();
-		self.end();
+		self.core.discontinuity();
 	}
 
 	/// End the timebase: what comes later is not placed after what was extrapolated on it.
 	pub(crate) fn end(&mut self) {
-		let next = Timebase {
-			generation: self.timebase.generation.wrapping_add(1),
-			..Default::default()
-		};
-		// One that never had a PCR placed nothing, so the one before it is still the last.
-		let ended = std::mem::replace(&mut self.timebase, next);
-		if ended.last.is_some() {
-			self.ended = Some(ended);
-		}
-	}
-
-	/// Ticks `packets` span at the pace measured, or none until that covers 1 s: a loss empties one
-	/// interval, and its pace alone would read the next as many times its length.
-	fn paced(&self, packets: u64) -> u64 {
-		crate::engine::paced(self.pace.0, self.pace.1, packets)
+		self.core.end();
 	}
 
 	/// The last PCR.
@@ -290,107 +162,68 @@ impl ProgramClock {
 	/// The clocks of one [`Demux`](crate::demux::Demux) count from about the same point of the
 	/// input, and a program whose PMT moves its PCR to another PID never reads less there.
 	pub fn elapsed(&self) -> u64 {
-		self.elapsed.max(self.floor)
+		self.core.elapsed()
 	}
 
 	/// [`elapsed`](Self::elapsed) at input packet `count`, which runs on past the last PCR once the
 	/// interval since outlasts any valid one (1 s) at the pace measured. A PCR may close a
 	/// shorter one yet, and a burst must not run the clock ahead of it.
 	pub fn at(&self, count: u64) -> u64 {
-		let open = match self.last {
-			Some(_) => self.paced(count.saturating_sub(self.since)),
-			None => 0,
-		};
-		(self.elapsed.saturating_add(open.saturating_sub(MAX_INTERVAL))).max(self.floor)
+		self.core.at(count)
 	}
 
 	/// The constant rate of the multiplex, in bits per second, if it has one: see
 	/// [`mux_rate`](crate::mux_rate).
 	pub fn rate(&self) -> Option<u64> {
-		self.meter.published()
+		self.verdict().constant()
 	}
 
 	/// What is known of that rate: whether a multiplex without one is variable, or has yet to be
 	/// measured.
 	pub fn verdict(&self) -> Verdict {
-		self.meter.verdict()
+		Verdict::of(self.core.pace())
 	}
 
 	/// Which timebase is running. No two of one [`Demux`](crate::demux::Demux)'s clocks share a
 	/// value.
 	pub fn generation(&self) -> u64 {
-		self.timebase.generation
+		self.core.generation()
 	}
 
 	/// A PES or section whose first byte sits at input offset `at`, after the last PCR;
 	/// `None` before the timebase's first.
 	pub fn span(&self, at: u64) -> Option<Span> {
-		Some(Span {
-			at,
-			before: self.timebase.last?,
-			generation: self.timebase.generation,
-			ticks: None,
-		})
+		self.core.span(at).map(Span)
 	}
 }
 
 /// Where a PES or section starts in the input, and the program clock there once known.
 #[derive(Clone, Copy)]
-pub struct Span {
-	/// The input offset of its first byte.
-	at: u64,
-	/// The last PCR before it.
-	before: Sample,
-	/// The [`ProgramClock::generation`] it started in.
-	generation: u64,
-	/// The program clock at its first byte, in its timebase's unwrapped 27 MHz ticks.
-	ticks: Option<u64>,
-}
+pub struct Span(engine::Place);
 
 impl Span {
 	/// The [`ProgramClock::generation`] it started in.
 	pub fn generation(&self) -> u64 {
-		self.generation
+		self.0.generation()
 	}
 
 	/// The program clock at its first byte, in its timebase's unwrapped 27 MHz ticks, once
 	/// [placed](Self::place) or [settled](Self::settle).
 	pub fn ticks(&self) -> Option<u64> {
-		self.ticks
+		self.0.ticks()
 	}
 
 	/// Place it if `clock`, the one it started on, now can: between the PCRs either side of it, or
 	/// where its timebase ended before another PCR, past the last two. Call it at every PCR and
 	/// break of the clock.
 	pub fn place(&mut self, clock: &ProgramClock) {
-		if self.ticks.is_some() {
-			return;
-		}
-		if self.generation == clock.timebase.generation {
-			self.ticks = self.between(&clock.timebase);
-		} else {
-			self.settle(clock);
-		}
+		self.0.place(&clock.core);
 	}
 
 	/// [`place`](Self::place) it with no PCR to come, as when the input ends or the program takes
 	/// its clock from another PID: extrapolate from the last two.
 	pub fn settle(&mut self, clock: &ProgramClock) {
-		let timebase = [Some(&clock.timebase), clock.ended.as_ref()]
-			.into_iter()
-			.flatten()
-			.find(|timebase| timebase.generation == self.generation);
-		if self.ticks.is_none()
-			&& let Some(timebase) = timebase
-		{
-			self.ticks = self.between(timebase).or_else(|| timebase.extrapolate(self.at));
-		}
-	}
-
-	/// Interpolated up to the last PCR, if that came after it started.
-	fn between(&self, timebase: &Timebase) -> Option<u64> {
-		let after = timebase.last.filter(|last| last.at > self.before.at)?;
-		along(self.at, self.before, after)
+		self.0.settle(&clock.core);
 	}
 }
 
@@ -403,54 +236,39 @@ impl Span {
 /// the [`step`]s of the PCR it writes, summed.
 #[derive(Default)]
 pub struct Liveness {
-	/// Per PID: access units delivered, and the clock at the last one, or at registration.
-	/// Kept per PID rather than per route, so a PMT remap carries it like `retired_stats`.
-	streams: HashMap<Pid, (u64, Option<u64>)>,
-	/// PIDs the PMT stopped listing: their counts stay, but they are not quiet.
-	retired: HashSet<Pid>,
+	/// Kept per PID rather than per route, so a PMT remap carries the counts.
+	streams: HashMap<Pid, engine::Quiet>,
 }
 
 impl Liveness {
 	/// The PMT declared `pid`. Its silence counts from here until it delivers.
 	pub fn register(&mut self, pid: Pid, now: Option<u64>) {
-		let entry = self.streams.entry(pid).or_insert((0, now));
-		if self.retired.remove(&pid) {
-			entry.1 = now;
-		}
+		let quiet = self.streams.entry(pid);
+		quiet.or_insert_with(|| engine::Quiet::new(now)).register(now);
 	}
 
 	/// The route on `pid` ended. Until a PMT declares it again it is not silent, only gone.
 	pub fn retire(&mut self, pid: Pid) {
-		if self.streams.contains_key(&pid) {
-			self.retired.insert(pid);
+		if let Some(quiet) = self.streams.get_mut(&pid) {
+			quiet.retire();
 		}
 	}
 
 	/// `pid` delivered `units` access units just now.
 	pub fn delivered(&mut self, pid: Pid, units: u64, now: Option<u64>) {
-		if units == 0 {
-			return;
-		}
-		if let Some((count, last)) = self.streams.get_mut(&pid) {
-			*count = count.saturating_add(units);
-			*last = now;
+		if units > 0
+			&& let Some(quiet) = self.streams.get_mut(&pid)
+		{
+			quiet.delivered(units, now);
 		}
 	}
 
 	/// `pid`'s access units and how long it has been quiet, or `None` for one gone or without a
 	/// clock to time it since.
 	pub fn stream(&self, pid: Pid, now: Option<u64>) -> (u64, Option<Duration>) {
-		let Some(&(units, last)) = self.streams.get(&pid) else {
-			return (0, None);
-		};
-		let quiet = now
-			.zip(last)
-			.filter(|_| !self.retired.contains(&pid))
-			.map(|(now, last)| {
-				let nanos = u128::from(now.saturating_sub(last)).saturating_mul(1_000) / 27;
-				Duration::from_nanos(nanos.try_into().unwrap_or(u64::MAX))
-			});
-		(units, quiet)
+		self.streams.get(&pid).map_or((0, None), |quiet| {
+			(quiet.units(), quiet.nanos(now).map(Duration::from_nanos))
+		})
 	}
 }
 /// Tracks the wrap-around of the 33-bit, 90 kHz PTS field so timestamps stay
@@ -461,46 +279,30 @@ impl Liveness {
 /// as the rewind it is. That holds before the first wrap too: a stream still behind a wrap the
 /// first PTS already crossed (an import started while audio and video straddle it) reads as
 /// negative, before the broadcast clock's zero, rather than a whole wrap ahead.
-#[derive(Default)]
-pub struct PtsUnwrap {
-	last: Option<u64>,
-	offset: i64,
+pub struct PtsUnwrap(engine::Unwrap);
+
+impl Default for PtsUnwrap {
+	fn default() -> Self {
+		Self(engine::Unwrap::new())
+	}
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "33-bit PTS differences fit i64 and converting i64 eras to PCR fits i128"
-)]
 impl PtsUnwrap {
-	/// The wrap offset `raw` falls in, nearest the last.
-	fn era(&self, raw: u64) -> i64 {
-		crate::engine::era(self.last, self.offset, raw)
-	}
-
 	/// Unwrap `raw` and make it the history the next reading follows.
 	pub fn unwrap(&mut self, raw: u64) -> i64 {
-		let raw = raw & ((1 << 33) - 1);
-		self.offset = self.era(raw);
-		self.last = Some(raw);
-		self.offset.saturating_add(raw as i64)
+		self.0.unwrap(raw)
 	}
 
 	/// Unwrap the PTS `raw`, or `None`, leaving the history as it was, for one that reads before
 	/// the broadcast clock's zero: a straggler behind a wrap the first PTS already crossed.
 	pub fn pts(&mut self, raw: u64) -> Option<u64> {
-		let raw = raw & ((1 << 33) - 1);
-		let ticks = u64::try_from(self.era(raw).checked_add(raw as i64)?).ok()?;
-		self.unwrap(raw);
-		Some(ticks)
+		self.0.pts(raw)
 	}
 
 	/// `raw`, a 27 MHz PCR, in the wrap nearest the last PTS, or in the current one before any:
 	/// signed, since a PCR just behind a wrap the PTS already crossed lands in the one before.
 	pub fn pcr(&self, raw: u64) -> i128 {
-		let period = i128::from(PCR_WRAP);
-		let reference = (i128::from(self.offset) + i128::from(self.last.unwrap_or(raw / 300))) * 300;
-		let raw = i128::from(raw);
-		raw + (reference - raw + period / 2).div_euclid(period) * period
+		self.0.pcr(raw)
 	}
 }
 

@@ -7,7 +7,8 @@ use rustc_hash::FxHashMap;
 
 use crate::Pid;
 use crate::clock::{Pcr, ProgramClock};
-use crate::engine::{self, Change, Routes};
+use crate::engine::{self, Change, OutOfMemory, Routes};
+use crate::error::exhausted;
 use crate::health::{At, Continuation, Errors, Intervals};
 use crate::mux_rate::Verdict;
 use crate::packet::{PatReader, PmtReader, TsPacket};
@@ -244,8 +245,8 @@ impl Programs {
 	}
 
 	/// Apply in order, including the clock transfer before its old PID is retired.
-	fn apply(&mut self, changes: Vec<Change>, errors: &mut Errors) {
-		for change in changes {
+	fn apply(&mut self, changes: Result<Vec<Change>, OutOfMemory>, errors: &mut Errors) {
+		for change in changes.unwrap_or_else(|_| exhausted()) {
 			match change {
 				Change::NameTable(pid) => {
 					self.intervals.name_table(Pid(pid));

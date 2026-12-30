@@ -4,6 +4,16 @@ use proptest::prelude::*;
 
 use super::*;
 
+/// How often the grid repeats the tables, in slots.
+const REPEAT_SLOTS: u128 = TABLE_REPEAT.as_nanos() / PCR_INTERVAL.as_nanos();
+/// One packet in bits.
+const BITS: u128 = crate::packet::PACKET_SIZE as u128 * 8;
+
+/// Rsys at a multiplex `rate` (ISO 13818-1 2.4.2.3).
+fn system_rate(rate: u64) -> u128 {
+	(u128::from(rate) / 500).max(80_000)
+}
+
 /// A unit of `count` packets on PID `pid`.
 fn unit(pid: u8, count: usize) -> Vec<u8> {
 	let mut packet = [0u8; crate::packet::PACKET_SIZE];
@@ -2586,7 +2596,7 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 		// Compare packet starts across the rate change. The reference byte
 		// moves by a different time at each rate.
 		let pcr =
-			u128::from(slot.pcr) - u128::from(crate::clock::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(pace.rate);
+			u128::from(slot.pcr) - u128::from(crate::clock::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(pace.rate());
 		if let Some((before, rate, packets)) = last {
 			let expected = before + packets * BITS * SYSTEM_CLOCK / u128::from(rate);
 			assert!(
@@ -2596,7 +2606,7 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 			);
 			// The first slot at a new rate trails its boundary by less than a packet at the old one,
 			// and its PCR by at most a tick more, rounding down.
-			let packet = BITS * SYSTEM_CLOCK / u128::from(rate.min(pace.rate)) + 1;
+			let packet = BITS * SYSTEM_CLOCK / u128::from(rate.min(pace.rate())) + 1;
 			assert!(
 				grid_pcr(slot.index) - pcr <= packet,
 				"slot {} strays a packet off the grid",
@@ -2605,7 +2615,7 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 		}
 		last = Some((
 			pcr,
-			pace.rate,
+			pace.rate(),
 			1 + (slot.packets.len() / crate::packet::PACKET_SIZE + slot.nulls) as u128,
 		));
 		// Change the rate every few slots, at uneven spacing.
@@ -2840,7 +2850,7 @@ fn the_tables_lead_every_packet_muxed_after_them() {
 		clocked: false,
 		clock: None,
 		tables: None,
-		system: vec![Pid(0), Pid(100)],
+		system: vec![0, 100],
 		tables_seq: None,
 		completions: vec![(2, vec![2]), (3, vec![3])],
 	};
@@ -4742,7 +4752,7 @@ proptest! {
 			packets.min(most + 1)
 		};
 		let stepped = (0..cycle.len()).map(from).max().unwrap_or(0);
-		prop_assert_eq!(demand.within(count, slots, most), stepped);
+		prop_assert_eq!(engine::demanded(&demand.parts(), count, slots, most), stepped);
 	}
 }
 

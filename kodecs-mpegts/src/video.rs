@@ -4,7 +4,7 @@
 //! elementary splitters keep their caller-supplied complete-frame timestamp mode.
 
 use crate::engine::{self, AssemblyError, Boundary, DescriptorError, Header, NalAction, Pictures};
-use crate::error::{Error, Result, malformed};
+use crate::error::{Error, Result, exhausted, malformed};
 use crate::pes::{Pes, Retained};
 use crate::work::work;
 use bytes::{Buf, Bytes, BytesMut};
@@ -20,6 +20,7 @@ fn assembly_error(error: AssemblyError) -> Error {
 		AssemblyError::Unassigned => malformed!("unassigned Annex B start code"),
 		AssemblyError::MissingSpan => malformed!("missing PES span"),
 		AssemblyError::MissingStart => malformed!("missing picture start"),
+		AssemblyError::OutOfMemory => exhausted(),
 	}
 }
 
@@ -95,7 +96,8 @@ impl Assembly {
 			self.retained = Some(pending.retained);
 		}
 		self.pictures
-			.push(pending.data.len(), pending.continuation, pending.pts, pending.dts);
+			.push(pending.data.len(), pending.continuation, pending.pts, pending.dts)
+			.map_err(assembly_error)?;
 		self.tail.extend_from_slice(&pending.data);
 		self.account()
 	}

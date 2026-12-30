@@ -84,7 +84,8 @@ unnameable_types = "warn"
 # kodecs-rtmp, its unit tests included). kodecs-h264's and kodecs-h265's `klaw` history models
 # spend their time in unoptimized DPBs, which they replay in about two seconds. kodecs-mp4's,
 # kodecs-nvenc's, and kodecs-rtsp's replay whole files, codec sessions, and exchanges from scratch.
-# kodecs-mpegts's property models lay and read whole programs, over ten times faster optimized.
+# kodecs-mpegts's property models lay and read whole programs, and its `klaw` models replay a
+# multiplex, over ten times faster optimized.
 [profile.dev.package]
 klaw.opt-level = 3
 kodecs-aec-harness.opt-level = 3

@@ -1,0 +1,25 @@
+-- PAT/PMT routing and PES spans grow, and report when memory runs out. All else allocates nothing.
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", no_more),
+  ("spans::Spans::impl-Drop", fallible_allocations),
+  ("spans::impl-Spans::push_back", fallible_allocations),
+  ("video::Pictures::impl-Drop", fallible_allocations),
+  ("video::impl-Pictures::push", fallible_allocations),
+  ("programs", fallible_allocations),
+  ("schedule::arrange", fallible_allocations),
+  ("schedule::with_pcr", fallible_allocations),
+  ("psi::put", fallible_allocations),
+  ("psi::begin_section", fallible_allocations),
+  ("psi::put_pid", fallible_allocations),
+  ("psi::put_loop", fallible_allocations),
+  ("psi::put_descriptor", fallible_allocations),
+  ("psi::finish_section", fallible_allocations),
+  ("programs::sample", no_more),
+  ("programs::warning", no_more),
+]

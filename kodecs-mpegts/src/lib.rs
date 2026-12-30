@@ -110,3 +110,6 @@ pub use packet::Pid;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod fixture;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod model;
