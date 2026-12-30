@@ -117,17 +117,66 @@ try {
   assert.match(await get("syntax-tree"),/VPS[\s\S]+SPS[\s\S]+PPS[\s\S]+slice/);
   assert.deepEqual(await slices(),hevcSlices);
 
+  // The live audio thread starts and plays, for both inputs. On a busy host its 60 ms overload guard
+  // may rightly stop it, so nothing below depends on it.
   await tab("opus");
+  for (const input of ["#opus-run","#mic"]) {
+    await page.click(input);
+    const state = await page.waitForFunction(() => {
+      const status = document.getElementById("opus-status");
+      return status.classList.contains("error") ? status.textContent : /kbps/.test(status.textContent) && "playing";
+    });
+    assert.match(await state.jsonValue(),/^(playing|Audio worker fell behind)$/);
+  }
+
+  // From here the page's Opus Worker gets its next packet only after it returns the last one, however
+  // long that takes. At one packet per animation frame, the page shows every state long enough to see.
+  await page.evaluate(() => {
+    window.AudioWorkletNode = function(context,name,{processorOptions:{settings}}) {
+      const node = new GainNode(context), {port1,port2} = new MessageChannel();
+      node.port = port1;
+      window.energy = {raw:0,decoded:0};
+      let codec, position = 0;
+      // Speech-like bursts, then a silence long enough to enter DTX.
+      const voice = () => {
+        const t = position++ % 96000 / 48000;
+        return t > 1.25 ? 0 : .3 * Math.sin(4*Math.PI*t)**2 * Math.sin(2*Math.PI*150*t);
+      };
+      const send = () => {
+        const raw = Float32Array.from({length:settings.samples},voice);
+        codec.postMessage({...settings,raw},[raw.buffer]);
+      };
+      port2.onmessage = ({data}) => {
+        if (codec) return settings = data;
+        codec = data;
+        codec.onmessage = ({data:packet}) => {
+          for (const kind in energy) for (const sample of packet[kind]) energy[kind] += sample**2;
+          port2.postMessage({...packet.stats,samples:packet[settings.audio],audio:settings.audio});
+          requestAnimationFrame(send);
+        };
+        send();
+      };
+      return node;
+    };
+  });
   await page.click("#opus-run");
   await wait("range-lock",/locked/);
   const [sent, received] = await page.evaluate(()=>["sent","received"].map(id=>Number(document.getElementById(id).textContent)));
   assert.ok(sent>0 && sent===received);
   await page.fill("#bitrate","128");
   await wait("opus-status",/128 kbps/);
+  await wait("opus-mode",/ FB$/);
+  await page.fill("#bitrate","8");
+  await wait("opus-mode",/ NB$/);
+  await page.fill("#bitrate","128");
+  await wait("opus-mode",/ FB$/);
   for (const [i,samples] of [120,240,480,960,1920,2880,960].entries()) {
     await page.fill("#duration",String(i===6?3:i));
     await wait("monitor",new RegExp("· "+samples+" samples"));
   }
+  // The decoder returns sound at the level that went in. NaN fails too.
+  const {raw,decoded} = await page.evaluate(() => energy);
+  assert.ok(decoded > raw/2 && decoded < raw*2,`decoded energy ${decoded}, raw ${raw}`);
   await page.click("[data-audio=raw]");
   await wait("monitor",/^raw/);
   await page.click("[data-audio=decoded]");

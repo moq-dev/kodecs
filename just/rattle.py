@@ -350,7 +350,10 @@ def verify(packages, tested):
         shim.chmod(0o755)
         search = os.pathsep.join([str(blocked), *os.get_exec_path()])
         env = dict(os.environ, PATH=search, XDG_CACHE_HOME=str(temp / "cache"),
-                   CARGO_TARGET_DIR=str(temp / "target"), RUSTC_WRAPPER="")
+                   CARGO_TARGET_DIR=str(temp / "target"), RUSTC_WRAPPER="",
+                   # A cargo that mbx wraps keeps writing its cache after it exits, while
+                   # temp is being deleted. This makes the wrapper exec the real cargo.
+                   MBX_DISABLE="1")
         for path in tested:
             test = ["test", "--offline"]
             # Cargo strips unpublished path-only dev dependencies (e.g. VA-API's
@@ -363,6 +366,8 @@ def verify(packages, tested):
                 test.append("--doc")
             for args in [["fetch"], test]:
                 subprocess.run(["cargo", "--config", config, *args], cwd=roots[path], env=env, check=True)
+        if (temp / "cache/mbx").exists():
+            sys.exit("mbx ran while testing a package, despite MBX_DISABLE")
 
 
 def copy_worktree(destination):
