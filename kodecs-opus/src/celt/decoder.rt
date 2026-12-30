@@ -21,6 +21,7 @@ use crate::comb::{Filter, Tapset, Window, comb, fade, filter, filter_in_place, f
 use crate::decoder::Decoder as Range;
 use crate::float::{ONE, Sample, ZERO, count, f, max_float, min_float, real};
 use crate::silk::{part, part_mut};
+use core::slice::chunk_at_mut;
 
 /// The longest pitch lag concealment searches, a 66.67 Hz pitch.
 const PLC_PITCH_LAG_MAX: usize = 720;
@@ -709,6 +710,12 @@ impl CeltDecoder {
         let scale = ONE / f(SIG_SCALE);
         // The caller checked that all of them fit.
         let samples = (n / downsample).min(pcm.len() / channels);
+        if channels == 2 && downsample == 1 {
+            let left = part(&self.history[0], DECODE_BUFFER_SIZE - n, DECODE_BUFFER_SIZE);
+            let right = part(&self.history[1], DECODE_BUFFER_SIZE - n, DECODE_BUFFER_SIZE);
+            deemphasis_stereo(left, right, &mut self.preemph_mem, part_mut(pcm, 0, 2 * samples), accum);
+            return;
+        }
         for ch in 0..channels {
             let x = part(&self.history[ch], DECODE_BUFFER_SIZE - n, DECODE_BUFFER_SIZE);
             let mut m = self.preemph_mem[ch];
@@ -731,6 +738,35 @@ impl CeltDecoder {
             self.preemph_mem[ch] = m;
         }
     }
+}
+
+/// `CeltDecoder::deemphasis` of interleaved stereo at 48 kHz. Every output waits for its channel's last, so both channels
+/// at once take as long as one.
+fn deemphasis_stereo(left: &[Sample], right: &[Sample], mem: &mut [Sample; 2], pcm: &mut [Sample], accum: bool)
+    requires { (length pcm.old ≤ 2 * length left.now) × (length pcm.old ≤ 2 * length right.now) }
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    let coef = f(PREEMPH);
+    let small = f(VERY_SMALL);
+    let scale = ONE / f(SIG_SCALE);
+    let [mut m0, mut m1] = *mem;
+    for i in 0..pcm.len() / 2 {
+        let out = chunk_at_mut::<Sample, 2>(pcm, 2 * i);
+        if accum {
+            let l = left[i] + m0 + small;
+            let r = right[i] + m1 + small;
+            m0 = coef * l;
+            m1 = coef * r;
+            *out = [out[0] + scale * l, out[1] + scale * r];
+        } else {
+            let l = left[i] + small + m0;
+            let r = right[i] + small + m1;
+            m0 = coef * l;
+            m1 = coef * r;
+            *out = [scale * l, scale * r];
+        }
+    }
+    *mem = [m0, m1];
 }
 
 /// Inverse-transforms a spectrum into the end of the history, as short blocks if `transient`.

@@ -1,4 +1,4 @@
-use crate::api::{cos_norm, float2int, floor_int_case, gemm, pitch_xcorr, place_pulses};
+use crate::api::{cos_norm, float2int, float2int16, floor_int_case, gemm, pitch_xcorr, place_pulses};
 use crate::safe::{Application, Channels, Encoder, SampleRate, Signal, noise};
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -171,5 +171,34 @@ fn cos_norm_rounds_as_the_double_cosine() {
 		let x = f32::from_bits(bits);
 		let expected = (0.5 * std::f64::consts::PI * f64::from(x)).cos() as f32;
 		assert_eq!(cos_norm(x).to_bits(), expected.to_bits(), "{x}");
+	}
+}
+
+/// [`float2int16`] as C's `FLOAT2INT16` defines it, one sample at a time.
+fn scalar_float2int16(x: f32) -> i16 {
+	(x * 32768.0).round_ties_even() as i16
+}
+
+#[test]
+fn float2int16_is_exact() {
+	let check = |bits: u32| {
+		// Each lane has its own value.
+		let x = std::array::from_fn(|lane| f32::from_bits(bits ^ (lane as u32) << 31 ^ (lane as u32 >> 1)));
+		assert_eq!(float2int16(x), x.map(scalar_float2int16), "{x:?}");
+	};
+	// Every rounding boundary and integer, past full scale too, with both neighbors.
+	for halves in 0..=2 * 32770u32 {
+		let bits = (halves as f32 / 65536.0).to_bits();
+		for near in [bits.wrapping_sub(1), bits, bits + 1] {
+			check(near);
+		}
+	}
+	for special in [f32::INFINITY, f32::NAN, f32::MAX, f32::MIN_POSITIVE, 2.0, 256.0] {
+		check(special.to_bits());
+	}
+	// Every exponent, and mantissas across each. All 4,294,967,296 values matched once.
+	let step = if cfg!(miri) { 40_000_003 } else { 4_001 };
+	for bits in (0..=u32::MAX).step_by(step) {
+		check(bits);
 	}
 }

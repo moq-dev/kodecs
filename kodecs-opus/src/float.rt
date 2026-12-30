@@ -6,7 +6,8 @@
 
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
-use std::simd::{LaneCount, Simd, SupportedLaneCount};
+use std::simd::prelude::*;
+use std::simd::{LaneCount, SupportedLaneCount};
 
 pub type Sample = MaybeNan<f32>;
 pub type Double = MaybeNan<f64>;
@@ -63,6 +64,16 @@ where
     values
 }
 
+/// The bits of each sample, which Rattle's SIMD floats don't give (kixel-ai/rattle#160).
+#[inline(always)]
+pub fn lane_bits(values: [Sample; 4]) -> i32x4 {
+    let mut bits = [0; 4];
+    for i in 0..4 {
+        bits[i] = values[i].to_bits().cast_signed();
+    }
+    i32x4::from_array(bits)
+}
+
 /// Rounds to nearest, as C's cast does.
 #[inline(always)]
 pub fn narrow(value: Double) -> Sample {
@@ -92,6 +103,31 @@ pub fn float2int(x: Sample) -> i32 {
         // Integral, infinite, or NaN, which `as` saturates or zeroes.
         x.cast()
     }
+}
+
+/// `FLOAT2INT16` of each: scale to 16 bits, round as [`float2int`] does, and saturate.
+///
+/// It works on the bits of the magnitudes, as mir2rs compares, casts, and rounds floats one by one (kixel-ai/snek#727,
+/// kixel-ai/rattle#155).
+#[inline(always)]
+pub fn float2int16(x: [Sample; 4]) -> [i16; 4] {
+    let bits = lane_bits(samples(lanes(x) * f32x4::splat(32768.0)));
+    let size = bits & i32x4::splat(0x7fff_ffff);
+    // Up to 32768.0, and 0 for a NaN, whose bits are past infinity's.
+    let full = i32x4::splat(0x4700_0000);
+    let size = size.simd_gt(i32x4::splat(0x7f80_0000)).select(i32x4::splat(0), size.simd_gt(full).select(full, size));
+    // Adding 2^23 rounds away the fraction and leaves the integer in the mantissa.
+    let mut sizes = [0.0; 4];
+    let bit_patterns = size.to_array();
+    for i in 0..4 {
+        sizes[i] = f32::from_bits(bit_patterns[i].cast_unsigned());
+    }
+    let sum = f32x4::from_array(sizes) + f32x4::splat(8_388_608.0);
+    let size = lane_bits(samples(sum)) & i32x4::splat(0x7f_ffff);
+    let sign = bits >> i32x4::splat(31);
+    let value = (size ^ sign) - sign;
+    let max = i32x4::splat(32767);
+    value.simd_gt(max).select(max, value).cast::<i16>().to_array()
 }
 
 /// C's cast to an integer, saturating where that is undefined.

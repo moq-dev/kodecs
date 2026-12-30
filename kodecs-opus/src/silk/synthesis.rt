@@ -3,7 +3,7 @@
 
 use super::channel::{Channel, FrameControl};
 use super::fixed::{
-    add_sat32, div32_varq, inverse32_varq, lshift_sat32, rand, rshift_round, sat16, smlawb, smulwb, smulww,
+    add_sat32, div32_varq, inverse32_varq, low32, lshift_sat32, rand, rshift_round, sat16, smlawb, smulwb, smulww,
 };
 use super::layout::Layout;
 use super::lpc;
@@ -148,6 +148,9 @@ fn long_term_prediction(
 
 /// Synthesizes `out` from the residual `res_q14` through the order `ORDER` filter `a_q12`, from the history in the first
 /// 16 of `s_lpc_q14` on.
+///
+/// Each output waits only for the product of the one before it. Its other products come first, which wrapping addition
+/// lets them.
 fn short_term_prediction<const ORDER: usize>(
     res_q14: &[i32; MAX_SUB_FRAME_LENGTH],
     a_q12: &[i16; MAX_LPC_ORDER],
@@ -155,15 +158,23 @@ fn short_term_prediction<const ORDER: usize>(
     out: &mut [i16],
     gain_q10: i32,
 )
-    requires { (ORDER ≤ 16) × (length out.old ≤ 80) }
+    requires { (0 < ORDER) × (ORDER ≤ 16) × (length out.old ≤ 80) }
 {
     let a_q12: [i16; ORDER] = core::slice::copy_chunk_at::<i16, ORDER>(a_q12, 0);
+    // From the oldest sample's on, as the history runs.
+    let mut reversed = [0i16; ORDER];
+    for j in 0..ORDER {
+        reversed[j] = a_q12[ORDER - 1 - j];
+    }
+    let mut s = s_lpc_q14[MAX_LPC_ORDER - 1];
     for i in 0..out.len() {
-        let mut pred_q10 = (ORDER as u32 >> 1).cast_signed();
-        for j in 0..ORDER {
-            pred_q10 = smlawb(pred_q10, s_lpc_q14[MAX_LPC_ORDER + i - 1 - j], a_q12[j] as i32);
+        let mut older_q10 = (ORDER as u32 >> 1).cast_signed() as i64;
+        for j in 0..ORDER - 1 {
+            let product = s_lpc_q14[MAX_LPC_ORDER - ORDER + i + j] as i64 * reversed[j] as i64;
+            older_q10 = older_q10.wrapping_add(product >> 16);
         }
-        let s = add_sat32(res_q14[i], lshift_sat32(pred_q10, 4));
+        let pred_q10 = smlawb(low32(older_q10), s, a_q12[0] as i32);
+        s = add_sat32(res_q14[i], lshift_sat32(pred_q10, 4));
         s_lpc_q14[MAX_LPC_ORDER + i] = s;
         out[i] = sat16(rshift_round(smulww(s, gain_q10), 8));
     }

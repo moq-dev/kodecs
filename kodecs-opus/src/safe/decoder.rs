@@ -150,7 +150,8 @@ impl Decoder {
 
 	/// Decode a nonempty packet into unclipped interleaved PCM, returning samples per channel.
 	/// The buffer must hold the whole packet and end on a channel boundary.
-	/// Samples beyond the packet stay untouched. An empty packet returns [`Error::InvalidPacket`].
+	/// Samples beyond the packet stay untouched. After an error, the others are unspecified.
+	/// An empty packet returns [`Error::InvalidPacket`].
 	/// For a lost packet, use [`Self::conceal_float`] or [`Self::decode_fec_float`].
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
 		self.floats(packet, pcm, DecodeMode::Decode)

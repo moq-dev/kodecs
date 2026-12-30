@@ -1,7 +1,9 @@
 //! Soft clipping, from libopus 1.6.1's src/opus.c.
 //! Copyright (c) 2011 Xiph.Org Foundation and 2024 Arm Limited.
 
-use crate::float::{ONE, Sample, ZERO, count, f};
+use crate::float::{ONE, Sample, ZERO, count, f, lane_bits};
+use core::slice::copy_chunk_at;
+use std::simd::prelude::*;
 
 /// Keeps a sample within a limit, except for a NaN.
 #[inline(always)]
@@ -20,11 +22,33 @@ fn bend(x: Sample, curve: Sample) -> Sample {
     x + curve * x * x
 }
 
+/// Whether any sample is past full scale, or a NaN.
+fn exceeds(pcm: &[Sample]) -> bool {
+    // Magnitudes order as their bits do, which compare in SIMD where mir2rs's floats don't yet (kixel-ai/snek#727).
+    let one = 0x3f80_0000;
+    let magnitude = 0x7fff_ffff;
+    let blocks = pcm.len() / 4;
+    let mut over = Mask::splat(false);
+    for i in 0..blocks {
+        let bits = lane_bits(copy_chunk_at::<Sample, 4>(pcm, 4 * i));
+        over |= (bits & i32x4::splat(magnitude)).simd_gt(i32x4::splat(one));
+    }
+    let mut rest = false;
+    for i in 4 * blocks..pcm.len() {
+        rest = rest || pcm[i].to_bits().cast_signed() & magnitude > one;
+    }
+    rest || over.any()
+}
+
 /// Soft clips interleaved PCM, carrying the last curve across the packet boundary.
 pub fn soft_clip(pcm: &mut [Sample], channels: usize, memory: &mut [Sample; 2])
     requires { (1 ≤ channels) × (channels ≤ 2) }
     ensures { length pcm.new ≡ length pcm.old }
 {
+    // Nearly every packet has nothing to clip.
+    if memory[0] == ZERO && memory[1] == ZERO && !exceeds(pcm) {
+        return;
+    }
     for i in 0..pcm.len() {
         pcm[i] = clamp(pcm[i], f(-2.0), f(2.0));
     }

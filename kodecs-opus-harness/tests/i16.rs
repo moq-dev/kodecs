@@ -68,6 +68,37 @@ fn clipping_before_channel_mapping() {
 	}
 }
 
+/// One stream whose channels aren't the output's in order must not take the path that skips routing.
+#[test]
+fn single_streams_route_their_channels() {
+	for spec in SPECS.iter().filter(|spec| spec.reference().mapping.streams == 1) {
+		let stream = spec.reference();
+		// Loud enough to clip.
+		for (coupled, table) in [
+			(1, vec![0]),
+			(1, vec![1]),
+			(1, vec![1, 0]),
+			(1, vec![0, 0]),
+			(0, vec![0, 0]),
+		] {
+			let config = DecoderConfig {
+				mapping: Mapping {
+					streams: 1,
+					coupled,
+					table,
+				},
+				..stream.decoder(12 * 256)
+			};
+			// Lose a few packets.
+			let packets = stream.packets.iter().take(48).enumerate();
+			compare(
+				&config,
+				packets.map(|(i, packet)| if i % 11 == 7 { &[][..] } else { packet }),
+			);
+		}
+	}
+}
+
 fn voice() -> EncoderConfig {
 	EncoderConfig {
 		sample_rate: 48_000,

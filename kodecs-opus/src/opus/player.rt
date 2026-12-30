@@ -1,13 +1,14 @@
 //! The multistream decoder, from libopus 1.6.1's src/opus_multistream_decoder.c.
 //! Copyright (c) 2011 Xiph.Org Foundation and Gregory Maxwell.
 
-use super::clip::{clamp, soft_clip};
+use super::clip::soft_clip;
 use super::stream::{DecodeError, OpusStream, opus_stream};
 use crate::config::SampleRate;
-use crate::float::{Sample, ZERO, f, float2int};
+use crate::float::{Sample, ZERO, float2int16};
 use crate::multistream::{capacity, duration, output_samples};
 use crate::packet::parse;
 use crate::silk::part_mut;
+use core::slice::{chunk_at_mut, copy_chunk_at};
 
 /// The samples per channel of the longest packet, 120 ms at 48 kHz.
 const MAX_SAMPLES: usize = 5760;
@@ -26,7 +27,46 @@ enum Output<'a> {
 /// Rounds to 16 bits, saturating.
 #[inline(always)]
 fn pcm16(sample: Sample) -> i16 {
-    float2int(clamp(sample * f(32768.0), f(-32768.0), f(32767.0))).max(-32768).min(32767) as i16
+    float2int16([sample; 4])[0]
+}
+
+/// [`pcm16`] of each sample.
+fn round_into(out: &mut [i16], pcm: &[Sample])
+    requires { length out.old ≡ length pcm.now }
+    ensures { length out.new ≡ length out.old }
+{
+    let blocks = pcm.len() / 4;
+    for i in 0..blocks {
+        *chunk_at_mut::<i16, 4>(out, 4 * i) = float2int16(copy_chunk_at::<Sample, 4>(pcm, 4 * i));
+    }
+    for i in 4 * blocks..pcm.len() {
+        out[i] = pcm16(pcm[i]);
+    }
+}
+
+/// Four samples of a channel, from the one at `at` on.
+#[inline(always)]
+fn gather(pcm: &[Sample], at: usize, channel: usize, channels: usize) -> [Sample; 4]
+    requires { (channel < channels) × (at + 4 ≤ length pcm.now / channels) }
+{
+    let mut four = [ZERO; 4];
+    for i in 0..4 {
+        let at = at + i;
+        four[i] = pcm[at * channels + channel];
+    }
+    four
+}
+
+/// Writes where [`gather`] reads.
+#[inline(always)]
+fn scatter(pcm: &mut [i16], at: usize, channel: usize, channels: usize, four: [i16; 4])
+    requires { (channel < channels) × (at + 4 ≤ length pcm.old / channels) }
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    for i in 0..4 {
+        let at = at + i;
+        pcm[at * channels + channel] = four[i];
+    }
 }
 
 impl Output<'_> {
@@ -34,17 +74,6 @@ impl Output<'_> {
         match self {
             Output::Float(pcm) => pcm.len(),
             Output::Int(pcm) => pcm.len(),
-        }
-    }
-
-    /// Prepares a stream's samples for the output. Only received packets advance or clear soft clipping.
-    fn received(&self, pcm: &mut [Sample], channels: usize, memory: &mut [Sample; 2])
-        requires { (1 ≤ channels) × (channels ≤ 2) }
-        ensures { length pcm.new ≡ length pcm.old }
-    {
-        match self {
-            Output::Float(_) => *memory = [ZERO; 2],
-            Output::Int(_) => soft_clip(pcm, channels, memory),
         }
     }
 
@@ -72,7 +101,13 @@ impl Output<'_> {
                 let samples = samples.min(pcm.len() / channels);
                 match from {
                     Some((input, source, stride)) if stride > 0 && source < stride => {
-                        for i in 0..samples.min(input.len() / stride) {
+                        let samples = samples.min(input.len() / stride);
+                        let blocks = samples / 4;
+                        for block in 0..blocks {
+                            let four = float2int16(gather(input, 4 * block, source, stride));
+                            scatter(pcm, 4 * block, channel, channels, four);
+                        }
+                        for i in 4 * blocks..samples {
                             pcm[i * channels + channel] = pcm16(input[i * stride + source]);
                         }
                     }
@@ -85,6 +120,49 @@ impl Output<'_> {
             }
         }
     }
+}
+
+/// Whether one stream of these channels is the output, sample for sample. A coupled stream isn't a mono output's.
+fn is_identity(table: &[u8], coded: usize) -> bool {
+    if table.len() != coded {
+        return false;
+    }
+    for channel in 0..table.len() {
+        if table[channel] as usize != channel {
+            return false;
+        }
+    }
+    true
+}
+
+/// Decodes one stream's part of the packet at the start of `rest`, conceals its loss, or recovers the gap before it, and
+/// gives the part's length. Only received packets advance soft clipping, or clear it for an output that doesn't `clip`.
+fn advance(
+    stream: &mut OpusStream,
+    rest: &[u8],
+    self_delimited: bool,
+    pcm: &mut [Sample],
+    clip: bool,
+    mode: DecodeMode,
+) -> Result<usize, DecodeError>
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    if mode == DecodeMode::Conceal {
+        stream.conceal(pcm)?;
+        return Ok(0);
+    }
+    let fec = mode == DecodeMode::Fec;
+    let Some(layout) = parse(rest, self_delimited) else { return Err(DecodeError::InvalidPacket) };
+    stream.decode(rest, &layout, pcm, fec)?;
+    if !fec {
+        if clip {
+            let coded = stream.channels();
+            soft_clip(pcm, coded, &mut stream.clip_memory);
+        } else {
+            stream.clip_memory = [ZERO; 2];
+        }
+    }
+    Ok(layout.consumed)
 }
 
 /// Decodes a packet of all `streams`, conceals a loss, or recovers the gap before a packet.
@@ -121,25 +199,42 @@ fn decode(
         };
     }
     let samples = samples.min(MAX_SAMPLES);
+    let identity = streams.len() == 1 && is_identity(table, streams[0].channels());
+    if identity {
+        if let Output::Float(pcm) = &mut out {
+            // Nothing to route or convert, so decode in place.
+            let len = samples * channels;
+            if len > pcm.len() {
+                return Err(DecodeError::BufferTooSmall);
+            }
+            advance(&mut streams[0], packet, false, part_mut(pcm, 0, len), false, mode)?;
+            return Ok(samples);
+        }
+    }
+    let clip = match &out {
+        Output::Float(_) => false,
+        Output::Int(_) => true,
+    };
     let mut rest = packet;
     let mut first: usize = 0;
     for n in 0..streams.len() {
+        let self_delimited = n + 1 < streams.len();
         let stream = &mut streams[n];
         let coded = stream.channels();
         if samples * coded > scratch.len() {
             return Err(DecodeError::BufferTooSmall);
         }
         let pcm = part_mut(scratch, 0, samples * coded);
-        if lost {
-            stream.conceal(pcm)?;
-        } else {
-            let Some(layout) = parse(rest, n + 1 < streams.len()) else { return Err(DecodeError::InvalidPacket) };
-            let stream = &mut streams[n];
-            stream.decode(rest, &layout, pcm, fec)?;
-            if !fec {
-                out.received(pcm, coded, &mut stream.clip_memory);
+        let consumed = advance(stream, rest, self_delimited, pcm, clip, mode)?;
+        rest = rest.split_at(consumed.min(rest.len())).1;
+        if identity {
+            if let Output::Int(out) = &mut out {
+                if pcm.len() > out.len() {
+                    return Err(DecodeError::BufferTooSmall);
+                }
+                round_into(part_mut(out, 0, pcm.len()), pcm);
+                return Ok(samples);
             }
-            rest = rest.split_at(layout.consumed.min(rest.len())).1;
         }
         for channel in 0..channels {
             let source = table[channel] as usize;

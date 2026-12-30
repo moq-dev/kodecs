@@ -35,9 +35,18 @@ fn output_configs(stream: &Stream) -> Vec<DecoderConfig> {
 	let native = stream.decoder(0);
 	let mut configs = Vec::new();
 	for sample_rate in [8_000, 12_000, 16_000, 24_000, 48_000] {
-		// A single stream decodes to mono or stereo; a multistream one to its own layout.
+		// A single stream decodes to mono or stereo, or one channel of a coupled stream; a multistream one to its own
+		// layout.
 		let mappings = if stream.mapping.streams == 1 {
-			vec![Mapping::family0(1).unwrap(), Mapping::family0(2).unwrap()]
+			vec![
+				Mapping::family0(1).unwrap(),
+				Mapping::family0(2).unwrap(),
+				Mapping {
+					streams: 1,
+					coupled: 1,
+					table: vec![0],
+				},
+			]
 		} else {
 			vec![stream.mapping.clone()]
 		};

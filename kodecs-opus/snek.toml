@@ -52,6 +52,7 @@ exports = [
   "kodecs_opus::celt::math::cos_norm",
   "kodecs_opus::kernels::floor_int_case",
   "kodecs_opus::float::float2int",
+  "kodecs_opus::float::float2int16",
   "kodecs_opus::opus::player::impl-Streams::new",
   "kodecs_opus::opus::player::impl-Streams::set_gain",
   "kodecs_opus::opus::player::impl-Streams::reset",

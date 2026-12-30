@@ -106,7 +106,6 @@ against `opurs` (`0.1.0`):
 
 ## Related
 
-- [decode-and-i16-fast-paths](/quest/m2/opus-perf-parity/decode-and-i16-fast-paths.md)
 - [adopt-mir2rs-codegen-and-evaluate-fma](/quest/m2/opus-perf-parity/adopt-mir2rs-codegen-and-evaluate-fma.md)
 - [kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) - `mir2rs` float SIMD comparison, `abs`, `min`/`max`, and cast fallbacks
 - [kixel-ai/rattle#155](https://github.com/kixel-ai/rattle/issues/155) - `core::hint::cold_path` and `floor`
