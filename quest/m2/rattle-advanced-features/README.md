@@ -18,9 +18,7 @@ Non-goals: adopting Linux-only `std::os::linux` / `std::thread` / `async` /
 crates here are sans-IO portable Rust/WASM translated via `mir2rs`, and Linux
 hardware drivers stay thin Rust FFI shells per `AGENTS.md` and `VISION.md`);
 modifying `unsafe` in `.rt` (e.g. `Simd::unchecked_*`, which remain forbidden
-in `.rt`); or duplicating work already owned by
-[rattle-port/kodecs-h264](/quest/m2/rattle-port/kodecs-h264/README.md) or
-anti-misuse-apis.
+in `.rt`).
 
 ## Plan
 
@@ -35,10 +33,7 @@ AnTT features):
   DSP/Opus-SIMD; keeping the audit as a report only; bundling into one
   monolith).
 - ✅ **Adopt `examples/zlib`'s untrusted-heuristic + verified-emitter split for
-  the `kodecs-h264` encoder port** (completed; updated directly in
-  `syntax-writer-and-cavlc.md`,
-  and
-  [kodecs-h264/README.md](/quest/m2/rattle-port/kodecs-h264/README.md);
+  the `kodecs-h264` encoder port** (completed;
   rejected: porting `f64` rate control and ME search heuristics into `.rt`;
   deferring until PR #801 lands).
 - ✅ **Vectorize `kodecs-opus` with bit-exact lane-parallel `std::simd` and

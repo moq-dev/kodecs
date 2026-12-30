@@ -30,10 +30,6 @@ include = [
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
 
-# Verus loads this proof crate directly rather than through Cargo.
-[package.metadata.cargo-shear]
-ignored-paths = ["verify/lib.rs"]
-
 [features]
 default = ["decode", "encode"]
 # The decoded picture buffer, for decoders of all kinds, such as kodecs-vaapi's.

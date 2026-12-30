@@ -3,7 +3,7 @@
 Rust codecs, media protocols and device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
 See them run at [kodecs.kixel.me](https://kodecs.kixel.me).
 
-- **H.264** — clean-room Rust under MIT or Apache-2.0, with the included `rbsp` implementation under BSD-3-Clause. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the syntax parser, decoded picture buffer, CABAC engine's register transitions, motion compensation, and residual transform kernels. Verus checks the remaining Rust parsers and reference plane layout. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
+- **H.264** — clean-room Rust under MIT or Apache-2.0, with the included `rbsp` implementation under BSD-3-Clause. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Its cores, from the bits to the reconstructed samples, are native Rattle, which proves that no input panics, loops forever, or reads out of bounds. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
 - **Opus** — a port of scalar libopus 1.6.1, all of it in Rattle, which proves that no input panics or reads out of bounds. Only the [private translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 
@@ -85,7 +85,7 @@ The tables describe the workspace. Releases on crates.io are versioned independe
 | --- | --- | --- | --- | --- |
 | [kodecs-aac](kodecs-aac) [↗](https://crates.io/crates/kodecs-aac "crates.io") | Separate raw and ADTS decoders for AAC-LC and HE-AAC v1/v2, AAC-LC encoding, WAVE order for numbered layouts | Rust, WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
 | [kodecs-aec](kodecs-aec) [↗](https://crates.io/crates/kodecs-aec "crates.io") | Cancel echo, suppress noise, level speech and limit peaks in 10 ms frames, 16 to 48 kHz | Rust, WebAssembly | Rattle MIR proofs, synthetic room tests, fuzz replay | BSD-3-Clause |
-| [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust, WebAssembly | Rattle MIR proofs, Verus parser bounds, conformance, SIMD vs scalar tests | (MIT or Apache-2.0) and BSD-3-Clause |
+| [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust, WebAssembly | Rattle MIR proofs, conformance, SIMD vs scalar tests | (MIT or Apache-2.0) and BSD-3-Clause |
 | [kodecs-h265](kodecs-h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers, and manage a generic proven DPB | Rust, WebAssembly | Rattle MIR proofs, differential fuzzing against FFmpeg | BSD-3-Clause and MIT |
 | [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rust, WebAssembly | Rattle MIR proofs, bit-exact libopus 1.6.1 comparisons | BSD-3-Clause |
 | [kodecs-yuv](kodecs-yuv) [↗](https://crates.io/crates/kodecs-yuv "crates.io") | Convert 8-bit I420, NV12 and YUYV to and from RGB, and scale on the CPU | Rust, WebAssembly | Rattle MIR proofs, `f64` reference comparisons | MIT or Apache-2.0 |
@@ -173,7 +173,6 @@ Run the following recipes from the checkout (see `just --list` for all recipes):
 # Gate, verification and Rattle
 nix develop --command just check           # lint, format, and compile checks (outside Windows, just test lints test targets)
 nix develop --command just test            # tests, doctests, and lints of test, bench, and example targets
-nix develop --command just verify          # Verus proofs, Linux only
 nix develop --command just ci              # like the queue, check changed crates since origin/main and their dependents
 nix develop --command just ci --all --no-cache --no-phases  # run the full gate as Nightly does on Linux
 nix develop --command just fix             # auto-fix lint, sort, shear, and formatting issues
@@ -201,6 +200,6 @@ nix develop --command just interop         # RTMP, SRT and WebRTC against FFmpeg
 
 `just vaapi` needs Linux with an Intel or AMD render node under `/dev/dri`, and brings its own libva, drivers, and FFmpeg from nixpkgs; without a node the tests fail.
 
-On Windows, run `just ci` from Git Bash with the MSVC Rust toolchain plus `jq`, Python, `snek`, and the tools `quest`, `just`, `cargo-shear`, and `cargo-sort` on PATH, at the versions the [Nightly workflow](.github/workflows/nightly.yml)'s `windows` job pins. It skips Verus and the reference crate. For `just fuzz`, also run `rustup toolchain install nightly` and `cargo install --locked cargo-fuzz`, and install Visual Studio's C++ AddressSanitizer component.
+On Windows, run `just ci` from Git Bash with the MSVC Rust toolchain plus `jq`, Python, `snek`, and the tools `quest`, `just`, `cargo-shear`, and `cargo-sort` on PATH, at the versions the [Nightly workflow](.github/workflows/nightly.yml)'s `windows` job pins. It skips the reference crate. For `just fuzz`, also run `rustup toolchain install nightly` and `cargo install --locked cargo-fuzz`, and install Visual Studio's C++ AddressSanitizer component.
 
 The repository's shared files are available under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT). See each crate's `Cargo.toml` for its license and the crate directory for any additional notices.

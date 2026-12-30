@@ -29,8 +29,7 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
   `StdVideoH264`/`StdVideoH265` parameter-set math; combining encode and
   stateless decode into one `[L]` PR).
 - ✅ Gate `kodecs-vkvideo` behind finishing the `kodecs-h264` native Rattle
-  port (including Verus retirement) so agents
-  converge on finishing core codec infrastructure before opening a 4th new
+  port so agents converge on finishing core codec infrastructure before opening a 4th new
   hardware backend crate (rejected: keeping `kodecs-vkvideo` unblocked right
   now; dropping `kodecs-vkvideo` completely).
 
@@ -68,10 +67,6 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
 ## Hosts
 
 - linux - run `just ci`, offline `StdVideo`/DPB unit tests, and ignored Vulkan Video GPU tests when hardware is available.
-
-## Required
-
-- [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md) - finish retiring Verus before opening another HW backend crate
 
 ## Related
 

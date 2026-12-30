@@ -1,5 +1,5 @@
 #![warn(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_cfg), doc(auto_cfg(hide(verus_keep_ghost))))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 //! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD, picture
 //! parameter sets, and slice headers, read and written, a [`Decoder`] for streams up to High
@@ -98,7 +98,7 @@ pub mod decode;
 #[cfg(feature = "dpb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dpb")))]
 pub mod dpb;
-#[cfg(all(feature = "encode", not(verus_keep_ghost)))]
+#[cfg(feature = "encode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "encode")))]
 pub mod encode;
 #[cfg(all(any(test, fuzzing), feature = "decode"))]
@@ -114,7 +114,7 @@ mod syntax;
 #[cfg(feature = "decode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 pub use decode::{Decoder, Decoding, Picture, PlaneRef, Yuv420};
-#[cfg(all(feature = "encode", not(verus_keep_ghost)))]
+#[cfg(feature = "encode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "encode")))]
 pub use encode::Encoder;
 pub use syntax::*;
@@ -177,7 +177,7 @@ mod tests {
 			// Decoding borrows the decoder mutably, so only a shared reference can cross an unwind.
 			check_ref::<Decoding<'_>>();
 		}
-		#[cfg(all(feature = "encode", not(verus_keep_ghost)))]
+		#[cfg(feature = "encode")]
 		check::<Encoder>();
 	}
 }

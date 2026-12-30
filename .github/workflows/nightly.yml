@@ -310,7 +310,7 @@ jobs:
       - *cargo-shim
       # The read-only Rattle gate can prove a new digest before Release uploads it.
       - name: Run every gate task
-        # A lint or quest-check failure must not skip verify or Miri in Nightly.
+        # A lint or quest-check failure must not skip Miri in Nightly.
         run: exec nix develop --command just ci --all --no-cache --no-phases
       - name: Check binary size budgets
         if: ${{ !cancelled() }}

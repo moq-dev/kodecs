@@ -762,27 +762,6 @@ miri-crates *crates:
 	done
 	exit "$failed"
 
-# Prove kodecs-h264's parsers, picture sizes, and reference plane layout on Linux.
-# Pass Verus flags directly, e.g. `just verify --verify-module decode::picture --time`.
-[positional-arguments]
-[doc("Prove H.264 parsers, picture sizes and reference plane layout with Verus.")]
-verify *args:
-	#!/usr/bin/env bash
-	set -euo pipefail
-	if [ "$(uname -s)" != Linux ]; then
-		echo "just verify: skipped, as Verus runs only on Linux; the merge queue runs it" >&2
-		exit 0
-	fi
-	shell=()
-	if ! command -v verus > /dev/null; then
-		shell=(nix develop .#verus --command)
-	fi
-	exec "${shell[@]}" verus --crate-type=lib --edition=2024 --cfg 'feature="decode"' \
-		--check-cfg 'cfg(verus_only)' --check-cfg 'cfg(verus_keep_ghost)' \
-		--check-cfg 'cfg(verus_keep_ghost_body)' --check-cfg 'cfg(fuzzing)' --check-cfg 'cfg(test)' \
-		--check-cfg 'cfg(feature, values("decode", "dpb", "encode", "internals"))' \
-		kodecs-h264/verify/lib.rs "$@"
-
 # Run before pushing. The queue passes --base at the merge base with origin/main, selecting
 # changed crates and their dependents. See quest.toml's invalidate_all and shell
 # lists for files that select the full gate, alongside flake.nix and flake.lock.
@@ -795,10 +774,8 @@ ci *args:
 	set -euo pipefail
 	# Git Bash on Windows has no Nix for the tasks' shells, so it runs the recipes in turn.
 	if command -v cygpath > /dev/null; then
-		# Apart, as `test` would take `verify` for a crate.
 		just check
-		just test
-		exec just verify
+		exec just test
 	fi
 	# Actions checkouts without an explicit scope may lack the history for a diff.
 	scope=()

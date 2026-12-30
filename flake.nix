@@ -246,29 +246,6 @@
           };
         });
 
-        # `just verify`'s Verus, on its own pinned toolchain (nix/verus.nix), so the
-        # default shell never fetches it. Verus releases only for Linux; elsewhere the
-        # shell refuses to start.
-        devShells.verus =
-          if pkgs.stdenv.hostPlatform.isLinux then
-            let
-              verus = pkgs.callPackage ./nix/verus.nix { inherit (pkgs) rust-bin; };
-            in
-            pkgs.mkShell {
-              packages = [
-                pkgs.just
-                verus
-                verus.toolchain
-              ];
-            }
-          else
-            pkgs.mkShell {
-              shellHook = ''
-                echo "the .#verus shell needs Linux: Verus releases only for it" >&2
-                exit 1
-              '';
-            };
-
         # `just vaapi`'s libva, VA-API drivers, and FFmpeg, from nixpkgs because a
         # distro's may leave H.264 and H.265 out (Fedora's Mesa and FFmpeg do), and
         # the shell's loader cannot dlopen a non-NixOS host's libva anyway.

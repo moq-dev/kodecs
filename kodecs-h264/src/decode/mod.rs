@@ -22,33 +22,24 @@ pub(crate) mod mc;
 pub(crate) mod picture;
 pub(crate) mod tables;
 
-#[cfg(all(any(test, feature = "internals"), not(verus_keep_ghost)))]
+#[cfg(any(test, feature = "internals"))]
 pub(crate) mod cabac;
-#[cfg(all(any(test, feature = "internals"), not(verus_keep_ghost)))]
+#[cfg(any(test, feature = "internals"))]
 pub(crate) mod cases;
-#[cfg(not(verus_keep_ghost))]
 pub(crate) mod deblock;
-#[cfg(not(verus_keep_ghost))]
 mod decoder;
-#[cfg(not(verus_keep_ghost))]
 mod error;
-#[cfg(all(any(test, feature = "encode"), not(verus_keep_ghost)))]
+#[cfg(any(test, feature = "encode"))]
 pub(crate) mod intra;
-#[cfg(not(verus_keep_ghost))]
 mod sei;
-#[cfg(not(verus_keep_ghost))]
 pub(crate) mod slice;
-#[cfg(not(verus_keep_ghost))]
 pub(crate) mod state;
-#[cfg(all(any(test, feature = "encode"), not(verus_keep_ghost)))]
+#[cfg(any(test, feature = "encode"))]
 pub(crate) mod transform;
-#[cfg(not(verus_keep_ghost))]
 mod unescape;
 
-#[cfg(not(verus_keep_ghost))]
 pub use decoder::{AccessUnit, Config, Decoder, Decoding};
-#[cfg(not(verus_keep_ghost))]
 pub use error::Error;
-#[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
+#[cfg(any(test, fuzzing))]
 pub use mc::fuzz::{Memory, kernels};
 pub use picture::{Picture, PlaneRef, Yuv420};

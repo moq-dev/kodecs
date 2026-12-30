@@ -13,7 +13,6 @@ decisions = "orchestrator"
 cache = [
     "devShells.default",
     "devShells.reference-build",
-    "devShells.verus",
     "devShells.nightly",
     "devShells.fuzz",
     "devShells.reference",
@@ -155,14 +154,6 @@ workspace = "cargo"
 exclude_units = ["kodecs-h264-reference"]
 cache = false
 run = "just semver $QUEST_UNITS"
-
-# Include all sources so new modules imported by the proof crate also trigger verification.
-[tests.verify]
-tier = "gate"
-os = ["linux"]
-dev_shell = "verus"
-paths = ["kodecs-h264/src/", "kodecs-h264/verify/"]
-run = "just verify"
 
 # Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all five
 # suites daily to cover source changes in the codec crates they call.

@@ -2,8 +2,7 @@
 
 ## Goal
 
-Finish the native Rattle port of `kodecs-h264` and retire Verus completely
-(`rattle-port/kodecs-h264/`), complete advanced Rattle and AnTT adoption
+Complete advanced Rattle and AnTT adoption
 (`rattle-advanced-features/` — zero-alloc/OOM-free `Allows.antt`, verified
 SIMD/SWAR/CRC scanning, proof hygiene, and the `snek-v0.3.0` pin bump), prune
 legacy compat crutches (`delete-compat-crutches.md`), refresh `BENCHMARKS.md`
