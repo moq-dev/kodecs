@@ -47,7 +47,11 @@ phase = "fast"
 cache = false
 paths = [
     "rattle/**",
-    "kodecs-*/",
+    "kodecs-aac/", "kodecs-aec/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
+    "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
+    "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
+    "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
+    "kodecs-*-harness/", "kodecs-h264-reference/",
     # A changed manifest runs the harness tests, which build the codecs.
     "inputs/",
     "**/snek.toml",
@@ -56,13 +60,26 @@ paths = [
 ]
 run = "just rattle-check"
 
-# Packaging chooses crates from QUEST_BASE, which isn't part of a non-workspace cache key.
+# Each miss tests exactly the named archives against their packaged dependencies.
 [tests.rattle-package]
 tier = "gate"
 phase = "main"
-cache = false
-paths = ["rattle/**", "kodecs-*/", "inputs/", "**/snek.toml", "just/rattle.just", "just/rattle.py"]
-run = "just rattle-package"
+workspace = "cargo"
+cpu_features = true
+exclude_units = [
+    "*-harness", "kodecs-h264-reference", "kodecs-nvenc",
+    "kodecs-alsa", "kodecs-mediacodec", "kodecs-mediafoundation", "kodecs-pipewire", "kodecs-v4l",
+]
+inputs = ["just/rattle.just", "just/rattle.py", "snek.toml"]
+run = "just rattle-package $QUEST_UNITS"
+
+# Cargo cannot see the Rattle-only dependency. Its users' Cargo dependents inherit these inputs.
+[tests.rattle-package.unit_inputs]
+kodecs-aac = ["rattle/rbsp/"]
+kodecs-h264 = ["rattle/rbsp/"]
+kodecs-h265 = ["rattle/rbsp/"]
+kodecs-mpegts = ["rattle/rbsp/"]
+kodecs-rtsp = ["rattle/rbsp/"]
 
 [tests.lint]
 tier = "gate"
@@ -70,7 +87,7 @@ phase = "fast"
 paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml", "site/", "scripts/size-budgets.json"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 # just/invariants.py also reads every manifest and Rust source, the demo's included.
-inputs = [".github/", ".release-plz.toml", "demo/", "just/invariants.py", "just/invariants_test.py", "just/rattle.py", "just/rattle_test.py"]
+inputs = [".github/", ".release-plz.toml", "demo/", "quest.toml", "just/invariants.py", "just/invariants_test.py", "just/rattle.py", "just/rattle_test.py"]
 run = "just lint"
 
 [tests.clippy]

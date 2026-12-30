@@ -89,6 +89,23 @@ class Invariants(unittest.TestCase):
         self.write("Cargo.toml", '[workspace.dependencies]\nmoq-mux = "1"\n')
         self.fails("moq-mux", "moq-net", "hang")
 
+    def test_rattle_gate_scoping(self):
+        self.write(
+            "quest.toml",
+            '[tests.rattle]\npaths = ["kodecs-new/", "kodecs-srt/"]\n'
+            '[tests.rattle-package.unit_inputs]\n kodecs-new = ["rattle/rbsp/"]\n',
+        )
+        self.write("kodecs-new/snek.toml", 'deps = ["rbsp"]\n')
+        self.assertEqual(invariants.check(self.root), [])
+        self.write(
+            "quest.toml",
+            '[tests.rattle]\npaths = []\n'
+            '[tests.rattle-package]\n'
+            '[tests.rattle-package.unit_inputs]\n',
+        )
+        self.fails("kodecs-new: add kodecs-new/", "kodecs-new: add rattle/rbsp/",
+                   "kodecs-srt: add kodecs-srt/")
+
     def test_mask(self):
         for code in (
             '"unsafe"',

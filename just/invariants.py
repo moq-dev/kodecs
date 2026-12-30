@@ -101,6 +101,21 @@ def check(root):
     read = lambda path: (root / path).read_text(encoding="utf-8")
     errors = []
 
+    quest = root / "quest.toml"
+    if quest.is_file():
+        config = tomllib.loads(quest.read_text(encoding="utf-8"))
+        rattle = config["tests"]["rattle"]
+        package = config["tests"]["rattle-package"]
+        paths = {path.rstrip("/") for path in rattle.get("paths", [])}
+        unit_inputs = package.get("unit_inputs", {})
+        for crate in sorted(path.removesuffix("/snek.toml") for path in files
+                            if path.startswith("kodecs-") and path.endswith("/snek.toml")):
+            if crate not in paths:
+                errors.append(f"{crate}: add {crate}/ to [tests.rattle].paths")
+            manifest = tomllib.loads(read(f"{crate}/snek.toml"))
+            if "rbsp" in manifest.get("deps", []) and "rattle/rbsp/" not in unit_inputs.get(crate, []):
+                errors.append(f"{crate}: add rattle/rbsp/ to [tests.rattle-package.unit_inputs]")
+
     crates = [path.removesuffix("/snek.toml") for path in files if path.endswith("/snek.toml")]
     for crate in crates:
         entries = [f"{crate}/src/{name}.rt" for name in ("main", "lib")]

@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 30
     environment: mir-write
     outputs:
-      scope: ${{ steps.plan.outputs.scope }}
+      package_scope: ${{ steps.plan.outputs.package_scope }}
     steps:
       - *checkout
       - &install-nix
@@ -69,12 +69,19 @@ jobs:
           QUEST_BASE: ${{ needs.detect.outputs.base }}
         run: nix develop .#release --command just mir scope
       - name: Check proofs and tracked MIR hashes
-        if: steps.plan.outputs.scope != 'unchanged'
-        run: nix develop .#release --command just mir
-      - name: Upload missing MIR (create only)
-        if: steps.plan.outputs.scope != 'unchanged'
-        run: nix develop .#release --command just mir upload
+        if: steps.plan.outputs.mir_crates != ''
         env:
+          MIR_CRATES: ${{ steps.plan.outputs.mir_crates }}
+        run: |
+          read -ra crates <<< "$MIR_CRATES"
+          nix develop .#release --command just mir check "${crates[@]}"
+      - name: Upload missing MIR (create only)
+        if: steps.plan.outputs.mir_crates != ''
+        run: |
+          read -ra crates <<< "$MIR_CRATES"
+          nix develop .#release --command just mir upload "${crates[@]}"
+        env:
+          MIR_CRATES: ${{ steps.plan.outputs.mir_crates }}
           SNEK_R2_ENDPOINT: ${{ secrets.SNEK_R2_ENDPOINT }}
           SNEK_R2_BUCKET: ${{ secrets.SNEK_R2_BUCKET }}
           SNEK_R2_ACCESS_KEY_ID: ${{ secrets.SNEK_R2_ACCESS_KEY_ID }}
@@ -97,8 +104,8 @@ jobs:
       - *install-nix
       - name: Build and test the crates.io archives offline without snek
         env:
-          QUEST_BASE: ${{ needs.mir.outputs.scope == 'changed' && needs.detect.outputs.base || '' }}
-        if: needs.mir.outputs.scope != 'unchanged'
+          QUEST_BASE: ${{ needs.mir.outputs.package_scope == 'changed' && needs.detect.outputs.base || '' }}
+        if: needs.mir.outputs.package_scope != 'unchanged'
         run: nix develop .#release --command just rattle-package
 
   release:

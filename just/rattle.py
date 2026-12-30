@@ -59,8 +59,8 @@ def quest_config():
     return tomllib.loads(Path("quest.toml").read_text(encoding="utf-8"))
 
 
-def changed_paths():
-    """List the paths this change touches, or None when the gate runs in full."""
+def diff_paths():
+    """Include local edits when running the same recipes by hand."""
     base = os.environ.get("QUEST_BASE")
     if not base:
         return None
@@ -69,6 +69,14 @@ def changed_paths():
                     ["git", "ls-files", "-oz", "--exclude-standard"]):
         paths = subprocess.check_output(command).split(b"\0")
         changed += [Path(os.fsdecode(path)) for path in paths if path]
+    return changed
+
+
+def changed_paths():
+    """List the paths this change touches, or None when the gate runs in full."""
+    changed = diff_paths()
+    if changed is None:
+        return None
     # Quest runs every Cargo task when one of these changes.
     repo = quest_config()["repo"]
     full = {Path(path) for path in ["flake.nix", "flake.lock", *repo["invalidate_all"], *repo["shell"]]}
@@ -90,37 +98,90 @@ def package_dir(crate):
     return crate if crate.parts[0] == "rattle" else Path(crate.parts[0])
 
 
-def release_scope(crates, root):
-    """Only reuse a verified baseline while every recorded MIR is public."""
-    changed = changed_paths()
+def release_changes():
+    """Return full-proof, full-package, and changed-path decisions independently."""
+    changed = diff_paths()
+    # Without a baseline we cannot rule out a toolchain change, even with public MIR.
     if changed is None or any(
-        path.match("just/rattle.*") or path == Path(".github/workflows/release.yml")
-        or (path.name == "snek.toml" and not path.exists())
+        path.as_posix() in {"snek.toml", "flake.nix", "flake.lock", "rust-toolchain.toml",
+                            ".github/workflows/release.yml"}
+        or path.parts[0] == "nix" or (path.parent == Path("just") and path.match("rattle.*"))
         for path in changed
     ):
-        return "full"
-    # Use snek's public availability check so new digests trigger proof, upload
-    # and full archive verification. The final fresh fetch still verifies bytes.
-    if subprocess.run(["snek", "upload", "--check"], cwd=root).returncode:
-        return "full"
-    if any(package_dir(crate) in path.parents for crate in crates for path in changed):
-        return "changed"
-    return "unchanged"
+        return True, True, changed
+    full_package = any(path.as_posix() in {"Cargo.toml", "Cargo.lock"}
+                       or (path.name == "snek.toml" and not path.exists()) for path in changed)
+    return False, full_package, changed
 
 
-def changed_crates(crates):
-    """Return publishable Cargo packages affected via Rattle or Cargo dependencies."""
-    changed = changed_paths()
-    touched = {name(crate) for crate in crates if changed is None or any(
-        package_dir(crate) in path.parents for path in changed
-    )}
-    if not touched:
-        return []
-    affected = reach(touched, dependents(rattle_dependencies(crates)))
-    packages = {path: p for path, p in workspace_packages().items() if p["publish"] != []}
-    roots = {package_dir(crate).resolve() for crate, manifest in crates.items()
-             if name(crate) in affected and "rs" in manifest} & packages.keys()
-    return sorted(path.relative_to(Path.cwd()) for path in reach(roots, dependents(dependencies(packages))))
+def missing_mir(crates, root):
+    """snek probes both MIR and line records with HEAD, without caching a GET miss."""
+    def missing(program):
+        result = subprocess.run(["snek", "upload", "--check", program], cwd=root,
+                                capture_output=True, text=True)
+        if not result.returncode:
+            return False
+        if f"of {program} (HTTP 404)" not in result.stderr:
+            sys.exit(result.stderr or f"snek upload --check {program} exited with {result.returncode}")
+        return True
+
+    programs = [name(crate) for crate, manifest in crates.items() if "rs" in manifest]
+    with ThreadPoolExecutor() as pool:
+        return [program for program, absent in zip(programs, pool.map(missing, programs)) if absent]
+
+
+def release_scope(crates, root):
+    prove_all, full_package, changed = release_changes()
+    if prove_all:
+        proofs = "all"
+    else:
+        selected = set(missing_mir(crates, root))
+        if changed is not None:
+            selected |= changed_proof_crates(crates, changed)
+        proofs = " ".join(name(crate) for crate in crates if name(crate) in selected)
+    if full_package:
+        packages = "full"
+    else:
+        packages = "changed" if changed_crates(crates, changed) else "unchanged"
+    return proofs, packages
+
+
+def changed_crates(crates, changed=None, units=()):
+    """Test explicit cache misses exactly, or follow changes through both dependency graphs."""
+    packages = workspace_packages()
+    publishable = {path: package for path, package in packages.items() if package["publish"] != []}
+    users = dependents(dependencies(publishable))
+    programs = {name(crate): package_dir(crate).resolve() for crate, manifest in crates.items()
+                if "rs" in manifest}
+    roots = set(programs.values()) & publishable.keys()
+    selected = reach(roots, users)
+    if units:
+        unknown = set(units) - {p["name"] for p in packages.values()}
+        if unknown:
+            sys.exit(f"unknown Cargo packages: {sorted(unknown)}")
+        selected = {path for path in selected if publishable[path]["name"] in units}
+    elif changed is not None:
+        owners = {parent for path in changed for parent in path.parents}
+        touched = {name(crate) for crate in crates if crate in owners}
+        affected = reach(touched, dependents(rattle_dependencies(crates)))
+        roots = {programs[program] for program in affected if program in programs}
+        roots |= {path.resolve() for path in owners} & packages.keys()
+        selected &= reach(roots, users)
+    return sorted(path.relative_to(Path.cwd()) for path in selected if packages[path]["publish"] != [])
+
+
+def changed_proof_crates(crates, changed):
+    """Return Rattle programs and Rattle dependents whose proof inputs changed."""
+    touched = {
+        name(crate) for crate in crates if any(
+            crate in path.parents and (
+                path.suffix in {".rt", ".antt"} or path.name == "snek.toml" or "mir" in path.parts
+            )
+            for path in changed
+        )
+    }
+    return {name(crate) for crate in crates
+            if name(crate) in reach(touched, dependents(rattle_dependencies(crates)))}
 
 
 def cargo_env():
@@ -462,7 +523,11 @@ def run(action, args, cleanup):
             sys.exit("no Rattle crates found")
         return
     if action == "package":
-        tested = changed_crates(crates)
+        if args:
+            tested = changed_crates(crates, units=args)
+        else:
+            _, full_package, changed = release_changes()
+            tested = changed_crates(crates, None if full_package else changed)
         if tested:
             package_in_copy(tested)
         return
@@ -515,6 +580,12 @@ def run(action, args, cleanup):
             return
         crates = unproven
 
+    if action in ("mir-check", "mir-upload") and args and args != ["all"]:
+        selected = {name(crate): crate for crate in crates}
+        if unknown := set(args) - selected.keys():
+            sys.exit(f"unknown Rattle crates: {sorted(unknown)}")
+        crates = [selected[program] for program in args]
+
     if action in ("check", "prove", "mir-check"):
         if not can_prove():
             sys.exit(
@@ -534,12 +605,13 @@ def run(action, args, cleanup):
         if action == "prove" and root != Path("."):
             update_records(root, crates, files)
     elif action == "mir-scope":
-        scope = release_scope(crates, root)
-        print(f"Release Rattle scope: {scope}")
+        mir_crates, package_scope = release_scope(crates, root)
+        print(f"Release proofs: {mir_crates or 'none'}, archives: {package_scope}")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print(f"scope={scope}", file=output)
+            print(f"mir_crates={mir_crates}", file=output)
+            print(f"package_scope={package_scope}", file=output)
     elif action == "mir-upload":
-        snek("upload")
+        snek("upload", *(name(crate) for crate in crates if "rs" in manifests[crate]))
     elif action == "mir-verify":
         snek("upload", "--check")
         with tempfile.TemporaryDirectory() as cache:

@@ -127,4 +127,3 @@ Decided 2026-12-30 (triage, `/quest-import` of
 - [#912](https://github.com/moq-dev/kodecs/issues/912) - live `report-run.sh` Nightly tracker that auto-closes on green Nightly
 - PR [934](https://github.com/moq-dev/kodecs/pull/934) - cached the separate `www.itu.int` TLS download failure from Nightly run `52774743321`
 - [mir-404-no-cache](/quest/m0/mir-404-no-cache.md) - Cloudflare Cache Rule stopping 404 edge caching on `mir.moq.dev`
-- [rattle-ci-scoping-and-caching](/quest/m0/rattle-ci-scoping-and-caching.md) - shrinks `Release` proving and packaging duration so the race window narrows too

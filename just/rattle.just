@@ -9,10 +9,12 @@ rattle-prove:
 	python just/rattle.py prove
 
 [doc("Test materialized crates.io archives offline with plain Cargo.")]
-rattle-package:
-	python just/rattle.py package
+[positional-arguments]
+rattle-package *crates:
+	python just/rattle.py package "$@"
 
 # Only the protected main workflow runs the upload step, with credentials scoped to it.
 [private]
-mir step="check":
-	python just/rattle.py {{quote("mir-" + step)}}
+[positional-arguments]
+mir step="check" *crates:
+	step=$1; shift; python just/rattle.py "mir-$step" "$@"
