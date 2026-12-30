@@ -1,0 +1,9 @@
+// The Worker is attached to kodecs.kixel.me already, and deploys keep it so. Naming the domain here would register it on each deploy, which
+// takes a token that can change the routes of all of kixel.me. A new Worker needs that once: `wrangler deploy --domain kodecs.kixel.me`.
+{
+	"name": "kodecs-kixel-me",
+	"compatibility_date": "2026-12-11",
+	"assets": { "directory": "./dist" },
+	"workers_dev": false,
+	"preview_urls": false
+}

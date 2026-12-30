@@ -1,0 +1,152 @@
+@font-face { font-family: Dela; src: url(fonts/DelaGothicOne.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: Instrument; src: url(fonts/InstrumentSans.woff2) format("woff2"); font-weight: 400 700; font-stretch: 75% 100%; font-display: swap }
+@font-face { font-family: Martian; src: url(fonts/MartianMono.woff2) format("woff2"); font-weight: 100 800; font-stretch: 75% 112.5%; font-display: swap }
+
+/* logo.js draws with the first line: the cream letters trail amber, orange, red and plum over navy. */
+:root {
+	--navy: #14203f; --cream: #fff4df; --amber: #ffc23c; --orange: #ff8a2b; --red: #e94b35; --plum: #8e2350;
+	--slate: #2b3c6b; --soft: #56607c; --line: #d9deea; --hover: #f0f3fa; --aside: #e6ebf6; --link: #b3301c;
+	--night: #0c1429; --night-soft: #a8b3cf;
+	background: var(--navy);
+	color: var(--navy);
+	font: 400 1.125rem/1.5 Instrument, system-ui, sans-serif;
+	-webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p, pre, ul, dl, dd, figure, table { margin: 0; padding: 0 }
+ul { list-style: none }
+a { color: inherit; text-underline-offset: .2em; text-decoration-thickness: .08em }
+button, input { font: inherit; color: inherit }
+button { cursor: pointer }
+h1, h2 { font-family: Dela, sans-serif; font-weight: 400; letter-spacing: -.02em; text-wrap: balance }
+h2 { font-size: clamp(min(2.1rem, 11vw), 5vw, 4rem); line-height: 1.12 }
+h3 { font-size: 1.25rem; line-height: 1.25; font-weight: 700 }
+p { text-wrap: pretty }
+code, pre, samp, output { font-family: Martian, monospace; font-stretch: 75% }
+code { font-size: .86em }
+.wrap { width: min(100% - 3rem, 1240px); margin-inline: auto }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 3px }
+::selection { background: var(--amber); color: var(--navy) }
+
+.hero { position: relative; color: #fff; background: var(--navy); padding-bottom: 3.5rem }
+.hero :focus-visible { outline-color: #fff }
+header { position: absolute; z-index: 1; inset: 0 0 auto; padding: 1.5rem 0 }
+header .wrap { display: flex; justify-content: flex-end; gap: 2rem; font-weight: 600 }
+header a { text-decoration: none }
+header a:hover { text-decoration: underline }
+#stage { display: block; width: 100%; background: var(--navy); touch-action: pan-y; cursor: pointer; image-rendering: pixelated }
+
+.knob { position: relative; padding-top: .6rem }
+.knob .row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .3rem 2rem }
+.knob label { font-weight: 600 }
+.knob div { display: flex; align-items: baseline; gap: 1rem }
+.knob button { border: 0; background: none; padding: 0; font-weight: 600; text-decoration: underline; text-underline-offset: .2em }
+.knob output { font-size: .8rem; font-weight: 400; font-variant-numeric: tabular-nums; min-height: 1.5em }
+input[type=range] { appearance: none; display: block; width: 100%; height: 2.6rem; margin: .5rem 0 0; background: none; cursor: grab }
+input[type=range]:active { cursor: grabbing }
+/* One tick for each quantizer. */
+input[type=range]::-webkit-slider-runnable-track { height: 1.5rem; background: repeating-linear-gradient(90deg, #fff 0 2px, transparent 2px calc((100% - 2px) / 51)) }
+input[type=range]::-moz-range-track { height: 1.5rem; background: repeating-linear-gradient(90deg, #fff 0 2px, transparent 2px calc((100% - 2px) / 51)) }
+input[type=range]::-webkit-slider-thumb { appearance: none; width: 2.6rem; height: 2.6rem; margin-top: -.55rem; background: var(--amber); border: 0; border-radius: 0 }
+input[type=range]::-moz-range-thumb { width: 2.6rem; height: 2.6rem; background: var(--amber); border: 0; border-radius: 0 }
+
+.pitch { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 1.5rem 4rem; align-items: end; margin-top: 2.6rem }
+h1 { font-size: clamp(2.5rem, 5.6vw, 4.7rem); line-height: 1 }
+.pitch p { font-size: 1.25rem; line-height: 1.45 }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.4rem }
+.actions button { border: 0; padding: .8em 1.15em; font-weight: 700; line-height: 1.2; background: var(--amber); color: var(--navy) }
+.actions button + button { background: var(--slate); color: #fff; font: 400 .92rem/1.4 Martian, monospace; font-stretch: 75% }
+.actions button:hover { box-shadow: inset 0 -4px var(--red) }
+
+figure { min-width: 0 }
+section { padding-block: clamp(4.5rem, 9vw, 7.5rem) }
+.split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 2.5rem clamp(2.5rem, 6vw, 6rem) }
+.lede { font-size: 1.3rem; line-height: 1.45; max-width: 38rem; margin-top: 1.4rem }
+.note { font-size: 1rem; margin-top: 1.5rem; max-width: 44rem }
+
+.match { background: #fff }
+.walls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem clamp(1.5rem, 4vw, 3.5rem); margin-top: 3.5rem }
+.wall h3 { display: flex; align-items: baseline; justify-content: space-between; font-size: 1.15rem }
+.wall b { font: 400 clamp(1.7rem, 3.4vw, 2.6rem)/1 Dela, sans-serif; font-variant-numeric: tabular-nums }
+.wall b small { font-size: .5em }
+.tiles { display: grid; grid-template-columns: repeat(11, 1fr); gap: 3px; margin-top: .9rem }
+.tiles i { aspect-ratio: 1; background: var(--navy) }
+.tiles i.bad { background: var(--orange) }
+.tiles i.on { outline: 3px solid var(--navy); outline-offset: 2px; position: relative; z-index: 1; box-shadow: 0 0 0 2px #fff }
+.says { min-height: 1.6em; margin-top: 1.5rem; font-size: 1rem }
+
+.proof { background: var(--night); color: #fff }
+.proof pre { align-self: start; overflow-x: auto; background: color-mix(in oklab, var(--night), #fff 9%); padding: 1.8rem 1.9rem; font-size: 1rem; line-height: 1.95; tab-size: 4 }
+.proof .vow { color: var(--amber) }
+.proof figcaption { margin-top: .9rem; font-size: 1rem; color: var(--night-soft) }
+.proof ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem clamp(1.5rem, 4vw, 3.5rem); margin-top: 4.5rem }
+.proof li h3 { font: 400 1.6rem/1.1 Dela, sans-serif; color: var(--amber) }
+.proof li p { margin-top: .7rem }
+
+.size { background: var(--amber) }
+.scale { --unit: .0116%; display: flex; align-items: flex-end; gap: 1.1%; margin-top: 3.5rem }
+.scale div { flex: none; width: calc(var(--side) * var(--unit)) }
+.scale span { display: block; aspect-ratio: 1; background: var(--navy) }
+.scale .ours span { background: var(--red) }
+/* The square root of each size in bytes. */
+.libavcodec { --side: 4439.5 }
+.x264 { --side: 1519.1 }
+.openh264 { --side: 1272.8 }
+.ours { --side: 976.6 }
+.scale strong, .scale em { display: block; font-style: normal; font-size: 1rem; line-height: 1.35; white-space: nowrap }
+.scale strong { font-weight: 700 }
+.scale em { margin-bottom: .55rem; font-variant-numeric: tabular-nums }
+
+.crates { background: #fff }
+.crates table { width: 100%; border-collapse: collapse; margin-top: 3rem }
+.crates caption { text-align: left; font: 400 1.6rem/1.2 Dela, sans-serif; padding-bottom: .6rem }
+.crates tr { border-top: 1px solid var(--line) }
+.crates tr:hover { background: var(--hover) }
+.crates th, .crates td { text-align: left; font-weight: 400; padding: .72rem 1rem .72rem 0; vertical-align: baseline }
+.crates th { width: 15.5rem; white-space: nowrap }
+.crates th a { font: 500 .95rem/1.4 Martian, monospace; font-stretch: 75%; text-decoration: none }
+.crates th a:hover { text-decoration: underline }
+.crates td:nth-child(3) { width: 9.5rem; color: var(--soft) }
+.crates td:last-child { width: 9rem; text-align: right; padding-right: 0; white-space: nowrap }
+.add { border: 0; background: none; padding: 0; font: 400 .82rem/1.4 Martian, monospace; font-stretch: 75%; color: var(--link); text-decoration: underline; text-underline-offset: .25em }
+.soon { font-size: .95rem; color: var(--soft) }
+
+.wont { background: var(--aside) }
+.wont dl { display: grid; gap: 1.6rem }
+.wont dt { font-weight: 700; font-size: 1.25rem }
+.wont dd { margin-top: .2rem }
+
+footer { background: var(--navy); color: #fff; padding-block: 4rem 3rem }
+footer .wrap { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2rem 4rem; align-items: end }
+footer p { max-width: 36rem }
+footer ul { display: flex; flex-wrap: wrap; gap: .5rem 1.75rem; font-weight: 600 }
+/* A full-range I420 frame of all 0x00 is this green, and of all 0xFF is this pink. */
+.bytes { display: flex; gap: .75rem; margin-bottom: 1.2rem }
+.bytes button { width: 3.6rem; height: 3.6rem; padding: .4rem; display: flex; font: 500 .75rem/1 Martian, monospace; font-stretch: 75%; border: 0; background: #008700; color: #fff }
+.bytes button + button { background: #ff79ff; color: #111 }
+.bytes button:hover { transform: translateY(-3px) }
+
+@media (max-width: 860px) {
+	.pitch, .split { grid-template-columns: minmax(0, 1fr) }
+	.crates td:nth-child(3) { display: none }
+	.wall h3 { flex-direction: column; gap: .3rem }
+	.scale { --unit: .0104% }
+	.crates th { width: 12.5rem }
+}
+@media (max-width: 620px) {
+	.wrap { width: calc(100% - 2.25rem) }
+	header .wrap { justify-content: space-between; gap: .6rem; font-size: min(1rem, 4.4vw); white-space: nowrap }
+	.walls, .proof ul { grid-template-columns: minmax(0, 1fr) }
+	.tiles { grid-template-columns: repeat(20, 1fr) }
+	.scale { --unit: .0195%; flex-wrap: wrap; gap: 1.5rem 1rem }
+	.scale strong, .scale em { font-size: .9rem }
+	.crates table, .crates tbody { display: block }
+	.crates caption { display: block }
+	.crates tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: .75rem; padding: .8rem 0 }
+	.crates th, .crates td { width: auto; padding: 0 }
+	.crates th { white-space: normal; overflow-wrap: anywhere }
+	.crates th a { font-size: .85rem }
+	.crates .soon { font-size: .85rem }
+	.crates td:nth-child(2) { order: 3; grid-column: 1 / -1; margin-top: .2rem }
+	footer .wrap { grid-template-columns: minmax(0, 1fr) }
+}

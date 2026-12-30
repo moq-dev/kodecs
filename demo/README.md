@@ -36,13 +36,7 @@ The inspector sums elapsed time in the first four WASM `Decoder.decode` calls, i
 
 The full H.264, H.265, MP4 and Opus module measured **863,903 bytes** after `wasm-opt -Oz` and **344,295 bytes** with Brotli quality 11. These sizes exclude JS and fixtures. The build used Rust 1.98.1, wasm-bindgen 0.2.130 and Binaryen 133. For the smaller H.264 decode-only probe and native results, see the [benchmark report](../BENCHMARKS.md).
 
-## Cloudflare Pages
+## Publishing
 
-Cloudflare Pages build workers do not provide this repository's Nix shell. Build the static artifact in CI or locally with `nix develop .#demo --command just demo-build`, then publish the resulting `demo/dist` directory with Wrangler.
-
-```sh
-nix develop .#demo --command just demo-build
-nix shell nixpkgs#wrangler --command wrangler pages deploy demo/dist --project-name kodecs-browser-lab
-```
-
-[`web/_headers`](web/_headers) sets the Content Security Policy on Pages. A Pages project can also deploy an uploaded `demo/dist` artifact from CI.
+[`site.yml`](../.github/workflows/site.yml) publishes the lab to <https://kodecs.kixel.me/lab/> with the rest of the site.
+[`site/public/_headers`](../site/public/_headers) sets the Content Security Policy for both, and the smoke test serves it.

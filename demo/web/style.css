@@ -1,11 +1,11 @@
 :root {
   color-scheme: dark;
   font: 16px/1.45 system-ui, sans-serif;
-  --line: #2a3442;
-  --muted: #a5b2c4;
-  --mint: #71e8c7;
-  color: #f2f6fa;
-  background: #0c1017;
+  --line: #2b3c6b;
+  --muted: #a8b3cf;
+  --amber: #ffc23c;
+  color: #fff;
+  background: #0c1429;
 }
 * { box-sizing:border-box }
 [hidden] { display:none !important }
@@ -17,11 +17,12 @@ header { padding:30px 0 }
 h1, h2, h3, p, dl, dd { margin:0 }
 h1 { font-size:22px; font-weight:780; letter-spacing:-.04em }
 h1 span { color:var(--muted); font-weight:400 }
+h1 a { display:flex; align-items:center; gap:inherit; color:inherit }
 h1 img { width:30px }
 h2 { font-size:clamp(25px,4vw,36px); letter-spacing:-.045em; line-height:1.1 }
 h3 { font-size:17px; font-weight:560; margin:0 0 14px }
 canvas+h3, p+h3, dl { margin-top:22px }
-a, strong.ok, output, #pixel-match { color:var(--mint) }
+a, strong.ok, output, #pixel-match { color:var(--amber) }
 a { text-decoration:none }
 p, dt, footer, small, .title span, #paging, nav button { color:var(--muted) }
 p,footer { font-size:14px }
@@ -31,38 +32,38 @@ small, .title span, output, dd, #progress, #monitor, #nal-breakdown, #wasm-badge
 dd, small, .title span { text-align:right }
 nav { border-block:1px solid var(--line); justify-content:flex-start; gap:3vw }
 button, .file {
-  font:inherit; font-size:14px; font-weight:520; cursor:pointer; background:#18202b;
-  border:1px solid #3c4756; padding:10px 16px; border-radius:8px; color:inherit;
+  font:inherit; font-size:14px; font-weight:520; cursor:pointer; background:#1b2a50;
+  border:1px solid #3d5188; padding:10px 16px; border-radius:8px; color:inherit;
 }
-button:hover, .file:hover, .file:focus-within { border-color:var(--mint) }
+button:hover, .file:hover, .file:focus-within { border-color:var(--amber) }
 button:disabled { opacity:.45; cursor:default }
-button[aria-pressed=true] { border-color:var(--mint); color:var(--mint); background:#133133 }
-button.primary { background:var(--mint); color:#04211a }
+button[aria-pressed=true] { border-color:var(--amber); color:var(--amber); background:#2b2c3a }
+button.primary { background:var(--amber); color:#14203f }
 nav button, nav button[aria-pressed=true] {
   background:transparent; border:0; border-radius:0; border-bottom:3px solid transparent; padding:16px 0 14px;
 }
-nav button[aria-pressed=true] { border-color:var(--mint) }
+nav button[aria-pressed=true] { border-color:var(--amber) }
 nav button b { font-size:16px; margin-left:4px; font-weight:600 }
 .title { margin:32px 0 20px; flex-wrap:wrap }
 .toolbar { justify-content:flex-start; flex-wrap:wrap; gap:8px; margin-bottom:16px }
-.file { flex:1; text-align:center; min-width:215px; position:relative; border-style:dashed; color:var(--mint); background:none }
+.file { flex:1; text-align:center; min-width:215px; position:relative; border-style:dashed; color:var(--amber); background:none }
 .file input { position:absolute; inset:0; width:100%; opacity:0; cursor:pointer }
 .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
-article { margin-bottom:16px; padding:clamp(16px,2.4vw,25px); background:#141b25; border:1px solid var(--line); border-radius:16px; min-width:0 }
-canvas { display:block; width:100%; background:#090e15; border-radius:8px }
+article { margin-bottom:16px; padding:clamp(16px,2.4vw,25px); background:#14203f; border:1px solid var(--line); border-radius:16px; min-width:0 }
+canvas { display:block; width:100%; background:#080e1e; border-radius:8px }
 #yuv-canvas { max-height:350px; object-fit:contain }
-#macroblocks { background:repeating-linear-gradient(0deg,#0e151f,#0e151f 24%,#22303f 25%); margin-bottom:12px; border-radius:0 }
+#macroblocks { background:repeating-linear-gradient(0deg,#0c1429,#0c1429 24%,#2b3c6b 25%); margin-bottom:12px; border-radius:0 }
 strong { display:block; font-size:clamp(22px,3vw,31px); letter-spacing:-.04em; margin-top:16px; font-weight:580 }
 dl div, details { border-top:1px solid var(--line); padding:10px 0; font-size:14px }
 dl+p { margin-top:16px }
-summary { cursor:pointer; color:#c6d3e1; font-size:14px; font-weight:550 }
+summary { cursor:pointer; color:#d9deea; font-size:14px; font-weight:550 }
 summary small { float:right }
-pre { white-space:pre-wrap; overflow-wrap:anywhere; color:#ffcb84; font-size:13px; line-height:1.55 }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; color:#fff4df; font-size:13px; line-height:1.55 }
 #paging { margin-top:16px; text-align:center }
 #page { margin:0 10px }
 label:not(.file) { display:block; margin:20px 0; font-size:15px }
 output { float:right }
-input { accent-color:var(--mint) }
+input { accent-color:var(--amber) }
 input[type=range] { display:block; width:100%; margin:10px 0 0; cursor:pointer }
 .error, .error summary, .title .error { color:#ff907e }
 footer { padding:22px 0 40px; margin-top:30px; border-top:1px solid var(--line) }

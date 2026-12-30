@@ -258,10 +258,11 @@ jobs:
       - name: Test
         run: exec nix develop .#just --command just reference
 
-  # The browser lab in headless Chromium, comparing kodecs-h264's pixels with WebCodecs'. It builds
+  # The browser lab in headless Chromium, comparing kodecs-h264's pixels with WebCodecs', and the
+  # site around it, comparing what it says with this repository. It builds
   # without mbx, so it needs no OIDC token.
   demo:
-    name: Browser lab
+    name: Browser lab and site
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 30
@@ -279,7 +280,7 @@ jobs:
             max-jobs = auto
 
       - name: Test
-        run: exec nix develop .#demo --command just demo-test
+        run: exec nix develop .#demo --command just demo-test site-test
 
   # Catch missing task inputs and interactions between crates the queue checked separately.
   # The full gate includes all five FFI crates under Miri.

@@ -14,3 +14,4 @@ paths:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/release.yml: *concurrency-queue
+  .github/workflows/site.yml: *concurrency-queue

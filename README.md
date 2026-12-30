@@ -1,6 +1,7 @@
 # kodecs
 
 Rust codecs, media protocols and Linux device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
+See them run at [kodecs.kixel.me](https://kodecs.kixel.me).
 
 - **H.264** — clean-room Rust under MIT or Apache-2.0, with the included `rbsp` implementation under BSD-3-Clause. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the syntax parser, decoded picture buffer, CABAC engine's register transitions, motion compensation, and residual transform kernels. Verus checks the remaining Rust parsers and reference plane layout. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
 - **Opus** — a port of scalar libopus 1.6.1, all of it in Rattle, which proves that no input panics or reads out of bounds. Only the [private translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
@@ -116,9 +117,9 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 
 ## Browser lab
 
-The [browser lab](demo/README.md) runs locally. Inspect H.264 or H.265 syntax, compare decoded H.264
+The [browser lab](https://kodecs.kixel.me/lab/) runs on your own machine. Inspect H.264 or H.265 syntax, compare decoded H.264
 pixels with WebCodecs, listen to Opus with simulated packet loss, or tune a live H.264 encoder.
-On Linux, build the site from the workspace and open <http://127.0.0.1:8000> after starting the server.
+On Linux, [build it](demo/README.md) from the workspace and open <http://127.0.0.1:8000> after starting the server.
 
 ```sh
 nix develop .#demo --command just demo-build
@@ -132,7 +133,16 @@ and `kodecs-webrtc`. `kodecs-h264` is also checked as syntax only (`--no-default
 decode only (`--no-default-features --features decode`).
 `just test` runs the first five in Node too, scalar and `+simd128`, and checks that each gives the same
 answers as native Rust.
-The lab's [Rust bindings](demo/wasm/src/lib.rs) live in a separate Cargo workspace.
+The [lab's](demo/wasm/src/lib.rs) and [logo's](site/wasm/src/lib.rs) Rust bindings each live in a separate Cargo workspace.
+
+[`site/`](site/public) holds [kodecs.kixel.me](https://kodecs.kixel.me), which [`site.yml`](.github/workflows/site.yml) publishes from `main`
+with the lab in it. `just lint` fails when the page's crates, conformance
+results, sizes or quoted source differ from this repository's.
+
+```sh
+nix develop .#demo --command just site-test  # build site/dist and drive it in headless Chromium
+python3 -m http.server --bind 127.0.0.1 --directory site/dist
+```
 
 ## Development
 

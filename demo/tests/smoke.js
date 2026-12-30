@@ -1,34 +1,13 @@
 import assert from "node:assert/strict";
-import {chromium} from "playwright-core";
 import {difference} from "../web/media.js";
+import {open, watch} from "./serve.js";
 
 const root = process.cwd() + "/demo/dist";
-// Serve the deployed CSP, which Workers and the AudioWorklet take from their own responses.
-const [route, ...lines] = (await Bun.file(root+"/_headers").text()).trimEnd().split("\n");
-assert.equal(route,"/*");
-const headers = Object.fromEntries(lines.map(line => line.trim().split(/: (.*)/,2)));
-assert.match(headers["Content-Security-Policy"],/^default-src 'none'/);
-const server = Bun.serve({
-  hostname: "127.0.0.1",
-  port: 0,
-  async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const file = Bun.file(root + (path === "/" ? "/index.html" : path));
-    return await file.exists() ? new Response(file,{headers}) : new Response(null,{status:404});
-  }
-});
-const errors = [];
-let browser, page;
+const {server, browser} = await open(root,"--enable-unsafe-swiftshader","--use-fake-device-for-media-stream","--use-fake-ui-for-media-stream");
+let errors, page;
 try {
-  browser = await chromium.launch({
-    executablePath:Bun.which("chromium"),
-    args:["--enable-unsafe-swiftshader","--use-fake-device-for-media-stream","--use-fake-ui-for-media-stream"]
-  });
   page = await browser.newPage();
-  page.on("console",m => { if (m.type() === "error") errors.push(m.text()); });
-  page.on("pageerror",e => errors.push(e.message));
-  page.on("requestfailed",r => errors.push(r.url()+" "+r.failure().errorText));
-  page.on("response",r => { if (!r.ok()) errors.push(r.url()+" "+r.status()); });
+  errors = watch(page);
   const get = id => page.locator("#"+id).textContent();
   const wait = async (id,pattern) => {
     await page.waitForFunction(([id,re]) => {
@@ -224,6 +203,6 @@ try {
   console.error(errors,await page?.locator("section:visible").innerText());
   throw error;
 } finally {
-  await browser?.close();
+  await browser.close();
   server.stop();
 }

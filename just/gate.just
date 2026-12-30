@@ -195,6 +195,7 @@ lint:
 			exit 1
 		fi
 	done <<< "$links"
+	python site/check.py
 
 # Cargo package names can differ from their directories under rattle/.
 [private]

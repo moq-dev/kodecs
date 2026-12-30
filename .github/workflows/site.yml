@@ -1,0 +1,57 @@
+name: Site
+
+# Tests kodecs.kixel.me, browser lab included, and publishes it when it changes on `main`, or when a release bumps a crate, as
+# `just site-test` and `just deploy-site` do by hand. Other codec changes wait for their release. Pull requests don't run this.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - demo/**
+      - just/demo.just
+      - just/site.just
+      - llms.txt
+      - kodecs-*/Cargo.toml
+      - rattle/*/Cargo.toml
+      - .github/workflows/site.yml
+
+permissions:
+  contents: read
+
+# One at a time, and none stopped or dropped, which Report would take for a failure. Each takes `main` as it is when it starts, so the last
+# to run publishes the newest site.
+concurrency:
+  group: site
+  queue: max
+
+jobs:
+  deploy:
+    if: github.repository == 'moq-dev/kodecs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Only jobs on `main` get this environment's secrets. Its Cloudflare token can edit this one Worker, and nothing else.
+    environment:
+      name: site
+      url: https://kodecs.kixel.me
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      - name: Test
+        run: exec nix develop .#demo --command just site-test
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: exec nix develop .#just --command just deploy-site

@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>kodecs · Media codecs in Rust</title>
+	<meta name="description" content="H.264, Opus and AAC in Rust, with the containers and protocols to ship them. The parsers are proven never to panic or read out of bounds.">
+	<meta name="theme-color" content="#14203f">
+	<link rel="canonical" href="https://kodecs.kixel.me/">
+	<link rel="describedby" href="/llms.txt">
+	<link rel="icon" href="favicon.svg">
+	<link rel="apple-touch-icon" href="touch.png">
+	<meta property="og:title" content="kodecs · Media codecs in Rust. No C.">
+	<meta property="og:description" content="H.264, Opus and AAC, with the containers and protocols to ship them.">
+	<meta property="og:url" content="https://kodecs.kixel.me/">
+	<meta property="og:image" content="https://kodecs.kixel.me/og.png">
+	<meta property="og:image:alt" content="The word kodecs in cream on navy, trailing amber, orange, red and plum, above the words Media codecs in Rust. No C.">
+	<meta name="twitter:card" content="summary_large_image">
+	<link rel="preload" href="fonts/DelaGothicOne.woff2" as="font" type="font/woff2" crossorigin>
+	<link rel="stylesheet" href="style.css">
+	<script type="module" src="page.js"></script>
+	<script type="module" src="logo.js"></script>
+</head>
+<body>
+<div class="hero">
+	<header><nav class="wrap" aria-label="Main">
+		<a href="#crates">Crates</a><a href="#proof">Proofs</a><a href="/lab/">Browser lab</a><a href="https://github.com/moq-dev/kodecs">GitHub</a>
+	</nav></header>
+	<canvas id="stage" width="320" height="128" role="img" aria-label="kodecs"></canvas>
+	<div class="wrap">
+		<div class="knob">
+			<div class="row">
+				<label for="qp">This logo is a live H.264 stream. Drag to crush it.</label>
+				<div><output id="stats" for="qp" aria-live="off">Loading the codec</output><button id="pause" type="button">Pause</button></div>
+			</div>
+			<input id="qp" type="range" min="0" max="51" value="51">
+		</div>
+		<div class="pitch">
+			<h1>Media codecs in Rust. No&nbsp;C.</h1>
+			<div>
+				<p>H.264, Opus and AAC, with the containers and protocols to ship them. The parsers are proven never to panic or read out of bounds.</p>
+				<div class="actions">
+					<button type="button" data-copy="Read https://kodecs.kixel.me/llms.txt, then find where this repository calls FFmpeg, OpenH264, x264, libopus or another C media library. Replace one use with the matching kodecs crate, keep the tests passing, and say what kodecs doesn’t cover.">Copy agent prompt</button>
+					<button type="button" data-copy="cargo add kodecs-h264">cargo add kodecs-h264</button>
+				</div>
+			</div>
+		</div>
+	</div>
+</div>
+
+<section class="match" id="match">
+	<div class="wrap">
+		<h2>Every pixel of every stream.</h2>
+		<p class="lede">The ITU publishes test streams with the exact pictures that a correct H.264 decoder outputs. 99 of them use the features we support, and we match all 99, bit for bit. The <a href="/lab/">browser lab</a> checks our pixels against your browser’s, on your own file.</p>
+		<div class="walls" id="walls">
+			<div class="wall"><h3>kodecs-h264<b>99<small>/99</small></b></h3><div class="tiles" role="img" aria-label="kodecs-h264 matches 99 of 99 streams"></div></div>
+			<div class="wall"><h3>FFmpeg<b>99<small>/99</small></b></h3><div class="tiles" role="img" aria-label="FFmpeg matches 99 of 99 streams"></div></div>
+			<div class="wall"><h3>OpenH264<b>56<small>/99</small></b></h3><div class="tiles" role="img" aria-label="OpenH264 matches 56 of 99 streams" id="openh264"></div></div>
+		</div>
+		<p class="says" id="says" aria-live="polite">Point at a square to see its stream.</p>
+	</div>
+</section>
+
+<section class="proof" id="proof">
+	<div class="wrap">
+		<div class="split">
+			<div>
+				<h2>A bad packet is just a bad packet.</h2>
+				<p class="lede">Codecs read bytes from strangers. Ours are built on cores in <a href="https://snek.kixel.me">Rattle</a>, where a function states what it needs and what it promises, and the compiler wants a proof of both.</p>
+				<p class="lede">Send garbage and you get a typed error. Not a crash, and not somebody else’s memory.</p>
+			</div>
+			<figure>
+<pre tabindex="0"><code>pub fn put&lt;T: Copy&gt;(to: &amp;mut [T], at: usize, from: &amp;[T])
+<span class="vow">    requires { at + length from.now ≤ length to.old }
+    ensures { length to.new ≡ length to.old }</span>
+{
+    for i in 0..from.len() {
+        to[at + i] = from[i];
+    }
+}</code></pre>
+				<figcaption>From <a href="https://github.com/moq-dev/kodecs/blob/main/kodecs-opus/src/silk.rt">kodecs-opus</a>. A caller that can’t prove the write fits doesn’t compile.</figcaption>
+			</figure>
+		</div>
+		<ul>
+			<li><h3>Proven</h3><p>The Rattle cores always finish, never panic, and never read or write out of bounds. For every input, not just the ones we thought of. Verus checks the H.264 parsers that are still Rust.</p></li>
+			<li><h3>Tested</h3><p>What comes after the proof: the generated Rust, SIMD against scalar, 32-bit and WebAssembly, against reference decoders and fuzzers.</p></li>
+			<li><h3>Neither</h3><p>Your GPU driver. The device crates load the vendor’s library at runtime, and that’s still the vendor’s library.</p></li>
+		</ul>
+	</div>
+</section>
+
+<section class="size" id="size">
+	<div class="wrap">
+		<h2>Drawn to scale.</h2>
+		<p class="lede">Each square’s area is the compiled code you ship to play or record H.264.</p>
+		<div class="scale">
+			<div class="libavcodec"><strong>libavcodec</strong><em>19.7 MB</em><span></span></div>
+			<div class="x264"><strong>x264</strong><em>2.3 MB</em><span></span></div>
+			<div class="openh264"><strong>OpenH264</strong><em>1.6 MB</em><span></span></div>
+			<div class="ours"><strong>kodecs-h264</strong><em>954 KB</em><span></span></div>
+		</div>
+		<p class="note">On x86-64 Linux. The other three are each library’s code section, and ours is what it adds to a stripped program. libavcodec holds hundreds of codecs, and this build has them all. x264 only encodes. In a browser, our decoder alone is <span id="wasm">90 KB</span> with Brotli. <a href="https://github.com/moq-dev/kodecs/blob/main/scripts/bench-size.sh">How we measured</a></p>
+	</div>
+</section>
+
+<section class="crates" id="crates">
+	<div class="wrap">
+		<h2>Take one. Leave the rest.</h2>
+		<p class="lede">Each crate stands alone, so you only build the ones you name. The protocols never open a socket or read a clock, so they fit whatever runtime you have. Every license is permissive.</p>
+		<table><caption>Codecs</caption><tbody>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-h264">kodecs-h264</a></th><td>Decode progressive 8-bit 4:2:0 up to High. Encode Baseline and Main in real time.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-h264">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-opus">kodecs-opus</a></th><td>Encode mono and stereo, decode multistream. Matches libopus 1.6.1 bit for bit.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-opus">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-aac">kodecs-aac</a></th><td>Decode AAC-LC and HE-AAC v1 and v2. Encode AAC-LC.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-aac">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-aec">kodecs-aec</a></th><td>Cancel echo, suppress noise, level speech and limit peaks.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-aec">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-yuv">kodecs-yuv</a></th><td>Convert I420, NV12 and YUYV to and from RGB, and scale them.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-yuv">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-h265">kodecs-h265</a></th><td>Parse parameter sets, slice headers and Main profile slices. Doesn’t decode pictures.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-h265">Copy cargo add</button></td></tr>
+		</tbody></table>
+		<table><caption>Containers and protocols</caption><tbody>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-mp4">kodecs-mp4</a></th><td>Stream fMP4 and CMAF. Record, index and repair MP4 files.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-mp4">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-mpegts">kodecs-mpegts</a></th><td>Demux, packetize, recover clocks and schedule transport streams.</td><td>Anywhere</td><td><button class="add" type="button" data-copy="cargo add kodecs-mpegts">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-flv">kodecs-flv</a></th><td>Read and write FLV, with Enhanced RTMP’s codecs.</td><td>Anywhere</td><td><button class="add" type="button" data-copy="cargo add kodecs-flv">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://github.com/moq-dev/kodecs/tree/main/kodecs-webrtc">kodecs-webrtc</a></th><td>WHIP and WHEP sessions, with ICE, DTLS, SRTP and packetizers for what browsers play.</td><td>Anywhere, Web without DTLS</td><td><span class="soon">Not released yet</span></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-rtmp">kodecs-rtmp</a></th><td>Serve or dial, publish or play.</td><td>Anywhere</td><td><button class="add" type="button" data-copy="cargo add kodecs-rtmp">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-srt">kodecs-srt</a></th><td>Live mode, with encryption, timed delivery and retransmission.</td><td>Anywhere</td><td><button class="add" type="button" data-copy="cargo add kodecs-srt">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-rtsp">kodecs-rtsp</a></th><td>Pull from IP cameras. Depacketizes H.264, H.265, AAC and Opus.</td><td>Anywhere, Web</td><td><button class="add" type="button" data-copy="cargo add kodecs-rtsp">Copy cargo add</button></td></tr>
+		</tbody></table>
+		<table><caption>Devices</caption><tbody>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-v4l">kodecs-v4l</a></th><td>Capture cameras and drive memory-to-memory codecs.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-v4l">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-alsa">kodecs-alsa</a></th><td>Play and capture PCM, and list devices.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-alsa">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-pipewire">kodecs-pipewire</a></th><td>Stream media and inspect the registry.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-pipewire">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-vaapi">kodecs-vaapi</a></th><td>Encode and decode H.264 and H.265, and encode AV1, on Intel and AMD GPUs.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-vaapi">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://crates.io/crates/kodecs-nvenc">kodecs-nvenc</a></th><td>Encode and decode H.264 and H.265, and decode AV1, on NVIDIA GPUs.</td><td>Linux</td><td><button class="add" type="button" data-copy="cargo add kodecs-nvenc">Copy cargo add</button></td></tr>
+			<tr><th scope="row"><a href="https://github.com/moq-dev/kodecs/tree/main/kodecs-videotoolbox">kodecs-videotoolbox</a></th><td>Encode and decode H.264 and H.265 on Apple hardware.</td><td>macOS, iOS</td><td><span class="soon">Not released yet</span></td></tr>
+		</tbody></table>
+	</div>
+</section>
+
+<section class="wont">
+	<div class="wrap split">
+		<h2>When to use something else.</h2>
+		<dl>
+			<div><dt>You need AV1, VP9 or H.265 in software.</dt><dd>We don’t decode those on a CPU. The VA-API, NVIDIA and VideoToolbox crates do H.265 in hardware.</dd></div>
+			<div><dt>You’re encoding a film.</dt><dd>We encode for live video, with no B-frames and no lookahead. x264 will give you a smaller file.</dd></div>
+			<div><dt>Your video is interlaced, 10-bit or 4:4:4.</dt><dd>The H.264 decoder returns an error instead of a guess.</dd></div>
+		</dl>
+	</div>
+</section>
+
+<footer>
+	<div class="wrap">
+		<div>
+			<div class="bytes"><button id="zeroes" type="button" aria-label="Fill the logo with 0x00">0x00</button><button id="ones" type="button" aria-label="Fill the logo with 0xFF">0xFF</button></div>
+			<p>A video frame full of zeroes is this green, and one full of ones is this pink. If you’ve worked on video, you’ve shipped both by accident.</p>
+		</div>
+		<ul><li><a href="https://github.com/moq-dev/kodecs">GitHub</a></li><li><a href="https://crates.io/search?q=kodecs">crates.io</a></li><li><a href="https://moq.dev">MoQ</a></li><li><a href="https://kixel.me">kixel.me</a></li><li><a href="/lab/assets/NOTICE.md">Licenses</a></li></ul>
+	</div>
+</footer>
+</body>
+</html>

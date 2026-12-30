@@ -11,6 +11,7 @@ on:
       - NVIDIA
       - Release
       - nix-cache
+      - Site
     types: [completed]
     branches: [main]
 

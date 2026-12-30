@@ -68,7 +68,7 @@ run = "just rattle-package"
 [tests.lint]
 tier = "gate"
 phase = "fast"
-paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml"]
+paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml", "site/", "scripts/size-budgets.json"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 inputs = [".github/", ".release-plz.toml"]
 run = "just lint"

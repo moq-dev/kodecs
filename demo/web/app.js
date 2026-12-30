@@ -63,7 +63,7 @@ function progress(counts,total) {
   const ctx = canvas.getContext("2d");
   const width = canvas.width / counts.length;
   ctx.clearRect(0,0,canvas.width,canvas.height);
-  ctx.fillStyle = "#71e8c7";
+  ctx.fillStyle = "#ffc23c";
   counts.forEach((count,i) => {
     const h = canvas.height*count/total;
     ctx.fillRect(width*i,canvas.height-h,Math.max(1,width-2),h);
@@ -185,7 +185,7 @@ audioSettings();
 function plot({data:s}) {
   const canvas = $("waveform"), ctx = canvas.getContext("2d");
   ctx.clearRect(0,0,canvas.width,canvas.height);
-  ctx.strokeStyle = s.audio === "decoded" ? "#71e8c7" : "#fcba79";
+  ctx.strokeStyle = s.audio === "decoded" ? "#ffc23c" : "#8fb4ff";
   ctx.beginPath();
   s.samples.forEach((v,i) => ctx.lineTo(i*canvas.width/s.samples.length,canvas.height*(.5-v)));
   ctx.stroke();
