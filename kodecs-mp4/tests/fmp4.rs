@@ -727,73 +727,6 @@ fn standalone_requires_media_and_timing_before_emitting_samples() {
 }
 
 #[test]
-fn mp4_atom_fragment_wire_layout() {
-	let mux = Mux::mp4_atom(Limits {
-		metadata: 256,
-		samples: 3,
-		media: 8,
-	});
-	let mut run = Run::new(1, 0x3000, 0x41eb00, RunFlags::PerSample(&[0x02000000]));
-	let sync = Input {
-		composition: None,
-		..Input::new(b"sample", 90_000, 0)
-	};
-	let mut bytes = Vec::new();
-	mux.fragment(run, &[sync], |part| bytes.extend(part)).unwrap();
-	// Independent mp4-atom 0.18.0 header for a single sample. tfhd uses
-	// the implicit base and trun stores flags ahead of duration and size.
-	let traf = [
-		boxed(b"tfhd", &words(&[0, 1])),
-		boxed(b"tfdt", &words(&[1 << 24, 0, 0x41eb00])),
-		boxed(b"trun", &words(&[0x01000305, 1, 108, 0x02000000, 90_000, 6])),
-	]
-	.concat();
-	let header = boxed(
-		b"moof",
-		&[boxed(b"mfhd", &words(&[0, 0x3000])), boxed(b"traf", &traf)].concat(),
-	);
-	assert_eq!(bytes, [header, boxed(b"mdat", b"sample")].concat());
-	assert_eq!(standalone(&bytes), Ok(()));
-	run.flags = RunFlags::PerSample(&[0]);
-	let wide = Input::new(b"ab", 1, i64::from(u32::MAX));
-	bytes.clear();
-	mux.fragment(run, &[wide], |part| bytes.extend(part)).unwrap();
-	assert_eq!(decode(&bytes, 1).unwrap()[0].0.composition, i64::from(u32::MAX));
-}
-
-#[test]
-fn mp4_atom_preserves_mixed_open_gop_timing() {
-	let mux = Mux::mp4_atom(Limits {
-		metadata: 256,
-		samples: 3,
-		media: 8,
-	});
-	let mut bytes = Vec::new();
-	let row = Input::new(b"x", 270, -630);
-	let rows = [
-		Input {
-			duration: None,
-			composition: Some(0),
-			..row
-		},
-		row,
-		Input { duration: None, ..row },
-	];
-	let run = Run::new(1, 1, 9000, RunFlags::PerSample(&[0x02000000, 0x10000, 0x10000]));
-	let end = mux.fragment(run, &rows, |part| bytes.extend(part)).unwrap();
-	assert_eq!(end, 9270);
-	let samples = decode(&bytes, 5).unwrap();
-	assert_eq!(
-		samples
-			.iter()
-			.map(|(s, _)| (s.pts, s.duration, s.sync))
-			.collect::<Vec<_>>(),
-		[(9000, None, true), (8370, Some(270), false), (8640, None, false)]
-	);
-	assert_eq!(standalone(&bytes), Err(Error::MissingSampleDuration));
-}
-
-#[test]
 fn cmaf_run_columns_match_the_wire_and_fail_before_output() {
 	let limits = Limits {
 		metadata: 256,
@@ -832,7 +765,7 @@ fn cmaf_run_columns_match_the_wire_and_fail_before_output() {
 		);
 		assert_eq!(bytes, [moof, boxed(b"mdat", b"abcabc")].concat());
 	}
-	for mux in [mux, Mux::mp4_atom(limits)] {
+	for mux in [mux] {
 		for column in [&[0][..], &[0, 1, 2][..]] {
 			run.flags = RunFlags::PerSample(column);
 			assert_eq!(

@@ -1,6 +1,7 @@
 //! Typed builders for the proven H.265 hardware-encoder headers.
 
 use crate::{ParseError, SliceType, api};
+use std::num::NonZeroU32;
 
 const TRAIL_R: u8 = 1;
 const IDR_W_RADL: u8 = 19;
@@ -50,21 +51,6 @@ pub struct Tools {
 }
 
 impl Tools {
-	/// The fallback used by the first Intel VA-API H.265 encoder.
-	pub const FALLBACK: Self = Self {
-		log2_min_cb: 4,
-		log2_ctb: 5,
-		log2_min_tb: 2,
-		log2_max_tb: 5,
-		depth_inter: 3,
-		depth_intra: 3,
-		amp: true,
-		sao: false,
-		temporal_mvp: false,
-		transform_skip: false,
-		cu_qp_delta: true,
-	};
-
 	fn check(self) -> Result<(), WriteError> {
 		if !(3..=6).contains(&self.log2_min_cb)
 			|| self.log2_min_cb > self.log2_ctb
@@ -119,19 +105,18 @@ fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteE
 #[derive(Clone, Copy, Debug)]
 pub struct VpsBuilder {
 	level_idc: u8,
-	framerate: u32,
+	framerate: NonZeroU32,
 }
 
 impl VpsBuilder {
 	pub fn new(level_idc: u8) -> Self {
 		Self {
 			level_idc,
-			framerate: 1,
+			framerate: NonZeroU32::MIN,
 		}
 	}
 
-	/// A zero value is accepted for compatibility and writes `time_scale = 1`.
-	pub fn framerate(mut self, framerate: u32) -> Self {
+	pub fn framerate(mut self, framerate: NonZeroU32) -> Self {
 		self.framerate = framerate;
 		self
 	}
@@ -140,7 +125,7 @@ impl VpsBuilder {
 		if self.level_idc == 0 {
 			return Err(WriteError::Range);
 		}
-		encoded(api::write_vps(self.level_idc, self.framerate))
+		encoded(api::write_vps(self.level_idc, self.framerate.get()))
 	}
 }
 
@@ -148,7 +133,7 @@ impl VpsBuilder {
 #[derive(Clone, Copy, Debug)]
 pub struct SpsBuilder {
 	level_idc: u8,
-	framerate: u32,
+	framerate: NonZeroU32,
 	coded: (u32, u32),
 	visible: (u32, u32),
 	tools: Tools,
@@ -162,7 +147,7 @@ impl SpsBuilder {
 	pub fn new(level_idc: u8, tools: Tools) -> Self {
 		Self {
 			level_idc,
-			framerate: 1,
+			framerate: NonZeroU32::MIN,
 			coded: (0, 0),
 			visible: (0, 0),
 			tools,
@@ -181,8 +166,7 @@ impl SpsBuilder {
 		self
 	}
 
-	/// A zero value is accepted for compatibility and writes `time_scale = 1`.
-	pub fn framerate(mut self, framerate: u32) -> Self {
+	pub fn framerate(mut self, framerate: NonZeroU32) -> Self {
 		self.framerate = framerate;
 		self
 	}
@@ -222,7 +206,7 @@ impl SpsBuilder {
 			self.visible.0,
 			self.visible.1,
 			self.level_idc,
-			self.framerate,
+			self.framerate.get(),
 			self.tools.log2_min_cb,
 			self.tools.log2_ctb,
 			self.tools.log2_min_tb,
@@ -312,7 +296,19 @@ mod tests {
 	use crate::{Parser, Unit};
 
 	fn tools() -> Tools {
-		Tools::FALLBACK
+		Tools {
+			log2_min_cb: 4,
+			log2_ctb: 5,
+			log2_min_tb: 2,
+			log2_max_tb: 5,
+			depth_inter: 3,
+			depth_intra: 3,
+			amp: true,
+			sao: false,
+			temporal_mvp: false,
+			transform_skip: false,
+			cu_qp_delta: true,
+		}
 	}
 
 	fn parse_all(tools: Tools, slice_type: SliceType, nal_type: u8) {
@@ -321,10 +317,13 @@ mod tests {
 		} else {
 			(1280, 736, 1278, 734)
 		};
-		let vps = VpsBuilder::new(93).framerate(30).build().unwrap();
+		let vps = VpsBuilder::new(93)
+			.framerate(NonZeroU32::new(30).unwrap())
+			.build()
+			.unwrap();
 		let sps = SpsBuilder::new(93, tools)
 			.resolution(coded_width, coded_height, visible_width, visible_height)
-			.framerate(30)
+			.framerate(NonZeroU32::new(30).unwrap())
 			.colour(6, 1, 6, true)
 			.build()
 			.unwrap();
@@ -456,25 +455,6 @@ mod tests {
 	}
 
 	#[test]
-	fn zero_framerate_writes_a_time_scale_of_one() {
-		let vps = VpsBuilder::new(93).framerate(0).build().unwrap();
-		let sps = SpsBuilder::new(93, tools())
-			.resolution(1280, 720, 1280, 720)
-			.framerate(0)
-			.build()
-			.unwrap();
-		let mut parser = Parser::new(1 << 20);
-		let Unit::Vps { vps, .. } = parser.parse(&vps.bytes()[4..]).unwrap() else {
-			panic!("expected VPS");
-		};
-		assert_eq!(vps.timing.unwrap().time_scale, 1);
-		let Unit::Sps { sps, .. } = parser.parse(&sps.bytes()[4..]).unwrap() else {
-			panic!("expected SPS");
-		};
-		assert_eq!(sps.vui.as_ref().unwrap().timing.as_ref().unwrap().time_scale, 1);
-	}
-
-	#[test]
 	fn raw_writers_refuse_unrepresentable_fields() {
 		let sps = |width, depth| {
 			api::write_sps(
@@ -482,6 +462,10 @@ mod tests {
 			)
 		};
 		let rejected = |written| encoded(written) == Err(WriteError::Range);
+		assert!(rejected(api::write_vps(93, 0)));
+		assert!(rejected(api::write_sps(
+			1280, 720, 1280, 720, 93, 0, 4, 5, 2, 5, 3, 3, true, false, false, 1, 1, 1, false,
+		)));
 		assert!(rejected(sps(u32::MAX, 3)));
 		assert!(rejected(sps(1280, u32::MAX)));
 		assert!(rejected(api::write_pps(false, true, u32::MAX)));
@@ -546,13 +530,18 @@ mod tests {
 				}
 			}
 		};
-		let tools = Tools::FALLBACK;
-		check(VpsBuilder::new(93).framerate(30).build().unwrap());
+		let tools = tools();
+		check(
+			VpsBuilder::new(93)
+				.framerate(NonZeroU32::new(30).unwrap())
+				.build()
+				.unwrap(),
+		);
 		for colour in [(6, 1, 6, false), (6, 1, 6, true), (1, 1, 1, false), (1, 1, 1, true)] {
 			check(
 				SpsBuilder::new(93, tools)
 					.resolution(1280, 736, 1278, 734)
-					.framerate(30)
+					.framerate(NonZeroU32::new(30).unwrap())
 					.colour(colour.0, colour.1, colour.2, colour.3)
 					.build()
 					.unwrap(),

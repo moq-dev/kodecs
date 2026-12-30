@@ -24,6 +24,7 @@ use crate::{
 	VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
 };
 use kodecs_h265::{PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools as WriteTools, VpsBuilder};
+use std::num::NonZeroU32;
 
 /// NAL unit types, H.265 Table 7-1.
 const TRAIL_R: u8 = 1;
@@ -217,7 +218,7 @@ impl Stream {
 			headers: Vec::new(),
 		};
 		let header_tools = stream.header_tools();
-		let framerate = config.framerate.max(1);
+		let framerate = NonZeroU32::new(config.framerate.max(1)).unwrap_or(NonZeroU32::MIN);
 		stream.headers = [
 			VpsBuilder::new(level_idc).framerate(framerate).build()?.into_bytes(),
 			SpsBuilder::new(level_idc, header_tools)
@@ -895,13 +896,16 @@ mod tests {
 														gpb: false,
 													};
 													let writer_tools = write_tools(tools);
-													let vps =
-														VpsBuilder::new(93).framerate(30).build().unwrap().into_bytes();
+													let vps = VpsBuilder::new(93)
+														.framerate(NonZeroU32::new(30).unwrap())
+														.build()
+														.unwrap()
+														.into_bytes();
 													assert_eq!(vps, legacy_vps(93, 30));
 													for colour in colours {
 														let sps = SpsBuilder::new(93, writer_tools)
 															.resolution(coded.0, coded.1, visible.0, visible.1)
-															.framerate(30)
+															.framerate(NonZeroU32::new(30).unwrap())
 															.colour(colour.0, colour.1, colour.2, colour.3)
 															.build()
 															.unwrap()

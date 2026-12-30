@@ -146,8 +146,7 @@ impl From<crate::Defaults> for api::Defaults {
 }
 
 /// A sample in decode order. Durations and composition offsets must each
-/// have uniform presence across a run, except for mixed durations with
-/// [Mux::mp4_atom]. An omitted column inherits its track default.
+/// have uniform presence across a run. An omitted column inherits its track default.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
 	/// Bytes to forward unchanged. Their length determines the sample size.
@@ -225,25 +224,12 @@ impl<'a> Run<'a> {
 /// Writes initialization segments and fragments. No sample data is retained.
 pub struct Mux {
 	limits: Limits,
-	legacy: bool,
 }
 
 impl Mux {
 	/// Use the same limits as the consumer.
 	pub fn new(limits: Limits) -> Self {
-		Self { limits, legacy: false }
-	}
-
-	/// Encode fragments with the layout used by mp4-atom 0.18.0.
-	///
-	/// This keeps an implicit base for the single track, prefers version 1
-	/// signed composition offsets and uses first-sample flags for a lone
-	/// sample. In a run with mixed duration presence, omitted durations are
-	/// written as zero (unknown), overriding track defaults. An all-absent
-	/// column still inherits the track default. Other fields must be uniform.
-	/// Use [Self::new] for CMAF's explicit default-base-is-moof flag.
-	pub fn mp4_atom(limits: Limits) -> Self {
-		Self { limits, legacy: true }
+		Self { limits }
 	}
 
 	/// Validate the entire run before calling the sink. The first slice
@@ -266,7 +252,6 @@ impl Mux {
 			sequence: run.sequence,
 			base: run.decode_time,
 			first_flags,
-			legacy: self.legacy,
 			defaults: run.defaults.into(),
 		};
 		let mut rows = Vec::new();

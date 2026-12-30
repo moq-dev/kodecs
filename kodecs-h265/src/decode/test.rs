@@ -401,7 +401,10 @@ fn inter_units_read_back() {
 			depth_inter: random.below(3),
 			depth_intra: random.below(3),
 			sao: true,
-			..Tools::FALLBACK
+			amp: true,
+			temporal_mvp: false,
+			transform_skip: false,
+			cu_qp_delta: true,
 		};
 		let (width, height) = (208, 176);
 		let mut parser = Parser::new(MAX_BYTES);

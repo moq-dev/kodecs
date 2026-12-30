@@ -71,13 +71,10 @@ matches `run.defaults.size`. Choose one flag mode when creating the run.
 - `RunFlags::PerSample(&flags)` requires one `u32` per sample in decode
   order. Use this to preserve an explicit flags column, even for zeros.
 
-`Mux::new(limits)` writes CMAF's explicit `default-base-is-moof` flag.
-For byte compatibility with fragments written by mp4-atom 0.18.0, use
-`Mux::mp4_atom(limits)`. It uses an implicit base for the single track,
-prefers signed offsets and writes a lone sample's flags in the run header.
-Use `None` for omitted fields. When only some durations are known, it
-writes zero for each unknown duration. Such a run can preserve presentation
-timestamps even when a standalone reader cannot reconstruct decode times.
+`Mux::new(limits)` writes CMAF's explicit `default-base-is-moof` flag. Use
+`None` for omitted fields. A run must use uniform field presence across its
+samples, so provide a duration and composition offset for every sample when
+those columns are present.
 
 ## Record and index
 

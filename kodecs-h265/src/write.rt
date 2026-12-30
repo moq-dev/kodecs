@@ -144,7 +144,7 @@ fn ordering(w: &mut BitWriter) {
 
 fn timing(w: &mut BitWriter, framerate: u32) {
     w.bits(32, 1);
-    w.bits(32, if framerate == 0 { 1 } else { framerate });
+    w.bits(32, framerate);
     w.bit(true);
     w.ue(0);
 }
@@ -166,6 +166,7 @@ fn profile_tier_level(w: &mut BitWriter, level_idc: u8) {
 
 /// Writes the VA-API VPS for one temporal layer.
 pub fn write_vps(level_idc: u8, framerate: u32) -> Result<Vec<u8>, ParseError> {
+    if framerate == 0 { return Err(ParseError::Invalid("time_scale")); }
     let mut w = BitWriter::new();
     w.bits(4, 0);
     w.bit(true);
@@ -210,7 +211,7 @@ pub fn write_sps(
     matrix_coeffs: u8,
     full_range: bool,
 ) -> Result<Vec<u8>, ParseError> {
-    if coded_width == 0xffff_ffff || coded_height == 0xffff_ffff
+    if framerate == 0 || coded_width == 0xffff_ffff || coded_height == 0xffff_ffff
         || depth_inter == 0xffff_ffff || depth_intra == 0xffff_ffff
         || log2_min_cb < 3 || log2_ctb < log2_min_cb
         || log2_min_tb < 2 || log2_max_tb < log2_min_tb

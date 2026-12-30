@@ -2,6 +2,12 @@
 
 ## kodecs-h265 0.6 -> 0.7
 
+- `VpsBuilder::framerate` and `SpsBuilder::framerate` now take
+  `NonZeroU32`. Wrap a validated frame rate with `NonZeroU32::new(value)`.
+  Zero is rejected by the type instead of silently producing `time_scale = 1`.
+- `Tools::FALLBACK` is removed. Construct `Tools` with the coding tools
+  reported by the encoder or an explicit configuration.
+
 - `ParseError` and `WriteError` are now `#[non_exhaustive]`. Add a wildcard arm to
   exhaustive matches.
 - `ParseError` has a new variant, `OutOfMemory`, which the parser and the

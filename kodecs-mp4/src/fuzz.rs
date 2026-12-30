@@ -170,7 +170,7 @@ pub fn fmp4_roundtrip(data: &[u8]) {
 		})
 		.collect::<Vec<_>>();
 	let mut second = Vec::new();
-	if crate::fmp4::Mux::mp4_atom(crate::fmp4::Limits {
+	if crate::fmp4::Mux::new(crate::fmp4::Limits {
 		metadata: 2 * 1024 * 1024,
 		samples: 4,
 		media: 1024 * 1024,

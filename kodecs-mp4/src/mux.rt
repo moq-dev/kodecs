@@ -20,7 +20,6 @@ pub struct Run {
     pub base: u64,
     pub defaults: Defaults,
     pub first_flags: Option<u32>,
-    pub legacy: bool,
 }
 
 fn shape(s: Sample) -> u32 {
@@ -50,14 +49,6 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
     let mut flags = 1u32;
     if !rows.is_empty() { flags = shape(rows[0].fields); }
     if info.first_flags.is_some() && (flags & 0x400 != 0 || count == 0) { return Err(Fault::Invalid(TRUN)); }
-    let mut first_flags = info.first_flags;
-    // mp4-atom 0.18 writes the duration column if any row has one, and
-    // encodes each missing value as zero (unknown), overriding tfhd.
-    if info.legacy {
-        for row in rows.iter() {
-            if row.fields.duration.is_some() { flags |= 0x100; }
-        }
-    }
     let defaults = Values {
         duration: info.defaults.duration.unwrap_or(0),
         size: info.defaults.size.unwrap_or(0),
@@ -66,42 +57,34 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
     };
     let mut payload = 0u64;
     let mut next_dts = info.base;
-    let mut negative = false;
+    let mut signed = false;
     let mut wide = false;
     let mut n = count;
     for row in rows.iter() {
-        let mut s = row.fields;
-        let missing = s.duration.is_none();
-        if info.legacy && flags & 0x100 != 0 && missing { s.duration = Some(0); }
+        let s = row.fields;
         if shape(s) != flags { return Err(Fault::Invalid(TRUN)); }
         n = n.checked_sub(1).ok_or(Fault::Invalid(TRUN))?;
         if s.size.is_none() && info.defaults.size.is_none() { return Err(Fault::Invalid(TRUN)); }
         let value = resolve(s, defaults, next_dts)?;
         if value.size == 0 { return Err(Fault::EmptySample); }
-        if !missing && s.duration == Some(0) && n != 0 { return Err(Fault::MissingDuration); }
+        if s.duration == Some(0) && n != 0 { return Err(Fault::MissingDuration); }
         if value.size != row.bytes { return Err(Fault::Invalid(MDAT)); }
         payload = payload.checked_add(row.bytes as u64).ok_or(Fault::TooLarge(MDAT))?;
         if payload > limits.media { return Err(Fault::TooLarge(MDAT)); }
         next_dts = value.end;
-        if value.composition < 0 { negative = true; }
+        if value.composition < 0 { signed = true; }
         if value.composition > 0x7fffffff { wide = true; }
     }
-    if negative && wide { return Err(Fault::Invalid(TRUN)); }
-    let signed = negative || (info.legacy && !wide);
+    if signed && wide { return Err(Fault::Invalid(TRUN)); }
     if signed { flags |= 0x01000000; }
-    if info.legacy && rows.len() == 1 && flags & 0x400 != 0 {
-        first_flags = rows[0].fields.flags;
-        flags &= !0x400;
-    }
-    if first_flags.is_some() { flags |= 4; }
+    if info.first_flags.is_some() { flags |= 4; }
     let mut width = 0u64;
     for mask in [0x100, 0x200, 0x400, 0x800] {
         if flags & mask != 0 { width = width.checked_add(4).ok_or(Fault::TooLarge(TRUN))?; }
     }
-    let prefix = if first_flags.is_some() { 16u64 } else { 12u64 };
+    let prefix = if info.first_flags.is_some() { 16u64 } else { 12u64 };
     let body = width.checked_mul(count as u64).and_then(|n| n.checked_add(prefix)).ok_or(Fault::TooLarge(TRUN))?;
-    // With a single traf its implicit base is already the moof.
-    let mut tfhd_flags = if info.legacy { 0u32 } else { 0x020000u32 };
+    let mut tfhd_flags = 0x020000u32; // default-base-is-moof
     let mut tfhd_body = 8u64;
     for (value, bit) in [(info.defaults.description, 2u32), (info.defaults.duration, 8), (info.defaults.size, 16), (info.defaults.flags, 32)] {
         if value.is_some() {
@@ -143,12 +126,12 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
     put(&mut out, flags)?;
     put(&mut out, count)?;
     append(&mut out, &offset.to_be_bytes())?;
-    optional(&mut out, first_flags)?;
+    optional(&mut out, info.first_flags)?;
     for row in rows.iter() {
         let s = row.fields;
-        if flags & 0x100 != 0 { put(&mut out, s.duration.unwrap_or(0))?; }
+        optional(&mut out, s.duration)?;
         optional(&mut out, s.size)?;
-        if flags & 0x400 != 0 { optional(&mut out, s.flags)?; }
+        optional(&mut out, s.flags)?;
         if let Some(cts) = s.composition {
             if signed {
                 append(&mut out, &i32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?.to_be_bytes())?;
