@@ -262,3 +262,78 @@ decode-slice-impl-Picture-end = record { zeros = λ now. ⊤; zeros-measure = λ
 
 abbrev pub cases-decode_cases {𝓁} : given.cases-decode_cases-given {𝓁, _}
 cases-decode_cases = record { units = λ now. ⊤; units-measure = λ now. length now.units.rest.now }
+
+-- ---- Inter prediction
+
+abbrev pub decode-mc-once {𝓁} : (g : _) → given.decode-mc-once-given {𝓁, _} g
+decode-mc-once g = record {
+  rows = λ now. (now.from + now.left * now.stride + g.S + g.R * now.step ≤ length now.src.now)
+    × (now.to + now.left * 64 ≤ length now.out.old) × (length now.out.old ≡ length now.args.out.old);
+  rows-measure = λ now. now.left;
+  columns = λ now. length now.out.old ≡ length now.args.out.old;
+  columns-measure = λ now. now.width - now.x;
+}
+
+abbrev pub decode-mc-whole {𝓁} : (g : _) → given.decode-mc-whole-given {𝓁, _} g
+decode-mc-whole g = record {
+  rows = λ now. (now.from + now.left * now.stride + g.S ≤ length now.src.now)
+    × (now.to + now.left * 64 ≤ length now.out.old) × (length now.out.old ≡ length now.args.out.old);
+  rows-measure = λ now. now.left;
+  columns = λ now. length now.out.old ≡ length now.args.out.old;
+  columns-measure = λ now. now.width - now.x;
+}
+
+abbrev pub decode-mc-again {𝓁} : (g : _) → given.decode-mc-again-given {𝓁, _} g
+decode-mc-again g = record {
+  rows = λ now. (now.to + now.left * 64 ≤ length now.out.old) × (now.to + (now.left + g.R) * 64 ≤ length now.rows.now)
+    × (length now.out.old ≡ length now.args.out.old);
+  rows-measure = λ now. now.left;
+  columns = λ now. length now.out.old ≡ length now.args.out.old;
+  columns-measure = λ now. now.width - now.x;
+}
+
+abbrev pub decode-mc-blend_rows {𝓁} : given.decode-mc-blend_rows-given {𝓁, _}
+decode-mc-blend_rows = record {
+  rows = λ now. (now.to + now.left * now.stride + now.width ≤ length now.dst.old + now.stride) × (now.from + now.left * 64 ≤ 4096)
+    × (length now.dst.old ≡ length now.args.dst.old);
+  rows-measure = λ now. now.left;
+  columns = λ now. length now.dst.old ≡ length now.args.dst.old;
+  columns-measure = λ now. now.width - now.x;
+}
+
+abbrev pub decode-mc-scalar {𝓁} : given.decode-mc-scalar-given {𝓁, _}
+decode-mc-scalar = record {
+  rows = λ now. length now.out.old ≡ length now.args.out.old;
+  columns = λ now. length now.out.old ≡ length now.args.out.old;
+  taps = λ now. ⊤;
+}
+
+abbrev pub decode-mc-scalar_blend {𝓁} : given.decode-mc-scalar_blend-given {𝓁, _}
+decode-mc-scalar_blend = record { rows = λ now. ⊤; columns = λ now. ⊤ }
+
+abbrev pub decode-mvp-impl-Traces-store {𝓁} : given.decode-mvp-impl-Traces-store-given {𝓁, _}
+decode-mvp-impl-Traces-store = record { rows = λ now. ⊤; columns = λ now. ⊤ }
+
+abbrev pub decode-mvp-impl-Field-store {𝓁} : given.decode-mvp-impl-Field-store-given {𝓁, _}
+decode-mvp-impl-Field-store = record { rows = λ now. ⊤ }
+
+abbrev pub decode-mvp-impl-Finder-candidate {𝓁} : given.decode-mvp-impl-Finder-candidate-given {𝓁, _}
+decode-mvp-impl-Finder-candidate = record { pairs = λ now. ⊤ }
+
+abbrev pub decode-mvp-impl-Finder-same {𝓁} : given.decode-mvp-impl-Finder-same-given {𝓁, _}
+decode-mvp-impl-Finder-same = record { lists = λ now. ⊤ }
+
+abbrev pub decode-mvp-impl-Finder-other {𝓁} : given.decode-mvp-impl-Finder-other-given {𝓁, _}
+decode-mvp-impl-Finder-other = record { lists = λ now. ⊤ }
+
+abbrev pub decode-layout-extend_plane {𝓁} : given.decode-layout-extend_plane-given {𝓁, _}
+decode-layout-extend_plane = record {
+  rows = λ now. length now.data.old ≡ length now.args.data.old;
+  outside = λ now. length now.data.old ≡ length now.args.data.old;
+}
+
+abbrev pub cases-inter_cases {𝓁} : given.cases-inter_cases-given {𝓁, _}
+cases-inter_cases = record { fill = λ now. ⊤; means = λ now. ⊤; scalars = λ now. ⊤ }
+
+abbrev pub cases-impl-Moving-new {𝓁} : given.cases-impl-Moving-new-given {𝓁, _}
+cases-impl-Moving-new = record { components = λ now. ⊤; samples = λ now. ⊤ }

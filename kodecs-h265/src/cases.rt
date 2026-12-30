@@ -4,8 +4,11 @@
 use std::hash::{Hash, Hasher};
 
 use crate::decode::ctu::Ctu;
+use crate::decode::inter::{self, Inter, InterFrame, InterSlice};
 use crate::decode::intra;
-use crate::decode::layout::Layout;
+use crate::decode::layout::{zeros, Layout};
+use crate::decode::mc::{self, Area, Weight};
+use crate::decode::mvp::{Entry, Lists};
 use crate::decode::slice::{Picture, SliceData};
 use crate::decode::transform::{chroma_qp, Block, Factors, Kind};
 use crate::dpb::{Core, Sequence};
@@ -15,7 +18,7 @@ use crate::parser::CaseParser;
 use crate::poc::{au_boundary, PocTracker};
 use crate::record;
 use crate::scaling::ScalingLists;
-use crate::slice::SliceHeader;
+use crate::slice::{SliceHeader, SliceType};
 use crate::sps::{Sps, SpsMetadata};
 use crate::vps::Vps;
 
@@ -288,12 +291,16 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
-/// A hash of what the software decoder reads of each picture.
+/// A hash of what the software decoder reads of each picture, and of its inter prediction. That is from the picture before it, whatever
+/// the headers say, over noise in the first and residuals that are missing.
 pub fn decode_cases(bytes: &[u8]) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
     let mut parser = CaseParser::new();
     let Ok(mut ctu) = Ctu::new() else { return 0 };
     let mut picture: Option<Picture> = None;
+    let mut motion: Option<Moving> = None;
+    let mut last: Option<InterFrame> = None;
+    let mut order = 0i32;
     let mut units = Units::new(bytes);
     'units: loop {
         let Ok(Some(nalu)) = units.next(MAX_BYTES) else { break };
@@ -305,6 +312,10 @@ pub fn decode_cases(bytes: &[u8]) -> u64 {
         } else if nalu.is_slice() {
             let Ok(header) = parser.parse_slice(&nalu) else { break };
             if header.first_slice_segment_in_pic_flag {
+                if let Some(it) = motion {
+                    last = Some(it.finish(&mut hash));
+                }
+                order = order.saturating_add(1);
                 let Some(pps) = parser.pps(header.pic_parameter_set_id) else { break };
                 let Some(sps) = parser.sps(pps.seq_parameter_set_id) else { break };
                 picture = match Picture::new(sps, pps) {
@@ -317,9 +328,13 @@ pub fn decode_cases(bytes: &[u8]) -> u64 {
                         None
                     }
                 };
+                motion = match &picture {
+                    Some(picture) => Moving::new(picture, order),
+                    None => None,
+                };
             }
             if let Some(picture) = picture.as_mut() {
-                if let Err(error) = segment(&nalu, header, picture, &mut ctu, &mut hash) {
+                if let Err(error) = segment(&nalu, header, picture, motion.as_mut(), last.as_ref(), &mut ctu, &mut hash) {
                     error.hash(&mut hash);
                 }
                 picture.is_complete().hash(&mut hash);
@@ -378,8 +393,94 @@ fn layouts(picture: &Picture, hash: &mut Fnv) {
     }
 }
 
+/// The inter prediction of a picture.
+#[derive(Drop)]
+struct Moving {
+    inter: Inter,
+    frame: InterFrame,
+    slice: Option<InterSlice>,
+    order: i32,
+    /// How many more blocks to interpolate: all of them take the interpreter too long.
+    left: u32,
+}
+
+impl Moving {
+    fn new(picture: &Picture, order: i32) -> Option<Moving> {
+        let Ok(inter) = inter::inter(picture) else { return None };
+        let Ok(mut frame) = inter::frame(picture, order) else { return None };
+        'components: for component in 0..3u8 {
+            if order > 1 { break; }
+            let mut value = 0u8;
+            'samples: for it in frame.component_mut(component).iter_mut() {
+                value = value.wrapping_mul(5).wrapping_add(77);
+                *it = value;
+            }
+        }
+        Some(Moving { inter, frame, slice: None, order, left: 6 })
+    }
+
+    /// The lists have as many pictures as the header says, which come before and after this one in turn.
+    fn slice(&mut self, picture: &Picture, header: &SliceHeader) -> Result<(), ParseError> {
+        let counts = match header.type_ {
+            SliceType::I => [0, 0],
+            SliceType::P => [header.num_ref_idx_l0_active_minus1.min(15) + 1, 0],
+            SliceType::B => [header.num_ref_idx_l0_active_minus1.min(15) + 1, header.num_ref_idx_l1_active_minus1.min(15) + 1],
+        };
+        let mut entries = [[Entry { order: 0, is_long: false }; 16]; 2];
+        'entries: for i in 0..16usize {
+            let away = i as i32 / 2 + 1;
+            let (before, after) = (self.order.saturating_sub(away), self.order.saturating_add(away));
+            entries[0][i] = Entry { order: if i % 2 == 0 { before } else { after }, is_long: i == 3 };
+            entries[1][i] = Entry { order: if i % 2 == 0 { after } else { before }, is_long: i == 3 };
+        }
+        self.slice = Some(InterSlice::new(picture, header, Lists { counts, entries }, self.order)?);
+        Ok(())
+    }
+
+    fn unit(&mut self, ctu: &Ctu, last: Option<&InterFrame>, hash: &mut Fnv) -> Result<(), ParseError> {
+        let Some(slice) = self.slice.as_ref() else { return Ok(()) };
+        'units: for unit in 0..ctu.coding_units().len() {
+            'parts: for part in 0..4usize {
+                let Some(located) = self.inter.locate(slice, ctu, unit, part, &mut self.frame, last)? else { break };
+                located.hash(hash);
+                if self.left > 0 {
+                    self.left = self.left.saturating_sub(1);
+                    self.inter.sample(slice, located, &mut self.frame, last, last)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, hash: &mut Fnv) -> InterFrame {
+        let mut frame = self.frame;
+        frame.extend();
+        'components: for component in 0..3u8 {
+            let samples = frame.component(component);
+            let step = samples.len() / 512;
+            'samples: for i in 0..512usize {
+                samples.get(i.saturating_mul(step)).copied().hash(hash);
+            }
+        }
+        frame
+    }
+}
+
 /// The units of a segment, which are no more than those of the picture.
-fn segment(nalu: &Nalu<'_>, header: SliceHeader, picture: &mut Picture, ctu: &mut Ctu, hash: &mut Fnv) -> Result<(), ParseError> {
+fn segment(
+    nalu: &Nalu<'_>,
+    header: SliceHeader,
+    picture: &mut Picture,
+    mut motion: Option<&mut Moving>,
+    last: Option<&InterFrame>,
+    ctu: &mut Ctu,
+    hash: &mut Fnv,
+) -> Result<(), ParseError> {
+    if let Some(motion) = motion.as_mut() {
+        if !header.dependent_slice_segment_flag {
+            motion.slice(picture, &header)?;
+        }
+    }
     let data = SliceData::new(nalu, header)?;
     let mut segment = picture.segment(&data)?;
     'units: for _i in 0..=picture.params().grid.len() {
@@ -387,6 +488,54 @@ fn segment(nalu: &Nalu<'_>, header: SliceHeader, picture: &mut Picture, ctu: &mu
             break;
         }
         ctu.record(hash);
+        if let Some(motion) = motion.as_mut() {
+            if let Err(error) = motion.unit(ctu, last, hash) {
+                error.hash(hash);
+            }
+        }
     }
     Ok(())
+}
+
+/// A hash of the samples that the kernels of inter prediction give, and their scalar twins. The first 8 bytes pick a block, its fractions
+/// and its weights, and the others are repeated as its samples.
+pub fn inter_cases(bytes: &[u8]) -> u64 {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    if bytes.len() < 9 {
+        return 0;
+    }
+    let (width, height) = ((bytes[0] as usize % 32 + 1) * 2, bytes[1] as usize % 64 + 1);
+    let (across, down) = (bytes[2], bytes[3]);
+    let samples = &bytes[8..];
+    let (Ok(mut src), Ok(mut rows)) = (zeros::<u8>(80 * 72 + 71), zeros::<i16>(mc::TALL_AREA)) else { return 0 };
+    let (Ok(mut first), Ok(mut second)) = (zeros::<i16>(mc::AREA), zeros::<i16>(mc::AREA)) else { return 0 };
+    let mut value = 0usize;
+    'fill: for it in src.iter_mut() {
+        *it = samples[value % samples.len()];
+        value = value.wrapping_add(1);
+    }
+    let area = Area { stride: 80, at: 0, width, height };
+    mc::luma(&mut first, &mut rows, &src, area, across, down).hash(&mut hash);
+    mc::chroma(&mut second, &mut rows, &src, Area { width: width.min(32), ..area }, down, across).hash(&mut hash);
+    let weights = [
+        Weight { weight: bytes[4] as i16 - 128, offset: bytes[5] as i16 - 128 },
+        Weight { weight: bytes[6] as i16 - 128, offset: bytes[7] as i16 - 128 },
+    ];
+    let Ok(mut dst) = zeros::<u8>(80 * 64) else { return 0 };
+    let denominator = 6 + bytes[4] as u32 % 8;
+    'means: for bi in [false, true] {
+        mc::average(&mut dst, 0, 80, width, height, &first, &second, bi).hash(&mut hash);
+        dst.as_slice().hash(&mut hash);
+        mc::weigh(&mut dst, 0, 80, width, height, &first, &second, weights, bi, denominator).hash(&mut hash);
+        dst.as_slice().hash(&mut hash);
+    }
+    mc::scalar_luma(&mut first, &src, area, across, down).hash(&mut hash);
+    mc::scalar_chroma(&mut second, &src, Area { width: width.min(32), ..area }, down, across).hash(&mut hash);
+    'scalars: for bi in [false, true] {
+        mc::scalar_blend(&mut dst, 0, 80, width, height, &first, &second, None, bi, denominator).hash(&mut hash);
+        dst.as_slice().hash(&mut hash);
+        mc::scalar_blend(&mut dst, 0, 80, width, height, &first, &second, Some(weights), bi, denominator).hash(&mut hash);
+        dst.as_slice().hash(&mut hash);
+    }
+    hash.finish()
 }

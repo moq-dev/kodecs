@@ -21,6 +21,15 @@ impl Sao {
     pub const NONE: Sao = Sao { kind: [0; 3], class: [0; 3], offsets: [[0; 4]; 3] };
 }
 
+/// Which of the coding tree blocks around one are available to it (6.4.1): those of its slice and its tile that came before it.
+#[derive(Clone, Copy, Default, Drop)]
+pub struct Around {
+    pub(crate) left: bool,
+    pub(crate) above: bool,
+    pub(crate) above_left: bool,
+    pub(crate) above_right: bool,
+}
+
 /// How a coding unit is predicted.
 #[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -194,6 +203,7 @@ pub struct Ctu {
     /// What the parameter set and the slice add to `QpY` for Cb and Cr.
     pub(crate) qp_offsets: [i8; 2],
     pub(crate) sao: Sao,
+    pub(crate) around: Around,
     coding_units: List<CodingUnit>,
     prediction_units: List<PredictionUnit>,
     transform_units: List<TransformUnit>,
@@ -226,6 +236,7 @@ impl Ctu {
             tile: 0,
             qp_offsets: [0; 2],
             sao: Sao::NONE,
+            around: Around::default(),
             coding_units: List::new(MAX_CODING_UNITS, coding_unit)?,
             prediction_units: List::new(MAX_PREDICTION_UNITS, prediction_unit)?,
             transform_units: List::new(MAX_TRANSFORM_UNITS, transform_unit)?,

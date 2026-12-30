@@ -28,6 +28,9 @@ shell, which leaves out OpenH264.
   each intra block and its residual with that module's kernels from FFmpeg's samples around it, and compares
   the block with FFmpeg's, which leaves out the in-loop filters. It also decodes each picture that has only
   intra units with kodecs-h265 alone, and compares it whole. Its body is `h265_intra::compare`.
+- `tests/h265_inter.rs` decodes the same streams, but with kodecs-h265's inter prediction from
+  its own earlier pictures in its `Dpb`, so an error spreads. It takes only intra blocks from
+  FFmpeg. Its body is `h265_inter::compare`.
 - `tests/clips.rs` checks that every benchmark capture is in kodecs-h264's scope and that
   kodecs-h264 produces the same pictures in the same order as FFmpeg. It also compares
   OpenH264 with FFmpeg and checks the exact list of captures OpenH264 decodes incorrectly.

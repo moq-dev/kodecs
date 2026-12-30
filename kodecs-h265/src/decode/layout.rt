@@ -185,9 +185,36 @@ impl Planes {
         if component < 3 { &self.samples[component as usize] } else { &[] }
     }
 
+    /// Fills the padding with the samples at the edge, as (8-228) and the like clip positions. Other pictures can predict from it then.
+    pub(crate) fn extend(&mut self) {
+        extend_plane(self.samples[0].as_mut_slice(), self.layouts[0]);
+        extend_plane(self.samples[1].as_mut_slice(), self.layouts[1]);
+        extend_plane(self.samples[2].as_mut_slice(), self.layouts[1]);
+    }
+
     /// The same, to write.
     pub fn plane_mut(&mut self, component: u8) -> &mut [u8] {
         self.samples[(component % 3) as usize].as_mut_slice()
+    }
+}
+
+/// Repeats the first and last sample of each row, and then the first and last row. A plane always has the bytes of its layout.
+fn extend_plane(data: &mut [u8], layout: Layout) {
+    if data.len() != layout.len() {
+        return;
+    }
+    let (width, height) = (layout.width as usize, layout.height as usize);
+    let (padding, stride) = (layout.padding as usize, layout.stride as usize);
+    'rows: for y in padding..padding + height {
+        let at = y * stride;
+        let (left, right) = (data[at + padding], data[at + padding + width - 1]);
+        data[at..at + padding].fill(left);
+        data[at + padding + width..at + stride].fill(right);
+    }
+    let (first, last) = (padding * stride, (padding + height - 1) * stride);
+    'outside: for y in 0..padding {
+        data.copy_within(first..first + stride, y * stride);
+        data.copy_within(last..last + stride, (padding + height + y) * stride);
     }
 }
 

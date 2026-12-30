@@ -2,8 +2,9 @@
 //!
 //! A [`Picture`] takes the slice segments of a coded picture in decoding order, without any missing, and each [`Segment`] reads
 //! its coding tree units into a [`CodingTreeUnit`]. A [`Reconstruction`] makes the samples of those units before the loop
-//! filters, for pictures with only intra units so far. [`predict`] and [`Residual`] are the kernels that it runs. The Rattle
-//! core proves that no input makes it panic, overflow or recurse without end, and that no unit allocates.
+//! filters, for pictures with only intra units so far. [`predict`] and [`Residual`] are the kernels that it runs. [`Inter`]
+//! predicts the inter coding units of each from the [`Frame`]s that a [`Dpb`](crate::dpb::Dpb) gives for its [`References`].
+//! The Rattle core proves that no input makes it panic, overflow or recurse without end, and that no unit allocates.
 //!
 //! This is internal plumbing for that decoder, with no semver promise until it ships.
 
@@ -16,7 +17,10 @@ pub use api::{
 	CodingUnit, Coefficient, Kind, ListMotion, Mode, Motion, Mvd, Partition, PredictionUnit, Sao, TransformUnit,
 	chroma_qp,
 };
+pub use inter::{Frame, Inter, References};
 
+mod inter;
+pub mod mc;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod scalar;
 #[cfg(test)]
@@ -246,7 +250,10 @@ unwind_safe!(
 	Segment<'_, '_>,
 	Reconstruction,
 	Factors,
-	Residual
+	Residual,
+	Frame,
+	References,
+	Inter
 );
 
 impl Sps {

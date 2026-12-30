@@ -58,27 +58,193 @@ pub fn stream(data: &[u8]) {
 	}
 }
 
-/// Reads the slice data of every picture of an Annex B stream, checking that what parses holds together.
 #[cfg(feature = "decode")]
-pub fn decode(data: &[u8]) {
+pub use crate::decode::mc::check::Memory;
+
+/// Compares the kernels with their scalar twins, with each of this CPU's vectors. The first byte of `data` picks between those of
+/// intra prediction and residuals, and those of inter prediction, whose buffers are placed in `memory`.
+#[cfg(feature = "decode")]
+pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
+	match data {
+		[pick, rest @ ..] if pick & 1 == 0 => crate::decode::mc::each_vectors(|_| intra_kernels(rest)),
+		[_, rest @ ..] => inter_kernels(rest, memory),
+		[] => {}
+	}
+}
+
+/// The first bytes of `data` pick a block, and the others are its samples.
+#[cfg(feature = "decode")]
+fn inter_kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
+	use crate::decode::mc;
+
+	let [shape, across, down, pads, denominator, w0, w1, o0, o1, samples @ ..] = data else {
+		return;
+	};
+	if samples.is_empty() {
+		return;
+	}
+	let shapes = mc::check::shapes();
+	let (width, height) = shapes[usize::from(*shape) % shapes.len()];
+	let weight = |weight: u8, offset: u8| mc::Weight {
+		weight: i16::from(weight) * 3 / 2 - 128,
+		offset: i16::from(offset) - 128,
+	};
+	let case = mc::check::Case {
+		width,
+		height,
+		across: across & 7,
+		down: down & 7,
+		src_pad: usize::from(pads & 15),
+		dst_pad: usize::from(pads >> 4),
+		weights: [weight(*w0, *o0), weight(*w1, *o1)],
+		denominator: 6 + u32::from(denominator % 8),
+	};
+	mc::each_vectors(|_| mc::check::block(case, samples, memory));
+}
+
+/// A picture whose inter blocks are predicted, before the buffer has it.
+#[cfg(feature = "decode")]
+struct Predicted {
+	described: crate::dpb::Picture,
+	update: crate::PocUpdate,
+	sets: crate::dpb::RefPicSet,
+	inter: crate::decode::Inter,
+	frame: crate::decode::Frame,
+	/// Those of the last independent slice segment, if the buffer has its pictures.
+	references: Option<crate::decode::References>,
+}
+
+/// The pictures that others are predicted from, without intra blocks or residuals.
+#[cfg(feature = "decode")]
+#[derive(Default)]
+struct Predictor {
+	tracker: crate::PocTracker,
+	dpb: crate::dpb::Dpb<std::sync::Arc<crate::decode::Frame>>,
+	current: Option<Predicted>,
+	units: usize,
+}
+
+#[cfg(feature = "decode")]
+impl Predictor {
+	fn start(
+		&mut self,
+		nalu: &crate::Nalu<'_>,
+		header: &crate::SliceHeader,
+		sps: &Sps,
+		picture: &crate::decode::Picture,
+	) {
+		self.finish();
+		if self.dpb.should_skip_rasl(nalu.kind()) {
+			return;
+		}
+		if nalu.is_irap() && self.dpb.configure(crate::dpb::MAX_FRAMES, sps).is_err() {
+			return;
+		}
+		let Ok((poc, update)) = self.tracker.derive(nalu, header, sps.log2_max_pic_order_cnt_lsb_minus4) else {
+			return;
+		};
+		let count = i32::try_from(poc.pic_order_cnt).expect("a derived count fits");
+		let described = crate::dpb::Picture {
+			nalu_type: nalu.kind(),
+			no_rasl_output_flag: poc.no_rasl_output_flag,
+			pic_order_cnt_val: count,
+			no_output_of_prior_pics_flag: poc.no_output_of_prior_pics_flag,
+			pic_output_flag: header.pic_output_flag,
+			short_term_ref_pic_set_size_bits: 0,
+		};
+		let Ok((sets, _)) = self.dpb.prepare_picture(described, poc, header, sps) else {
+			return;
+		};
+		let mut frame = crate::decode::Frame::new(picture, count).expect("memory for a picture");
+		for component in 0..3 {
+			let mut value = count as u8;
+			for it in frame.plane_mut(component) {
+				value = value.wrapping_mul(5).wrapping_add(77);
+				*it = value;
+			}
+		}
+		self.current = Some(Predicted {
+			described,
+			update,
+			sets,
+			inter: crate::decode::Inter::new(picture).expect("memory for a picture"),
+			frame,
+			references: None,
+		});
+	}
+
+	/// The next picture restarts the order.
+	fn end(&mut self) {
+		self.finish();
+		self.tracker.end_of_sequence();
+	}
+
+	fn slice(&mut self, header: &crate::SliceHeader, picture: &crate::decode::Picture) {
+		if let Some(current) = &mut self.current {
+			current.references = self.dpb.lists(&current.sets, header).ok().and_then(|lists| {
+				crate::decode::References::new(picture, header, current.described.pic_order_cnt_val, lists).ok()
+			});
+		}
+	}
+
+	fn unit(&mut self, unit: &crate::decode::CodingTreeUnit) {
+		if let Some(current) = &mut self.current
+			&& let Some(references) = &current.references
+			&& current.inter.predict(references, unit, &mut current.frame).is_ok()
+		{
+			self.units += unit.prediction_units().count();
+		}
+	}
+
+	fn finish(&mut self) {
+		if let Some(mut current) = self.current.take() {
+			current.frame.extend();
+			if self
+				.dpb
+				.store_picture(current.described, std::sync::Arc::new(current.frame))
+				.is_ok()
+			{
+				self.tracker.commit(current.update);
+			}
+		}
+	}
+}
+
+/// Reads the slice data of every picture of an Annex B stream, checking that what parses holds together, and predicts its inter blocks.
+/// It returns how many of those it predicted.
+#[cfg(feature = "decode")]
+pub fn decode(data: &[u8]) -> usize {
 	use crate::decode::{CodingTreeUnit, Mode, Picture, Reconstruction, SliceData};
 
 	let mut parser = Parser::new(MAX_BYTES);
 	let mut units = Units::new(data);
 	let mut unit = CodingTreeUnit::new().expect("memory for a coding tree unit");
 	let mut picture = None;
+	let mut predictor = Predictor::default();
 	let mut samples = None;
 	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
-		let Ok(crate::Unit::Slice { nalu, header, sps, pps }) = parser.parse_unit(nalu, nalu.data().len()) else {
-			continue;
+		let (nalu, header, sps, pps) = match parser.parse_unit(nalu, nalu.data().len()) {
+			Ok(crate::Unit::Slice { nalu, header, sps, pps }) => (nalu, header, sps, pps),
+			Ok(crate::Unit::EndOfSequence { .. } | crate::Unit::EndOfBitstream { .. }) => {
+				predictor.end();
+				continue;
+			}
+			_ => continue,
 		};
 		if header.first_slice_segment_in_pic_flag {
 			picture = Picture::new(&sps, &pps).ok();
 			assert!(picture.is_none() || sps.check_decoder_scope().is_ok());
+			match &picture {
+				Some(picture) => predictor.start(&nalu, &header, &sps, picture),
+				None => predictor.finish(),
+			}
 			samples = Reconstruction::new(&sps, &pps).ok();
 			assert_eq!(picture.is_some(), samples.is_some());
 		}
 		let Some(picture) = &mut picture else { continue };
+		if !header.dependent_slice_segment_flag {
+			predictor.slice(&header, picture);
+		}
 		let Ok(data) = SliceData::new(&nalu, &header) else {
 			continue;
 		};
@@ -86,6 +252,7 @@ pub fn decode(data: &[u8]) {
 			continue;
 		};
 		while let Ok(true) = segment.read(&mut unit) {
+			predictor.unit(&unit);
 			if let Some(samples) = &mut samples {
 				// What parses is in its picture, so nothing but inter prediction stops it.
 				let inter = unit
@@ -132,13 +299,14 @@ pub fn decode(data: &[u8]) {
 			assert_eq!(levels.count(), 0);
 		}
 	}
+	predictor.units
 }
 
 /// Predicts a block and adds a residual to it with the kernels, checking both against their scalar twins.
 ///
 /// The first bytes choose the block, the next its neighbours and the rest its levels.
 #[cfg(feature = "decode")]
-pub fn kernels(data: &[u8]) {
+pub(crate) fn intra_kernels(data: &[u8]) {
 	use crate::ScalingLists;
 	use crate::decode::{Coefficient, Factors, Kind, LINE, Residual, predict, scalar};
 
@@ -237,15 +405,33 @@ mod tests {
 		}
 	}
 
+	/// Those of whole streams are all predicted.
+	#[cfg(feature = "decode")]
+	#[test]
+	fn fixtures_predict() {
+		for name in [
+			"main_64x64_bframes_10f.h265",
+			"main_64x64_weightp_8f.h265",
+			"main_200x130_wpp_slices_5f.h265",
+		] {
+			assert!(super::decode(&crate::tests::fixture(name)) > 10, "{name}");
+		}
+	}
+
 	/// Replays the inputs committed under `fuzz/regressions/`, so a crash the fuzzer
 	/// found stays fixed on the stable toolchain.
 	#[test]
 	fn regressions() {
 		regression("h265", super::stream);
 		#[cfg(feature = "decode")]
-		regression("h265_decode", super::decode);
+		regression("h265_decode", |data| {
+			super::decode(data);
+		});
 		#[cfg(feature = "decode")]
-		regression("h265_kernels", super::kernels);
+		regression("h265_kernels", |data| {
+			use crate::decode::mc::check::Exact;
+			super::kernels(data, &mut [Exact(Vec::new()), Exact(Vec::new())]);
+		});
 	}
 
 	fn regression(target: &str, run: fn(&[u8])) {

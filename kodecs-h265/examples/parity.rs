@@ -1,16 +1,19 @@
-//! Predict intra blocks and add residuals on native Rust and bare WebAssembly, and check that each writes the same samples.
+//! Run the kernels on native Rust and bare WebAssembly.
 //!
-//! The crate's tests compare the native kernels with their scalar twins, which the digest carries over to WebAssembly.
-//! It needs the `decode` feature.
+//! Those of intra prediction and residuals must write the same samples: the crate's tests compare the native ones with their
+//! scalar twins, which the digest carries over to WebAssembly. Those of inter prediction are compared with their twins here.
 #![forbid(unsafe_code)]
 
+use kodecs_h265::decode::mc::*;
+
+#[path = "../src/decode/mc/check.rs"]
+mod check;
+
 /// FNV-1a of the samples of every block.
-#[cfg(feature = "decode")]
 const DIGEST: u64 = 220_855_343_955_354_024;
 
 /// Every size and mode of luma and chroma, with each kind of residual that has one.
-#[cfg(feature = "decode")]
-fn check() {
+fn intra() {
 	use kodecs_h265::ScalingLists;
 	use kodecs_h265::decode::{Coefficient, Factors, Kind, LINE, Residual, predict};
 
@@ -58,12 +61,12 @@ fn check() {
 }
 
 fn main() {
-	#[cfg(feature = "decode")]
-	check();
+	intra();
+	check::sweep();
 }
 
-#[cfg(feature = "decode")]
 #[test]
 fn parity() {
-	check();
+	intra();
+	check::sweep();
 }

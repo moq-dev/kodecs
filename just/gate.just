@@ -339,7 +339,7 @@ clippy-reference:
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
 # libvmaf: it checks both decoders against the conformance streams, cross-checks them on the
-# benchmark clips, compares kodecs-h265's coding tree units with FFmpeg's samples, replays the
+# benchmark clips, compares kodecs-h265's coding tree units and inter prediction with FFmpeg's samples, replays the
 # differential and h265_differential fuzz targets' corpora, and checks every reference encoder's
 # streams on the raw sources against its reconstruction, in the flake's .#reference shell, which
 # alone builds OpenH264. The Linux merge queue runs it when a codec it compares changes, and the
@@ -477,11 +477,11 @@ test-sandboxed *crates:
 # +simd128 kernels. `swole test` runs the same assertions natively. A failed one traps inside wasm.
 # It is a recipe since snek reads any shell script in a Rattle crate as one of its proof's sources.
 [private]
-parity crate *flags:
+parity crate *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	for flags in '--cfg mir2rs_scalar' '-C target-feature=+simd128'; do
-		RUSTFLAGS="$flags" cargo build --locked --release -p {{ crate }} {{ flags }} --example parity --target wasm32-unknown-unknown
+		RUSTFLAGS="$flags" cargo build --locked --release -p {{ crate }} {{ args }} --example parity --target wasm32-unknown-unknown
 		node -e '
 			const wasm = require("node:fs").readFileSync(process.argv[1]);
 			const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm));

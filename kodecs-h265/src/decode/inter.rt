@@ -1,0 +1,311 @@
+//! Inter prediction of the coding units of a picture (8.5.3): the vectors of each prediction unit, and its samples from other pictures.
+
+use crate::error::{ensure, ParseError};
+use crate::slice::{SliceHeader, SliceType};
+
+use super::ctu::{Ctu, Mode, Motion, Mvd, Partition};
+use super::layout::{zeros, Layout, Planes};
+use super::mc::{self, Area, Weight};
+use super::mvp::{Block, Field, Finder, Lists, Part, Prediction, Rules, Source, Trace, Traces, Vector};
+use super::slice::Picture;
+
+/// A picture's samples, and the vectors that other pictures take from it.
+#[derive(Drop)]
+pub struct InterFrame {
+    planes: Planes,
+    traces: Traces,
+    /// Whether its padding is filled, so that others can predict from it.
+    extended: bool,
+}
+
+/// One for a picture with this `PicOrderCntVal`.
+pub fn frame(picture: &Picture, order: i32) -> Result<InterFrame, ParseError> {
+    InterFrame::new(picture, order)
+}
+
+impl InterFrame {
+    fn new(picture: &Picture, order: i32) -> Result<InterFrame, ParseError> {
+        let grid = &picture.params().grid;
+        Ok(InterFrame { planes: Planes::new(grid)?, traces: Traces::new(grid, order)?, extended: false })
+    }
+
+    /// The bytes of luma, Cb or Cr, with the padding around them.
+    pub fn component(&self, component: u8) -> &[u8] {
+        self.planes.plane(component)
+    }
+
+    /// The same, to write. The padding is stale then.
+    pub fn component_mut(&mut self, component: u8) -> &mut [u8] {
+        self.extended = false;
+        self.planes.plane_mut(component)
+    }
+
+    pub fn layout(&self, chroma: bool) -> Layout {
+        self.planes.layout(chroma)
+    }
+
+    /// Fills the padding, once all samples are there.
+    pub fn extend(&mut self) {
+        self.planes.extend();
+        self.extended = true;
+    }
+}
+
+/// The weights of one picture: those of Y, Cb and Cr.
+type Weights = [Weight; 3];
+
+/// What a slice says for its inter prediction.
+#[derive(Clone, Copy, Drop)]
+pub struct InterSlice {
+    rules: Rules,
+    /// Whether it takes vectors from another picture.
+    temporal: bool,
+    /// Its explicit weights by list and index, if it has them.
+    weighted: bool,
+    weights: [[Weights; 16]; 2],
+    /// `luma_log2_weight_denom` and `ChromaLog2WeightDenom`.
+    denominators: [u32; 2],
+    ghost deep: { specs.Below 8 denominators },
+}
+
+/// That of an independent segment's header, with the lists that its picture's reference picture set gives, and the picture's
+/// `PicOrderCntVal`.
+pub fn slice(picture: &Picture, header: SliceHeader, lists: Lists, order: i32) -> Result<InterSlice, ParseError> {
+    InterSlice::new(picture, &header, lists, order)
+}
+
+/// The weight of a chroma component of a picture, from the differences that its header has (7-56).
+fn chroma_weight(delta: i8, offset: i32, denominator: u32) -> Weight
+    requires { denominator < 8 }
+{
+    let weight = (1i32 << denominator) + delta as i32;
+    let offset = offset.saturating_add(128).saturating_sub(128 * weight >> denominator);
+    Weight { weight: weight as i16, offset: offset.max(-128).min(127) as i16 }
+}
+
+/// The weights of a picture of a list (7.4.7.3).
+fn weights(luma: (i8, i16), chroma: ([i8; 2], [i32; 2]), denominators: [u32; 2]) -> Weights
+    requires { specs.Below 8 denominators }
+{
+    let (deltas, offsets) = chroma;
+    [
+        Weight { weight: ((1i32 << denominators[0]) + luma.0 as i32) as i16, offset: luma.1 },
+        chroma_weight(deltas[0], offsets[0], denominators[1]),
+        chroma_weight(deltas[1], offsets[1], denominators[1]),
+    ]
+}
+
+impl InterSlice {
+    pub(crate) fn new(picture: &Picture, header: &SliceHeader, lists: Lists, order: i32) -> Result<InterSlice, ParseError> {
+        let params = picture.params();
+        let (inter, bi) = match header.type_ {
+            SliceType::I => (false, false),
+            SliceType::P => (true, false),
+            SliceType::B => (true, true),
+        };
+        // The lists are of the length that the header says.
+        let counts = [
+            if inter { header.num_ref_idx_l0_active_minus1 as u32 + 1 } else { 0 },
+            if bi { header.num_ref_idx_l1_active_minus1 as u32 + 1 } else { 0 },
+        ];
+        ensure(counts[0] <= 15 && lists.counts[0] as u32 == counts[0], "RefPicList0")?;
+        ensure(counts[1] <= 15 && lists.counts[1] as u32 == counts[1], "RefPicList1")?;
+        let mut forward = true;
+        'lists: for list in 0..2usize {
+            'entries: for i in 0..16usize {
+                if i < counts[list] as usize && lists.entries[list][i].order > order {
+                    forward = false;
+                }
+            }
+        }
+        let temporal = inter && header.temporal_mvp_enabled_flag;
+        let from_first = !bi || header.collocated_from_l0_flag;
+        if temporal {
+            ensure((header.collocated_ref_idx as u32) < counts[if from_first { 0 } else { 1 }], "collocated_ref_idx")?;
+        }
+        let table = &header.pred_weight_table;
+        let denominators = [table.luma_log2_weight_denom as u32, table.chroma_log2_weight_denom as u32];
+        ensure(denominators[0] <= 7, "luma_log2_weight_denom")?;
+        ensure(denominators[1] <= 7, "delta_chroma_log2_weight_denom")?;
+        let mut all = [[[Weight { weight: 0, offset: 0 }; 3]; 16]; 2];
+        'weights: for i in 0..15usize {
+            all[0][i] = weights((table.delta_luma_weight_l0[i], table.luma_offset_l0[i]), (table.delta_chroma_weight_l0[i], table.delta_chroma_offset_l0[i]), denominators);
+            all[1][i] = weights((table.delta_luma_weight_l1[i], table.luma_offset_l1[i]), (table.delta_chroma_weight_l1[i], table.delta_chroma_offset_l1[i]), denominators);
+        }
+        Ok(InterSlice {
+            rules: Rules { lists, order, bi, merge_level: params.merge_level, forward, from_first },
+            temporal,
+            weighted: if bi { params.weighted_bi } else { params.weighted },
+            weights: all,
+            denominators,
+        })
+    }
+}
+
+/// A prediction unit in the picture, with what it is predicted from.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct Located {
+    /// The top left luma sample.
+    pub x: u16,
+    pub y: u16,
+    pub width: u8,
+    pub height: u8,
+    pub prediction: Prediction,
+}
+
+/// What inter prediction needs while it goes through the blocks of a picture. It is made for one, and works for no other.
+#[derive(Drop)]
+pub struct Inter {
+    field: Field,
+    /// The samples of each list before they are weighted, and those between two filters.
+    samples: [Vec<i16>; 2],
+    rows: Vec<i16>,
+    /// `CtbLog2SizeY`.
+    log2_size: u32,
+    ghost sized: { log2_size ≤ 6 },
+}
+
+pub fn inter(picture: &Picture) -> Result<Inter, ParseError> {
+    Inter::new(picture)
+}
+
+impl Inter {
+    fn new(picture: &Picture) -> Result<Inter, ParseError> {
+        let grid = &picture.params().grid;
+        Ok(Inter {
+            field: Field::new(grid)?,
+            samples: [zeros(mc::AREA)?, zeros(mc::AREA)?],
+            rows: zeros(mc::TALL_AREA)?,
+            log2_size: grid.log2_size(),
+        })
+    }
+
+    /// Finds what a coding unit's prediction unit is predicted from, both by their numbers, and keeps it in `frame` for other pictures.
+    /// It is `None` if there is no such unit. The units have to come in decoding order. `collocated` is the picture that
+    /// `collocated_ref_idx` names, if the slice does.
+    pub fn locate(&mut self, slice: &InterSlice, ctu: &Ctu, unit: usize, part: usize, frame: &mut InterFrame, collocated: Option<&InterFrame>) -> Result<Option<Located>, ParseError> {
+        let Some(coding_unit) = ctu.coding_unit(unit) else { return Ok(None) };
+        match coding_unit.mode {
+            Mode::Inter | Mode::Skip => {}
+            _ => return Ok(None),
+        }
+        let count = match coding_unit.partition {
+            Partition::Whole => 1,
+            Partition::Quarters => 4,
+            _ => 2,
+        };
+        if part >= count {
+            return Ok(None);
+        }
+        let Some(it) = ctu.prediction_unit(coding_unit.prediction_units as usize + part) else { return Err(ParseError::Invalid("PartMode")) };
+        let (left, top) = (ctu.column.min(1055) << self.log2_size, ctu.row.min(1055) << self.log2_size);
+        let place = |x: u8, y: u8| -> Result<(u16, u16), ParseError> {
+            let (x, y) = (left + x as u32, top + y as u32);
+            ensure(x < 32768 && y < 32768, "slice_segment_address")?;
+            Ok((x as u16, y as u16))
+        };
+        let (x, y) = place(it.x, it.y)?;
+        let block = Block { x, y, width: it.width, height: it.height };
+        let (x, y) = place(coding_unit.x, coding_unit.y)?;
+        let size = 1u8 << coding_unit.log2_size.min(6);
+        let (is_right, is_lower) = match coding_unit.partition {
+            Partition::Columns | Partition::Left | Partition::Right => (part == 1, false),
+            Partition::Rows | Partition::Up | Partition::Down => (false, part == 1),
+            _ => (false, false),
+        };
+        let traces = match collocated {
+            Some(it) if slice.temporal => Some(&it.traces),
+            None if slice.temporal => return Err(ParseError::Invalid("collocated_ref_idx")),
+            _ => None,
+        };
+        let finder = Finder { field: &self.field, traces, rules: &slice.rules, around: ctu.around };
+        let prediction = match it.motion {
+            Motion::Merge(index) => finder.merged(block, Part { unit: Block { x, y, width: size, height: size }, is_right, is_lower }, index),
+            Motion::Explicit(one, two) => {
+                let mut sources = [None; 2];
+                'lists: for list in 0..2usize {
+                    let Some(said) = (if list == 0 { one } else { two }) else { continue };
+                    let Some(from) = finder.predicted(block, list, said.index, said.predictor) else {
+                        return Err(ParseError::Invalid("ref_idx"));
+                    };
+                    sources[list] = Some(Source { index: said.index, vector: sum(from, said.mvd) });
+                }
+                Prediction { sources }
+            }
+        };
+        let mut trace = Trace::default();
+        'traces: for list in 0..2usize {
+            if let Some(source) = prediction.sources[list] {
+                let Some(entry) = slice.rules.lists.get(list, source.index) else { return Err(ParseError::Invalid("ref_idx")) };
+                trace.sources[list] = Some((source.vector, entry));
+            }
+        }
+        self.field.store(block, prediction);
+        frame.traces.store(block, trace);
+        Ok(Some(Located { x: block.x, y: block.y, width: block.width, height: block.height, prediction }))
+    }
+
+    /// Predicts the samples of a unit (8.5.3.3) from the pictures that `located.prediction` names in each list.
+    pub fn sample(&mut self, slice: &InterSlice, located: Located, frame: &mut InterFrame, first: Option<&InterFrame>, second: Option<&InterFrame>) -> Result<(), ParseError> {
+        let sources = located.prediction.sources;
+        let bi = sources[0].is_some() && sources[1].is_some();
+        ensure(located.x < 32768 && located.y < 32768, "slice_segment_address")?;
+        'components: for component in 0..3u8 {
+            let chroma = component > 0;
+            let shift = chroma as u32;
+            let (x, y) = if chroma { (located.x as i32 / 2, located.y as i32 / 2) } else { (located.x as i32, located.y as i32) };
+            let (width, height) = ((located.width >> shift) as usize, (located.height >> shift) as usize);
+            let mut by = [Weight { weight: 0, offset: 0 }; 2];
+            let mut used = 0usize;
+            'lists: for list in 0..2usize {
+                let Some(source) = sources[list] else { continue };
+                let Some(from) = (if list == 0 { first } else { second }) else { return Err(ParseError::Invalid("ref_idx")) };
+                let layout = from.planes.layout(chroma);
+                let same = layout.width() == frame.planes.layout(chroma).width() && layout.height() == frame.planes.layout(chroma).height();
+                ensure(from.extended && same, "RefPicList")?;
+                let Some(out) = self.samples.get_mut(used) else { break };
+                let done = interpolate(out.as_mut_slice(), self.rows.as_mut_slice(), from.planes.plane(component), layout, chroma, (x, y), (width, height), source.vector);
+                ensure(done, "MvLX")?;
+                if used < 2 {
+                    by[used] = slice.weights[list][(source.index & 15) as usize][(component % 3) as usize];
+                }
+                used += 1;
+            }
+            if used == 0 {
+                return Err(ParseError::Invalid("inter_pred_idc"));
+            }
+            let layout = frame.planes.layout(chroma);
+            let Some(at) = layout.at(x, y) else { return Err(ParseError::Invalid("coding_unit")) };
+            let stride = layout.stride() as usize;
+            let dst = frame.planes.plane_mut(component);
+            let (one, two) = (self.samples[0].as_slice(), self.samples[1].as_slice());
+            let done = if slice.weighted {
+                mc::weigh(dst, at, stride, width, height, one, two, by, bi, 6 + slice.denominators[shift as usize & 1])
+            } else {
+                mc::average(dst, at, stride, width, height, one, two, bi)
+            };
+            ensure(done, "coding_unit")?;
+        }
+        frame.extended = false;
+        Ok(())
+    }
+}
+
+/// A vector with a difference, which wraps (8-94 to 8-97).
+fn sum(vector: Vector, by: Mvd) -> Vector {
+    Vector { x: vector.x.wrapping_add(by.x), y: vector.y.wrapping_add(by.y) }
+}
+
+/// The samples of a block at `(x, y)` that moves by a vector. Beyond the picture they are those at its edge, so a block that is all out
+/// there is the same wherever it is, and the padding holds the nearest one.
+fn interpolate(out: &mut [i16], rows: &mut [i16], src: &[u8], layout: Layout, chroma: bool, at: (i32, i32), size: (usize, usize), vector: Vector) -> bool
+    requires { specs.Within 0 32767 at.0 × specs.Within 0 32767 at.1 }
+{
+    let (whole, part, before, furthest) = if chroma { (3u32, 7i16, 1, 36) } else { (2, 3, 3, 72) };
+    let x = (at.0 + (vector.x as i32 >> whole)).max(-furthest).min(layout.width() as i32 + 2);
+    let y = (at.1 + (vector.y as i32 >> whole)).max(-furthest).min(layout.height() as i32 + 2);
+    let Some(from) = layout.at(x - before, y - before) else { return false };
+    let area = Area { stride: layout.stride() as usize, at: from, width: size.0, height: size.1 };
+    let (across, down) = ((vector.x & part) as u8, (vector.y & part) as u8);
+    if chroma { mc::chroma(out, rows, src, area, across, down) } else { mc::luma(out, rows, src, area, across, down) }
+}

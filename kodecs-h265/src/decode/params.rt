@@ -46,6 +46,8 @@ pub struct Params {
     /// `Log2MinCuQpDeltaSize`.
     pub(crate) qp_group: u32,
     pub(crate) init_qp: i32,
+    /// `Log2ParMrgLevel`.
+    pub(crate) merge_level: u32,
     /// `pps_cb_qp_offset` and `pps_cr_qp_offset`.
     pub(crate) qp_offsets: [i8; 2],
     pub(crate) pcm: Option<Pcm>,
@@ -57,8 +59,12 @@ pub struct Params {
     pub(crate) bypass: bool,
     pub(crate) wavefront: bool,
     pub(crate) dependent: bool,
+    /// `weighted_pred_flag` and `weighted_bipred_flag`.
+    pub(crate) weighted: bool,
+    pub(crate) weighted_bi: bool,
     ghost blocks: { (3 ≤ min_cb) × (min_cb ≤ 6) × (2 ≤ min_tb) × (min_tb < min_cb) × (min_tb ≤ max_tb) × (max_tb ≤ 5) },
     ghost depths: { (inter_depth ≤ 4) × (intra_depth ≤ 4) },
+    ghost merged: { (2 ≤ merge_level) × (merge_level ≤ 6) },
     ghost quantized: { (3 ≤ qp_group) × (qp_group ≤ 6) × (pos 0 ≤ℤ init_qp) × (init_qp ≤ℤ pos 51) },
 }
 
@@ -140,6 +146,8 @@ impl Params {
         ensure(depth <= grid.log2_size() - min_cb, "diff_cu_qp_delta_depth")?;
         let init_qp = 26 + pps.init_qp_minus26 as i32;
         ensure(init_qp >= 0 && init_qp <= 51, "init_qp_minus26")?;
+        let merge_level = pps.log2_parallel_merge_level_minus2 as u32 + 2;
+        ensure(merge_level <= grid.log2_size(), "log2_parallel_merge_level_minus2")?;
         let pcm = match sps.pcm.as_ref() {
             Some(it) => {
                 let min_log2_size = it.log2_min_luma_coding_block_size_minus3 as u32 + 3;
@@ -163,6 +171,7 @@ impl Params {
             intra_depth,
             qp_group: grid.log2_size() - depth,
             init_qp,
+            merge_level,
             qp_offsets: [pps.cb_qp_offset, pps.cr_qp_offset],
             pcm,
             qp_delta: pps.diff_cu_qp_delta_depth.is_some(),
@@ -173,6 +182,8 @@ impl Params {
             bypass: pps.transquant_bypass_enabled_flag,
             wavefront: pps.entropy_coding_sync_enabled_flag,
             dependent: pps.dependent_slice_segments_enabled_flag,
+            weighted: pps.weighted_pred_flag,
+            weighted_bi: pps.weighted_bipred_flag,
         })
     }
 }

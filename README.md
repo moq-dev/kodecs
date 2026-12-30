@@ -128,8 +128,8 @@ python3 -m http.server --bind 127.0.0.1 --directory demo/dist
 ```
 
 In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `kodecs-aac`,
-`kodecs-aec`, `kodecs-h264`, `kodecs-h265`, `kodecs-opus`, and `kodecs-yuv` (with and without `+simd128`), and for
-`kodecs-flv`, `kodecs-mp4`, `kodecs-mpegts`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`,
+`kodecs-aec`, `kodecs-h264`, `kodecs-h265` (with and without `decode`), `kodecs-opus`, and `kodecs-yuv` (with and
+without `+simd128`), and for `kodecs-flv`, `kodecs-mp4`, `kodecs-mpegts`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`,
 and `kodecs-webrtc`. `kodecs-h264` is also checked as syntax only (`--no-default-features`) and
 decode only (`--no-default-features --features decode`).
 `just test` runs the first six in Node too, scalar and `+simd128`, and checks that each gives the same

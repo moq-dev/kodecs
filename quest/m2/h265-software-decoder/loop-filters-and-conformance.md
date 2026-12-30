@@ -38,8 +38,8 @@ with `Error::Unsupported`); software HEVC encoding.
    - Pin the in-scope progressive 8-bit 4:2:0 Main-profile ITU-T H.265.1
      conformance streams in `inputs/h265-conformance.txt` and verify 100%
      bit-exact YUV match against reference checksums and FFmpeg in `just test`
-     and `just reference`, retiring the temporary intra-only comparison
-     harness `kodecs-h264-reference/src/h265_intra.rs` (and `tests/h265_intra.rs`)
+     and `just reference`, retiring the temporary comparison harnesses
+     `kodecs-h264-reference/src/{h265_intra,h265_inter}.rs` (and their tests)
      once full end-to-end I/P/B conformance covers every stream it tested.
    - Add libFuzzer differential decode targets (`h265_decode_differential`
      comparing `kodecs-h265::Decoder` with FFmpeg, plus `h265_decode` fuzzing
@@ -52,10 +52,6 @@ with `Error::Unsupported`); software HEVC encoding.
 ## Hosts
 
 - linux - run `just rattle-prove`, ITU-T H.265.1 conformance, `just reference`, `just ci`, and `just rattle-package`.
-
-## Required
-
-- [inter-mc-and-mvp](/quest/m2/h265-software-decoder/inter-mc-and-mvp.md) - supplies HEVC inter MC, AMVP/merge, and DPB integration
 
 ## Related
 

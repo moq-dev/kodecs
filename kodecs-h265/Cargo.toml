@@ -34,5 +34,9 @@ decode = []
 [dev-dependencies]
 klaw = "0.8"
 
+[[example]]
+name = "parity"
+required-features = ["decode"]
+
 [lints]
 workspace = true

@@ -1,0 +1,490 @@
+//! Motion vectors and reference indices: merging (8.5.3.2.2 to 8.5.3.2.5), vector prediction (8.5.3.2.6, 8.5.3.2.7) and what both take
+//! from another picture (8.5.3.2.8, 8.5.3.2.9).
+
+use crate::error::ParseError;
+
+use super::ctu::Around;
+use super::layout::{zeros, Grid};
+
+/// A motion vector, in quarters of a luma sample.
+#[derive(Clone, Copy, Default, Drop, PartialEq, Eq, Hash)]
+pub struct Vector {
+    pub x: i16,
+    pub y: i16,
+}
+
+/// What a block takes from a picture of one of the lists: `RefIdxLX` and `MvLX`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct Source {
+    pub index: u8,
+    pub vector: Vector,
+}
+
+/// What a block is predicted from, by list. One that isn't predicted from other pictures has neither.
+#[derive(Clone, Copy, Default, Drop, PartialEq, Eq, Hash)]
+pub struct Prediction {
+    pub sources: [Option<Source>; 2],
+}
+
+impl Prediction {
+    #[inline]
+    fn is_none(&self) -> bool {
+        self.sources[0].is_none() && self.sources[1].is_none()
+    }
+}
+
+/// A picture of a list: its `PicOrderCntVal`, by which the pictures that a slice can use differ, and whether it is a long-term one.
+#[derive(Clone, Copy, Default, Drop, PartialEq, Eq, Hash)]
+pub struct Entry {
+    pub order: i32,
+    pub is_long: bool,
+}
+
+/// `RefPicList0` and `RefPicList1` (8.3.4), whose first `counts` entries count.
+#[derive(Clone, Copy, Drop)]
+pub struct Lists {
+    pub counts: [u8; 2],
+    pub entries: [[Entry; 16]; 2],
+}
+
+impl Lists {
+    #[inline]
+    pub(crate) fn get(&self, list: usize, index: u8) -> Option<Entry>
+        requires { list < 2 }
+    {
+        if index < self.counts[list] { self.entries[list].get(index as usize).copied() } else { None }
+    }
+}
+
+/// What a block of 16 by 16 samples leaves for the pictures that take vectors from it: the vector of each list, with its picture.
+#[derive(Clone, Copy, Default, Drop, PartialEq, Eq, Hash)]
+pub struct Trace {
+    pub(crate) sources: [Option<(Vector, Entry)>; 2],
+}
+
+/// The traces of a picture (8.5.3.2.9 rounds the positions that it reads down to 16).
+#[derive(Drop)]
+pub struct Traces {
+    items: Vec<Trace>,
+    columns: u32,
+    /// `PicOrderCntVal` of the picture.
+    order: i32,
+    ghost few: { columns ≤ 1056 },
+}
+
+impl Traces {
+    pub(crate) fn new(grid: &Grid, order: i32) -> Result<Traces, ParseError> {
+        let columns = (grid.width() + 15) / 16;
+        Ok(Traces { items: zeros((columns * ((grid.height() + 15) / 16)) as usize)?, columns, order })
+    }
+
+    #[inline]
+    fn at(&self, x: u32, y: u32) -> Trace
+        requires { (x < 32768) × (y < 32768) }
+    {
+        self.items.get((y / 16) as usize * self.columns as usize + (x / 16) as usize).copied().unwrap_or_default()
+    }
+
+    /// Keeps what a prediction block leaves, which is nothing if it covers no multiple of 16.
+    pub(crate) fn store(&mut self, block: Block, trace: Trace) {
+        let (left, top) = (block.x as u32 + 15 & !15, block.y as u32 + 15 & !15);
+        let (right, bottom) = (block.x as u32 + block.width as u32, block.y as u32 + block.height as u32);
+        'rows: for row in 0..4u32 {
+            'columns: for column in 0..4u32 {
+                let (x, y) = (left + 16 * column, top + 16 * row);
+                if x >= right || y >= bottom {
+                    break;
+                }
+                if let Some(it) = self.items.get_mut((y / 16) as usize * self.columns as usize + (x / 16) as usize) {
+                    *it = trace;
+                }
+            }
+        }
+    }
+}
+
+/// A prediction block, in the luma samples of the picture.
+#[derive(Clone, Copy, Drop)]
+pub struct Block {
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) width: u8,
+    pub(crate) height: u8,
+}
+
+/// What the blocks of a picture that came so far are predicted from, for each 4 by 4 samples.
+#[derive(Drop)]
+pub struct Field {
+    items: Vec<Prediction>,
+    columns: u32,
+    width: u32,
+    height: u32,
+    /// `CtbLog2SizeY`.
+    log2_size: u32,
+    ghost sized: { (width ≤ 16888) × (height ≤ 16888) × (columns ≤ 4222) × (4 ≤ log2_size) × (log2_size ≤ 6) },
+}
+
+impl Field {
+    pub(crate) fn new(grid: &Grid) -> Result<Field, ParseError> {
+        let columns = (grid.width() + 3) / 4;
+        Ok(Field {
+            items: zeros((columns * ((grid.height() + 3) / 4)) as usize)?,
+            columns,
+            width: grid.width(),
+            height: grid.height(),
+            log2_size: grid.log2_size(),
+        })
+    }
+
+    pub(crate) fn store(&mut self, block: Block, prediction: Prediction) {
+        let first = block.x as usize / 4;
+        let count = block.width as usize / 4;
+        'rows: for row in 0..block.height as usize / 4 {
+            let from = (block.y as usize / 4 + row) * self.columns as usize + first;
+            if let Some(items) = self.items.get_mut(from..from + count) {
+                items.fill(prediction);
+            }
+        }
+    }
+}
+
+/// What a slice says that its vectors depend on.
+#[derive(Clone, Copy, Drop)]
+pub struct Rules {
+    pub(crate) lists: Lists,
+    /// `PicOrderCntVal` of its picture.
+    pub(crate) order: i32,
+    /// Whether it is a B slice.
+    pub(crate) bi: bool,
+    /// `Log2ParMrgLevel`.
+    pub(crate) merge_level: u32,
+    /// `NoBackwardPredFlag`: whether no picture of its lists comes after its own.
+    pub(crate) forward: bool,
+    /// `collocated_from_l0_flag`.
+    pub(crate) from_first: bool,
+    ghost sized: { (2 ≤ merge_level) × (merge_level ≤ 6) },
+}
+
+/// A coding unit, and which of its prediction units a block is.
+#[derive(Clone, Copy, Drop)]
+pub struct Part {
+    pub(crate) unit: Block,
+    /// Whether this is the second of two that are next to each other, or on top of each other.
+    pub(crate) is_right: bool,
+    pub(crate) is_lower: bool,
+}
+
+/// `mergeCandList`, as far as it is needed.
+#[derive(Clone, Copy, Drop)]
+struct Candidates {
+    all: [Prediction; 5],
+    count: usize,
+    ghost few: { count ≤ 5 },
+}
+
+impl Candidates {
+    fn push(&mut self, it: Prediction) {
+        if self.count < 5 {
+            self.all[self.count] = it;
+            self.count += 1;
+        }
+    }
+
+    /// Adds a neighbour that is there and that differs from two others.
+    fn offer(&mut self, it: Option<Prediction>, one: Option<Prediction>, other: Option<Prediction>) {
+        if let Some(new) = it {
+            if it != one && it != other {
+                self.push(new);
+            }
+        }
+    }
+}
+
+/// What the vectors of a block are found from.
+#[derive(Clone, Copy, Drop)]
+pub struct Finder<'a> {
+    pub(crate) field: &'a Field,
+    /// Those of `ColPic`, if the slice takes vectors from it.
+    pub(crate) traces: Option<&'a Traces>,
+    pub(crate) rules: &'a Rules,
+    pub(crate) around: Around,
+}
+
+/// `DiffPicOrderCnt`, clipped as the scaling does.
+#[inline]
+fn distance(a: i32, b: i32) -> i32
+    ensures { specs.Within 128 127 result }
+{
+    a.saturating_sub(b).max(-128).min(127)
+}
+
+/// A component of a vector, by a factor in 1/256 (8-181).
+#[inline]
+fn scaled(value: i16, factor: i32) -> i16
+    requires { specs.Within 4096 4095 factor }
+{
+    let product = factor * value as i32;
+    let size = (product.saturating_abs() + 127) >> 8;
+    (if product < 0 { 0 - size } else { size }).max(-32768).min(32767) as i16
+}
+
+/// A vector over the distance `from`, stretched to `to` (8-179 to 8-183).
+fn stretched(vector: Vector, from: i32, to: i32) -> Vector
+    requires { specs.Within 128 127 from × specs.Within 128 127 to }
+{
+    // Two pictures that a slice can use never have the same count.
+    if from == 0 {
+        return vector;
+    }
+    let inverse = ((16384 + from.saturating_abs() / 2) / from).max(-16384).min(16384);
+    let factor = ((to * inverse + 32) >> 6).max(-4096).min(4095);
+    Vector { x: scaled(vector.x, factor), y: scaled(vector.y, factor) }
+}
+
+impl Finder<'_> {
+    /// The prediction of the block that covers a sample near `block`, if it is available to it and has one (6.4.2). Blocks that are still
+    /// to come have none yet.
+    fn near(&self, block: Block, x: i32, y: i32) -> Option<Prediction> {
+        let field = self.field;
+        if x < 0 || y < 0 || x >= field.width as i32 || y >= field.height as i32 {
+            return None;
+        }
+        let (x, y) = (x as u32, y as u32);
+        let size = field.log2_size;
+        let (column, row) = (block.x as u32 >> size, block.y as u32 >> size);
+        let (at_column, at_row) = (x >> size, y >> size);
+        let available = if at_row == row {
+            at_column == column || at_column < column && self.around.left
+        } else if at_row > row {
+            false
+        } else if at_column == column {
+            self.around.above
+        } else if at_column < column {
+            self.around.above_left
+        } else {
+            self.around.above_right
+        };
+        if !available {
+            return None;
+        }
+        let it = field.items.get((y / 4) as usize * field.columns as usize + (x / 4) as usize).copied()?;
+        if it.is_none() { None } else { Some(it) }
+    }
+
+    /// `near`, but not in the same merge region, whose blocks can merge at once (8.5.3.2.3).
+    fn apart(&self, block: Block, x: i32, y: i32) -> Option<Prediction> {
+        let level = self.rules.merge_level;
+        if x >> level == block.x as i32 >> level && y >> level == block.y as i32 >> level { None } else { self.near(block, x, y) }
+    }
+
+    /// What `merge_idx` picks (8.5.3.2.2).
+    pub(crate) fn merged(&self, block: Block, part: Part, index: u8) -> Prediction {
+        let small = block.width as u32 + block.height as u32 == 12;
+        // The blocks of a small unit share its candidates.
+        let shared = self.rules.merge_level > 2 && part.unit.width == 8;
+        let mut found = if shared {
+            self.candidate(part.unit, false, false, index as usize)
+        } else {
+            self.candidate(block, part.is_right, part.is_lower, index as usize)
+        };
+        if small && found.sources[0].is_some() {
+            found.sources[1] = None;
+        }
+        found
+    }
+
+    fn candidate(&self, block: Block, is_right: bool, is_lower: bool, index: usize) -> Prediction {
+        let rules = self.rules;
+        let (x, y) = (block.x as i32, block.y as i32);
+        let (right, bottom) = (x + block.width as i32, y + block.height as i32);
+        let mut list = Candidates { all: [Prediction::default(); 5], count: 0 };
+        // The second block doesn't merge with the first, as one block would do.
+        let left = if is_right { None } else { self.apart(block, x - 1, bottom - 1) };
+        list.offer(left, None, None);
+        let above = if is_lower { None } else { self.apart(block, right - 1, y - 1) };
+        list.offer(above, left, None);
+        list.offer(self.apart(block, right, y - 1), above, None);
+        list.offer(self.apart(block, x - 1, bottom), left, None);
+        if list.count < 4 {
+            list.offer(self.apart(block, x - 1, y - 1), left, above);
+        }
+        if list.count <= index {
+            let it = Prediction { sources: [self.temporal(block, 0, 0), if rules.bi { self.temporal(block, 1, 0) } else { None }] };
+            if !it.is_none() {
+                list.push(it);
+            }
+        }
+        let Candidates { all, mut count } = list;
+        if index < count {
+            return all[index];
+        }
+        let given = count;
+        if rules.bi && given > 1 {
+            // Table 8-7.
+            let pairs = [(0u8, 1u8), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1), (0, 3), (3, 0), (1, 3), (3, 1), (2, 3), (3, 2)];
+            'pairs: for &(one, other) in pairs[..(given * (given - 1)).min(12)].iter() {
+                let (Some(first), Some(second)) = (all[(one & 3) as usize].sources[0], all[(other & 3) as usize].sources[1]) else { continue };
+                let same = match (rules.lists.get(0, first.index), rules.lists.get(1, second.index)) {
+                    (Some(a), Some(b)) => a.order == b.order,
+                    _ => false,
+                };
+                if same && first.vector == second.vector {
+                    continue;
+                }
+                if count == index {
+                    return Prediction { sources: [Some(first), Some(second)] };
+                }
+                count = count.saturating_add(1);
+            }
+        }
+        // Zero vectors, of one picture of each list after the other (8.5.3.2.5).
+        let pictures = if rules.bi { rules.lists.counts[0].min(rules.lists.counts[1]) } else { rules.lists.counts[0] };
+        let number = index.saturating_sub(count).min(255) as u8;
+        let still = Some(Source { index: if number < pictures { number } else { 0 }, vector: Vector { x: 0, y: 0 } });
+        Prediction { sources: [still, if rules.bi { still } else { None }] }
+    }
+
+    /// The vector for a picture of a list that the picture `ColPic` gives (8.5.3.2.8).
+    fn temporal(&self, block: Block, list: usize, index: u8) -> Option<Source>
+        requires { list < 2 }
+    {
+        let traces = self.traces?;
+        let target = self.rules.lists.get(list, index)?;
+        let (x, y) = (block.x as u32, block.y as u32);
+        let (width, height) = (block.width as u32, block.height as u32);
+        let (right, bottom) = (x + width, y + height);
+        let size = self.field.log2_size;
+        if y >> size == bottom >> size && bottom < self.field.height && right < self.field.width {
+            if let Some(vector) = self.traced(traces, right, bottom, target, list) {
+                return Some(Source { index, vector });
+            }
+        }
+        let (right, bottom) = (x + width / 2, y + height / 2);
+        if right >= 32768 || bottom >= 32768 {
+            return None;
+        }
+        match self.traced(traces, right, bottom, target, list) {
+            Some(vector) => Some(Source { index, vector }),
+            None => None,
+        }
+    }
+
+    /// The vector of the block of `ColPic` that covers a sample (8.5.3.2.9), for another picture.
+    fn traced(&self, traces: &Traces, x: u32, y: u32, target: Entry, list: usize) -> Option<Vector>
+        requires { (list < 2) × (x < 32768) × (y < 32768) }
+    {
+        let trace = traces.at(x, y);
+        let (vector, picture) = match (trace.sources[0], trace.sources[1]) {
+            (None, None) => return None,
+            (Some(it), None) => it,
+            (None, Some(it)) => it,
+            (Some(first), Some(second)) => {
+                // `mvLXCol`, or `mvLNCol` with the value of `collocated_from_l0_flag` for N.
+                let takes_second = if self.rules.forward { list == 1 } else { self.rules.from_first };
+                if takes_second { second } else { first }
+            }
+        };
+        if picture.is_long != target.is_long {
+            return None;
+        }
+        let (from, to) = (traces.order.saturating_sub(picture.order), self.rules.order.saturating_sub(target.order));
+        if target.is_long || from == to {
+            return Some(vector);
+        }
+        Some(stretched(vector, distance(traces.order, picture.order), distance(self.rules.order, target.order)))
+    }
+
+    /// The vector of a neighbour that is of this very picture, from either list.
+    fn same(&self, near: Option<Prediction>, target: Entry, list: usize) -> Option<Vector>
+        requires { list < 2 }
+    {
+        let near = near?;
+        'lists: for i in 0..2usize {
+            let of = (list + i) % 2;
+            if let Some(source) = near.sources[of] {
+                if let Some(picture) = self.rules.lists.get(of, source.index) {
+                    if picture.order == target.order {
+                        return Some(source.vector);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The vector of a neighbour that is of any picture, scaled unless one is a long-term one, which both have to be then.
+    fn other(&self, near: Option<Prediction>, target: Entry, list: usize) -> Option<Vector>
+        requires { list < 2 }
+    {
+        let near = near?;
+        'lists: for i in 0..2usize {
+            let of = (list + i) % 2;
+            if let Some(source) = near.sources[of] {
+                if let Some(picture) = self.rules.lists.get(of, source.index) {
+                    if picture.is_long == target.is_long {
+                        if target.is_long || picture.order == target.order {
+                            return Some(source.vector);
+                        }
+                        let order = self.rules.order;
+                        return Some(stretched(source.vector, distance(order, picture.order), distance(order, target.order)));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The vector that `mvp_lX_flag` picks for a picture of a list (8.5.3.2.6, 8.5.3.2.7), or `None` if the list doesn't have it.
+    pub(crate) fn predicted(&self, block: Block, list: usize, index: u8, second: bool) -> Option<Vector>
+        requires { list < 2 }
+    {
+        let target = self.rules.lists.get(list, index)?;
+        let (x, y) = (block.x as i32, block.y as i32);
+        let (right, bottom) = (x + block.width as i32, y + block.height as i32);
+        let (below, left) = (self.near(block, x - 1, bottom), self.near(block, x - 1, bottom - 1));
+        let (beyond, above, corner) = (self.near(block, right, y - 1), self.near(block, right - 1, y - 1), self.near(block, x - 1, y - 1));
+        let mut a = self.same(below, target, list);
+        if a.is_none() {
+            a = self.same(left, target, list);
+        }
+        if a.is_none() {
+            a = self.other(below, target, list);
+        }
+        if a.is_none() {
+            a = self.other(left, target, list);
+        }
+        let mut b = self.same(beyond, target, list);
+        if b.is_none() {
+            b = self.same(above, target, list);
+        }
+        if b.is_none() {
+            b = self.same(corner, target, list);
+        }
+        // `isScaledFlagLX`: only without blocks on the left are those above scaled.
+        if below.is_none() && left.is_none() {
+            a = b;
+            b = self.other(beyond, target, list);
+            if b.is_none() {
+                b = self.other(above, target, list);
+            }
+            if b.is_none() {
+                b = self.other(corner, target, list);
+            }
+        }
+        let first = match (a, b) {
+            (Some(a), Some(b)) if a != b => return Some(if second { b } else { a }),
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        };
+        // The temporal candidate comes next, and then zeros.
+        let vector = match (first, second) {
+            (Some(it), false) => return Some(it),
+            (None, true) => None,
+            _ => self.temporal(block, list, index),
+        };
+        Some(match vector {
+            Some(it) => it.vector,
+            None => Vector { x: 0, y: 0 },
+        })
+    }
+}

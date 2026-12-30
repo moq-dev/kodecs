@@ -121,7 +121,7 @@ fn receive(ffmpeg: &mut Ffmpeg, parsed: &mut BTreeMap<u64, Parsed>, compared: &m
 }
 
 /// Splits an Annex B stream where each picture starts (7.4.2.4.4), keeping only the base layer.
-fn access_units(stream: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn access_units(stream: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 	let mut units = Units::new(stream);
 	let mut all = vec![Vec::new()];
 	let mut has_picture = false;
@@ -146,7 +146,7 @@ fn access_units(stream: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 
 /// An access unit with its VPSs, SPSs and PPSs first, in that order. FFmpeg refuses a PPS before its
 /// SPS, which the specification allows as long as both come before a slice activates them (7.4.2.4.2).
-fn sets_in_order(access_unit: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn sets_in_order(access_unit: &[u8]) -> Result<Vec<u8>, String> {
 	let mut units = Units::new(access_unit);
 	let mut all = Vec::new();
 	while let Some(nalu) = units.next(MAX_BYTES).map_err(|err| err.to_string())? {

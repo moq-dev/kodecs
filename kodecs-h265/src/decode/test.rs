@@ -612,22 +612,11 @@ fn damaged_streams() {
 	}
 }
 
-/// The translated vectors, on each of this CPU's instruction sets.
-fn each_vectors(check: impl Fn()) {
-	check();
-	// Without AVX2 that was all.
-	if crate::simd::allow_avx2(true) {
-		assert!(!crate::simd::allow_avx2(false));
-		check();
-		crate::simd::allow_avx2(true);
-	}
-}
-
 /// The kernels agree with their scalar twins for each size and mode, of luma and chroma, with and without the strong filter,
 /// with each kind of residual and each QP, whichever neighbours there are.
 #[test]
 fn kernels_match_scalar() {
-	each_vectors(|| {
+	mc::each_vectors(|_| {
 		let mut random = Random(911);
 		for index in 0..4 * 35 * 256_u32 {
 			let (size, mode, flags) = (index % 4, index / 4 % 35, index / 140);
@@ -660,7 +649,7 @@ fn kernels_match_scalar() {
 				data.extend([random.below(1 << inner) as u8, random.below(1 << inner) as u8]);
 				data.extend(level.to_le_bytes());
 			}
-			crate::fuzz::kernels(&data);
+			crate::fuzz::intra_kernels(&data);
 		}
 	});
 }

@@ -2,6 +2,7 @@ deps = ["rbsp"]
 
 # The Rust that `snek rs` makes of its MIR, for bootstrapping.
 [rs]
+avx2 = true
 # What safe Rust can call.
 exports = [
   "kodecs_h265::nal::impl-Units-a::new",
@@ -79,6 +80,25 @@ exports = [
   "kodecs_h265::decode::ctu::impl-Ctu::level",
   "kodecs_h265::decode::ctu::impl-Ctu::samples",
   "kodecs_h265::decode::scope::check_scope",
+  "kodecs_h265::decode::layout::impl-Layout::stride",
+  "kodecs_h265::decode::layout::impl-Layout::padding",
+  "kodecs_h265::decode::inter::frame",
+  "kodecs_h265::decode::inter::impl-InterFrame::component",
+  "kodecs_h265::decode::inter::impl-InterFrame::component_mut",
+  "kodecs_h265::decode::inter::impl-InterFrame::layout",
+  "kodecs_h265::decode::inter::impl-InterFrame::extend",
+  "kodecs_h265::decode::inter::slice",
+  "kodecs_h265::decode::inter::inter",
+  "kodecs_h265::decode::inter::impl-Inter::locate",
+  "kodecs_h265::decode::inter::impl-Inter::sample",
+  "kodecs_h265::decode::mc::luma",
+  "kodecs_h265::decode::mc::chroma",
+  "kodecs_h265::decode::mc::average",
+  "kodecs_h265::decode::mc::weigh",
+  "kodecs_h265::decode::mc::scalar_luma",
+  "kodecs_h265::decode::mc::scalar_chroma",
+  "kodecs_h265::decode::mc::scalar_blend",
+  "kodecs_h265::cases::inter_cases",
   "kodecs_h265::decode::intra::predict",
   "kodecs_h265::decode::transform::chroma_qp",
   "kodecs_h265::decode::transform::impl-Factors::new",
@@ -103,5 +123,6 @@ interpreted = [
   "kodecs_h265::cases::write_cases",
   "kodecs_h265::cases::dpb_cases",
   "kodecs_h265::cases::decode_cases",
+  "kodecs_h265::cases::inter_cases",
   "kodecs_h265::cases::kernel_cases",
 ]

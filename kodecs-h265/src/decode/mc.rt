@@ -1,0 +1,492 @@
+//! Fractional sample interpolation (8.5.3.3.3) and weighted sample prediction (8.5.3.3.4), for samples of 8 bits.
+//!
+//! An interpolated block is at the start of a buffer whose rows are `PITCH` apart, as `predSamplesLX` less `BIAS`. The filters fill
+//! whole vectors, so the rows of a buffer have more after their block, which means nothing.
+//!
+//! A sum wraps in 16 bits. None of those that a filter gives of 8-bit samples needs more: the positive taps add up to 88 at most and
+//! the negative ones to -24, so it is from -6120 to 22440. Filtering those again gives -16830 to 33150, which fits only with the bias.
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
+
+/// How far apart the rows of a buffer are, and how many it has: those of the largest block.
+pub const PITCH: usize = 64;
+/// How many samples an interpolated block's buffer has.
+pub const AREA: usize = 4096;
+/// The same of the rows across that the filter down a block of luma takes, 7 more than the block has.
+pub const TALL_AREA: usize = 4544;
+
+/// What an interpolated block's samples are less than `predSamplesLX`, for them to fit in 16 bits.
+const BIAS: i16 = 8192;
+
+/// `fL` (table 8-11), by the quarter of a sample.
+const LUMA: [[i16; 8]; 4] = [
+    [0, 0, 0, 64, 0, 0, 0, 0],
+    [-1, 4, -10, 58, 17, -5, 1, 0],
+    [-1, 4, -11, 40, 40, -11, 4, -1],
+    [0, 1, -5, 17, 58, -10, 4, -1],
+];
+
+/// `fC` (table 8-12), by the eighth of a sample. The last four taps are only there to share a type with luma.
+const CHROMA: [[i16; 8]; 8] = [
+    [0, 64, 0, 0, 0, 0, 0, 0],
+    [-2, 58, 10, -2, 0, 0, 0, 0],
+    [-4, 54, 16, -2, 0, 0, 0, 0],
+    [-6, 46, 28, -4, 0, 0, 0, 0],
+    [-4, 36, 36, -4, 0, 0, 0, 0],
+    [-4, 28, 46, -6, 0, 0, 0, 0],
+    [-2, 16, 54, -4, 0, 0, 0, 0],
+    [-2, 10, 58, -2, 0, 0, 0, 0],
+];
+
+/// Where a block's reference samples are, and how many it has.
+#[derive(Clone, Copy, Drop)]
+pub struct Area {
+    /// How far apart the rows of the plane start.
+    pub stride: usize,
+    /// Where the first sample that a filter may read is: 3 rows above and 3 samples to the left of the block's integer sample for luma,
+    /// and one of each for chroma.
+    pub at: usize,
+    /// Up to 64 for luma, and 32 for chroma.
+    pub width: usize,
+    pub height: usize,
+}
+
+/// How a prediction from one picture is weighted (8.5.3.3.4.3).
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct Weight {
+    /// `w0` or `w1`.
+    pub weight: i16,
+    /// `o0` or `o1`.
+    pub offset: i16,
+}
+
+/// Whether a plane has all that the filters read for a block: `size` samples and `reach` more, for as many rows as the block has and
+/// `reach + 1` more. A picture's padding is wide enough for any block that is no further out than its own size.
+#[inline(always)]
+fn fits(src: &[u8], area: &Area, size: usize, reach: usize) -> bool
+    requires { (size ≤ 64) × (reach ≤ 7) }
+    ensures { result ≡ true → (area.now.width ≤ size) × (area.now.height ≤ 64) × (area.now.at + (area.now.height + reach) * area.now.stride + size + reach ≤ length src.now) }
+{
+    if area.width > size || area.height > 64 || area.stride >> 30 != 0 || area.at >> 30 != 0 {
+        return false;
+    }
+    area.at as u64 + (area.height + reach) as u64 * area.stride as u64 + (size + reach) as u64 <= src.len() as u64
+}
+
+/// `W` samples from `at` on.
+#[inline(always)]
+fn widened<const W: usize>(src: &[u8], at: usize) -> Simd<i16, W>
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { at + W ≤ length src.now }
+{
+    Simd::from_array(copy_chunk_at::<u8, W>(src, at)).cast()
+}
+
+/// The sums of the taps from `at` on, each `step` after the last. `R` is one less than how many there are.
+#[inline(always)]
+fn filtered<const W: usize, const R: usize>(src: &[u8], at: usize, step: usize, taps: [i16; 8]) -> Simd<i16, W>
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (at + R * step + W ≤ length src.now) }
+{
+    let four = widened::<W>(src, at) * Simd::splat(taps[0])
+        + widened(src, at + step) * Simd::splat(taps[1])
+        + widened(src, at + 2 * step) * Simd::splat(taps[2])
+        + widened(src, at + 3 * step) * Simd::splat(taps[3]);
+    if R == 3 {
+        return four;
+    }
+    four + widened(src, at + 4 * step) * Simd::splat(taps[4])
+        + widened(src, at + 5 * step) * Simd::splat(taps[5])
+        + widened(src, at + 6 * step) * Simd::splat(taps[6])
+        + widened(src, at + 7 * step) * Simd::splat(taps[7])
+}
+
+/// Filters each row or, with the stride for `step`, each column. It takes `bias` from each sum.
+#[inline(always)]
+fn once<const W: usize, const S: usize, const R: usize>(out: &mut [i16], src: &[u8], at: usize, stride: usize, step: usize, width: usize, height: usize, taps: [i16; 8], bias: i16)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (width ≤ 64) }
+    requires { (at + height * stride + S + R * step ≤ length src.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let (mut from, mut to, mut left) = (at, 0, height);
+    'rows: while left > 0 {
+        let mut x = 0;
+        'columns: while x < width && x + W <= S {
+            let row: &mut [i16; W] = chunk_at_mut(out, to + x);
+            *row = (filtered::<W, R>(src, from + x, step, taps) - Simd::splat(bias)).to_array();
+            x += W;
+        }
+        from += stride;
+        to += PITCH;
+        left -= 1;
+    }
+}
+
+/// The integer samples, in 14 bits less the bias.
+#[inline(always)]
+fn whole<const W: usize, const S: usize>(out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (width ≤ 64) }
+    requires { (at + height * stride + S ≤ length src.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let (mut from, mut to, mut left) = (at, 0, height);
+    'rows: while left > 0 {
+        let mut x = 0;
+        'columns: while x < width && x + W <= S {
+            let row: &mut [i16; W] = chunk_at_mut(out, to + x);
+            *row = ((widened::<W>(src, from + x) << Simd::splat(6)) - Simd::splat(BIAS)).to_array();
+            x += W;
+        }
+        from += stride;
+        to += PITCH;
+        left -= 1;
+    }
+}
+
+/// `W` sums of the first pass, in 32 bits and multiplied by a tap.
+#[inline(always)]
+fn tapped<const W: usize>(rows: &[i16], at: usize, tap: i16) -> Simd<i32, W>
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { at + W ≤ length rows.now }
+{
+    Simd::from_array(copy_chunk_at::<i16, W>(rows, at)).cast::<i32>() * Simd::splat(tap as i32)
+}
+
+/// Filters each column of the first pass's rows.
+#[inline(always)]
+fn again<const W: usize, const S: usize, const R: usize>(out: &mut [i16], rows: &[i16], width: usize, height: usize, taps: [i16; 8])
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (width ≤ 64) }
+    requires { ((height + R) * 64 ≤ length rows.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let (mut to, mut left) = (0, height);
+    'rows: while left > 0 {
+        let mut x = 0;
+        'columns: while x < width && x + W <= S {
+            let at = to + x;
+            let mut sums = tapped::<W>(rows, at, taps[0]) + tapped(rows, at + 64, taps[1]) + tapped(rows, at + 128, taps[2]) + tapped(rows, at + 192, taps[3]);
+            if R == 7 {
+                sums = sums + tapped(rows, at + 256, taps[4]) + tapped(rows, at + 320, taps[5]) + tapped(rows, at + 384, taps[6]) + tapped(rows, at + 448, taps[7]);
+            }
+            let row: &mut [i16; W] = chunk_at_mut(out, at);
+            *row = ((sums >> Simd::splat(6)) - Simd::splat(BIAS as i32)).cast::<i16>().to_array();
+            x += W;
+        }
+        to += PITCH;
+        left -= 1;
+    }
+}
+
+/// A block at a fraction of a sample, whose taps it takes. Without a fraction `None` stands for them.
+#[inline(always)]
+fn interpolated<const W: usize, const S: usize, const R: usize>(out: &mut [i16], rows: &mut [i16], src: &[u8], area: Area, across: Option<[i16; 8]>, down: Option<[i16; 8]>)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (area.width ≤ S) × (area.height ≤ 64) }
+    requires { area.at + (area.height + R) * area.stride + S + R ≤ length src.now }
+    requires { (length out.old ≡ 4096) × (length rows.old ≡ 4544) }
+    ensures { (length out.new ≡ 4096) × (length rows.new ≡ 4544) }
+{
+    let Area { stride, at, width, height } = area;
+    let before = R / 2;
+    match (across, down) {
+        (None, None) => whole::<W, S>(out, src, at + before * stride + before, stride, width, height),
+        (Some(across), None) => once::<W, S, R>(out, src, at + before * stride, stride, 1, width, height, across, BIAS),
+        (None, Some(down)) => once::<W, S, R>(out, src, at + before, stride, stride, width, height, down, BIAS),
+        (Some(across), Some(down)) => {
+            once::<W, S, R>(rows, src, at, stride, 1, width, height + R, across, 0);
+            again::<W, S, R>(out, rows, width, height, down);
+        }
+    }
+}
+
+/// Whether the buffers have the sizes that the filters take.
+#[inline(always)]
+fn are_buffers(out: &[i16], rows: &[i16]) -> bool
+    ensures { result ≡ true → (length out.now ≡ 4096) × (length rows.now ≡ 4544) }
+{
+    out.len() == AREA && rows.len() == TALL_AREA
+}
+
+/// A block of luma, displaced by quarters of a sample. It is `false`, and writes nothing, unless `src` has all that it reads, `out` and
+/// `rows` have `AREA` and `TALL_AREA` samples, and the fractions are below 4. `rows` is only there to work in.
+pub fn luma(out: &mut [i16], rows: &mut [i16], src: &[u8], area: Area, across: u8, down: u8) -> bool
+    ensures { (length out.new ≡ length out.old) × (length rows.new ≡ length rows.old) }
+{
+    if across > 3 || down > 3 || !are_buffers(out, rows) || !fits(src, &area, 64, 7) {
+        return false;
+    }
+    let across = if across == 0 { None } else { Some(LUMA[across as usize]) };
+    let down = if down == 0 { None } else { Some(LUMA[down as usize]) };
+    if area.width > 8 {
+        interpolated::<16, 64, 7>(out, rows, src, area, across, down);
+    } else {
+        interpolated::<8, 64, 7>(out, rows, src, area, across, down);
+    }
+    true
+}
+
+/// The same for a plane of chroma, in eighths of a sample.
+pub fn chroma(out: &mut [i16], rows: &mut [i16], src: &[u8], area: Area, across: u8, down: u8) -> bool
+    ensures { (length out.new ≡ length out.old) × (length rows.new ≡ length rows.old) }
+{
+    if across > 7 || down > 7 || !are_buffers(out, rows) || !fits(src, &area, 32, 3) {
+        return false;
+    }
+    let across = if across == 0 { None } else { Some(CHROMA[across as usize]) };
+    let down = if down == 0 { None } else { Some(CHROMA[down as usize]) };
+    if area.width > 8 {
+        interpolated::<16, 32, 3>(out, rows, src, area, across, down);
+    } else {
+        interpolated::<8, 32, 3>(out, rows, src, area, across, down);
+    }
+    true
+}
+
+/// `W` samples of a buffer.
+#[inline(always)]
+fn loaded<const W: usize>(from: &[i16], at: usize) -> Simd<i16, W>
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { at + W ≤ length from.now }
+{
+    Simd::from_array(copy_chunk_at::<i16, W>(from, at))
+}
+
+/// What a row of a block's samples is made of.
+#[derive(Clone, Copy, Drop)]
+enum Blend {
+    /// The samples of one picture, rounded (8-262).
+    One,
+    /// The means of two (8-264).
+    Mean,
+    /// Those of one with a weight (8-265).
+    Weighted(Weight, u32),
+    /// Those of two (8-268).
+    Both(Weight, Weight, u32),
+}
+
+/// Samples of a buffer in 32 bits, without the bias.
+#[inline(always)]
+fn unbiased(samples: i16x8) -> i32x8 {
+    samples.cast::<i32>() + Simd::splat(BIAS as i32)
+}
+
+/// 8 samples. The sum of two saturates only where the sample is 0 or 255 either way. The means add the bias after their shift, as 128.
+#[inline(always)]
+fn blended(first: &[i16], second: &[i16], at: usize, blend: Blend) -> [u8; 8]
+    requires { (at + 8 ≤ length first.now) × (at + 8 ≤ length second.now) }
+{
+    let a = loaded::<8>(first, at);
+    let samples = match blend {
+        Blend::One => ((a + Simd::splat(32)) >> Simd::splat(6)) + Simd::splat(BIAS >> 6),
+        Blend::Mean => (a.saturating_add(loaded(second, at)).saturating_add(Simd::splat(64)) >> Simd::splat(7)) + Simd::splat(BIAS >> 6),
+        Blend::Weighted(by, denominator) => {
+            let round = Simd::splat(1i32 << denominator.min(15) >> 1);
+            let sums = (unbiased(a) * Simd::splat(by.weight as i32) + round) >> Simd::splat(denominator.min(15) as i32);
+            clipped(sums + Simd::splat(by.offset as i32))
+        }
+        Blend::Both(by, other, denominator) => {
+            let offsets = Simd::splat((by.offset as i32 + other.offset as i32 + 1) << denominator.min(14));
+            let sums = unbiased(a) * Simd::splat(by.weight as i32) + unbiased(loaded(second, at)) * Simd::splat(other.weight as i32);
+            clipped((sums + offsets) >> Simd::splat(denominator.min(14) as i32 + 1))
+        }
+    };
+    samples.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast::<u8>().to_array()
+}
+
+/// Lanes of 32 bits as samples, in lanes that fit them.
+#[inline(always)]
+fn clipped(sums: i32x8) -> i16x8 {
+    sums.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast()
+}
+
+/// Writes the first samples of a vector, which are an even number.
+#[inline(always)]
+fn store(dst: &mut [u8], at: usize, samples: [u8; 8], count: usize)
+    requires { at + count ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    if count >= 8 {
+        let all: &mut [u8; 8] = chunk_at_mut(dst, at);
+        *all = samples;
+        return;
+    }
+    let mut done = 0;
+    if count >= 4 {
+        let four: &mut [u8; 4] = chunk_at_mut(dst, at);
+        *four = [samples[0], samples[1], samples[2], samples[3]];
+        done = 4;
+    }
+    if count & 2 != 0 && done + 2 <= count {
+        let two: &mut [u8; 2] = chunk_at_mut(dst, at + done);
+        *two = [samples[done], samples[done + 1]];
+    }
+}
+
+#[inline(always)]
+fn blend_rows(dst: &mut [u8], at: usize, stride: usize, first: &[i16], second: &[i16], width: usize, height: usize, blend: Blend)
+    requires { (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length dst.old + stride) }
+    requires { (length first.now ≡ 4096) × (length second.now ≡ 4096) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let (mut from, mut to, mut left) = (0, at, height);
+    'rows: while left > 0 {
+        let mut x = 0;
+        'columns: while x < width && x + 8 <= PITCH {
+            store(dst, to + x, blended(first, second, from + x, blend), width - x);
+            x += 8;
+        }
+        left -= 1;
+        if left > 0 {
+            to += stride;
+            from += PITCH;
+        }
+    }
+}
+
+/// Whether a plane has a block, whose width is even, and the buffers are whole.
+#[inline(always)]
+fn block_fits(dst: &[u8], at: usize, stride: usize, width: usize, height: usize, first: &[i16], second: &[i16]) -> bool
+    ensures { result ≡ true → (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length dst.now + stride) × (length first.now ≡ 4096) × (length second.now ≡ 4096) }
+{
+    if width > 64 || width & 1 != 0 || height > 64 || stride >> 30 != 0 || at >> 30 != 0 || first.len() != AREA || second.len() != AREA {
+        return false;
+    }
+    at as u64 + height as u64 * stride as u64 + width as u64 <= dst.len() as u64 + stride as u64
+}
+
+/// Default weighted prediction (8.5.3.3.4.2) of a block whose samples are `width` by `height` from `at` on: of `first`, or the means of
+/// both if `bi`. It is `false`, and writes nothing, unless `dst` has the block and both buffers have `AREA` samples.
+pub fn average(dst: &mut [u8], at: usize, stride: usize, width: usize, height: usize, first: &[i16], second: &[i16], bi: bool) -> bool {
+    if !block_fits(dst, at, stride, width, height, first, second) {
+        return false;
+    }
+    if bi {
+        blend_rows(dst, at, stride, first, second, width, height, Blend::Mean);
+    } else {
+        blend_rows(dst, at, stride, first, second, width, height, Blend::One);
+    }
+    true
+}
+
+/// Explicit weighted prediction (8.5.3.3.4.3). `denominator` is `log2WD`, from 6 to 13.
+pub fn weigh(dst: &mut [u8], at: usize, stride: usize, width: usize, height: usize, first: &[i16], second: &[i16], weights: [Weight; 2], bi: bool, denominator: u32) -> bool {
+    if denominator < 6 || denominator > 13 || !block_fits(dst, at, stride, width, height, first, second) {
+        return false;
+    }
+    if bi {
+        blend_rows(dst, at, stride, first, second, width, height, Blend::Both(weights[0], weights[1], denominator));
+    } else {
+        blend_rows(dst, at, stride, first, second, width, height, Blend::Weighted(weights[0], denominator));
+    }
+    true
+}
+
+// ---- The standard's equations, one sample at a time: the oracle of the others.
+
+/// The sum of a row or a column of taps.
+fn scalar_taps(src: &[u8], at: usize, step: usize, taps: &[i16; 8], count: usize) -> i32 {
+    let mut sum = 0i32;
+    'taps: for i in 0..count.min(8) {
+        let sample = src.get(at.saturating_add(i.saturating_mul(step))).copied().unwrap_or(0);
+        sum = sum.wrapping_add(sample as i32 * taps[i] as i32);
+    }
+    sum
+}
+
+/// (8-228) to (8-242) for luma, where `count` is 8, or (8-243) to (8-256) for chroma, where it is 4.
+fn scalar(out: &mut [i16], src: &[u8], area: &Area, across: u8, down: u8, count: usize)
+    ensures { length out.new ≡ length out.old }
+{
+    let (taps_across, taps_down) = if count == 8 {
+        (LUMA[(across & 3) as usize], LUMA[(down & 3) as usize])
+    } else {
+        (CHROMA[(across & 7) as usize], CHROMA[(down & 7) as usize])
+    };
+    let before = count / 2 - (count >= 2) as usize;
+    'rows: for y in 0..area.height.min(64) {
+        'columns: for x in 0..area.width.min(64) {
+            let at = area.at.saturating_add(y.saturating_mul(area.stride)).saturating_add(x);
+            let middle = at.saturating_add(before.saturating_mul(area.stride));
+            let value = if across == 0 && down == 0 {
+                (src.get(middle.saturating_add(before)).copied().unwrap_or(0) as i32) << 6
+            } else if down == 0 {
+                scalar_taps(src, middle, 1, &taps_across, count)
+            } else if across == 0 {
+                scalar_taps(src, at.saturating_add(before), area.stride, &taps_down, count)
+            } else {
+                let mut sum = 0i32;
+                'taps: for i in 0..count.min(8) {
+                    let row = scalar_taps(src, at.saturating_add(i.saturating_mul(area.stride)), 1, &taps_across, count);
+                    sum = sum.wrapping_add(row.wrapping_mul(taps_down[i] as i32));
+                }
+                sum >> 6
+            };
+            if let Some(it) = out.get_mut(y * PITCH + x) {
+                *it = value.saturating_sub(BIAS as i32).max(-32768).min(32767) as i16;
+            }
+        }
+    }
+}
+
+/// `luma`, for tests.
+pub fn scalar_luma(out: &mut [i16], src: &[u8], area: Area, across: u8, down: u8) -> bool {
+    if across > 3 || down > 3 || out.len() != AREA || !fits(src, &area, 64, 7) {
+        return false;
+    }
+    scalar(out, src, &area, across, down, 8);
+    true
+}
+
+/// `chroma`, for tests.
+pub fn scalar_chroma(out: &mut [i16], src: &[u8], area: Area, across: u8, down: u8) -> bool {
+    if across > 7 || down > 7 || out.len() != AREA || !fits(src, &area, 32, 3) {
+        return false;
+    }
+    scalar(out, src, &area, across, down, 4);
+    true
+}
+
+/// `Clip1`.
+fn clip(value: i32) -> u8 {
+    value.max(0).min(255) as u8
+}
+
+/// `average` without `weights`, and `weigh` with them, for tests.
+pub fn scalar_blend(dst: &mut [u8], at: usize, stride: usize, width: usize, height: usize, first: &[i16], second: &[i16], weights: Option<[Weight; 2]>, bi: bool, denominator: u32) -> bool {
+    if weights.is_some() && (denominator < 6 || denominator > 13) || !block_fits(dst, at, stride, width, height, first, second) {
+        return false;
+    }
+    let denominator = denominator.min(13);
+    'rows: for y in 0..height {
+        'columns: for x in 0..width {
+            let from = y * PITCH + x;
+            let a = first.get(from).copied().unwrap_or(0) as i32 + BIAS as i32;
+            let b = second.get(from).copied().unwrap_or(0) as i32 + BIAS as i32;
+            let sample = match (weights, bi) {
+                (None, false) => (a + 32) >> 6,
+                (None, true) => (a + b + 64) >> 7,
+                (Some([one, _]), false) => ((a.wrapping_mul(one.weight as i32).wrapping_add(1i32 << denominator >> 1)) >> denominator).wrapping_add(one.offset as i32),
+                (Some([one, other]), true) => {
+                    let sum = a.wrapping_mul(one.weight as i32).wrapping_add(b.wrapping_mul(other.weight as i32));
+                    sum.wrapping_add((one.offset as i32 + other.offset as i32 + 1) << denominator) >> (denominator + 1)
+                }
+            };
+            if let Some(it) = dst.get_mut(at.saturating_add(y.saturating_mul(stride)).saturating_add(x)) {
+                *it = clip(sample);
+            }
+        }
+    }
+    true
+}

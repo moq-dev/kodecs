@@ -12,7 +12,7 @@ use crate::sps::Sps;
 
 use super::cabac::Cabac;
 use super::contexts::{self, CONTEXTS};
-use super::ctu::{Ctu, Sao};
+use super::ctu::{Around, Ctu, Sao};
 use super::params::{Params, Slice};
 use super::syntax::{padded, Edge, Syntax};
 
@@ -282,6 +282,13 @@ impl Picture {
         let tiles = &self.params.tiles;
         let has_left = place.column > tiles.columns[(place.tile_column % 24) as usize] && address > first;
         let has_above = place.row > tiles.rows[(place.tile_row % 24) as usize] && address >= first + columns;
+        let is_last = place.column.saturating_add(1) >= tiles.columns[(place.tile_column.min(22) + 1) as usize];
+        ctu.around = Around {
+            left: has_left,
+            above: has_above,
+            above_left: has_above && place.column > tiles.columns[(place.tile_column % 24) as usize] && address > first + columns,
+            above_right: !is_last && place.row > tiles.rows[(place.tile_row % 24) as usize] && address + 1 >= first + columns,
+        };
         let above = self.above[place.column as usize];
         let log2_size = self.params.grid.log2_size();
         let syntax = &mut segment.syntax;
