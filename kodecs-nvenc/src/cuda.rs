@@ -158,7 +158,11 @@ impl TryFrom<Status> for CUresult {
 }
 
 mod device;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
+#[cfg_attr(
+	not(test),
+	expect(dead_code, reason = "only the unit tests script or inspect all of it")
+)]
 pub(crate) mod mock;
 
 pub(crate) use device::{Device, Event, Stream};

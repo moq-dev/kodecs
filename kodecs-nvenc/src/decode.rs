@@ -23,8 +23,14 @@ use crate::{
 };
 
 mod caps;
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) mod fuzz;
 mod hardware;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
+#[cfg_attr(
+	not(test),
+	expect(dead_code, reason = "only the unit tests script or inspect all of it")
+)]
 mod mock;
 mod pool;
 mod state;

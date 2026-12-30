@@ -560,10 +560,11 @@ miri-crates *crates:
 			# The crate's other tests issue real system calls, which Miri refuses.
 			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;
 			kodecs-nvenc)
-				# Only tests named leaks_* intentionally keep driver-visible memory alive.
+				# Only tests named leaks_* intentionally keep driver-visible memory alive. Among them is
+				# the fuzz regression replay, which reads its inputs from disk, as isolation refuses.
 				leaky=::leaks_
 				miri kodecs-nvenc -- --skip "$leaky"
-				(MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked -p kodecs-nvenc --lib -- "$leaky" 2>&1 |
+				(MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-nvenc --lib -- "$leaky" 2>&1 |
 					awk '{ print "[kodecs-nvenc] " $0 } /^test result: ok\. [1-9]/ { passed=1 }
 						END { if (!passed) { print "just miri: no NVENC leaks_* test passed"; exit 1 } }') &
 				crates+=("$crate")

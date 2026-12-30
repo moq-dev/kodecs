@@ -75,16 +75,20 @@ impl Format {
 }
 
 /// What a decoder object holds.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct Object {
 	target: Size,
 	/// The luma of the picture in each surface.
 	surfaces: BTreeMap<c_int, u8>,
 }
 
-impl Default for Size {
-	fn default() -> Self {
-		Self::new(0, 0)
+impl Object {
+	/// Nothing is decoded into it yet.
+	fn new(target: Size) -> Self {
+		Self {
+			target,
+			surfaces: BTreeMap::new(),
+		}
 	}
 }
 
@@ -128,7 +132,11 @@ pub(super) fn driver<R>(f: impl FnOnce(&mut Driver) -> R) -> R {
 
 /// Forget every earlier test, and return the device its decoders will use.
 pub(super) fn reset() -> Arc<Mock> {
-	let device = Mock::new();
+	reset_to(Mock::new())
+}
+
+/// Forget every earlier use of the driver, whose decoders will use `device`.
+pub(super) fn reset_to(device: Arc<Mock>) -> Arc<Mock> {
 	driver(|driver| {
 		*driver = Driver {
 			device: Some(device.clone()),
@@ -315,11 +323,7 @@ unsafe extern "C" fn create_decoder(decoder: *mut CUvideodecoder, info: *mut CUV
 			let info = driver.created.last().unwrap();
 			#[cfg_attr(windows, expect(clippy::unnecessary_cast, reason = "`c_ulong` is `u32` on Windows"))]
 			let target = Size::new(info.ulTargetWidth as u32, info.ulTargetHeight as u32);
-			let object = Object {
-				target,
-				..Object::default()
-			};
-			driver.objects.insert(handle, object);
+			driver.objects.insert(handle, Object::new(target));
 			driver.peak.0 = driver.peak.0.max(driver.objects.len());
 		}
 		status
@@ -341,10 +345,8 @@ unsafe extern "C" fn reconfigure_decoder(decoder: CUvideodecoder, info: *mut CUV
 			let info = unsafe { *info };
 			driver.reconfigured.push(info);
 			// Nothing decoded before survives.
-			*driver.objects.get_mut(&decoder.addr()).expect("no such decoder") = Object {
-				target: Size::new(info.ulTargetWidth, info.ulTargetHeight),
-				..Object::default()
-			};
+			*driver.objects.get_mut(&decoder.addr()).expect("no such decoder") =
+				Object::new(Size::new(info.ulTargetWidth, info.ulTargetHeight));
 		}
 		status
 	})

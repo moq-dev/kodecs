@@ -30,6 +30,9 @@ pub mod cuda;
 mod cuvid;
 pub mod decode;
 pub mod encode;
+#[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
+pub mod fuzz;
 mod loader;
 mod result;
 mod sys;

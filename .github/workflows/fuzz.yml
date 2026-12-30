@@ -1,7 +1,8 @@
 name: Fuzz
 
 # Nightly coverage-guided fuzzing of every <crate>/fuzz/ target, resuming from the
-# previous run's corpus. Only x86_64 targets on upstream main use public-async.
+# previous run's corpus. Targets reaching x86-64 SIMD run on both architectures, as
+# .github/fuzz-targets.sh lists. Only the x86-64 jobs on upstream main use public-async.
 # Failure inputs upload as artifacts, and a fixed one is committed under the
 # crate's regression directory (`fuzz/regressions/`, or
 # `tests/fuzz-regressions/` for kodecs-mpegts) so `just test` replays it, or
@@ -38,10 +39,10 @@ jobs:
       id-token: write # setup-mbx on hosted runners
     env:
       TARGET: ${{ matrix.target }}
-    name: Fuzz (${{ matrix.target }})
+    # A job's name cannot read `runner`, so the matrix carries what runner.arch will be.
+    name: Fuzz (${{ matrix.target }}, ${{ matrix.arch }})
     if: github.repository == 'moq-dev/kodecs'
-    # kernels compares the x86_64 SIMD kernels with their scalar twins, so it needs that.
-    runs-on: ${{ matrix.target == 'kernels' && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ matrix.arch == 'X64' && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -151,7 +152,8 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-${{ matrix.target }}
+          # Both architectures can crash on one target, and artifact names must not repeat in a run.
+          name: fuzz-${{ runner.arch }}-${{ matrix.target }}
           path: |
             */fuzz/artifacts/
             rattle/*/fuzz/artifacts/

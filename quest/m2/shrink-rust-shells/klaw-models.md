@@ -60,4 +60,3 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 ## Related
 
 - [shrink-rust-shells](/quest/m2/shrink-rust-shells/README.md)
-- [x86-64-avx2-and-nvenc-fuzzing](/quest/m1/x86-64-avx2-and-nvenc-fuzzing.md) - complements `kodecs-nvenc` `klaw` models with mock-driver fuzzing

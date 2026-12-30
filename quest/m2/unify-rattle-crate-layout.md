@@ -88,5 +88,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
 ## Related
 
-- [x86-64-avx2-and-nvenc-fuzzing](/quest/m1/x86-64-avx2-and-nvenc-fuzzing.md) - also edits `.github/workflows/fuzz.yml`
 - [h265-software-decoder](/quest/m2/h265-software-decoder/README.md) - builds on `kodecs-h265`

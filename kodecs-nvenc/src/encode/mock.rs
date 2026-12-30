@@ -109,6 +109,11 @@ impl Driver {
 		}
 	}
 
+	/// Whether every input was unregistered and every output read.
+	pub(super) fn is_idle(&self) -> bool {
+		self.inputs.is_empty() && self.outputs.is_empty()
+	}
+
 	/// A handle unlike any other, which nothing dereferences.
 	fn handle(&mut self) -> *mut c_void {
 		self.handles += 1;

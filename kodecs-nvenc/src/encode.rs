@@ -16,7 +16,13 @@ use crate::{
 
 mod api;
 mod config;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) mod fuzz;
+#[cfg(any(test, feature = "fuzz"))]
+#[cfg_attr(
+	not(test),
+	expect(dead_code, reason = "only the unit tests script or inspect all of it")
+)]
 mod mock;
 mod session;
 

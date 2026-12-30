@@ -6,7 +6,7 @@ use std::{
 	collections::BTreeMap,
 	ptr::NonNull,
 	sync::{
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicPtr, AtomicUsize, Ordering},
 		Arc, Mutex,
 	},
 };
@@ -43,7 +43,7 @@ pub(crate) struct Memory {
 	pub(crate) events: BTreeMap<usize, bool>,
 	created_events: usize,
 	/// Page-locked allocations not freed, by address, with their sizes.
-	pub(crate) pinned: BTreeMap<usize, usize>,
+	pub(crate) pinned: BTreeMap<usize, (AtomicPtr<u8>, usize)>,
 	/// The streams made to wait for an event, in order.
 	pub(crate) ordered: Vec<usize>,
 	/// The next calls to fail, by name.
@@ -65,10 +65,20 @@ impl Mock {
 		Self::with_context(CONTEXT.addr() + 1)
 	}
 
+	/// A device for one fuzz input. They share an ordinal, so that the cache of NVDEC's answers does
+	/// not grow with every input.
+	pub(crate) fn fuzz() -> Arc<Self> {
+		Self::with_ordinal(CONTEXT.addr(), usize::MAX)
+	}
+
 	fn with_context(context: usize) -> Arc<Self> {
 		static ORDINAL: AtomicUsize = AtomicUsize::new(0);
+		Self::with_ordinal(context, ORDINAL.fetch_add(1, Ordering::Relaxed))
+	}
+
+	fn with_ordinal(context: usize, ordinal: usize) -> Arc<Self> {
 		Arc::new(Self {
-			ordinal: ORDINAL.fetch_add(1, Ordering::Relaxed),
+			ordinal,
 			context,
 			memory: Mutex::default(),
 		})
@@ -85,6 +95,39 @@ impl Mock {
 	/// Live allocations.
 	pub(crate) fn live(&self) -> usize {
 		lock(&self.memory).allocations.len()
+	}
+
+	/// Refuse the next `call`.
+	pub(crate) fn refuse(&self, call: &'static str) {
+		lock(&self.memory).fail.push(call);
+	}
+
+	/// Fail unless everything the device handed out was given back.
+	pub(crate) fn assert_released(&self) {
+		let memory = lock(&self.memory);
+		let left = (
+			memory.allocations.len(),
+			memory.pinned.len(),
+			memory.streams,
+			memory.events.len(),
+		);
+		assert_eq!(left, (0, 0, 0, 0), "allocations, pinned, streams, and events left");
+	}
+
+	/// Free what driver failures leaked on purpose, so that it does not pile up over many inputs.
+	///
+	/// # Safety
+	///
+	/// Every [`Pinned`](super::Pinned) of this device must be gone.
+	pub(crate) unsafe fn scrap(&self) {
+		let mut memory = lock(&self.memory);
+		memory.allocations.clear();
+		memory.events.clear();
+		for (_, (address, len)) in std::mem::take(&mut memory.pinned) {
+			// SAFETY: `alloc_host` made it from a box of this length, it was not freed before, and the
+			// caller vouches that nothing can reach it.
+			unsafe { free_pinned(address, len) };
+		}
 	}
 
 	/// Allocate `bytes`.
@@ -133,6 +176,14 @@ impl Mock {
 	}
 }
 
+/// # Safety
+///
+/// `address` must come from [`Mock::alloc_host`] with this `len`, and nothing may use it again.
+unsafe fn free_pinned(address: AtomicPtr<u8>, len: usize) {
+	// SAFETY: the caller vouches that it is the box `alloc_host` leaked.
+	drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(address.into_inner(), len)) });
+}
+
 impl Memory {
 	/// The `len` bytes at `address`, which must all lie in one allocation.
 	fn bytes(&mut self, address: u64, len: usize) -> &mut [u8] {
@@ -174,15 +225,17 @@ impl Device for Mock {
 	unsafe fn alloc_host(&self, len: usize) -> Result<NonNull<u8>, Error> {
 		self.call("alloc_host")?;
 		let address = NonNull::new(Box::into_raw(vec![0xEE_u8; len].into_boxed_slice()).cast::<u8>()).unwrap();
-		lock(&self.memory).pinned.insert(address.addr().get(), len);
+		let pinned = (AtomicPtr::new(address.as_ptr()), len);
+		lock(&self.memory).pinned.insert(address.addr().get(), pinned);
 		Ok(address)
 	}
 
 	unsafe fn free_host(&self, address: NonNull<u8>, len: usize) {
 		let held = lock(&self.memory).pinned.remove(&address.addr().get());
-		assert_eq!(held, Some(len), "freed page-locked memory that is not allocated");
+		let (address, held) = held.expect("freed page-locked memory that is not allocated");
+		assert_eq!(held, len, "freed page-locked memory of another size");
 		// SAFETY: `alloc_host` made it from a box of this length, and it was not freed before.
-		drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(address.as_ptr(), len)) });
+		unsafe { free_pinned(address, len) };
 	}
 
 	unsafe fn create_stream(&self) -> Result<CUstream, Error> {

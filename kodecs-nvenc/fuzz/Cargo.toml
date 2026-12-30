@@ -1,0 +1,50 @@
+# The libFuzzer harnesses for kodecs-nvenc's decoder and encoder on its scripted drivers.
+# `just fuzz nvdec_h264`, `nvdec_h265`, `nvdec_av1`, and `nvenc_session` drive them.
+#
+# The target bodies live in kodecs-nvenc's `fuzz` module, not here: sharing them is what
+# lets the crate's own tests replay the corpus on stable.
+[package]
+name = "kodecs-nvenc-fuzz"
+version = "0.0.0"
+license = "MIT"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "nvdec_h264"
+path = "fuzz_targets/nvdec_h264.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nvdec_h265"
+path = "fuzz_targets/nvdec_h265.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nvdec_av1"
+path = "fuzz_targets/nvdec_av1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nvenc_session"
+path = "fuzz_targets/nvenc_session.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+kodecs-nvenc = { path = "..", features = ["fuzz"] }
+libfuzzer-sys = "0.4"
+
+# Its own workspace: it builds on nightly, apart from the crates.
+[workspace]
