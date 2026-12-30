@@ -72,4 +72,3 @@ Shared rules for every child crate:
 
 - [kodecs-mediafoundation](/quest/m2/platform-hw-backends/kodecs-mediafoundation.md)
 - [kodecs-vkvideo](/quest/m2/platform-hw-backends/kodecs-vkvideo.md)
-- [kodecs-mediacodec](/quest/m2/platform-hw-backends/kodecs-mediacodec.md)

@@ -1,0 +1,26 @@
+[package]
+name = "kodecs-mediacodec"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Android's MediaCodec and AHardwareBuffer are loaded through the NDK bindings. The
+# host-testable state machine has no Android dependency and is built everywhere.
+description = "Android MediaCodec H.264 and H.265 hardware video"
+repository.workspace = true
+readme = "README.md"
+keywords = ["android", "mediacodec", "h264", "h265", "video"]
+categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
+
+[package.metadata.docs.rs]
+targets = ["aarch64-linux-android"]
+
+[dependencies]
+bytes = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["media", "nativewindow", "api-level-26"] }
+
+[lints]
+workspace = true

@@ -40,6 +40,7 @@
 - [kodecs-v4l](kodecs-v4l/README.md) — V4L2 camera capture and memory-to-memory codecs.
 - [kodecs-vaapi](kodecs-vaapi/README.md) — Intel/AMD. Decode whole Annex B AVC/HEVC access units to packed NV12. Encode AVC, HEVC or AV1 from NV12 or DMA-BUF.
 - [kodecs-nvenc](kodecs-nvenc/README.md) — NVIDIA. Supply whole Annex B AVC/HEVC access units to NVDEC. NVDEC also decodes AV1. Share NV12 `cuda::Buffer`s with NVENC. Raw driver bindings are private, and `encode::load`/`decode::load` probe availability.
+- [kodecs-mediacodec](kodecs-mediacodec/README.md) — Android API 26+ MediaCodec H.264/H.265 hardware encode and decode. Use `encode::Encoder` with typed I420 planes and `decode::Decoder` with Annex-B access units; drain `receive` until `None` after every call and after `finish`.
 - [kodecs-videotoolbox](kodecs-videotoolbox/README.md) — Apple VideoToolbox hardware H.264/H.265. Use the portable Annex-B/AVCC/HVCC helpers for strict parameter-set framing, then open synchronous Apple sessions for I420 input and retained NV12 `CVPixelBuffer` output.
 
 CI builds all examples (running `#[test]` harnesses in the `kodecs-h264` and `kodecs-opus` roundtrips) and runs README doctests (`no_run` hardware examples compile only).

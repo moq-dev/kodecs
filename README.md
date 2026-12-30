@@ -1,6 +1,6 @@
 # kodecs
 
-Rust codecs, media protocols and Linux device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
+Rust codecs, media protocols and device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
 See them run at [kodecs.kixel.me](https://kodecs.kixel.me).
 
 - **H.264** — clean-room Rust under MIT or Apache-2.0, with the included `rbsp` implementation under BSD-3-Clause. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the syntax parser, decoded picture buffer, CABAC engine's register transitions, motion compensation, and residual transform kernels. Verus checks the remaining Rust parsers and reference plane layout. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
@@ -113,6 +113,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-v4l](kodecs-v4l) [↗](https://crates.io/crates/kodecs-v4l "crates.io") | Capture video and drive memory-to-memory codecs | Linux | Safe wrappers, Miri, vivid and vicodec tests | MIT |
 | [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, Rattle DPBs, fuzz replay, GPU tests | BSD-3-Clause |
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, model tests, Miri, fuzz replay, GPU tests | MIT |
+| [kodecs-mediacodec](kodecs-mediacodec) | Android MediaCodec H.264/H.265 encode and decode, with AHardwareBuffer-backed output | Android API 26+ | Unconditional sans-IO state tests, Android device tests | MIT OR Apache-2.0 |
 | [kodecs-videotoolbox](kodecs-videotoolbox) | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing/config tests, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
 
 ## Browser lab
