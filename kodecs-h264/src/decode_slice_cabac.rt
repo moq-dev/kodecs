@@ -1,0 +1,405 @@
+//! The CABAC macroblock layer (7.3.5 with `entropy_coding_mode_flag` set): each syntax element's context from the
+//! neighbouring macroblocks (9.3.3.1.1), parsed into an `Mb`.
+
+use crate::decode_cabac::{CabacEngine, Cat};
+use crate::decode_frame::{Around, Part, SliceConfig, part8};
+use crate::decode_macroblock::{Mb, MbKind, b_mb_type, b_sub_mb_type, partitions, raster, sub_partitions};
+use crate::decode_state::{MbNeighbour, Mbs};
+use crate::error::Error;
+use crate::slice::SliceType;
+
+/// What the current macroblock's motion syntax leaves for the contexts of its later elements and its neighbours.
+#[derive(Clone, Copy, Drop)]
+pub struct Contexts {
+    /// `Abs(mvd_lX)` of each 4x4 block, saturated.
+    pub mvd: [[[u8; 2]; 16]; 2],
+    /// The 8x8 blocks whose `ref_idx_lX` is above 0, by list.
+    pub refs: [u8; 2],
+}
+
+impl Contexts {
+    pub fn new() -> Contexts { Contexts { mvd: [[[0; 2]; 16]; 2], refs: [0; 2] } }
+}
+
+/// The macroblocks left of and above the current one, how many of them use the 8x8 transform, and their coded 4x4
+/// blocks.
+#[derive(Clone, Copy, Drop)]
+struct Beside<'m> {
+    a: Option<&'m MbNeighbour>,
+    b: Option<&'m MbNeighbour>,
+    transform_8x8: usize,
+    coded: [Option<u16>; 2],
+}
+
+/// Whether a macroblock uses the 8x8 transform, and its coded 4x4 blocks, where one is there.
+#[inline(always)]
+fn transforms(mbs: &Mbs, n: Option<usize>) -> (bool, Option<u16>) {
+    match n {
+        Some(n) => (mbs.transform_8x8.get(n).copied().unwrap_or(false), mbs.coded.get(n).copied()),
+        None => (false, None),
+    }
+}
+
+/// How many of two conditions hold.
+#[inline(always)]
+fn count(a: bool, b: bool) -> usize
+    ensures { result < 3 }
+{
+    a as usize + b as usize
+}
+
+/// What parsing reads of a macroblock, where one is there.
+#[inline(always)]
+fn at<'m>(mbs: &'m Mbs, n: Option<usize>) -> Option<&'m MbNeighbour> {
+    match n { Some(n) => mbs.neighbours.get(n), None => None }
+}
+
+impl<'m> Beside<'m> {
+    fn new(mbs: &'m Mbs, around: &Around) -> Beside<'m> {
+        let ((left, below), (top, above)) = (transforms(mbs, around.a), transforms(mbs, around.b));
+        Beside {
+            a: at(mbs, around.a),
+            b: at(mbs, around.b),
+            transform_8x8: count(left, top),
+            coded: [below, above],
+        }
+    }
+}
+
+/// `mb_skip_flag` of a macroblock in a P or B slice (9.3.3.1.1.1).
+pub fn skip_flag(e: &mut CabacEngine<'_>, b: bool, mbs: &Mbs, around: &Around) -> bool {
+    let (left, top) = (at(mbs, around.a), at(mbs, around.b));
+    let inc = count(left.is_some_and(|n| !n.skip), top.is_some_and(|n| !n.skip));
+    e.skip(if b { 24 } else { 11 }, inc)
+}
+
+/// Parses `macroblock_layer()` of a macroblock that isn't skipped into `mb`, leaving the motion syntax's contexts for its
+/// neighbours in `contexts`. `after_delta` is whether the macroblock before it in the slice changed QP.
+pub fn parse(
+    e: &mut CabacEngine<'_>, config: &SliceConfig<'_>, mbs: &Mbs, around: &Around, after_delta: bool, mb: &mut Mb,
+    contexts: &mut Contexts,
+) -> Result<(), Error> {
+    mb.reset();
+    *contexts = Contexts::new();
+    let beside = Beside::new(mbs, around);
+    let (a, b) = (beside.a, beside.b);
+    let intra = match config.kind {
+        SliceType::I => {
+            let inc = count(a.is_some_and(|n| !n.i_nxn), b.is_some_and(|n| !n.i_nxn));
+            Some(e.mb_type_i(3, inc))
+        }
+        SliceType::P => match e.mb_type_p() {
+            Some(t) => {
+                mb.kind = match t {
+                    0 => MbKind::Inter16x16,
+                    1 => MbKind::Inter16x8,
+                    2 => MbKind::Inter8x16,
+                    _ => MbKind::Inter8x8 { ref0: false },
+                };
+                None
+            }
+            None => Some(e.mb_type_i(17, 0)),
+        },
+        _ => {
+            let inc = count(a.is_some_and(|n| !n.skip && !n.direct), b.is_some_and(|n| !n.skip && !n.direct));
+            match e.mb_type_b(inc) {
+                Some(0) => {
+                    mb.kind = MbKind::Direct;
+                    mb.pred = [0; 4];
+                    None
+                }
+                Some(22) => {
+                    mb.kind = MbKind::Inter8x8 { ref0: false };
+                    None
+                }
+                Some(t) => {
+                    if t > 21 { return Err(Error::Range); }
+                    let (kind, pred) = b_mb_type(t);
+                    mb.kind = kind;
+                    mb.pred = [pred[0], pred[1], 0, 0];
+                    None
+                }
+                None => Some(e.mb_type_i(32, 0)),
+            }
+        }
+    };
+    match intra {
+        Some(25) => {
+            mb.kind = MbKind::Pcm;
+            e.pcm(&mut mb.pcm)?;
+            mb.total = [16; 24];
+            return Ok(());
+        }
+        Some(0) => {
+            mb.kind = MbKind::INxN;
+            mb.transform_8x8 = config.transform_8x8 && e.transform_8x8(beside.transform_8x8);
+            for i in 0..if mb.transform_8x8 { 4usize } else { 16 } { mb.rem_modes[i] = e.intra_nxn_mode(); }
+        }
+        Some(t) => {
+            if t > 24 { return Err(Error::Range); }
+            let t = (t - 1) as u8;
+            mb.kind = MbKind::I16x16(t % 4);
+            mb.cbp = t / 4 % 3 * 16 + if t >= 12 { 15 } else { 0 };
+        }
+        None => {
+            if mb.kind != MbKind::Direct { motion_syntax(e, config, &beside, mb, contexts)?; }
+        }
+    }
+    if intra.is_some() {
+        let inc = count(a.is_some_and(|n| n.chroma_mode != 0), b.is_some_and(|n| n.chroma_mode != 0));
+        mb.chroma_mode = e.chroma_mode(inc);
+    }
+
+    let i16x16 = matches!(mb.kind, MbKind::I16x16(_));
+    if !i16x16 {
+        // A neighbouring 8x8 block counts when it has no coefficients (9.3.3.1.1.4). An absent macroblock counts as
+        // having all of them for luma, and none for chroma.
+        let left = match a { Some(n) => n.cbp, None => 15 };
+        let top = match b { Some(n) => n.cbp, None => 15 };
+        let luma = e.cbp_luma([
+            flags(left >> 1 & 1 == 0, top >> 2 & 1 == 0),
+            flags(false, top >> 3 & 1 == 0),
+            flags(left >> 3 & 1 == 0, false),
+            0,
+        ]);
+        let (left, top) = (left >> 4, top >> 4);
+        let chroma = e.cbp_chroma([flags(left != 0, top != 0), flags(left == 2, top == 2)]);
+        mb.cbp = luma % 16 | chroma % 4 << 4;
+        if mb.inter_transform_8x8(config.transform_8x8, config.direct_8x8) {
+            mb.transform_8x8 = e.transform_8x8(beside.transform_8x8);
+        }
+        if mb.cbp == 0 { return Ok(()); }
+    }
+    mb.qp_delta = e.qp_delta(after_delta as usize % 2)?;
+    residual(e, &beside, mb)
+}
+
+/// `ctxIdxInc` of two conditions, `a` and `b`.
+#[inline(always)]
+fn flags(a: bool, b: bool) -> usize
+    ensures { result < 4 }
+{
+    (if a { 1 } else { 0 }) + if b { 2 } else { 0 }
+}
+
+/// The motion syntax of a partitioned inter macroblock: `mb_pred()` or `sub_mb_pred()` (7.3.5.1, 7.3.5.2).
+fn motion_syntax(
+    e: &mut CabacEngine<'_>, config: &SliceConfig<'_>, beside: &Beside<'_>, mb: &mut Mb, contexts: &mut Contexts,
+) -> Result<(), Error> {
+    let small = matches!(mb.kind, MbKind::Inter8x8 { .. });
+    if small {
+        for i in 0..4usize {
+            if config.kind == SliceType::B {
+                let (pred, shape) = b_sub_mb_type(e.sub_mb_type_b());
+                mb.pred[i] = pred;
+                mb.sub[i] = shape;
+            } else {
+                mb.sub[i] = e.sub_mb_type_p();
+            }
+        }
+    }
+    let parts = partitions(mb.kind);
+    // All reference indices precede all motion differences.
+    for l in 0..2usize {
+        let active = config.active[l].min(32) as u8;
+        for i in 0..parts {
+            if mb.pred[i] >> l & 1 == 0 { continue; }
+            let part = geometry(mb.kind, i);
+            let r = ref_idx(e, beside, contexts.refs[l], l, part, active)?;
+            mb.ref_idx[l][i] = r;
+            if r > 0 {
+                let first = 1u8 << part.block8();
+                let wide = if part.w == 4 { first | first << 1 } else { first };
+                contexts.refs[l] |= if part.h == 4 { wide | wide << 2 } else { wide };
+            }
+        }
+    }
+    for l in 0..2usize {
+        for i in 0..parts {
+            if mb.pred[i] >> l & 1 == 0 { continue; }
+            if !small {
+                mb.mvd[l][i][0] = mvd(e, beside, &mut contexts.mvd[l], l, geometry(mb.kind, i))?;
+                continue;
+            }
+            let shape = mb.sub[i];
+            for s in 0..sub_partitions(shape) {
+                mb.mvd[l][i][s] = mvd(e, beside, &mut contexts.mvd[l], l, Part::sub(i, shape, s))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Partition `i` of a macroblock.
+#[inline(always)]
+fn geometry(kind: MbKind, i: usize) -> Part {
+    match kind {
+        MbKind::Inter16x8 => Part::wide(i),
+        MbKind::Inter8x16 => Part::tall(i),
+        MbKind::Inter16x16 => Part::WHOLE,
+        _ => Part::eighth(i),
+    }
+}
+
+/// `ref_idx_lX` of a partition, given which of the macroblock's 8x8 blocks have one above 0 so far (9.3.3.1.1.6). A list of
+/// one entry codes none.
+fn ref_idx(
+    e: &mut CabacEngine<'_>, beside: &Beside<'_>, own: u8, l: usize, part: Part, active: u8,
+) -> Result<u8, Error> {
+    if active <= 1 { return Ok(0); }
+    let l = l % 2;
+    let b8 = part.block8();
+    let left = if part.x > 0 { own >> (b8 - b8 % 2) } else { above_zero(beside.a, l) >> (b8 + 1) % 4 };
+    let top = if part.y > 0 { own >> b8 % 2 } else { above_zero(beside.b, l) >> (b8 + 2) % 4 };
+    e.ref_idx(flags(left & 1 != 0, top & 1 != 0), active)
+}
+
+#[inline(always)]
+fn above_zero(n: Option<&MbNeighbour>, l: usize) -> u8 {
+    match n { Some(n) => n.ref_ctx[l % 2], None => 0 }
+}
+
+/// `mvd_lX` of a (sub-)partition (9.3.3.1.1.7), recording its magnitude in `grid` for the partitions after it.
+fn mvd(
+    e: &mut CabacEngine<'_>, beside: &Beside<'_>, grid: &mut [[u8; 2]; 16], l: usize, part: Part,
+) -> Result<[i32; 2], Error> {
+    let l = l % 2;
+    let at = part.at();
+    let a = if part.x > 0 {
+        grid[at.wrapping_sub(1) % 16]
+    } else {
+        match beside.a { Some(n) => n.mvd[l][(at + 3) % 16], None => [0; 2] }
+    };
+    let b = if part.y > 0 {
+        grid[at.wrapping_sub(4) % 16]
+    } else {
+        match beside.b { Some(n) => n.mvd[l][(at + 12) % 16], None => [0; 2] }
+    };
+    let x = e.mvd(40, magnitude(a[0], b[0]))?;
+    let y = e.mvd(47, magnitude(a[1], b[1]))?;
+    part.fill(grid, [x.unsigned_abs().min(255) as u8, y.unsigned_abs().min(255) as u8]);
+    Ok([x, y])
+}
+
+/// `ctxIdxInc` of a difference by the sum of its neighbours' magnitudes.
+#[inline(always)]
+fn magnitude(a: u8, b: u8) -> usize
+    ensures { result < 3 }
+{
+    let sum = a as u32 + b as u32;
+    if sum > 32 { 2 } else if sum > 2 { 1 } else { 0 }
+}
+
+/// `residual()` with CABAC (7.3.5.3), each block's `coded_block_flag` context from its neighbours (9.3.3.1.1.9).
+fn residual(e: &mut CabacEngine<'_>, beside: &Beside<'_>, mb: &mut Mb) -> Result<(), Error> {
+    // An unavailable neighbour counts as coded for an intra macroblock and not for an inter one.
+    let (missing, missing_dc) = if mb.kind.intra() { (0xffffu16, 7u8) } else { (0, 0) };
+    let left = match beside.a { Some(n) => n.dc_coded, None => missing_dc };
+    let top = match beside.b { Some(n) => n.dc_coded, None => missing_dc };
+    let i16x16 = matches!(mb.kind, MbKind::I16x16(_));
+    if i16x16 {
+        mb.dc = [0; 16];
+        if e.coded(Cat::LumaDc, flags(left & 1 != 0, top & 1 != 0)) {
+            mb.dc_coded |= 1;
+            e.residual(Cat::LumaDc, &mut mb.dc)?;
+        }
+    }
+    if mb.transform_8x8 {
+        for blk in 0..4usize {
+            if mb.cbp >> blk & 1 == 0 { continue; }
+            let mut levels = [0i32; 64];
+            e.residual8x8(&mut levels)?;
+            for i in 0..4usize {
+                mb.luma[4 * blk + i] = core::slice::copy_chunk_at(&levels, 16 * i);
+                // In 4:2:0 a coded 8x8 block has an inferred coded_block_flag of 1. Each adjoining 4x4 block reads that flag
+                // as its neighbour's context.
+                mb.total[raster(4 * blk + i)] = 1;
+            }
+        }
+    } else if mb.cbp & 15 != 0 {
+        let cat = if i16x16 { Cat::LumaAc } else { Cat::Luma };
+        let mut coded = Flags::new(4, beside.coded[0].unwrap_or(missing), beside.coded[1].unwrap_or(missing));
+        for blk in 0..16usize {
+            if mb.cbp >> (blk / 4) & 1 == 0 { continue; }
+            let at = raster(blk);
+            if e.coded(cat, coded.context(at)) {
+                coded.set(at);
+                mb.luma[blk] = [0; 16];
+                mb.total[at] = e.residual(cat, &mut mb.luma[blk])?;
+            }
+        }
+    }
+
+    let chroma = mb.cbp >> 4;
+    if chroma == 0 { return Ok(()); }
+    for c in 0..2usize {
+        let bit = 2u8 << c;
+        let mut block = [0i32; 16];
+        if e.coded(Cat::ChromaDc, flags(left & bit != 0, top & bit != 0)) {
+            mb.dc_coded |= bit;
+            e.residual(Cat::ChromaDc, &mut block)?;
+        }
+        mb.chroma_dc[c] = [block[0], block[1], block[2], block[3]];
+    }
+    if chroma != 2 { return Ok(()); }
+    let left = match beside.a { Some(n) => n.chroma as u16, None => missing };
+    let top = match beside.b { Some(n) => n.chroma as u16, None => missing };
+    for c in 0..2usize {
+        let mut coded = Flags::new(2, left >> 4 * c, top >> 4 * c);
+        for blk in 0..4usize {
+            if e.coded(Cat::ChromaAc, coded.context(blk)) {
+                coded.set(blk);
+                mb.chroma_ac[c][blk] = [0; 16];
+                mb.total[16 + 4 * c + blk] = e.residual(Cat::ChromaAc, &mut mb.chroma_ac[c][blk])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `coded_block_flag`s of a plane's blocks, `side` a side, and of the ones left of and above them: a bit each, in rows of
+/// `side + 1` that start left of the plane, from the row above it on.
+#[derive(Clone, Copy, Drop)]
+struct Flags {
+    bits: u32,
+    side: usize,
+    ghost small: { (side ≡ 2) ⊎ (side ≡ 4) },
+}
+
+impl Flags {
+    /// Given the flags of the macroblocks left and above, by raster bit.
+    #[inline(always)]
+    fn new(side: usize, left: u16, top: u16) -> Flags
+        requires { (side ≡ 2) ⊎ (side ≡ 4) }
+    {
+        let (left, top) = (left as u32, top as u32);
+        let bits = if side == 4 {
+            (top >> 12 & 15) << 1 | (left >> 3 & 1) << 5 | (left >> 7 & 1) << 10 | (left >> 11 & 1) << 15
+                | (left >> 15 & 1) << 20
+        } else {
+            (top >> 2 & 3) << 1 | (left >> 1 & 1) << 3 | (left >> 3 & 1) << 6
+        };
+        Flags { bits, side }
+    }
+
+    /// The bit of the block at raster index `at`.
+    #[inline(always)]
+    fn bit(&self, at: usize) -> u32
+        ensures { (6 ≤ result) ⊎ ((self.now.side ≡ 2) × (4 ≤ result)) }
+        ensures small { result < 32 }
+    {
+        let at = at % 16;
+        if self.side == 4 { (at + at / 4 + 6) as u32 } else { (at % 4 + at % 4 / 2 + 4) as u32 }
+    }
+
+    /// `ctxIdxInc` of the flag of the block at raster index `at` (9.3.3.1.1.9).
+    #[inline(always)]
+    fn context(&self, at: usize) -> usize {
+        let bit = self.bit(at);
+        let up = if self.side == 4 { 5 } else { 3 };
+        flags(self.bits >> (bit - 1) & 1 != 0, self.bits >> (bit - up) & 1 != 0)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, at: usize) { self.bits |= 1 << self.bit(at); }
+}

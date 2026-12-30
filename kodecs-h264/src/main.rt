@@ -48,6 +48,12 @@ pub mod decode_picture;
 pub mod decode_sei;
 pub mod decode_unescape;
 pub mod decode_state;
+pub mod decode_residual;
+pub mod decode_frame;
+pub mod decode_inter;
+pub mod decode_slice_cabac;
+pub mod decode_slice;
+pub mod decode_policy;
 pub mod decode_cases;
 
 // Transform and quantization kernels, including scalar differential twins.

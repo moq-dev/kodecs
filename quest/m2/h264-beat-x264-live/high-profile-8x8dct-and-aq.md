@@ -19,7 +19,8 @@ scaling matrices in v1; breaking `Profile::ConstrainedBaseline` or
 1. **Proven Rattle 8x8 forward transform, quantization, and CABAC 8x8 emission**:
    - Add proven `#![total]` / `#![never_panics]` / `no_more` `.rt` forward 8x8
      integer transform and quantization kernels (paired with the already-proven
-     `transform_inverse::inverse8x8` / `scale8x8` in `kodecs-h264/src/transform_inverse.rt`)
+     `transform_inverse::inverse8x8` in `kodecs-h264/src/transform_inverse.rt`, and `Factors8` in
+     `kodecs-h264/src/decode_residual.rt`)
      with SIMD + scalar differential twins.
    - Extend `kodecs-h264/src/encode_cabac.rt` and `write.rt` to emit High
      profile (`profile_idc = 100`, `transform_8x8_mode_flag = 1`,

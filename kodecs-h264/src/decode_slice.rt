@@ -1,0 +1,672 @@
+//! Slice data (7.3.4): each macroblock parsed, predicted, and reconstructed into the picture.
+
+use crate::deblock::chroma_qp;
+use crate::decode_cabac::{CabacEngine, State};
+use crate::decode_frame::{Around, Grid, MbMotion, Planes, SliceConfig, from, same_vectors};
+use crate::decode_inter::{direct, inter, settle, skip_p};
+use crate::decode_macroblock::{Mb, MbContext, MbKind, parse_mb, raster};
+use crate::decode_picture::Motion;
+use crate::decode_residual::{Factors4, Factors8, add_dc, chroma_dc, luma_dc};
+use crate::decode_slice_cabac::{Contexts, parse, skip_flag};
+use crate::decode_state::{MbNeighbour, Mbs, neighbour_totals};
+use crate::error::Error;
+use crate::intra::{Edges, block_edges, predict};
+use crate::reader::Reader;
+use crate::slice::SliceType;
+
+/// How far a slice's data has decoded.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// The next macroblock, or whether one follows, needs more of the slice's data.
+    More,
+    /// The slice's last macroblock is decoded; `Cursor::finish` checks what follows it.
+    Done,
+}
+
+/// Where a slice's decoding stands between pieces of its data.
+#[derive(Drop)]
+pub struct Cursor {
+    /// The next macroblock's address.
+    addr: usize,
+    last: Last,
+    entropy: Entropy,
+}
+
+/// What the last macroblock decoded leaves for the next.
+#[derive(Clone, Copy, Drop)]
+struct Last {
+    /// Its `QPY`.
+    qp: u8,
+    /// Whether its `mb_qp_delta` wasn't 0.
+    delta: bool,
+}
+
+#[derive(Drop)]
+enum Entropy {
+    Cavlc(Cavlc),
+    Cabac(Cabac),
+}
+
+/// Where CAVLC slice data stands: the next syntax element and the bit it starts at.
+#[derive(Clone, Copy, Drop)]
+struct Cavlc {
+    /// The RBSP bit the next syntax element starts at.
+    pos: u32,
+    /// Whether `mb_skip_run` comes next, rather than a macroblock.
+    run: bool,
+    /// Whether `more_rbsp_data()` decides what comes next.
+    check: bool,
+    /// The bytes from `pos` on already searched for set bits, and how many those held, so data arriving a byte at a time is
+    /// searched once.
+    scanned: usize,
+    ones: u32,
+    /// The stop bit, found once the RBSP is whole.
+    stop: Option<u64>,
+}
+
+/// Where CABAC slice data stands.
+#[derive(Drop)]
+struct Cabac {
+    /// The slice header's length in RBSP bits, which `cabac_alignment_one_bit`s follow.
+    header_bits: usize,
+    /// The column of the context table that the slice initialises from.
+    column: usize,
+    /// The engine, once started.
+    engine: Option<State>,
+    /// The bits that the engine consumed, once `end_of_slice_flag` ended it.
+    end: Option<u64>,
+}
+
+/// The position of an RBSP's stop bit, its last set bit.
+fn stop_bit(rbsp: &[u8]) -> Result<u64, Error> {
+    let last = rbsp.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
+    Ok((last as u64).wrapping_mul(8).wrapping_add(7).wrapping_sub(rbsp[last].trailing_zeros() as u64))
+}
+
+impl Cavlc {
+    /// Moves on to the syntax element at bit `pos`.
+    fn advance(&mut self, pos: u32, run: bool, check: bool) {
+        *self = Cavlc { pos, run, check, scanned: (pos / 8) as usize, ones: 0, stop: self.stop };
+    }
+
+    /// `more_rbsp_data()` (7.2) at `pos`, or `None` until the data so far tells: a set bit after `pos` that isn't the RBSP's
+    /// last, its stop bit.
+    fn more_data(&mut self, rbsp: &[u8], complete: bool) -> Result<Option<bool>, Error> {
+        if !complete { return Ok(if self.has_ones(rbsp, 2) { Some(true) } else { None }); }
+        let stop = self.stop(rbsp)?;
+        let pos = self.pos as u64;
+        // The last macroblock read past the stop bit.
+        if pos > stop { return Err(Error::Eof); }
+        Ok(Some(pos < stop))
+    }
+
+    /// Whether the stop bit can still follow the picture's last macroblock, ending at `pos`, or `false` until the data so far
+    /// tells: a last macroblock that read the stop bit is damaged, and its picture must not go out.
+    fn stop_follows(&mut self, rbsp: &[u8], complete: bool) -> Result<bool, Error> {
+        if !complete { return Ok(self.has_ones(rbsp, 1)); }
+        if self.pos as u64 > self.stop(rbsp)? { return Err(Error::Eof); }
+        Ok(true)
+    }
+
+    /// The RBSP's stop bit, once it is whole.
+    fn stop(&mut self, rbsp: &[u8]) -> Result<u64, Error> {
+        if let Some(stop) = self.stop { return Ok(stop); }
+        let stop = stop_bit(rbsp)?;
+        self.stop = Some(stop);
+        Ok(stop)
+    }
+
+    /// Whether the data so far holds `want` set bits from `pos` on.
+    fn has_ones(&mut self, rbsp: &[u8], want: u32) -> bool {
+        for i in self.scanned..rbsp.len() {
+            if self.ones >= want { break; }
+            let mask = if i == (self.pos / 8) as usize { 0xffu8 >> (self.pos % 8) } else { 0xff };
+            self.ones = self.ones.saturating_add((rbsp[i] & mask).count_ones());
+            self.scanned = i + 1;
+        }
+        self.ones >= want
+    }
+}
+
+impl Cursor {
+    /// The start of a slice's data, after a header `header_bits` RBSP bits long, at macroblock `first` with `SliceQPY` `qp`;
+    /// `cabac_init_idc` for a CABAC slice of `kind`.
+    pub fn new(
+        first: usize, qp: i32, header_bits: usize, kind: SliceType, cabac: Option<u8>,
+    ) -> Result<Cursor, Error> {
+        if qp < 0 || qp > 51 { return Err(Error::Range); }
+        let entropy = match cabac {
+            Some(init_idc) => Entropy::Cabac(Cabac {
+                header_bits,
+                column: if kind == SliceType::I { 0 } else { 1 + init_idc as usize },
+                engine: None,
+                end: None,
+            }),
+            None => Entropy::Cavlc(Cavlc {
+                pos: u32::try_from(header_bits).map_err(|_| Error::Budget)?,
+                run: true,
+                check: false,
+                scanned: header_bits / 8,
+                ones: 0,
+                stop: None,
+            }),
+        };
+        Ok(Cursor { addr: first, last: Last { qp: qp as u8, delta: false }, entropy })
+    }
+
+    /// The next macroblock's address.
+    pub fn addr(&self) -> usize { self.addr }
+
+    /// Checks, once the whole RBSP has arrived and `decode` returned `Progress::Done`, that the RBSP's trailing bits follow the
+    /// slice's last macroblock and nothing else does.
+    pub fn finish(&mut self, rbsp: &[u8]) -> Result<(), Error> {
+        match &mut self.entropy {
+            Entropy::Cavlc(cavlc) => match cavlc.more_data(rbsp, true)? {
+                Some(false) => Ok(()),
+                _ => Err(Error::Range),
+            },
+            Entropy::Cabac(cabac) => match cabac.end {
+                Some(bits) => CabacEngine::finish(rbsp, bits),
+                None => Err(Error::Eof),
+            },
+        }
+    }
+}
+
+/// Decodes the macroblocks the slice data so far completes, from where `cursor` stands, into the padded planes `y`, `cb`, and
+/// `cr`, and what later macroblocks and pictures need of them into `mbs` and `motion`.
+///
+/// `rbsp` is the slice's RBSP as far as it has arrived, and `complete` says whether that is all of it. Each macroblock is
+/// attempted on the bytes there, and committed only once it decodes without reading past them; otherwise the attempt is undone
+/// and the call returns `Progress::More`. So the macroblocks decoded, and any error, are the same however the RBSP is split.
+pub fn decode(
+    config: &SliceConfig<'_>, y: &mut [u8], cb: &mut [u8], cr: &mut [u8], motion: &mut Motion, mbs: &mut Mbs, rbsp: &[u8],
+    complete: bool, cursor: &mut Cursor,
+) -> Result<Progress, Error> {
+    let grid = Grid::new(config.width, config.height)?;
+    let mut config = *config;
+    config.weighting = settle(&config)?;
+    let mut planes = Planes { y, cb, cr };
+    let Cursor { addr, last, entropy } = cursor;
+    match entropy {
+        Entropy::Cavlc(state) => {
+            decode_cavlc(&config, &grid, &mut planes, motion, mbs, rbsp, complete, addr, last, state)
+        }
+        Entropy::Cabac(state) => {
+            decode_cabac(&config, &grid, &mut planes, motion, mbs, rbsp, complete, addr, last, state)
+        }
+    }
+}
+
+/// CAVLC slice data (7.3.4).
+fn decode_cavlc(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &mut Motion, mbs: &mut Mbs, rbsp: &[u8],
+    complete: bool, addr: &mut usize, last: &mut Last, state: &mut Cavlc,
+) -> Result<Progress, Error> {
+    let total = grid.width * grid.height;
+    let p = config.kind != SliceType::I;
+    let mut mb = Mb::new();
+    // Each two steps but the last decode a macroblock.
+    for _ in 0..2 * total + 2 {
+        // Past the picture's last macroblock, only its stop bit is checked before the picture goes out; whatever follows it is
+        // checked once the slice ends.
+        if *addr > total { return Err(Error::Range); }
+        if *addr == total {
+            return Ok(if state.stop_follows(rbsp, complete)? { Progress::Done } else { Progress::More });
+        }
+        if state.check {
+            match state.more_data(rbsp, complete)? {
+                None => return Ok(Progress::More),
+                Some(false) => return Ok(Progress::Done),
+                Some(true) => state.check = false,
+            }
+        }
+        let mut r = Reader::new(rbsp)?;
+        r.skip(state.pos)?;
+        // Until the slice is whole, a failed read may have run past the data so far, or matched no code against the zeros a
+        // peek reads there, so it waits for more.
+        if p && state.run {
+            let run = match r.code() {
+                Ok(run) => run as usize,
+                Err(err) => return if complete { Err(err) } else { Ok(Progress::More) },
+            };
+            if run > total - *addr { return Err(Error::Range); }
+            for _ in 0..run {
+                let around = Around::new(grid, config.first, *addr).ok_or(Error::Range)?;
+                skip(config, grid, planes, motion, mbs, &around, last)?;
+                *addr = addr.saturating_add(1);
+            }
+            state.advance(r.position(), false, run > 0);
+            continue;
+        }
+        let around = Around::new(grid, config.first, *addr).ok_or(Error::Range)?;
+        let (left, top) = neighbour_totals(
+            match around.a { Some(n) => mbs.neighbours.get(n).copied(), None => None },
+            match around.b { Some(n) => mbs.neighbours.get(n).copied(), None => None },
+        );
+        let context = MbContext {
+            p,
+            b: config.kind == SliceType::B,
+            transform_8x8: config.transform_8x8,
+            direct_8x8: config.direct_8x8,
+            extended_levels: config.extended_levels,
+            refs: [config.active[0].min(32) as u8, config.active[1].min(32) as u8],
+            left,
+            top,
+        };
+        if let Err(err) = parse_mb(&mut r, &context, &mut mb) {
+            return if complete { Err(err) } else { Ok(Progress::More) };
+        }
+        reconstruct(config, grid, planes, motion, mbs, &around, &mb, &Contexts::new(), last)?;
+        *addr = addr.saturating_add(1);
+        state.advance(r.position(), true, true);
+    }
+    Err(Error::Range)
+}
+
+/// The engine of a CABAC slice's data, once enough of it has arrived.
+fn start<'a>(
+    rbsp: &'a [u8], complete: bool, qp: u8, transform_8x8: bool, state: &Cabac,
+) -> Result<Option<CabacEngine<'a>>, Error> {
+    // cabac_alignment_one_bit, then the 9 bits of codIOffset, which the engine must not start on zeros standing in for bits yet
+    // to arrive.
+    let (whole, bits) = (state.header_bits / 8, state.header_bits % 8);
+    let at = if bits == 0 { whole } else { whole + 1 };
+    if !complete && rbsp.len() < at + 2 { return Ok(None); }
+    if bits != 0 {
+        let ones = 0xffu8 >> bits;
+        if rbsp.get(whole).copied().ok_or(Error::Eof)? & ones != ones { return Err(Error::Range); }
+    }
+    Ok(Some(CabacEngine::new(rbsp, at, state.column, qp as i32, transform_8x8)?))
+}
+
+/// CABAC slice data (7.3.4).
+fn decode_cabac(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &mut Motion, mbs: &mut Mbs, rbsp: &[u8],
+    complete: bool, addr: &mut usize, last: &mut Last, state: &mut Cabac,
+) -> Result<Progress, Error> {
+    let mut e = match state.engine.take() {
+        Some(saved) => CabacEngine::resume(rbsp, saved),
+        None => match start(rbsp, complete, last.qp, config.transform_8x8, state)? {
+            Some(e) => e,
+            None => return Ok(Progress::More),
+        },
+    };
+    let mut mb = Mb::new();
+    let mut contexts = Contexts::new();
+    for _ in 0..grid.width * grid.height + 1 {
+        let around = Around::new(grid, config.first, *addr).ok_or(Error::Range)?;
+        let saved = if complete { None } else { Some(e.save()) };
+        // mb_skip_flag, macroblock_layer() unless skipped, and end_of_slice_flag.
+        let skipped = config.kind != SliceType::I && skip_flag(&mut e, config.kind == SliceType::B, mbs, &around);
+        let mut parsed = Ok(());
+        if !skipped { parsed = parse(&mut e, config, mbs, &around, last.delta, &mut mb, &mut contexts); }
+        let mut end = false;
+        if parsed.is_ok() { end = e.terminate(); }
+        // The engine reads zeros past the data, so an attempt that consumed more bits than have arrived waits for them, as does
+        // an I_PCM macroblock's samples.
+        if let Some(saved) = saved {
+            if e.check_eof().is_err() || parsed == Err(Error::Eof) {
+                state.engine = Some(saved);
+                return Ok(Progress::More);
+            }
+        }
+        parsed?;
+        e.check_eof()?;
+        if skipped {
+            skip(config, grid, planes, motion, mbs, &around, last)?;
+        } else {
+            reconstruct(config, grid, planes, motion, mbs, &around, &mb, &contexts, last)?;
+        }
+        *addr = addr.saturating_add(1);
+        if end {
+            state.end = Some(e.consumed());
+            return Ok(Progress::Done);
+        }
+    }
+    Err(Error::Range)
+}
+
+/// Whether intra prediction may read each of the macroblocks around the current one (8.3.1.2 and its kin): A, B, C, and D.
+fn usable(config: &SliceConfig<'_>, motion: &Motion, around: &Around) -> [bool; 4] {
+    let each = [around.a, around.b, around.c, around.d];
+    let mut usable = [false; 4];
+    for i in 0..4usize {
+        if let Some(n) = each[i] {
+            usable[i] = !config.constrained || motion.intra.get(n).copied().unwrap_or(false);
+        }
+    }
+    usable
+}
+
+/// Decodes a skipped macroblock: `P_Skip` (8.4.1.1) or `B_Skip` (8.4.1.2).
+fn skip(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &mut Motion, mbs: &mut Mbs, around: &Around,
+    last: &mut Last,
+) -> Result<(), Error> {
+    let b = config.kind == SliceType::B;
+    let now = if b {
+        direct(config, grid, motion, planes, around)?
+    } else {
+        skip_p(config, grid, motion, planes, around)?
+    };
+    last.delta = false;
+    let left = MbNeighbour {
+        i_nxn: false,
+        skip: true,
+        direct: false,
+        cbp: 0,
+        chroma_mode: 0,
+        dc_coded: 0,
+        chroma: 0,
+        ref_ctx: [0; 2],
+        total: [0; 24],
+        mvd: [[[0; 2]; 16]; 2],
+    };
+    let uniform = store_motion(config, motion, around.addr, false, &now)?;
+    store(mbs, around.addr, config.index, false, last.qp, 0, uniform || !b, left)
+}
+
+/// Predicts and reconstructs a parsed macroblock.
+fn reconstruct(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &mut Motion, mbs: &mut Mbs, around: &Around,
+    mb: &Mb, contexts: &Contexts, last: &mut Last,
+) -> Result<(), Error> {
+    let intra = mb.kind.intra();
+    let pcm = mb.kind == MbKind::Pcm;
+    let coded = coded(&mb.total);
+    let mut now = MbMotion::new();
+    last.delta = mb.qp_delta != 0;
+    if !pcm { last.qp = next_qp(last.qp, mb.qp_delta); }
+    let qp = last.qp as i32;
+    match mb.kind {
+        MbKind::Pcm => copy_pcm(grid, planes, around, mb)?,
+        MbKind::INxN => intra_nxn(config, grid, planes, motion, mbs, around, mb, coded, qp)?,
+        MbKind::I16x16(mode) => intra16x16(config, grid, planes, motion, around, mb, mode, coded, qp)?,
+        _ => {
+            now = inter(config, grid, motion, planes, around, mb)?;
+            inter_residual(config, grid, planes, around, mb, coded, qp)?;
+        }
+    }
+    if !pcm {
+        if intra { chroma_intra(config, grid, planes, motion, around, mb.chroma_mode)?; }
+        chroma_residual(config, grid, planes, around, mb, coded, qp)?;
+    }
+
+    let mut luma = (coded & 0xffff) as u16;
+    if mb.transform_8x8 {
+        // Any nonzero coefficient in an 8x8 transform contributes to bS on all its edges.
+        for mask in [0x0033u16, 0x00cc, 0x3300, 0xcc00] {
+            if luma & mask != 0 { luma |= mask; }
+        }
+    }
+    let left = MbNeighbour {
+        i_nxn: mb.kind == MbKind::INxN,
+        skip: false,
+        direct: mb.kind == MbKind::Direct,
+        cbp: if pcm { 0x2f } else { mb.cbp },
+        chroma_mode: if intra && !pcm { mb.chroma_mode } else { 0 },
+        dc_coded: if pcm { 7 } else { mb.dc_coded },
+        chroma: (coded >> 16 & 0xff) as u8,
+        ref_ctx: contexts.refs,
+        total: mb.total,
+        mvd: contexts.mvd,
+    };
+    let uniform = store_motion(config, motion, around.addr, intra, &now)?;
+    let uniform = mb.kind == MbKind::Inter16x16 || uniform;
+    store(mbs, around.addr, config.index, mb.transform_8x8, if pcm { 0 } else { last.qp }, luma, uniform, left)
+}
+
+/// `QPY` after `mb_qp_delta` (7-37).
+fn next_qp(qp: u8, delta: i32) -> u8
+    ensures { result < 52 }
+{
+    ((qp as i32 + delta.max(-26).min(25) + 52) as u32 % 52) as u8
+}
+
+/// Records what the neighbours and the deblocking filter need of macroblock `addr`.
+#[inline(always)]
+fn store(
+    mbs: &mut Mbs, addr: usize, slice: u32, transform_8x8: bool, qp: u8, coded: u16, uniform: bool, left: MbNeighbour,
+) -> Result<(), Error> {
+    *mbs.slice.get_mut(addr).ok_or(Error::Range)? = slice;
+    *mbs.transform_8x8.get_mut(addr).ok_or(Error::Range)? = transform_8x8;
+    *mbs.qp.get_mut(addr).ok_or(Error::Range)? = (qp % 52) as i8;
+    *mbs.coded.get_mut(addr).ok_or(Error::Range)? = coded;
+    *mbs.uniform.get_mut(addr).ok_or(Error::Range)? = uniform;
+    *mbs.neighbours.get_mut(addr).ok_or(Error::Range)? = left;
+    Ok(())
+}
+
+/// Records macroblock `addr`'s motion, for its neighbours, the deblocking filter, and later pictures. Returns whether it has a
+/// single one, which direct prediction often gives.
+#[inline(always)]
+fn store_motion(
+    config: &SliceConfig<'_>, motion: &mut Motion, addr: usize, intra: bool, now: &MbMotion,
+) -> Result<bool, Error> {
+    let mut ids = [[0u64; 4]; 2];
+    let mut uniform = !intra;
+    for l in 0..2usize {
+        let refs = now.ref_idx[l];
+        // One index throughout is the most common.
+        if refs == [refs[0]; 4] {
+            ids[l] = [id(config, l, refs[0]); 4];
+        } else {
+            for i in 0..4usize { ids[l][i] = id(config, l, refs[i]); }
+            if ids[l] != [ids[l][0]; 4] { uniform = false; }
+        }
+    }
+    *motion.intra.get_mut(addr).ok_or(Error::Range)? = intra;
+    *motion.mv.get_mut(addr).ok_or(Error::Range)? = now.mv;
+    *motion.ref_idx.get_mut(addr).ok_or(Error::Range)? = now.ref_idx;
+    *motion.refs.get_mut(addr).ok_or(Error::Range)? = ids;
+    Ok(uniform && same_vectors(&now.mv[0]) && same_vectors(&now.mv[1]))
+}
+
+/// The id of a list's entry, or 0 without one.
+#[inline(always)]
+fn id(config: &SliceConfig<'_>, l: usize, r: i8) -> u64 {
+    match config.reference(l, r) { Some(of) => of.id, None => 0 }
+}
+
+/// The 4x4 blocks holding coefficients, a bit each, from their counts in `Mb::total`'s order.
+fn coded(total: &[u8; 24]) -> u32 {
+    let mut coded = 0u32;
+    for i in 0..24 { coded |= (if total[i] != 0 { 1u32 } else { 0 }) << i; }
+    coded
+}
+
+/// Copies an `I_PCM` macroblock's samples into the picture.
+fn copy_pcm(grid: &Grid, planes: &mut Planes<'_>, around: &Around, mb: &Mb) -> Result<(), Error> {
+    let stride = grid.stride(false);
+    let dst = from(planes.y, around.start(stride, false))?;
+    for row in 0..16usize {
+        let to = dst.get_mut(row * stride..row * stride + 16).ok_or(Error::Range)?;
+        to.copy_from_slice(&mb.pcm[16 * row..16 * row + 16]);
+    }
+    let stride = grid.stride(true);
+    let at = around.start(stride, true);
+    let (cb, cr) = (from(planes.cb, at)?, from(planes.cr, at)?);
+    for row in 0..8usize {
+        let to = cb.get_mut(row * stride..row * stride + 8).ok_or(Error::Range)?;
+        to.copy_from_slice(&mb.pcm[256 + 8 * row..256 + 8 * row + 8]);
+        let to = cr.get_mut(row * stride..row * stride + 8).ok_or(Error::Range)?;
+        to.copy_from_slice(&mb.pcm[320 + 8 * row..320 + 8 * row + 8]);
+    }
+    Ok(())
+}
+
+/// Predicts the block whose first sample is at `at`, by the samples left of and above it.
+#[inline(always)]
+fn predict_at(plane: &mut [u8], at: usize, stride: usize, size: u8, mode: u8, edges: Edges) -> Result<(), Error> {
+    let corner = from(plane, at.wrapping_sub(stride).wrapping_sub(1))?;
+    if predict(corner, stride, size, mode, edges) { Ok(()) } else { Err(Error::Range) }
+}
+
+/// The intra modes of a neighbour's blocks, in raster order, as the current ones predict from them (8.3.1.1): -1 where it
+/// forces DC, unavailable or inter under constrained intra prediction, and 2 where it is not `I_NxN`.
+fn modes_of(config: &SliceConfig<'_>, mbs: &Mbs, n: Option<usize>, usable: bool) -> [u8; 16] {
+    let Some(at) = n else { return [255; 16] };
+    if mbs.neighbours.get(at).is_some_and(|n| n.i_nxn) {
+        return mbs.modes.get(at).copied().unwrap_or([255; 16]);
+    }
+    if usable || !config.constrained { [2; 16] } else { [255; 16] }
+}
+
+/// An `I_NxN` macroblock: each block's mode, prediction, and residual in turn (8.3.1, 8.3.2).
+fn intra_nxn(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &Motion, mbs: &mut Mbs, around: &Around, mb: &Mb,
+    coded: u32, qp: i32,
+) -> Result<(), Error> {
+    let stride = grid.stride(false);
+    let start = around.start(stride, false);
+    let usable = usable(config, motion, around);
+    // The modes in rows of five that start left of the macroblock, from the row above it on. 255 forces DC.
+    let mut modes = [255u8; 25];
+    let (left, top) = (modes_of(config, mbs, around.a, usable[0]), modes_of(config, mbs, around.b, usable[1]));
+    for i in 0..4usize {
+        modes[5 * i + 5] = left[4 * i + 3];
+        modes[i + 1] = top[12 + i];
+    }
+    if mb.transform_8x8 {
+        let factors = Factors8::new(&config.list8(true), qp);
+        for blk in 0..4usize {
+            let at = 2 * (blk % 2) + 8 * (blk / 2);
+            let place = at + at / 4 + 6;
+            let mode = mode_of(modes[place - 1], modes[place - 5], mb.rem_modes[blk]);
+            // Replicated, so either block size can read any adjacent position.
+            modes[place] = mode;
+            modes[place + 1] = mode;
+            modes[place + 5] = mode;
+            modes[place + 6] = mode;
+            let edges = block_edges(4 * blk, 2, usable).ok_or(Error::Range)?;
+            let to = start + 4 * (at / 4 * stride + at % 4);
+            predict_at(planes.y, to, stride, 8, mode, edges)?;
+            if mb.cbp >> blk & 1 != 0 { add8x8(planes.y, to, stride, &factors, mb, blk)?; }
+        }
+    } else {
+        let factors = Factors4::new(&config.list4(true, 0), qp);
+        for blk in 0..16usize {
+            let at = raster(blk);
+            let place = at + at / 4 + 6;
+            let mode = mode_of(modes[place - 1], modes[place - 5], mb.rem_modes[blk]);
+            modes[place] = mode;
+            let edges = block_edges(blk, 1, usable).ok_or(Error::Range)?;
+            let to = start + 4 * (at / 4 * stride + at % 4);
+            predict_at(planes.y, to, stride, 4, mode, edges)?;
+            if coded >> at & 1 != 0 { factors.add(&mb.luma[blk], None, from(planes.y, to)?, stride)?; }
+        }
+    }
+    let mut kept = [0u8; 16];
+    for at in 0..16usize { kept[at] = modes[at + at / 4 + 6]; }
+    *mbs.modes.get_mut(around.addr).ok_or(Error::Range)? = kept;
+    Ok(())
+}
+
+/// A block's mode by its left and upper neighbours', either of which can force DC, and `rem_intra_pred_mode`, or -1 for the
+/// predicted mode (8.3.1.1).
+#[inline(always)]
+fn mode_of(left: u8, top: u8, rem: i8) -> u8 {
+    let predicted = if left == 255 || top == 255 { 2 } else { left.min(top) };
+    if rem < 0 { return predicted; }
+    let rem = rem as u8;
+    if rem >= predicted { rem + 1 } else { rem }
+}
+
+/// Adds the residual of luma 8x8 block `blk` of `mb` to the prediction at `at`.
+#[inline(always)]
+fn add8x8(plane: &mut [u8], at: usize, stride: usize, factors: &Factors8, mb: &Mb, blk: usize) -> Result<(), Error> {
+    factors.add(&core::slice::copy_chunk_at(&mb.luma, 4 * (blk % 4)), from(plane, at)?, stride)
+}
+
+/// Adds the residual of a 4x4 block whose DC coefficient `dc` was coded and scaled apart, with its AC levels, if coded, to the
+/// prediction at `at`.
+#[inline(always)]
+fn add_apart(
+    plane: &mut [u8], at: usize, stride: usize, factors: &Factors4, dc: i32, coded: bool, levels: &[i32; 16],
+) -> Result<(), Error> {
+    let dst = from(plane, at)?;
+    if coded { return factors.add(levels, Some(dc), dst, stride); }
+    if add_dc(dc, dst, stride) { Ok(()) } else { Err(Error::Range) }
+}
+
+/// An Intra 16x16 macroblock (8.3.3, 8.5.10).
+fn intra16x16(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &Motion, around: &Around, mb: &Mb, mode: u8,
+    coded: u32, qp: i32,
+) -> Result<(), Error> {
+    let stride = grid.stride(false);
+    let start = around.start(stride, false);
+    let [left, top, _, top_left] = usable(config, motion, around);
+    predict_at(planes.y, start, stride, 16, mode, Edges { left, top, top_left, top_right: false })?;
+    let weights = config.list4(true, 0);
+    let dc = luma_dc(mb.dc, qp, weights[0])?;
+    let factors = Factors4::new(&weights, qp);
+    for blk in 0..16usize {
+        let at = raster(blk);
+        let to = start + 4 * (at / 4 * stride + at % 4);
+        add_apart(planes.y, to, stride, &factors, dc[at], coded >> at & 1 != 0, &mb.luma[blk])?;
+    }
+    Ok(())
+}
+
+/// Intra chroma prediction (8.3.4).
+fn chroma_intra(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, motion: &Motion, around: &Around, mode: u8,
+) -> Result<(), Error> {
+    let stride = grid.stride(true);
+    let start = around.start(stride, true);
+    let [left, top, _, top_left] = usable(config, motion, around);
+    let edges = Edges { left, top, top_left, top_right: false };
+    predict_at(planes.cb, start, stride, 0, mode, edges)?;
+    predict_at(planes.cr, start, stride, 0, mode, edges)
+}
+
+/// Both chroma residuals (8.5.11).
+fn chroma_residual(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, around: &Around, mb: &Mb, coded: u32, qp: i32,
+) -> Result<(), Error> {
+    if mb.cbp >> 4 == 0 { return Ok(()); }
+    let stride = grid.stride(true);
+    let start = around.start(stride, true);
+    let intra = mb.kind.intra();
+    for c in 0..2usize {
+        let qp = chroma_qp(qp.saturating_add(config.chroma_qp_offset[c])) as i32;
+        let weights = config.list4(intra, c + 1);
+        let dc = chroma_dc(mb.chroma_dc[c], qp, weights[0])?;
+        let coded = coded >> (16 + 4 * c) & 15;
+        if coded == 0 && dc == [0; 4] { continue; }
+        let factors = Factors4::new(&weights, qp);
+        let plane = if c == 0 { &mut *planes.cb } else { &mut *planes.cr };
+        for blk in 0..4usize {
+            let to = start + 4 * (blk / 2 * stride + blk % 2);
+            add_apart(plane, to, stride, &factors, dc[blk], coded >> blk & 1 != 0, &mb.chroma_ac[c][blk])?;
+        }
+    }
+    Ok(())
+}
+
+/// The luma residual of an inter macroblock.
+fn inter_residual(
+    config: &SliceConfig<'_>, grid: &Grid, planes: &mut Planes<'_>, around: &Around, mb: &Mb, coded: u32, qp: i32,
+) -> Result<(), Error> {
+    if mb.cbp & 15 == 0 { return Ok(()); }
+    let stride = grid.stride(false);
+    let start = around.start(stride, false);
+    if mb.transform_8x8 {
+        let factors = Factors8::new(&config.list8(false), qp);
+        for blk in 0..4usize {
+            if mb.cbp >> blk & 1 == 0 { continue; }
+            add8x8(planes.y, start + 8 * (blk / 2 * stride + blk % 2), stride, &factors, mb, blk)?;
+        }
+        return Ok(());
+    }
+    if coded & 0xffff == 0 { return Ok(()); }
+    let factors = Factors4::new(&config.list4(false, 0), qp);
+    for blk in 0..16usize {
+        let at = raster(blk);
+        if coded >> at & 1 == 0 { continue; }
+        factors.add(&mb.luma[blk], None, from(planes.y, start + 4 * (at / 4 * stride + at % 4))?, stride)?;
+    }
+    Ok(())
+}

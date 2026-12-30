@@ -1,5 +1,5 @@
 use super::*;
-use crate::syntax::{PpsBuilder, SliceHeaderBuilder, SpsBuilder};
+use crate::syntax::{PpsBuilder, Profile, SliceHeaderBuilder, SpsBuilder};
 
 /// Give each reference two counts and each non-reference the count just before the
 /// reference with the same frame_num. Check both the count and immediate output.

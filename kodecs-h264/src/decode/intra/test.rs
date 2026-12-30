@@ -123,7 +123,9 @@ fn check_matches_equations() {
 
 #[test]
 fn neighbours_in_scan_order() {
-	use crate::decode::{macroblock::raster, slice::blk_index};
+	use crate::decode::macroblock::raster;
+	// The scan order of the 4x4 block at column `x` and row `y` (6.4.3).
+	let blk_index = |x: usize, y: usize| 4 * (y / 2 * 2 + x / 2) + y % 2 * 2 + x % 2;
 	for flags in 0..16 {
 		let neighbours = [1, 2, 4, 8].map(|bit| flags & bit != 0);
 		let [a, b, c, d] = neighbours;

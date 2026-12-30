@@ -27,18 +27,22 @@ fn predict(plane: &mut Plane, x: usize, y: usize, size: u8, mode: u8, edges: Edg
 		.ok_or(Error::Range)
 }
 
+#[cfg(any(test, feature = "internals"))]
 pub fn pred4x4(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	predict(plane, x, y, 4, mode, edges)
 }
 
+#[cfg(any(test, feature = "internals"))]
 pub fn pred8x8(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	predict(plane, x, y, 8, mode, edges)
 }
 
+#[cfg(feature = "encode")]
 pub fn pred16x16(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	predict(plane, x, y, 16, mode, edges)
 }
 
+#[cfg(feature = "encode")]
 pub fn pred_chroma(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	predict(plane, x, y, 0, mode, edges)
 }

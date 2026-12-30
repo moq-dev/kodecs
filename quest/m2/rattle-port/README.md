@@ -64,7 +64,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`):
   verification, and shadow-retirement detail.
 - ✅ Update every cross-reference in `quest/` to the new epic or child path,
   including feature quests that now depend on `syntax-and-transforms.md`,
-  `decoder-core.md`, `encoder.md`, `celt-and-api.md`, `sessions.md`,
+  `encoder.md`, `celt-and-api.md`, `sessions.md`,
   `arq-tsbpd-and-engine.md`, or the `kodecs-mpegts` epic README.
 
 Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):

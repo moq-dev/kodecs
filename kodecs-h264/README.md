@@ -5,9 +5,9 @@ Clean-room H.264 in Rust and Rattle under MIT or Apache-2.0, with the included
 through High profile, encode Constrained Baseline or Main I and P pictures,
 or parse and write bitstreams without enabling either codec. The decoder
 matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
-bit for bit. Rattle proves the `rbsp` reader used by the syntax parser, decoded picture buffer, CABAC arithmetic,
-motion compensation, and residual transform kernels. Verus checks the remaining Rust
-parser surface and reference plane layout.
+bit for bit. Its cores, from the bits to the reconstructed samples, are native Rattle, whose
+proofs rule out panics, endless loops, and accesses out of bounds in their MIR.
+[Verification](#verification) says what that covers and what only tests do.
 
 ## Quick start
 
@@ -144,13 +144,27 @@ slice groups with an `Error`. When an SPS understates `level_idc`,
 `Sps::effective_level` promotes it to the smallest Table A-1 level that fits
 the picture and its declared DPB (up to level 6.2), and `Decoder` enforces
 `Config::max_level` against that effective level.
-Rattle proves the `rbsp` reader's read bounds. Verus checks the Rust `BitReader`
-wrapper while assuming that reader contract, the decoder's CAVLC macroblock parsers,
-picture sizing, and reference plane padding.
 
-Rattle proves termination and safety of the 64-bit MIR for the syntax parser,
-CABAC arithmetic decoder, scalar and vector motion compensation kernels,
-and forward, quantization, and inverse residual transform kernels. Its contracts
+Four kinds of check cover the decoder, each a different part of it:
+
+- **Rattle proofs of the 64-bit MIR.** The syntax parser, CAVLC and CABAC slice data,
+  motion vector and direct prediction, weighting, intra prediction, residuals,
+  reconstruction, deblocking, picture sizing and padding, and the decoder's policy (scope,
+  level and NAL budgets, output reorder depth, and what a loss costs) all terminate and never
+  panic, overflow, or index out of bounds, whatever the input. That says nothing of whether a
+  sample is the right one, which the tests below check.
+- **The `mir2rs` translation and its runtime.** They turn that MIR into the Rust that you
+  build, and are tested rather than proven: with Rattle's interpreter on recorded inputs,
+  and between scalar, SIMD, and 32-bit builds.
+- **The Rust shell.** `#![forbid(unsafe_code)]` modules own what Rattle doesn't: the
+  `Arc<Picture>` pool and the pictures of each reference list, the output queue, receiving a
+  unit in pieces, and the order of the steps, which includes filling gaps in `frame_num`.
+  Unit tests check them, and the generated code checks each picture's planes and motion
+  against the size that it was given, so a mistake there is an error, not undefined behavior.
+- **Tests of the whole decoder.** The conformance streams, comparison with FFmpeg and
+  OpenH264, the fuzz targets, and AddressSanitizer runs.
+
+The proofs also cover the forward transform and quantization kernels. Their contracts
 cover CABAC register bounds and decision transitions, luma quarter samples,
 chroma eighth samples, bi-predictive weighting, rounding, and leaving the
 destination unchanged on rejected blocks, including both planes for paired
@@ -202,16 +216,17 @@ limits, names only reference frames it holds in each list, gives each
 `LongTermFrameIdx` to one frame, and outputs the least picture order count first.
 
 These proofs stop at MIR. Tests cover the `mir2rs` translation, its private
-unsafe runtime, and the safe Rust callers, including decoder CABAC binarization,
-streaming, picture-edge clamping, single-list weighting, reconstruction, and
-moving the `dpb` handles. Unit tests, `klaw` models, and the conformance streams
+unsafe runtime, and the safe Rust callers. They compare motion compensation,
+picture-edge clamping, weighting, and residual scaling with the standard's equations,
+and cover streaming and moving the `dpb` handles. Unit tests, `klaw` models, and the conformance streams
 check the `dpb` wrapper. On 64-bit targets the translation leaves out the bounds
 and overflow checks that the proofs make redundant.
 
 The `no_more` entries in its and `rbsp`'s `specs/Allows.antt` rule out heap allocation and
-system calls in the Rattle MIR for the decoded picture buffer, the CABAC engine,
-motion compensation, transform and quantization, and the other encoder kernels. The syntax parser and
-encoder writers still allow allocation. So does the Rust `dpb` wrapper, which boxes
+system calls in the Rattle MIR for the decoded picture buffer, the CABAC engine, all of slice
+decoding and the decoder's policy, transform and quantization, and the other encoder kernels.
+The syntax parser, deblocking, picture allocation, and encoder writers still allow allocation.
+So does the Rust `dpb` wrapper, which boxes
 its state and returns lists as `Vec`s. Tests cover the Rust adapters.
 
 The [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)

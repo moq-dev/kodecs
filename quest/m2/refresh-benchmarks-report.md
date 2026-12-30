@@ -41,7 +41,3 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 ## Hosts
 
 - linux - run `nix develop --command just bench-report` and `just ci`.
-
-## Required
-
-- [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - completes the native-Rattle H.264 decoder before recording timing

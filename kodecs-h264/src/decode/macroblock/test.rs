@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::{BitReader, Error};
 
 /// `x` then `y` as `se(v)` (9.1.1), zero-padded to bytes.
 fn se_pair(x: i32, y: i32) -> Vec<u8> {

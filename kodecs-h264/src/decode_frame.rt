@@ -1,0 +1,354 @@
+//! What slices decode with: the picture's shape, its samples, the reference lists, and where a macroblock is.
+
+use crate::decode_picture::mb_count;
+use crate::error::Error;
+use crate::slice::{SliceType, Weight};
+
+/// The samples around each plane, which repeat its edges.
+pub const PAD: usize = 32;
+
+/// A picture's size in macroblocks.
+#[derive(Clone, Copy, Drop)]
+pub struct Grid {
+    pub width: usize,
+    pub height: usize,
+    ghost bounded: { (1 ≤ width) × (width ≤ 1055) × (1 ≤ height) × (height ≤ 1055) },
+}
+
+impl Grid {
+    pub fn new(width: usize, height: usize) -> Result<Grid, Error> {
+        if mb_count(width, height).is_none() { return Err(Error::Level); }
+        Ok(Grid { width, height })
+    }
+
+    /// How far apart the rows of luma are, or of chroma.
+    #[inline(always)]
+    pub fn stride(&self, chroma: bool) -> usize
+        ensures { (64 < result) × (result ≤ 16944) }
+    {
+        if chroma { 8 * self.width + 2 * PAD } else { 16 * self.width + 2 * PAD }
+    }
+
+    /// The coded samples across and down.
+    #[inline(always)]
+    pub fn size(&self, chroma: bool) -> (usize, usize)
+        ensures { (0 < result.0) × (result.0 ≤ 16880) × (0 < result.1) × (result.1 ≤ 16880) }
+    {
+        let side = if chroma { 8 } else { 16 };
+        (side * self.width, side * self.height)
+    }
+}
+
+/// The picture being decoded: its padded planes.
+#[derive(Drop)]
+pub struct Planes<'p> {
+    pub y: &'p mut [u8],
+    pub cb: &'p mut [u8],
+    pub cr: &'p mut [u8],
+}
+
+/// One entry of a reference picture list: the picture, which has the size of the one being decoded, and what prediction
+/// needs to know of it.
+#[derive(Clone, Copy, Drop)]
+pub struct Reference<'a> {
+    /// Whether the list holds a picture there. Nothing reads the other fields where it doesn't.
+    pub present: bool,
+    /// Its padded planes.
+    pub y: &'a [u8],
+    pub cb: &'a [u8],
+    pub cr: &'a [u8],
+    /// The frame's id, which the deblocking filter compares.
+    pub id: u64,
+    /// `PicOrderCnt`, for temporal direct and implicit weighted prediction.
+    pub poc: i32,
+    /// Marked "used for long-term reference".
+    pub long_term: bool,
+}
+
+/// The motion of the first picture of list 1, by macroblock, or none.
+#[derive(Clone, Copy, Drop)]
+pub struct Colocated<'a> {
+    pub intra: &'a [bool],
+    pub mv: &'a [[[[i16; 2]; 16]; 2]],
+    pub ref_idx: &'a [[[i8; 4]; 2]],
+    pub refs: &'a [[[u64; 4]; 2]],
+}
+
+/// How inter predictions are weighted (8.4.2.3).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Weighting {
+    /// Bi-prediction averages, and single-list prediction copies.
+    Default,
+    /// The slice header's weights.
+    Explicit,
+    /// Bi-prediction weighted by picture order distance (`weighted_bipred_idc` 2).
+    Implicit,
+}
+
+/// What a slice's macroblocks share.
+#[derive(Clone, Copy, Drop)]
+pub struct SliceConfig<'a> {
+    /// `PicWidthInMbs` and `PicHeightInMbs`.
+    pub width: usize,
+    pub height: usize,
+    /// `RefPicList0` and `RefPicList1`, and how many entries of each the slice uses.
+    pub refs: [[Reference<'a>; 32]; 2],
+    pub active: [usize; 2],
+    pub colocated: Colocated<'a>,
+    /// I, P, or B.
+    pub kind: SliceType,
+    /// The slice's index into the picture's deblocking parameters.
+    pub index: u32,
+    /// `first_mb_in_slice`.
+    pub first: usize,
+    /// `constrained_intra_pred_flag`.
+    pub constrained: bool,
+    /// `chroma_qp_index_offset` and `second_chroma_qp_index_offset`.
+    pub chroma_qp_offset: [i32; 2],
+    /// `transform_8x8_mode_flag` in the PPS.
+    pub transform_8x8: bool,
+    /// Whether the SPS uses High profile's longer CAVLC level prefixes.
+    pub extended_levels: bool,
+    /// The six 4x4 and two 8x8 scaling lists, in scan order, or empty where every weight is 16.
+    pub lists_4x4: &'a [u8],
+    pub lists_8x8: &'a [u8],
+    /// The current picture's `PicOrderCnt`.
+    pub poc: i32,
+    /// `direct_spatial_mv_pred_flag`.
+    pub direct_spatial: bool,
+    /// `direct_8x8_inference_flag`.
+    pub direct_8x8: bool,
+    /// Whether the level is one of 6 to 6.2, whose motion vectors reach further.
+    pub wide_vectors: bool,
+    /// How predictions are weighted, and the slice header's weights by list and entry, with the logarithms of their
+    /// denominators.
+    pub weighting: Weighting,
+    pub luma_log2_denom: u8,
+    pub chroma_log2_denom: u8,
+    pub weights: [[Weight; 32]; 2],
+    /// Whether to predict one sample at a time, for differential tests.
+    pub scalar: bool,
+}
+
+impl<'a> SliceConfig<'a> {
+    /// Entry `r` of list `l`, or `None` where the list has no picture there.
+    #[inline(always)]
+    pub fn reference(&self, l: usize, r: i8) -> Option<&Reference<'a>> {
+        if !self.lists(l, r) { return None; }
+        let entry = &self.refs[l % 2][r as usize % 32];
+        if entry.present { Some(entry) } else { None }
+    }
+
+    /// Whether list `l` has an entry `r`.
+    #[inline(always)]
+    pub fn lists(&self, l: usize, r: i8) -> bool
+        ensures { result ≡ true → pos 0 ≤ℤ r }
+    {
+        r >= 0 && (r as usize) < self.active[l % 2].min(32)
+    }
+
+    /// The 4x4 scaling list of Y, Cb, or Cr, by macroblock prediction kind (8.5.9).
+    #[inline(always)]
+    pub fn list4(&self, intra: bool, plane: usize) -> [u8; 16] {
+        let at = 16 * (if intra { 0 } else { 3 } + plane % 3);
+        if self.lists_4x4.len() < 96 { return [16; 16]; }
+        core::slice::copy_chunk_at(self.lists_4x4, at)
+    }
+
+    /// The luma 8x8 list, by macroblock prediction kind (8.5.9).
+    #[inline(always)]
+    pub fn list8(&self, intra: bool) -> [u8; 64] {
+        if self.lists_8x8.len() < 128 { return [16; 64]; }
+        core::slice::copy_chunk_at(self.lists_8x8, if intra { 0 } else { 64 })
+    }
+
+    /// Narrows a motion vector, failing one outside the level's range, horizontal then vertical, in quarter samples
+    /// (Table A-1, A.3.1): [-8192, 8191.75] luma samples on both axes at levels 6 and up. Below, horizontal
+    /// [-2048, 2047.75] and vertical [-512, 511.75], the vertical range of levels 3.1 and up, which lower levels narrow
+    /// but the decoder doesn't hold them to.
+    pub fn check_mv(&self, x: i32, y: i32) -> Result<[i16; 2], Error> {
+        let (across, down) = if self.wide_vectors { (32768, 32768) } else { (8192, 2048) };
+        if x < -across || x >= across || y < -down || y >= down { return Err(Error::Range); }
+        Ok([x as i16, y as i16])
+    }
+}
+
+/// The current macroblock's place, and the macroblocks around it, by address, where available (6.4.9).
+#[derive(Clone, Copy, Drop)]
+pub struct Around {
+    pub addr: usize,
+    /// Its column and row.
+    pub column: usize,
+    pub row: usize,
+    pub a: Option<usize>,
+    pub b: Option<usize>,
+    pub c: Option<usize>,
+    pub d: Option<usize>,
+    ghost placed: { (column < 1055) × (row < 1055) },
+}
+
+impl Around {
+    /// Macroblock `addr` and its neighbours within the slice, or `None` past the picture's end.
+    pub fn new(grid: &Grid, first: usize, addr: usize) -> Option<Around> {
+        let width = grid.width;
+        let (column, row) = (addr % width, addr / width);
+        if row >= grid.height { return None; }
+        let (left, top, right) = (column > 0, row > 0, column + 1 < width);
+        Some(Around {
+            addr,
+            column,
+            row,
+            a: inside(left, addr.wrapping_sub(1), first),
+            b: inside(top, addr.wrapping_sub(width), first),
+            c: inside(top && right, addr.wrapping_sub(width).wrapping_add(1), first),
+            d: inside(top && left, addr.wrapping_sub(width).wrapping_sub(1), first),
+        })
+    }
+
+    /// Where the macroblock's samples start in luma, or in chroma, with rows `stride` apart.
+    #[inline(always)]
+    pub fn start(&self, stride: usize, chroma: bool) -> usize
+        requires { stride ≤ 16944 }
+        ensures { result ≤ 287000000 }
+    {
+        let side = if chroma { 8 } else { 16 };
+        (side * self.row + PAD) * stride + side * self.column + PAD
+    }
+}
+
+#[inline(always)]
+fn inside(there: bool, n: usize, first: usize) -> Option<usize> {
+    if there && n >= first { Some(n) } else { None }
+}
+
+/// The current macroblock's motion so far: each 4x4 block's vector by list, raster order, and each 8x8 block's reference
+/// index by list, -1 where unused.
+#[derive(Clone, Copy, Drop)]
+pub struct MbMotion {
+    pub mv: [[[i16; 2]; 16]; 2],
+    pub ref_idx: [[i8; 4]; 2],
+}
+
+impl MbMotion {
+    pub fn new() -> MbMotion {
+        MbMotion { mv: [[[0; 2]; 16]; 2], ref_idx: [[-1; 4]; 2] }
+    }
+
+    /// Whether the whole macroblock has one motion.
+    pub fn uniform(&self) -> bool {
+        for l in 0..2usize {
+            let refs = self.ref_idx[l];
+            if refs != [refs[0]; 4] { return false; }
+        }
+        same_vectors(&self.mv[0]) & same_vectors(&self.mv[1])
+    }
+}
+
+/// Whether the vectors are all the same.
+#[inline(always)]
+pub fn same_vectors(mv: &[[i16; 2]; 16]) -> bool {
+    let first = mv[0];
+    let mut differ = 0i16;
+    // Without stopping early, so the compiler vectorizes it.
+    for i in 0..16 {
+        differ |= (mv[i][0] ^ first[0]) | (mv[i][1] ^ first[1]);
+    }
+    differ == 0
+}
+
+/// A partition of a macroblock, in 4x4 blocks.
+#[derive(Clone, Copy, Drop)]
+pub struct Part {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    ghost within: { (x < 4) × (y < 4) × (1 ≤ w) × (1 ≤ h) × (x + w ≤ 4) × (y + h ≤ 4) },
+}
+
+impl Part {
+    pub const WHOLE: Part = Part { x: 0, y: 0, w: 4, h: 4 };
+
+    /// Partition `i` of a 16x8 macroblock.
+    #[inline(always)]
+    pub fn wide(i: usize) -> Part { Part { x: 0, y: 2 * (i % 2), w: 4, h: 2 } }
+
+    /// Partition `i` of an 8x16 macroblock.
+    #[inline(always)]
+    pub fn tall(i: usize) -> Part { Part { x: 2 * (i % 2), y: 0, w: 2, h: 4 } }
+
+    /// 8x8 block `b8`.
+    #[inline(always)]
+    pub fn eighth(b8: usize) -> Part { Part { x: 2 * (b8 % 2), y: 2 * (b8 / 2 % 2), w: 2, h: 2 } }
+
+    /// The 4x4 block at raster index `at`.
+    #[inline(always)]
+    pub fn single(at: usize) -> Part { Part { x: at % 4, y: at / 4 % 4, w: 1, h: 1 } }
+
+    /// Sub-partition `s` of 8x8 block `b8`, which `shape` divides: 0 for 8x8, 1 for 8x4, 2 for 4x8, 3 for 4x4.
+    #[inline(always)]
+    pub fn sub(b8: usize, shape: u8, s: usize) -> Part {
+        let (x, y) = (2 * (b8 % 2), 2 * (b8 / 2 % 2));
+        match shape {
+            0 => Part { x, y, w: 2, h: 2 },
+            1 => Part { x, y: y + s % 2, w: 2, h: 1 },
+            2 => Part { x: x + s % 2, y, w: 1, h: 2 },
+            _ => Part { x: x + s % 2, y: y + s / 2 % 2, w: 1, h: 1 },
+        }
+    }
+
+    /// The raster index of its first 4x4 block.
+    #[inline(always)]
+    pub fn at(&self) -> usize
+        ensures { result < 16 }
+    { self.x + 4 * self.y }
+
+    /// The 8x8 block that has it.
+    #[inline(always)]
+    pub fn block8(&self) -> usize
+        ensures { result < 4 }
+    { part8(self.x, self.y) }
+
+    /// Sets its blocks of a macroblock's `grid`, in raster order, to `value`.
+    #[inline(always)]
+    pub fn fill<T: Copy + Drop>(&self, grid: &mut [T; 16], value: T) {
+        if self.w == 4 && self.h == 4 {
+            *grid = [value; 16];
+            return;
+        }
+        for y in 0..self.h {
+            for x in 0..self.w {
+                grid[(self.at() + 4 * y + x) % 16] = value;
+            }
+        }
+    }
+
+    /// Sets its 8x8 blocks of `blocks` to `value`. A smaller partition sets the one that has it.
+    #[inline(always)]
+    pub fn fill8(&self, blocks: &mut [i8; 4], value: i8) {
+        let first = self.block8();
+        blocks[first] = value;
+        if self.w == 4 { blocks[(first + 1) % 4] = value; }
+        if self.h == 4 { blocks[(first + 2) % 4] = value; }
+        if self.w == 4 && self.h == 4 { blocks[3] = value; }
+    }
+}
+
+/// The 8x8 block with the 4x4 block at (`x`, `y`).
+#[inline(always)]
+pub fn part8(x: usize, y: usize) -> usize
+    ensures { result < 4 }
+{ x / 2 % 2 + 2 * (y / 2 % 2) }
+
+/// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
+#[inline(always)]
+pub fn block_index(x: usize, y: usize) -> usize {
+    let (x, y) = (x % 4, y % 4);
+    8 * (y / 2) + 4 * (x / 2) + 2 * (y % 2) + x % 2
+}
+
+/// The samples from `at` on.
+#[inline(always)]
+pub fn from(data: &mut [u8], at: usize) -> Result<&mut [u8], Error> {
+    data.get_mut(at..).ok_or(Error::Range)
+}

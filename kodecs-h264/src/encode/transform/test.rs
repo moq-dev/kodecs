@@ -1,6 +1,6 @@
 use super::*;
 use crate::decode::tables::ZIGZAG;
-use crate::decode::transform::{FLAT_4X4, chroma_dc, hadamard4, luma_dc};
+use crate::decode::transform::{FLAT_4X4, chroma_dc, luma_dc};
 use crate::encode::kernels::test::QUANT;
 use crate::rng::Rng;
 
@@ -45,7 +45,7 @@ fn matches_the_equations() {
 			let magnitude = (i64::from(value.unsigned_abs()) * quant + (1i64 << bits) / 3) >> bits;
 			magnitude as i32 * value.signum()
 		};
-		let f = hadamard4(&dc.map(i32::from));
+		let f = crate::api::hadamard4(dc.map(i32::from));
 		let want: [i32; 16] = std::array::from_fn(|i| level(f[usize::from(ZIGZAG[i])] >> 1));
 		assert_eq!(quant_luma_dc(dc, qp), want, "QP {qp}: {dc:?}");
 		let chroma = *dc.first_chunk().unwrap();

@@ -53,7 +53,8 @@
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 // mir2rs stores these handles in UnsafeCell. Shared methods only read the
-// recorded bins and bits, coding state or parameter sets. Updates need exclusive access.
+// recorded bins and bits, coding state, slice position or parameter sets. Updates need exclusive access.
+impl std::panic::RefUnwindSafe for api::Cursor {}
 impl std::panic::RefUnwindSafe for api::RowBins {}
 impl std::panic::RefUnwindSafe for api::RowBits {}
 impl std::panic::RefUnwindSafe for api::State {}

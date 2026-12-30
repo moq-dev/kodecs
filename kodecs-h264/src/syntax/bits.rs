@@ -46,7 +46,7 @@ impl std::fmt::Debug for BitReader<'_> {
 
 impl<'a> BitReader<'a> {
 	/// Borrows the proven Rattle reader used by the decoder cores.
-	#[cfg(feature = "decode")]
+	#[cfg(all(any(test, feature = "internals"), feature = "decode"))]
 	pub(crate) fn rattle(&mut self) -> &mut crate::api::Reader<'a> {
 		&mut self.inner
 	}

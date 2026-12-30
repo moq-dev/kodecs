@@ -23,7 +23,5 @@ pub use parser::{Parser, Unit};
 pub use poc::{PictureId, PocOutput, PocTracker, PocUpdate, au_boundary};
 #[cfg(feature = "encode")]
 pub(crate) use sps::MAX_FS;
-#[cfg(any(feature = "decode", feature = "encode"))]
-pub(crate) use sps::level_order;
 #[cfg(not(verus_keep_ghost))]
 pub use write::{PpsBuilder, SliceHeaderBuilder, SpsBuilder};

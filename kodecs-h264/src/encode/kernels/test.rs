@@ -1,7 +1,7 @@
 use super::*;
 use crate::decode::mc::each_vectors;
 use crate::decode::tables::{NORM_CLASS, ZIGZAG};
-use crate::decode::transform::{FLAT_4X4, add4x4, hadamard4, scale};
+use crate::decode::transform::{FLAT_4X4, add4x4, scale};
 use crate::rng::Rng;
 
 /// The quantization multipliers by `qP % 6` and coefficient class, as `NORM_CLASS` numbers
@@ -48,7 +48,10 @@ mod scalar {
 
 	pub fn satd(a: &Strip, b: &Strip) -> [u32; 4] {
 		std::array::from_fn(|block| {
-			let sum: u32 = hadamard4(&residual(a, b, block)).iter().map(|v| v.unsigned_abs()).sum();
+			let sum: u32 = crate::api::hadamard4(residual(a, b, block))
+				.iter()
+				.map(|v| v.unsigned_abs())
+				.sum();
 			sum.div_ceil(2)
 		})
 	}

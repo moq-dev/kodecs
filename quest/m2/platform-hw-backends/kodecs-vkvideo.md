@@ -72,7 +72,6 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass, superseding closed
 ## Required
 
 - [h265-writer-and-mp4-poison-fixes](/quest/m1/h265-writer-and-mp4-poison-fixes.md) - fixes `kodecs-h265` header writer `coded` alignment and `level_idc` validation before `kodecs-vkvideo` builds on it
-- [decoder-core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - converge on finishing `kodecs-h264`'s Rattle port before opening another HW backend crate
 - [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md) - finish retiring Verus before opening another HW backend crate
 
 ## Related

@@ -1,4 +1,6 @@
 use super::*;
+use crate::api::{add_block, add_block8, scale_block};
+use crate::decode::tables::{NORM_ADJUST, NORM_CLASS, ZIGZAG, ZIGZAG_8X8};
 use crate::rng::Rng;
 
 /// CABAC's largest levels, past what a conforming stream scales to, are refused rather
@@ -10,12 +12,9 @@ fn out_of_range() {
 	assert_eq!(scale(&levels, 0, 51, None, &[255; 16], &mut [0; 16]), Err(Error::Range));
 	assert_eq!(luma_dc(&levels, 51, 255, &mut [0; 16]), Err(Error::Range));
 	assert_eq!(chroma_dc(&[1 << 15; 4], 39, 255), Err(Error::Range));
-	let (mut levels8, mut dst) = ([0; 64], [0; 64]);
-	levels8[0] = 1 << 15;
-	assert_eq!(
-		Factors8x8::new(&[255; 64], 51).add(&levels8, &mut dst, 8),
-		Err(Error::Range)
-	);
+	let mut levels8 = [[0; 16]; 4];
+	levels8[0][0] = 1 << 15;
+	assert_eq!(add_block8(levels8, [255; 64], 51, &mut [0; 64], 8), Err(Error::Range));
 	// At qP 0, DC scales by 10: 3276 is the largest level within 16 bits.
 	levels[0] = 3276;
 	scale(&levels, 0, 0, None, &[16; 16], &mut [0; 16]).unwrap();
@@ -23,7 +22,7 @@ fn out_of_range() {
 	assert_eq!(scale(&levels, 0, 0, None, &[16; 16], &mut [0; 16]), Err(Error::Range));
 }
 
-/// The vector transforms match the scalar ones over the whole range [`bounded`] allows, past
+/// The vector transforms match the scalar ones over the whole 16-bit range that scaling allows, past
 /// what 16-bit lanes would hold, and over residuals small enough not to clip.
 #[test]
 fn lanes_match_scalar() {
@@ -125,14 +124,13 @@ fn scale_matches_equations_once() {
 
 		let norm = |at: usize| NORM_ADJUST[rem][NORM_CLASS[at] as usize];
 		let want4 = |levels| expected(levels, list4, norm, |i| ZIGZAG[i].into(), qp / 6 - 4);
-		let factors = Factors4x4::new(&list4, qp);
-		let got = factors.scale(&levels[0], None);
+		let got = scale_block(levels[0], None, list4, qp);
 		assert_eq!(got.ok(), want4(levels[0]), "QP {qp}, {levels:?}, {list4:?}");
 		// With the DC apart, the levels sit a scan position earlier, and the last is ignored.
 		let dc = i32::from(rng.next() as i16);
 		check_add(
 			&mut rng,
-			|dst| factors.add(&levels[0], None, dst, 8),
+			|dst| add_block(levels[0], None, list4, qp, dst, 8),
 			want4(levels[0]).map(|d| move |dst: &mut [u8]| scalar::add4x4(&d, dst, 8)),
 			|| format!("QP {qp}, {levels:?}, {list4:?}"),
 		);
@@ -144,13 +142,13 @@ fn scale_matches_equations_once() {
 			d
 		});
 		assert_eq!(
-			factors.scale(&levels[0], Some(dc)).ok(),
+			scale_block(levels[0], Some(dc), list4, qp).ok(),
 			want,
 			"QP {qp}, {levels:?}, {list4:?}"
 		);
 		check_add(
 			&mut rng,
-			|dst| factors.add(&levels[0], Some(dc), dst, 8),
+			|dst| add_block(levels[0], Some(dc), list4, qp, dst, 8),
 			want.map(|d| move |dst: &mut [u8]| scalar::add4x4(&d, dst, 8)),
 			|| format!("QP {qp}, DC {dc}, {levels:?}, {list4:?}"),
 		);
@@ -161,14 +159,14 @@ fn scale_matches_equations_once() {
 			levels[1..].fill([0; 16]);
 		}
 		let levels: [i32; 64] = *levels.as_flattened().first_chunk().unwrap();
-		let mut raster = [0; 64];
+		let mut raster = [[0; 16]; 4];
 		for (level, at) in levels.into_iter().zip(ZIGZAG_8X8) {
-			raster[usize::from(at)] = level;
+			raster[usize::from(at) / 16][usize::from(at) % 16] = level;
 		}
 		let want = expected(levels, list8, norm, |i| ZIGZAG_8X8[i].into(), qp / 6 - 6);
 		check_add(
 			&mut rng,
-			|dst| Factors8x8::new(&list8, qp).add(&raster, dst, 8),
+			|dst| add_block8(raster, list8, qp, dst, 8),
 			want.map(|d| move |dst: &mut [u8]| scalar::add8x8(&d, dst, 8)),
 			|| format!("QP {qp}, {levels:?}, {list8:?}"),
 		);
@@ -186,11 +184,23 @@ fn scale_matches_equations_once() {
 			levels[usize::from(weight) % 16] = level;
 			let norm = |at: usize| NORM_ADJUST[(qp % 6) as usize][NORM_CLASS[at] as usize];
 			let want = expected(levels, [weight; 16], norm, |i| ZIGZAG[i].into(), qp / 6 - 4);
-			let got = Factors4x4::new(&[weight; 16], qp).scale(&levels, None);
+			let got = scale_block(levels, None, [weight; 16], qp);
 			assert_eq!(got.ok(), want, "QP {qp}, weight {weight}, level {level}");
 		}
 	}
 }
+
+/// The normalization factors by QP remainder and position (8-317, 8-318), whose classes repeat every
+/// four rows and columns.
+const NORM_ADJUST_8X8: [[i32; 6]; 6] = [
+	[20, 18, 32, 19, 25, 24],
+	[22, 19, 35, 21, 28, 26],
+	[26, 23, 42, 24, 33, 31],
+	[28, 25, 45, 26, 35, 33],
+	[32, 28, 51, 30, 40, 38],
+	[36, 32, 58, 34, 46, 43],
+];
+const NORM_CLASS_8X8: [[usize; 4]; 4] = [[0, 3, 4, 3], [3, 1, 5, 1], [4, 5, 2, 5], [3, 1, 5, 1]];
 
 /// DCs alone add what the whole transform does with each.
 #[test]
@@ -206,8 +216,8 @@ fn dc_matches_transform_once() {
 			let mut d = [0; 16];
 			d[0] = dc;
 			add4x4(&d, &mut want[4 * i..], 20);
+			assert!(crate::api::add_dc(dc, &mut got[4 * i..], 20));
 		}
-		add_dc(&dc, &mut got, 20);
 		assert_eq!(got, want, "DC {dc:?}");
 	}
 	for dc in i32::from(i16::MIN)..=i16::MAX.into() {

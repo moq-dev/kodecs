@@ -5,21 +5,20 @@ use std::sync::Arc;
 
 use super::mc::Kernels;
 use super::picture::{Format, Picture};
-use super::slice::{Progress, Ref, Weighting};
+use super::slice::{Progress, Ref};
 use super::state::{Mbs, SliceParams};
-use super::transform::Scaling;
 use super::unescape::Unescaper;
 use super::{deblock, sei, slice};
+use crate::api::{
+	Admission, Cost, Failure, Joined, Opening, Own, Role, Start, admit, check_level, check_scope, cost, cuts,
+	extension, max_nal_bytes_for_level, reorder, role, unknown,
+};
 use crate::decode;
 use crate::dpb::{self, Dpb, Late, Mark};
 use crate::syntax::{
-	Error, Level, Limits, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, Pps, Profile,
-	SliceHeader, SliceType, Sps, Unit, split_annex_b, unescape, unescape_prefix,
+	Error, Level, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, Pps, SliceHeader,
+	SliceType, Sps, Unit, split_annex_b, unescape, unescape_prefix,
 };
-
-/// The fallback NAL unit budget for a configured level that Table A-1 lacks: level 6.2's
-/// MaxCPB of 800,000 kbit at cpbBrNalFactor 1500 (Table A-1, A.3.1).
-const MAX_NAL_BYTES: usize = 800_000 * 1500 / 8;
 
 /// How many bytes of a slice NAL unit, its header byte included, hold its PPS id: three `ue(v)`
 /// of at most 63 bits each, with room for emulation prevention.
@@ -191,19 +190,6 @@ pub struct AccessUnit {
 	pub abandoned: Option<u64>,
 }
 
-/// The state of the one picture an access unit may hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Own {
-	/// No slice of it came yet.
-	Awaited,
-	/// It is still missing macroblocks.
-	Open,
-	/// Its last macroblock is decoded.
-	Decoded,
-	/// It is lost, so its other slices are too.
-	Lost,
-}
-
 /// A NAL unit being fed to a [`Decoder`], from [`Decoder::unit`]: its bytes go in with
 /// [`push`](Self::push) as they arrive, and [`finish`](Self::finish) ends it. Dropping the handle
 /// ends the unit too, discarding the error `finish` would return.
@@ -253,7 +239,7 @@ impl Decoding<'_> {
 		slice
 			.data
 			.as_ref()
-			.map_or(0, |data| data.cursor.addr - data.header.first_mb_in_slice as usize)
+			.map_or(0, |data| data.cursor.addr() - data.header.first_mb_in_slice as usize)
 	}
 }
 
@@ -398,14 +384,6 @@ impl Receiving {
 	}
 }
 
-/// Whether a NAL unit whose first byte is `first` belongs to the SVC, MVC, or 3D-AVC extensions.
-fn extension(first: u8) -> bool {
-	matches!(
-		NaluType::new(first & 0x1f),
-		NaluType::PrefixUnit | NaluType::SubsetSps | NaluType::DepthSps | NaluType::SliceExt | NaluType::SliceDepth
-	)
-}
-
 /// The picture being decoded.
 struct Building {
 	pic: Picture,
@@ -422,18 +400,6 @@ struct Building {
 	deblocked: usize,
 	slices: Vec<SliceParams>,
 	role: Role,
-}
-
-/// What a picture may predict from, and what may predict from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
-	/// Whatever the stream says.
-	Whole,
-	/// Nothing, either way: an I picture after a lost reference picture, decoded for output alone.
-	Alone,
-	/// Nothing: a picture output before the recovery point decoding started at, so it may refer
-	/// across it. Refused unless intra, it still takes its place among the references.
-	Leading,
 }
 
 impl Default for Decoder {
@@ -561,24 +527,28 @@ impl Decoder {
 			let result = self.receive(nal, tag, true);
 			self.incoming = Incoming::Idle;
 			let own = self.own.unwrap_or(Own::Lost);
-			match result {
-				Ok(()) => continue,
-				// Damage past a picture's last macroblock costs only those predicted from it.
-				Err(decode::Error::PictureLoss { .. }) if own == Own::Decoded => continue,
-				Err(decode::Error::PictureLoss { error, .. }) => {
+			let Err(err) = result else {
+				continue;
+			};
+			let failure = match err {
+				decode::Error::PictureLoss { .. } => Failure::Picture,
+				decode::Error::Unsupported(_) => Failure::Unsupported,
+				decode::Error::Stream(Error::SecondPicture) => Failure::Second,
+				// A PPS whose SPS is missing, as an extension's is, fails only the slices naming it.
+				decode::Error::Stream(error) => {
+					if malformed || type_ == NaluType::Sps || type_ == NaluType::Pps && error != Error::Missing {
+						Failure::Set
+					} else {
+						Failure::Other
+					}
+				}
+			};
+			match (cost(own, failure), err) {
+				(Cost::Nothing, _) => continue,
+				(Cost::OwnPicture, decode::Error::PictureLoss { error, .. }) => {
 					unit.lost.get_or_insert(error);
 				}
-				Err(err @ decode::Error::Stream(error)) => {
-					// A damaged parameter set breaks the picture after it, and fails any later
-					// one that names it. Other damaged units cost no picture anything, and a PPS
-					// whose SPS is missing, as an extension's is, only the slices naming it.
-					let set = malformed || type_ == NaluType::Sps || type_ == NaluType::Pps && error != Error::Missing;
-					if error != Error::SecondPicture && !(set && own == Own::Awaited) {
-						continue;
-					}
-					failed.get_or_insert(err);
-				}
-				Err(err @ decode::Error::Unsupported(_)) => {
+				(_, err) => {
 					failed.get_or_insert(err);
 				}
 			}
@@ -884,7 +854,8 @@ impl Decoder {
 				.building
 				.as_ref()
 				.filter(|b| {
-					!same_picture(b, slice.nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
+					let same = same_picture(b, slice.nal, &header, &sps);
+					cuts(same, header.first_mb_in_slice, b.next_mb)
 				})
 				.map(|b| b.pic.tag);
 			if cut.is_some() {
@@ -898,17 +869,17 @@ impl Decoder {
 			let tag = self.building.as_ref().map_or(slice.tag, |b| b.pic.tag);
 			// A slice of the last picture, which failed before it, loses nothing more.
 			let counted = header.idr_pic_id.is_none() && header.frame_num == self.order.prev_ref_frame_num;
-			let opened = match self.own {
-				// Nothing follows the picture of an access unit, whether it decoded or not.
-				Some(Own::Decoded) if header.first_mb_in_slice == 0 => Err(decode::Error::Stream(Error::SecondPicture)),
-				Some(own) if matches!(own, Own::Decoded | Own::Lost) || own == Own::Open && cut.is_some() => {
-					Err(decode::Error::PictureLoss {
-						tag,
-						error: Error::Incomplete,
-					})
-				}
-				_ => check_level(&sps, self.config.max_level)
-					.and_then(|()| check_scope(&sps, &header))
+			let admission = self.own.map_or(Admission::Decodes, |own| {
+				admit(own, header.first_mb_in_slice == 0, cut.is_some())
+			});
+			let opened = match admission {
+				Admission::Second => Err(decode::Error::Stream(Error::SecondPicture)),
+				Admission::Late => Err(decode::Error::PictureLoss {
+					tag,
+					error: Error::Incomplete,
+				}),
+				Admission::Decodes => check_level(&sps, self.config.max_level)
+					.and_then(|()| check_scope(&sps, header.slice_type))
 					.map_err(decode::Error::Unsupported)
 					.and_then(|()| {
 						self.open(slice.nal, header, &sps, pps, tag, recovery)
@@ -1010,28 +981,22 @@ impl Decoder {
 			list.into_iter().map(resolve).collect::<Vec<_>>()
 		});
 		if let Some(point) = self.joined {
-			let explicit = [&header.modification_l0, &header.modification_l1].map(|m| m.as_ref().map_or(0, Vec::len));
-			let bidirectional = header.slice_type == SliceType::B;
 			let poc = building.poc as i32;
-			// With one short-term frame, a B slice's lists would differ if the encoder held another
-			// (8.2.4.2.3).
 			let short = |frame: &dpb::Frame<'_, Decoded>| frame.mark == Mark::Short && frame.handle.is_some();
-			let single = self.dpb.frames().filter(short).count() < 2;
-			let ahead = refs[1].iter().flatten().any(|r| !r.long_term && r.poc > poc);
+			let joined = Joined {
+				point,
+				poc,
+				explicit: [&header.modification_l0, &header.modification_l1].map(|m| m.as_ref().map_or(0, Vec::len)),
+				bidirectional: header.slice_type == SliceType::B,
+				single: self.dpb.frames().filter(short).count() < 2,
+				ahead: refs[1].iter().flatten().any(|r| !r.long_term && r.poc > poc),
+			};
 			for (list, refs) in refs.iter_mut().enumerate() {
 				for (i, entry) in refs.iter_mut().enumerate() {
-					// Frames the buffer lacks come after those before the current picture in
-					// output order, in either list, so what follows them has an unknown index,
-					// unless a command put it there. List 1 also swaps its first two entries
-					// when none follow the current picture, by a count that may lack one.
-					let unknown = |r: &Ref| {
-						let shifted = match list {
-							0 => r.poc > poc,
-							_ => !ahead && single,
-						};
-						r.poc < point || i >= explicit[list] && (r.long_term || bidirectional && shifted)
-					};
-					if entry.as_ref().is_some_and(unknown) {
+					if entry
+						.as_ref()
+						.is_some_and(|r| unknown(joined, list, i, r.poc, r.long_term))
+					{
 						*entry = None;
 					}
 				}
@@ -1045,13 +1010,7 @@ impl Decoder {
 			beta_offset: header.slice_beta_offset_div2 << 1,
 			chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
 		});
-		let cursor = slice::Cursor::new(
-			header.first_mb_in_slice as usize,
-			header.slice_qp,
-			header.header_bit_size - 8,
-			header.slice_type,
-			pps.entropy_coding_mode.then_some(header.cabac_init_idc),
-		);
+		let cursor = slice::Cursor::new(&header, &pps)?;
 		Ok(Data {
 			header,
 			pps,
@@ -1071,44 +1030,20 @@ impl Decoder {
 			let Some(building) = self.building.as_mut() else {
 				return Err(Error::Incomplete);
 			};
-			let (header, pps) = (&data.header, &data.pps);
 			let width = building.sps.width_mbs as usize;
 			let height = building.sps.height_mbs as usize;
-			let weighting = match (header.slice_type, &header.weights) {
-				(_, Some(table)) => Weighting::Explicit(table),
-				(SliceType::B, None) if pps.weighted_bipred_idc == 2 => Weighting::Implicit,
-				_ => Weighting::Default,
-			};
-			let mut decoder = slice::Slice {
-				kernels: &self.kernels,
-				pic: &mut building.pic,
-				mbs: &mut self.mbs,
+			let slice = slice::Slice {
+				kernels: self.kernels,
+				header: &data.header,
+				sps: &building.sps,
+				pps: &data.pps,
 				refs: [&data.refs[0], &data.refs[1]],
-				kind: header.slice_type,
 				index: data.index,
-				first: header.first_mb_in_slice as usize,
-				height,
-				qp: header.slice_qp,
-				constrained: pps.constrained_intra_pred,
-				chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
-				transform_8x8: pps.transform_8x8_mode,
-				extended_levels: building.sps.profile == Profile::High,
-				scaling: Scaling(pps.scaling.as_ref().or(building.sps.scaling.as_ref())),
 				poc: building.poc as i32,
-				direct_spatial: header.direct_spatial_mv_pred,
-				direct_8x8: building.sps.direct_8x8_inference,
-				// Motion-vector bounds follow the effective level. The scope and level
-				// checks reject malformed SPS values before a picture is opened, while
-				// retaining the wire-level fallback for hand-built test state.
-				mv_range: slice::mv_range(building.sps.effective_level().unwrap_or(building.sps.level)),
-				weighting,
-				last_qp_delta: 0,
-				mvd_ctx: [[[0; 2]; 16]; 2],
-				ref_ctx: [0; 2],
 			};
-			let progress = decoder.decode(rbsp, complete, &mut data.cursor)?;
+			let progress = slice.decode(&mut building.pic, &mut self.mbs, rbsp, complete, &mut data.cursor)?;
 			data.done = progress == Progress::Done;
-			let next = data.cursor.addr;
+			let next = data.cursor.addr();
 			building.next_mb = next;
 
 			// Each row is deblocked once the row below it, which predicts from its unfiltered
@@ -1155,18 +1090,25 @@ impl Decoder {
 		let limits = dpb::Limits::new(sps)?;
 		let limits = limits.with_reorder(reorder(sps, self.config.reorder).unwrap_or(limits.size()));
 		let max_frame_num = limits.max_frame_num();
-		let intra = header.slice_type == SliceType::I;
-		// A sequence starts with an IDR picture, and its SPS holds until the next (7.4.1.2.1).
-		let other = self
-			.active
-			.as_ref()
-			.is_none_or(|a| !Arc::ptr_eq(a, sps) && **a != **sps);
-		let gap = header.frame_num != (self.order.prev_ref_frame_num + 1) % max_frame_num;
-		// Without gaps allowed, one is a loss. No frame repeats its last reference's number
-		// (7.4.3), so one that does follows a gap too, such as a lost IDR picture's.
-		self.lost |= !idr && (other || gap && !sps.gaps_in_frame_num_allowed);
-		let join = !idr && self.lost && recovery && intra && joinable(&sps.pic_order_cnt, max_frame_num);
-		if self.lost && !idr && !join && (other || !intra) {
+		let start = crate::api::start(
+			sps,
+			Opening {
+				idr,
+				intra: header.slice_type == SliceType::I,
+				recovery,
+				other: self
+					.active
+					.as_ref()
+					.is_none_or(|a| !Arc::ptr_eq(a, sps) && **a != **sps),
+				lost: self.lost,
+				frame_num: header.frame_num,
+				previous: self.order.prev_ref_frame_num,
+				max_frame_num,
+			},
+		);
+		self.lost |= matches!(start, Start::Join | Start::Output | Start::Refused);
+		let join = start == Start::Join;
+		if start == Start::Refused {
 			return Err(Error::Reference);
 		}
 		if idr || join {
@@ -1192,7 +1134,7 @@ impl Decoder {
 					.seed_join(header.frame_num, i64::from(max_frame_num), header.pic_order_cnt_lsb);
 			}
 		}
-		if gap && !idr && !self.lost {
+		if start == Start::Gap {
 			// Under types 1 and 2 the inferred frames take picture order counts, which order them
 			// in B slices' lists (8.2.5.2); type 0 leaves them none. Every one must be in range,
 			// checked before the buffer changes.
@@ -1224,13 +1166,7 @@ impl Decoder {
 			let most = Mmco::MaxLong(sps.max_num_ref_frames.into());
 			self.dpb.mark(header.frame_num, &Marking::Adaptive(vec![most]))?;
 		}
-		let role = if self.lost && !idr && !join {
-			Role::Alone
-		} else if self.joined.is_some_and(|point| poc < i64::from(point)) {
-			Role::Leading
-		} else {
-			Role::Whole
-		};
+		let role = role(start, self.joined, poc);
 		let format = Format::new(sps)?;
 		if resized {
 			self.free.clear();
@@ -1344,50 +1280,6 @@ impl Decoder {
 	}
 }
 
-/// Whether picture order counts can start at any picture, up to a constant. Under type 1 they
-/// follow absFrameNum's place in a cycle (8.2.1.2), which `frame_num` gives only when the cycle
-/// divides `MaxFrameNum`.
-fn joinable(order: &PicOrderCnt, max_frame_num: u32) -> bool {
-	match order {
-		PicOrderCnt::Cycle {
-			offset_for_ref_frame, ..
-		} => max_frame_num.is_multiple_of(offset_for_ref_frame.len().max(1) as u32),
-		PicOrderCnt::Lsb { .. } | PicOrderCnt::Decode => true,
-	}
-}
-
-/// The most frames that may wait for output with no more decoded: `max_num_reorder_frames`
-/// when the VUI gives it (E.2.1), none under picture order count type 2, whose output order is
-/// decoding order (8.2.1.3), and otherwise the caller's `hint`, without which output is left to
-/// the buffer's fullness.
-///
-/// Baseline is no exception: it has no B slices, but conformance streams such as HCBP1_HHI_A and
-/// MR4_TANDBERG_C send P pictures out of output order without stating a depth.
-fn reorder(sps: &Sps, hint: Option<u8>) -> Option<usize> {
-	if matches!(sps.pic_order_cnt, PicOrderCnt::Decode) {
-		return Some(0);
-	}
-	let stated = sps.vui.as_ref().and_then(|vui| vui.restriction.as_ref());
-	stated
-		.map(|restriction| restriction.max_num_reorder_frames)
-		.or(hint)
-		.map(usize::from)
-}
-
-/// Fails a sequence whose level is above `max`.
-fn check_level(sps: &Sps, max: Level) -> Result<(), Error> {
-	if crate::syntax::level_order(sps.effective_level()?) > crate::syntax::level_order(max) {
-		return Err(Error::MaxLevel);
-	}
-	Ok(())
-}
-
-/// The largest NAL unit budget for a configured level, using High's `cpbBrNalFactor` (A.3.1).
-/// A configured level Table A-1 lacks has no limit of its own, so it falls back to level 6.2's.
-fn max_nal_bytes_for_level(level: Level) -> usize {
-	Limits::new(Profile::High, false, level).map_or(MAX_NAL_BYTES, |limits| limits.max_nal_bytes)
-}
-
 /// Whether a slice belongs to the picture being built: every field 7.4.1.2.4 says starts a new
 /// primary picture when it differs matches.
 fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<Sps>) -> bool {
@@ -1396,32 +1288,13 @@ fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<S
 		&& b.header.marking == header.marking
 }
 
-/// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 with I, P,
-/// and B slices in a Baseline, Main, or High profile sequence or an Extended one that keeps to
-/// Constrained Baseline.
-fn check_scope(sps: &Sps, header: &SliceHeader) -> Result<(), Error> {
-	sps.check_decoder_scope()?;
-	// constraint_set0_flag and constraint_set1_flag: the stream obeys both Baseline and Main
-	// (7.4.2.1.1), which is Constrained Baseline (RFC 6184, Table 5).
-	let constrained_baseline = sps.constraint_flags & 0xc0 == 0xc0;
-	let profile = match sps.profile {
-		Profile::Baseline | Profile::Main | Profile::High => true,
-		Profile::Extended => constrained_baseline,
-		_ => false,
-	};
-	if !profile || !matches!(header.slice_type, SliceType::I | SliceType::P | SliceType::B) {
-		return Err(Error::Unsupported);
-	}
-	Ok(())
-}
-
 #[cfg(test)]
 mod test;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::syntax::{PpsBuilder, SpsBuilder};
+	use crate::syntax::{Limits, PpsBuilder, Profile, SpsBuilder};
 
 	fn sps_nal(level: Level) -> Vec<u8> {
 		let sps = SpsBuilder::new(Profile::High, level)

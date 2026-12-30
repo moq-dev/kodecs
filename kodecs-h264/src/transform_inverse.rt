@@ -1,8 +1,7 @@
 //! Inverse residual transforms from H.264 8.5.12.2 and 8.5.13.2.
 //!
 //! The two passes stay in Rattle's SIMD kernels instead of falling back to a scalar `i64`
-//! implementation. Coefficients are bounded to `i16`
-//! by the Rust scaling wrapper, so the `i32` lanes hold every intermediate of both equations.
+//! implementation. `decode_residual` bounds coefficients to `i16`, so the `i32` lanes hold every intermediate of both equations.
 
 use core::slice::{chunk_at_mut, copy_chunk_at};
 use std::simd::{num::*, prelude::*};
@@ -150,71 +149,6 @@ fn clip8(dst: &mut [u8], stride: usize, row: usize, residual: i32x8)
         .cast::<u8>()
         .to_array();
     *chunk_at_mut::<u8, 8>(dst, row * stride) = value;
-}
-
-/// Scales one raster-order 4x4 coefficient block by its normalization factors.
-///
-/// The caller keeps coefficients in the 16-bit range. A `None` result means a
-/// scaled lane did not fit the decoder's 16-bit residual contract.
-#[inline(always)]
-fn scale4(values: i32x4, factors: i32x4, shift: i32) -> Option<i32x4> {
-    if shift < -6 || shift > 4 { return None }
-    let product = values * factors;
-    let scaled = if shift >= 0 {
-        let valid = product.simd_ge(i32x4::splat(-32768 >> shift)) & product.simd_le(i32x4::splat(32767 >> shift));
-        if valid.to_bitmask() != 15 { return None }
-        product << i32x4::splat(shift)
-    } else {
-        (product + i32x4::splat(1 << (-shift - 1))) >> i32x4::splat(-shift)
-    };
-    let valid = scaled.simd_ge(i32x4::splat(-32768)) & scaled.simd_le(i32x4::splat(32767));
-    if valid.to_bitmask() != 15 { return None }
-    Some(scaled)
-}
-
-pub fn scale4x4(levels: &[i16], factors: &[i32], shift: i32) -> Option<[i32; 16]>
-{
-    if levels.len() < 16 || factors.len() < 16 { return None }
-    if shift < -4 || shift > 4 { return None }
-    let mut out = [0i32; 16];
-    for row in 0..4usize {
-        let at = 4 * row;
-        let values = i32x4::from_array([
-            i32::from(levels[at]),
-            i32::from(levels[at + 1]),
-            i32::from(levels[at + 2]),
-            i32::from(levels[at + 3]),
-        ]);
-        let weights = i32x4::from_array([factors[at], factors[at + 1], factors[at + 2], factors[at + 3]]);
-        let values = scale4(values, weights, shift)?.to_array();
-        out[at] = values[0] as i32;
-        out[at + 1] = values[1] as i32;
-        out[at + 2] = values[2] as i32;
-        out[at + 3] = values[3] as i32;
-    }
-    Some(out)
-}
-
-/// Scales one raster-order 8x8 coefficient block by its normalization factors.
-pub fn scale8x8(levels: &[i16], factors: &[i32], shift: i32) -> Option<[i32; 64]> {
-    if levels.len() < 64 || factors.len() < 64 { return None }
-    let mut out = [0i32; 64];
-    for row in 0..16usize {
-        let at = 4 * row;
-        let values = i32x4::from_array([
-            i32::from(levels[at]),
-            i32::from(levels[at + 1]),
-            i32::from(levels[at + 2]),
-            i32::from(levels[at + 3]),
-        ]);
-        let factors = i32x4::from_array([factors[at], factors[at + 1], factors[at + 2], factors[at + 3]]);
-        let values = scale4(values, factors, shift)?.to_array();
-        out[at] = values[0];
-        out[at + 1] = values[1];
-        out[at + 2] = values[2];
-        out[at + 3] = values[3];
-    }
-    Some(out)
 }
 
 /// Inverse-transforms and adds a 4x4 residual to `dst`, returning `false`

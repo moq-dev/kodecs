@@ -8,10 +8,15 @@ use crate::decode_cabac::{CabacEngine, Cat};
 use crate::decode_cavlc::{self, CavlcBlock};
 use crate::decode_macroblock::{self, Mb, MbContext, MbKind};
 use crate::decode_picture::{self, Format, Motion, Plane};
+use crate::decode_frame::{Colocated, Reference, SliceConfig, Weighting};
+use crate::decode_policy::{self, Failure, Joined, Opening, Own};
+use crate::decode_residual;
 use crate::decode_sei;
+use crate::decode_slice::{self, Cursor, Progress};
 use crate::decode_state::{self, Mbs, SliceParams};
 use crate::decode_unescape::Unescaper;
 use crate::reader::Reader;
+use crate::slice::{SliceType, Weight};
 
 #[derive(Clone, Copy)]
 struct Hash(u64);
@@ -278,5 +283,228 @@ pub fn decode_cases(script: &[u8]) -> u64 {
     let mut out = Vec::new();
     hash.add(unescaper.push(&data[0..data.len().min(32)], &mut out).is_ok() as u64);
     hash.bytes(&out);
+    hash.0
+}
+
+/// Pseudorandom bytes (xorshift).
+#[derive(Drop)]
+struct Noise(u32);
+
+impl Noise {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+
+    fn fill(&mut self, out: &mut Vec<u8>, n: usize) {
+        for _ in 0..n { out.push((self.next() >> 8 & 255) as u8); }
+    }
+
+    fn vector(&mut self) -> [i16; 2] {
+        let v = self.next();
+        [(v & 127) as i16 - 64, (v >> 8 & 127) as i16 - 64]
+    }
+}
+
+/// Macroblocks across and down the pictures of `slice_cases`.
+const SIDE: usize = 2;
+
+/// Decodes the script's bytes from the sixth on as slice data, whole and then in two pieces, with settings from the first five:
+/// the slice type, entropy coding, and tools; QP; weights; the seed of the references; and more tools. The low byte of the answer
+/// is how many macroblocks the whole slice decoded.
+pub fn slice_cases(script: &[u8]) -> u64 {
+    if script.len() < 6 { return 0; }
+    let tools = script[0];
+    let more = script[4];
+    let kind = match tools & 3 { 0 => SliceType::I, 1 => SliceType::P, _ => SliceType::B };
+    let cabac = tools & 4 != 0;
+    let mut noise = Noise(1 + script[3] as u32);
+    let mut y = Vec::new();
+    let mut cb = Vec::new();
+    let mut cr = Vec::new();
+    // Each plane has 32 samples of padding on every side.
+    noise.fill(&mut y, 96 * 96 + 16);
+    noise.fill(&mut cb, 80 * 80 + 16);
+    noise.fill(&mut cr, 80 * 80 + 16);
+    let mut before = Motion::new();
+    let _ = before.reset_motion(SIDE * SIDE);
+    for i in 0..SIDE * SIDE {
+        let one = noise.vector();
+        let still = noise.next() & 1 == 0;
+        for b in 0..16usize {
+            let v = if still { [one[0] % 2, one[1] % 2] } else if more & 1 != 0 { noise.vector() } else { one };
+            if let Some(mv) = before.mv.get_mut(i) { mv[0][b] = v; }
+        }
+        if let Some(refs) = before.ref_idx.get_mut(i) { refs[0] = [0; 4]; }
+        if let Some(ids) = before.refs.get_mut(i) { ids[0] = [7; 4]; }
+        if i == 3 { if let Some(intra) = before.intra.get_mut(i) { *intra = true; } }
+    }
+    let none = Reference { present: false, y: &[], cb: &[], cr: &[], id: 0, poc: 0, long_term: false };
+    let mut refs = [[none; 32]; 2];
+    // The same samples from different places, as different pictures.
+    for l in 0..2usize {
+        for i in 0..2usize {
+            let at = 7 * l + 3 * i;
+            refs[l][i] = Reference {
+                present: true,
+                y: y.get(at..).unwrap_or(&[]),
+                cb: cb.get(at..).unwrap_or(&[]),
+                cr: cr.get(at..).unwrap_or(&[]),
+                id: 7 + (l ^ i) as u64,
+                poc: 8 * (l ^ i) as i32,
+                long_term: more & 2 != 0 && l != i,
+            };
+        }
+    }
+    let by = script[2] as i32;
+    let weight = Weight { luma_weight: by - 128, luma_offset: 5, chroma_weight: [20, -by / 4], chroma_offset: [-9, 0] };
+    let lists = [[20u8; 64]; 2];
+    let lists = lists.as_flattened();
+    let config = SliceConfig {
+        width: SIDE,
+        height: SIDE,
+        refs,
+        active: [2; 2],
+        colocated: Colocated { intra: &before.intra, mv: &before.mv, ref_idx: &before.ref_idx, refs: &before.refs },
+        kind,
+        index: 3,
+        first: 0,
+        constrained: more & 4 != 0,
+        chroma_qp_offset: [2, -3],
+        transform_8x8: tools & 8 != 0,
+        extended_levels: true,
+        lists_4x4: if more & 8 != 0 { &lists[0..96] } else { &[] },
+        lists_8x8: if more & 8 != 0 { lists } else { &[] },
+        poc: 4,
+        direct_spatial: tools & 16 != 0,
+        direct_8x8: tools & 32 != 0,
+        wide_vectors: false,
+        weighting: match tools >> 6 { 0 | 1 => Weighting::Default, 2 => Weighting::Explicit, _ => Weighting::Implicit },
+        luma_log2_denom: 5,
+        chroma_log2_denom: 4,
+        weights: [[weight; 32]; 2],
+        scalar: more & 16 != 0,
+    };
+    let data = &script[5..];
+    let mut hash = Hash(script.len() as u64);
+    let count = slice_case(&mut hash, &config, cabac, script[1], data, data.len());
+    let _ = slice_case(&mut hash, &config, cabac, script[1], data, data.len() / 2);
+    hash.0 >> 8 << 8 | count as u64 & 255
+}
+
+/// Decodes `data` after its first `piece` bytes arrive, then again with the rest, and returns how many macroblocks it decoded.
+fn slice_case(hash: &mut Hash, config: &SliceConfig<'_>, cabac: bool, qp: u8, data: &[u8], piece: usize) -> usize {
+    let mut y = Vec::new();
+    let mut cb = Vec::new();
+    let mut cr = Vec::new();
+    y.resize(96 * 96, 90u8);
+    cb.resize(80 * 80, 120u8);
+    cr.resize(80 * 80, 150u8);
+    let mut motion = Motion::new();
+    let _ = motion.reset_motion(SIDE * SIDE);
+    let mut mbs = Mbs::new();
+    let _ = mbs.reset_picture(SIDE, SIDE);
+    let init = if cabac { Some(qp % 3) } else { None };
+    let mut cursor = match Cursor::new(0, (qp % 52) as i32, 0, config.kind, init) {
+        Ok(cursor) => cursor,
+        Err(error) => { hash.add(error as u64); return 0; }
+    };
+    for step in 0..2usize {
+        let part = if step == 0 { data.get(0..piece).unwrap_or(data) } else { data };
+        let whole = part.len() == data.len();
+        match decode_slice::decode(config, &mut y, &mut cb, &mut cr, &mut motion, &mut mbs, part, whole, &mut cursor) {
+            Ok(Progress::More) => hash.add(1),
+            Ok(Progress::Done) => {
+                hash.add(2);
+                hash.add(cursor.finish(data).is_ok() as u64);
+                break;
+            }
+            Err(error) => { hash.add(3); hash.add(error as u64); break; }
+        }
+    }
+    hash.add(cursor.addr() as u64);
+    for r in 32..64usize { hash.bytes(y.get(96 * r + 32..96 * r + 64).unwrap_or(&[])); }
+    for r in 32..48usize {
+        hash.bytes(cb.get(80 * r + 32..80 * r + 48).unwrap_or(&[]));
+        hash.bytes(cr.get(80 * r + 32..80 * r + 48).unwrap_or(&[]));
+    }
+    for i in 0..SIDE * SIDE {
+        if let Some(mv) = motion.mv.get(i) {
+            for l in 0..2 { for b in 0..16 { hash.add(signed_code(mv[l][b][0] as i32)); hash.add(signed_code(mv[l][b][1] as i32)); } }
+        }
+        if let Some(refs) = motion.refs.get(i) { for l in 0..2 { for b in 0..4 { hash.add(refs[l][b]); } } }
+        if let Some(coded) = mbs.coded.get(i) { hash.add(*coded as u64); }
+        if let Some(qp) = mbs.qp.get(i) { hash.add(signed_code(*qp as i32)); }
+        if let Some(uniform) = mbs.uniform.get(i) { hash.add(*uniform as u64); }
+    }
+    cursor.addr()
+}
+
+/// Residual scaling and the decoder's policies.
+pub fn policy_cases(script: &[u8]) -> u64 {
+    let mut hash = Hash(script.len() as u64);
+    let byte = |i: usize| -> u8 { script.get(i % script.len().max(1)).copied().unwrap_or(0x55) };
+    let flag = |i: usize| -> bool { byte(i / 8) >> (i % 8) & 1 != 0 };
+    let qp = (byte(0) % 52) as i32;
+    let mut rows = [[0i32; 16]; 4];
+    for i in 0..64 { rows[i / 16][i % 16] = (byte(i) as i32 - 128).wrapping_shl(byte(i + 1) as u32 % 12); }
+    let mut list8 = [0u8; 64];
+    let mut list4 = [0u8; 16];
+    for i in 0..64 { list8[i] = byte(i + 2).max(1); }
+    for i in 0..16 { list4[i] = list8[i]; }
+    let mut dst = [100u8; 64];
+    for dc in [None, Some(byte(3) as i32 * 9)] {
+        match decode_residual::scale_block(rows[0], dc, list4, qp) {
+            Ok(d) => for v in d { hash.add(signed_code(v)); },
+            Err(error) => hash.add(error as u64),
+        }
+        hash.add(decode_residual::add_block(rows[1], dc, [16; 16], qp, &mut dst, 8).is_ok() as u64);
+    }
+    hash.add(decode_residual::add_block8(rows, list8, qp, &mut dst, 8).is_ok() as u64);
+    hash.add(decode_residual::add_block8(rows, [16; 64], qp, &mut dst, 8).is_ok() as u64);
+    hash.add(decode_residual::add_dc(byte(4) as i32 * 64 - 8192, &mut dst, 8) as u64);
+    hash.bytes(&dst);
+    match decode_residual::luma_dc(rows[2], qp, list4[0]) {
+        Ok(d) => for v in d { hash.add(signed_code(v)); },
+        Err(error) => hash.add(error as u64),
+    }
+    match decode_residual::chroma_dc([rows[3][0], rows[3][1], rows[3][2], rows[3][3]], qp, list4[0]) {
+        Ok(d) => for v in d { hash.add(signed_code(v)); },
+        Err(error) => hash.add(error as u64),
+    }
+
+    hash.add(decode_policy::extension(byte(0)) as u64);
+    hash.add(decode_policy::cuts(flag(0), byte(1) as u32 % 2, (byte(2) % 2) as usize) as u64);
+    let own = match byte(1) % 4 { 0 => Own::Awaited, 1 => Own::Open, 2 => Own::Decoded, _ => Own::Lost };
+    hash.add(decode_policy::admit(own, flag(1), flag(2)) as u64);
+    let failure = match byte(2) % 5 {
+        0 => Failure::Picture, 1 => Failure::Second, 2 => Failure::Set, 3 => Failure::Other, _ => Failure::Unsupported,
+    };
+    hash.add(decode_policy::cost(own, failure) as u64);
+    let joined = Joined {
+        point: byte(3) as i32, poc: byte(4) as i32, explicit: [(byte(5) % 3) as usize, 1], bidirectional: flag(3),
+        single: flag(4), ahead: flag(5),
+    };
+    for l in 0..2 { for i in 0..3 { hash.add(decode_policy::unknown(joined, l, i, byte(6) as i32, flag(6)) as u64); } }
+    // Baseline at level 1, one macroblock, with picture order count type 2.
+    match crate::sps::Sps::read(&[66, 0, 10, 0xf6, 0xff, 0x20]) {
+        Ok(sps) => {
+            let opening = Opening {
+                idr: flag(8), intra: flag(9), recovery: flag(10), other: flag(11), lost: flag(12),
+                frame_num: byte(7) as u32 % 16, previous: byte(8) as u32 % 16, max_frame_num: 16,
+            };
+            let start = decode_policy::start(&sps, opening);
+            hash.add(start as u64);
+            hash.add(decode_policy::role(start, if flag(13) { Some(byte(9) as i32) } else { None }, byte(10) as i64) as u64);
+            hash.add(decode_policy::check_level(&sps, crate::level::Level::new(byte(11))).is_ok() as u64);
+            hash.add(decode_policy::check_scope(&sps, SliceType::P).is_ok() as u64);
+            hash.add(decode_policy::wide_vectors(&sps) as u64);
+            option_usize(&mut hash, decode_policy::reorder(&sps, Some(byte(12))));
+        }
+        Err(error) => hash.add(error as u64),
+    }
+    hash.add(decode_policy::max_nal_bytes_for_level(crate::level::Level::new(byte(13))) as u64);
     hash.0
 }

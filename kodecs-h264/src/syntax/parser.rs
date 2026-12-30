@@ -1,6 +1,7 @@
 //! A stream's parameter sets, and the NAL units that use them (7.3.1).
 
-use std::{fmt, sync::Arc};
+use std::fmt;
+use std::sync::Arc;
 
 use crate::api;
 

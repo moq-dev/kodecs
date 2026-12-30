@@ -707,6 +707,11 @@ miri-crates *crates:
 	cache=${XDG_CACHE_HOME:-$HOME/.cache}/kodecs
 	mkdir -p "$cache"
 	flock --close "$cache/miri-setup.lock" cargo miri setup
+	# These crates' tests decode with Rattle crates, whose NEON shifts Miri can't interpret on Arm:
+	# there it takes the translation's scalar loops, as the unsafe code under test is the FFI.
+	if [[ $(uname -m) == aarch64 ]]; then
+		export RUSTFLAGS="${RUSTFLAGS:-} --cfg mir2rs_scalar"
+	fi
 	crates=()
 	pids=()
 	# Interprets a crate's tests in the background, each line naming the crate.

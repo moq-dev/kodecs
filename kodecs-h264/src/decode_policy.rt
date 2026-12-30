@@ -1,0 +1,275 @@
+//! What the decoder takes, and what a lost or damaged picture costs: the decisions that `decoder.rs` makes from headers
+//! alone. The pictures themselves, the buffer that holds them, and the order of these steps stay there.
+
+use crate::error::{ensure, Error};
+use crate::level::{Level, Limits, Profile};
+use crate::nal::NaluType;
+use crate::slice::SliceType;
+use crate::sps::{PicOrderCnt, Sps};
+
+/// The fallback NAL unit budget for a configured level that Table A-1 lacks: level 6.2's MaxCPB of 800,000 kbit at
+/// cpbBrNalFactor 1500 (Table A-1, A.3.1).
+const MAX_NAL_BYTES: usize = 150_000_000;
+
+/// The largest NAL unit budget for a configured level, using High's `cpbBrNalFactor` (A.3.1). A configured level Table A-1 lacks
+/// has no limit of its own, so it falls back to level 6.2's.
+pub fn max_nal_bytes_for_level(level: Level) -> usize {
+    match Limits::new(Profile::High, false, level) {
+        Ok(limits) => limits.max_nal_bytes,
+        Err(_) => MAX_NAL_BYTES,
+    }
+}
+
+/// Fails a sequence whose level is above `max`.
+pub fn check_level(sps: &Sps, max: Level) -> Result<(), Error> {
+    ensure(sps.effective_level()?.order() <= max.order(), Error::MaxLevel)
+}
+
+/// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 with I, P, and B slices in a Baseline, Main,
+/// or High profile sequence or an Extended one that keeps to Constrained Baseline.
+pub fn check_scope(sps: &Sps, kind: SliceType) -> Result<(), Error>
+    ensures { result ≡ Ok _ → (kind ≡ types.P) ⊎ (kind ≡ types.B) ⊎ (kind ≡ types.I) }
+{
+    sps.check_decoder_scope()?;
+    // constraint_set0_flag and constraint_set1_flag: the stream obeys both Baseline and Main (7.4.2.1.1), which is Constrained
+    // Baseline (RFC 6184, Table 5).
+    let constrained_baseline = sps.constraint_flags & 0xc0 == 0xc0;
+    let profile = match sps.profile {
+        Profile::Baseline | Profile::Main | Profile::High => true,
+        Profile::Extended => constrained_baseline,
+        _ => false,
+    };
+    ensure(profile, Error::Unsupported)?;
+    match kind {
+        SliceType::P | SliceType::B | SliceType::I => Ok(()),
+        _ => Err(Error::Unsupported),
+    }
+}
+
+/// Whether a sequence's motion vectors reach [-8192, 8191.75] luma samples on both axes, as at levels 6 and up (A.3.1). They
+/// follow the effective level.
+pub fn wide_vectors(sps: &Sps) -> bool {
+    let level = match sps.effective_level() { Ok(level) => level, Err(_) => sps.level };
+    matches!(level, Level::L6 | Level::L6_1 | Level::L6_2)
+}
+
+/// The most frames that may wait for output with no more decoded: `max_num_reorder_frames` when the VUI gives it (E.2.1), none
+/// under picture order count type 2, whose output order is decoding order (8.2.1.3), and otherwise the caller's `hint`, without
+/// which output is left to the buffer's fullness.
+///
+/// Baseline is no exception: it has no B slices, but conformance streams such as HCBP1_HHI_A and MR4_TANDBERG_C send P pictures
+/// out of output order without stating a depth.
+pub fn reorder(sps: &Sps, hint: Option<u8>) -> Option<usize> {
+    if let PicOrderCnt::Decode = &sps.pic_order_cnt { return Some(0); }
+    if let Some(vui) = &sps.vui {
+        if let Some(it) = &vui.restriction { return Some(it.max_num_reorder_frames as usize); }
+    }
+    match hint { Some(hint) => Some(hint as usize), None => None }
+}
+
+/// Whether a NAL unit whose first byte is `first` belongs to the SVC, MVC, or 3D-AVC extensions.
+pub fn extension(first: u8) -> bool {
+    matches!(
+        NaluType::new(first & 0x1f),
+        NaluType::PrefixUnit | NaluType::SubsetSps | NaluType::DepthSps | NaluType::SliceExt | NaluType::SliceDepth
+    )
+}
+
+/// Whether picture order counts can start at any picture, up to a constant. Under type 1 they follow absFrameNum's place in a
+/// cycle (8.2.1.2), which `frame_num` gives only when the cycle divides `MaxFrameNum`.
+fn joinable(order: &PicOrderCnt, max_frame_num: u32) -> bool {
+    match order {
+        PicOrderCnt::Cycle { offset_for_ref_frame, .. } => {
+            let cycle = offset_for_ref_frame.len().max(1) as u64;
+            max_frame_num as u64 % cycle == 0
+        }
+        PicOrderCnt::Lsb { .. } | PicOrderCnt::Decode => true,
+    }
+}
+
+/// What a picture may predict from, and what may predict from it.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Role {
+    /// Whatever the stream says.
+    Whole,
+    /// Nothing, either way: an I picture after a lost reference picture, decoded for output alone.
+    Alone,
+    /// Nothing: a picture output before the recovery point decoding started at, so it may refer across it. Refused unless
+    /// intra, it still takes its place among the references.
+    Leading,
+}
+
+/// What a picture's first slice says of it, and what came before.
+#[derive(Clone, Copy, Drop)]
+pub struct Opening {
+    /// An IDR picture.
+    pub idr: bool,
+    /// Its first slice is an I slice.
+    pub intra: bool,
+    /// An SEI message makes it a recovery point.
+    pub recovery: bool,
+    /// Its SPS isn't that of the pictures before it, or there are none.
+    pub other: bool,
+    /// A reference picture was lost before it.
+    pub lost: bool,
+    pub frame_num: u32,
+    /// `PrevRefFrameNum`.
+    pub previous: u32,
+    pub max_frame_num: u32,
+}
+
+/// How a picture starts.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Start {
+    /// As a sequence's first, at an IDR picture or at a recovery point, which has no picture before it.
+    Sequence,
+    Join,
+    /// After frames missing from `frame_num`, which the SPS allows.
+    Gap,
+    Next,
+    /// As an I picture that is only good for output, since a reference picture is lost.
+    Output,
+    /// Not at all: it may need what is lost.
+    Refused,
+}
+
+/// How a picture starts. After a loss, or with no sequence yet, an I picture that is a recovery point starts one as an IDR
+/// picture does.
+pub fn start(sps: &Sps, it: Opening) -> Start
+    ensures idr { it.idr ≡ true → result ≡ types.Sequence }
+    ensures intra { it.lost ≡ true → it.idr ≡ false → it.intra ≡ false → result ≡ types.Refused }
+    ensures other { it.other ≡ true → it.idr ≡ false → (result ≡ types.Join) ⊎ (result ≡ types.Refused) }
+{
+    if it.idr { return Start::Sequence; }
+    let gap = it.frame_num as u64 != (it.previous as u64 + 1) % it.max_frame_num.max(1) as u64;
+    // A sequence starts with an IDR picture, and its SPS holds until the next (7.4.1.2.1). Without gaps allowed, one is a loss.
+    // No frame repeats its last reference's number (7.4.3), so one that does follows a gap too, such as a lost IDR picture's.
+    let lost = it.lost || it.other || gap && !sps.gaps_in_frame_num_allowed;
+    if !lost { return if gap { Start::Gap } else { Start::Next }; }
+    if it.recovery && it.intra && joinable(&sps.pic_order_cnt, it.max_frame_num) { return Start::Join; }
+    if it.other || !it.intra { Start::Refused } else { Start::Output }
+}
+
+/// The role of a picture that started so, at picture order count `poc`, after a recovery point at `joined`, if decoding started
+/// at one and the buffer doesn't yet hold every reference that the encoder's may.
+pub fn role(start: Start, joined: Option<i32>, poc: i64) -> Role
+    ensures { start ≡ types.Output → result ≡ types.Alone }
+{
+    if start == Start::Output { return Role::Alone; }
+    match joined {
+        Some(point) => if poc < point as i64 { Role::Leading } else { Role::Whole },
+        None => Role::Whole,
+    }
+}
+
+/// Whether a slice loses the picture being decoded, which misses macroblocks from `next` on, to one that it starts: any slice
+/// that isn't of the `same` picture does. A first slice starts a picture even when it repeats the lost one's identity, as an IDR
+/// after a burst of loss can.
+pub fn cuts(same: bool, first: u32, next: usize) -> bool {
+    !same || first == 0 && next != 0
+}
+
+/// The state of the one picture an access unit may hold.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Own {
+    /// No slice of it came yet.
+    Awaited,
+    /// It is still missing macroblocks.
+    Open,
+    /// Its last macroblock is decoded.
+    Decoded,
+    /// It is lost, so its other slices are too.
+    Lost,
+}
+
+/// What becomes of a slice in an access unit.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Admission {
+    Decodes,
+    /// It starts a second picture.
+    Second,
+    /// Its picture is lost or was complete before it.
+    Late,
+}
+
+/// Whether a slice decodes, by the state of its access unit's picture. Nothing follows that picture, whether it decoded or not.
+/// `first` is whether it is a picture's first slice, and `cut` whether it lost the one being decoded.
+pub fn admit(own: Own, first: bool, cut: bool) -> Admission
+    ensures { result ≡ types.Decodes → (own ≡ types.Awaited) ⊎ ((own ≡ types.Open) × (cut ≡ false)) }
+{
+    match own {
+        Own::Awaited => Admission::Decodes,
+        Own::Open => if cut { Admission::Late } else { Admission::Decodes },
+        Own::Decoded => if first { Admission::Second } else { Admission::Late },
+        Own::Lost => Admission::Late,
+    }
+}
+
+/// How a NAL unit of an access unit failed.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Failure {
+    /// With a picture, its own or the one before.
+    Picture,
+    /// As the start of a second picture.
+    Second,
+    /// As a parameter set that is damaged.
+    Set,
+    /// As anything else that is damaged, which costs no picture anything.
+    Other,
+    /// As one outside the decoder's scope.
+    Unsupported,
+}
+
+/// What a failed NAL unit costs its access unit.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Cost {
+    Nothing,
+    /// Its picture.
+    OwnPicture,
+    /// All of it.
+    WholeUnit,
+}
+
+/// What a failed NAL unit costs its access unit, by the state of its picture. A damaged parameter set breaks the picture after
+/// it, and fails any later one that names it. Damage past a picture's last macroblock costs only those predicted from it.
+pub fn cost(own: Own, failure: Failure) -> Cost
+    ensures decoded { own ≡ types.Decoded → result ≢ types.OwnPicture }
+{
+    match failure {
+        Failure::Picture => if own == Own::Decoded { Cost::Nothing } else { Cost::OwnPicture },
+        Failure::Set => if own == Own::Awaited { Cost::WholeUnit } else { Cost::Nothing },
+        Failure::Other => Cost::Nothing,
+        Failure::Second | Failure::Unsupported => Cost::WholeUnit,
+    }
+}
+
+/// A slice of a picture after a recovery point that decoding started at, until the buffer holds every reference that the
+/// encoder's may.
+#[derive(Clone, Copy, Drop)]
+pub struct Joined {
+    /// The recovery point's `PicOrderCnt`.
+    pub point: i32,
+    /// The current picture's.
+    pub poc: i32,
+    /// How many entries of each list commands put there.
+    pub explicit: [usize; 2],
+    /// A B slice.
+    pub bidirectional: bool,
+    /// Whether the buffer holds at most one short-term frame.
+    pub single: bool,
+    /// Whether list 1 has a short-term frame that follows the current picture.
+    pub ahead: bool,
+}
+
+/// Whether entry `i` of a list may not be what the encoder had there.
+///
+/// Frames the buffer lacks come after those before the current picture in output order, in either list, so what follows them has
+/// an unknown index, unless a command put it there. List 1 also swaps its first two entries when none follow the current picture,
+/// by a count that may lack one: with one short-term frame, a B slice's lists would differ if the encoder held another
+/// (8.2.4.2.3).
+pub fn unknown(it: Joined, list: usize, i: usize, poc: i32, long_term: bool) -> bool
+    ensures { poc <ℤ it.point → result ≡ true }
+{
+    let shifted = if list == 0 { poc > it.poc } else { !it.ahead && it.single };
+    poc < it.point || i >= it.explicit[list % 2] && (long_term || it.bidirectional && shifted)
+}

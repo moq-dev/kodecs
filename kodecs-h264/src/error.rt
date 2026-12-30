@@ -46,8 +46,9 @@ impl From<rbsp::Error> for Error {
             rbsp::Error::Range(_, _, _) | rbsp::Error::Trailing => Error::Range,
             rbsp::Error::NoStopBit => Error::NoStopBit,
             rbsp::Error::Budget => Error::Budget,
-            // Only escaping gives it, and `nal` takes it there.
-            rbsp::Error::OutOfMemory => out_of_memory(),
+            // Only escaping gives it, and `nal` aborts there. Every read converts its errors here, so an abort here
+            // would keep slice decoding from being `no_more`.
+            rbsp::Error::OutOfMemory => Error::Budget,
         }
     }
 }

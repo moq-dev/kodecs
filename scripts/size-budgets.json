@@ -3,8 +3,8 @@
 	"native": {
 		"x86_64": {
 			"h264-syntax": 217000,
-			"h264-decode": 686000,
-			"h264-decode-encode": 1065000,
+			"h264-decode": 817000,
+			"h264-decode-encode": 1241000,
 			"opus-decode": 234000,
 			"opus-decode-encode": 665000,
 			"aac-decode": 257000,

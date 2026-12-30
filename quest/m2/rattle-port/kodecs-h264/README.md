@@ -49,7 +49,7 @@ three parallel waves with disjoint Rust module ownership:
     (`syntax/{write,poc}.rs`, `encode/{cavlc,slice}.rs` — completes `syntax/`
     under `--no-default-features`)
 - **Wave 3 (final integration, parallel with each other)**:
-  - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
+  - decoder core (completed)
     (`decode/{slice,slice/cabac,slice/inter}.rs`, `decode/decoder.rs`)
   - encoder (completed)
     (conformance-critical `encode/{intra,transform}.rs`, edge-clamped chroma,
@@ -96,10 +96,6 @@ Shared rules for every child:
   `snek.toml`, `src/decode/cases.rs`) and crate-wide `mir/` digests; when a
   parallel sibling lands first, merge `origin/main` cleanly and rerun
   `just rattle-prove` on Linux rather than merging `mir/` records by hand.
-- [Decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) lands last, so it cleans up
-  any leftover unused items in `decode/tables.rs` and files the upstream
-  `kixel-ai/snek` retirement issue for `rattle/kodecs_h264` and
-  `rattle/h264_transform`.
 
 ## Hosts
 
@@ -108,5 +104,4 @@ Shared rules for every child:
 
 ## Related
 
-- [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)
