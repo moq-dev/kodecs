@@ -169,6 +169,60 @@ fn a_keyframe_is_flagged_when_due_or_forced() {
 	assert_eq!(encoder.encode_dmabuf(dmabuf(128), true).expect("scaled"), coded(true));
 }
 
+/// Every IDR carries the parameter sets the driver takes and no others, and every picture its slice header.
+#[test]
+fn only_the_packed_headers_the_driver_takes_are_sent() {
+	use crate::bindings::VAEncPackedHeaderType::{
+		VAEncPackedHeaderPicture, VAEncPackedHeaderSequence, VAEncPackedHeaderSlice,
+	};
+	use crate::bindings::{VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE};
+	let kinds = [
+		(VA_ENC_PACKED_HEADER_SEQUENCE, VAEncPackedHeaderSequence),
+		(VA_ENC_PACKED_HEADER_PICTURE, VAEncPackedHeaderPicture),
+		(VA_ENC_PACKED_HEADER_SLICE, VAEncPackedHeaderSlice),
+	];
+	let picture = vec![0; 64 * 64 * 3 / 2];
+	for taken in 0..8 {
+		let offered: Vec<_> = (kinds.iter().enumerate())
+			.filter(|(index, _)| taken & (1 << index) != 0)
+			.map(|(_, &kind)| kind)
+			.collect();
+		let (display, mock) = Mock::open(State {
+			coded: vec![Segment::new(0, &[7])],
+			packed_headers: Some(offered.iter().fold(0, |bits, (bit, _)| bits | bit)),
+			..State::default()
+		});
+		let mut encoder =
+			Encoder::from_display(encode_config(64, 64, 2_000_000, 100), (24, 51), display).expect("open");
+		for idr in [true, false] {
+			mock.state().packed.clear();
+			assert_eq!(encoder.encode_nv12(&picture, false).expect("encode"), coded(idr));
+			let expected: Vec<_> = (offered.iter())
+				.map(|&(_, kind)| kind)
+				.filter(|&kind| idr || kind == VAEncPackedHeaderSlice)
+				.collect();
+			assert_eq!(mock.state().packed, expected, "IDR {idr}, driver takes {offered:?}");
+		}
+	}
+}
+
+#[test]
+fn an_unknown_framerate_reaches_the_driver_as_one() {
+	for (framerate, sent) in [(0, 1), (1, 1), (30, 30), (u32::from(u16::MAX), u32::from(u16::MAX))] {
+		let (display, mock) = Mock::open(State {
+			coded: vec![Segment::new(0, &[7])],
+			..State::default()
+		});
+		let config = super::Config {
+			framerate,
+			..encode_config(64, 64, 2_000_000, 100)
+		};
+		let mut encoder = Encoder::from_display(config, (24, 51), display).expect("open");
+		encoder.encode_nv12(&[0; 64 * 64 * 3 / 2], false).expect("encode");
+		assert_eq!(mock.state().framerates, [1 << 16 | sent], "{framerate} fps");
+	}
+}
+
 #[test]
 fn untagged_p010_is_refused_but_sdr_tagged_p010_is_converted() {
 	let (mut encoder, mock) = fake_encoder(100);

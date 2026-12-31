@@ -230,7 +230,8 @@ impl<'p> MappedCodedBuffer<'p> {
 
 			// Lossless: the crate builds only for Linux, whose `usize` holds any `u32`.
 			let size = segment.size as usize;
-			if size != 0 && segment.buf.is_null() {
+			// No slice spans more than `isize::MAX` bytes, which a 32-bit target's `u32` can pass.
+			if isize::try_from(segment.size).is_err() || (size != 0 && segment.buf.is_null()) {
 				return Err(VaError::status(bindings::VA_STATUS_ERROR_INVALID_BUFFER));
 			}
 			mapped.segments.push((segment.status, segment.buf as *const u8, size));

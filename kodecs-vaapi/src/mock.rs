@@ -15,14 +15,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::api::VaApi;
 use crate::bindings::{
 	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigAttribType, VAConfigID, VAContextID,
-	VADRMPRIMESurfaceDescriptor, VADisplay, VAEncMiscParameterRateControl, VAEncMiscParameterType, VAEntrypoint,
-	VAImage, VAImageFormat, VAImageID, VAPictureParameterBufferH264, VAPictureParameterBufferHEVC,
-	VAProcPipelineParameterBuffer, VAProfile, VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus,
-	VASurfaceAttrib, VASurfaceAttribType, VASurfaceID, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE,
-	VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
-	VA_PICTURE_HEVC_INVALID, VA_RC_CBR, VA_RT_FORMAT_YUV420, VA_STATUS_ERROR_DECODING_ERROR,
-	VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_ERROR_UNSUPPORTED_PROFILE, VA_STATUS_SUCCESS,
-	VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	VADRMPRIMESurfaceDescriptor, VADisplay, VAEncMiscParameterFrameRate, VAEncMiscParameterRateControl,
+	VAEncMiscParameterType, VAEncPackedHeaderParameterBuffer, VAEntrypoint, VAImage, VAImageFormat, VAImageID,
+	VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProcPipelineParameterBuffer, VAProfile,
+	VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus, VASurfaceAttrib, VASurfaceAttribType,
+	VASurfaceID, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE,
+	VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID,
+	VA_RC_CBR, VA_RT_FORMAT_YUV420, VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED,
+	VA_STATUS_ERROR_UNSUPPORTED_PROFILE, VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
 };
 use crate::buffer::MiscEncParamBuffer;
 use crate::codec::Codec;
@@ -93,6 +93,8 @@ pub(crate) struct State {
 	/// Optional VA decoder picture limits to report.
 	pub(crate) max_picture_width: Option<u32>,
 	pub(crate) max_picture_height: Option<u32>,
+	/// The packed header kinds the driver takes: sequence, picture, and slice when `None`.
+	pub(crate) packed_headers: Option<u32>,
 	/// Whether `vaGetConfigAttributes` fails.
 	pub(crate) fail_attributes: bool,
 	/// Whether `vaCreateContext` fails.
@@ -134,6 +136,10 @@ pub(crate) struct State {
 	pub(crate) pipelines: Vec<VAProcPipelineParameterBuffer>,
 	/// Every rate control parameter buffer created, as copied when it was.
 	pub(crate) rate_controls: Vec<VAEncMiscParameterRateControl>,
+	/// The rate of every frame rate parameter buffer created, the denominator in its high 16 bits.
+	pub(crate) framerates: Vec<u32>,
+	/// The `VAEncPackedHeaderType` of every packed header parameter buffer created.
+	pub(crate) packed: Vec<u32>,
 	/// Every DRM PRIME descriptor a surface imported, as read when it was.
 	pub(crate) imports: Vec<VADRMPRIMESurfaceDescriptor>,
 	/// What the fake keeps for itself.
@@ -867,6 +873,17 @@ impl VaApi for Mock {
 					};
 					state.rate_controls.extend(params.map(|params| params.value));
 				}
+				if type_ == VAEncMiscParameterType::VAEncMiscParameterTypeFrameRate {
+					let params = unsafe {
+						read_one::<MiscEncParamBuffer<VAEncMiscParameterFrameRate>>(data, size, num_elements)
+					};
+					state.framerates.extend(params.map(|params| params.value.framerate));
+				}
+				Contents::Other
+			}
+			(VABufferType::VAEncPackedHeaderParameterBufferType, _) => {
+				let params = unsafe { read_one::<VAEncPackedHeaderParameterBuffer>(data, size, num_elements) };
+				state.packed.extend(params.map(|params| params.type_));
 				Contents::Other
 			}
 			(VABufferType::VAProcPipelineParameterBufferType, _) => {
@@ -1354,9 +1371,9 @@ impl VaApi for Mock {
 			attrib.value = match attrib.type_ {
 				VAConfigAttribType::VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
 				VAConfigAttribType::VAConfigAttribRateControl => VA_RC_CBR,
-				VAConfigAttribType::VAConfigAttribEncPackedHeaders => {
-					VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE
-				}
+				VAConfigAttribType::VAConfigAttribEncPackedHeaders => self.check(dpy).packed_headers.unwrap_or(
+					VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE,
+				),
 				VAConfigAttribType::VAConfigAttribMaxPictureWidth => {
 					self.check(dpy).max_picture_width.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
 				}

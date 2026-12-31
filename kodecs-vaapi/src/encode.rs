@@ -947,7 +947,8 @@ impl Encoder {
 		picture.add_param(&hrd)?;
 		let framerate = crate::MiscEncParamBuffer::new(bindings::VAEncMiscParameterFrameRate {
 			// The high 16 bits hold the denominator, one for integer frame rates.
-			framerate: (1 << 16) | (self.config.framerate & 0xffff),
+			// An unknown rate of 0 goes out as 1, as the HRD and the VUI have it.
+			framerate: (1 << 16) | (self.config.framerate.max(1) & 0xffff),
 			framerate_flags: bindings::_VAEncMiscParameterFrameRate__bindgen_ty_1 { value: 0 },
 			va_reserved: Default::default(),
 		});
@@ -1646,7 +1647,24 @@ fn h264_buffers<T>(
 	picture_out.add_param(&pic)?;
 	picture_out.add_param(&slice)?;
 	if picture.idr && packed & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
-		packed_parameter_sets(picture_out, sps, pps)?;
+		let mut nal = Vec::new();
+		sps.write(3, &mut nal)?;
+		packed_header(
+			picture_out,
+			VAEncPackedHeaderType::VAEncPackedHeaderSequence,
+			&nal,
+			nal.len() * 8,
+		)?;
+	}
+	if picture.idr && packed & VA_ENC_PACKED_HEADER_PICTURE != 0 {
+		let mut nal = Vec::new();
+		pps.write(3, &mut nal)?;
+		packed_header(
+			picture_out,
+			VAEncPackedHeaderType::VAEncPackedHeaderPicture,
+			&nal,
+			nal.len() * 8,
+		)?;
 	}
 	if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
 		let mut out = Vec::new();
@@ -1655,28 +1673,6 @@ fn h264_buffers<T>(
 		let bits = out.len() * 8 - usize::from(trailing);
 		packed_header(picture_out, VAEncPackedHeaderType::VAEncPackedHeaderSlice, &out, bits)?;
 	}
-	Ok(())
-}
-
-/// Adds the SPS and PPS as packed headers, which go out with every IDR.
-fn packed_parameter_sets<T>(picture: &mut Picture<crate::PictureNew, T>, sps: &Sps, pps: &Pps) -> Result<(), Error> {
-	let mut sps_nal = Vec::new();
-	sps.write(3, &mut sps_nal)?;
-	let mut pps_nal = Vec::new();
-	pps.write(3, &mut pps_nal)?;
-
-	packed_header(
-		picture,
-		VAEncPackedHeaderType::VAEncPackedHeaderSequence,
-		&sps_nal,
-		sps_nal.len() * 8,
-	)?;
-	packed_header(
-		picture,
-		VAEncPackedHeaderType::VAEncPackedHeaderPicture,
-		&pps_nal,
-		pps_nal.len() * 8,
-	)?;
 	Ok(())
 }
 

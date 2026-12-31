@@ -64,6 +64,37 @@ fn a_segment_without_its_bytes_fails_and_unmaps() {
 	assert_eq!(mock.take_calls(), [Call::MapBuffer(id), Call::UnmapBuffer(id)]);
 }
 
+/// Only a 32-bit target has a `u32` size that no slice can span.
+#[test]
+fn a_segment_past_isize_max_fails_and_unmaps() {
+	for (size, fits) in [
+		(i32::MAX as u32, true),
+		(i32::MAX as u32 + 1, cfg!(target_pointer_width = "64")),
+		(u32::MAX, cfg!(target_pointer_width = "64")),
+	] {
+		let (_config, context, mock) = context(State {
+			coded: vec![Segment {
+				status: 0,
+				size,
+				data: Some(vec![0]),
+			}],
+			..Default::default()
+		});
+		let mut coded = context.create_enc_coded(1024).expect("create a coded buffer");
+		let id = coded.id();
+		mock.take_calls();
+
+		// The fake holds one byte, so the segment is never read.
+		let status = MappedCodedBuffer::new(&mut coded).map(drop).map_err(|e| e.va_status());
+		let expected = match fits {
+			true => Ok(()),
+			false => Err(VA_STATUS_ERROR_INVALID_BUFFER as i32),
+		};
+		assert_eq!(status, expected, "{size} bytes");
+		assert_eq!(mock.take_calls(), [Call::MapBuffer(id), Call::UnmapBuffer(id)]);
+	}
+}
+
 #[test]
 fn a_failed_map_does_not_unmap() {
 	let (_config, context, mock) = context(State {

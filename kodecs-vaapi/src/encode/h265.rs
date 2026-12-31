@@ -201,10 +201,16 @@ impl Stream {
 	/// `alignment` is the driver's surface alignment, in samples across and down.
 	fn with_tools(tools: Tools, alignment: (u32, u32), config: &Config) -> Result<Self, Error> {
 		let round = tools.round(alignment);
-		let coded = (
-			config.width.next_multiple_of(round.0),
-			config.height.next_multiple_of(round.1),
-		);
+		let coded = config
+			.width
+			.checked_next_multiple_of(round.0)
+			.zip(config.height.checked_next_multiple_of(round.1))
+			.ok_or_else(|| {
+				Error::Limit(format!(
+					"a {}x{} frame overflows once rounded up to a multiple of {}x{}",
+					config.width, config.height, round.0, round.1
+				))
+			})?;
 		let level_idc = level(coded, config.framerate).ok_or_else(|| {
 			Error::Limit(format!(
 				"{}x{} at {} fps exceeds every H.265 level",
@@ -984,6 +990,23 @@ mod tests {
 		let headers = build(&config);
 		assert!(!headers.is_empty());
 		assert_eq!(headers, build(&Config { framerate: 1, ..config }));
+	}
+
+	#[test]
+	fn a_size_past_u32_once_rounded_up_is_refused() {
+		for (width, height) in [(u32::MAX - 1, 480), (640, u32::MAX - 1)] {
+			let config = Config {
+				codec: crate::Codec::H265,
+				width,
+				height,
+				..crate::testing::encode_config(640, 480, 1_000_000, 30)
+			};
+			let refused = Stream::with_tools(Tools::FALLBACK, (64, 16), &config).err();
+			assert!(
+				matches!(refused, Some(Error::Limit(_))),
+				"{width}x{height}: {refused:?}"
+			);
+		}
 	}
 
 	/// The coded size rounds up to whole minimum coding blocks, and the SPS crops it back.
