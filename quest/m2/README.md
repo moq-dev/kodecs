@@ -3,10 +3,11 @@
 ## Goal
 
 Complete advanced Rattle and AnTT adoption
-(`rattle-advanced-features/` — zero-alloc/OOM-free `Allows.antt`, verified
-SIMD/SWAR/CRC scanning, proof hygiene, and the `snek-v0.3.0` pin bump), prune
-legacy compat crutches (`delete-compat-crutches.md`), push the post-Rattle codec
-frontier (`opus-perf-parity/`), and run recurring upstream syncs on their own schedule
+(`rattle-advanced-features/` — zero-alloc/OOM-free `Allows.antt`, proof
+hygiene, credential zeroizing, and the `snek-v0.3.0` pin bump), shrink
+remaining fat Rust protocol and decoder shells into native Rattle
+(`shrink-rust-shells/`), push the post-Rattle codec frontier
+(`opus-perf-parity/`), and run recurring upstream syncs on their own schedule
 without waiting for `m1`.
 
 ## Plan
