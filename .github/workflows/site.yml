@@ -12,6 +12,11 @@ on:
       - just/demo.just
       - just/site.just
       - llms.txt
+      - README.md
+      - scripts/size-budgets.json
+      - kodecs-h264-harness/conformance.txt
+      - kodecs-h264-reference/tests/conformance.rs
+      - kodecs-opus/src/silk.rt
       - kodecs-*/Cargo.toml
       - .github/workflows/site.yml
 

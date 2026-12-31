@@ -193,7 +193,6 @@ lint:
 			exit 1
 		fi
 	done <<< "$links"
-	python site/check.py
 
 # The packages `just check` and `just test` cover when none are named.
 [private]

@@ -1,4 +1,4 @@
-"""Check what site/public says against the rest of this repository, for `just lint`."""
+"""Check what site/public says against the rest of this repository, for `just site-test`."""
 
 import json
 import math

@@ -11,9 +11,10 @@ site-build: demo-build
 	# Its links are relative to this repository.
 	sed -E 's#\]\(([^):]+)\)#](https://raw.githubusercontent.com/moq-dev/kodecs/main/\1)#g' llms.txt > site/dist/llms.txt
 
-# Needs no network. `just lint` checks what the page says against this repository.
+# Needs no network. `just site-test` checks what the page says against this repository.
 [doc("Test the built kodecs.kixel.me in headless Chromium.")]
 site-test: site-build
+	python site/check.py
 	bun demo/tests/site.js
 
 # Push site/dist, as .github/workflows/site.yml does from main. Test it first: `just site-test`.

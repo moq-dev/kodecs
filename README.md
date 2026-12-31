@@ -139,7 +139,7 @@ answers as native Rust.
 The [lab's](demo/wasm/src/lib.rs) and [logo's](site/wasm/src/lib.rs) Rust bindings each live in a separate Cargo workspace.
 
 [`site/`](site/public) holds [kodecs.kixel.me](https://kodecs.kixel.me), which [`site.yml`](.github/workflows/site.yml) publishes from `main`
-with the lab in it. `just lint` fails when the page's crates, conformance
+with the lab in it. `just site-test` fails when the page's crates, conformance
 results, sizes or quoted source differ from this repository's.
 
 ```sh
