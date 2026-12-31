@@ -47,6 +47,8 @@ interpreted = [
   "kodecs_aac::bit_cases::adts_cases",
   "kodecs_aac::bit_cases::spectral_cases",
   "kodecs_aac::encode_cases::encode_cases",
+  "kodecs_aac::he_cases::sbr_cases",
+  "kodecs_aac::he_cases::ps_cases",
   "kodecs_aac::cases::filterbank_cases",
   "kodecs_aac::cases::qmf_cases",
 ]

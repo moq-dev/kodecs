@@ -92,7 +92,6 @@ fn smooth(track: &mut Track, grid: &Grid) {
 /// Picks the scalefactor of each cell, and quantizes it.
 pub fn quantize(track: &mut Track, grid: &Grid, coarse: &Coarseness, bands: usize) {
     let cells = grid.cells();
-    let mut highest = -1i32;
     for cell in 0..cells {
         track.scale[cell] = -1;
         let square = real(track.quarter[cell]) * real(coarse.factor);
@@ -104,9 +103,18 @@ pub fn quantize(track: &mut Track, grid: &Grid, coarse: &Coarseness, bands: usiz
         let scale = wanted.clamp(0, 255);
         if peak * divisor(scale) + real(ROUND) < real(1.0) { continue; }
         track.scale[cell] = scale as i16;
-        highest = highest.max(scale);
     }
     smooth(track, grid);
+    let mut highest = -1i32;
+    for cell in 0..cells {
+        let scale = track.scale[cell] as i32;
+        if scale < 0 { continue; }
+        // No magnitude may be larger than an escape.
+        let least: i32 = (log2(real(track.peak[cell]) * 0.000122085) * 5.3333333 + 160.0).ceil().cast();
+        let scale = scale.max(least).clamp(0, 255);
+        track.scale[cell] = scale as i16;
+        highest = highest.max(scale);
+    }
     for cell in 0..cells {
         let (from, to) = grid.span(cell);
         let scale = track.scale[cell] as i32;
@@ -114,9 +122,8 @@ pub fn quantize(track: &mut Track, grid: &Grid, coarse: &Coarseness, bands: usiz
             for i in from..to { track.levels[i] = 0; }
             continue;
         }
-        // No magnitude may be larger than an escape.
-        let least: i32 = (log2(real(track.peak[cell]) * 0.000122085) * 5.3333333 + 160.0).ceil().cast();
-        let scale = scale.max(highest.saturating_sub(REACH)).max(least).clamp(0, 255);
+        // Nothing after this raises a scalefactor, so any two are within reach, whichever cells between them turn out as zeros.
+        let scale = scale.max(highest.saturating_sub(REACH)).clamp(0, 255);
         let mut some = false;
         let factor = divisor(scale);
         for i in from..to {
@@ -335,9 +342,10 @@ pub fn emit<S: Sink>(track: &Track, grid: &Grid, to: &mut S) {
             let cell = g.min(8) * bands + b;
             if cell >= CELLS { break; }
             if track.book[cell] == 0 { continue; }
-            let scale = track.scale[cell] as i32;
-            word(to, SCALES[(scale.saturating_sub(last).clamp(-REACH, REACH) + REACH) as usize]);
-            last = scale;
+            // `quantize` keeps them within reach. Follow what the decoder adds up all the same.
+            let step = (track.scale[cell] as i32).saturating_sub(last).clamp(-REACH, REACH);
+            word(to, SCALES[(step + REACH) as usize]);
+            last = last.saturating_add(step);
         }
     }
     // Neither pulses, nor temporal noise shaping, nor gain control.

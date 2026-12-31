@@ -40,7 +40,3 @@ breaking `kodecs-aac` public semver.
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just semver`, and `just rattle-package`.
-
-## Related
-
-- [aac-encoder-scalefactor-7-1-and-sbr-rates](/quest/m1/aac-encoder-scalefactor-7-1-and-sbr-rates.md) - `m1` AAC correctness fixes and expanded fuzzing

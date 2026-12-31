@@ -323,21 +323,20 @@ fn analyze_element(plan: &Plan, state: &mut State, at: usize)
     requires { at < 5 }
 {
     let element = plan.elements[at];
-    let first = (element.first as usize).min(6);
+    let first = (element.first as usize).min(7);
+    let second = (first + 1).min(7);
     let pair = element.kind == PAIR;
-    let mut attack = attacked(&state.voices[first].fresh, &mut state.voices[first].watch);
+    let low = element.kind == LOW;
+    // The element for low frequencies has to have long windows of the first shape, whatever is in it.
+    let mut attack = !low && attacked(&state.voices[first].fresh, &mut state.voices[first].watch);
     if pair {
-        let other = attacked(&state.voices[first + 1].fresh, &mut state.voices[first + 1].watch);
+        let other = attacked(&state.voices[second].fresh, &mut state.voices[second].watch);
         attack = attack || other;
     }
-    let low = element.kind == LOW;
-    let first = (element.first as usize).min(7);
-    // The element for low frequencies has to have long windows of the first shape.
     let window = if low { 0 } else { attack::next(state.voices[first].window, state.voices[first].late, attack) };
     state.voices[first].late = attack;
     let short = window >> 1 == 2;
     transform(&state.voices[first], window, &mut state.spectrum, &mut state.scratch);
-    let second = (first + 1).min(7);
     if pair { transform(&state.voices[second], window, &mut state.other, &mut state.scratch); }
     if low { for i in 12..1024usize { state.spectrum[i] = 0.0; } }
     let (groups, sizes) = if !short { (1, [1; 8]) } else {

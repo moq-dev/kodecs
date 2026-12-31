@@ -196,6 +196,10 @@ the first packet.
 - When PS is signalled or implicitly permitted for a mono core, configuration
   1 in the table above yields left and right channels. The two are identical
   until a PS header arrives. Both 20- and 34-band PS support phase data.
+  A hierarchical configuration of object type 5 (`mp4a.40.5`) counts as such,
+  as ISO/IEC 14496-3 leaves PS open there and streams carry it in their frames.
+- Rates without tables of their own, such as 7350 Hz or an explicit 24-bit
+  rate, take those of the range they fall into, for SBR as for the core.
 - A payload that contradicts the configured rate or layout returns
   `Error::Changed`. A rejected multi-block ADTS frame commits no partial
   overlap, SBR or PS history.

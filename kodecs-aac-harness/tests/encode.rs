@@ -13,6 +13,9 @@ use std::{
 	process::{Command, Stdio},
 };
 
+#[path = "../../kodecs-aac/tests/data/loud.rs"]
+mod loud;
+
 const RATES: [u32; 12] = [
 	8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
 ];
@@ -440,8 +443,10 @@ fn compare_decoders(stream: &Stream, name: &str) {
 	let ours = stream.decode();
 	assert_eq!(ours.len(), theirs.len(), "{name}");
 	let (mut sum, mut peak) = (0.0, 0.0f64);
+	// Beyond full scale, the accuracy is relative to the loudest sample.
+	let scale = ours.iter().fold(1.0f32, |most, it| most.max(it.abs()));
 	for (a, b) in ours.iter().zip(&theirs) {
-		let error = f64::from(a - b).abs();
+		let error = f64::from((a - b) / scale).abs();
 		sum += error * error;
 		peak = peak.max(error);
 	}
@@ -473,6 +478,19 @@ fn ffmpeg_reads_every_layout_and_rate() {
 			}
 			compare_decoders(&stream, &format!("{layout:?} at {rate} Hz"));
 		}
+	}
+}
+
+/// FFmpeg adds up the same scalefactors where they differ by as much as one step can say.
+#[test]
+#[ignore = "requires FFmpeg 9.0, run vectors.sh"]
+fn ffmpeg_reads_bands_that_are_far_apart() {
+	let layout = ChannelLayout::Mono;
+	for rate in RATES {
+		let (_, most) = Encoder::bitrates(SampleRate::try_from(rate).unwrap(), layout).into_inner();
+		let mut stream = Stream::new(rate, layout, most);
+		stream.all(&loud::after_quiet());
+		compare_decoders(&stream, &format!("{rate} Hz"));
 	}
 }
 

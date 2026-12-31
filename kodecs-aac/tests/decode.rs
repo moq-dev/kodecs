@@ -905,3 +905,84 @@ fn sbr_with_a_fault_of_its_own_is_rejected_after_a_gap() {
 		assert_eq!(out, expected);
 	}
 }
+
+/// ISO/IEC 14496-3 leaves parametric stereo open for a hierarchical AOT 5, and `mp4a.40.5` streams have it in their frames.
+#[test]
+fn hierarchical_sbr_leaves_parametric_stereo_possible() {
+	let asc = [0x2b, 0x09, 0x88];
+	let config = parse_config(&asc).unwrap();
+	assert_eq!((config.sbr, config.ps), (Signal::Present, Signal::Possible));
+	assert_eq!((config.core_rate, config.rate, config.channels), (24000, 48000, 2));
+	assert_eq!(config.layout, Layout::Standard(SpeakerLayout::Mono));
+	let mut decoder = Decoder::new(&asc).unwrap();
+	let mut pcm = [0.0; 4096];
+	// The same in both channels until a frame has parametric stereo.
+	decoder.decode_interleaved(&flat(true, Ok(36)), &mut pcm).unwrap();
+	assert!(pcm.iter().any(|&x| x != 0.0));
+	assert!(pcm.as_chunks::<2>().0.iter().all(|s| s[0] == s[1]));
+	decoder.decode_interleaved(&he::access_unit(20), &mut pcm).unwrap();
+	assert!(pcm.as_chunks::<2>().0.iter().any(|s| s[0] != s[1]));
+}
+
+/// An SBR block with its lowest band at entry 4 of the rate's table, and one octave of linear bands.
+fn octave(bands: usize) -> Vec<u8> {
+	let mut fields = vec![(13, 4), (1, 1), (0, 1), (4, 4), (14, 4), (0, 5), (2, 2), (0, 5)];
+	fields.extend([(0, 1), (1, 5), (0, 2), (2, 2), (36, 7)]);
+	fields.extend(vec![(0, 2); bands - 1]);
+	fields.extend([(9, 5), (0, 1), (0, 1)]);
+	let sbr = packed(&fields);
+	// A core of zeros, as the width of its first band depends on the rate.
+	let mut unit = vec![(0, 29), (6, 3)];
+	match sbr.len() {
+		count @ ..15 => unit.push((count, 4)),
+		count => unit.extend([(15, 4), (count - 14, 8)]),
+	}
+	unit.extend(sbr.iter().map(|&it| (usize::from(it), 8)));
+	unit.push((7, 3));
+	packed(&unit)
+}
+
+/// Every rate that a config can have finds its SBR tables by the same ranges as its core tables.
+#[test]
+fn sbr_takes_the_tables_of_the_nearest_rate() {
+	// The lowest core rate of each range, the rate that it stands for, and how many bands the block has there.
+	for (lowest, highest, nominal, bands) in [
+		(4000, 9390, 8000, 20),
+		(9391, 11501, 11025, 16),
+		(11502, 13855, 12000, 14),
+		(13856, 18782, 16000, 14),
+		(18783, 23003, 22050, 12),
+		(23004, 27712, 24000, 12),
+		(27713, 37565, 32000, 10),
+		(37566, 46008, 44100, 8),
+		(46009, 55425, 48000, 8),
+		(55426, 75131, 64000, 6),
+		(75132, 92016, 88200, 6),
+		(92017, 96000, 96000, 4),
+	] {
+		// Explicit rates, with SBR that keeps the rate, as twice the core's may be more than a config can say.
+		let decode = |rate: usize| {
+			let asc = packed(&[(5, 5), (15, 4), (rate, 24), (1, 4), (15, 4), (rate, 24), (2, 5), (0, 3)]);
+			let mut decoder = Decoder::new(&asc).unwrap();
+			assert_eq!(decoder.config().core_rate as usize, rate);
+			let mut pcm = [0.0; 2048];
+			for _ in 0..2 {
+				assert_eq!(
+					decoder.decode_interleaved(&octave(bands), &mut pcm),
+					Ok(1024),
+					"{rate} Hz"
+				);
+			}
+			pcm
+		};
+		let expected = decode(nominal);
+		assert!(expected.iter().any(|&x| x != 0.0), "{nominal} Hz");
+		for rate in [lowest, highest] {
+			assert_eq!(decode(rate), expected, "{rate} Hz");
+		}
+	}
+	// 7350 Hz by its index, with implicit SBR.
+	let mut decoder = Decoder::new(&[0x16, 0x08]).unwrap();
+	assert_eq!((decoder.config().core_rate, decoder.config().rate), (7350, 14700));
+	assert_eq!(decoder.decode_interleaved(&octave(20), &mut [0.0; 4096]), Ok(2048));
+}

@@ -1,0 +1,85 @@
+//! What Rattle's interpreter runs on each line of `mir/cases.txt`. The tests in `kodecs-aac-harness` compile this same file
+//! as Rust, against the translation, so it has to mean the same in both languages.
+
+use crate::config::{Config, parse_config};
+use crate::error::Error;
+use crate::hf::{High, Matrix, reconstruct, synthesize_bands};
+use crate::hybrid::{Stereo, stereo_bands};
+use crate::qmf::QmfScratch;
+use crate::sbr::{SbrFrame, side_info};
+
+fn mixed(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100000001b3).rotate_left(5)
+}
+
+fn failed(hash: u64, error: Error) -> u64 {
+    mixed(hash, match error {
+        Error::Truncated => 101,
+        Error::Invalid => 102,
+        Error::Unsupported => 103,
+        Error::TooLong => 104,
+        Error::Changed => 105,
+    })
+}
+
+fn hashed(hash: u64, numbers: &[f32]) -> u64 {
+    let mut hash = hash;
+    for it in numbers { hash = mixed(hash, it.to_bits() as u64); }
+    hash
+}
+
+/// The first two bytes are a simple ASC of one or two channels. The rest is what a fill element has for spectral band
+/// replication and parametric stereo. It comes twice, and the core is noise.
+fn extended(bytes: &[u8], pair: bool) -> Result<u64, Error> {
+    if bytes.len() < 3 || bytes.len() > 271 { return Err(Error::Invalid); }
+    let config: Config = parse_config(&bytes[..2])?;
+    if config.layout.front != if pair { 2 } else { 1 } { return Err(Error::Changed); }
+    let data = &bytes[2..];
+    let span = (data.len() as u32) << 16 | (pair as u32) << 25;
+    let mut frame = SbrFrame::new();
+    let mut high = [High::new(); 2];
+    let mut stereo = Stereo::new();
+    let mut past = [[0.0f32; 1152]; 2];
+    let mut scratch = QmfScratch::new();
+    let (mut left, mut right) = (Matrix::new(), Matrix::new());
+    let mut noise = 0x9e3779b97f4a7c15u64;
+    let mut hash = 19;
+    for _round in 0..2 {
+        side_info(data, span, config, &mut frame)?;
+        for channel in 0..if pair { 2usize } else { 1 } {
+            let mut core = [0.0f32; 1024];
+            for it in core.iter_mut() {
+                noise = mixed(noise, 0x9e3779b97f4a7c15);
+                // From 1/8 to 1/4, of either sign.
+                *it = f32::from_bits((noise >> 32) as u32 & 0x807f_ffff | 0x3e00_0000);
+            }
+            reconstruct(&frame, channel == 1, &core, &mut high[channel & 1], &mut left, &mut scratch)?;
+            let split = !pair && stereo_bands(&frame, &mut stereo, &mut left, &mut right)?;
+            hash = mixed(hash, split as u64);
+            let mut pcm = [0.0f32; 2048];
+            synthesize_bands(&left, &mut past[channel & 1], &mut pcm, &mut scratch)?;
+            hash = hashed(hash, &pcm);
+            if split {
+                synthesize_bands(&right, &mut past[1], &mut pcm, &mut scratch)?;
+                hash = hashed(hash, &pcm);
+            }
+        }
+    }
+    Ok(hash)
+}
+
+/// A channel pair with spectral band replication.
+pub fn sbr_cases(bytes: &[u8]) -> u64 {
+    match extended(bytes, true) {
+        Ok(hash) => hash,
+        Err(error) => failed(19, error),
+    }
+}
+
+/// One channel, with spectral band replication and maybe parametric stereo.
+pub fn ps_cases(bytes: &[u8]) -> u64 {
+    match extended(bytes, false) {
+        Ok(hash) => hash,
+        Err(error) => failed(23, error),
+    }
+}

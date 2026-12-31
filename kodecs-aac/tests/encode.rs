@@ -3,6 +3,9 @@ use kodecs_aac::{
 	ChannelLayout, ChannelLayoutError, Decoder, EncodeError, Encoder, SampleRate, SampleRateError, Signal, parse_config,
 };
 
+#[path = "data/loud.rs"]
+mod loud;
+
 const FRAME: usize = Encoder::FRAME_LEN;
 
 /// Something to code in each frame, and never the same.
@@ -152,4 +155,59 @@ fn one_frame_round_trips() {
 	let mut out = [0.0; FRAME];
 	assert_eq!(decoder.decode_interleaved(&unit, &mut out), Ok(FRAME));
 	assert!(out.iter().any(|&x| x != 0.0));
+}
+
+#[test]
+fn scalefactors_stay_within_reach_of_each_other() {
+	let (_, most) = Encoder::bitrates(SampleRate::Hz44100, ChannelLayout::Mono).into_inner();
+	let mut encoder = Encoder::new(SampleRate::Hz44100, ChannelLayout::Mono, most).unwrap();
+	let mut decoder = Decoder::new(&encoder.config()).unwrap();
+	let pcm = loud::after_quiet();
+	let mut decoded = Vec::new();
+	for samples in pcm.as_chunks::<FRAME>().0 {
+		let mut out = [0.0; FRAME];
+		decoder
+			.decode_interleaved(&encode(&mut encoder, samples), &mut out)
+			.unwrap();
+		decoded.extend(out);
+	}
+	let (mut signal, mut error) = (0.0, 0.0);
+	for (&x, &y) in pcm.iter().zip(&decoded[Encoder::PRIMING..]) {
+		signal += f64::from(x).powi(2);
+		error += f64::from(x - y).powi(2);
+	}
+	// A decoder that loses count of the scalefactors plays the tone far too loud or quiet.
+	let snr = 10.0 * (signal / error).log10();
+	assert!(snr > 60.0, "{snr:.1} dB");
+}
+
+/// The two pairs at the sides and in the back are coded alike, and only the one in the back is next to the LFE.
+#[test]
+fn the_lfe_leaves_the_attacks_of_other_channels_alone() {
+	let layout = ChannelLayout::Surround71;
+	let mut encoder = Encoder::new(SampleRate::Hz48000, layout, 512_000).unwrap();
+	let mut decoder = Decoder::new(&encoder.config()).unwrap();
+	let mut noise = 1u32;
+	let mut out = [0.0; 8 * FRAME];
+	for index in 0..60 {
+		let mut samples = [0.0; 8 * FRAME];
+		for (t, frame) in samples.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+			noise = noise.wrapping_mul(0x915f_77f5).wrapping_add(1);
+			// Something loud, a pause, and an onset of another level each time. Whether it stands out as an attack
+			// depends on how much of the loud part the detector still remembers.
+			let gain = match index % 3 {
+				0 => 0.5,
+				2 if t >= 640 => 2f32.powf(-1.0 - index as f32 / 6.0),
+				_ => 0.0,
+			};
+			let it = gain * (noise as i32) as f32 / 2f32.powi(31);
+			// The right channels of the back and the sides.
+			(frame[5], frame[7]) = (it, it);
+		}
+		let unit = encode(&mut encoder, &samples);
+		decoder.decode_interleaved(&unit, &mut out).unwrap();
+		for (t, frame) in out.as_chunks::<8>().0.iter().enumerate() {
+			assert_eq!(frame[5], frame[7], "frame {index}, sample {t}");
+		}
+	}
 }

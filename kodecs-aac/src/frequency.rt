@@ -26,7 +26,25 @@ pub const EMPTY: Bands = Bands {
     source: [32; 64], limit: [false; 65],
 };
 
+/// The rate whose tables another one takes, by the ranges of ISO/IEC 14496-3, table 4.82. Those are for the core, which has
+/// half of this rate, so that both use the tables of the same one.
+fn nominal(rate: u32) -> u32 {
+    if rate >= 184034 { 192000 }
+    else if rate >= 150264 { 176400 }
+    else if rate >= 110852 { 128000 }
+    else if rate >= 92018 { 96000 }
+    else if rate >= 75132 { 88200 }
+    else if rate >= 55426 { 64000 }
+    else if rate >= 46008 { 48000 }
+    else if rate >= 37566 { 44100 }
+    else if rate >= 27712 { 32000 }
+    else if rate >= 23004 { 24000 }
+    else if rate >= 18782 { 22050 }
+    else { 16000 }
+}
+
 fn edges(rate: u32, start: usize, stop: usize) -> Result<(u8, u8), Error> {
+    let rate = nominal(rate);
     let (a, b) = match rate {
         16000 => (&t::START_16000, &t::STOP_16000),
         22050 => (&t::START_22050, &t::STOP_22050),
@@ -39,8 +57,7 @@ fn edges(rate: u32, start: usize, stop: usize) -> Result<(u8, u8), Error> {
         96000 => (&t::START_96000, &t::STOP_96000),
         128000 => (&t::START_128000, &t::STOP_128000),
         176400 => (&t::START_176400, &t::STOP_176400),
-        192000 => (&t::START_192000, &t::STOP_192000),
-        _ => return Err(Error::Unsupported),
+        _ => (&t::START_192000, &t::STOP_192000),
     };
     if start >= 16 || stop > 15 { return Err(Error::Invalid); }
     let lo = a[start];

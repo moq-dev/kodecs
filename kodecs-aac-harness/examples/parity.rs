@@ -16,6 +16,12 @@ mod encode {
 mod error {
 	pub use kodecs_aac::Error;
 }
+mod hf {
+	pub use kodecs_aac::internals::{High, Matrix, reconstruct, synthesize_bands};
+}
+mod hybrid {
+	pub use kodecs_aac::internals::{Stereo, stereo_bands};
+}
 mod huffman {
 	pub use kodecs_aac::internals::spectral;
 }
@@ -31,6 +37,9 @@ mod planes {
 mod qmf {
 	pub use kodecs_aac::internals::{QmfScratch, join, split};
 }
+mod sbr {
+	pub use kodecs_aac::internals::{SbrFrame, side_info};
+}
 
 #[path = "../../kodecs-aac/src/bit_cases.rt"]
 #[rustfmt::skip]
@@ -41,6 +50,9 @@ mod cases;
 #[path = "../../kodecs-aac/src/encode_cases.rt"]
 #[rustfmt::skip]
 mod encode_cases;
+#[path = "../../kodecs-aac/src/he_cases.rt"]
+#[rustfmt::skip]
+mod he_cases;
 
 // Pin the public encoder independently of regenerated interpreter records.
 // Use integer noise and exact powers of two so all targets see the same attacks and quiet frames.
@@ -79,6 +91,8 @@ fn replay() {
 		"qmf_cases",
 		"block_cases",
 		"encode_cases",
+		"sbr_cases",
+		"ps_cases",
 	] {
 		check(function);
 	}
@@ -94,6 +108,8 @@ fn check(function: &str) {
 		"qmf_cases" => cases::qmf_cases,
 		"block_cases" => bit_cases::block_cases,
 		"encode_cases" => encode_cases::encode_cases,
+		"sbr_cases" => he_cases::sbr_cases,
+		"ps_cases" => he_cases::ps_cases,
 		_ => panic!("unknown parity function {function}"),
 	};
 	let mut compared = 0;
