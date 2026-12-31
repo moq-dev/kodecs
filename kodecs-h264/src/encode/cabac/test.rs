@@ -6,13 +6,16 @@ use crate::rng::Rng;
 type Op = u16;
 
 /// The terminating bin's `ctxIdx`, which has no state.
-const TERMINATE: usize = 276;
+const TERMINATE: usize = CONTEXTS;
 /// `end_of_slice_flag` of a macroblock another follows.
 const MORE: Op = (TERMINATE as Op) << 1;
 /// `mb_type`'s terminating bin of 1, then the next `I_PCM` macroblock's samples.
 const PCM: Op = MORE | 1;
 /// Marks bypass bins, whose count is in bits 8 to 11 and which fill the low byte.
 const BYPASS: Op = 0x8000;
+/// Marks a macroblock's QP, in the low 6 bits, and whether the one before codes its own too.
+const QP: Op = 0x4000;
+const AFTER_QP: Op = 64;
 
 /// Independent bin lists for the arithmetic decoder oracle.
 #[derive(Default)]
@@ -53,7 +56,7 @@ struct Spec<'a> {
 
 impl<'a> Spec<'a> {
 	fn new(data: &'a [u8], at: usize, p: bool, qp: i32) -> Self {
-		let contexts = tables::CABAC_INIT.iter().map(|init| {
+		let contexts = tables::CABAC_INIT.iter().chain(&tables::CABAC_INIT_8X8).map(|init| {
 			let (m, n) = init[usize::from(p)];
 			let pre = (((i32::from(m) * qp.clamp(0, 51)) >> 4) + i32::from(n)).clamp(1, 126);
 			if pre <= 63 {
@@ -173,7 +176,8 @@ fn bins_round_trip() {
 						row.pcm.push(std::array::from_fn(|_| rng.next() as u8));
 					}
 					1..=20 => row.ops.push(MORE),
-					21..=120 => row.bypass(1 + rng.below(20) as u32, rng.next() as u32),
+					21..=30 => row.ops.push(QP | (AFTER_QP * rng.below(2) as Op) | rng.below(52) as Op),
+					31..=120 => row.bypass(1 + rng.below(20) as u32, rng.next() as u32),
 					_ => row.decision(rng.below(contexts) as usize, rng.below(bias) == 0),
 				}
 			}
@@ -192,6 +196,7 @@ fn bins_round_trip() {
 
 		let mut spec = Spec::new(&data, start, p, qp);
 		let mut read = 0;
+		let (mut last, mut changed) = (qp, false);
 		for (i, row) in rows.iter().enumerate() {
 			if i > 0 {
 				assert!(!spec.terminate());
@@ -210,6 +215,21 @@ fn bins_round_trip() {
 						assert_eq!(&data[spec.at / 8..][..384], samples);
 						spec.at += 8 * 384;
 						spec.start();
+					}
+					QP..BYPASS => {
+						// Table 9-3's unary code of mb_qp_delta, by 9.3.3.1.1.5's contexts.
+						let mut context = 60 + usize::from(changed && op & AFTER_QP != 0);
+						let mut ones = 0;
+						while spec.decision(context) {
+							ones += 1;
+							context = if ones == 1 { 62 } else { 63 };
+						}
+						let delta = if ones % 2 == 1 { (ones + 1) / 2 } else { -(ones / 2) };
+						assert!((-26..=25).contains(&delta), "seed {seed}");
+						last = (last + delta + 52) % 52;
+						changed = delta != 0;
+						assert_eq!(last, i32::from(op & 63), "seed {seed}");
+						read += ones as u64;
 					}
 					BYPASS.. => {
 						let count = op >> 8 & 15;

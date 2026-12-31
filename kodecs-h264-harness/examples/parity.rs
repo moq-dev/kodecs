@@ -30,9 +30,10 @@ const DECODED: [(&str, &[u8], u64); 8] = fixtures! {
 };
 
 /// The digest of the stream each profile codes [`frame`]s to.
-const ENCODED: [(Profile, u64); 2] = [
+const ENCODED: [(Profile, u64); 3] = [
 	(Profile::ConstrainedBaseline, 18_068_960_535_787_550_946),
 	(Profile::Main, 16_961_326_092_299_965_933),
+	(Profile::High, 8_192_637_711_183_618_151),
 ];
 
 /// The coded size: not whole macroblocks, so it crops.

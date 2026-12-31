@@ -1,13 +1,26 @@
 //! Macroblock binarization (7.3.5, 9.3.2) in each worker, then arithmetic coding
 //! (9.3.4) in slice order. Only the latter depends on all earlier rows.
 use rbsp::states::{normalize, transition};
+use crate::decode_tables::{LAST_8X8, SIGNIFICANT_8X8, ZIGZAG_8X8};
 use crate::error::{extend, push};
 
 // Each operation holds a context over its bin, a terminating bin (ctxIdx 276),
-// or up to eight bypass bins with their count above the low byte.
-const MORE: u16 = 552;
-const PCM: u16 = 553;
+// a macroblock's QP, or up to eight bypass bins with their count above the low byte.
+const MORE: u16 = 626;
+const PCM: u16 = 627;
 const BYPASS: u16 = 0x8000;
+// mb_qp_delta to the QP in the low six bits. A row can't know the last QP of the
+// row above, so its bins wait for the arithmetic coder, which does.
+const QP: u16 = 0x4000;
+// The macroblock before this one codes mb_qp_delta too, so its delta picks the context.
+const AFTER_QP: u16 = 64;
+// The most bins of one: 52 and the end of its unary code.
+const QP_BINS: usize = 53;
+
+// The contexts of the 8x8 transform (ctxIdx 399 to 435) follow the rest: its
+// flag's, then significant_coeff_flag's, last's, and the levels' of blocks.
+const CONTEXTS: usize = 313;
+const TRANSFORM_8X8: usize = 276;
 
 // Raw samples plus mb_type and alignment. Past 96 bins per macroblock,
 // 32 bins cost another three bytes of cabac_zero_word (7.4.2.10).
@@ -18,22 +31,26 @@ pub(crate) const MAX_MB_BITS: usize = 128 + 3072;
 #[derive(Clone, Copy, Drop)]
 pub struct States {
     range: u32,
-    contexts: [u8; 276],
+    contexts: [u8; 313],
+    /// The QP of the macroblock before, and whether its mb_qp_delta changed it.
+    qp: i32,
+    changed: bool,
     ghost normalized: { (256 ≤ range) × (range < 512) },
 }
 
 impl States {
     /// 9.3.1.1 with (m,n) from the slice's initialization column.
     pub fn new(init: &[[i8; 2]], qp: i32) -> Option<States> {
-        if init.len() != 276 { return None; }
-        let mut contexts = [0u8; 276];
-        for i in 0..276 {
+        if init.len() != CONTEXTS { return None; }
+        let qp = qp.max(0).min(51);
+        let mut contexts = [0u8; 313];
+        for i in 0..313 {
             let m = init[i][0] as i32;
             let n = init[i][1] as i32;
-            let pre = (((m * qp.max(0).min(51)) >> 4) + n).max(1).min(126) as u8;
+            let pre = (((m * qp) >> 4) + n).max(1).min(126) as u8;
             contexts[i] = if pre <= 63 { (63 - pre) << 1 } else { (pre - 64) << 1 | 1 };
         }
-        Some(States { range: 510, contexts })
+        Some(States { range: 510, contexts, qp, changed: false })
     }
 
     pub fn contexts(&self) -> &[u8] { &self.contexts }
@@ -42,7 +59,7 @@ impl States {
     /// Increment of codILow and number of bits to shift out (9.3.4.2).
     #[inline(always)]
     fn decision(&mut self, op: u16) -> (u32, u32)
-        requires { op < 552 }
+        requires { op < 626 }
         ensures { (result.0 < 512) × (result.1 ≤ 7) }
     {
         let i = (op >> 1) as usize;
@@ -66,6 +83,18 @@ impl States {
         shift
     }
 
+    /// Moves to the QP that `op` codes. Returns how many ones the unary code of its
+    /// mb_qp_delta has (Table 9-3), and the first's context increment (9.3.3.1.1.5).
+    fn to_qp(&mut self, op: u16) -> (usize, usize)
+        ensures { (result.0 ≤ 52) × (result.1 ≤ 1) }
+    {
+        let ones = qp_ones(self.qp, op);
+        let inc = (self.changed && op & AFTER_QP != 0) as usize;
+        self.qp = target(op);
+        self.changed = ones != 0;
+        (ones, inc)
+    }
+
     /// Advance the row's estimate without writing bytes. Saturation is already
     /// far beyond the I_PCM cutoff.
     pub fn count(&mut self, ops: &[u16]) -> usize {
@@ -78,6 +107,13 @@ impl States {
             } else if op == PCM {
                 self.range = 510;
                 PCM_BITS
+            } else if op < BYPASS {
+                let (ones, inc) = self.to_qp(op);
+                let mut n = 0usize;
+                'unary: for i in 0..ones + 1 {
+                    n = n.saturating_add(self.decision(qp_bin(i, ones, inc)).1 as usize);
+                }
+                n
             } else {
                 (op >> 8 & 15) as usize
             };
@@ -85,6 +121,34 @@ impl States {
         }
         bits
     }
+}
+
+/// The QP that an operation codes.
+fn target(op: u16) -> i32
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 51) }
+{
+    ((op & 63) as i32).min(51)
+}
+
+/// How many ones the unary code of mb_qp_delta from `from` to `op`'s QP has. The delta
+/// wraps around the 52 QPs into -26 to 25 (7-37).
+fn qp_ones(from: i32, op: u16) -> usize
+    ensures { result ≤ 52 }
+{
+    let delta = target(op) - from.max(0).min(51);
+    let delta = if delta > 25 { delta - 52 } else if delta < -26 { delta + 52 } else { delta };
+    let size = delta.unsigned_abs() as usize;
+    (if delta > 0 { 2 * size - 1 } else { 2 * size }).min(52)
+}
+
+/// Bin `i` of the unary code of `ones`.
+#[inline(always)]
+fn qp_bin(i: usize, ones: usize, inc: usize) -> u16
+    requires { inc ≤ 1 }
+    ensures { result < 626 }
+{
+    let context = if i == 0 { 60 + inc } else if i == 1 { 62 } else { 63 };
+    (context as u16) << 1 | (i < ones) as u16
 }
 
 /// Minimum number of three-byte escaped zero words (7.4.2.10, 9.3.4.6).
@@ -114,8 +178,16 @@ pub struct CabacMb<'a> {
     pub(crate) refs: u8,
     pub(crate) ref_idx: &'a [[u8; 4]; 2],
     pub(crate) cbp: u8,
+    /// The mb_qp_delta that CAVLC writes. CABAC codes the QP itself instead.
     pub(crate) qp_delta: i32,
+    /// The macroblock's QP, which it codes only with a residual.
+    pub(crate) qp: u8,
+    /// Whether the PPS has transform_8x8_mode_flag, and transform_size_8x8_flag.
+    pub(crate) high: bool,
+    pub(crate) transform_8x8: bool,
     pub(crate) dc: &'a [i32; 16],
+    /// The levels of each 4x4 block in scan order, or of each 8x8 block, in raster
+    /// order, over four of them.
     pub(crate) luma: &'a [[i32; 16]; 16],
     pub(crate) chroma_dc: &'a [[i32; 4]; 2],
     pub(crate) chroma_ac: &'a [[[i32; 16]; 4]; 2],
@@ -124,6 +196,7 @@ pub struct CabacMb<'a> {
 }
 
 /// Validate the borrowed shapes once at the generated Rust boundary.
+#[inline(always)]
 pub fn macroblock<'a>(
     kind: CabacKind,
     sub: &'a [u8],
@@ -134,6 +207,9 @@ pub fn macroblock<'a>(
     ref_idx: &'a [[u8; 4]],
     cbp: u8,
     qp_delta: i32,
+    qp: u8,
+    high: bool,
+    transform_8x8: bool,
     dc: &'a [i32],
     luma: &'a [[i32; 16]],
     chroma_dc: &'a [[i32; 4]],
@@ -151,6 +227,9 @@ pub fn macroblock<'a>(
         ref_idx: ref_idx.try_into().ok()?,
         cbp,
         qp_delta,
+        qp,
+        high,
+        transform_8x8,
         dc: dc.try_into().ok()?,
         luma: luma.try_into().ok()?,
         chroma_dc: chroma_dc.try_into().ok()?,
@@ -217,6 +296,7 @@ pub struct Neighbour {
     present: bool,
     coded: bool,
     nxn: bool,
+    transform_8x8: bool,
     chroma_mode: bool,
     cbp: u8,
     dc: u8,
@@ -229,7 +309,7 @@ pub struct Neighbour {
 impl Neighbour {
     pub fn empty(present: bool) -> Neighbour {
         Neighbour {
-            present, coded: false, nxn: false, chroma_mode: false,
+            present, coded: false, nxn: false, transform_8x8: false, chroma_mode: false,
             cbp: 0, dc: 0, flags: 0, mvd: [[0; 2]; 4], ref_ctx: [0; 2],
         }
     }
@@ -258,6 +338,7 @@ impl Neighbour {
         let pcm = mb.kind == CabacKind::Pcm;
         Neighbour {
             present: true, coded: true, nxn: mb.kind == CabacKind::NxN,
+            transform_8x8: mb.transform_8x8,
             chroma_mode: !pcm && intra(mb.kind) && mb.chroma_mode != 0,
             cbp: if pcm { 47 } else { mb.cbp }, dc: if pcm { 7 } else { dc }, flags,
             mvd: if intra(mb.kind) { [[0; 2]; 4] } else { motion(mb) },
@@ -319,6 +400,9 @@ pub struct RowBins {
     large: Vec<(usize, usize)>,
     states: States,
     counted: usize,
+    /// Whether the last macroblock coded mb_qp_delta. The first follows the last of
+    /// the row above, whose bins the arithmetic coder knows.
+    signalled: bool,
     /// Whether there was no memory for some of the bins, until `clear`.
     failed: bool,
 }
@@ -331,7 +415,8 @@ impl RowBins {
     pub fn new() -> RowBins {
         RowBins {
             ops: Vec::new(), pcm: Vec::new(), large: Vec::new(),
-            states: States { range: 510, contexts: [0; 276] }, counted: 0, failed: false,
+            states: States { range: 510, contexts: [0; 313], qp: 0, changed: false }, counted: 0,
+            signalled: true, failed: false,
         }
     }
 
@@ -341,6 +426,7 @@ impl RowBins {
         self.large.clear();
         self.states = states;
         self.counted = 0;
+        self.signalled = true;
         self.failed = false;
     }
 
@@ -357,7 +443,7 @@ impl RowBins {
 
     #[inline(always)]
     fn decision(&mut self, context: usize, bin: bool)
-        requires { context < 276 }
+        requires { context < 313 }
     {
         self.op((context as u16) << 1 | bin as u16);
     }
@@ -508,6 +594,54 @@ impl RowBins {
         Ok(())
     }
 
+    /// An 8x8 luma block of four rows of 16 levels in raster order. In 4:2:0 its
+    /// coded_block_flag is inferred to be 1 (7.3.5.3.3), so it can't be empty.
+    fn block8(&mut self, levels: &[[i32; 16]; 4]) -> Result<(), CabacError> {
+        let mut scan = [0i32; 64];
+        for i in 0..64 {
+            let at = ZIGZAG_8X8[i] as usize % 64;
+            scan[i] = levels[at / 16][at % 16];
+        }
+        let mut count = 64usize;
+        'trailing: while count != 0 && scan[count - 1] == 0 { count -= 1; }
+        if count == 0 { return Err(CabacError::Unsupported); }
+        'positions: for i in 0..count.min(63) {
+            self.decision(TRANSFORM_8X8 + 3 + (SIGNIFICANT_8X8[i] & 15) as usize, scan[i] != 0);
+            if scan[i] != 0 {
+                self.decision(TRANSFORM_8X8 + 18 + (LAST_8X8[i] & 15) as usize, i + 1 == count);
+            }
+        }
+        let base = TRANSFORM_8X8 + 27;
+        let (mut first, mut rest) = (1usize, 5usize);
+        'coeff: for n in 0..count {
+            let level = scan[count - 1 - n];
+            if level == 0 { continue; }
+            let size = level.unsigned_abs();
+            if level < -32768 || level > 32767 { return Err(CabacError::Range); }
+            self.decision(base + first, size > 1);
+            if size > 1 {
+                'prefix: for j in 2..size.min(15) { self.decision(base + rest, true); }
+                if size < 15 { self.decision(base + rest, false); }
+                first = 0;
+                rest = (rest + 1).min(9);
+            } else if first != 0 {
+                first = (first + 1).min(4);
+            }
+            if size < 15 { self.sign(level < 0); }
+            else { self.suffix(0, size - 15, level < 0); }
+        }
+        Ok(())
+    }
+
+    /// Luma without a separate DC, in 8x8 blocks if the macroblock has their transform.
+    fn luma8(&mut self, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        for q in 0usize..4 {
+            if mb.cbp >> q & 1 == 0 { continue; }
+            self.block8(&[mb.luma[4 * q], mb.luma[4 * q + 1], mb.luma[4 * q + 2], mb.luma[4 * q + 3]])?;
+        }
+        Ok(())
+    }
+
     fn residual(&mut self, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
         // Missing neighbours are coded for intra and uncoded for inter.
         let missing = intra(mb.kind);
@@ -516,8 +650,9 @@ impl RowBins {
             self.block(Cat::LumaDc, dc_context(a, b, 0, missing), mb.dc)?;
         }
         let cat = if i16 { Cat::LumaAc } else { Cat::Luma };
+        if mb.transform_8x8 { self.luma8(mb)?; }
         for blk in 0..16 {
-            if mb.cbp >> (blk / 4) & 1 == 0 { continue; }
+            if mb.transform_8x8 || mb.cbp >> (blk / 4) & 1 == 0 { continue; }
             let q = blk / 4;
             let at = 8 * (q / 2) + 2 * (q % 2) + 4 * (blk / 2 % 2) + blk % 2;
             let left = if at % 4 != 0 { (mb.total[at - 1] > 0) as usize }
@@ -588,7 +723,8 @@ impl RowBins {
                 self.decision(if p { 20 } else { 10 }, mode & 1 != 0);
             }
             _ => {
-                for i in 0..16 {
+                if mb.high { self.transform_flag(a, b, mb.transform_8x8); }
+                for i in 0..if mb.transform_8x8 { 4usize } else { 16 } {
                     let rem = mb.rem[i];
                     if rem < -1 || rem > 7 { return Err(CabacError::Unsupported); }
                     self.decision(68, rem < 0);
@@ -606,16 +742,27 @@ impl RowBins {
         Ok(())
     }
 
+    /// transform_size_8x8_flag (9.3.3.1.1.10).
+    fn transform_flag(&mut self, a: Neighbour, b: Neighbour, on: bool) {
+        self.decision(TRANSFORM_8X8 + a.transform_8x8 as usize + b.transform_8x8 as usize, on);
+    }
+
     pub fn layer(&mut self, p: bool, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
         self.prediction(p, a, b, mb)?;
         if mb.kind == CabacKind::Pcm { return Ok(()); }
-        if mb.cbp > 47 || mb.qp_delta != 0 { return Err(CabacError::Unsupported); }
+        if mb.cbp > 47 || mb.qp_delta != 0 || mb.qp > 51 { return Err(CabacError::Unsupported); }
+        // The flag is only there for luma that I_NxN predicts or that has a residual.
+        if mb.transform_8x8
+            && (!mb.high || matches!(mb.kind, CabacKind::Intra16(_)) || (!intra(mb.kind) && mb.cbp & 15 == 0))
+        {
+            return Err(CabacError::Unsupported);
+        }
         if !matches!(mb.kind, CabacKind::Intra16(_)) {
             self.cbp(a, b, mb.cbp);
             if mb.cbp == 0 { return Ok(()); }
         }
-        // One QP per slice. Both this and the previous mb_qp_delta are zero.
-        self.decision(60, false);
+        if mb.high && !intra(mb.kind) && mb.cbp & 15 != 0 { self.transform_flag(a, b, mb.transform_8x8); }
+        self.op(QP | if self.signalled { AFTER_QP } else { 0 } | mb.qp as u16);
         self.residual(a, b, mb)
     }
 
@@ -624,14 +771,15 @@ impl RowBins {
     fn assess(&mut self, start: usize, layer: usize) -> Result<(), CabacError> {
         let end = self.ops.len();
         if self.counted > start || start > layer || layer > end { return Err(CabacError::Unsupported); }
-        // A decision needs at most seven shifts and a bypass group eight.
-        if small(end - layer) { return Ok(()); }
+        // A decision needs at most seven shifts and a bypass group eight. A QP's
+        // operation has more bins than one.
+        if small((end - layer).saturating_add(QP_BINS)) { return Ok(()); }
         self.states.count(&self.ops[self.counted..start]);
         self.counted = start;
         let mut candidate = self.states;
         candidate.count(&self.ops[start..layer]);
         let ops = &self.ops[layer..];
-        let n = bins(ops);
+        let n = bins(ops, candidate.qp);
         let bits = if n > PCM_BINS { 0 } else { candidate.count(ops) };
         check_cost(n, bits)?;
         self.states = candidate;
@@ -655,11 +803,25 @@ impl RowBins {
         if p {
             let skip = mb.kind == CabacKind::Skip;
             self.decision(11 + a.coded as usize + b.coded as usize, skip);
-            if skip { return Ok(()); }
+            if skip {
+                self.signalled = false;
+                return Ok(());
+            }
         }
         let layer = self.ops.len();
         self.layer(p, a, b, mb)?;
-        if mb.kind == CabacKind::Pcm { Ok(()) } else { self.assess(start, layer) }
+        if mb.kind != CabacKind::Pcm { self.assess(start, layer)?; }
+        self.signalled = codes_qp(mb.kind, mb.cbp);
+        Ok(())
+    }
+}
+
+/// Whether a macroblock has mb_qp_delta (7.3.5). One without keeps the QP before it.
+pub fn codes_qp(kind: CabacKind, cbp: u8) -> bool {
+    match kind {
+        CabacKind::Skip | CabacKind::Pcm => false,
+        CabacKind::Intra16(_) => true,
+        _ => cbp != 0,
     }
 }
 
@@ -677,10 +839,17 @@ fn check_cost(n: usize, bits: usize) -> Result<(), CabacError>
     if n > PCM_BINS || bits > PCM_BITS { Err(CabacError::Range) } else { Ok(()) }
 }
 
-fn bins(ops: &[u16]) -> usize {
+/// The bins of a macroblock after one of QP `qp`. It has at most one of its own.
+fn bins(ops: &[u16], qp: i32) -> usize {
     let mut n = 0usize;
     for &op in ops {
-        n = n.saturating_add(if op >= BYPASS { (op >> 8 & 15) as usize } else { 1 });
+        n = n.saturating_add(if op >= BYPASS {
+            (op >> 8 & 15) as usize
+        } else if op >= QP {
+            qp_ones(qp, op) + 1
+        } else {
+            1
+        });
     }
     n
 }
@@ -790,6 +959,13 @@ impl Writer {
                 self.flush();
                 if extend(&mut self.bytes, &pcm[*index]).is_err() { self.failed = true; }
                 *index += 1;
+            } else if op >= QP && op < QP + 128 {
+                let (ones, inc) = self.states.to_qp(op);
+                self.bins = self.bins.saturating_add(ones as u64);
+                'unary: for i in 0..ones + 1 {
+                    let (rise, shift) = self.states.decision(qp_bin(i, ones, inc));
+                    self.emit(self.low.wrapping_add(rise as u64) << shift, shift);
+                }
             } else {
                 let count = (op >> 8 & 15) as u32;
                 if op < BYPASS || count == 0 || count > 8 { return false; }
@@ -826,7 +1002,11 @@ impl Writer {
             if over_limit(before, self.bits()) { return false; }
             done = end;
         }
-        done <= row.ops.len() && self.code(&row.ops[done..], &row.pcm, &mut index) && index == row.pcm.len()
+        if done > row.ops.len() || !self.code(&row.ops[done..], &row.pcm, &mut index) || index != row.pcm.len() {
+            return false;
+        }
+        if !row.signalled { self.states.changed = false; }
+        true
     }
 
     pub fn finish(mut self) -> Result<(Vec<u8>, u64), CabacError> {
@@ -845,7 +1025,7 @@ fn over_limit(before: u64, after: u64) -> bool
 /// Interpreter scripts exercise row estimation, coding, flush and carry. Each
 /// byte selects the next macroblock and supplies its signed level or motion.
 pub fn encode_cases(script: &[u8]) -> u64 {
-    let Some(states) = States::new(&[[12, 40]; 276], 26) else { return 0; };
+    let Some(states) = States::new(&[[12, 40]; 313], 26) else { return 0; };
     let mut w = Writer::new(Vec::new(), states);
     let mut row = RowBins::new();
     let mut a = Neighbour::empty(false);
@@ -867,7 +1047,8 @@ pub fn encode_cases(script: &[u8]) -> u64 {
             _ => CabacKind::Inter16,
         };
         let mb = CabacMb {
-            kind, sub: &[0; 4], rem: &[-1; 16], chroma_mode: step % 4, mvd: &mvd, refs: 1, ref_idx: &[[0; 4]; 2], cbp: 15, qp_delta: 0,
+            kind, sub: &[0; 4], rem: &[-1; 16], chroma_mode: step % 4, mvd: &mvd, refs: 1, ref_idx: &[[0; 4]; 2], cbp: 15,
+            qp_delta: 0, qp: step % 52, high: step % 2 == 0, transform_8x8: kind == CabacKind::NxN && step % 4 == 0,
             dc: &[0; 16], luma: &luma, chroma_dc: &[[0; 4]; 2], chroma_ac: &[[[0; 16]; 4]; 2],
             total: &total, pcm: &[step; 384],
         };

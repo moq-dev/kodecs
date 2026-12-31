@@ -1,0 +1,178 @@
+//! The 8x8 transform of the High profiles and its quantization, the inverse of the decoder's (8.5.13) with a flat
+//! scaling matrix. A vector holds a row.
+
+use crate::transform_blocks::rows;
+use std::simd::{Select, cmp::*, num::*, prelude::*};
+
+type Rows = [i16x8; 8];
+
+/// The coefficients of an 8x8 block, row by row.
+#[derive(Clone, Copy)]
+pub struct Coefficients8 {
+    rows: [[i16; 8]; 8],
+}
+
+/// The levels of an 8x8 block.
+#[derive(Clone, Copy)]
+pub struct Levels8 {
+    /// Four rows of 16 in raster order, as the decoder scales them.
+    pub raster: [[i32; 16]; 4],
+    /// Whether any isn't 0.
+    pub coded: bool,
+}
+
+/// The transform of each column, whose rows are the basis functions that 8.5.13 adds up. Samples differ by at most
+/// 255, and no function's weights add up to more than 8, so both passes stay within 16 bits.
+#[inline(always)]
+fn forward8(s: Rows) -> Rows {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = s;
+    let (a0, a1, a2, a3) = (s0 + s7, s1 + s6, s2 + s5, s3 + s4);
+    let (b0, b1, b2, b3) = (a0 + a3, a1 + a2, a0 - a3, a1 - a2);
+    let (c0, c1, c2, c3) = (s0 - s7, s1 - s6, s2 - s5, s3 - s4);
+    let (one, two) = (i16x8::splat(1), i16x8::splat(2));
+    let d0 = c1 + c2 + (c0 + (c0 >> one));
+    let d1 = c0 - c3 - (c2 + (c2 >> one));
+    let d2 = c0 + c3 - (c1 + (c1 >> one));
+    let d3 = c1 - c2 + (c3 + (c3 >> one));
+    [
+        b0 + b1,
+        d0 + (d3 >> two),
+        b2 + (b3 >> one),
+        d1 + (d2 >> two),
+        b0 - b1,
+        d2 - (d1 >> two),
+        (b2 >> one) - b3,
+        (d0 >> two) - d3,
+    ]
+}
+
+#[inline(always)]
+fn transposed8(rows: Rows) -> Rows {
+    let [a, b, c, d, e, f, g, h] = rows;
+    let (ab, ab1) = (a.shuffle(b, [0, 8, 1, 9, 2, 10, 3, 11]), a.shuffle(b, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (cd, cd1) = (c.shuffle(d, [0, 8, 1, 9, 2, 10, 3, 11]), c.shuffle(d, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (ef, ef1) = (e.shuffle(f, [0, 8, 1, 9, 2, 10, 3, 11]), e.shuffle(f, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (gh, gh1) = (g.shuffle(h, [0, 8, 1, 9, 2, 10, 3, 11]), g.shuffle(h, [4, 12, 5, 13, 6, 14, 7, 15]));
+    let (p0, p1) = (ab.shuffle(cd, [0, 1, 8, 9, 2, 3, 10, 11]), ab.shuffle(cd, [4, 5, 12, 13, 6, 7, 14, 15]));
+    let (p2, p3) = (ab1.shuffle(cd1, [0, 1, 8, 9, 2, 3, 10, 11]), ab1.shuffle(cd1, [4, 5, 12, 13, 6, 7, 14, 15]));
+    let (q0, q1) = (ef.shuffle(gh, [0, 1, 8, 9, 2, 3, 10, 11]), ef.shuffle(gh, [4, 5, 12, 13, 6, 7, 14, 15]));
+    let (q2, q3) = (ef1.shuffle(gh1, [0, 1, 8, 9, 2, 3, 10, 11]), ef1.shuffle(gh1, [4, 5, 12, 13, 6, 7, 14, 15]));
+    [
+        p0.shuffle(q0, [0, 1, 2, 3, 8, 9, 10, 11]),
+        p0.shuffle(q0, [4, 5, 6, 7, 12, 13, 14, 15]),
+        p1.shuffle(q1, [0, 1, 2, 3, 8, 9, 10, 11]),
+        p1.shuffle(q1, [4, 5, 6, 7, 12, 13, 14, 15]),
+        p2.shuffle(q2, [0, 1, 2, 3, 8, 9, 10, 11]),
+        p2.shuffle(q2, [4, 5, 6, 7, 12, 13, 14, 15]),
+        p3.shuffle(q3, [0, 1, 2, 3, 8, 9, 10, 11]),
+        p3.shuffle(q3, [4, 5, 6, 7, 12, 13, 14, 15]),
+    ]
+}
+
+#[inline(always)]
+fn difference(src: [u8; 8], pred: [u8; 8]) -> i16x8 {
+    u8x8::from_array(src).cast::<i16>() - u8x8::from_array(pred).cast::<i16>()
+}
+
+/// The transform of the differences between two 8x8 blocks. Each is a slice that starts at its first row, and how far
+/// apart its rows start. It is `None` if a slice ends before its block.
+pub fn forward8x8(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<Coefficients8> {
+    let top = rows::<8>(src, src_stride, pred, pred_stride)?;
+    let below = rows::<8>(
+        src.get(src_stride.checked_mul(4)?..)?, src_stride,
+        pred.get(pred_stride.checked_mul(4)?..)?, pred_stride,
+    )?;
+    let columns = forward8([
+        difference(top.src[0], top.pred[0]),
+        difference(top.src[1], top.pred[1]),
+        difference(top.src[2], top.pred[2]),
+        difference(top.src[3], top.pred[3]),
+        difference(below.src[0], below.pred[0]),
+        difference(below.src[1], below.pred[1]),
+        difference(below.src[2], below.pred[2]),
+        difference(below.src[3], below.pred[3]),
+    ]);
+    let [a, b, c, d, e, f, g, h] = transposed8(forward8(transposed8(columns)));
+    Some(Coefficients8 {
+        rows: [
+            a.to_array(), b.to_array(), c.to_array(), d.to_array(),
+            e.to_array(), f.to_array(), g.to_array(), h.to_array(),
+        ],
+    })
+}
+
+impl Coefficients8 {
+    /// Row `y`, one of eight.
+    pub fn row(&self, y: usize) -> &[i16] {
+        &self.rows[y % 8]
+    }
+}
+
+/// What to multiply each coefficient of a row by, for each remainder of a QP by 6 and of the row by 4: 2^18 over
+/// normAdjust8x8 (8-318) and the squared lengths of both of its basis functions.
+const WEIGHTS: [[[u32; 8]; 4]; 6] = [
+    [
+        [13107, 12222, 16777, 12222, 13107, 12222, 16777, 12222],
+        [12222, 11428, 15481, 11428, 12222, 11428, 15481, 11428],
+        [16777, 15481, 20972, 15481, 16777, 15481, 20972, 15481],
+        [12222, 11428, 15481, 11428, 12222, 11428, 15481, 11428],
+    ],
+    [
+        [11916, 11058, 14980, 11058, 11916, 11058, 14980, 11058],
+        [11058, 10826, 14290, 10826, 11058, 10826, 14290, 10826],
+        [14980, 14290, 19174, 14290, 14980, 14290, 19174, 14290],
+        [11058, 10826, 14290, 10826, 11058, 10826, 14290, 10826],
+    ],
+    [
+        [10082, 9675, 12710, 9675, 10082, 9675, 12710, 9675],
+        [9675, 8943, 11985, 8943, 9675, 8943, 11985, 8943],
+        [12710, 11985, 15978, 11985, 12710, 11985, 15978, 11985],
+        [9675, 8943, 11985, 8943, 9675, 8943, 11985, 8943],
+    ],
+    [
+        [9362, 8931, 11984, 8931, 9362, 8931, 11984, 8931],
+        [8931, 8228, 11259, 8228, 8931, 8228, 11259, 8228],
+        [11984, 11259, 14913, 11259, 11984, 11259, 14913, 11259],
+        [8931, 8228, 11259, 8228, 8931, 8228, 11259, 8228],
+    ],
+    [
+        [8192, 7740, 10486, 7740, 8192, 7740, 10486, 7740],
+        [7740, 7346, 9777, 7346, 7740, 7346, 9777, 7346],
+        [10486, 9777, 13159, 9777, 10486, 9777, 13159, 9777],
+        [7740, 7346, 9777, 7346, 7740, 7346, 9777, 7346],
+    ],
+    [
+        [7282, 6830, 9118, 6830, 7282, 6830, 9118, 6830],
+        [6830, 6428, 8640, 6428, 6830, 6428, 8640, 6428],
+        [9118, 8640, 11570, 8640, 9118, 8640, 11570, 8640],
+        [6830, 6428, 8640, 6428, 6830, 6428, 8640, 6428],
+    ],
+];
+
+/// A row's levels, rounded up over the last `round` of a step's `1 << shift`.
+#[inline(always)]
+fn quantized8(coefficients: [i16; 8], weights: [u32; 8], round: u32, shift: u32) -> i32x8
+    requires { shift < 32 }
+{
+    let values = i16x8::from_array(coefficients).cast::<i32>();
+    let magnitudes = values.abs().cast::<u32>();
+    let levels = ((magnitudes * u32x8::from_array(weights) + u32x8::splat(round)) >> u32x8::splat(shift)).cast::<i32>();
+    values.simd_lt(i32x8::splat(0)).select(-levels, levels)
+}
+
+/// Quantizes a block's coefficients. A level rounds up over its last `1 / rounding`. It is `None` for a QP over 51 or
+/// no rounding.
+pub fn quant8x8(coefficients: &Coefficients8, qp: u8, rounding: u32) -> Option<Levels8> {
+    if qp > 51 || rounding == 0 { return None; }
+    let weights = WEIGHTS[(qp % 6) as usize];
+    let shift = 16 + (qp / 6) as u32;
+    let round = (1u32 << shift) / rounding;
+    let mut raster = [[0i32; 16]; 4];
+    let mut any = i32x8::splat(0);
+    for y in 0..8usize {
+        let levels = quantized8(coefficients.rows[y], weights[y % 4], round, shift);
+        any = any | levels;
+        *core::slice::chunk_at_mut::<i32, 8>(&mut raster[y / 2], 8 * (y % 2)) = levels.to_array();
+    }
+    Some(Levels8 { raster, coded: any.simd_ne(i32x8::splat(0)).to_bitmask() != 0 })
+}

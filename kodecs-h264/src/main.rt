@@ -16,6 +16,7 @@ pub mod encode_halves;
 pub mod encode_intra;
 pub mod encode_slice;
 pub mod encode_transform;
+pub mod encode_transform8;
 pub mod engine_cases;
 pub mod intra;
 mod luma;

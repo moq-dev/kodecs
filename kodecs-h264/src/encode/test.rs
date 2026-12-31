@@ -4,7 +4,7 @@ use super::*;
 use crate::rng::Rng;
 use crate::{Decoder, PlaneRef};
 
-const PROFILES: [Profile; 2] = [Profile::ConstrainedBaseline, Profile::Main];
+const PROFILES: [Profile; 3] = [Profile::ConstrainedBaseline, Profile::Main, Profile::High];
 
 /// An I420 frame of `width` by `height`.
 struct Frame {
@@ -309,18 +309,18 @@ fn signals_the_profile() {
 		let Some(Unit::Pps { pps, .. }) = parser.next(&mut rest).unwrap() else {
 			panic!("missing PPS");
 		};
-		let main = profile == Profile::Main;
-		let want = if main {
-			(syntax::Profile::Main, 0x40)
-		} else {
-			(syntax::Profile::Baseline, 0xc0)
+		let want = match profile {
+			Profile::ConstrainedBaseline => (syntax::Profile::Baseline, 0xc0),
+			Profile::Main => (syntax::Profile::Main, 0x40),
+			Profile::High => (syntax::Profile::High, 0),
 		};
 		assert_eq!((sps.profile, sps.constraint_flags), want);
 		assert_eq!(sps.level, level);
-		assert_eq!(pps.entropy_coding_mode, main);
+		assert_eq!(pps.entropy_coding_mode, profile != Profile::ConstrainedBaseline);
+		assert_eq!(pps.transform_8x8_mode, profile == Profile::High);
 		stream.len()
 	});
-	assert!(sizes[1] < sizes[0], "{sizes:?}");
+	assert!(sizes[1] < sizes[0] && sizes[2] < sizes[1], "{sizes:?}");
 }
 
 /// Noise among still macroblocks at QP 0: `I_PCM` in P pictures, after skip runs that cross rows,
@@ -1309,4 +1309,72 @@ fn one_cavlc_macroblock_round_trips() {
 #[test]
 fn one_cabac_macroblock_round_trips() {
 	one_macroblock(Profile::Main);
+}
+
+#[test]
+fn one_high_macroblock_round_trips() {
+	one_macroblock(Profile::High);
+}
+
+/// At a bitrate, High codes flat macroblocks at lower QPs than busy ones, and the stream still decodes to the
+/// reconstruction, the same on any count of threads, whether macroblocks code a residual, skip or are `I_PCM`.
+#[test]
+fn adapts_to_flat_areas() {
+	let (width, height) = (192, 128);
+	let mut rng = Rng::new(21);
+	// A quiet gradient on the left and texture on the right, all of it slowly brightening, with noise from
+	// frame 9 that some rates code as `I_PCM`.
+	let clip: Vec<_> = (0..12u32)
+		.map(|n| {
+			let mut frame = Frame::new(width, height, 0, &mut rng);
+			for (at, sample) in frame.planes[0].iter_mut().enumerate() {
+				let (x, y) = ((at % width) as u32, (at / width) as u32);
+				*sample = if n >= 9 {
+					rng.next() as u8
+				} else if x < 96 {
+					(90 + n / 3 + (x + y) / 16 + rng.below(3) as u32) as u8
+				} else {
+					(rng.below(120) as u32 + 60 + n) as u8
+				};
+			}
+			frame
+		})
+		.collect();
+	for constant in [false, true] {
+		for bitrate in [60_000, 500_000, 4_000_000, 60_000_000] {
+			let bitrate = NonZeroU32::new(bitrate).unwrap();
+			let mut config = Config::new(width as u32, height as u32, (30, 1));
+			config.profile = Profile::High;
+			config.rate = if constant {
+				Rate::Constant { bitrate }
+			} else {
+				Rate::Variable { bitrate }
+			};
+			let mut encoder = Encoders::new(config).unwrap();
+			let mut decoder = Decoder::new();
+			let mut spread = false;
+			for (n, frame) in clip.iter().enumerate() {
+				let mut au = Vec::new();
+				encoder.encode(frame.planes(), n == 5, &mut au).unwrap();
+				let mut rest = au.as_slice();
+				while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+					decoder.unit(n as u64).finish_with(nal).unwrap();
+				}
+				let got = decoder.next_picture().unwrap();
+				assert!(
+					samples(got.planes()) == samples(encoder.reconstruction().planes()),
+					"frame {n} at {bitrate} differs from the reconstruction"
+				);
+				let qps = &encoder.one.mbs.qp;
+				if n == 0 {
+					let (flat, busy): (Vec<_>, Vec<_>) = (0..qps.len()).partition(|at| at % 12 < 6);
+					let mean = |at: Vec<usize>| at.iter().map(|&at| f64::from(qps[at])).sum::<f64>() / at.len() as f64;
+					spread = mean(flat) < mean(busy);
+				}
+			}
+			// The lowest rate needs QP 51 throughout, and the highest QP 0.
+			let ends = [60_000, 60_000_000].contains(&bitrate.get());
+			assert!(spread || ends, "{bitrate}: flat macroblocks take no lower QP");
+		}
+	}
 }

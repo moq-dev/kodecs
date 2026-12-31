@@ -265,7 +265,12 @@ pub fn encode(data: &[u8]) {
 	};
 	let (width, height) = (2 + usize::from(size & 15) * 4, 2 + usize::from(size >> 4) * 4);
 	let mut config = Config::new(width as u32, height as u32, (30, 1));
-	config.profile = [Profile::ConstrainedBaseline, Profile::Main][usize::from(setup & 1)];
+	config.profile = [
+		Profile::ConstrainedBaseline,
+		Profile::Main,
+		Profile::High,
+		Profile::High,
+	][usize::from(setup & 1 | setup >> 4 & 2)];
 	config.rate = rate(setup >> 1, qp, bitrate);
 	let mut one = Encoder::new(config).expect("a small picture encodes");
 	config.threads = (2 + usize::from(setup >> 6)).try_into().expect("a thread");

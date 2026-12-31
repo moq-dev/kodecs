@@ -1,7 +1,8 @@
 //! What a macroblock's prediction syntax takes in the slice's entropy coding, for the analysis to weigh.
 #![forbid(unsafe_code)]
 
-use super::cabac::States;
+use super::cabac::{CONTEXTS, States, TRANSFORM_8X8};
+use crate::decode::tables::{LAST_8X8, SIGNIFICANT_8X8, ZIGZAG_8X8};
 
 /// What each count of [`Bits`] is of a bit: a CABAC bin takes a fraction of one.
 pub const SCALE: u32 = 16;
@@ -24,6 +25,16 @@ pub struct Bits {
 	pub intra: u32,
 	/// `intra_chroma_pred_mode`.
 	pub chroma_modes: [u32; 4],
+	/// Each context's bins in 256ths of a bit, where CABAC codes them.
+	residual: Vec<[u32; 2]>,
+}
+
+/// A CABAC residual block's contexts (Tables 9-30 and 9-32): `significant_coeff_flag`'s, `last_significant_coeff_flag`'s,
+/// and `coeff_abs_level_minus1`'s first.
+struct Contexts {
+	significant: usize,
+	last: usize,
+	level: usize,
 }
 
 impl Bits {
@@ -34,6 +45,7 @@ impl Bits {
 			// Left out, as the rest of the analysis was measured without it.
 			intra: 0,
 			chroma_modes: [0, 1, 2, 3].map(|mode| SCALE * ue(mode)),
+			residual: Vec::new(),
 		}
 	}
 
@@ -76,7 +88,71 @@ impl Bits {
 				bit(64, true) + 2.0 * bit(67, true),
 			]
 			.map(round),
+			residual: (0..CONTEXTS)
+				.map(|i| [false, true].map(|bin| (256.0 * bit(i, bin)).round() as u32))
+				.collect(),
 		}
+	}
+
+	/// A 4x4 luma block's `levels` in scan order, in 256ths of a bit, from the contexts in the slice's first states.
+	pub fn block4(&self, levels: &[i32; 16]) -> u32 {
+		const CONTEXTS: Contexts = Contexts {
+			significant: 134,
+			last: 195,
+			level: 247,
+		};
+		// Between a block whose neighbours are both coded and one whose aren't.
+		let coded = |bin: usize| (self.residual[93][bin] + self.residual[96][bin]) / 2;
+		let Some(last) = levels.iter().rposition(|&level| level != 0) else {
+			return coded(0);
+		};
+		coded(1) + self.block(levels, last, &CONTEXTS, |i| (i, i))
+	}
+
+	/// The same of an 8x8 one's, in raster order.
+	pub fn block8(&self, levels: &[[i32; 16]; 4]) -> u32 {
+		const CONTEXTS: Contexts = Contexts {
+			significant: TRANSFORM_8X8 + 3,
+			last: TRANSFORM_8X8 + 18,
+			level: TRANSFORM_8X8 + 27,
+		};
+		let raster = levels.as_flattened();
+		let scan: [i32; 64] = std::array::from_fn(|i| raster[usize::from(ZIGZAG_8X8[i])]);
+		let Some(last) = scan.iter().rposition(|&level| level != 0) else {
+			return 0;
+		};
+		self.block(&scan, last, &CONTEXTS, |i| (SIGNIFICANT_8X8[i], LAST_8X8[i]))
+	}
+
+	/// The syntax of the levels up to the `last` other than 0.
+	fn block(&self, levels: &[i32], last: usize, contexts: &Contexts, map: impl Fn(usize) -> (usize, usize)) -> u32 {
+		let mut bits = 0;
+		for (i, &level) in levels[..=last].iter().enumerate() {
+			// The final position's flags are inferred.
+			if i + 1 < levels.len() {
+				let (significant, ended) = map(i);
+				bits += self.residual[contexts.significant + significant][usize::from(level != 0)];
+				if level != 0 {
+					bits += self.residual[contexts.last + ended][usize::from(i == last)];
+				}
+			}
+		}
+		let (mut first, mut rest) = (1, 5);
+		for &level in levels[..=last].iter().rev().filter(|&&level| level != 0) {
+			let size = level.unsigned_abs();
+			// The sign.
+			bits += 256 + self.residual[contexts.level + first][usize::from(size > 1)];
+			if size > 1 {
+				let [end, more] = self.residual[contexts.level + rest];
+				bits += more * (size.min(15) - 2);
+				bits += if size < 15 { end } else { 256 * ue(size - 15) };
+				first = 0;
+				rest = (rest + 1).min(9);
+			} else if first != 0 {
+				first = (first + 1).min(4);
+			}
+		}
+		bits
 	}
 
 	/// Component `i` of an `mvd` of `size` quarter samples, whose first bin's context is `inc`.

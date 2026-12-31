@@ -801,10 +801,11 @@ miri-crates *crates:
 					encode::macroblock encode::kernels::test::gathers encode::cabac::test::tables \
 					encode::cabac::test::rejected encode::cavlc::test::refuses decode::intra::test::rejects \
 					decode::cabac::test::check syntax::write::test::exp_golomb \
-					--skip matches_the_equations --skip chroma_repeats_the_edges
+					--skip matches_the_equations --skip chroma_repeats_the_edges --skip eighths_round_trip
 				rattle kodecs-h264 --lib -- one_script_of_each_function
 				rattle kodecs-h264 --lib -- one_cavlc_macroblock
 				rattle kodecs-h264 --lib -- one_cabac_macroblock
+				rattle kodecs-h264 --lib -- one_high_macroblock
 				rattle kodecs-h264 --lib -- decode::decoder::test::wrapping dpb::test --skip dpb::test::model \
 					--skip gaps_skip_the_middle
 				rattle kodecs-h264 --test recovery -- built::swapped built::long_term_limit access_unit::units_report

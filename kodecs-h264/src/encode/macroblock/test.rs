@@ -91,3 +91,99 @@ fn chroma_refuses_missing_samples() {
 	assert!(!run(16 * 12, 64, [3, 8], 7));
 	assert!(!run(16 * 12, 64, [8, 8], 8));
 }
+
+/// A frame's QPs fall by what its flat macroblocks lack in activity, at most 6, and never rise or pass 0. A drawn
+/// frame's stay.
+#[test]
+fn flat_macroblocks_take_lower_qps() {
+	let (width, height) = (160, 32);
+	let mut rng = Rng::new(3);
+	let mut noise = |spread: &dyn Fn(usize) -> u64| -> Vec<u8> {
+		(0..width * height)
+			.map(|at| (128 - spread(at % width / 16) / 2 + rng.below(spread(at % width / 16))) as u8)
+			.collect()
+	};
+	let chroma = vec![128; width * height / 4];
+	let qps = |luma: &[u8], qp| {
+		let plane = |data, shift: usize| PlaneRef {
+			data,
+			stride: width >> shift,
+			width: width >> shift,
+			height: height >> shift,
+		};
+		let planes = Yuv420 {
+			y: plane(luma, 0),
+			cb: plane(&chroma, 1),
+			cr: plane(&chroma, 1),
+		};
+		Source::new(planes, (width, height)).unwrap().adapt(qp)
+	};
+
+	assert!(qps(&noise(&|_| 40), 30).iter().all(|&qp| qp == 30));
+	assert!(qps(&vec![90; width * height], 30).iter().all(|&qp| qp == 30));
+
+	let mixed = noise(&|column| if column == 0 { 5 } else { 250 });
+	for qp in [0, 2, 30, 50] {
+		let got = qps(&mixed, qp);
+		assert_eq!(got.len(), 20);
+		for (at, &got) in got.iter().enumerate() {
+			if at % 10 == 0 {
+				assert!(got < qp || qp == 0, "{got} at QP {qp}");
+				assert!(got >= qp.saturating_sub(6));
+			} else {
+				assert_eq!(got, qp);
+			}
+		}
+	}
+}
+
+/// The decoder gives back what the 8x8 transform and quantizer code, to within what rounding a coefficient may
+/// lose: up to all but `1 / rounding` of a step. It holds at every QP on every set of vectors, which agree.
+#[test]
+fn eighths_round_trip() {
+	let mut want: Vec<Option<[[i32; 16]; 4]>> = Vec::new();
+	each_vectors(|vectors| {
+		let mut rng = Rng::new(17);
+		let mut all = Vec::new();
+		for n in 0..52 * 24 {
+			let (qp, rounding) = (n % 52, if n % 2 == 0 { 3 } else { 12 });
+			let kind = rng.below(3);
+			let mut src = [0u8; 64];
+			let mut pred = [0u8; 64];
+			for (src, pred) in src.iter_mut().zip(&mut pred) {
+				*pred = rng.next() as u8;
+				*src = match kind {
+					0 => rng.next() as u8,
+					1 => pred.saturating_add(rng.below(12) as u8),
+					_ => 255 * u8::from(*pred < 128),
+				};
+			}
+			let block = |data| Block { data, stride: 8 };
+			let levels = high::quantize8(block(&src), block(&pred), &Quant::new(qp, true, rounding));
+			let mut out = pred;
+			if let Some(levels) = &levels {
+				assert!(levels.as_flattened().iter().any(|&level| level != 0));
+				crate::api::add_block8(*levels, [16; 64], qp, &mut out, 8).unwrap();
+			}
+			let error: f64 = src
+				.iter()
+				.zip(&out)
+				.map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+				.sum();
+			let step = ((f64::from(qp) - 4.0) / 6.0).exp2();
+			// Both transforms round too, by under a level a sample between them.
+			let most = 8.0 * (step * (1.0 - 1.0 / f64::from(rounding)) + 1.0);
+			assert!(
+				error.sqrt() <= most,
+				"{vectors:?} at QP {qp}: {:.1} over {most:.1}",
+				error.sqrt()
+			);
+			all.push(levels);
+		}
+		if want.is_empty() {
+			want = all;
+		} else {
+			assert!(want == all, "{vectors:?} codes other levels");
+		}
+	});
+}

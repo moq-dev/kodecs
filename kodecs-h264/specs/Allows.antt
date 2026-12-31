@@ -53,6 +53,7 @@ allowances = [
   ("encode_halves", no_more),
   ("encode_intra", no_more),
   ("encode_transform", no_more),
+  ("encode_transform8", no_more),
   ("transform_blocks", no_more),
   ("transform_inverse", no_more),
   ("transform_scalar", no_more),

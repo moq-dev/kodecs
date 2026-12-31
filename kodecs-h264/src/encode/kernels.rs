@@ -82,6 +82,11 @@ impl<'a> Block<'a> {
 		columns.into_iter().map(u32::from).sum::<u32>() - 16
 	}
 
+	/// Whether at least half of a 16x16 block's samples repeat, as a drawn one's do and a camera's noise never lets them.
+	pub fn drawn(&self) -> bool {
+		self.repeats() >= 120
+	}
+
 	/// The sum of a 16x16 block's absolute differences from its mean.
 	pub fn deviation(&self) -> u32 {
 		let mean = (self.sums().0.iter().map(|&s| u32::from(s)).sum::<u32>() / 256) as u8;
@@ -112,11 +117,11 @@ pub const INTRA: u32 = 3;
 #[derive(Debug, Clone)]
 pub struct Quant {
 	/// The quantizer parameter, in the range accepted by the Rattle kernel.
-	qp: u8,
+	pub qp: u8,
 	/// Whether the DC coefficient is coded with the block's levels.
 	dc: bool,
 	/// The denominator of the rounding fraction.
-	rounding: u32,
+	pub rounding: u32,
 }
 
 impl Quant {

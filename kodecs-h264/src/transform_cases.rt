@@ -2,6 +2,7 @@
 //! compile this same file against the translation, so it has to mean the same
 //! in both languages.
 
+use crate::encode_transform8::{Coefficients8, forward8x8, quant8x8};
 use crate::{Coefficients, Levels, Qp};
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,22 @@ impl Hash {
                 self.levels(&crate::scalar_quant4x4(&it, qp, skip_dc));
             }
             None => self.add(78),
+        }
+    }
+
+    fn eighths(&mut self, coefficients: Option<Coefficients8>, qp: u8) {
+        let Some(it) = coefficients else {
+            self.add(81);
+            return;
+        };
+        for y in 0..8 { self.all(it.row(y)); }
+        let Some(levels) = quant8x8(&it, qp, 3) else {
+            self.add(82);
+            return;
+        };
+        self.add(levels.coded as u64);
+        for row in levels.raster.iter() {
+            for &level in row.iter() { self.add(level.cast_unsigned() as u64); }
         }
     }
 
@@ -87,5 +104,6 @@ pub fn transform_cases(bytes: &[u8]) -> u64 {
         hash.coefficients(crate::scalar_forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
         hash.strip(crate::forward16x4(src, src_stride, pred, pred_stride), qp, skip_dc);
     }
+    hash.eighths(forward8x8(src, src_stride, pred, pred_stride), bytes[2] & 63);
     hash.0
 }

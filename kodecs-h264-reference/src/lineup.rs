@@ -97,7 +97,7 @@ impl fmt::Display for Mode {
 pub const PRESETS: [x264::Preset; 3] = [x264::Preset::Ultrafast, x264::Preset::Veryfast, x264::Preset::Medium];
 
 /// The profiles kodecs-h264 encodes.
-pub const PROFILES: [Profile; 2] = [Profile::ConstrainedBaseline, Profile::Main];
+pub const PROFILES: [Profile; 3] = [Profile::ConstrainedBaseline, Profile::Main, Profile::High];
 
 /// What every compression row is measured against, in every mode: x264 `medium` with its own
 /// tools on one thread.
@@ -126,6 +126,7 @@ impl fmt::Display for Codec {
 			}
 			Self::OpenH264 => write!(f, "openh264"),
 			Self::Kodecs(Profile::Main) => write!(f, "kodecs-h264-main"),
+			Self::Kodecs(Profile::High) => write!(f, "kodecs-h264-high"),
 			Self::Kodecs(_) => write!(f, "kodecs-h264"),
 		}
 	}

@@ -2,6 +2,7 @@
 //! residual transformed, quantized, and reconstructed into the picture with the decoder's own
 //! prediction and inverse transforms, so the reconstruction is what a decoder outputs.
 
+mod high;
 mod inter;
 
 use std::convert::Infallible;
@@ -18,7 +19,7 @@ use crate::syntax::Error;
 use crate::{PlaneRef, Yuv420};
 
 use super::bits::{Bits, SCALE};
-use super::cabac::Neighbour;
+use super::cabac::{self, Neighbour};
 use super::intra::Predictions;
 use super::kernels::{self, Block, Levels, Quant};
 use super::rows::{self, Around};
@@ -34,6 +35,8 @@ pub struct Source<'a> {
 	planes: [Padded<'a>; 3],
 	/// Whether the frame [looks](Self::looks_rendered) drawn by a computer.
 	pub rendered: bool,
+	/// Its width and height in macroblocks.
+	macroblocks: (usize, usize),
 	/// The whole-sample vector [`complexity`] found each macroblock at, if it searched.
 	pub motion: Vec<[i32; 2]>,
 }
@@ -99,6 +102,13 @@ impl<'a> Padded<'a> {
 	}
 }
 
+/// What [`Source::adapt`] adds to a macroblock's deviation, 4 levels a sample, so that a camera's noise doesn't
+/// tell flat ones apart.
+const NOISE: u32 = 4 * 256;
+
+/// The furthest [`Source::adapt`] lowers a QP, which halves the quantization step.
+const MAX_ADAPT: f64 = 6.0;
+
 /// One macroblock in how many [`Source::looks_rendered`] counts, which divides no common picture's width in
 /// macroblocks, so that every column counts.
 const SAMPLED: usize = 17;
@@ -123,6 +133,7 @@ impl<'a> Source<'a> {
 		let mut src = Self {
 			planes: [Padded::new(&y, 16), Padded::new(&cb, 8), Padded::new(&cr, 8)],
 			rendered: false,
+			macroblocks: (width.div_ceil(16), height.div_ceil(16)),
 			motion: Vec::new(),
 		};
 		src.rendered = src.looks_rendered((width.div_ceil(16), height.div_ceil(16)));
@@ -138,8 +149,32 @@ impl<'a> Source<'a> {
 	fn looks_rendered(&self, (width, height): (usize, usize)) -> bool {
 		let sampled = (0..width * height).step_by(SAMPLED);
 		let total = sampled.len();
-		let repeating = sampled.filter(|n| self.block(0, 16 * (n % width), 16 * (n / width)).repeats() >= 120);
+		let repeating = sampled.filter(|n| self.block(0, 16 * (n % width), 16 * (n / width)).drawn());
 		2 * repeating.count() > total
+	}
+
+	/// Each macroblock's QP in a frame of `qp`, in raster order: lower where a macroblock is flatter than the frame
+	/// is on average, since error shows most there.
+	///
+	/// At live bitrates this saves the camera sources 0.4% of BD-rate by SSIM, and costs 1.4% by PSNR and 1.2% by
+	/// VMAF. Busier ones keep `qp`: raising theirs too saved another 2% by SSIM, and cost 4% by PSNR and 7% by VMAF.
+	/// A [rendered](Self::rendered) frame keeps `qp` throughout, since adapting to its flat paper cost every one of
+	/// the screens and slides.
+	pub fn adapt(&self, qp: u8) -> Vec<u8> {
+		let (width, height) = self.macroblocks;
+		if self.rendered {
+			return vec![qp; width * height];
+		}
+		let activity: Vec<_> = (0..width * height)
+			.map(|n| self.block(0, 16 * (n % width), 16 * (n / width)).deviation() + NOISE)
+			.map(|deviation| f64::from(deviation).log2())
+			.collect();
+		let mean = activity.iter().sum::<f64>() / activity.len() as f64;
+		activity
+			.iter()
+			.map(|activity| (mean - activity).clamp(0.0, MAX_ADAPT).round() as u8)
+			.map(|lower| qp.saturating_sub(lower))
+			.collect()
 	}
 
 	/// The part of a macroblock from (`x`, `y`) of plane `index`.
@@ -320,6 +355,15 @@ fn start(mb: &mut Mb, kind: Kind) {
 	mb.cbp = 0;
 }
 
+/// What an `I_NxN` block's `mode` codes as after its `predicted` one: `rem_intra_pred_mode`, or -1 for the same.
+fn remaining(mode: u8, predicted: u8) -> i8 {
+	match mode {
+		_ if mode == predicted => -1,
+		_ if mode < predicted => mode as i8,
+		_ => mode as i8 - 1,
+	}
+}
+
 /// How a macroblock is predicted, which its [`Mb`] codes relative to its neighbours.
 #[derive(Debug, Clone, Copy)]
 enum Prediction {
@@ -352,8 +396,13 @@ pub struct Coded {
 	/// Its last row of Y, Cb, and Cr samples, before the deblocking filter.
 	luma: [u8; 16],
 	chroma: [[u8; 8]; 2],
-	/// [`Mbs::qp`] and [`Mbs::coded`].
-	qp: i8,
+	/// The QP it codes, or `None` if it keeps that of the macroblock before it, which may be in a row still
+	/// being coded.
+	qp: Option<u8>,
+	/// Whether it is `I_PCM`, which the deblocking filter takes as QP 0 (8.7.2.2).
+	pcm: bool,
+	/// [`Mbs::transform_8x8`] and [`Mbs::coded`].
+	transform_8x8: bool,
 	coded: u16,
 	/// What the CABAC syntax of later macroblocks reads of its own.
 	syntax: Neighbour,
@@ -366,8 +415,8 @@ impl Coded {
 	}
 
 	/// Records macroblock `addr` of the picture `tag` for the deblocking filter and the next
-	/// picture's motion search.
-	pub fn store(&self, addr: usize, _tag: u64, motion: &mut Motion, mbs: &mut Mbs) {
+	/// picture's motion search. `qp` is that of the macroblock before it, then its own.
+	pub fn store(&self, addr: usize, qp: &mut u8, motion: &mut Motion, mbs: &mut Mbs) {
 		motion.intra[addr] = self.mv.is_none();
 		if let Some(mv) = self.mv {
 			for (at, out) in motion.mv[addr][0].iter_mut().enumerate() {
@@ -379,8 +428,49 @@ impl Coded {
 			motion.refs[addr][0] = self.ref_tags;
 		}
 		mbs.uniform[addr] = self.mv.is_some_and(|mv| mv == [mv[0]; 4]);
-		mbs.qp[addr] = self.qp;
+		*qp = self.qp.unwrap_or(*qp);
+		mbs.qp[addr] = if self.pcm { 0 } else { *qp as i8 };
+		mbs.transform_8x8[addr] = self.transform_8x8;
 		mbs.coded[addr] = self.coded;
+	}
+}
+
+/// How a macroblock of one QP codes.
+#[derive(Debug)]
+pub struct Step {
+	/// `QPY`.
+	pub qp: i32,
+	/// The weight of a bit against a unit of SATD.
+	pub lambda: u32,
+	/// The weight of a bit against a unit of squared error, in 256ths, since at low QPs it is under 1.
+	pub error: u32,
+	/// `QPY`'s quantization of whole luma blocks, and of Intra 16x16's, whose DC is coded apart.
+	pub luma: Quant,
+	pub luma_ac: Quant,
+	/// `QPC`'s quantization of chroma blocks, whose DC is coded apart.
+	pub chroma_ac: Quant,
+	/// The same for inter macroblocks.
+	pub inter: Quant,
+	pub inter_chroma: Quant,
+}
+
+impl Step {
+	/// Coding at `qp`, a bit weighing `weight` times what it does in camera frames against SATD and `error` against
+	/// squared error at QP 12, and inter blocks [rounding](Quant::new) by `rounding`.
+	pub fn new(qp: u8, weight: f64, error: f64, rounding: u32) -> Self {
+		let (qp, qpc) = (i32::from(qp), chroma_qp(qp.into()));
+		// Bits against SATD, rather than the squared error `2^((QP - 12) / 3)` weighs.
+		let lambda = weight * ((f64::from(qp) - 12.0) / 6.0).exp2();
+		Self {
+			qp,
+			lambda: lambda.round().max(1.0) as u32,
+			error: (256.0 * error * ((f64::from(qp) - 12.0) / 3.0).exp2()).round() as u32,
+			luma: Quant::new(qp, true, kernels::INTRA),
+			luma_ac: Quant::new(qp, false, kernels::INTRA),
+			chroma_ac: Quant::new(qpc, false, kernels::INTRA),
+			inter: Quant::new(qp, true, rounding),
+			inter_chroma: Quant::new(qpc, false, rounding),
+		}
 	}
 }
 
@@ -396,28 +486,24 @@ pub struct Coder<'a> {
 	/// The row's reconstruction, before the deblocking filter, with the last samples of the row
 	/// above over it.
 	pub planes: &'a mut [Plane; 3],
-	/// `QPY`.
-	pub qp: i32,
-	/// The weight of a bit against a unit of SATD.
-	pub lambda: u32,
+	/// How each QP codes.
+	pub steps: &'a [Step],
+	/// Each macroblock's QP, in raster order.
+	pub qps: &'a [u8],
+	/// How the macroblock's QP codes, one of `steps`.
+	pub step: &'a Step,
 	/// What the prediction syntax takes.
 	pub bits: &'a Bits,
-	/// `QPY`'s quantization of whole luma blocks, and of Intra 16x16's, whose DC is coded apart.
-	pub luma: Quant,
-	pub luma_ac: Quant,
-	/// `QPC`'s quantization of chroma blocks, whose DC is coded apart.
-	pub chroma_ac: Quant,
-	/// The same for inter macroblocks.
-	pub inter: Quant,
-	pub inter_chroma: Quant,
 	/// Vertical motion limit in quarter samples.
 	pub max_vmv: i32,
+	/// `transform_8x8_mode_flag`.
+	pub high: bool,
 }
 
 impl Coder<'_> {
 	/// The cost of `bits`, as [`Bits`] counts them.
 	fn weigh(&self, bits: u32) -> u32 {
-		self.lambda * bits / SCALE
+		self.step.lambda * bits / SCALE
 	}
 
 	/// The source block at (`x`, `y`) of the row's part of plane `index`.
@@ -436,6 +522,8 @@ impl Coder<'_> {
 		mb: &mut Mb,
 		row: &mut Row,
 	) -> Result<Coded, Error> {
+		let qp = self.qps[self.y * (self.planes[0].width / 16) + mx];
+		self.step = &self.steps[usize::from(qp)];
 		self.above(mx, around);
 		let ctx = Context {
 			left: around.a.map_or([-1; 8], |a| a.right),
@@ -444,13 +532,13 @@ impl Coder<'_> {
 		};
 		let near = [around.a, around.b].map(|n| n.map(|n| &n.syntax));
 		let coded = self.code(mx, around, mb).and_then(|prediction| {
-			row.push(&ctx, near, mb)?;
+			row.push(&ctx, near, qp, mb)?;
 			Ok(prediction)
 		});
 		let prediction = match coded {
 			Err(Error::Range) => {
 				self.pcm(mx, mb);
-				row.push(&ctx, near, mb)?;
+				row.push(&ctx, near, qp, mb)?;
 				Prediction::DC
 			}
 			coded => coded?,
@@ -514,7 +602,7 @@ impl Coder<'_> {
 				}
 				if best
 					.as_ref()
-					.is_some_and(|old: &inter::Candidate<'_>| old.cost <= inter::SCROLL_FLOOR * self.lambda)
+					.is_some_and(|old: &inter::Candidate<'_>| old.cost <= inter::SCROLL_FLOOR * self.step.lambda)
 				{
 					break;
 				}
@@ -553,6 +641,8 @@ impl Coder<'_> {
 			.is_some_and(|candidate| candidate.cost + candidate.cost / 2 < best16.0);
 		let intra4x4 = if settled {
 			None
+		} else if self.high {
+			self.intra_nxn(x0, around, limit, mb)?
 		} else {
 			self.intra4x4(x0, around, limit, mb)?
 		};
@@ -584,7 +674,7 @@ impl Coder<'_> {
 	) -> Result<Option<[u8; 16]>, Error> {
 		start(mb, Kind::INxN);
 		// x264's estimate of what coding sixteen modes and their residuals costs over one.
-		let mut cost = 24 * self.lambda + self.weigh(self.bits.intra);
+		let mut cost = 24 * self.step.lambda + self.weigh(self.bits.intra);
 		let mut modes = [2u8; 16];
 		let neighbours = [around.a, around.b, around.c, around.d].map(|n| n.is_some());
 		for blk in 0..16 {
@@ -611,7 +701,7 @@ impl Coder<'_> {
 					let mode = (4 * i + j) as u8;
 					if predictions.allows(mode) {
 						let bits = if mode == predicted { 1 } else { 4 };
-						best = best.min((satd + bits * self.lambda, mode));
+						best = best.min((satd + bits * self.step.lambda, mode));
 					}
 				}
 			}
@@ -621,11 +711,7 @@ impl Coder<'_> {
 				return Ok(None);
 			}
 			modes[at] = mode;
-			mb.rem_modes[blk] = match mode {
-				_ if mode == predicted => -1,
-				_ if mode < predicted => mode as i8,
-				_ => mode as i8 - 1,
-			};
+			mb.rem_modes[blk] = remaining(mode, predicted);
 			let plane = &mut self.planes[0];
 			let start = self::at(plane, x, y);
 			for row in 0..4 {
@@ -633,7 +719,7 @@ impl Coder<'_> {
 				plane.data[start..start + 4].copy_from_slice(predictions.row(mode.into(), row));
 			}
 			let strip = &predictions.strips()[usize::from(mode) / 4];
-			let levels = kernels::quantize(&samples, strip, &self.luma);
+			let levels = kernels::quantize(&samples, strip, &self.step.luma);
 			self.luma4x4(mb, at, &levels, usize::from(mode) % 4, x, y)?;
 		}
 		Ok(Some(modes))
@@ -647,7 +733,7 @@ impl Coder<'_> {
 		mb.total[at] = levels.scan(b, 0, &mut mb.luma[blk]);
 		if mb.total[at] > 0 {
 			mb.cbp |= 1 << (blk / 4);
-			add(&mut self.planes[0], x, y, &mb.luma[blk], self.qp, None)?;
+			add(&mut self.planes[0], x, y, &mb.luma[blk], self.step.qp, None)?;
 		}
 		Ok(())
 	}
@@ -658,7 +744,7 @@ impl Coder<'_> {
 		intra::pred16x16(&mut self.planes[0], x0, 0, mode, edges)?;
 		let mut coefficients = [0; 16];
 		for row in 0..4 {
-			let levels = self.quantize_luma(x0, row, &self.luma_ac);
+			let levels = self.quantize_luma(x0, row, &self.step.luma_ac);
 			coefficients[4 * row..4 * row + 4].copy_from_slice(&levels.dc);
 			for b in 0..4 {
 				let at = 4 * row + b;
@@ -668,15 +754,15 @@ impl Coder<'_> {
 		if mb.total[..16].iter().any(|&t| t > 0) {
 			mb.cbp = 15;
 		}
-		mb.dc = quant_luma_dc(coefficients, self.qp);
+		mb.dc = quant_luma_dc(coefficients, self.step.qp);
 		let mut dc = [0; 16];
-		transform::luma_dc(&mb.dc, self.qp, FLAT_4X4[0], &mut dc)?;
+		transform::luma_dc(&mb.dc, self.step.qp, FLAT_4X4[0], &mut dc)?;
 		for (at, dc) in dc.into_iter().enumerate() {
 			if dc == 0 && mb.total[at] == 0 {
 				continue;
 			}
 			let (x, y) = (x0 + 4 * (at % 4), 4 * (at / 4));
-			add(&mut self.planes[0], x, y, &mb.luma[raster(at)], self.qp, Some(dc))?;
+			add(&mut self.planes[0], x, y, &mb.luma[raster(at)], self.step.qp, Some(dc))?;
 		}
 		Ok(())
 	}
@@ -715,12 +801,12 @@ impl Coder<'_> {
 
 	/// Quantizes both chroma blocks at `x0` into `mb`, from their prediction in the row.
 	fn quant_chroma(&self, x0: usize, mb: &mut Mb) {
-		let qpc = chroma_qp(self.qp);
+		let qpc = chroma_qp(self.step.qp);
 		let mut chroma = 0;
 		let quant = if mb.kind.intra() {
-			&self.chroma_ac
+			&self.step.chroma_ac
 		} else {
-			&self.inter_chroma
+			&self.step.inter_chroma
 		};
 		for c in 0..2 {
 			let levels = self.quantize_chroma(x0, c, quant);
@@ -743,7 +829,7 @@ impl Coder<'_> {
 		if mb.cbp >> 4 == 0 {
 			return Ok(());
 		}
-		let qpc = chroma_qp(self.qp);
+		let qpc = chroma_qp(self.step.qp);
 		for c in 0..2 {
 			let plane = &mut self.planes[1 + c];
 			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, FLAT_4X4[0])?;
@@ -804,7 +890,9 @@ impl Coder<'_> {
 			bottom: [12, 13, 14, 15, 18, 19, 22, 23].map(total),
 			luma: luma.data[at(luma, 16 * mx, 15)..][..16].try_into().expect("a row"),
 			chroma: [cb, cr].map(|plane| plane.data[at(plane, 8 * mx, 7)..][..8].try_into().expect("a row")),
-			qp: if mb.kind == Kind::Pcm { 0 } else { self.qp as i8 },
+			qp: cabac::codes_qp(mb).then_some(self.step.qp as u8),
+			pcm: mb.kind == Kind::Pcm,
+			transform_8x8: mb.transform_8x8,
 			coded: (0..16).fold(0, |coded, blk| coded | u16::from(mb.total[blk] > 0) << blk),
 			syntax: Neighbour::new(mb),
 		}

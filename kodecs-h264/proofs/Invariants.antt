@@ -315,6 +315,8 @@ transform_scalar-quant = record {
 abbrev pub encode_cabac-impl-States-count {𝓁} : given.encode_cabac-impl-States-count-given {𝓁, _}
 encode_cabac-impl-States-count = record {
   loop-op = λ now. (256 ≤ now.self.old.range) × (now.self.old.range < 512);
+  unary = λ now. (256 ≤ now.self.old.range) × (now.self.old.range < 512);
+  unary-measure = λ now. now.unary-end - now.i;
 }
 
 abbrev pub encode_cabac-impl-RowBins-bypass {𝓁} : given.encode_cabac-impl-RowBins-bypass-given {𝓁, _}
@@ -335,9 +337,25 @@ encode_cabac-impl-RowBins-block = record {
   coeff = λ now. (now.first ≤ 4) × (now.rest ≤ 9);
 }
 
+abbrev pub encode_cabac-impl-RowBins-block8 {𝓁} : given.encode_cabac-impl-RowBins-block8-given {𝓁, _}
+encode_cabac-impl-RowBins-block8 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 64 - now.i;
+  trailing = λ now. now.count ≤ 64;
+  trailing-measure = λ now. now.count;
+  positions = λ _. ⊤;
+  positions-measure = λ now. now.positions-end - now.i;
+  prefix = λ _. ⊤;
+  prefix-measure = λ now. now.prefix-end - now.j;
+  coeff-measure = λ now. now.coeff-end - now.n;
+  coeff = λ now. (now.first ≤ 4) × (now.rest ≤ 9);
+}
+
 abbrev pub encode_cabac-impl-Writer-code {𝓁} : given.encode_cabac-impl-Writer-code-given {𝓁, _}
 encode_cabac-impl-Writer-code = record {
   loop-op = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
+  unary = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
+  unary-measure = λ now. now.unary-end - now.i;
 }
 
 abbrev pub encode_cabac-impl-Writer-add {𝓁} : given.encode_cabac-impl-Writer-add-given {𝓁, _}

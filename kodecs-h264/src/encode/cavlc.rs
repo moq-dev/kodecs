@@ -35,6 +35,16 @@ fn tables() -> api::CavlcTables<'static> {
 	api::cavlc_tables(&TOKENS, &ZEROS, &ZEROS_DC, &RUNS, &CBP_INTRA, &CBP_INTER).expect("fixed CAVLC table dimensions")
 }
 
+/// CAVLC codes `mb`'s own `mb_qp_delta`, and has no 8x8 transform.
+fn view<'a>(ctx: &Context, mb: &'a Mb) -> api::CabacMb<'a> {
+	let slice = super::cabac::Slice {
+		refs: ctx.refs[0],
+		qp: 0,
+		high: false,
+	};
+	super::cabac::view_with(mb, slice)
+}
+
 fn context(ctx: &Context) -> CavlcContext {
 	CavlcContext {
 		p: ctx.p,
@@ -52,20 +62,11 @@ pub fn residual_block(w: &mut BitWriter, nc: i32, kind: Block, coeff: &[i32; 16]
 
 #[cfg(test)]
 pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
-	api::write(
-		w,
-		tables(),
-		&context(ctx),
-		crate::encode::cabac::view_with_refs(mb, ctx.refs[0]),
-	)
+	api::write(w, tables(), &context(ctx), view(ctx, mb))
 }
 
 pub(super) fn push_row(row: &mut api::RowBits, ctx: &Context, mb: &Mb) -> Result<(), Error> {
-	row.push(
-		tables(),
-		&context(ctx),
-		crate::encode::cabac::view_with_refs(mb, ctx.refs[0]),
-	)
+	row.push(tables(), &context(ctx), view(ctx, mb))
 }
 
 #[cfg(test)]

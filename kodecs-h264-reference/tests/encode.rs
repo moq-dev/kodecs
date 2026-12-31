@@ -215,6 +215,12 @@ fn kodecs_main() {
 	check_profile(Profile::Main);
 }
 
+/// The same in High, with both transforms.
+#[test]
+fn kodecs_high() {
+	check_profile(Profile::High);
+}
+
 fn check_profile(profile: Profile) {
 	let open = |settings: &Settings| kodecs::Encoder::with_profile(settings, profile).unwrap();
 	for source in sources() {
@@ -301,6 +307,8 @@ fn kodecs_rate() {
 			("constant", Profile::ConstrainedBaseline, constant),
 			("Main variable", Profile::Main, variable),
 			("Main constant", Profile::Main, constant),
+			("High variable", Profile::High, variable),
+			("High constant", Profile::High, constant),
 		] {
 			let mut config = Config::new(width as u32, height as u32, source.fps);
 			config.rate = rate;
@@ -339,7 +347,7 @@ fn kodecs_variable_camera_quality_rises() {
 	use kodecs_h264::encode::{Config, Rate as KodecsRate};
 
 	let source = Source::open("camera-1080p").unwrap();
-	for profile in [Profile::ConstrainedBaseline, Profile::Main] {
+	for profile in [Profile::ConstrainedBaseline, Profile::Main, Profile::High] {
 		let (mut previous_psnr, mut previous_ssim) = (None, None);
 		for target in [5_000_000, 6_000_000, 7_000_000, 8_000_000, 9_000_000, 10_000_000] {
 			let mut config = Config::new(
@@ -424,7 +432,8 @@ fn idr_telemetry(source: &Source, encoded: &Encoded, target: u32) -> Vec<(usize,
 }
 
 /// The still-source quality at the midpoint rung remains at least the pre-change quarter-window
-/// baseline in both rate modes. The thresholds are rounded down by 0.01 dB from that measurement.
+/// baseline in both rate modes. The thresholds are rounded down by 0.01 dB from that measurement, and High's from its
+/// first.
 #[test]
 fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 	use std::num::{NonZeroU32, NonZeroUsize};
@@ -434,19 +443,23 @@ fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 	let minimum = |name: &str, profile| match (name, profile) {
 		("screen-720p", Profile::ConstrainedBaseline) => 43.37,
 		("screen-720p", Profile::Main) => 47.53,
+		("screen-720p", Profile::High) => 47.51,
 		("screen-1080p", Profile::ConstrainedBaseline) => 56.83,
 		("screen-1080p", Profile::Main) => 56.94,
+		("screen-1080p", Profile::High) => 55.96,
 		("slides-720p", Profile::ConstrainedBaseline) => 68.93,
 		("slides-720p", Profile::Main) => 70.28,
+		("slides-720p", Profile::High) => 69.73,
 		("slides-1080p", Profile::ConstrainedBaseline) => 51.83,
 		("slides-1080p", Profile::Main) => 76.83,
+		("slides-1080p", Profile::High) => 75.57,
 		_ => panic!("no still-source threshold for {name} {profile:?}"),
 	};
 	for name in ["screen-720p", "screen-1080p", "slides-720p", "slides-1080p"] {
 		let source = Source::open(name).unwrap();
 		let pixels = (source.frames[0].width * source.frames[0].height) as u64;
 		let target = (8_000_000 * pixels / (1920 * 1080)) as u32;
-		for profile in [Profile::ConstrainedBaseline, Profile::Main] {
+		for profile in [Profile::ConstrainedBaseline, Profile::Main, Profile::High] {
 			for rate in [
 				KodecsRate::Variable {
 					bitrate: NonZeroU32::new(target).unwrap(),

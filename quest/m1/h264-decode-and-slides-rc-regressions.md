@@ -10,8 +10,7 @@ Constrained Baseline `slides-1080p/6000k` rate-control quality inversion
 (PSNR `51.01 dB -> 48.07 dB` at ~2.2 Mbps) reproduced on `#933`.
 
 Non-goals: relaxing bit-exact conformance or introducing handwritten `unsafe`
-SIMD; blocking the already-open `m2/h264-beat-x264-live` encoder frontier PRs
-(`#938`, `#939`); fixing `x86_64` binary-size bloat from crate-wide
+SIMD; blocking the encoder frontier PRs (`#938`, `#939`); fixing `x86_64` binary-size bloat from crate-wide
 `avx2 = true` (owned by
 [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) via
 `avx2-roots`).
@@ -73,4 +72,3 @@ Decided 2026-12-31 (maintainer, `/quest-plan` 24h audit):
 ## Related
 
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - reclaims `x86_64` H.264 binary size bloat via `avx2-roots`
-- [h264-beat-x264-live](/quest/m2/h264-beat-x264-live/README.md) - parallel `m2` encoder quality quests

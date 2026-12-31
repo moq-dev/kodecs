@@ -1,4 +1,4 @@
-//! Constrained Baseline or Main at a fixed QP or a target bitrate, with bounded reference pictures.
+//! Constrained Baseline, Main or High at a fixed QP or a target bitrate, with bounded reference pictures.
 #![forbid(unsafe_code)]
 
 mod bits;
@@ -29,7 +29,6 @@ use crate::decode::macroblock::{Context, Mb};
 use crate::decode::mc::{PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
-use crate::decode::tables::chroma_qp;
 use crate::dpb::{Dpb, Late, Limits as DpbLimits, Picture as DpbPicture};
 use crate::syntax::write::{nal, slice_bits};
 use crate::syntax::{
@@ -40,8 +39,8 @@ use crate::syntax::{
 use bits::Bits;
 use cabac::Overflow;
 use halves::Halves;
-use kernels::{INTRA, Quant};
-use macroblock::{Coder, Source};
+use kernels::INTRA;
+use macroblock::{Coder, Source, Step};
 use rate::Control;
 use scroll::Scroll;
 use slice::{Row, Slice};
@@ -61,9 +60,17 @@ const LOG2_MAX_FRAME_NUM: u8 = 4;
 /// the screens 10% and 18% and the slides 4% and 5% of BD-rate, and would cost the camera's 7%.
 const RENDERED: (f64, u32) = (0.7, 12);
 
-/// The QP up to which a rendered frame codes as any other. Bits weigh the least they can up to here, so
-/// only the rounding would differ, and live bitrates reach these QPs once a slide has settled. There
-/// the wider rounding lost slides-1080p over 1 dB at both of its live bitrates.
+/// What a bit weighs against squared error at QP 12 in a camera's frame, and in a [rendered](Source::rendered) one.
+///
+/// Measured like [`RENDERED`] on the High profile. A camera's error goes on into later frames, so a bit weighs less than
+/// the 0.85 of a frame coded alone: that cost 3% more BD-rate by PSNR. At QPs 22 to 37 the rendered sources gained
+/// up to 4, but at live bitrates 2 did best.
+const ERROR: [f64; 2] = [0.4, 2.0];
+
+/// The QP up to which a rendered frame takes a camera's weight against SATD, and its rounding. Bits weigh the least they
+/// can against SATD up to here, so only the rounding would differ, and live bitrates reach these QPs once a slide has
+/// settled. There the wider rounding lost slides-1080p over 1 dB at both of its live bitrates. [`ERROR`] applies at
+/// every QP.
 const MIN_RENDERED_QP: u8 = 12;
 
 /// The profile an [`Encoder`]'s stream conforms to, which decides the tools it codes with.
@@ -75,6 +82,9 @@ pub enum Profile {
 	ConstrainedBaseline,
 	/// Main, coding with CABAC, which takes fewer bits for the same quality and more time to decode.
 	Main,
+	/// High, which adds an 8x8 transform to Main, and at a bitrate spends each frame's bits where its flat areas
+	/// show them. It takes the fewest bits, and more time to encode.
+	High,
 }
 
 /// What [`Encoder::encode`] appended.
@@ -235,7 +245,7 @@ enum Spend {
 	Rate(Control),
 }
 
-/// An H.264 encoder writing Constrained Baseline or Main streams at a fixed QP or a target bitrate.
+/// An H.264 encoder writing Constrained Baseline, Main or High streams at a fixed QP or a target bitrate.
 ///
 /// Feed it 8-bit 4:2:0 frames with [`encode`](Self::encode). The first frame and each requested
 /// key frame start a new sequence with the SPS, PPS and an IDR picture. Each other frame is a P
@@ -324,8 +334,12 @@ impl Encoder {
 			Profile::ConstrainedBaseline => (syntax::Profile::Baseline, 0xc0),
 			// constraint_set1_flag.
 			Profile::Main => (syntax::Profile::Main, 0x40),
+			Profile::High => (syntax::Profile::High, 0),
 		};
-		let cabac = config.profile == Profile::Main;
+		let (cabac, high) = (
+			config.profile != Profile::ConstrainedBaseline,
+			config.profile == Profile::High,
+		);
 		let log2_max_frame_num = if config.max_num_ref_frames == 16 {
 			LOG2_MAX_FRAME_NUM + 1
 		} else {
@@ -372,6 +386,7 @@ impl Encoder {
 		let pps = PpsBuilder::new(&sps)
 			.pic_init_qp(init_qp.into())
 			.entropy_coding_mode(cabac)
+			.transform_8x8_mode(high)
 			.build()?;
 		let format = Format::new(&sps)?;
 		let width = 16 * width_mbs as usize;
@@ -895,19 +910,26 @@ impl Encoder {
 			left: [-1; 8],
 			top: [-1; 8],
 		};
-		let (lambda, rounding) = if src.rendered && qp > MIN_RENDERED_QP {
+		let (weight, rounding) = if src.rendered && qp > MIN_RENDERED_QP {
 			RENDERED
 		} else {
 			(1.0, INTRA)
 		};
-		// Bits against SATD, rather than the squared error `2^((QP - 12) / 3)` weighs.
-		let lambda = (lambda * ((f64::from(qp) - 12.0) / 6.0).exp2()).round().max(1.0) as u32;
+		let error = ERROR[usize::from(src.rendered)];
+		let steps: Vec<_> = (0..=51).map(|qp| Step::new(qp, weight, error, rounding)).collect();
+		let qps = match self.spend {
+			// QP 51 is the last resort for a frame that must be small, whatever shows.
+			Spend::Rate(_) if self.pps.transform_8x8_mode && qp < 51 => src.adapt(qp),
+			_ => vec![qp; width_mbs * height_mbs],
+		};
 		let mut slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into())?;
 		let bits = slice
 			.states()
 			.map_or_else(Bits::cavlc, |states| Bits::cabac(ctx.p, &states));
 		let states = Mutex::new(slice.states());
 		let threads = if exact { 1 } else { self.workers.len() };
+		// The last macroblock's before the row.
+		let mut last_qp = qp;
 		let stopped = rows::run(
 			&mut self.workers[..threads],
 			width_mbs,
@@ -928,15 +950,12 @@ impl Encoder {
 					},
 					y: row.y,
 					planes: &mut worker.planes,
-					qp: qp.into(),
-					lambda,
+					steps: &steps,
+					qps: &qps,
+					step: &steps[usize::from(qp)],
 					bits: &bits,
-					luma: Quant::new(qp.into(), true, INTRA),
-					luma_ac: Quant::new(qp.into(), false, INTRA),
-					chroma_ac: Quant::new(chroma_qp(qp.into()), false, INTRA),
-					inter: Quant::new(qp.into(), true, rounding),
-					inter_chroma: Quant::new(chroma_qp(qp.into()), false, rounding),
 					max_vmv: self.max_vmv,
+					high: self.pps.transform_8x8_mode,
 				};
 				worker
 					.row
@@ -965,7 +984,7 @@ impl Encoder {
 				}
 				self.fractional[row.y] = row.done().filter(|coded| coded.fractional()).count();
 				for (addr, coded) in (row.y * width_mbs..).zip(row.done()) {
-					coded.store(addr, pic.tag, &mut pic.motion, &mut self.mbs);
+					coded.store(addr, &mut last_qp, &mut pic.motion, &mut self.mbs);
 				}
 				for (plane, coded) in pic.planes.iter_mut().zip(&worker.planes) {
 					let samples = coded.height * coded.stride;

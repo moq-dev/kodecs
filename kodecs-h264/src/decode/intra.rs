@@ -32,7 +32,7 @@ pub fn pred4x4(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) ->
 	predict(plane, x, y, 4, mode, edges)
 }
 
-#[cfg(any(test, feature = "internals"))]
+#[cfg(any(test, feature = "encode", feature = "internals"))]
 pub fn pred8x8(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	predict(plane, x, y, 8, mode, edges)
 }

@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::cabac::{Neighbour, Overflow, RowBins, States, Writer, zero_words};
+use super::cabac::{self, Neighbour, Overflow, RowBins, States, Writer, zero_words};
 use super::cavlc;
 use crate::api;
 #[cfg(test)]
@@ -39,11 +39,19 @@ impl Row {
 	}
 
 	/// Adds the row's next macroblock, between the CABAC syntax of its neighbours `near`. Fails with
-	/// `Range`, adding nothing, on one `I_PCM` should code instead.
-	pub fn push(&mut self, ctx: &Context, near: [Option<&Neighbour>; 2], mb: &Mb) -> Result<(), Error> {
+	/// `Range`, adding nothing, on one `I_PCM` should code instead. A CAVLC slice has one QP, so only CABAC
+	/// takes the macroblock's `qp`.
+	pub fn push(&mut self, ctx: &Context, near: [Option<&Neighbour>; 2], qp: u8, mb: &Mb) -> Result<(), Error> {
 		match self {
 			Self::Cavlc(row) => row.write(ctx, mb),
-			Self::Cabac(row) => row.push_with_refs(ctx.p, near, ctx.refs[0], mb),
+			Self::Cabac(row) => {
+				let slice = cabac::Slice {
+					refs: ctx.refs[0],
+					qp,
+					high: ctx.transform_8x8,
+				};
+				row.push_with(ctx.p, near, slice, mb)
+			}
 		}
 	}
 }

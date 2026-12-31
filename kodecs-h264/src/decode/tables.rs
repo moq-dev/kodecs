@@ -230,7 +230,7 @@ pub const CBP_INTER: [u8; 48] = [
 pub const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// The 8x8 zig-zag scan (Figure 8-9, frame): scan position to raster index.
-#[cfg(test)]
+#[cfg(any(test, feature = "encode"))]
 pub const ZIGZAG_8X8: [u8; 64] = [
 	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
 	28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54,
@@ -627,7 +627,7 @@ pub const CABAC_INIT: [[(i8, i8); 4]; 276] = [
 
 /// CABAC initialization for progressive 8x8 transforms, ctxIdx 399 to 435 (Tables 9-16, 9-24).
 #[rustfmt::skip]
-#[cfg(test)]
+#[cfg(any(test, feature = "encode"))]
 pub const CABAC_INIT_8X8: [[(i8, i8); 4]; 37] = [
 	[(31, 21), (12, 40), (25, 32), (21, 33)], // 399
 	[(31, 31), (11, 51), (21, 49), (19, 50)], // 400
@@ -669,14 +669,14 @@ pub const CABAC_INIT_8X8: [[(i8, i8); 4]; 37] = [
 ];
 
 /// Significant coefficient context increments by 8x8 scan position (Table 9-43).
-#[cfg(test)]
+#[cfg(any(test, feature = "encode"))]
 pub const SIGNIFICANT_8X8: [usize; 63] = [
 	0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7, 7, 6, 11, 12, 13,
 	11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12,
 ];
 
 /// Last coefficient context increments by 8x8 scan position (Table 9-43).
-#[cfg(test)]
+#[cfg(any(test, feature = "encode"))]
 pub const LAST_8X8: [usize; 63] = [
 	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
 	3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,

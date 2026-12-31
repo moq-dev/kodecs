@@ -2,7 +2,7 @@
 
 Clean-room H.264 in Rust and Rattle under MIT or Apache-2.0, with the included
 `rbsp` implementation under BSD-3-Clause. Decode progressive 8-bit 4:2:0
-through High profile, encode Constrained Baseline or Main I and P pictures,
+through High profile, encode Constrained Baseline, Main or High I and P pictures,
 or parse and write bitstreams without enabling either codec. The decoder
 matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
 bit for bit. Its cores, from the bits to the reconstructed samples, are native Rattle, whose
@@ -116,7 +116,12 @@ wire `level_idc` via `Sps::effective_level`).
   codes with CAVLC, or `Profile::Main`, which codes with CABAC. On this
   repository's camera, screen and slide sources at QPs 22 to 37, Main took 13 to
   30% fewer bits than Constrained Baseline at the same PSNR, and at live bitrates
-  0.9 to 1.1 times as long a P picture.
+  0.9 to 1.1 times as long a P picture. `Profile::High` adds an 8x8 transform with
+  its own intra prediction, and chooses residuals by their squared error and CABAC
+  bits. At a bitrate it also lowers the QP of a camera frame's flat macroblocks, from
+  that frame alone, so it adds no delay. High took another 13 and 15% fewer bits
+  than Main on the camera sources and 2 and 20% on the screens, saved nothing on
+  the slides, and took about 1.3 times as long.
   `reconstruction()` returns the deblocked picture. Tests compare it bit for
   bit with this decoder, FFmpeg, and OpenH264. `Config::threads`, 1 by default,
   codes rows of macroblocks at once on that many threads, started by each call
@@ -178,7 +183,7 @@ leaving the destination unchanged on rejected predictions and single edges.
 Tests compare the generated vector paths with the scalar equations for
 prediction, boundary strength and filtering.
 
-The Main encoder's CABAC emitter runs in Rattle too. Its MIR proofs cover
+The Main and High encoders' CABAC emitter runs in Rattle too. Its MIR proofs cover
 termination and safety from macroblock binarization through byte output,
 the normalized interval and pending-bit bounds, the 3200-bit overflow test
 and the minimum number of `cabac_zero_word`s. Tests compare the emitted bins

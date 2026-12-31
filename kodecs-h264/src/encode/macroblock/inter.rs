@@ -342,7 +342,7 @@ impl<'a> Coder<'a> {
 	fn range(&self, contexts: [usize; 2], ref_idx: u8) -> Range<'a> {
 		Range {
 			max: [MAX_MV, self.max_vmv],
-			lambda: self.lambda,
+			lambda: self.step.lambda,
 			bits: self.bits,
 			contexts,
 			refs: self.references.len().try_into().unwrap_or(u8::MAX),
@@ -423,13 +423,13 @@ impl Coder<'_> {
 	/// level, leaving the luma's prediction.
 	pub(super) fn probe_skip(&mut self, x: usize, reference: &Picture, halves: &Halves, mv: Mv) -> bool {
 		self.predict_luma((x, 0), (16, 16), reference, halves, mv);
-		if (0..4).any(|row| self.quantize_luma(x, row, &self.inter).coded != 0) {
+		if (0..4).any(|row| self.quantize_luma(x, row, &self.step.inter).coded != 0) {
 			return false;
 		}
 		self.predict_chroma((x, 0), (16, 16), reference, mv);
 		(0..2).all(|c| {
-			let levels = self.quantize_chroma(x / 2, c, &self.inter_chroma);
-			levels.coded == 0 && quant_chroma_dc(levels.dc, chroma_qp(self.qp)) == [0; 4]
+			let levels = self.quantize_chroma(x / 2, c, &self.step.inter_chroma);
+			levels.coded == 0 && quant_chroma_dc(levels.dc, chroma_qp(self.step.qp)) == [0; 4]
 		})
 	}
 
@@ -503,7 +503,7 @@ impl Coder<'_> {
 			.get(usize::from(ref_idx))
 			.map(|reference| &reference.scroll)
 			&& self.src.rendered
-			&& best.0.min(deviation) > SCROLL_FLOOR * self.lambda
+			&& best.0.min(deviation) > SCROLL_FLOOR * self.step.lambda
 			&& best.0 > deviation / 2
 			&& let Some((bound, mv)) = scroll.nearest(plane, src, (x, y))
 			&& bound < far
@@ -556,7 +556,7 @@ impl Coder<'_> {
 	/// vector and the best the whole's search tried for it, then pairs of them share one's vector.
 	pub(super) fn split(&self, x: usize, candidate: &mut Candidate<'_>) {
 		let split: u32 = candidate.quads.iter().map(|q| q.0).sum();
-		if split + SPLIT_BITS * self.lambda >= candidate.sad || candidate.cost <= SPLIT_FLOOR * self.lambda {
+		if split + SPLIT_BITS * self.step.lambda >= candidate.sad || candidate.cost <= SPLIT_FLOOR * self.step.lambda {
 			return;
 		}
 		let starts = candidate.quads.map(|q| q.1);
@@ -637,12 +637,27 @@ impl Coder<'_> {
 			mb.mvd[0][i][0] = [mv[0] - mvp[0], mv[1] - mvp[1]];
 			mb.ref_idx[0][i] = candidate.ref_idx;
 		}
+		if self.high {
+			self.inter_luma(x0, mb)?;
+		} else {
+			self.inter_luma4(x0, mb)?;
+		}
+		self.chroma_residual(x0 / 2, mb)?;
+		// Leaving out a residual that isn't worth its bits can leave what a skipped macroblock is.
+		if self.high && mb.cbp == 0 && shape == Shape::Whole && candidate.ref_idx == 0 && mvs[0] == predictors.skip {
+			start(mb, Kind::Skip);
+		}
+		Ok(())
+	}
+
+	/// Codes the luma of the inter macroblock at `x0` from its prediction in the row, by 4x4 transforms.
+	pub(super) fn inter_luma4(&mut self, x0: usize, mb: &mut Mb) -> Result<(), Error> {
 		for row in 0..4 {
-			let levels = self.quantize_luma(x0, row, &self.inter);
+			let levels = self.quantize_luma(x0, row, &self.step.inter);
 			for b in 0..4 {
 				self.luma4x4(mb, 4 * row + b, &levels, b, x0 + 4 * b, 4 * row)?;
 			}
 		}
-		self.chroma_residual(x0 / 2, mb)
+		Ok(())
 	}
 }

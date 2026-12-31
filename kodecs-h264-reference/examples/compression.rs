@@ -462,6 +462,7 @@ fn format_profile(profile: Profile) -> &'static str {
 	match profile {
 		Profile::ConstrainedBaseline => "ConstrainedBaseline",
 		Profile::Main => "Main",
+		Profile::High => "High",
 		_ => "unknown",
 	}
 }

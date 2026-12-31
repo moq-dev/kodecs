@@ -7,17 +7,27 @@ use std::fmt;
 pub use crate::api::zero_words;
 use crate::api::{self, CabacError, CabacKind};
 use crate::decode::macroblock::{Kind, Mb};
-use crate::decode::tables::CABAC_INIT;
+use crate::decode::tables::{CABAC_INIT, CABAC_INIT_8X8};
 use crate::syntax::Error;
 use crate::syntax::write::BitWriter;
 
+/// Where the 8x8 transform's contexts (ctxIdx 399 to 435) follow the others.
+pub const TRANSFORM_8X8: usize = CABAC_INIT.len();
+
+/// How many contexts a slice codes with.
+pub const CONTEXTS: usize = TRANSFORM_8X8 + CABAC_INIT_8X8.len();
+
 /// The I and P (cabac_init_idc 0) columns of the decoder's initialization table.
 /// Rattle accepts slices of arrays, so unpack the Rust tuples at compile time.
-const INIT: [[[i8; 2]; 276]; 2] = {
-	let mut init = [[[0; 2]; 276]; 2];
+const INIT: [[[i8; 2]; CONTEXTS]; 2] = {
+	let mut init = [[[0; 2]; CONTEXTS]; 2];
 	let mut i = 0;
-	while i < 276 {
-		let [(m, n), (p, q), ..] = CABAC_INIT[i];
+	while i < CONTEXTS {
+		let [(m, n), (p, q), ..] = if i < TRANSFORM_8X8 {
+			CABAC_INIT[i]
+		} else {
+			CABAC_INIT_8X8[i - TRANSFORM_8X8]
+		};
 		init[0][i] = [m, n];
 		init[1][i] = [p, q];
 		i += 1;
@@ -30,7 +40,7 @@ pub struct States(api::States);
 
 impl States {
 	pub fn new(p: bool, qp: i32) -> Self {
-		Self(api::States::new(&INIT[usize::from(p)], qp).expect("276 initialization pairs"))
+		Self(api::States::new(&INIT[usize::from(p)], qp).expect("an initialization pair for each context"))
 	}
 
 	/// The untrusted RDO estimate. The least probable symbol's probability falls
@@ -43,11 +53,19 @@ impl States {
 }
 
 pub(super) fn view(mb: &Mb) -> api::CabacMb<'_> {
-	view_with_refs(mb, 1)
+	view_with(
+		mb,
+		Slice {
+			refs: 1,
+			qp: 0,
+			high: false,
+		},
+	)
 }
 
-pub(super) fn view_with_refs(mb: &Mb, refs: u8) -> api::CabacMb<'_> {
-	let kind = match mb.kind {
+#[inline(always)]
+fn kind(mb: &Mb) -> CabacKind {
+	match mb.kind {
 		Kind::Skip => CabacKind::Skip,
 		Kind::Pcm => CabacKind::Pcm,
 		Kind::INxN => CabacKind::NxN,
@@ -57,17 +75,36 @@ pub(super) fn view_with_refs(mb: &Mb, refs: u8) -> api::CabacMb<'_> {
 		Kind::Inter8x16 => CabacKind::Tall,
 		Kind::Inter8x8 { ref0: false } => CabacKind::Inter8,
 		_ => CabacKind::Unsupported,
-	};
+	}
+}
+
+/// What a macroblock's syntax takes from outside it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Slice {
+	/// The active references of list 0.
+	pub refs: u8,
+	/// The macroblock's QP, which CABAC codes as its difference from the last one's.
+	pub qp: u8,
+	/// `transform_8x8_mode_flag`.
+	pub high: bool,
+}
+
+// Inlined, with what it calls, since every macroblock takes it twice: calls cost all profiles 2% of their instructions.
+#[inline(always)]
+pub(super) fn view_with(mb: &Mb, slice: Slice) -> api::CabacMb<'_> {
 	api::macroblock(
-		kind,
+		kind(mb),
 		&mb.sub,
 		&mb.rem_modes,
 		mb.chroma_mode,
 		&mb.mvd[0],
-		refs,
+		slice.refs,
 		&mb.ref_idx,
 		mb.cbp,
 		mb.qp_delta,
+		slice.qp,
+		slice.high,
+		mb.transform_8x8,
 		&mb.dc,
 		&mb.luma,
 		&mb.chroma_dc,
@@ -108,6 +145,11 @@ impl Neighbour {
 	}
 }
 
+/// Whether `mb` codes its QP. One without a residual keeps the last macroblock's (7.4.5).
+pub fn codes_qp(mb: &Mb) -> bool {
+	api::codes_qp(kind(mb), mb.cbp)
+}
+
 pub struct RowBins(api::RowBins);
 
 impl fmt::Debug for RowBins {
@@ -140,12 +182,17 @@ impl RowBins {
 
 	#[cfg(test)]
 	pub fn push(&mut self, p: bool, near: [Option<&Neighbour>; 2], mb: &Mb) -> Result<(), Error> {
-		self.push_with_refs(p, near, 1, mb)
+		let slice = Slice {
+			refs: 1,
+			qp: 26,
+			high: false,
+		};
+		self.push_with(p, near, slice, mb)
 	}
 
-	pub fn push_with_refs(&mut self, p: bool, near: [Option<&Neighbour>; 2], refs: u8, mb: &Mb) -> Result<(), Error> {
+	pub fn push_with(&mut self, p: bool, near: [Option<&Neighbour>; 2], slice: Slice, mb: &Mb) -> Result<(), Error> {
 		let [a, b] = near.map(Neighbour::beside);
-		self.0.push(p, a, b, view_with_refs(mb, refs)).map_err(failure)
+		self.0.push(p, a, b, view_with(mb, slice)).map_err(failure)
 	}
 }
 
