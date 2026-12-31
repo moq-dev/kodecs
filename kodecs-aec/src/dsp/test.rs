@@ -79,16 +79,24 @@ fn filters_move_and_restart() {
 	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
 	let mut dsp = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
 	dsp.process_render(&[&[0.25; 160]]).unwrap();
-	dsp.paths[0].shift(2);
-	dsp.cancellers[0].restart(&mut dsp.paths);
+	let echo = dsp.echo.as_mut().unwrap();
+	echo.paths[0].shift(2);
+	echo.cancellers[0].restart(&mut echo.paths);
 	// It has yet to learn an echo.
-	assert!(!dsp.cancellers[0].healthy());
+	assert!(!echo.cancellers[0].healthy());
 }
 
 fn silent_path() -> Vec<Path> {
 	let mut paths = bytemuck::zeroed_vec::<Path>(1);
 	paths[0].init();
 	paths
+}
+
+/// As the processor makes one, which the kernel's own way to start over has to match.
+fn new_canceller() -> Vec<Canceller> {
+	let mut cancellers = bytemuck::zeroed_vec::<Canceller>(1);
+	cancellers[0].init();
+	cancellers
 }
 
 /// After a block that overflows, the canceller goes on bit for bit as a new one does, whatever it had learned.
@@ -103,7 +111,8 @@ fn canceller_starts_over_after_an_overflow() {
 			seed as i32 as f32 / 2_147_483_648.0
 		};
 		let mut renders = bytemuck::zeroed_vec::<Render>(1);
-		let (mut paths, mut canceller) = (silent_path(), Canceller::new());
+		let (mut paths, mut canceller) = (silent_path(), new_canceller());
+		let canceller = &mut canceller[0];
 		let mut past = [0.0; 2080];
 		let (mut fresh, mut found) = (None, false);
 		for frame in 0..200 {
@@ -128,7 +137,7 @@ fn canceller_starts_over_after_an_overflow() {
 				bands[100] = bad;
 				assert!(canceller.cancel(&mut paths, &renders, &mut bands, false));
 				assert_eq!(bands[100].to_bits(), bad.to_bits(), "a recovery passes {bad} on");
-				fresh = Some((silent_path(), Canceller::new()));
+				fresh = Some((silent_path(), new_canceller()));
 				renders = bytemuck::zeroed_vec(1);
 				past.fill(0.0);
 				continue;
@@ -136,6 +145,7 @@ fn canceller_starts_over_after_an_overflow() {
 			let mut expected = bands;
 			assert!(canceller.cancel(&mut paths, &renders, &mut bands, false));
 			if let Some((paths, fresh)) = &mut fresh {
+				let fresh = &mut fresh[0];
 				assert!(fresh.cancel(paths, &renders, &mut expected, false));
 				let state = |x: &Canceller, bands: &[f32; 160]| {
 					let levels = x.levels();
@@ -144,7 +154,7 @@ fn canceller_starts_over_after_an_overflow() {
 				};
 				assert!(bands.iter().all(|x| x.is_finite()));
 				assert!(
-					state(&canceller, &bands) == state(fresh, &expected),
+					state(canceller, &bands) == state(fresh, &expected),
 					"{bad} frame {frame}: {} went out for {}",
 					bands.iter().map(|x| x * x).sum::<f32>(),
 					expected.iter().map(|x| x * x).sum::<f32>()

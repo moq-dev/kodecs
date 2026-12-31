@@ -6,6 +6,7 @@ use crate::{
 };
 pub use api::{IceMode, IceSession, IceState};
 use std::{collections::HashMap, fmt, net::SocketAddr, num::NonZeroU32, panic::RefUnwindSafe, time::Duration};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes a reply takes: a Binding Success to an IPv6 address.
 pub(crate) const REPLY: usize = 76;
@@ -14,7 +15,7 @@ pub(crate) const REPLY: usize = 76;
 #[derive(Clone, PartialEq, Eq)]
 pub struct IceCredentials {
 	username_fragment: String,
-	password: String,
+	password: Zeroizing<String>,
 }
 
 impl fmt::Debug for IceCredentials {
@@ -27,11 +28,10 @@ impl fmt::Debug for IceCredentials {
 
 fn encode(random: &[u8]) -> String {
 	let (chunks, _) = random.as_chunks::<3>();
-	chunks
-		.iter()
-		.flat_map(|&bytes| api::ice_chars(bytes))
-		.map(char::from)
-		.collect()
+	// Growing would leave parts of a password behind.
+	let mut text = String::with_capacity(4 * chunks.len());
+	text.extend(chunks.iter().flat_map(|&bytes| api::ice_chars(bytes)).map(char::from));
+	text
 }
 
 impl IceCredentials {
@@ -48,15 +48,16 @@ impl IceCredentials {
 		}
 		Ok(Self {
 			username_fragment: username_fragment.into(),
-			password: password.into(),
+			password: Zeroizing::new(password.into()),
 		})
 	}
 
 	/// Encode 24 bytes from a cryptographic generator, fresh for each session.
 	pub fn from_random(random: [u8; 24]) -> Self {
+		let random = Zeroizing::new(random);
 		Self {
 			username_fragment: encode(&random[..6]),
-			password: encode(&random[6..]),
+			password: Zeroizing::new(encode(&random[6..])),
 		}
 	}
 
@@ -79,7 +80,7 @@ pub struct IceConfig {
 	pub local: IceCredentials,
 	pub remote: IceCredentials,
 	/// 32 bytes from a cryptographic generator, fresh for each agent. Transaction IDs and the
-	/// tie-breaker derive from it.
+	/// tie-breaker derive from it. [`IceAgent::new`] wipes this copy, and any other is the caller's to wipe.
 	pub secret: [u8; 32],
 	/// The agent's place in an [`IceMux`], so that answers find their way back.
 	pub session: Option<IceSession>,
@@ -132,7 +133,7 @@ pub struct IceAgent {
 	remote: IceCredentials,
 	incoming: String,
 	outgoing: String,
-	secret: [u8; 32],
+	secret: Zeroizing<[u8; 32]>,
 	counter: u64,
 	session: Option<IceSession>,
 }
@@ -178,11 +179,13 @@ fn random(secret: &[u8], counter: u64) -> Random {
 }
 
 impl IceAgent {
-	pub fn new(now: Duration, config: IceConfig) -> Result<Self, Error> {
+	pub fn new(now: Duration, mut config: IceConfig) -> Result<Self, Error> {
+		let secret = Zeroizing::new(config.secret);
+		config.secret.zeroize();
 		if config.locals.is_empty() {
 			return Err(Error::Candidate);
 		}
-		let mut core = api::Agent::new(config.mode, random(&config.secret, 0).tie, millis(now));
+		let mut core = api::Agent::new(config.mode, random(&*secret, 0).tie, millis(now));
 		for local in config.locals {
 			core.add_local(local.try_into()?)?;
 		}
@@ -197,7 +200,7 @@ impl IceAgent {
 			outgoing: format!("{theirs}:{ours}"),
 			local: config.local,
 			remote: config.remote,
-			secret: config.secret,
+			secret,
 			counter: 1,
 			session: config.session,
 		})
@@ -210,7 +213,7 @@ impl IceAgent {
 	}
 
 	fn random(&mut self) -> Random {
-		let random = random(&self.secret, self.counter);
+		let random = random(&*self.secret, self.counter);
 		self.counter += 1;
 		random
 	}
@@ -290,7 +293,7 @@ impl IceAgent {
 		let Some(probe) = self.core.next(millis(now)) else {
 			return Ok(None);
 		};
-		let mut random = random(&self.secret, self.counter);
+		let mut random = random(&*self.secret, self.counter);
 		if let Some(session) = self.session {
 			random.transaction[..4].copy_from_slice(&session.slot.to_be_bytes());
 		}
@@ -367,12 +370,13 @@ impl IceMux {
 	/// Add a session and mint its local credentials from 23 bytes of a cryptographic generator.
 	/// Pass both to its [`IceConfig`]. Fails with `Limit` when full.
 	pub fn insert(&mut self, random: [u8; 23]) -> Result<(IceSession, IceCredentials), Error> {
-		let [a, b, c, d, e, password @ ..] = random;
-		let session = self.core.insert([a, b, c, d, e])?;
+		let random = Zeroizing::new(random);
+		let [a, b, c, d, e, password @ ..] = &*random;
+		let session = self.core.insert([*a, *b, *c, *d, *e])?;
 		let fragment = self.core.fragment(session).ok_or(Error::Session)?;
 		let credentials = IceCredentials {
 			username_fragment: fragment.map(char::from).iter().collect(),
-			password: encode(&password),
+			password: Zeroizing::new(encode(password)),
 		};
 		Ok((session, credentials))
 	}

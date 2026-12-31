@@ -18,7 +18,7 @@ exports = [
   "kodecs_aec::adapt::impl-Path::init",
   "kodecs_aec::adapt::impl-Path::shift",
   "kodecs_aec::echo::clips",
-  "kodecs_aec::echo::impl-Canceller::new",
+  "kodecs_aec::echo::impl-Canceller::init",
   "kodecs_aec::echo::impl-Canceller::cancel",
   "kodecs_aec::echo::impl-Canceller::healthy",
   "kodecs_aec::echo::impl-Canceller::levels",

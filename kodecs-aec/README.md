@@ -55,7 +55,14 @@ return loss, and whether the limiter or the microphone saturated.
 
 Choose the stages before constructing the processor. All five are enabled by
 default. Set `high_pass`, `echo_cancellation`, `noise_suppression`, `agc`, or
-`limiter` to `false` in `Config` to bypass a stage for the entire call.
+`limiter` to `false` in `Config` to bypass a stage for the entire call. A bypassed stage
+adds no delay. Without `echo_cancellation` its state, most of the processor's, isn't
+allocated, render is only validated, and `Telemetry::delay_ms` stays zero as nothing
+measures it. Without `high_pass`, `echo_cancellation` and `noise_suppression` capture
+skips the filter bank too, and with all five off it passes through bit for bit.
+
+`AudioProcessor::reset` starts over for another call without allocating, and keeps the
+formats, the stages and both levels. The standalone processors have a `reset` too.
 
 To keep the delay and the adapted echo filter during a call, use
 `set_noise_suppression_aggressiveness(0.0)` to keep the noise or
@@ -74,7 +81,8 @@ estimation based on optimal smoothing and minimum statistics" (2001).
 
 For standalone suppression, split each frame into 16 kHz bands. Keep the same
 splitter and suppressor for successive frames of one channel. The returned
-`BandsMut` borrows the supplied storage until synthesis finishes.
+`BandsMut` borrows the supplied storage until synthesis finishes. A suppressor starts
+over when the rate of the bands changes.
 
 ```rust
 use kodecs_aec::{BandSplitter, FrameRate, NoiseSuppressor};

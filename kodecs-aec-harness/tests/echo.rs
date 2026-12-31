@@ -138,7 +138,7 @@ fn near_end_speech_alone_passes_unchanged() {
 }
 
 #[test]
-fn bypassed_echo_cancellation_still_tracks_delay_without_echo_metrics() {
+fn bypassed_echo_cancellation_measures_nothing() {
 	let far = speech(1, S, 5 * S, 0.1);
 	let mic = convolve(&far, &room(4, S, 320, 0.2, 0.5));
 	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
@@ -148,9 +148,8 @@ fn bypassed_echo_cancellation_still_tracks_delay_without_echo_metrics() {
 	let call = call_with(dsp, stream.rate, &[&far], &[&mic], |_| 1);
 	for t in &call.telemetry {
 		assert_eq!((t.erle_db, t.echo_return_loss_db, t.echo_saturated), (0.0, 0.0, false));
+		assert_eq!(t.delay_ms, 0.0);
 	}
-	let last = call.telemetry.last().unwrap();
-	assert!(last.delay_ms > 10.0, "{last:?}");
 }
 
 #[test]

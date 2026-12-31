@@ -25,6 +25,30 @@ impl Duplex {
 	}
 }
 
+/// The same planes without the stages that a bypass leaves out.
+fn bypassed(noise_suppression: bool) -> Duplex {
+	let stream = Stream::new(FrameRate::Khz48, Channels::Stereo);
+	let mut config = Config::render(stream).capture(stream);
+	config.high_pass = noise_suppression;
+	config.echo_cancellation = false;
+	config.noise_suppression = noise_suppression;
+	Duplex {
+		dsp: AudioProcessor::new(config).unwrap(),
+		render: speech(1, RATE, FRAMES * 480, 0.1),
+		capture: speech(2, RATE, FRAMES * 480, 0.1),
+		frame: 0,
+		planes: [[[0.0; 480]; 2]; 2],
+	}
+}
+
+fn without_echo_cancellation() -> Duplex {
+	bypassed(true)
+}
+
+fn without_bands() -> Duplex {
+	bypassed(false)
+}
+
 /// A stereo 48 kHz call, two seconds in, so that the filters have an echo path and adapt to it.
 fn talking() -> Duplex {
 	let render = speech(1, RATE, FRAMES * 480, 0.1);
@@ -96,6 +120,16 @@ fn silence_after_signal(duplex: &mut Duplex) -> Telemetry {
 
 #[bench(setup = unheard, before = listen)]
 fn muted_microphone(duplex: &mut Duplex) -> Telemetry {
+	duplex.run()
+}
+
+#[bench(setup = without_echo_cancellation, before = talk)]
+fn no_echo_cancellation(duplex: &mut Duplex) -> Telemetry {
+	duplex.run()
+}
+
+#[bench(setup = without_bands, before = talk)]
+fn gain_and_limiter_only(duplex: &mut Duplex) -> Telemetry {
 	duplex.run()
 }
 

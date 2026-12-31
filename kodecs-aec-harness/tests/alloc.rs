@@ -46,8 +46,21 @@ fn no_quantum_allocates() {
 		left[0] += f32::from(u8::from(i % 50 == 0));
 		delays[i / 100] = dsp.process_capture(&mut [&mut left, &mut right]).unwrap().delay_ms;
 	}
+	dsp.reset();
 	assert_eq!(COUNT.get(), before);
 	assert!(delays[0] < 30.0 && delays[1] > 190.0, "{delays:?}");
+}
+
+#[test]
+fn only_echo_cancellation_allocates() {
+	let stream = Stream::new(FrameRate::Khz48, Channels::Stereo);
+	let mut config = Config::render(stream).capture(stream);
+	config.echo_cancellation = false;
+	let before = COUNT.get();
+	let mut dsp = AudioProcessor::new(config).unwrap();
+	dsp.process_render(&[&[0.1; 480], &[0.1; 480]]).unwrap();
+	dsp.process_capture(&mut [&mut [0.1; 480], &mut [0.1; 480]]).unwrap();
+	assert_eq!(COUNT.get(), before);
 }
 
 #[test]

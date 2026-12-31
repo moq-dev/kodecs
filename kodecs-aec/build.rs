@@ -65,7 +65,16 @@ fn main() {
 	// mir2rs has no placement constructor (kixel-ai/snek#713). These records have only
 	// numeric and boolean fields, with no Rattle invariant excluding zero. Have the
 	// derive check all their fields, for both Git and packaged translations.
-	const ZEROABLE: &[&str] = &["Render", "Spectrum", "Aligner", "Band", "Path"];
+	const ZEROABLE: &[&str] = &[
+		"Render",
+		"Spectrum",
+		"Aligner",
+		"Band",
+		"Path",
+		"Canceller",
+		"Suppressor",
+		"Levels",
+	];
 	for file in ["api.rs", "mir.rs"] {
 		let path = out.join(file);
 		let source = fs::read_to_string(&path).unwrap();

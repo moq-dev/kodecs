@@ -96,8 +96,16 @@ impl Resampler {
 		validate(input, self.input.frame_samples(), FILTER_LIMIT)?;
 		length(output, self.output.frame_samples())?;
 		let n = if self.output == FrameRate::Khz16 { 193 } else { 189 };
-		assert!(api::resample(input, output, &mut self.history[..n]));
-		Ok(())
+		kernel(api::resample(input, output, &mut self.history[..n]))
+	}
+
+	/// Start over with silent history.
+	pub fn reset(&mut self) {
+		*self = Self {
+			input: self.input,
+			output: self.output,
+			history: [0.0; 193],
+		};
 	}
 }
 
@@ -106,6 +114,11 @@ fn length(frame: &[f32], n: usize) -> Result<(), Error> {
 		return Err(Error::InvalidFrameLength);
 	}
 	Ok(())
+}
+
+/// Every kernel checks the lengths of its slices before it changes anything, and reports only that.
+fn kernel(fits: bool) -> Result<(), Error> {
+	if fits { Ok(()) } else { Err(Error::InvalidFrameLength) }
 }
 
 /// Each DC blocker's absolute impulse sum is <2, each analysis row's <4 and
@@ -167,12 +180,15 @@ impl TryFrom<usize> for Channels {
 /// Ten milliseconds of contiguous 16 kHz subbands, low first.
 /// Only [`BandSplitter::split`] produces this view into caller-owned storage.
 #[derive(Debug)]
-pub struct BandsMut<'a>(&'a mut [f32]);
+pub struct BandsMut<'a> {
+	rate: FrameRate,
+	samples: &'a mut [f32],
+}
 
 impl BandsMut<'_> {
 	/// Inspect the bands, each containing 160 samples.
 	pub fn as_slice(&self) -> &[f32] {
-		self.0
+		self.samples
 	}
 }
 
@@ -192,6 +208,8 @@ pub struct BandSplitter {
 #[derive(Clone)]
 pub struct NoiseSuppressor {
 	aggressiveness: f32,
+	/// The rate of the bands that the state is of, once there were any.
+	rate: Option<FrameRate>,
 	state: Suppressor,
 }
 
@@ -209,6 +227,7 @@ impl NoiseSuppressor {
 	pub fn new() -> Self {
 		Self {
 			aggressiveness: 0.75,
+			rate: None,
 			state: Suppressor::new(),
 		}
 	}
@@ -238,20 +257,30 @@ impl NoiseSuppressor {
 	}
 
 	/// Suppress noise in ten milliseconds of contiguous 16 kHz bands, as [`BandSplitter`] splits them.
-	/// Rejects samples above 65536.
+	/// Rejects samples above 65536. Bands split at another rate than the last are another stream, for which
+	/// it starts over as [`Self::reset`] does.
 	///
 	/// ```compile_fail,E0308
 	/// let pcm: &mut [f32] = &mut [0.0; 480];
 	/// kodecs_aec::NoiseSuppressor::new().process(pcm).unwrap();
 	/// ```
 	pub fn process(&mut self, bands: &mut BandsMut<'_>) -> Result<(), Error> {
-		validate_samples(bands.0, POWER_LIMIT)?;
-		self.apply(bands.0);
-		Ok(())
+		validate_samples(bands.samples, POWER_LIMIT)?;
+		self.apply(bands.rate, bands.samples)
 	}
 
-	fn apply(&mut self, bands: &mut [f32]) {
-		assert!(self.state.suppress(bands, self.aggressiveness));
+	/// Forget the noise and the delayed samples, and keep the aggressiveness.
+	pub fn reset(&mut self) {
+		self.rate = None;
+		self.state = Suppressor::new();
+	}
+
+	fn apply(&mut self, rate: FrameRate, bands: &mut [f32]) -> Result<(), Error> {
+		if self.rate.is_some_and(|last| last != rate) {
+			self.reset();
+		}
+		self.rate = Some(rate);
+		kernel(self.state.suppress(bands, self.aggressiveness))
 	}
 }
 
@@ -315,14 +344,18 @@ impl Agc2 {
 		for plane in planes.iter() {
 			validate(plane, n, POWER_LIMIT)?;
 		}
-		self.apply(planes);
-		Ok(())
+		self.apply(planes)
 	}
 
-	fn apply(&mut self, planes: &mut [&mut [f32]]) {
-		let (left, rest) = planes.split_first_mut().unwrap();
+	/// Return to a gain of one, and forget the levels of speech and noise. Keep the target.
+	pub fn reset(&mut self) {
+		self.state = Controller::new();
+	}
+
+	fn apply(&mut self, planes: &mut [&mut [f32]]) -> Result<(), Error> {
+		let (left, rest) = planes.split_first_mut().ok_or(Error::InvalidChannels)?;
 		let right = rest.first_mut().map_or(&mut [][..], |x| &mut **x);
-		assert!(self.state.level(left, right, self.target_level));
+		kernel(self.state.level(left, right, self.target_level))
 	}
 }
 
@@ -341,17 +374,32 @@ impl BandSplitter {
 		let n = self.rate.frame_samples();
 		length(storage, n)?;
 		validate(input, n, FILTER_LIMIT)?;
-		assert!(api::analyze(input, storage, &mut self.analysis, false));
-		Ok(BandsMut(storage))
+		self.analyze(input, storage, false)?;
+		Ok(BandsMut {
+			rate: self.rate,
+			samples: storage,
+		})
 	}
 
 	/// Reconstruct one full-rate frame from bands split at this rate.
 	pub fn synthesize(&mut self, bands: &BandsMut<'_>, output: &mut [f32]) -> Result<(), Error> {
 		let n = self.rate.frame_samples();
 		length(output, n)?;
-		validate(bands.0, n, FILTER_LIMIT)?;
-		assert!(api::synthesize(bands.0, output, &mut self.synthesis));
-		Ok(())
+		validate(bands.samples, n, FILTER_LIMIT)?;
+		self.combine(bands.samples, output)
+	}
+
+	/// Start over with silent history.
+	pub fn reset(&mut self) {
+		*self = Self::new(self.rate);
+	}
+
+	fn analyze(&mut self, input: &[f32], bands: &mut [f32], high_pass: bool) -> Result<(), Error> {
+		kernel(api::analyze(input, bands, &mut self.analysis, high_pass))
+	}
+
+	fn combine(&mut self, bands: &[f32], output: &mut [f32]) -> Result<(), Error> {
+		kernel(api::synthesize(bands, output, &mut self.synthesis))
 	}
 }
 
@@ -386,11 +434,16 @@ impl Limiter {
 	/// on either channel, independently of gain recovery from earlier frames.
 	pub fn process(&mut self, planes: &mut [&mut [f32]]) -> Result<bool, Error> {
 		self.validate(planes, f32::MAX)?;
-		Ok(self.apply(planes))
+		self.apply(planes)
 	}
 
-	fn apply(&mut self, planes: &mut [&mut [f32]]) -> bool {
-		let (left, rest) = planes.split_first_mut().unwrap();
+	/// Start over with silence and unity gain.
+	pub fn reset(&mut self) {
+		*self = Self::new(self.rate, self.channels);
+	}
+
+	fn apply(&mut self, planes: &mut [&mut [f32]]) -> Result<bool, Error> {
+		let (left, rest) = planes.split_first_mut().ok_or(Error::InvalidChannels)?;
 		let mut silence = [0.0; 480];
 		let right = rest.first_mut().map_or(&mut silence[..left.len()], |x| &mut **x);
 		let block = self.rate.frame_samples() / 10;
@@ -398,7 +451,7 @@ impl Limiter {
 		for (l, r) in left.chunks_exact_mut(block).zip(right.chunks_exact_mut(block)) {
 			saturated |= api::limit(l, r, &mut self.state);
 		}
-		saturated
+		Ok(saturated)
 	}
 }
 
@@ -411,7 +464,8 @@ pub struct Telemetry {
 	/// Residual suppression doesn't count, so that muting everything can't look good.
 	pub erle_db: f32,
 	/// Estimated render-to-capture delay in milliseconds, counted from the
-	/// `process_render` call to the `process_capture` call.
+	/// `process_render` call to the `process_capture` call. Zero without
+	/// [`Config::echo_cancellation`], which is what estimates it.
 	pub delay_ms: f32,
 	/// Echo return loss in decibels, from render to its echo in capture.
 	pub echo_return_loss_db: f32,
@@ -449,7 +503,8 @@ pub struct Config {
 	pub capture: Stream,
 	/// Block DC and low-frequency rumble in capture.
 	pub high_pass: bool,
-	/// Cancel the echo of render in capture.
+	/// Cancel the echo of render in capture, and measure it for [`Telemetry`].
+	/// Without it, render is only validated.
 	pub echo_cancellation: bool,
 	/// Suppress stationary noise.
 	pub noise_suppression: bool,
@@ -503,22 +558,117 @@ impl RenderConfig {
 #[derive(Clone)]
 pub struct AudioProcessor {
 	render: Stream,
-	render_banks: [BandSplitter; 2],
 	capture_banks: [BandSplitter; 2],
+	/// None when bypassed, as its state is most of the processor's.
+	echo: Option<EchoStage>,
+	suppressors: [NoiseSuppressor; 2],
+	agc: Agc2,
+	limiter: Limiter,
+	high_pass_enabled: bool,
+	noise_suppression_enabled: bool,
+	agc_enabled: bool,
+	limiter_enabled: bool,
+	telemetry: Telemetry,
+}
+
+/// What it takes to cancel echo, and to find its delay.
+#[derive(Clone)]
+struct EchoStage {
+	/// One for each render channel.
+	banks: Vec<BandSplitter>,
 	renders: Vec<Render>,
 	aligner: Box<Aligner>,
 	/// One for each capture channel, and for each of those one path from each render channel.
 	cancellers: Vec<Canceller>,
 	paths: Vec<Path>,
-	suppressors: [NoiseSuppressor; 2],
-	agc: Agc2,
-	limiter: Limiter,
-	high_pass_enabled: bool,
-	echo_cancellation_enabled: bool,
-	noise_suppression_enabled: bool,
-	agc_enabled: bool,
-	limiter_enabled: bool,
-	telemetry: Telemetry,
+}
+
+impl EchoStage {
+	fn new(render: Stream, capture: Channels) -> Self {
+		let (renders, captures) = (render.channels.count(), capture.count());
+		// Large enough that none of it may pass through the stack.
+		let mut stage = Self {
+			banks: vec![BandSplitter::new(render.rate); renders],
+			renders: bytemuck::zeroed_vec(renders),
+			aligner: bytemuck::zeroed_box(),
+			cancellers: bytemuck::zeroed_vec(captures),
+			paths: bytemuck::zeroed_vec(renders * captures),
+		};
+		stage.init();
+		stage
+	}
+
+	/// Set what isn't zero at the start.
+	fn init(&mut self) {
+		self.aligner.settle();
+		self.cancellers.iter_mut().for_each(Canceller::init);
+		self.paths.iter_mut().for_each(Path::init);
+	}
+
+	fn reset(&mut self) {
+		self.banks.iter_mut().for_each(BandSplitter::reset);
+		bytemuck::fill_zeroes(&mut self.renders);
+		bytemuck::write_zeroes(&mut *self.aligner);
+		bytemuck::fill_zeroes(&mut self.cancellers);
+		bytemuck::fill_zeroes(&mut self.paths);
+		self.init();
+	}
+
+	/// Record one valid frame of render.
+	fn hear(&mut self, input: &[&[f32]]) -> Result<(), Error> {
+		let mut scratch = [0.0; 480];
+		for (plane, (bank, render)) in input.iter().zip(self.banks.iter_mut().zip(&mut self.renders)) {
+			let bands = &mut scratch[..plane.len()];
+			bank.analyze(plane, bands, false)?;
+			kernel(render.push(&bands[..160]))?;
+		}
+		Ok(())
+	}
+
+	/// Cancel one frame in place, whose channels have `n` samples each in contiguous bands.
+	fn cancel(&mut self, bands: &mut [f32], n: usize, clipped: [bool; 2]) -> Result<(), Error> {
+		let healthy = self.cancellers.iter().any(Canceller::healthy);
+		let alignment = self.aligner.align(&self.renders, bands, n, healthy);
+		for render in &mut self.renders {
+			render.view(alignment.end);
+		}
+		if alignment.shift != 0 {
+			for path in &mut self.paths {
+				path.shift(alignment.shift);
+			}
+		}
+		let paths = self.paths.chunks_exact_mut(self.renders.len());
+		let channels = bands.chunks_exact_mut(n).zip(clipped);
+		for ((canceller, paths), (bands, clipped)) in self.cancellers.iter_mut().zip(paths).zip(channels) {
+			if alignment.reset {
+				canceller.restart(paths);
+			}
+			kernel(canceller.cancel(paths, &self.renders, bands, clipped))?;
+		}
+		Ok(())
+	}
+
+	/// Everything but whether the limiter saturated.
+	fn measure(&self) -> Telemetry {
+		let mut telemetry = Telemetry {
+			delay_ms: self.aligner.lag() as f32 / 16.0,
+			..Telemetry::default()
+		};
+		let (mut capture, mut residual, mut echo, mut render) = (0.0, 0.0, 0.0, 0.0);
+		for canceller in &self.cancellers {
+			let levels = canceller.levels();
+			capture += levels.capture;
+			residual += levels.residual;
+			echo += levels.echo;
+			render += levels.render;
+			telemetry.echo_saturated |= levels.saturated;
+		}
+		if echo > 0.0 {
+			telemetry.erle_db = decibels(capture, residual);
+			telemetry.echo_return_loss_db = decibels(render, echo);
+		}
+		telemetry
+	}
 }
 
 impl AudioProcessor {
@@ -529,30 +679,34 @@ impl AudioProcessor {
 		let capture = config.capture;
 		let suppressor = NoiseSuppressor::with_aggressiveness(config.noise_suppression_aggressiveness)?;
 		let agc = Agc2::with_target_level(config.agc_target_level)?;
-		let mut aligner = bytemuck::zeroed_box::<Aligner>();
-		aligner.settle();
-		let mut paths = bytemuck::zeroed_vec::<Path>(render.channels.count() * capture.channels.count());
-		for path in &mut paths {
-			path.init();
-		}
 		Ok(Self {
 			render,
-			render_banks: std::array::from_fn(|_| BandSplitter::new(render.rate)),
 			capture_banks: std::array::from_fn(|_| BandSplitter::new(capture.rate)),
-			renders: bytemuck::zeroed_vec(render.channels.count()),
-			aligner,
-			cancellers: vec![Canceller::new(); capture.channels.count()],
-			paths,
+			echo: config
+				.echo_cancellation
+				.then(|| EchoStage::new(render, capture.channels)),
 			suppressors: [suppressor.clone(), suppressor],
 			agc,
 			limiter: Limiter::new(capture.rate, capture.channels),
 			high_pass_enabled: config.high_pass,
-			echo_cancellation_enabled: config.echo_cancellation,
 			noise_suppression_enabled: config.noise_suppression,
 			agc_enabled: config.agc,
 			limiter_enabled: config.limiter,
 			telemetry: Telemetry::default(),
 		})
+	}
+
+	/// Start over for another call, as a new processor would but without allocating. Keep the formats, the
+	/// stages, and both levels as last set.
+	pub fn reset(&mut self) {
+		self.capture_banks.iter_mut().for_each(BandSplitter::reset);
+		if let Some(echo) = &mut self.echo {
+			echo.reset();
+		}
+		self.suppressors.iter_mut().for_each(NoiseSuppressor::reset);
+		self.agc.reset();
+		self.limiter.reset();
+		self.telemetry = Telemetry::default();
 	}
 
 	/// Set how strongly every capture channel suppresses noise, as [`NoiseSuppressor::set_aggressiveness`].
@@ -575,93 +729,55 @@ impl AudioProcessor {
 		if input.len() != self.render.channels.count() {
 			return Err(Error::InvalidChannels);
 		}
-		let n = self.render.rate.frame_samples();
 		for plane in input {
-			validate(plane, n, POWER_LIMIT)?;
+			validate(plane, self.render.rate.frame_samples(), POWER_LIMIT)?;
 		}
-		let mut scratch = [0.0; 480];
-		let banks = self.render_banks.iter_mut().zip(&mut self.renders);
-		for (plane, (bank, render)) in input.iter().zip(banks) {
-			assert!(api::analyze(plane, &mut scratch[..n], &mut bank.analysis, false));
-			assert!(render.push(&scratch[..160]));
-		}
-		Ok(())
+		self.echo.as_mut().map_or(Ok(()), |echo| echo.hear(input))
 	}
 
 	/// Remove DC, echo and noise, level speech, and limit, in place.
 	pub fn process_capture(&mut self, planes: &mut [&mut [f32]]) -> Result<Telemetry, Error> {
 		self.limiter.validate(planes, POWER_LIMIT)?;
-		let n = self.limiter.rate.frame_samples();
-		let mut scratch = [0.0; 960];
-		let bands = &mut scratch[..n * planes.len()];
-		let mut clipped = [false; 2];
-		for (i, plane) in planes.iter().enumerate() {
-			clipped[i] = api::clips(plane);
-			let dest = &mut bands[n * i..][..n];
-			assert!(api::analyze(
-				plane,
-				dest,
-				&mut self.capture_banks[i].analysis,
-				self.high_pass_enabled,
-			));
+		// The filter bank has a delay and a ripple of its own, so only split for a stage that needs bands.
+		if self.high_pass_enabled || self.echo.is_some() || self.noise_suppression_enabled {
+			self.filter(planes)?;
 		}
-		let healthy = self.cancellers.iter().any(Canceller::healthy);
-		let alignment = self.aligner.align(&self.renders, bands, n, healthy);
-		for render in &mut self.renders {
-			render.view(alignment.end);
-		}
-		if alignment.shift != 0 {
-			for path in &mut self.paths {
-				path.shift(alignment.shift);
-			}
-		}
-		let paths = self.paths.chunks_exact_mut(self.render.channels.count());
-		for (i, (canceller, paths)) in self.cancellers.iter_mut().zip(paths).enumerate() {
-			if alignment.reset {
-				canceller.restart(paths);
-			}
-			let bands = &mut bands[n * i..][..n];
-			if self.echo_cancellation_enabled {
-				assert!(canceller.cancel(paths, &self.renders, bands, clipped[i]));
-			}
-			if self.noise_suppression_enabled {
-				self.suppressors[i].apply(bands);
-			}
-			assert!(api::synthesize(bands, planes[i], &mut self.capture_banks[i].synthesis));
-		}
-		self.measure();
+		let mut telemetry = self.echo.as_ref().map(EchoStage::measure).unwrap_or_default();
 		if self.agc_enabled {
-			self.agc.apply(planes);
+			self.agc.apply(planes)?;
 		}
-		self.telemetry.saturated = if self.limiter_enabled {
-			self.limiter.apply(planes)
-		} else {
-			false
-		};
-		Ok(self.telemetry)
+		if self.limiter_enabled {
+			telemetry.saturated = self.limiter.apply(planes)?;
+		}
+		self.telemetry = telemetry;
+		Ok(telemetry)
 	}
 
-	fn measure(&mut self) {
-		self.telemetry.delay_ms = self.aligner.lag() as f32 / 16.0;
-		if !self.echo_cancellation_enabled {
-			self.telemetry.erle_db = 0.0;
-			self.telemetry.echo_return_loss_db = 0.0;
-			self.telemetry.echo_saturated = false;
-			return;
+	/// Run the stages that work on bands.
+	fn filter(&mut self, planes: &mut [&mut [f32]]) -> Result<(), Error> {
+		let rate = self.limiter.rate;
+		let n = rate.frame_samples();
+		let mut scratch = [0.0; 960];
+		let scratch = &mut scratch[..n * planes.len()];
+		let banks = self.capture_banks.iter_mut();
+		for ((plane, bands), bank) in planes.iter().zip(scratch.chunks_exact_mut(n)).zip(banks) {
+			bank.analyze(plane, bands, self.high_pass_enabled)?;
 		}
-		let (mut capture, mut residual, mut echo, mut render) = (0.0, 0.0, 0.0, 0.0);
-		self.telemetry.echo_saturated = false;
-		for canceller in &self.cancellers {
-			let levels = canceller.levels();
-			capture += levels.capture;
-			residual += levels.residual;
-			echo += levels.echo;
-			render += levels.render;
-			self.telemetry.echo_saturated |= levels.saturated;
+		if let Some(echo) = &mut self.echo {
+			let mut clipped = [false; 2];
+			for (clipped, plane) in clipped.iter_mut().zip(planes.iter()) {
+				*clipped = api::clips(plane);
+			}
+			echo.cancel(scratch, n, clipped)?;
 		}
-		let found = echo > 0.0;
-		self.telemetry.erle_db = if found { decibels(capture, residual) } else { 0.0 };
-		self.telemetry.echo_return_loss_db = if found { decibels(render, echo) } else { 0.0 };
+		let stages = self.capture_banks.iter_mut().zip(&mut self.suppressors);
+		for ((plane, bands), (bank, suppressor)) in planes.iter_mut().zip(scratch.chunks_exact_mut(n)).zip(stages) {
+			if self.noise_suppression_enabled {
+				suppressor.apply(rate, bands)?;
+			}
+			bank.combine(bands, plane)?;
+		}
+		Ok(())
 	}
 
 	/// Last successful capture measurements.

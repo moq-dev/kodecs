@@ -99,6 +99,13 @@ impl Canceller {
         }
     }
 
+    /// The only nonzero fields in newly zeroed memory, as in `new`. It takes no copy on the stack.
+    pub fn init(&mut self) {
+        self.suppressor.init();
+        self.unclipped = 1000;
+        self.decay = 0.5;
+    }
+
     pub fn levels(&self) -> Levels { self.levels }
 
     /// Whether the filters cancel well now.

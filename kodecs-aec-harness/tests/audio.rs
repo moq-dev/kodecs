@@ -1,7 +1,7 @@
 //! Measure the whole public path, including state across 10 ms boundaries.
 #![forbid(unsafe_code)]
 use kodecs_aec::{
-	AudioProcessor, BandSplitter, Channels, Config, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream,
+	Agc2, AudioProcessor, BandSplitter, Channels, Config, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream,
 };
 use std::f64::consts::TAU;
 
@@ -329,4 +329,141 @@ fn synthesis_checks_the_source_rate_before_writing() {
 	let mut output = [1.0; 160];
 	assert_eq!(other.synthesize(&bands, &mut output), Err(Error::InvalidFrameLength));
 	assert_eq!(output, [1.0; 160]);
+}
+
+/// Signed noise that repeats for a seed.
+fn noise(seed: &mut u32, size: f32) -> f32 {
+	*seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+	size * (*seed as i32 as f32 / i32::MAX as f32)
+}
+
+#[test]
+fn bypassed_stages_pass_capture_bit_for_bit_at_every_rate() {
+	for rate in RATES {
+		let n = rate.frame_samples();
+		let stream = Stream::new(rate, Channels::Stereo);
+		let mut config = Config::render(stream).capture(stream);
+		config.high_pass = false;
+		config.echo_cancellation = false;
+		config.noise_suppression = false;
+		config.agc = false;
+		config.limiter = false;
+		let mut bypassed = AudioProcessor::new(config).unwrap();
+		config.limiter = true;
+		let mut limited = AudioProcessor::new(config).unwrap();
+		let mut seed = 5;
+		let mut late = vec![0.0; n / 10];
+		for _ in 0..4 {
+			let input: Vec<f32> = (0..n).map(|_| noise(&mut seed, 0.5)).collect();
+			let (mut left, mut right) = (input.clone(), input.clone());
+			bypassed.process_render(&[&input, &input]).unwrap();
+			bypassed.process_capture(&mut [&mut left, &mut right]).unwrap();
+			assert_eq!((&left, &right), (&input, &input), "{rate:?}");
+			// Only the lookahead of the limiter is left.
+			limited.process_capture(&mut [&mut left, &mut right]).unwrap();
+			late.extend(&input);
+			assert_eq!(left, late[..n], "{rate:?}");
+			late.drain(..n);
+			// Render is still checked.
+			let bad = vec![f32::NAN; n];
+			assert_eq!(bypassed.process_render(&[&input, &bad]), Err(Error::NonFinite));
+		}
+	}
+}
+
+/// After a call, a reset processor does what a new one with the same levels does, in every bit.
+#[test]
+fn a_reset_processor_acts_as_a_new_one() {
+	for (rate, stages) in RATES.into_iter().flat_map(|rate| [(rate, 0), (rate, 1), (rate, 2)]) {
+		let n = rate.frame_samples();
+		let stream = Stream::new(rate, Channels::Stereo);
+		let mut config = Config::render(stream).capture(stream);
+		config.echo_cancellation = stages != 1;
+		config.noise_suppression = stages != 2;
+		let mut used = AudioProcessor::new(config).unwrap();
+		used.set_noise_suppression_aggressiveness(0.5).unwrap();
+		used.set_agc_target_level(0.25).unwrap();
+		config.noise_suppression_aggressiveness = 0.5;
+		config.agc_target_level = 0.25;
+		let mut new = AudioProcessor::new(config).unwrap();
+
+		// Echo comes a frame late, and is found within a second.
+		let call = |dsp: &mut AudioProcessor, mut seed: u32| {
+			let mut last = vec![0.0; n];
+			let mut bits = Vec::new();
+			for _ in 0..100 {
+				let render: Vec<f32> = (0..n).map(|_| noise(&mut seed, 0.3)).collect();
+				let mut left: Vec<f32> = last.iter().map(|x| 0.5 * x + noise(&mut seed, 0.001)).collect();
+				let mut right = left.clone();
+				dsp.process_render(&[&render, &render]).unwrap();
+				dsp.process_capture(&mut [&mut left, &mut right]).unwrap();
+				bits.extend(left.iter().chain(&right).map(|x| x.to_bits()));
+				last = render;
+			}
+			(bits, dsp.telemetry())
+		};
+		let (_, learned) = call(&mut used, 7);
+		assert_eq!(learned.delay_ms > 5.0, config.echo_cancellation, "{rate:?} {learned:?}");
+		used.reset();
+		assert_eq!(used.telemetry(), new.telemetry());
+		assert!(call(&mut used, 9) == call(&mut new, 9), "{rate:?} {stages}");
+	}
+}
+
+#[test]
+fn reset_components_act_as_new_ones() {
+	let mut seed = 3;
+	let frames: Vec<[f32; 480]> = (0..50)
+		.map(|_| std::array::from_fn(|_| noise(&mut seed, 0.95)))
+		.collect();
+	let mut bank = BandSplitter::new(FrameRate::Khz48);
+	let mut suppressor = NoiseSuppressor::with_aggressiveness(0.5).unwrap();
+	let mut agc = Agc2::with_target_level(0.25).unwrap();
+	let mut limiter = Limiter::new(FrameRate::Khz48, Channels::Mono);
+	let mut down = Resampler::downsample(FrameRate::Khz48);
+	let mut up = Resampler::upsample(FrameRate::Khz48);
+	let mut call = || {
+		let mut outputs = Vec::new();
+		for frame in &frames {
+			let (mut storage, mut output, mut low) = ([0.0; 480], [0.0; 480], [0.0; 160]);
+			let mut bands = bank.split(frame, &mut storage).unwrap();
+			suppressor.process(&mut bands).unwrap();
+			bank.synthesize(&bands, &mut output).unwrap();
+			agc.process(&mut [&mut output]).unwrap();
+			limiter.process(&mut [&mut output]).unwrap();
+			outputs.extend(output.map(f32::to_bits));
+			down.process(frame, &mut low).unwrap();
+			up.process(&low, &mut output).unwrap();
+			outputs.extend(output.map(f32::to_bits));
+		}
+		bank.reset();
+		suppressor.reset();
+		agc.reset();
+		limiter.reset();
+		down.reset();
+		up.reset();
+		outputs
+	};
+	assert!(call() == call());
+	assert_eq!((suppressor.aggressiveness(), agc.target_level()), (0.5, 0.25));
+}
+
+/// Upper bands that a lower rate left out for a while would otherwise go on with what they had.
+#[test]
+fn a_noise_suppressor_starts_over_at_another_rate() {
+	let mut seed = 3;
+	let mut reused = NoiseSuppressor::new();
+	for rate in [FrameRate::Khz48, FrameRate::Khz16, FrameRate::Khz48, FrameRate::Khz32] {
+		let n = rate.frame_samples();
+		let mut new = NoiseSuppressor::new();
+		let mut bank = BandSplitter::new(rate);
+		for frame in 0..50 {
+			let input: Vec<f32> = (0..n).map(|_| noise(&mut seed, 0.2)).collect();
+			let mut again = bank.clone();
+			let (mut output, mut expected) = (vec![0.0; n], vec![0.0; n]);
+			reused.process(&mut bank.split(&input, &mut output).unwrap()).unwrap();
+			new.process(&mut again.split(&input, &mut expected).unwrap()).unwrap();
+			assert!(output == expected, "{rate:?} frame {frame}");
+		}
+	}
 }

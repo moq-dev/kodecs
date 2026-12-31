@@ -4,13 +4,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use md5::{Digest, Md5};
 use sha2::Sha256;
 use std::fmt::{self, Write};
+use zeroize::Zeroizing;
 
 /// Username, password and fresh caller-generated client nonce for one connection.
 #[derive(Clone)]
 pub struct Credentials {
 	username: String,
-	password: String,
-	cnonce: String,
+	password: Zeroizing<String>,
+	cnonce: Zeroizing<String>,
 }
 
 impl fmt::Debug for Credentials {
@@ -32,18 +33,17 @@ impl Credentials {
 		}
 		Ok(Self {
 			username: username.into(),
-			password: password.into(),
-			cnonce: cnonce.into(),
+			password: Zeroizing::new(password.into()),
+			cnonce: Zeroizing::new(cnonce.into()),
 		})
 	}
 
-	pub(crate) fn authorization(&self, c: &Challenge, method: &str, uri: &str, nc: u32) -> String {
+	pub(crate) fn authorization(&self, c: &Challenge, method: &str, uri: &str, nc: u32) -> Zeroizing<String> {
 		let (name, sha) = match (c.algorithm, c.sess) {
 			(Algorithm::Basic, _) => {
-				return format!(
-					"Basic {}",
-					STANDARD.encode(format!("{}:{}", self.username, self.password))
-				);
+				let pair = join(&[&self.username, &self.password]);
+				let encoded = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
+				return Zeroizing::new(["Basic ", &encoded].concat());
 			}
 			(Algorithm::Md5, false) => ("MD5", false),
 			(Algorithm::Md5, true) => ("MD5-sess", false),
@@ -57,17 +57,18 @@ impl Credentials {
 				hex(Md5::digest(s))
 			}
 		};
-		let cnonce = &self.cnonce;
+		let cnonce = self.cnonce.as_str();
 		let nonce = &c.nonce;
-		let mut ha1 = hash(&format!("{}:{}:{}", self.username, c.realm, self.password));
+		// Whoever has this hash needs no password.
+		let mut ha1 = Zeroizing::new(hash(&join(&[&self.username, &c.realm, &self.password])));
 		if c.sess {
-			ha1 = hash(&format!("{ha1}:{nonce}:{cnonce}"));
+			ha1 = Zeroizing::new(hash(&join(&[&ha1, nonce, cnonce])));
 		}
 		let ha2 = hash(&format!("{method}:{uri}"));
 		let response = if c.auth {
-			hash(&format!("{ha1}:{nonce}:{nc:08x}:{cnonce}:auth:{ha2}"))
+			hash(&join(&[&ha1, nonce, &format!("{nc:08x}"), cnonce, "auth", &ha2]))
 		} else {
-			hash(&format!("{ha1}:{nonce}:{ha2}"))
+			hash(&join(&[&ha1, nonce, &ha2]))
 		};
 		let mut out = format!(
 			"Digest username={}, realm={}, nonce={}, uri={}, algorithm={name}, response=\"{response}\"",
@@ -85,8 +86,13 @@ impl Credentials {
 		if let Some(value) = &c.opaque {
 			write!(out, ", opaque={}", quote(value)).unwrap();
 		}
-		out
+		Zeroizing::new(out)
 	}
+}
+
+/// Put colons between the parts of a secret, in one allocation, as growing would leave copies behind.
+fn join(parts: &[&str]) -> Zeroizing<String> {
+	Zeroizing::new(parts.join(":"))
 }
 
 fn hex<T: AsRef<[u8]>>(v: T) -> String {

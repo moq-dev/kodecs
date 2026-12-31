@@ -64,6 +64,24 @@ fn the_url_and_capabilities_are_reported() {
 	}
 }
 
+/// The query of a URL is where clients put a token.
+#[test]
+fn debug_redacts_the_url() {
+	let app = || ("app", value(string("li\"ve?token=secret")));
+	let url = "rtmp://user:password@demo.example/live?token=secret";
+	let connect = parse(&[app(), ("tcUrl", value(string(url)))]).unwrap();
+	let text = format!("{connect:?}");
+	assert!(
+		text.contains(r#"app: "li\"ve?[redacted]", tc_url: Some([redacted])"#),
+		"{text}"
+	);
+	for text in [text, format!("{connect:#?}")] {
+		assert!(!text.contains("demo.example") && !text.contains("secret"), "{text}");
+	}
+	let without = format!("{:?}", parse(&[("app", value(string("live")))]).unwrap());
+	assert!(without.contains(r#"app: "live", tc_url: None"#), "{without}");
+}
+
 /// Only an info map's codecs the client can decode count, and only the last value of a repeated
 /// key.
 #[test]

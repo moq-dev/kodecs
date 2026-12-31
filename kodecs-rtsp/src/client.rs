@@ -407,7 +407,7 @@ impl Session {
 		if let Some(c) = challenge {
 			let credentials = self.credentials.as_ref().ok_or(Error::Challenge)?;
 			let value = credentials.authorization(&c, &method, &url, count);
-			write!(out, "Authorization: {value}\r\n").unwrap();
+			write!(out, "Authorization: {}\r\n", *value).unwrap();
 		}
 		out.push_str("\r\n");
 		Ok(Some(out.into()))

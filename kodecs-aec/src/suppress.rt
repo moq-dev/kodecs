@@ -127,6 +127,19 @@ impl Suppressor {
         }
     }
 
+    /// The only nonzero fields in newly zeroed memory, as in `new`.
+    pub fn init(&mut self) {
+        self.spread.fill(1e-12);
+        self.joint.fill(1e-12);
+        self.least.fill(1e9);
+        self.high_least.fill(1e9);
+        self.quiet = LISTEN - FIRST;
+        self.ramp = 40;
+        self.gain = 1.0;
+        self.target = 1.0;
+        self.seed = 1;
+    }
+
     /// The echo's power in each bin, with what a distorting speaker adds and what lingers in the room.
     fn estimate(&mut self, linear: &[f32; 88], echo: &Echo) -> [f32; 88] {
         let mut sum = splat(0.0);
