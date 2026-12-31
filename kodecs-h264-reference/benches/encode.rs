@@ -30,7 +30,7 @@ use kodecs_h264_reference::openh264;
 use kodecs_h264_reference::x264::Preset;
 use swole::{Counter, bench};
 
-/// A benchmark's encoder, mode, source, and threads, named `<codec>[-qp|-intra]/<source>/<1|all>`.
+/// A benchmark's encoder, mode, source, and threads, named `<codec>[-qp|-intra]/<source>/<1|N|all>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Case {
 	codec: Codec,
@@ -73,10 +73,7 @@ fn cases() -> Vec<Case> {
 		}
 		add(x264(Preset::Veryfast, false), Mode::Live, Threads::All);
 		add(Codec::OpenH264, Mode::Live, Threads::One);
-		// On one core this row would repeat the one-thread row, under the same name.
-		if Threads::AtMost(openh264::MAX_THREADS).count() > 1 {
-			add(Codec::OpenH264, Mode::Live, Threads::AtMost(openh264::MAX_THREADS));
-		}
+		add(Codec::OpenH264, Mode::Live, Threads::AtMost(openh264::MAX_THREADS));
 		for mode in [Mode::LiveQp, Mode::Intra] {
 			for (codec, threads) in mode.codecs() {
 				add(codec, mode, threads);

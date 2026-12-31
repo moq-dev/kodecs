@@ -182,7 +182,7 @@ impl fmt::Display for Threads {
 		match self {
 			Self::One => f.write_str("1"),
 			Self::All => f.write_str("all"),
-			Self::AtMost(_) => write!(f, "{}", self.count()),
+			Self::AtMost(most) => write!(f, "{most}"),
 		}
 	}
 }
@@ -216,5 +216,17 @@ pub fn settings(source: &Source, mode: Mode, rate: Rate, threads: Threads) -> Se
 		rate,
 		intra: mode == Mode::Intra,
 		threads: threads.count(),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Threads;
+
+	#[test]
+	fn threads_display_is_affinity_independent() {
+		assert_eq!(Threads::One.to_string(), "1");
+		assert_eq!(Threads::All.to_string(), "all");
+		assert_eq!(Threads::AtMost(4).to_string(), "4");
 	}
 }
