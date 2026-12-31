@@ -4,6 +4,7 @@ use super::*;
 
 /// A spawned child must not inherit the device.
 #[test]
+#[cfg_attr(miri, ignore = "opens a file with O_NONBLOCK")]
 fn devices_close_on_exec() {
 	// Opening touches no V4L2 ioctl, so any node stands in for a camera.
 	let device = Device::with_path("/dev/null").expect("open /dev/null");
@@ -104,7 +105,7 @@ fn waits_round_up() {
 fn a_queue_admits_one_claim_at_a_time() {
 	use crate::buffer::Type;
 
-	let device = Device::with_path("/dev/null").expect("open /dev/null");
+	let device = v4l2::mock::node();
 	let capture = device.handle.claim(Type::Capture).expect("claim capture");
 	let busy = device.handle.claim(Type::Capture).map(drop);
 	assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::ResourceBusy);

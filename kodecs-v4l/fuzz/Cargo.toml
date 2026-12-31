@@ -1,0 +1,29 @@
+# The libFuzzer harness for kodecs-v4l's driver-response validation. `just fuzz v4l_driver` drives it,
+# and fuzz.yml runs it nightly for five minutes.
+#
+# The target body lives in kodecs-v4l's `fuzz` module, not here: sharing the body is what
+# lets the crate's own tests replay the corpus on stable.
+[package]
+name = "kodecs-v4l-fuzz"
+version = "0.0.0"
+license = "MIT"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "v4l_driver"
+path = "fuzz_targets/v4l_driver.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+kodecs-v4l = { path = "..", features = ["fuzz"] }
+libfuzzer-sys = "0.4"
+
+# Its own workspace: it builds on nightly, apart from the crates.
+[workspace]

@@ -87,6 +87,19 @@ fn arena_drop_unmaps_every_buffer() {
 }
 
 #[test]
+fn mapping_lengths_fit_a_slice() {
+	assert_eq!(mapping_len(0x7fff_ffff).unwrap(), 0x7fff_ffff);
+	for length in [0x8000_0000, u32::MAX] {
+		let len = mapping_len(length);
+		if size_of::<usize>() == 4 {
+			assert_eq!(len.unwrap_err().kind(), io::ErrorKind::InvalidData);
+		} else {
+			assert_eq!(len.unwrap() as u64, u64::from(length));
+		}
+	}
+}
+
+#[test]
 fn mmap_offsets_never_wrap_negative() {
 	assert_eq!(mmap_offset(0x1000).unwrap(), 0x1000);
 	let top = mmap_offset(0x8000_0000);

@@ -25,7 +25,7 @@ pub unsafe fn ioctl(
 	request: vidioc::_IOC_TYPE,
 	argp: *mut std::os::raw::c_void,
 ) -> io::Result<()> {
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	if let Some(result) = mock::call(request, argp) {
 		return result;
 	}
@@ -51,9 +51,9 @@ pub unsafe fn ioctl(
 /// queued with the driver, the device may write it at any time, so Rust code may
 /// hold no reference to it then.
 pub fn mmap(fd: std::os::raw::c_int, length: usize, offset: libc::off_t) -> io::Result<*mut std::os::raw::c_void> {
-	#[cfg(test)]
-	if let Some(ptr) = mock::mmap(length, offset) {
-		return Ok(ptr);
+	#[cfg(any(test, feature = "fuzz"))]
+	if let Some(result) = mock::mmap(length, offset) {
+		return result;
 	}
 
 	// SAFETY: a null start without `MAP_FIXED` asks for a fresh address, so this
@@ -82,7 +82,7 @@ pub fn mmap(fd: std::os::raw::c_int, length: usize, offset: libc::off_t) -> io::
 /// `start` and `length` must cover only mappings the caller owns, such as one
 /// from [`mmap`], and nothing may access that range afterward.
 pub unsafe fn munmap(start: *mut std::os::raw::c_void, length: usize) -> io::Result<()> {
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	mock::munmap(start);
 
 	// SAFETY: the caller upholds this function's contract.
@@ -94,5 +94,5 @@ pub unsafe fn munmap(start: *mut std::os::raw::c_void, length: usize) -> io::Res
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) mod mock;

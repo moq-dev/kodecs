@@ -23,11 +23,7 @@ pub fn enum_devices() -> Vec<Node> {
 			};
 
 			// Skips names like `video-foo` that `Node::index` can't number.
-			let file_name = dentry.file_name();
-			if file_name
-				.to_str()
-				.is_some_and(|name| name.starts_with("video") && index(name).is_some())
-			{
+			if dentry.file_name().to_str().is_some_and(|name| index(name).is_some()) {
 				devices.push(Node::new(dentry.path()));
 			}
 		}
@@ -36,13 +32,15 @@ pub fn enum_devices() -> Vec<Node> {
 	devices
 }
 
-/// The digits in a device node's file name, as a number.
+/// The `N` of a device node named exactly `videoN`, as the kernel names it.
+///
+/// Any other name, such as `video0_bak2` or `video01`, would find another node's
+/// sysfs entry.
 fn index(name: &str) -> Option<usize> {
-	name.chars()
-		.filter(char::is_ascii_digit)
-		.collect::<String>()
-		.parse()
-		.ok()
+	let digits = name.strip_prefix("video")?;
+	// `parse` also takes a sign and leading zeros, which the kernel never writes.
+	let canonical = digits.bytes().all(|byte| byte.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'));
+	digits.parse().ok().filter(|_| canonical)
 }
 
 /// Represents a video4linux device node
@@ -63,12 +61,12 @@ impl Node {
 		&self.path
 	}
 
-	/// Returns the index of the device node: the digits in its file name
+	/// Returns the index of the device node: the `N` in its `videoN` file name
 	///
 	/// # Panics
 	///
-	/// If the file name has no digits or isn't UTF-8; nodes from
-	/// [`enum_devices`] always have an index.
+	/// If the file name isn't `videoN`; nodes from [`enum_devices`] always have an
+	/// index.
 	pub fn index(&self) -> usize {
 		self.path
 			.file_name()
@@ -89,10 +87,27 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn index_needs_digits() {
-		assert_eq!(index("video0"), Some(0));
-		assert_eq!(index("video12"), Some(12));
-		assert_eq!(index("video-foo"), None);
-		assert_eq!(index("video99999999999999999999999"), None);
+	fn index_reads_only_kernel_names() {
+		for index in [0, 1, 9, 10, 12, 255, usize::MAX] {
+			assert_eq!(super::index(&format!("video{index}")), Some(index));
+		}
+		for name in [
+			"",
+			"video",
+			"video-foo",
+			"video-foo1",
+			"video0_bak2",
+			"video1 ",
+			"video+1",
+			"video01",
+			"video00",
+			"video\u{661}",
+			"Video1",
+			"myvideo1",
+			"1",
+			"video99999999999999999999999",
+		] {
+			assert_eq!(index(name), None, "{name:?}");
+		}
 	}
 }

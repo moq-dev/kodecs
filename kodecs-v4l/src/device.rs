@@ -327,7 +327,7 @@ impl Handle {
 	/// nor `poll`'s longest wait ends this one early.
 	pub(crate) fn poll(&self, events: i16, deadline: Option<Instant>) -> io::Result<i16> {
 		wait(deadline, Instant::now, |timeout| {
-			#[cfg(test)]
+			#[cfg(any(test, feature = "fuzz"))]
 			if let Some(revents) = v4l2::mock::poll(events) {
 				return Ok(revents);
 			}

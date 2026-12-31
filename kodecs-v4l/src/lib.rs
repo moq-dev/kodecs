@@ -70,6 +70,9 @@ pub mod fraction;
 pub mod frameinterval;
 /// Frame sizes a driver supports, from [`Device::frame_sizes`].
 pub mod framesize;
+#[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
+pub mod fuzz;
 pub mod m2m;
 /// Capture parameters such as the frame interval.
 pub mod parameters;

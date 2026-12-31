@@ -197,7 +197,7 @@ impl Arena {
 
 	/// Maps the plane QUERYBUF described.
 	fn map(&self, plane: &v4l2_plane) -> io::Result<Mapping> {
-		let len = plane.length as usize;
+		let len = mapping_len(plane.length)?;
 		// SAFETY: a queue of `V4L2_MEMORY_MMAP` buffers fills in `mem_offset`.
 		let offset = mmap_offset(unsafe { plane.m.mem_offset })?;
 		let ptr = v4l2::mmap(self.handle().fd(), len, offset)?;
@@ -350,6 +350,17 @@ impl Arena {
 		}
 		Ok((desc, planes))
 	}
+}
+
+/// Converts a driver's plane length to one a slice may have: at most `isize::MAX`,
+/// which 32 bits exceed on a 32-bit target.
+fn mapping_len(length: u32) -> io::Result<usize> {
+	isize::try_from(length).map(isize::unsigned_abs).map_err(|_| {
+		io::Error::new(
+			io::ErrorKind::InvalidData,
+			format!("the driver's {length}-byte plane is longer than a slice may be"),
+		)
+	})
 }
 
 /// Converts a driver's mmap cookie to `off_t`, which is 32-bit and signed on

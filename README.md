@@ -111,7 +111,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | --- | --- | --- | --- | --- |
 | [kodecs-alsa](kodecs-alsa) [↗](https://crates.io/crates/kodecs-alsa "crates.io") | Play and capture typed PCM samples and enumerate devices | Linux | Mock driver, Miri, fuzz replay, null PCM tests | MIT or Apache-2.0 |
 | [kodecs-pipewire](kodecs-pipewire) [↗](https://crates.io/crates/kodecs-pipewire "crates.io") | Stream media, inspect the registry and handle SPA types | Linux | Miri, fuzz replay, local daemon tests | MIT |
-| [kodecs-v4l](kodecs-v4l) [↗](https://crates.io/crates/kodecs-v4l "crates.io") | Capture video and drive memory-to-memory codecs | Linux | Safe wrappers, Miri, vivid and vicodec tests | MIT |
+| [kodecs-v4l](kodecs-v4l) [↗](https://crates.io/crates/kodecs-v4l "crates.io") | Capture video and drive memory-to-memory codecs | Linux | Safe wrappers, Miri, fuzz replay, vivid and vicodec tests | MIT |
 | [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, Rattle DPBs, fuzz replay, GPU tests | BSD-3-Clause |
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, model tests, Miri, fuzz replay, GPU tests | MIT |
 | [kodecs-vkvideo](kodecs-vkvideo) | Encode AVC/HEVC with Vulkan Video, import Vulkan images and DMA-BUF | Linux, Windows (Vulkan 1.3) | Mock driver, Miri, fuzz replay, GPU round trips against kodecs-h264 and FFmpeg, Vulkan validation | MIT or Apache-2.0 |

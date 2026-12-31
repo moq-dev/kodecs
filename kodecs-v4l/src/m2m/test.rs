@@ -493,7 +493,7 @@ mod vicodec {
 	fn stamp(frame: u32) -> Timestamp {
 		Timestamp {
 			sec: 100,
-			usec: frame.into(),
+			usec: frame as libc::time_t,
 		}
 	}
 

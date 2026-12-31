@@ -6,10 +6,10 @@
 //! outlive the driver getting it back.
 
 use std::collections::{HashMap, VecDeque};
-use std::os::unix::net::UnixStream;
 
 use super::*;
-use crate::sys;
+use crate::buffer::Flags;
+use crate::sys::{self, *};
 
 /// The bytes the codec puts in a header ahead of its payload.
 pub(crate) const HEADER: u8 = 0xee;
@@ -110,35 +110,21 @@ impl Codec {
 		self.state.borrow_mut()
 	}
 
-	/// Opens the codec's node, which is any file descriptor at all.
+	/// Opens the codec's node.
 	pub(crate) fn device(&self) -> Device {
-		let (fd, _) = UnixStream::pair().expect("open a socket");
-		Device {
-			handle: Arc::new(Handle::new(fd.into())),
-		}
+		node()
 	}
 }
 
 impl Driver for RefCell<State> {
-	fn ioctl(&self, request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) -> io::Result<()> {
+	fn ioctl(&self, request: vidioc::_IOC_TYPE, argp: *mut c_void) -> io::Result<()> {
 		let result = self.borrow_mut().ioctl(request, argp);
 		self.borrow_mut().run();
 		result
 	}
 
-	fn mmap(&self, len: usize, offset: libc::off_t) -> Option<*mut std::os::raw::c_void> {
-		// SAFETY: a fresh anonymous mapping, which the arena unmaps.
-		let ptr = unsafe {
-			libc::mmap(
-				std::ptr::null_mut(),
-				len,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-		};
-		assert_ne!(ptr, libc::MAP_FAILED);
+	fn mmap(&self, len: usize, offset: libc::off_t) -> io::Result<*mut c_void> {
+		let ptr = anonymous(len)?;
 		let [queue, index, plane, _] = (offset as u32).to_le_bytes();
 		let mut state = self.borrow_mut();
 		let queue = if queue == 1 {
@@ -150,10 +136,10 @@ impl Driver for RefCell<State> {
 		let memory = &mut queue.buffers[usize::from(index)].memory;
 		assert_eq!(memory.len(), usize::from(plane), "planes map in order, once each");
 		memory.push(ptr.cast());
-		Some(ptr)
+		Ok(ptr)
 	}
 
-	fn munmap(&self, start: *mut std::os::raw::c_void) {
+	fn munmap(&self, start: *mut c_void) {
 		let mut state = self.borrow_mut();
 		let State { output, capture, .. } = &mut *state;
 		for buffer in output.buffers.iter_mut().chain(&mut capture.buffers) {
@@ -161,14 +147,14 @@ impl Driver for RefCell<State> {
 		}
 	}
 
-	fn poll(&self, events: i16) -> Option<i16> {
+	fn poll(&self, events: i16) -> i16 {
 		let state = self.borrow();
 		let mut revents = 0;
 		if events & (libc::POLLIN | libc::POLLOUT) != 0 {
 			let idle =
 				|queue: &Queue| !queue.streaming || (queue.queued.is_empty() && queue.done.is_empty() && !queue.ended);
 			if idle(&state.output) && idle(&state.capture) {
-				return Some(libc::POLLERR);
+				return libc::POLLERR;
 			}
 			if !state.output.done.is_empty() {
 				revents |= libc::POLLOUT;
@@ -180,7 +166,7 @@ impl Driver for RefCell<State> {
 		if !state.events.is_empty() {
 			revents |= libc::POLLPRI;
 		}
-		Some(revents & events)
+		revents & events
 	}
 }
 
@@ -239,7 +225,7 @@ impl State {
 		}
 	}
 
-	fn ioctl(&mut self, request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) -> io::Result<()> {
+	fn ioctl(&mut self, request: vidioc::_IOC_TYPE, argp: *mut c_void) -> io::Result<()> {
 		// SAFETY for each cast: `ioctl`'s contract: `argp` is the type `request` names.
 		match request {
 			vidioc::VIDIOC_QUERYCAP => {

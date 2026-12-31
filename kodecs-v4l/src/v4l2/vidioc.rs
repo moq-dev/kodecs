@@ -84,15 +84,16 @@ mod tests {
 		#[cfg(target_pointer_width = "32")]
 		assert_eq!(VIDIOC_S_FMT as u32, 0xc0cc_5605);
 		assert_eq!(VIDIOC_STREAMON as u32, 0x4004_5612);
-		// `timespec` shrinks 16 -> 8 on ILP32 and `value64` blocks to the ABI's
-		// `u64` alignment: a 136-byte event becomes 128 (align 8, e.g. arm) or
-		// 120 (align 4, e.g. x86).
-		#[cfg(target_pointer_width = "64")]
-		assert_eq!(VIDIOC_DQEVENT as u32, 0x8088_5659);
-		#[cfg(all(target_pointer_width = "32", target_arch = "x86"))]
-		assert_eq!(VIDIOC_DQEVENT as u32, 0x8078_5659);
-		#[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
-		assert_eq!(VIDIOC_DQEVENT as u32, 0x8080_5659);
+		// An event holds a `timespec`, 8 bytes with a 32-bit `time_t` and 16 with a
+		// 64-bit one, which 32-bit musl has had since 1.2. The ABI's `u64` alignment,
+		// 4 on 32-bit x86 and 8 elsewhere, pads it by up to 8 more.
+		let dqevent = match (size_of::<libc::timespec>(), align_of::<u64>()) {
+			(16, 8) => 0x8088_5659,
+			(16, 4) | (8, 8) => 0x8080_5659,
+			(8, 4) => 0x8078_5659,
+			layout => panic!("no known event has the timespec size and u64 alignment {layout:?}"),
+		};
+		assert_eq!(VIDIOC_DQEVENT as u32, dqevent);
 		assert_eq!(VIDIOC_SUBSCRIBE_EVENT as u32, 0x4020_565a);
 		assert_eq!(VIDIOC_G_SELECTION as u32, 0xc040_565e);
 		assert_eq!(VIDIOC_DECODER_CMD as u32, 0xc048_5660);

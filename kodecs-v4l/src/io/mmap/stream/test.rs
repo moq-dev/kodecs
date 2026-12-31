@@ -5,7 +5,7 @@ const BUFFERS: NonZeroU32 = NonZeroU32::new(4).unwrap();
 /// Against a [`Camera`] standing in for the driver, which can misbehave.
 mod mocked {
 	use super::*;
-	use crate::v4l2::mock::{Camera, BUFFER_LEN, IMAGE_LEN};
+	use crate::v4l2::mock::camera::{Camera, BUFFER_LEN, IMAGE_LEN};
 
 	fn stream(camera: &Camera, timeout: Duration) -> Stream {
 		Stream::new(&camera.device(), BUFFERS, Some(timeout)).expect("start")

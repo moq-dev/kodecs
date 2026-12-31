@@ -16,10 +16,22 @@ categories = ["multimedia::video", "os::linux-apis"]
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+# Exposes the fuzz target body and seeds to the `fuzz/` harness through the `fuzz` module. Off
+# by default.
+fuzz = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 bitflags = "2"
 # 0.2.172 exports the per-architecture `_IO*` request builders.
 libc = "0.2.172"
+
+# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# `--all-targets` build skips it rather than failing to find the module.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
 
 [lints]
 workspace = true

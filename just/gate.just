@@ -940,6 +940,8 @@ miri-crates *crates:
 				crates+=("$crate")
 				pids+=("$!")
 				;;
+			# As for kodecs-pipewire.
+			kodecs-v4l) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-v4l ;;
 			# The scripted driver takes descriptors of real files, which isolation refuses. ash 0.38's
 			# `push_next` keeps a pointer across a mutable reborrow of what it points to, which Stacked
 			# Borrows refuses in every chained call, and Tree Borrows allows.
@@ -952,8 +954,6 @@ miri-crates *crates:
 				vkvideo --lib -- mock:: --skip mock::test::a_ --skip mock::test::every_call
 				vkvideo -- --skip mock::
 				;;
-			# The crate's other tests issue real system calls, which Miri refuses.
-			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;
 			kodecs-nvenc)
 				# Only tests named leaks_* intentionally keep driver-visible memory alive. Among them is
 				# the fuzz regression replay, which reads its inputs from disk, as isolation refuses.
