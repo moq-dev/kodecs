@@ -38,7 +38,7 @@ Each run, for every row below:
 | Crate | Upstream | Record | Peers |
 | --- | --- | --- | --- |
 | kodecs-vaapi | [chromeos/cros-libva](https://github.com/chromeos/cros-libva), [chromeos/cros-codecs](https://github.com/chromeos/cros-codecs), and the [discord/cros-libva](https://github.com/discord/cros-libva) and [discord/cros-codecs](https://github.com/discord/cros-codecs) baselines | `kodecs-vaapi/README.md` | FFmpeg's VA-API encoders, GStreamer's `va` plugin, Chromium's `media/gpu/vaapi` (AV1, pipelined encode over a surface pool) |
-| kodecs-h265 | [kixel-ai/rattle2](https://github.com/kixel-ai/rattle2) native Rattle port at `1709c117fae31a8f712789c4afc199338a66ea87` | `kodecs-h265/README.md` | FFmpeg differential parser checks and Rattle's recorded cases |
+| kodecs-h265 | [kixel-ai/snek](https://github.com/kixel-ai/snek) native Rattle port at `1709c117fae31a8f712789c4afc199338a66ea87` | `kodecs-h265/README.md` | FFmpeg differential parser checks and Rattle's recorded cases |
 | kodecs-nvenc | [ViliamVadocz/nvidia-video-codec-sdk](https://github.com/ViliamVadocz/nvidia-video-codec-sdk), and NVIDIA's Video Codec SDK releases | `kodecs-nvenc/README.md` | FFmpeg's `nvenc` and `cuviddec`, the SDK's samples |
 | kodecs-v4l | [raymanfx/libv4l-rs](https://github.com/raymanfx/libv4l-rs) | `kodecs-v4l/README.md` | ChromeOS's `v4l2r`, libcamera |
 | kodecs-srt | [rosalyntg/srt-rs](https://github.com/rosalyntg/srt-rs) | `kodecs-srt/src/lib.rs` | Haivision's libsrt |

@@ -19,8 +19,8 @@ maintainability without giving up speed.
 - **Prove everything provable; make mistakes cheap before `main`.** Write every
   pure core in native Rattle (`#![total]`, `#![never_panics]`, zero `unsafe` in
   `.rt`, explicit `specs/Allows.antt` zero-alloc/OOM-free proofs, and semantic
-  `.antt` invariants), shrinking Rust shells to thin `#[forbid(unsafe_code)]`
-  adapters and retiring Verus and the last handwritten `unsafe` SIMD. Backstop
+  `.antt` invariants), shrinking Rust shells to thin adapters with zero
+  handwritten `unsafe`. Backstop
   everything outside MIR proofs (`mir2rs`, FFI wrappers, encoder heuristics,
   32-bit targets) with Miri, ASan/LSan, `klaw` exhaustive models, differential
   oracles, cross-arch fuzzing, mutation testing, and gated binary/WASM size
@@ -61,8 +61,7 @@ maintainability without giving up speed.
   kilobyte-scale (skip Opus DRED, Deep PLC, OSCE, LACE/NoLACE, and neural BWE
   inside core codecs).
 - **No c2rust messes or permanent dual-stack crutches.** Never ship
-  unmaintainable C ports, expand Verus, or leave temporary migration layers
-  unretired.
+  unmaintainable C ports or leave temporary migration layers unretired.
 - **Right-target web only.** Target `wasm32 +simd128` via `mir2rs` (skip
   `mir2js`/`mir2wasmgc`); keep npm/JS packaging in `moq-dev/moq`.
 - **Bit-exact and fail loud; no vanity busywork.** Reject malformed or

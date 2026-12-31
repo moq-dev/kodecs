@@ -26,13 +26,13 @@ are in hand.
 ## Plan
 
 Decided 2026-12-29 (maintainer, `/quest-plan` + `/quest-brainstorm` grounded
-in `azure-arm` Neoverse-V3 `DotProd` benchmarks and `perf` + `objdump`
+in `aarch64` Neoverse-V3 `DotProd` benchmarks and `perf` + `objdump`
 profiles):
 
 - ✅ **Keep 100% scalar `libopus 1.6.1` bit-exactness in this wave and add a
   post-wave measurement gate before considering FMA/horizontal reassociation**
   — 7-trial alternating release benchmarks (`rustc 1.98.1`, `opt-level=3`,
-  complexity `9`) on `azure-arm` showed `kodecs-opus` already matches
+  complexity `9`) on `aarch64` Neoverse-V3 showed `kodecs-opus` already matches
   `libopus-1.6.1-simd` on CELT encode (`0.98x–1.03x`) and all `f32` decode
   (`0.86x–1.03x`), while trailing `opurs-simd` by `1.33x–1.55x` on `f32` and
   `1.61x–1.72x` on `i16` decode — and **67%–100% of that gap is already
@@ -58,7 +58,7 @@ profiles):
   without blocking on upstream releases (rejected: one monolithic Opus perf PR;
   waiting on `snek-v0.3.0` before starting `.rt` wins).
 
-### Measured Baseline (`azure-arm`, aarch64 Neoverse-V3, `opt-level=3`, complexity `9`, ms/sec of audio)
+### Measured Baseline (`aarch64` Neoverse-V3, `opt-level=3`, complexity `9`, ms/sec of audio)
 
 | Workload | `kodecs-opus` | `opurs-simd` | `opurs-scalar` | `libopus-simd` | `kodecs / opurs-simd` |
 |---|---:|---:|---:|---:|---:|
