@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from fnmatch import fnmatchcase
 
 # Rattle crates that quests have yet to certify with specs/Allows.antt.
 UNCERTIFIED = {
@@ -77,18 +78,51 @@ def mask(source):
     return "".join(out) + source[at:]
 
 
-def dependencies(table):
-    """Each dependency in a manifest, by its key and by the package it renames."""
+def dependency_specs(table):
+    """Each dependency declaration in a manifest, by its key."""
     for key, value in table.items():
         if key in ("dependencies", "dev-dependencies", "build-dependencies"):
-            for name, spec in value.items():
-                yield name
-                if isinstance(spec, dict) and "package" in spec:
-                    yield spec["package"]
+            yield from value.items()
         elif key in ("workspace", "target"):
             nested = value.values() if key == "target" else [value]
             for inner in nested:
-                yield from dependencies(inner)
+                yield from dependency_specs(inner)
+
+
+def dependencies(table):
+    """Each dependency in a manifest, by its key and by the package it renames."""
+    for name, spec in dependency_specs(table):
+        yield name
+        if isinstance(spec, dict) and "package" in spec:
+            yield spec["package"]
+
+
+def rattle_dependents(root, rattle_crates):
+    """The Rattle crates, and every workspace member whose Cargo graph reaches one."""
+    manifest = root / "Cargo.toml"
+    workspace = tomllib.loads(manifest.read_text(encoding="utf-8")).get("workspace", {}) if manifest.is_file() else {}
+    crates = {}
+    needs = {}
+    for member in workspace.get("members", []):
+        for path in root.glob(f"{member}/Cargo.toml"):
+            crate = path.parent.relative_to(root).as_posix()
+            table = tomllib.loads(path.read_text(encoding="utf-8"))
+            crates[table["package"]["name"]] = crate
+            needs[crate] = {
+                # An inherited dependency is renamed only in the workspace table.
+                name
+                for key, spec in dependency_specs(table)
+                for name in dependencies({"dependencies": {
+                    key: workspace["dependencies"][key]
+                    if isinstance(spec, dict) and spec.get("workspace") else spec
+                }})
+            }
+    reached = set(rattle_crates)
+    while True:
+        more = {crate for crate, names in needs.items() if reached & {crates.get(name) for name in names}}
+        if more <= reached:
+            return reached
+        reached |= more
 
 
 def check(root):
@@ -106,12 +140,16 @@ def check(root):
         config = tomllib.loads(quest.read_text(encoding="utf-8"))
         rattle = config["tests"]["rattle"]
         package = config["tests"]["rattle-package"]
-        paths = {path.rstrip("/") for path in rattle.get("paths", [])}
+        paths = rattle.get("paths", [])
         unit_inputs = package.get("unit_inputs", {})
-        for crate in sorted(path.removesuffix("/snek.toml") for path in files
-                            if path.startswith("kodecs-") and path.endswith("/snek.toml")):
-            if crate not in paths:
+        rattle_crates = {path.removesuffix("/snek.toml") for path in files
+                         if path.startswith("kodecs-") and path.endswith("/snek.toml")}
+        # Their builds need MIR too, so a change to only a dependent must still run the gate.
+        for crate in sorted(rattle_dependents(root, rattle_crates)):
+            if not any(fnmatchcase(f"{crate}/", path) for path in paths):
                 errors.append(f"{crate}: add {crate}/ to [tests.rattle].paths")
+            if crate not in rattle_crates:
+                continue
             manifest = tomllib.loads(read(f"{crate}/snek.toml"))
             if "rbsp" in manifest.get("deps", []) and "rattle/rbsp/" not in unit_inputs.get(crate, []):
                 errors.append(f"{crate}: add rattle/rbsp/ to [tests.rattle-package.unit_inputs]")

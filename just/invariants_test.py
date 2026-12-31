@@ -106,6 +106,31 @@ class Invariants(unittest.TestCase):
         self.fails("kodecs-new: add kodecs-new/", "kodecs-new: add rattle/rbsp/",
                    "kodecs-srt: add kodecs-srt/")
 
+    def test_rattle_gate_covers_cargo_dependents(self):
+        manifests = {
+            "new": "",
+            "dev": '[dev-dependencies]\ncodec = { package = "kodecs-new", path = "../kodecs-new" }\n',
+            "build": '[target."cfg(windows)".build-dependencies]\nkodecs-new = "1"\n',
+            "inherited": "[dependencies]\nalias.workspace = true\n",
+            "transitive": '[dependencies]\nkodecs-inherited = "1"\n',
+            "new-harness": '[dependencies]\nkodecs-new = "1"\n',
+            "unrelated": '[dependencies]\nlibc = "0.2"\n',
+        }
+        for name, table in manifests.items():
+            self.write(f"kodecs-{name}/Cargo.toml", f'[package]\nname = "kodecs-{name}"\n{table}')
+        self.write(
+            "Cargo.toml",
+            f"[workspace]\nmembers = {[f'kodecs-{name}' for name in manifests]}\n"
+            '[workspace.dependencies]\nalias = { package = "kodecs-new", path = "kodecs-new" }\n',
+        )
+        gate = "[tests.rattle]\npaths = {}\n[tests.rattle-package]\n"
+        covered = ["kodecs-new/", "kodecs-srt/", "kodecs-*-harness/"]
+        self.write("quest.toml", gate.format(covered))
+        dependents = ["kodecs-build", "kodecs-dev", "kodecs-inherited", "kodecs-transitive"]
+        self.fails(*(f"{crate}: add {crate}/ to [tests.rattle].paths" for crate in dependents))
+        self.write("quest.toml", gate.format(covered + [f"{crate}/" for crate in dependents]))
+        self.assertEqual(invariants.check(self.root), [])
+
     def test_mask(self):
         for code in (
             '"unsafe"',

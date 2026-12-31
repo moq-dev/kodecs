@@ -50,7 +50,7 @@ paths = [
     "kodecs-aac/", "kodecs-aec/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
     "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
     "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
-    "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
+    "kodecs-mediafoundation/", "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
     "kodecs-*-harness/", "kodecs-h264-reference/",
     # A changed manifest runs the harness tests, which build the codecs.
     "inputs/",
