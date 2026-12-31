@@ -225,6 +225,39 @@ fn keyframes_come_from_slice_headers() {
 }
 
 #[test]
+fn keyframes_survive_any_zeros_around_units() {
+	for (codec, idr, other) in [
+		(Codec::H264, &[0x65, 3][..], &[0x41, 3][..]),
+		(Codec::H265, &[0x26, 1, 9], &[0x02, 1, 9]),
+	] {
+		for zeros in 2..8 {
+			let start = [&vec![0; zeros][..], &[1]].concat();
+			let unit = |slice: &[u8]| [&start, slice, &[0, 0, 0]].concat();
+			assert_eq!(is_keyframe(codec, &unit(idr)), Ok(true), "{zeros} zeros");
+			assert_eq!(is_keyframe(codec, &unit(other)), Ok(false), "{zeros} zeros");
+			assert_eq!(is_keyframe(codec, &[unit(other), unit(idr)].concat()), Ok(true));
+			let garbage = [&[9], &unit(idr)[..]].concat();
+			assert!(is_keyframe(codec, &garbage).is_err(), "bytes before a start code");
+		}
+	}
+}
+
+#[test]
+fn damaged_h265_headers_are_refused() {
+	let refused = |bytes: &[u8]| {
+		assert!(is_keyframe(Codec::H265, bytes).is_err(), "{bytes:?}");
+		// A good slice beside it changes nothing.
+		assert!(is_keyframe(Codec::H265, &[&[0, 0, 1, 0x26, 1, 9], bytes].concat()).is_err());
+	};
+	refused(&[0, 0, 1, 0x26]);
+	refused(&[0, 0, 1, 0x26, 0]);
+	refused(&[0, 0, 1, 0x26, 0x08, 9]); // No temporal ID.
+	refused(&[0, 0, 1, 0x26, 0x09, 9]); // Layer 1.
+	refused(&[0, 0, 1, 0x27, 0x01, 9]); // Layer 32.
+	refused(&[0, 0, 1, 0xa6, 0x01, 9]); // The forbidden bit.
+}
+
+#[test]
 fn nv12_rows_lose_their_padding() {
 	let data: Vec<u8> = (0..4 * 6).collect();
 	// The last row's two padding bytes are optional.
@@ -282,10 +315,62 @@ fn crop_stays_inside_the_coded_picture() {
 fn cropping_keeps_both_planes_aligned() {
 	let coded: Vec<u8> = (0..4 * 6).collect();
 	let whole = crop((4, 4), None).unwrap();
-	assert_eq!(whole.pack(&coded).unwrap(), coded);
+	assert_eq!(whole.pack(&coded, 4).unwrap(), coded);
 	let corner = crop((4, 4), Some((2, 2, 2, 2))).unwrap();
-	assert_eq!(corner.pack(&coded).unwrap(), [10, 11, 14, 15, 22, 23]);
-	assert!(corner.pack(&coded[1..]).is_err());
+	assert_eq!(corner.pack(&coded, 4).unwrap(), [10, 11, 14, 15, 22, 23]);
+	assert!(corner.pack(&coded[1..], 4).is_err());
+}
+
+#[test]
+fn coded_rows_may_be_padded() {
+	let padded: Vec<u8> = (0..6 * 6).collect();
+	let corner = crop((4, 4), Some((2, 2, 2, 2))).unwrap();
+	let expected = [14, 15, 20, 21, 32, 33];
+	assert_eq!(corner.pack(&padded, 6).unwrap(), expected);
+	assert_eq!(corner.pack(&padded[..34], 6).unwrap(), expected);
+	assert!(corner.pack(&padded[..33], 6).is_err());
+	assert!(corner.pack(&padded, 4).is_err(), "more rows than the picture has");
+	assert!(corner.pack(&padded, 3).is_err(), "stride below the width");
+	assert!(corner.pack(&padded, usize::MAX).is_err());
+
+	assert_eq!(corner.stride(None), Ok(4));
+	assert_eq!(corner.stride(Some(6)), Ok(6));
+	assert!(corner.stride(Some((-6i32).cast_unsigned())).is_err());
+}
+
+#[test]
+fn extents_never_pass_the_address_space() {
+	assert_eq!(nv12_extent(4, 4, 4), Ok(24));
+	assert_eq!(nv12_extent(4, 4, 6), Ok(34));
+	assert!(nv12_extent(4, 4, 3).is_err());
+	// Two pixels square is three rows, so two strides and a row.
+	let most = (isize::MAX as usize - 2) / 2;
+	assert_eq!(nv12_extent(2, 2, most), Ok(2 * most + 2));
+	for stride in [most + 1, usize::MAX / 2, usize::MAX / 2 + 1, usize::MAX] {
+		assert!(nv12_extent(2, 2, stride).is_err(), "{stride}");
+	}
+}
+
+/// The fuzz target's checks over noise and over real streams, damaged and whole.
+#[test]
+fn fuzz_target_holds() {
+	let mut state = 1u32;
+	let mut next = || {
+		state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+		(state >> 24) as u8
+	};
+	for len in 0..if cfg!(miri) { 40 } else { 2_000 } {
+		let data: Vec<u8> = (0..len % 400).map(|_| next()).collect();
+		fuzz::policy(&data);
+		// Mostly start codes and headers.
+		let sparse: Vec<u8> = data.iter().map(|&byte| if byte < 160 { 0 } else { byte % 4 }).collect();
+		fuzz::policy(&sparse);
+	}
+	let fields = include_bytes!("../tests/data/fields_128x32.h265");
+	for len in 0..fields.len().min(200) {
+		fuzz::policy(&fields[..len]);
+	}
+	fuzz::policy(fields);
 }
 
 #[test]
@@ -359,6 +444,34 @@ fn timestamps_pair_by_sample_time() {
 	assert_eq!(timestamps.take(None), Some(11));
 	assert_eq!(timestamps.take(Some(999)), Some(33));
 	assert_eq!(timestamps.take(Some(100)), None);
+}
+
+#[test]
+fn dropped_pictures_leave_no_timestamps() {
+	let fill = || {
+		let mut timestamps = Timestamps::default();
+		for time in 1..=5 {
+			timestamps.submit(time * 100, time);
+		}
+		timestamps
+	};
+	// 100 and 200 were dropped, so an unknown time later means 400.
+	let mut timestamps = fill();
+	assert_eq!(timestamps.take(Some(300)), Some(3));
+	timestamps.prune(300, 300);
+	assert!(!timestamps.contains(100) && !timestamps.contains(200));
+	assert_eq!(timestamps.take(None), Some(4));
+
+	// A reordered picture decodes before it shows, so 200 may still come.
+	let mut timestamps = fill();
+	assert_eq!(timestamps.take(Some(400)), Some(4));
+	timestamps.prune(400, 200);
+	assert!(!timestamps.contains(100) && timestamps.contains(200));
+
+	// Not a decode time.
+	let mut timestamps = fill();
+	timestamps.prune(300, 301);
+	assert!(timestamps.contains(100));
 }
 
 #[test]

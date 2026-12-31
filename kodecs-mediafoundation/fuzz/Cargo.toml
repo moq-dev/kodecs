@@ -1,0 +1,22 @@
+[package]
+name = "kodecs-mediafoundation-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+kodecs-mediafoundation = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "mediafoundation_policy"
+path = "fuzz_targets/mediafoundation_policy.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: it builds on nightly, apart from the crates.
+[workspace]

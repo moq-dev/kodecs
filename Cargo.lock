@@ -793,9 +793,11 @@ dependencies = [
 name = "kodecs-mediafoundation"
 version = "0.1.0"
 dependencies = [
+ "kodecs-h264",
  "kodecs-h265",
  "thiserror",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

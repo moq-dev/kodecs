@@ -1,5 +1,6 @@
 //! Decisions that need no Windows API.
-use crate::{Codec, Error, FrameRate, Mode, Nv12Frame, RateControl, nv12_len};
+use crate::{Codec, Error, FrameRate, Mode, Nv12Frame, RateControl, nv12_extent};
+use kodecs_h264::NaluType;
 use kodecs_h265::{SpsMetadata, Units};
 use std::{collections::VecDeque, num::NonZeroU32};
 
@@ -8,35 +9,31 @@ use std::{collections::VecDeque, num::NonZeroU32};
 const BUFFER_FRAMES: u32 = 3;
 
 /// Whether an Annex B access unit holds an AVC IDR or HEVC IRAP picture. Reads
-/// only NAL headers, and fails without exactly framed NAL units and a slice.
+/// only NAL headers, and fails unless it holds a slice and every NAL unit has a
+/// valid header in the base layer.
 pub(crate) fn is_keyframe(codec: Codec, mut bytes: &[u8]) -> Result<bool, Error> {
 	const INVALID: Error = Error::Driver("encoder output is not an Annex B picture");
+	// The parsers skip whatever comes before a start code, but only zeros may.
+	let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+	if zeros < 2 || bytes.get(zeros) != Some(&1) {
+		return Err(INVALID);
+	}
+	let max = bytes.len();
 	let mut key = None;
-	while !bytes.is_empty() {
-		bytes = bytes
-			.strip_prefix(&[0, 0, 0, 1])
-			.or_else(|| bytes.strip_prefix(&[0, 0, 1]))
-			.ok_or(INVALID)?;
-		let end = (0..bytes.len())
-			.find(|&at| bytes[at..].starts_with(&[0, 0, 1]) || bytes[at..].starts_with(&[0, 0, 0, 1]))
-			.unwrap_or(bytes.len());
-		let (nal, rest) = bytes.split_at(end);
-		bytes = rest;
-		let &header = nal.first().ok_or(INVALID)?;
-		if header & 0x80 != 0 {
-			return Err(INVALID);
-		}
+	while let Some(unit) = kodecs_h264::split_annex_b(&mut bytes, max).map_err(|_| INVALID)? {
 		let slice = match codec {
-			Codec::H264 => match header & 31 {
-				5 => Some(true),
-				1..=4 => Some(false),
+			Codec::H264 => match kodecs_h264::Nalu::new(unit, max).map_err(|_| INVALID)?.header.type_ {
+				NaluType::SliceIdr => Some(true),
+				NaluType::Slice | NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => Some(false),
 				_ => None,
 			},
-			Codec::H265 => match (header >> 1) & 63 {
-				16..=21 => Some(true),
-				0..=9 => Some(false),
-				_ => None,
-			},
+			Codec::H265 => {
+				let nalu = kodecs_h265::Nalu::new(unit, max).map_err(|_| INVALID)?;
+				if nalu.layer() != 0 {
+					return Err(INVALID);
+				}
+				nalu.is_slice().then(|| nalu.is_irap())
+			}
 		};
 		if let Some(slice) = slice {
 			key = Some(key.unwrap_or(false) || slice);
@@ -244,11 +241,23 @@ pub(crate) fn crop(coded: (u32, u32), aperture: Option<(i64, i64, i64, i64)>) ->
 }
 
 impl Crop {
-	/// Copy the visible picture out of contiguous coded NV12.
-	pub fn pack(&self, coded: &[u8]) -> Result<Vec<u8>, Error> {
-		let (stride, rows) = (self.coded.0 as usize, self.coded.1 as usize);
-		if nv12_len(self.coded.0, self.coded.1)? != coded.len() {
-			return Err(Error::Driver("decoded picture has an unexpected size"));
+	/// Bytes between coded rows, from an `MF_MT_DEFAULT_STRIDE`. That is signed,
+	/// and negative for the bottom-up pictures NV12 does not have.
+	pub fn stride(&self, default: Option<u32>) -> Result<usize, Error> {
+		let stride = default.map_or(Ok(self.coded.0 as usize), |stride| {
+			usize::try_from(stride.cast_signed())
+		});
+		stride.map_err(|_| Error::Driver("decoder reported a negative NV12 stride"))
+	}
+
+	/// Copy the visible picture out of coded NV12 whose rows are `stride` bytes
+	/// apart. Only the last row's padding may be missing.
+	pub fn pack(&self, coded: &[u8], stride: usize) -> Result<Vec<u8>, Error> {
+		const INVALID: Error = Error::Driver("decoded picture has an unexpected size");
+		let rows = self.coded.1 as usize;
+		let least = nv12_extent(self.coded.0, self.coded.1, stride).map_err(|_| INVALID)?;
+		if !(least..=stride.saturating_mul(rows + rows / 2)).contains(&coded.len()) {
+			return Err(INVALID);
 		}
 		let (x, y) = (self.x as usize, self.y as usize);
 		let (width, height) = (self.width.get() as usize, self.height.get() as usize);
@@ -349,6 +358,16 @@ impl Timestamps {
 	pub fn take(&mut self, sample_time: Option<i64>) -> Option<i64> {
 		let known = sample_time.and_then(|sample| self.0.iter().position(|&(time, _)| time == sample));
 		self.0.remove(known.unwrap_or(0)).map(|(_, timestamp)| timestamp)
+	}
+
+	/// Forget the pictures an encoder dropped, on taking the output submitted with
+	/// `sample_time` and decoded at `decode_time`. Later outputs decode later still,
+	/// and none is shown before it decodes, so nothing earlier can follow.
+	pub fn prune(&mut self, sample_time: i64, decode_time: i64) {
+		// A decode time past its own picture's is no such clock.
+		if decode_time <= sample_time {
+			self.0.retain(|&(time, _)| time >= decode_time);
+		}
 	}
 
 	pub fn clear(&mut self) {

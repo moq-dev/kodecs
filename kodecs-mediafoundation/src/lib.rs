@@ -9,11 +9,14 @@
 
 use std::num::NonZeroU32;
 
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code, reason = "COM and Direct3D 11 calls are confined to this module")]
 mod mf;
 // Only Windows calls these, and every host tests them.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", test, fuzzing))]
 mod policy;
 #[cfg(target_os = "windows")]
 pub use mf::{DecodedFrame, Decoder, Encoder, Texture};
@@ -208,6 +211,21 @@ fn nv12_len(width: u32, height: u32) -> Result<usize, Error> {
 		.ok_or(Error::Invalid("NV12 frame too large"))
 }
 
+/// Bytes from the start of an NV12 picture to the end of its last row, whose
+/// padding may be missing. At most `isize::MAX`, so a slice or offset can span it.
+fn nv12_extent(width: u32, height: u32, stride: usize) -> Result<usize, Error> {
+	let packed = nv12_len(width, height)?;
+	let width = width as usize;
+	if stride < width {
+		return Err(Error::Invalid("NV12 stride below the width"));
+	}
+	stride
+		.checked_mul(packed / width - 1)
+		.and_then(|len| len.checked_add(width))
+		.filter(|&len| len <= isize::MAX as usize)
+		.ok_or(Error::Invalid("NV12 frame too large"))
+}
+
 /// A borrowed NV12 picture: `height` rows of Y, then `height / 2` rows of
 /// interleaved UV, each `stride` bytes apart. The last row may omit its padding.
 #[derive(Clone, Copy, Debug)]
@@ -225,15 +243,7 @@ pub struct Nv12Frame<'a> {
 impl Nv12Frame<'_> {
 	/// Check that the size is even and every row fits the data.
 	pub fn validate(self) -> Result<(), Error> {
-		let packed = nv12_len(self.width.get(), self.height.get())?;
-		let width = self.width.get() as usize;
-		let rows = packed / width;
-		let required = self
-			.stride
-			.checked_mul(rows - 1)
-			.and_then(|len| len.checked_add(width))
-			.ok_or(Error::Invalid("NV12 frame too large"))?;
-		if self.stride < width || self.data.len() < required {
+		if self.data.len() < nv12_extent(self.width.get(), self.height.get(), self.stride)? {
 			return Err(Error::Invalid("NV12 rows do not fit the supplied buffer"));
 		}
 		Ok(())

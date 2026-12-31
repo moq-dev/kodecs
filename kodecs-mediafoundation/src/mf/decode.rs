@@ -7,9 +7,9 @@ use windows::Win32::{
 	Graphics::Direct3D11::ID3D11Device,
 	Media::MediaFoundation::{
 		IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, MF_E_ATTRIBUTENOTFOUND, MF_E_NO_MORE_TYPES,
-		MF_E_NOTACCEPTING, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-		MF_MT_SUBTYPE, MFSampleExtension_Interlaced, MFSampleExtension_SingleField, MFT_CATEGORY_VIDEO_DECODER,
-		MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+		MF_E_NOTACCEPTING, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+		MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFSampleExtension_Interlaced, MFSampleExtension_SingleField,
+		MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
 		MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoArea, MFVideoFormat_NV12,
 	},
 };
@@ -52,8 +52,7 @@ pub struct Decoder {
 	mft: Mft,
 	codec: Codec,
 	device: ID3D11Device,
-	crop: Crop,
-	interlace: Interlace,
+	format: Format,
 	timestamps: Timestamps,
 	index: i64,
 	restarted: bool,
@@ -70,7 +69,7 @@ impl Decoder {
 	pub fn open(codec: Codec) -> Result<Self, Error> {
 		let com = Com::new()?;
 		let device = d3d11::device()?;
-		let (mft, (manager, (crop, interlace))) = Mft::activate(
+		let (mft, (manager, format)) = Mft::activate(
 			MFT_CATEGORY_VIDEO_DECODER,
 			MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
 			subtype(codec),
@@ -96,8 +95,7 @@ impl Decoder {
 			mft,
 			codec,
 			device,
-			crop,
-			interlace,
+			format,
 			timestamps: Timestamps::default(),
 			index: 0,
 			restarted: false,
@@ -179,15 +177,15 @@ impl Decoder {
 		loop {
 			match self.mft.output()? {
 				Step::NeedInput => return Ok(progress),
-				Step::StreamChange => (self.crop, self.interlace) = negotiate(&self.mft)?,
+				Step::StreamChange => self.format = negotiate(&self.mft)?,
 				Step::Output(None) => {}
 				Step::Output(Some(sample)) => frames.push(DecodedFrame {
-					interlaced: self.interlace.picture(
+					interlaced: self.format.interlace.picture(
 						attribute(&sample, &MFSampleExtension_Interlaced)?,
 						attribute(&sample, &MFSampleExtension_SingleField)?,
 					)?,
 					timestamp: timestamp(&mut self.timestamps, &sample)?,
-					texture: Texture::copy_from(&self.device, &sample, self.crop)?,
+					texture: Texture::copy_from(&self.device, &sample, self.format.crop, self.format.stride)?,
 				}),
 			}
 			progress = true;
@@ -195,9 +193,18 @@ impl Decoder {
 	}
 }
 
-/// Accept the NV12 type the MFT offers, returning the picture's place in it and
-/// how its fields are laid out.
-fn negotiate(mft: &Mft) -> Result<(Crop, Interlace), Error> {
+/// The negotiated output.
+struct Format {
+	/// The picture's place in the coded one.
+	crop: Crop,
+	/// `MF_MT_DEFAULT_STRIDE`, which matters only to pictures in system memory.
+	stride: Option<u32>,
+	/// How fields are laid out.
+	interlace: Interlace,
+}
+
+/// Accept the NV12 type the MFT offers.
+fn negotiate(mft: &Mft) -> Result<Format, Error> {
 	for index in 0.. {
 		// SAFETY: the MFT is live.
 		let media = match unsafe { mft.GetOutputAvailableType(0, index) } {
@@ -213,9 +220,14 @@ fn negotiate(mft: &Mft) -> Result<(Crop, Interlace), Error> {
 		let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(win("read decoder frame size"))?;
 		let crop = crop(((size >> 32) as u32, size as u32), aperture(&media)?)?;
 		let interlace = Interlace::new(attribute(&media, &MF_MT_INTERLACE_MODE)?)?;
+		let stride = attribute(&media, &MF_MT_DEFAULT_STRIDE)?;
 		// SAFETY: the MFT is live and takes its own reference to the media type.
 		unsafe { mft.SetOutputType(0, &media, 0) }.map_err(win("set decoder output type"))?;
-		return Ok((crop, interlace));
+		return Ok(Format {
+			crop,
+			stride,
+			interlace,
+		});
 	}
 	Err(Error::Unsupported("the decoder offers no 8-bit 4:2:0 output"))
 }
@@ -226,20 +238,26 @@ fn attribute(attributes: &IMFAttributes, key: &GUID) -> Result<Option<u32>, Erro
 	match unsafe { attributes.GetUINT32(key) } {
 		Ok(value) => Ok(Some(value)),
 		Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => Ok(None),
-		Err(error) => Err(win("read an interlace attribute")(error)),
+		Err(error) => Err(win("read a decoder attribute")(error)),
 	}
 }
 
 /// The display aperture as `(x, y, width, height)`, if the stream has one. The
 /// frame size alone is the coded size, such as 1088 rows for a 1080p stream.
-fn aperture(media: &IMFMediaType) -> Result<Option<(i64, i64, i64, i64)>, Error> {
-	let mut area = MFVideoArea::default();
+pub(super) fn aperture(media: &IMFMediaType) -> Result<Option<(i64, i64, i64, i64)>, Error> {
+	let (mut area, mut size) = (MFVideoArea::default(), 0);
 	// SAFETY: `MFVideoArea` is plain integers, so any bytes written to it are valid.
 	let blob =
 		unsafe { std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), std::mem::size_of::<MFVideoArea>()) };
-	// SAFETY: the media type is live. It fails if the blob does not fit.
-	if unsafe { media.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, None) }.is_err() {
-		return Ok(None);
+	let expected = blob.len();
+	// SAFETY: the media type and out pointers are live. It fails if the blob does not fit.
+	match unsafe { media.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, Some(&mut size)) } {
+		Ok(()) => {}
+		Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => return Ok(None),
+		Err(error) => return Err(win("read the display aperture")(error)),
+	}
+	if size as usize != expected {
+		return Err(Error::Driver("decoder reported a malformed display aperture"));
 	}
 	if area.OffsetX.fract != 0 || area.OffsetY.fract != 0 {
 		return Err(Error::Unsupported("fractional picture offset"));

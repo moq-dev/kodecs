@@ -1,6 +1,6 @@
 //! Media Foundation helpers shared by the encoder and decoder.
 use crate::{Codec, Error, policy};
-use std::{ffi::c_void, mem::ManuallyDrop, ops::Deref, ptr};
+use std::{ffi::c_void, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr};
 use windows::{
 	Win32::{
 		Graphics::Direct3D11::ID3D11Device,
@@ -21,6 +21,7 @@ use windows::{
 mod d3d11;
 mod decode;
 mod encode;
+mod events;
 #[cfg(test)]
 mod test;
 
@@ -48,20 +49,24 @@ fn pack(high: u32, low: u32) -> u64 {
 	u64::from(high) << 32 | u64::from(low)
 }
 
-/// This thread's COM apartment and Media Foundation reference. Owners declare it
+/// This thread's COM apartment and Media Foundation reference, both given back on
+/// the thread that took them. Owners declare it
 /// last, so every other Media Foundation object is released first.
 struct Com {
 	started: bool,
+	_not_send: PhantomData<*mut ()>,
 }
 
 impl Com {
 	fn new() -> Result<Self, Error> {
-		// SAFETY: drop balances the call on this thread, which the !Send COM
-		// interfaces beside every `Com` keep it on.
+		// SAFETY: drop balances the call on this thread, which a !Send `Com` stays on.
 		unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
 			.ok()
 			.map_err(win("CoInitializeEx"))?;
-		let mut com = Self { started: false };
+		let mut com = Self {
+			started: false,
+			_not_send: PhantomData,
+		};
 		// SAFETY: COM is initialized, and drop balances the call once it succeeds.
 		unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(win("MFStartup"))?;
 		com.started = true;
@@ -100,14 +105,15 @@ impl<'a> Lock<'a> {
 			max: max as usize,
 			current: current as usize,
 		};
-		if lock.data.is_null() || lock.current > lock.max {
+		if lock.data.is_null() || lock.current > lock.max || lock.max > isize::MAX as usize {
 			return Err(Error::Driver("Media Foundation locked an invalid buffer"));
 		}
 		Ok(lock)
 	}
 
 	fn read(&self) -> &[u8] {
-		// SAFETY: the lock maps `max` bytes at `data`, and `current` is within them.
+		// SAFETY: the lock maps `max` bytes at `data`, which `new` checked is not null
+		// and at most `isize::MAX`, and `current` is within them.
 		unsafe { std::slice::from_raw_parts(self.data, self.current) }
 	}
 
@@ -116,7 +122,7 @@ impl<'a> Lock<'a> {
 			return Err(Error::Driver("Media Foundation buffer too small"));
 		}
 		// SAFETY: `len` is within the `max` mapped bytes, which `MFCreateMemoryBuffer`
-		// allocated, and `&mut self` excludes any other view of them.
+		// allocated and `new` checked, and `&mut self` excludes any other view of them.
 		Ok(unsafe { std::slice::from_raw_parts_mut(self.data, len) })
 	}
 }

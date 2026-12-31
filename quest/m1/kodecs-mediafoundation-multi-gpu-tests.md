@@ -30,7 +30,9 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 
 1. **Iterate every non-software GPU in hardware encoder tests**:
    - `kodecs-mediafoundation/tests/hardware.rs` currently has 21 ignored tests
-     (plus 2 decoder tests in `kodecs-mediafoundation/src/mf/test.rs`), and only
+     (plus 2 decoder tests in `kodecs-mediafoundation/src/mf/test.rs`, and
+     `an_offered_output_type_is_accepted` there, which stops at the first encoder
+     MFT that accepts and should check every one), and only
      `noisy` (`:369-403`) iterates `devices()` (`:305-343`) with
      `Encoder::open_d3d11` and `upload` (`:345-367`).
    - Convert `round_trip` (`:104-115`), `restart` (`:141-161`), `settings`

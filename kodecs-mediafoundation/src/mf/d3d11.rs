@@ -1,6 +1,9 @@
 //! NV12 textures and the device Media Foundation shares.
 use super::{Lock, win};
-use crate::{Error, nv12_len, policy::Crop};
+use crate::{
+	Error, Nv12Frame, nv12_extent, nv12_len,
+	policy::{Crop, pack_nv12},
+};
 use std::{ffi::c_void, num::NonZeroU32, ptr};
 use windows::{
 	Win32::{
@@ -18,7 +21,7 @@ use windows::{
 			},
 			Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
 		},
-		Media::MediaFoundation::{IMFDXGIBuffer, IMFSample},
+		Media::MediaFoundation::{IMF2DBuffer, IMFDXGIBuffer, IMFSample},
 	},
 	core::Interface,
 };
@@ -124,22 +127,26 @@ impl Texture {
 		let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
 		// SAFETY: the staging texture allows CPU reads and is unmapped below.
 		unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.map_err(win("map texture"))?;
-		let (width, pitch) = (self.width.get() as usize, mapped.RowPitch as usize);
-		let valid = !mapped.pData.is_null() && pitch >= width;
-		if valid {
-			for (row, out) in packed.chunks_exact_mut(width).enumerate() {
-				// SAFETY: a mapped NV12 texture holds `height` Y rows then `height / 2`
-				// UV rows, `pitch` bytes apart, and `packed` has exactly those rows.
-				unsafe {
-					ptr::copy_nonoverlapping(mapped.pData.cast::<u8>().add(row * pitch), out.as_mut_ptr(), width);
-				}
-			}
+		let stride = mapped.RowPitch as usize;
+		let extent = nv12_extent(self.width.get(), self.height.get(), stride)
+			.ok()
+			.filter(|_| !mapped.pData.is_null());
+		if let Some(len) = extent {
+			// SAFETY: a mapped NV12 texture holds `height` Y rows then `height / 2` UV
+			// rows, `stride` bytes apart, which `len` covers without passing `isize::MAX`.
+			// It stays mapped and unwritten until the slice is gone.
+			let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
+			let frame = Nv12Frame {
+				width: self.width,
+				height: self.height,
+				stride,
+				data,
+			};
+			pack_nv12(frame, &mut packed);
 		}
 		// SAFETY: balances the map above. No pointer into it survives.
 		unsafe { context.Unmap(&staging, 0) };
-		if !valid {
-			return Err(Error::Driver("Direct3D 11 mapped an invalid texture"));
-		}
+		extent.ok_or(Error::Driver("Direct3D 11 mapped an invalid texture"))?;
 		Ok(packed)
 	}
 
@@ -149,7 +156,14 @@ impl Texture {
 	/// The decoder's textures come from a short pool. Holding one stalls the
 	/// decoder, releasing its sample lets the next picture overwrite it, and they
 	/// carry no binding a shader or encoder could use.
-	pub(super) fn copy_from(device: &ID3D11Device, sample: &IMFSample, crop: Crop) -> Result<Self, Error> {
+	///
+	/// `stride` is the negotiated `MF_MT_DEFAULT_STRIDE`, if any.
+	pub(super) fn copy_from(
+		device: &ID3D11Device,
+		sample: &IMFSample,
+		crop: Crop,
+		stride: Option<u32>,
+	) -> Result<Self, Error> {
 		let desc = nv12_desc(crop.width, crop.height);
 		let desc = D3D11_TEXTURE2D_DESC {
 			BindFlags: bind_flags(device)?,
@@ -162,11 +176,19 @@ impl Texture {
 			height: crop.height,
 		};
 		// SAFETY: the sample is live.
-		let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(win("GetBufferByIndex"))?;
-		let Ok(buffer) = buffer.cast::<IMFDXGIBuffer>() else {
-			// Locking a 2D buffer this way yields its rows without padding.
-			let picture = crop.pack(Lock::new(&buffer)?.read())?;
-			return Ok(owned(create(device, &desc, Some(&picture))?));
+		let (count, buffer) = unsafe {
+			(
+				sample.GetBufferCount().map_err(win("GetBufferCount"))?,
+				sample.GetBufferByIndex(0).map_err(win("GetBufferByIndex"))?,
+			)
+		};
+		// A decoder texture is a whole picture, so one among several buffers is not.
+		let buffer = match buffer.cast::<IMFDXGIBuffer>() {
+			Ok(buffer) if count == 1 => buffer,
+			_ => {
+				let picture = system_picture(sample, crop, stride)?;
+				return Ok(owned(create(device, &desc, Some(&picture))?));
+			}
 		};
 		// SAFETY: the buffer is live, and `GetResource` returns an owned reference
 		// to the interface its IID names.
@@ -185,11 +207,7 @@ impl Texture {
 			)
 		};
 		let (right, bottom) = (crop.x + crop.width.get(), crop.y + crop.height.get());
-		let allocated = describe(&source);
-		// The copy below reports nothing when it reads outside the source.
-		if allocated.Format != DXGI_FORMAT_NV12 || right > allocated.Width || bottom > allocated.Height {
-			return Err(Error::Driver("decoder texture does not hold its picture"));
-		}
+		check_source(&describe(&source), index, right, bottom)?;
 		let raw = create(device, &desc, None)?;
 		let region = D3D11_BOX {
 			left: crop.x,
@@ -207,6 +225,42 @@ impl Texture {
 		}
 		Ok(owned(raw))
 	}
+}
+
+/// Refuse a decoder texture unless slice `index` holds NV12 out to `right` and
+/// `bottom`. Copying from outside a texture reports nothing.
+pub(super) fn check_source(desc: &D3D11_TEXTURE2D_DESC, index: u32, right: u32, bottom: u32) -> Result<(), Error> {
+	// Without mips, a subresource index is an array slice.
+	if desc.Format != DXGI_FORMAT_NV12
+		|| desc.MipLevels != 1
+		|| desc.SampleDesc.Count != 1
+		|| index >= desc.ArraySize
+		|| right > desc.Width
+		|| bottom > desc.Height
+	{
+		return Err(Error::Driver("decoder texture does not hold its picture"));
+	}
+	Ok(())
+}
+
+/// Copy the visible picture out of a sample in system memory, in however many buffers.
+pub(super) fn system_picture(sample: &IMFSample, crop: Crop, stride: Option<u32>) -> Result<Vec<u8>, Error> {
+	// SAFETY: the sample is live.
+	let (first, whole) = unsafe {
+		(
+			sample.GetBufferByIndex(0).map_err(win("GetBufferByIndex"))?,
+			sample
+				.ConvertToContiguousBuffer()
+				.map_err(win("ConvertToContiguousBuffer"))?,
+		)
+	};
+	// Locking or joining 2D buffers this way yields their rows without padding.
+	// Others are laid out as the media type says.
+	let stride = match first.cast::<IMF2DBuffer>() {
+		Ok(_) => crop.stride(None)?,
+		Err(_) => crop.stride(stride)?,
+	};
+	crop.pack(Lock::new(&whole)?.read(), stride)
 }
 
 /// Everything a consumer might bind an NV12 texture as that the driver supports.

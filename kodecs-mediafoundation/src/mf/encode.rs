@@ -1,4 +1,4 @@
-use super::{Com, Lock, Mft, Step, Texture, media_type, memory, pack, sample, subtype, timestamp, win};
+use super::{Com, Lock, Mft, Step, Texture, events, media_type, memory, pack, sample, subtype, timestamp, win};
 use crate::{
 	Applied, Color, Config, EncodedFrame, Error, Mode, Nv12Frame, Profile, RateControl, nv12_len,
 	policy::{self, Knob, Modes, Refusal, Timestamps},
@@ -13,17 +13,17 @@ use windows::{
 			CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
 			CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
 			IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-			METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
-			MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_INTERLACE_MODE,
-			MF_MT_MPEG2_PROFILE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-			MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGISurfaceBuffer, MFNominalRange_0_255,
-			MFNominalRange_16_235, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-			MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-			MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-			MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransferMatrix_BT601,
-			MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-			eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
-			eAVEncH265VProfile_Main_420_8,
+			METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_ATTRIBUTENOTFOUND,
+			MF_E_NO_MORE_TYPES, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+			MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+			MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGISurfaceBuffer,
+			MFNominalRange_0_255, MFNominalRange_16_235, MFSampleExtension_DecodeTimestamp, MFT_CATEGORY_VIDEO_ENCODER,
+			MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
+			MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+			MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M,
+			MFVideoTransFunc_709, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+			eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High,
+			eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
 		},
 		System::{Com::CoTaskMemFree, Variant::VARIANT},
 	},
@@ -31,6 +31,9 @@ use windows::{
 };
 
 /// H.264 or H.265 encoder on a GPU vendor's MFT.
+///
+/// An MFT silent for ten seconds while a call waits on it fails that call with
+/// [`Error::Driver`] and ends the session.
 pub struct Encoder {
 	mft: Mft,
 	events: IMFMediaEventGenerator,
@@ -331,26 +334,21 @@ impl Encoder {
 		self.requested -= 1;
 		self.index += 1;
 		self.timestamps.submit(time, timestamp);
-		// An MFT that cannot finish this picture without another asks for one, so
-		// this needs no timeout.
+		// An MFT that cannot finish this picture without another asks for one.
 		while self.requested == 0 && self.timestamps.contains(time) {
 			self.wait(&mut frames)?;
 		}
 		// Take whatever else is already queued.
-		loop {
-			// SAFETY: the event generator is live.
-			match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-				Ok(event) => self.handle(&event, &mut frames)?,
-				Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(frames),
-				Err(error) => return Err(win("poll encoder events")(error)),
-			};
+		while let Some(event) = events::poll(&self.events)? {
+			self.handle(&event, &mut frames)?;
 		}
+		Ok(frames)
 	}
 
-	/// Block for one event, reporting whether it completed a drain.
+	/// Block for one event, reporting whether it completed a drain. Fails if the MFT
+	/// stalls.
 	fn wait(&mut self, frames: &mut Vec<EncodedFrame>) -> Result<bool, Error> {
-		// SAFETY: the event generator is live.
-		let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NONE) }.map_err(win("wait for the encoder"))?;
+		let event = events::wait(&self.events, events::STALL)?;
 		self.handle(&event, frames)
 	}
 
@@ -375,7 +373,7 @@ impl Encoder {
 			HAVE_OUTPUT => match self.mft.output()? {
 				Step::Output(Some(sample)) => frames.push(self.encoded(&sample)?),
 				// Accepting the revised format makes the MFT announce the output again.
-				Step::StreamChange => set_output_type(&self.mft, &self.config)?,
+				Step::StreamChange => renegotiate(&self.mft, &self.config)?,
 				Step::Output(None) | Step::NeedInput => {}
 			},
 			DRAIN_COMPLETE => return Ok(true),
@@ -388,8 +386,19 @@ impl Encoder {
 		// SAFETY: the sample is live.
 		let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(win("ConvertToContiguousBuffer"))?;
 		let data = Lock::new(&buffer)?.read().to_vec();
+		let timestamp = timestamp(&mut self.timestamps, sample)?;
+		// SAFETY: the sample is live.
+		let times = unsafe {
+			sample
+				.GetSampleTime()
+				.ok()
+				.zip(sample.GetUINT64(&MFSampleExtension_DecodeTimestamp).ok())
+		};
+		if let Some((shown, decoded)) = times {
+			self.timestamps.prune(shown, decoded.cast_signed());
+		}
 		Ok(EncodedFrame {
-			timestamp: timestamp(&mut self.timestamps, sample)?,
+			timestamp,
 			// Hardware MFTs need not flag keyframes, so read the bitstream.
 			keyframe: policy::is_keyframe(self.config.profile.codec(), &data)?,
 			data,
@@ -502,6 +511,12 @@ fn modes(api: &ICodecAPI) -> Option<Modes> {
 /// The attributes the input and output types share.
 fn picture_type(subtype: &GUID, config: &Config) -> Result<IMFMediaType, Error> {
 	let media = media_type(subtype, config.width.get(), config.height.get())?;
+	describe(&media, config)?;
+	Ok(media)
+}
+
+/// Set the attributes besides the size that the input and output types share.
+fn describe(media: &IMFMediaType, config: &Config) -> Result<(), Error> {
 	let rate = config.frame_rate;
 	let (primaries, matrix) = match config.color {
 		Color::Bt709 => (MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709),
@@ -529,11 +544,52 @@ fn picture_type(subtype: &GUID, config: &Config) -> Result<IMFMediaType, Error> 
 				.map_err(win("describe the picture"))?;
 		}
 	}
-	Ok(media)
+	Ok(())
 }
 
 fn set_output_type(mft: &Mft, config: &Config) -> Result<(), Error> {
-	let media = picture_type(&subtype(config.profile.codec()), config)?;
+	accept(mft, &picture_type(&subtype(config.profile.codec()), config)?, config)
+}
+
+/// Accept the output type the MFT offers after a stream change, with the config's
+/// settings over its own. What only the MFT sets, such as its sequence header, stays.
+pub(super) fn renegotiate(mft: &Mft, config: &Config) -> Result<(), Error> {
+	for index in 0.. {
+		// SAFETY: the MFT is live.
+		let media = match unsafe { mft.GetOutputAvailableType(0, index) } {
+			Ok(media) => media,
+			// It keeps no list, so the caller has to know the type.
+			Err(error) if error.code() == E_NOTIMPL => return set_output_type(mft, config),
+			Err(error) if error.code() == MF_E_NO_MORE_TYPES => break,
+			Err(error) => return Err(win("GetOutputAvailableType")(error)),
+		};
+		// SAFETY: the media type is live.
+		if unsafe { media.GetGUID(&MF_MT_SUBTYPE) }.map_err(win("read encoder subtype"))?
+			!= subtype(config.profile.codec())
+		{
+			continue;
+		}
+		let configured = pack(config.width.get(), config.height.get());
+		// SAFETY: as above. An encoder may offer a type that leaves the size open.
+		match unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) } {
+			Ok(size) if size == configured => {}
+			Ok(_) => continue,
+			Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => {
+				// SAFETY: as above.
+				unsafe { media.SetUINT64(&MF_MT_FRAME_SIZE, configured) }.map_err(win("set frame size"))?;
+			}
+			Err(error) => return Err(win("read encoder frame size")(error)),
+		}
+		describe(&media, config)?;
+		return accept(mft, &media, config);
+	}
+	Err(Error::Driver(
+		"the encoder no longer offers its codec at the configured size",
+	))
+}
+
+/// Set `media` as the output type with the config's bitrate and profile.
+fn accept(mft: &Mft, media: &IMFMediaType, config: &Config) -> Result<(), Error> {
 	let (RateControl::Capped(bitrate) | RateControl::Constant(bitrate)) = config.rate_control;
 	let profile = match config.profile {
 		Profile::H264Main => eAVEncH264VProfile_Main.0,
@@ -548,6 +604,6 @@ fn set_output_type(mft: &Mft, config: &Config) -> Result<(), Error> {
 		media
 			.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)
 			.map_err(win("set profile"))?;
-		mft.SetOutputType(0, &media, 0).map_err(win("set encoder output type"))
+		mft.SetOutputType(0, media, 0).map_err(win("set encoder output type"))
 	}
 }
