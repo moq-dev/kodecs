@@ -11,6 +11,8 @@ struct Errors {
 	max: [u8; 3],
 	sum: u64,
 	count: u64,
+	/// How much more than one a sample may be off.
+	slack: u8,
 }
 
 impl Errors {
@@ -19,7 +21,10 @@ impl Errors {
 		self.max[channel] = self.max[channel].max(error);
 		self.sum += u64::from(error).pow(2);
 		self.count += 1;
-		assert!(error <= 1, "channel {channel}, got {actual} for {reference}");
+		assert!(
+			error <= 1 + self.slack,
+			"channel {channel}, got {actual} for {reference}"
+		);
 	}
 
 	fn report(&self, label: &str) {
@@ -390,4 +395,167 @@ fn reduction_does_not_alias() {
 			}
 		}
 	}
+}
+
+/// Reductions far beyond 31 to 1, up to the longest side on one pixel. The other side is short, as each is filtered by itself.
+const LARGE: [(Size, Size); 11] = [
+	(
+		Size {
+			width: 480,
+			height: 120,
+		},
+		Size { width: 2, height: 1 },
+	),
+	(Size { width: 960, height: 16 }, Size { width: 4, height: 4 }),
+	(Size { width: 16, height: 960 }, Size { width: 4, height: 4 }),
+	(
+		Size {
+			width: 3840,
+			height: 30,
+		},
+		Size { width: 16, height: 9 },
+	),
+	(
+		Size {
+			width: 1920,
+			height: 18,
+		},
+		Size { width: 1, height: 1 },
+	),
+	(
+		Size {
+			width: 18,
+			height: 1080,
+		},
+		Size { width: 1, height: 1 },
+	),
+	(
+		Size {
+			width: 65536,
+			height: 3,
+		},
+		Size { width: 1, height: 2 },
+	),
+	(
+		Size {
+			width: 65536,
+			height: 1,
+		},
+		Size { width: 3, height: 1 },
+	),
+	(
+		Size {
+			width: 65535,
+			height: 1,
+		},
+		Size { width: 130, height: 1 },
+	),
+	(
+		Size {
+			width: 3,
+			height: 65536,
+		},
+		Size { width: 2, height: 1 },
+	),
+	(
+		Size {
+			width: 1,
+			height: 65535,
+		},
+		Size { width: 1, height: 130 },
+	),
+];
+
+/// Flat areas keep their level at any ratio. Rounding in each tap once made 128 a cliff.
+fn flat_areas(filter: Filter) {
+	for (input, output) in LARGE.into_iter().chain([
+		(Size { width: 62, height: 62 }, Size { width: 2, height: 2 }),
+		(Size { width: 5, height: 7 }, Size { width: 40, height: 33 }),
+	]) {
+		let mut scaler = PackedScaler::new(input, output, filter).unwrap();
+		// Each channel is filtered by itself, so it can have a level of its own.
+		for levels in [[0, 1, 126, 127], [128, 129, 254, 255]] {
+			let src = levels.repeat(input.width * input.height);
+			let mut dst = vec![77; output.width * output.height * 4];
+			scaler
+				.scale(
+					plane(&src, input.width * 4),
+					plane(&mut dst, output.width * 4),
+					Packed::Rgba,
+				)
+				.unwrap();
+			assert!(
+				dst.as_chunks().0.iter().all(|x| *x == levels),
+				"{filter:?} {input:?} to {output:?} turned {levels:?} into {dst:?}"
+			);
+		}
+	}
+}
+
+/// Noise, a ramp, an edge, and stripes that could beat with how the few units of weight fall on so many samples.
+fn large_reductions(filter: Filter) {
+	let mut errors = Errors::default();
+	for (input, output) in LARGE {
+		let mut scaler = PackedScaler::new(input, output, filter).unwrap();
+		let longest = input.width.max(input.height);
+		// Beyond this some stripes do beat, by a few levels.
+		let is_extreme = input.width > 240 * output.width || input.height > 240 * output.height;
+		errors.slack = if is_extreme { 2 } else { 0 };
+		let stripe = |at: usize, period: usize| if at % period < period / 2 { 255 } else { 0 };
+		let noise = pixels(input.width * input.height, 321);
+		for picture in 0..3 {
+			let src: Vec<u8> = (0..input.width * input.height)
+				.flat_map(|i| {
+					let at = if input.width >= input.height {
+						i % input.width
+					} else {
+						i / input.width
+					};
+					match picture {
+						0 => [
+							noise[i],
+							(at * 255 / longest) as u8,
+							if at < longest / 2 { 0 } else { 255 },
+							stripe(at, 2),
+						],
+						1 => [stripe(at, 3), stripe(at, 4), stripe(at + 1, 4), stripe(at, 5)],
+						_ => [stripe(at, 7), stripe(at, 8), stripe(at + 2, 8), stripe(at, 16)],
+					}
+				})
+				.collect();
+			let mut dst = vec![77; output.width * output.height * 4];
+			let strides = (input.width * 4, output.width * 4);
+			scaler
+				.scale(plane(&src, strides.0), plane(&mut dst, strides.1), Packed::Rgba)
+				.unwrap();
+			check_plane(
+				&mut errors,
+				(&src, input, strides.0),
+				(&dst, output, strides.1),
+				4,
+				filter,
+			);
+		}
+	}
+	errors.report(&format!("{filter:?} large"));
+}
+
+#[test]
+fn flat_areas_bilinear() {
+	flat_areas(Filter::Bilinear);
+}
+
+#[test]
+fn flat_areas_catmull_rom() {
+	flat_areas(Filter::CatmullRom);
+}
+
+#[test]
+fn large_reductions_bilinear() {
+	large_reductions(Filter::Bilinear);
+}
+
+#[test]
+fn large_reductions_catmull_rom() {
+	large_reductions(Filter::CatmullRom);
 }

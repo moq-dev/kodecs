@@ -982,6 +982,9 @@ dependencies = [
 [[package]]
 name = "kodecs-yuv"
 version = "0.2.0"
+dependencies = [
+ "swole",
+]
 
 [[package]]
 name = "libc"

@@ -67,8 +67,12 @@ pub fn count_taps(src: usize, dst: usize, is_cubic: bool) -> usize {
     most
 }
 
-/// The first sample of each window, and `taps` weights for each, in Q14. They add up to exactly one, which the heaviest
-/// makes good. A window that has fewer samples, as at an edge, gets zeros.
+/// The first sample of each window, and `taps` weights for each, in Q14. A window that has fewer samples, as at an edge, gets
+/// zeros.
+///
+/// What is rounded is the sum up to each sample, and a weight is the step between two of those. So what one weight loses the
+/// next ones make good, however many share the 16384, and each is less than one off. They add up to exactly one, and those of
+/// a run whose exact weights have the same sign keep it.
 pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [u32], table: &mut [i16]) {
     if taps == 0 || src < taps || src > u32::MAX as usize {
         return;
@@ -82,19 +86,18 @@ pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [
             total = total + weight(from, at, src, dst, is_cubic);
         }
         let start = if first < src - taps { first } else { src - taps };
-        let (mut left, mut heaviest, mut most) = (16384i16, at * taps, 0i16);
+        // The last sum repeats the additions of `total`, so their ratio is exactly one.
+        let (mut sum, mut before) = (real(0.0), 0i16);
         'taps: for tap in 0..taps {
             let from = start + tap;
-            let part = if first <= from && from < end { weight(from, at, src, dst, is_cubic) / total * real(16384.0) } else { real(0.0) };
-            let rounded: i16 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
-            table[at * taps + tap] = rounded;
-            left = left.wrapping_sub(rounded);
-            if rounded > most {
-                most = rounded;
-                heaviest = at * taps + tap;
+            if first <= from && from < end {
+                sum = sum + weight(from, at, src, dst, is_cubic);
             }
+            let part = sum / total * real(16384.0);
+            let rounded: i16 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
+            table[at * taps + tap] = rounded.wrapping_sub(before);
+            before = rounded;
         }
-        table[heaviest] = table[heaviest].wrapping_add(left);
         starts[at] = start as u32;
     }
 }
@@ -112,7 +115,7 @@ fn load_some(from: &[u8], at: usize, count: usize) -> u8x32
     u8x32::load_or(&from[at..at + count], Simd::splat(0))
 }
 
-/// One row of Q6 sums. The first weight is for the row that `src` starts with, and `row` has room for whole vectors.
+/// One row of Q6 sums, each rounded once. The first weight is for the row that `src` starts with, and `row` has room for whole vectors.
 #[inline(always)]
 fn sum_rows(src: &[u8], stride: usize, width: usize, weights: &[i16], row: &mut [i16])
     requires { (1 ≤ length weights.now) × ((length weights.now - 1) * stride + width ≤ length src.now) }
@@ -127,6 +130,8 @@ fn sum_rows(src: &[u8], stride: usize, width: usize, weights: &[i16], row: &mut 
         }
         let count = if width - x < 32 { width - x } else { 32 };
         let (mut even, mut odd): (u16x16, u16x16) = (Simd::splat(0), Simd::splat(0));
+        // The low bytes of the Q14 sums, which carry into the rows. A product is at most 255 * 255, so there is room to add one.
+        let (mut even_low, mut odd_low): (u16x16, u16x16) = (Simd::splat(128), Simd::splat(128));
         let mut tap = 0;
         'taps: while tap < taps {
             let weight = weights[tap];
@@ -134,8 +139,12 @@ fn sum_rows(src: &[u8], stride: usize, width: usize, weights: &[i16], row: &mut 
             let coarse: u16x16 = Simd::splat(weight >> 8).cast_unsigned();
             let fine: u16x16 = Simd::splat(weight & 255).cast_unsigned();
             let (low, high) = (lanes & Simd::splat(0xff), lower(lanes, 8));
-            even = even + low * coarse + lower(low * fine + Simd::splat(128), 8);
-            odd = odd + high * coarse + lower(high * fine + Simd::splat(128), 8);
+            even_low = even_low + low * fine;
+            odd_low = odd_low + high * fine;
+            even = even + low * coarse + lower(even_low, 8);
+            odd = odd + high * coarse + lower(odd_low, 8);
+            even_low = even_low & Simd::splat(0xff);
+            odd_low = odd_low & Simd::splat(0xff);
             tap += 1;
         }
         let (front, back) = even.interleave(odd);

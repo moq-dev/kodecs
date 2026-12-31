@@ -78,21 +78,24 @@ pub struct Color {
 	pub range: Range,
 }
 
-/// An invalid layout. No destination plane is written on error.
+/// Why an image was refused. No destination plane is written on error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
 	Dimensions,
 	Stride,
 	Buffer,
+	/// The allocator has no room for the weights or scratch of a scaler.
+	Memory,
 }
 
 impl fmt::Display for Error {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(match self {
-			Self::Dimensions => "invalid or unrepresentable subsampled dimensions",
+			Self::Dimensions => "invalid, too large or unrepresentable subsampled dimensions",
 			Self::Stride => "row stride is smaller than the visible width",
 			Self::Buffer => "plane ends before the last visible sample",
+			Self::Memory => "out of memory for the scaler's weights or scratch",
 		})
 	}
 }

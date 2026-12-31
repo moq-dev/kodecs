@@ -113,7 +113,7 @@ fn scaler_validates_before_writing() {
 	for bad in [
 		size(0, 2),
 		size(2, 0),
-		size((1 << 24) + 2, 2),
+		size((1 << 16) + 2, 2),
 		size(2, usize::MAX),
 		size(3, 2),
 	] {
@@ -148,7 +148,7 @@ fn scaler_validates_before_writing() {
 	);
 	assert_eq!(y, [16, 16, 16, 16]);
 	assert_eq!(
-		PackedScaler::new(size((1 << 24) + 2, 1), size(2, 2), filter).err(),
+		PackedScaler::new(size((1 << 16) + 1, 1), size(2, 2), filter).err(),
 		Some(Error::Dimensions)
 	);
 	let mut packed = PackedScaler::new(size(2, 2), size(2, 2), filter).unwrap();

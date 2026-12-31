@@ -22,7 +22,8 @@ and shared across each block on reconstruction. Alpha is ignored and
 written opaque. Typed conversion functions convert between I420 and NV12 without rounding and vertically average YUYV chroma when targeting a 4:2:0 format. These conversions require an even height.
 
 `YuvScaler` resizes I420 and NV12 between two fixed even sizes. `PackedScaler` resizes packed pixels between any two fixed sizes. They
-compute their weights once and keep scratch, so later frames of the same kind allocate nothing. Both filters are centred on output pixels and widen
+compute their weights once and keep scratch, so later frames of the same kind allocate nothing. No side may be longer than 65536, which bounds what they allocate, and
+running out of memory is an error. Both filters are centred on output pixels and widen
 with the reduction, so fine patterns turn into their mean and do not alias.
 Bilinear is a triangle and Catmull-Rom a sharper cubic that costs up to twice as
 much. Each filter is cut off at the borders and made to add up to one. Every
@@ -53,9 +54,11 @@ and checked scalar arithmetic. SIMD integer operations have wrapping
 semantics. The proof does not say that lanes stay in range or that the output
 is right, and does not cover the Rust that checks layouts and walks rows,
 the generated Rust or its SIMD runtime. The tests compare all of these with
-direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the same bytes. No sample is off by more than one, for reductions of up
-to 31 to 1 along each side. Rounding adds up beyond that: at 240 to 1, flat areas
-are off by up to four.
+direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the same bytes. In the tests no sample is off by more than one, for
+reductions of up to 240 to 1 along each side, and flat areas keep their level exactly at any ratio.
+At hundreds to one there are few of the 16384 units of weight for each sample, so a picture made
+to match how they round can be off by a few levels. Beyond 240 to 1 so can regular stripes: by up to three in the
+tests, and by less than eight for the worst found at 65536 to 1.
 Run `cargo test -p kodecs-yuv -- --nocapture` for error and PSNR measurements,
 and `just fuzz yuv_convert` or `just fuzz yuv_scale` in the workspace dev shell to fuzz.
 

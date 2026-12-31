@@ -24,7 +24,7 @@ abbrev pub scale-weigh {𝓁} : scale-weigh-given {𝓁, _}
 scale-weigh = record {
   windows = λ now. (length now.table.old ≡ length now.args.table.old) × (length now.starts.old ≡ length now.args.starts.old);
   total = λ now. ⊤;
-  taps = λ now. (length now.table.old ≡ length now.args.table.old) × (now.heaviest < length now.table.old);
+  taps = λ now. length now.table.old ≡ length now.args.table.old;
 }
 
 abbrev pub scale-sum_rows {𝓁} : scale-sum_rows-given {𝓁, _}

@@ -10,7 +10,7 @@ use kodecs_yuv::*;
 mod outputs;
 
 /// FNV-1a of every output, in order.
-const DIGEST: u64 = 2_171_142_362_871_153_469;
+const DIGEST: u64 = 1_147_378_617_836_144_013;
 
 fn check() {
 	let mut digest = 0xcbf2_9ce4_8422_2325_u64;
