@@ -1,9 +1,10 @@
 name: Queue build
 
 # The queue build of a Kixel Quest candidate on `quest-queue/main/candidate`,
-# on moq-dev's self-hosted `public` runners. queue.yml calls `main` for builds,
-# and maintainers can dispatch a canary on `main` to verify a runner's host.
-# The `public` runner group admits only this workflow and other allowlisted
+# on moq-dev's self-hosted `public-linux-arm64` runners. queue.yml calls `main`
+# for builds, and maintainers can dispatch a canary on `main` to verify a
+# `public` runner's host.
+# The `public-linux-arm64` runner group admits only this workflow and other allowlisted
 # workflows at refs/heads/main (dotfiles' nixos/modules/ci-public-workflows.nix),
 # so no other workflow can reach the runners, an approved fork run's included,
 # and a PR's edit to this file runs only after it lands. `main`'s copy runs
@@ -52,9 +53,9 @@ jobs:
       github.repository == 'moq-dev/kodecs' &&
       github.event_name == 'push' && !github.event.deleted &&
       github.ref == 'refs/heads/quest-queue/main/candidate'
-    # Labels alone, as moq's queue names its runners: with `group: public` the
+    # Labels alone, as moq's queue names its runners: with `group: public-linux-arm64` the
     # job never reached the group's idle runners.
-    runs-on: [self-hosted, public]
+    runs-on: [self-hosted, public-linux-arm64]
     # Backstop a hang below the queue's 90-minute response window, so the
     # failed build drops the candidate before it expires.
     timeout-minutes: 60
@@ -89,8 +90,8 @@ jobs:
           [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid queue base '$base'" >&2; exit 1; }
           echo "BASE=$base" >> "$GITHUB_ENV"
 
-      # Local, because every public slot runs on azure-x64 and shares its one
-      # persistent store. `local` ignores any MBX_REMOTE_* the slot still
+      # Local, because every public-linux-arm64 slot runs on azure-arm and shares
+      # its one persistent store. `local` ignores any MBX_REMOTE_* the slot still
       # exports, and `empty-volume-fallback: false` keeps an empty store from
       # falling back to the GitHub Actions cache.
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2

@@ -1,8 +1,8 @@
 name: Queue
 
 # Kixel Quest's queue (`quest-queue/main/candidate`) tests each picked PR on
-# top of `main` on moq-dev's self-hosted `public` runners, and lands exactly
-# the tree tested.
+# top of `main` on moq-dev's self-hosted `public-linux-arm64` runners, and lands
+# exactly the tree tested.
 #
 # `main`'s ruleset requires the `Merge queue / CI` context beside `quest land`.
 # The queue evaluates `Merge queue / CI` on `quest-queue/main/candidate`, so
@@ -20,8 +20,8 @@ permissions:
 # runs by commit instead.
 
 jobs:
-  # The build runs in queue-build.yml so the `public` runner group can admit
-  # that workflow alone; see that file. It calls `main`'s copy, not the
+  # The build runs in queue-build.yml so the `public-linux-arm64` runner group
+  # can admit that workflow alone; see that file. It calls `main`'s copy, not the
   # candidate's, since the group admits that workflow only at refs/heads/main:
   # a PR's edit to queue-build.yml runs only after it lands.
   build:
