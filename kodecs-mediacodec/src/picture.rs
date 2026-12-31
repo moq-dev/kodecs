@@ -48,6 +48,12 @@ pub(crate) fn check_encoder(config: &Config) -> Result<(), Error> {
 			"the frame rate exceeds one picture per microsecond".into(),
 		));
 	}
+	// Android turns the interval into a 32-bit count of pictures, or of whole seconds.
+	if config.keyframe_interval.as_secs_f64() * config.framerate.as_f64().max(1.0) > f64::from(i32::MAX) {
+		return Err(Error::InvalidConfig(
+			"the keyframe interval exceeds Android's range".into(),
+		));
+	}
 	Ok(())
 }
 
@@ -121,6 +127,17 @@ impl Layout {
 	}
 }
 
+#[cfg(any(test, fuzzing))]
+impl Layout {
+	pub(crate) fn stride(&self) -> usize {
+		self.stride
+	}
+
+	pub(crate) fn rows(&self) -> usize {
+		self.rows
+	}
+}
+
 /// Writes `frame` into a codec input buffer as NV12 in the codec's `layout`,
 /// returning its length.
 ///
@@ -185,8 +202,9 @@ pub(crate) struct Window {
 /// The visible part of an image, from its size and its `(left, top, right, bottom)`
 /// crop. A decoder pads its buffers, so 1080 lines can arrive in 1088.
 ///
-/// 4:2:0 chroma covers 2x2 samples, so the size is rounded down to even. An
-/// all-zero crop means the image states none.
+/// 4:2:0 chroma covers 2x2 samples, so the size is rounded down to even. An odd
+/// origin has no chroma sample to start from and is refused. An all-zero crop means
+/// the image states none.
 pub(crate) fn visible(width: i32, height: i32, crop: (i32, i32, i32, i32)) -> Result<Window, Error> {
 	let (left, top, right, bottom) = if crop == (0, 0, 0, 0) {
 		(0, 0, width, height)
@@ -200,6 +218,9 @@ pub(crate) fn visible(width: i32, height: i32, crop: (i32, i32, i32, i32)) -> Re
 	};
 	if left < 0 || top < 0 || right > width || bottom > height || right < left || bottom < top {
 		return Err(invalid());
+	}
+	if left % 2 != 0 || top % 2 != 0 {
+		return Err(Error::Unsupported("4:2:0 pictures cannot be cropped at an odd origin"));
 	}
 	let window = Window {
 		left: left as u32,
@@ -230,24 +251,30 @@ impl Plane<'_> {
 	fn gather(&self, window: Window, out: &mut Vec<u8>) -> Result<(), Error> {
 		let [left, top, width, height] =
 			[window.left, window.top, window.width, window.height].map(|value| value as usize);
-		let span = (width - 1).checked_mul(self.pixel).and_then(|n| n.checked_add(1));
-		for row in top..top + height {
-			let samples = row
-				.checked_mul(self.row)
-				.and_then(|start| start.checked_add(left.checked_mul(self.pixel)?))
-				.and_then(|start| self.data.get(start..start.checked_add(span?)?));
-			let (Some(samples), 1..) = (samples, self.pixel) else {
-				return Err(Error::Codec(format!(
-					"an image plane of {} bytes, row stride {}, and pixel stride {} cannot hold {window:?}",
-					self.data.len(),
-					self.row,
-					self.pixel
-				)));
-			};
+		// Rows that end within the stride do not overlap, so once the last one is in the
+		// plane, `window` has no more samples than the plane has bytes.
+		let end = (left + width - 1)
+			.checked_mul(self.pixel)
+			.and_then(|at| at.checked_add(1));
+		let samples = end
+			.filter(|end| self.pixel > 0 && *end <= self.row)
+			.and_then(|end| (top + height - 1).checked_mul(self.row)?.checked_add(end))
+			.and_then(|end| self.data.get(..end));
+		let Some(samples) = samples else {
+			return Err(Error::Codec(format!(
+				"an image plane of {} bytes, row stride {}, and pixel stride {} cannot hold {window:?}",
+				self.data.len(),
+				self.row,
+				self.pixel
+			)));
+		};
+		out.reserve(width * height);
+		for row in samples.chunks(self.row).skip(top) {
+			let row = &row[left * self.pixel..];
 			if self.pixel == 1 {
-				out.extend_from_slice(samples);
+				out.extend_from_slice(&row[..width]);
 			} else {
-				out.extend(samples.iter().step_by(self.pixel));
+				out.extend(row.iter().step_by(self.pixel).take(width));
 			}
 		}
 		Ok(())
@@ -264,7 +291,6 @@ pub(crate) fn read_i420(planes: [Plane<'_>; 3], window: Window) -> Result<Vec<u8
 	};
 	let mut out = Vec::new();
 	for (plane, window) in planes.iter().zip([window, chroma, chroma]) {
-		out.reserve(window.width as usize * window.height as usize);
 		plane.gather(window, &mut out)?;
 	}
 	Ok(out)

@@ -28,10 +28,13 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
   `Maintainer (action)` without blocking on `#956` (rejected: inline fix before
   publish; blocking `0.1.0` on `#956`; bundling other unpublished crates).
 
-`kodecs-mediacodec` is verified on a Pixel 8a (`#955`, commit `18ee066c`), is
-not a Rattle crate (no `snek.toml`, excluded from `rattle-package` at
-`quest.toml:72`), depends only on published crates (`bytes = "1"`,
-`ndk = "0.9"`), packages cleanly (`cargo package --list --locked -p kodecs-mediacodec`),
+`kodecs-mediacodec` was verified on a Pixel 8a (`#955`, commit `18ee066c`)
+before `#960` replaced `ndk` with its own layer over `ndk-sys`, which has only
+run on an Android 15 emulator, so run the ignored device tests on the Pixel 8a
+again before publishing (`kodecs-mediacodec/README.md`, "Verified devices"). It is
+not a Rattle crate (no `snek.toml`, excluded from `rattle-package` in
+`quest.toml`), depends only on published crates (`bytes = "1"`,
+`kodecs-h264 = "0.9.0"`, `kodecs-h265 = "0.6.0"`, `ndk-sys = "0.6"`), packages cleanly (`cargo package --list --locked -p kodecs-mediacodec`),
 and is already listed in `llms.txt:43` and `just/invariants.py:28`.
 
 1. **Dry-run and publish `0.1.0`**: Maintainer runs
@@ -60,10 +63,6 @@ and is already listed in `llms.txt:43` and `just/invariants.py:28`.
      action (required by `site/check.py:51-64`).
    - Runs `just semver kodecs-mediacodec`, `nix develop .#demo --command just site-test`,
      and `nix develop --command just ci`, and deletes this quest.
-
-## Required
-
-- [mediacodec-listener-ub-and-state-fixes](/quest/m1/mediacodec-listener-ub-and-state-fixes.md) - fix `ImageReader` listener `Box` aliasing UB and queue/framing bugs before publishing `0.1.0`
 
 ## Waiting
 

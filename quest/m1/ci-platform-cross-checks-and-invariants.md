@@ -72,4 +72,3 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 ## Related
 
 - [videotoolbox-callback-safety-and-decoder-fixes](/quest/m1/videotoolbox-callback-safety-and-decoder-fixes.md) - benefits from Apple CI cross-check and Nightly macOS job
-- [mediacodec-listener-ub-and-state-fixes](/quest/m1/mediacodec-listener-ub-and-state-fixes.md) - benefits from Android CI cross-check

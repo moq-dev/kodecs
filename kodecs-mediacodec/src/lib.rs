@@ -299,9 +299,13 @@ impl std::error::Error for Error {}
 pub mod decode;
 pub mod encode;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
+
+#[cfg(any(target_os = "android", test, fuzzing))]
 mod picture;
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", test, fuzzing))]
 mod state;
 
 #[cfg(target_os = "android")]

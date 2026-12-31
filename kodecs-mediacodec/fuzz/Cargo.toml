@@ -1,0 +1,27 @@
+# The libFuzzer harness for kodecs-mediacodec's host-testable half. `just fuzz mediacodec`
+# drives it.
+#
+# The target body lives in kodecs-mediacodec's `fuzz` module, not here: sharing the body is
+# what lets the crate's own tests run it on stable.
+[package]
+name = "kodecs-mediacodec-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "mediacodec"
+path = "fuzz_targets/mediacodec.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+kodecs-mediacodec = { path = ".." }
+libfuzzer-sys = "0.4"
+
+# Its own workspace: it builds on nightly, apart from the crates.
+[workspace]

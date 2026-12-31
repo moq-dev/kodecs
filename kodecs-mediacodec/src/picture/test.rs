@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use super::*;
 use crate::Codec;
@@ -28,6 +29,15 @@ fn encoder_configuration_is_checked_up_front() {
 	assert_eq!(dimensions(&config(1280, 720)), Ok((1280, 720)));
 	assert!(dimensions(&config(1 << 31, 720)).is_err());
 	assert!(bitrate(n(u32::MAX)).is_err());
+}
+
+#[test]
+fn a_keyframe_interval_past_androids_range_is_refused() {
+	let check = |interval| check_encoder(&config(640, 480).with_keyframe_interval(interval));
+	assert_eq!(check(Duration::ZERO), Ok(()));
+	assert_eq!(check(Duration::from_secs(24 * 60 * 60)), Ok(()));
+	assert!(check(Duration::from_secs(i32::MAX as u64)).is_err());
+	assert!(check(Duration::MAX).is_err());
 }
 
 #[test]
@@ -186,6 +196,8 @@ fn the_crop_selects_the_visible_picture() {
 	assert!(visible(64, 64, (0, 0, 65, 64)).is_err());
 	assert!(visible(64, 64, (-2, 0, 64, 64)).is_err());
 	assert!(visible(64, 64, (4, 4, 5, 64)).is_err());
+	assert!(visible(64, 64, (1, 0, 33, 32)).is_err());
+	assert!(visible(64, 64, (0, 1, 32, 33)).is_err());
 	assert!(visible(0, 0, (0, 0, 0, 0)).is_err());
 }
 
@@ -217,4 +229,20 @@ fn interleaved_chroma_is_read_through_the_crop() {
 	assert!(read_i420(short, window).is_err());
 	let flat = [planes[0], plane(u, 0), planes[2]];
 	assert!(read_i420(flat, window).is_err());
+	let overlapping = [Plane { row: 5, ..planes[0] }, planes[1], planes[2]];
+	assert!(read_i420(overlapping, window).is_err());
+}
+
+/// Nothing is reserved for a picture its planes do not hold.
+#[test]
+fn an_image_larger_than_its_planes_is_refused() {
+	let window = visible(i32::MAX, i32::MAX, (0, 0, 0, 0)).unwrap();
+	for row in [0, 1, 1 << 30, usize::MAX] {
+		let plane = Plane {
+			data: &[0; 16],
+			row,
+			pixel: 1,
+		};
+		assert!(read_i420([plane; 3], window).is_err());
+	}
 }

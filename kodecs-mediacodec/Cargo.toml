@@ -18,9 +18,11 @@ targets = ["aarch64-linux-android"]
 
 [dependencies]
 bytes = "1"
+kodecs-h264 = { path = "../kodecs-h264", version = "0.9.0", default-features = false }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.6.0" }
 
 [target.'cfg(target_os = "android")'.dependencies]
-ndk = { version = "0.9", default-features = false, features = ["media", "nativewindow", "api-level-28"] }
+ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 
 [lints]
 workspace = true

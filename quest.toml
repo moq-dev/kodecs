@@ -50,7 +50,7 @@ paths = [
     "kodecs-aac/", "kodecs-aec/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
     "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
     "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
-    "kodecs-mediafoundation/", "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
+    "kodecs-mediacodec/", "kodecs-mediafoundation/", "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
     "kodecs-vkvideo/",
     "kodecs-*-harness/", "kodecs-h264-reference/",
     # A changed manifest runs the harness tests, which build the codecs.
@@ -173,7 +173,7 @@ exclude_units = ["kodecs-h264-reference"]
 cache = false
 run = "just semver $QUEST_UNITS"
 
-# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all five
+# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all six
 # suites daily to cover source changes in the codec crates they call.
 [tests.miri-alsa]
 tier = "gate"
@@ -181,6 +181,14 @@ os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-alsa/"]
 run = "just miri kodecs-alsa"
+
+[tests.miri-mediacodec]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-mediacodec/"]
+inputs = ["kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+run = "just miri kodecs-mediacodec"
 
 [tests.miri-pipewire]
 tier = "gate"

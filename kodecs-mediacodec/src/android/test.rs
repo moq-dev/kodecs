@@ -1,10 +1,10 @@
 use std::ffi::{c_char, c_int};
 use std::sync::Once;
 
-use ndk::hardware_buffer::HardwareBuffer;
+use ndk_sys::{AHardwareBuffer_Desc, AHardwareBuffer_describe};
 
 use super::*;
-use crate::state::opens_with_parameter_set;
+use crate::state::has_parameter_sets;
 use crate::{Codec, FrameRate};
 
 /// More than the reader has slots, so a round trip cannot rest on buffering.
@@ -122,7 +122,7 @@ fn encode_all(config: Config, pictures: u64) -> Vec<EncodedFrame> {
 			unit.keyframe,
 			"picture {index}"
 		);
-		assert_eq!(opens_with_parameter_set(&unit.data, config.codec), unit.keyframe);
+		assert_eq!(has_parameter_sets(config.codec, &unit.data), unit.keyframe);
 	}
 	units
 }
@@ -227,6 +227,33 @@ fn full(codec: Codec) {
 	assert_eq!(frames, PICTURES);
 }
 
+/// Ends a stream whose last pictures the caller still holds in every slot.
+fn full_at_the_end(codec: Codec) {
+	let (width, height) = (320, 240);
+	let config = config(codec, width, height, 1_000_000);
+	let units = encode_all(config, OUTPUT_SLOTS as u64);
+
+	let mut decoder = Decoder::new(config).unwrap();
+	let mut held = Vec::new();
+	for unit in &units {
+		decoder.decode(unit.timestamp, &unit.data).unwrap();
+		hold(&mut decoder, &mut held).unwrap();
+	}
+	// The codec may still take a while over its last pictures, but no longer than
+	// one is given to arrive.
+	decoder.finish().unwrap();
+	let mut stall = Stall::new(IMAGE_LIMIT);
+	while let Err(error) = hold(&mut decoder, &mut held) {
+		assert!(matches!(error, Error::Full), "{error}");
+		assert!(!stall.stuck(), "the end of the stream waits for a slot");
+		stall.waited(DRAIN_POLL, Drained::Nothing);
+	}
+	assert_eq!(held.len(), OUTPUT_SLOTS);
+	for (index, frame) in (0..).zip(&held) {
+		check(frame, width, height, index);
+	}
+}
+
 /// Reads frames through their `AHardwareBuffer`s, on another thread and after the
 /// decoder is gone.
 fn hardware_buffers(codec: Codec) {
@@ -250,11 +277,15 @@ fn hardware_buffers(codec: Codec) {
 		let mut buffers = std::collections::HashSet::new();
 		for (index, frame) in (0..).zip(&held) {
 			assert!(buffers.insert(frame.as_ptr()), "two held frames share a buffer");
-			// SAFETY: `frame` keeps the buffer alive, and this does not take ownership.
-			let desc = unsafe { HardwareBuffer::from_ptr(frame.as_ptr().cast()) }.describe();
+			let mut desc = std::mem::MaybeUninit::<AHardwareBuffer_Desc>::uninit();
+			// SAFETY: `frame` keeps the buffer alive, and the call fills in `desc`.
+			let desc = unsafe {
+				AHardwareBuffer_describe(frame.as_ptr().as_ptr().cast(), desc.as_mut_ptr());
+				desc.assume_init()
+			};
 			assert!(desc.width >= frame.left + frame.width.get(), "{desc:?}");
 			assert!(desc.height >= frame.top + frame.height.get(), "{desc:?}");
-			assert!(desc.usage.contains(HardwareBufferUsage::GPU_SAMPLED_IMAGE), "{desc:?}");
+			assert_eq!(desc.usage & ffi::USAGE, ffi::USAGE, "{desc:?}");
 			check(frame, width, height, index);
 		}
 	})
@@ -330,6 +361,12 @@ fn h264_full() {
 
 #[test]
 #[ignore = "requires an Android MediaCodec device"]
+fn h264_full_at_the_end() {
+	full_at_the_end(Codec::H264);
+}
+
+#[test]
+#[ignore = "requires an Android MediaCodec device"]
 fn h264_hardware_buffers() {
 	hardware_buffers(Codec::H264);
 }
@@ -362,6 +399,12 @@ fn h265_round_trip_unaligned() {
 #[ignore = "requires an Android MediaCodec device"]
 fn h265_full() {
 	full(Codec::H265);
+}
+
+#[test]
+#[ignore = "requires an Android MediaCodec device"]
+fn h265_full_at_the_end() {
+	full_at_the_end(Codec::H265);
 }
 
 #[test]

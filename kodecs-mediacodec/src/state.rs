@@ -8,8 +8,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use kodecs_h264::NaluType;
 
-use crate::{Codec, EncodedFrame, Timestamp};
+use crate::{Codec, EncodedFrame, Error, Timestamp};
 
 /// Silence after which a codec is considered stuck.
 pub(crate) const STUCK: Duration = Duration::from_secs(10);
@@ -102,36 +103,143 @@ impl Keyframe {
 /// Pairs MediaCodec sample times with caller timestamps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimestampQueue {
+	/// By increasing sample time.
 	pending: VecDeque<(i64, Timestamp)>,
+	/// The latest sample time an output was paired with.
+	newest: Option<i64>,
 	last: Option<Timestamp>,
 }
 
 impl TimestampQueue {
-	/// Creates an empty queue.
-	pub(crate) const fn new() -> Self {
-		Self {
-			pending: VecDeque::new(),
-			last: None,
-		}
-	}
+	/// The most frames in flight. A codec holds far fewer, so the oldest beyond this
+	/// is one it dropped.
+	pub(crate) const LIMIT: usize = 256;
+	/// How many frames may still come out behind a later one. Both standards reorder
+	/// at most 16 pictures (H.264 A.3.1, H.265 A.4.2), if a device ignores the request
+	/// for no B-frames, so anything older was dropped.
+	pub(crate) const REORDER: usize = 16;
 
-	/// Remembers an input frame in the order it was submitted.
+	/// Remembers an input frame. Sample times have to increase.
 	pub(crate) fn push(&mut self, sample_time: i64, timestamp: Timestamp) {
+		if self.pending.len() == Self::LIMIT {
+			self.pending.pop_front();
+		}
 		self.pending.push_back((sample_time, timestamp));
 	}
 
-	/// Pairs an output with its echoed sample time, falling back to oldest-first.
+	/// Pairs an output with its echoed sample time, falling back to the oldest frame
+	/// after the latest one paired, then to the last timestamp.
 	pub(crate) fn take(&mut self, sample_time: i64) -> Timestamp {
-		let matched = match self.pending.iter().position(|(fed, _)| *fed == sample_time) {
-			Some(index) => self.pending.remove(index),
-			None => self.pending.pop_front(),
-		};
-		match matched {
-			Some((_, timestamp)) => {
-				self.last = Some(timestamp);
-				timestamp
+		let index = self
+			.pending
+			.iter()
+			.position(|(fed, _)| *fed == sample_time)
+			.or_else(|| self.pending.iter().position(|(fed, _)| Some(*fed) > self.newest));
+		if let Some((fed, timestamp)) = index.and_then(|index| self.pending.remove(index)) {
+			self.newest = self.newest.max(Some(fed));
+			let behind = self.pending.partition_point(|(fed, _)| Some(*fed) < self.newest);
+			self.pending.drain(..behind.saturating_sub(Self::REORDER));
+			self.last = Some(timestamp);
+		}
+		self.last.unwrap_or(Timestamp::ZERO)
+	}
+}
+
+#[cfg(any(test, fuzzing))]
+impl TimestampQueue {
+	pub(crate) fn contains(&self, sample_time: i64) -> bool {
+		self.pending.iter().any(|(fed, _)| *fed == sample_time)
+	}
+
+	pub(crate) fn len(&self) -> usize {
+		self.pending.len()
+	}
+}
+
+/// A NAL unit as far as parameter sets are concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+	/// An access unit delimiter, which only ever comes first.
+	Delimiter,
+	/// A parameter set, by its index in [`SETS`].
+	Set(usize),
+	Other,
+}
+
+/// The kinds of parameter set, each of which may refer to those before it: VPS (H.265
+/// only), SPS, and PPS.
+const SETS: usize = 3;
+
+/// The kinds a decoder needs before a keyframe.
+fn required(codec: Codec) -> std::ops::Range<usize> {
+	match codec {
+		Codec::H264 => 1..SETS,
+		Codec::H265 => 0..SETS,
+	}
+}
+
+/// Visits each NAL unit of an Annex B stream, with where it ends.
+fn visit(codec: Codec, stream: &[u8], mut each: impl FnMut(Unit, &[u8], usize)) -> Result<(), Error> {
+	let malformed =
+		|error: &dyn std::fmt::Display| Error::Codec(format!("MediaCodec produced a bad Annex B stream: {error}"));
+	match codec {
+		Codec::H264 => {
+			let mut rest = stream;
+			while let Some(nal) = kodecs_h264::Nalu::next(&mut rest, stream.len()).map_err(|error| malformed(&error))? {
+				let unit = match nal.header.type_ {
+					NaluType::AuDelimiter => Unit::Delimiter,
+					NaluType::Sps => Unit::Set(1),
+					NaluType::Pps => Unit::Set(2),
+					_ => Unit::Other,
+				};
+				each(unit, nal.raw, stream.len() - rest.len());
 			}
-			None => self.last.unwrap_or(Timestamp::ZERO),
+		}
+		Codec::H265 => {
+			let mut units = kodecs_h265::Units::new(stream);
+			while let Some(nal) = units.next(stream.len()).map_err(|error| malformed(&error))? {
+				let unit = match nal.kind() {
+					35 => Unit::Delimiter,
+					kind @ 32..=34 => Unit::Set(usize::from(kind - 32)),
+					_ => Unit::Other,
+				};
+				each(unit, nal.data(), stream.len() - units.left());
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Whether an access unit carries every parameter set a decoder needs to start at it.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn has_parameter_sets(codec: Codec, unit: &[u8]) -> bool {
+	let mut found = [false; SETS];
+	visit(codec, unit, |unit, _, _| {
+		if let Unit::Set(kind) = unit {
+			found[kind] = true;
+		}
+	})
+	.is_ok_and(|()| !found[required(codec)].contains(&false))
+}
+
+/// The parameter sets a codec is using, from its config buffers and its keyframes.
+#[derive(Clone, Debug, Default)]
+struct ParameterSets {
+	/// The sets of each kind, in the order they came.
+	kinds: [Vec<Bytes>; SETS],
+	/// Kinds that a picture has come since, whose next set replaces them.
+	settled: [bool; SETS],
+}
+
+impl ParameterSets {
+	/// Adds a set. A codec may spread its sets over any number of buffers, but those
+	/// that follow a picture are for a new configuration.
+	fn add(&mut self, kind: usize, set: &[u8]) {
+		if std::mem::take(&mut self.settled[kind]) {
+			self.kinds[kind].clear();
+		}
+		if !self.kinds[kind].iter().any(|known| known == set) {
+			self.kinds[kind].push(Bytes::copy_from_slice(set));
 		}
 	}
 }
@@ -142,7 +250,7 @@ pub(crate) struct EncoderState {
 	codec: Codec,
 	pub(crate) keyframe: Keyframe,
 	timestamps: TimestampQueue,
-	parameter_sets: Option<Bytes>,
+	sets: ParameterSets,
 }
 
 impl EncoderState {
@@ -151,8 +259,8 @@ impl EncoderState {
 		Self {
 			codec,
 			keyframe: Keyframe::Idle,
-			timestamps: TimestampQueue::new(),
-			parameter_sets: None,
+			timestamps: TimestampQueue::default(),
+			sets: ParameterSets::default(),
 		}
 	}
 
@@ -161,49 +269,72 @@ impl EncoderState {
 		self.timestamps.push(sample_time, timestamp);
 	}
 
-	/// Caches the codec-config Annex-B parameter sets.
-	pub(crate) fn set_parameter_sets(&mut self, sets: Bytes) {
-		self.parameter_sets = Some(sets);
+	/// Caches the Annex-B parameter sets of one codec-config buffer.
+	pub(crate) fn add_parameter_sets(&mut self, config: &[u8]) -> Result<(), Error> {
+		visit(self.codec, config, |unit, set, _| {
+			if let Unit::Set(kind) = unit {
+				self.sets.add(kind, set);
+			}
+		})
 	}
 
-	/// Adds cached parameter sets to a keyframe when the device omitted them.
-	pub(crate) fn output(&mut self, sample_time: i64, keyframe: bool, unit: Bytes) -> EncodedFrame {
+	/// Turns one output into an access unit, which a decoder can start at if it is a
+	/// keyframe.
+	pub(crate) fn output(&mut self, sample_time: i64, keyframe: bool, unit: Bytes) -> Result<EncodedFrame, Error> {
 		let timestamp = self.timestamps.take(sample_time);
 		self.keyframe.observe(sample_time, keyframe);
 		let data = if keyframe {
-			with_parameter_sets(self.parameter_sets.as_ref(), self.codec, unit)
+			self.with_parameter_sets(unit)?
 		} else {
 			unit
 		};
-		EncodedFrame {
+		self.sets.settled = [true; SETS];
+		Ok(EncodedFrame {
 			timestamp,
 			data,
 			keyframe,
+		})
+	}
+
+	/// Adds the cached parameter sets to a keyframe that lacks any, behind the
+	/// delimiter that has to come first.
+	fn with_parameter_sets(&mut self, unit: Bytes) -> Result<Bytes, Error> {
+		let (mut found, mut first, mut start) = ([false; SETS], true, 0);
+		visit(self.codec, &unit, |kind, set, end| {
+			match kind {
+				Unit::Delimiter if first => start = end,
+				Unit::Set(kind) => {
+					found[kind] = true;
+					self.sets.add(kind, set);
+				}
+				_ => {}
+			}
+			first = false;
+		})?;
+		let required = required(self.codec);
+		if !found[required.clone()].contains(&false) {
+			return Ok(unit);
 		}
-	}
-}
+		let sets = &self.sets.kinds[required];
+		if sets.iter().any(Vec::is_empty) {
+			return Err(Error::Codec(
+				"MediaCodec produced a keyframe without its parameter sets".into(),
+			));
+		}
 
-/// Adds cached parameter sets before a keyframe unless it already starts with one.
-pub(crate) fn with_parameter_sets(sets: Option<&Bytes>, codec: Codec, unit: Bytes) -> Bytes {
-	let Some(sets) = sets else { return unit };
-	if opens_with_parameter_set(&unit, codec) {
-		return unit;
-	}
-	let mut out = BytesMut::with_capacity(sets.len() + unit.len());
-	out.put_slice(sets);
-	out.put_slice(&unit);
-	out.freeze()
-}
-
-/// Whether an Annex-B access unit starts with an H.264 SPS or H.265 VPS/SPS.
-pub(crate) fn opens_with_parameter_set(unit: &[u8], codec: Codec) -> bool {
-	let header = match unit {
-		[0, 0, 0, 1, header, ..] | [0, 0, 1, header, ..] => *header,
-		_ => return false,
-	};
-	match codec {
-		Codec::H265 => matches!((header >> 1) & 0x3f, 32 | 33),
-		Codec::H264 => header & 0x1f == 7,
+		// Zeros before the next start code belong to it, as a unit never ends in one.
+		while start > 0 && unit[start - 1] == 0 {
+			start -= 1;
+		}
+		let sets = sets.iter().flatten();
+		let mut out = BytesMut::with_capacity(unit.len() + sets.clone().map(|set| set.len() + 4).sum::<usize>());
+		out.put_slice(&unit[..start]);
+		for set in sets {
+			out.put_slice(&[0, 0, 0, 1]);
+			out.put_slice(set);
+		}
+		out.put_slice(&unit[start..]);
+		Ok(out.freeze())
 	}
 }
 
