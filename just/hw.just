@@ -9,6 +9,21 @@ v4l2:
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
 	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid:: vicodec::
 
+# Lint and test kodecs-videotoolbox on a Mac, the only host that links and runs its Apple code. The
+# Nightly runs it on a hosted runner, which skips the tests that need Apple Silicon's codecs: run
+# those on a Mac that has them, with `just videotoolbox --include-ignored`.
+[positional-arguments]
+[doc("Lint and test VideoToolbox on macOS (--include-ignored for the hardware tests).")]
+videotoolbox *args:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The Apple code is empty elsewhere, so the tests would pass without it.
+	[ "$(uname -s)" = Darwin ] || { echo "just videotoolbox needs macOS" >&2; exit 1; }
+	cargo clippy -p kodecs-videotoolbox --all-targets --all-features --locked -- -D warnings
+	# Only the hardware tests decode the conformance streams, so the Nightly skips their download.
+	if [ $# -gt 0 ]; then just fetch inputs/h264-conformance.txt; fi
+	cargo test -p kodecs-videotoolbox --all-features --locked -- "$@"
+
 # Run kodecs-pipewire's live tests against libpipewire 1.0, whose loops call back differently, from
 # the flake's .#pipewire-1_0 shell. The Nightly runs it.
 [doc("Test against PipeWire 1.0.")]

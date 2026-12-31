@@ -63,5 +63,10 @@ executable, such as one run from `adb shell`, must call `ABinderProcess_startThr
 | --- | --- | --- | --- |
 | Pixel 8a (`akita`, Tensor G3) | 17 (API level 37) | H.264 and H.265, encode and decode | 27.3.13750724 |
 
+CI never runs the Android code. The merge queue type-checks it and its tests for `aarch64-linux-android`,
+and tests the sans-IO state machine and sample layouts on Linux, Miri included. GitHub's runners have no
+MediaCodec hardware, so only a run on a device catches a runtime fault in the codec, `AImageReader`,
+or `AHardwareBuffer` calls. Run the device tests when you change them.
+
 The device tests need Android hardware. Link them for `aarch64-linux-android` with the NDK's
 `aarch64-linux-android28-clang`, push the test binary with `adb`, and run it with `--ignored`.

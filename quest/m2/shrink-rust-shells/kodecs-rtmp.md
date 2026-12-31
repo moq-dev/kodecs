@@ -40,4 +40,3 @@ breaking `kodecs-rtmp` public semver.
 ## Related
 
 - [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md) - validated AMF0 cursor replay
-- [ci-platform-cross-checks-and-invariants](/quest/m1/ci-platform-cross-checks-and-invariants.md) - isolates `amf0/allocation.rs` `unsafe`

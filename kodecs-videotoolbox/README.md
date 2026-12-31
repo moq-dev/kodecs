@@ -18,5 +18,7 @@ buffer for zero-copy handoff. Session callbacks finish before a call returns,
 and `Drop` waits for pending callbacks before invalidating the session.
 
 Hardware tests are ignored by default because they require Apple Silicon
-VideoToolbox. Run them on a capable Mac with
-`cargo test -p kodecs-videotoolbox -- --ignored`.
+VideoToolbox. Nightly lints the crate and runs the other tests on a hosted
+macOS runner, and the merge queue type-checks the Apple code from Linux, so
+run the hardware tests on a capable Mac when you change it:
+`nix develop --command just videotoolbox --include-ignored`.

@@ -36,7 +36,7 @@
 //! Tests check the generated Rust against the
 //! interpreter. Its private runtime must preserve slice lifetimes, layout and
 //! unique ownership of transferred vectors, including their lengths and capacities.
-#![cfg_attr(not(any(test, feature = "fuzz")), deny(unsafe_code))]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 #![warn(unreachable_pub, unnameable_types)]

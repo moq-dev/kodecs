@@ -12,8 +12,7 @@ bugs, replace hand-rolled `pps_id` parsing with `kodecs-h264`/`kodecs-h265`,
 and add a fuzz target for `framing.rs`.
 
 Non-goals: publishing `kodecs-videotoolbox` to crates.io; adding macOS CI
-runners (owned by
-[ci-platform-cross-checks-and-invariants](/quest/m1/ci-platform-cross-checks-and-invariants.md)).
+runners (Nightly's `macos` job covers it).
 
 ## Plan
 
@@ -80,7 +79,3 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 
 - macos - compile and test `kodecs-videotoolbox/src/apple/*` (including Apple Silicon hardware round-trips if available).
 - linux - run `just ci` and fuzz/Miri checks for portable modules.
-
-## Related
-
-- [ci-platform-cross-checks-and-invariants](/quest/m1/ci-platform-cross-checks-and-invariants.md) - adds Apple cross-check and Nightly macOS job

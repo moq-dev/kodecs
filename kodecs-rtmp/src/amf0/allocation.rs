@@ -16,6 +16,10 @@ pub struct Counting;
 
 // All memory operations still use System. Const TLS keeps accounting from
 // allocating recursively and isolates concurrent tests on other threads.
+#[expect(
+	unsafe_code,
+	reason = "GlobalAlloc is an unsafe trait, and no safe API counts allocations"
+)]
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		let ptr = unsafe { System.alloc(layout) };

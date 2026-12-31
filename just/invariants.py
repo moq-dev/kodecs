@@ -20,8 +20,19 @@ UNCERTIFIED = {
 # Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
 # `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.
 UNSAFE = {
-    # A counting allocator, compiled only for tests and fuzzing.
+    # Global allocators, compiled only for tests and fuzzing, that count allocations or fail them.
+    "kodecs-aac/tests/alloc.rs",
+    "kodecs-h264/tests/out_of_memory.rs",
+    "kodecs-h265/tests/alloc.rs",
+    "kodecs-h265/tests/out_of_memory.rs",
+    "kodecs-mp4/tests/fmp4_alloc.rs",
+    "kodecs-mpegts/tests/counting/mod.rs",
+    "kodecs-mpegts/tests/pat_alloc.rs",
+    "kodecs-opus/tests/alloc.rs",
     "kodecs-rtmp/src/amf0/allocation.rs",
+    # Guard pages around the fuzzed kernels' buffers.
+    "kodecs-h264/fuzz/fuzz_targets/kernels.rs",
+    "kodecs-h265/fuzz/fuzz_targets/h265_kernels.rs",
 }
 
 # Hardware driver crates, which wrap C, and harnesses, which link reference codecs.
@@ -193,8 +204,8 @@ def check(root):
                     continue
                 if not match["reason"] or not source.startswith("requires ", match.end()):
                     errors.append(f'{path}:{number(match.start())}: write #[ignore = "requires ..."]')
-            crate, src, _ = path.partition("/src/")
-            if not src or FFI.fullmatch(crate) or not crate.startswith(("kodecs-", "rattle/")):
+            # Tests, benches, examples, fuzz targets, and build scripts too, not only src/.
+            if FFI.fullmatch(path.partition("/")[0]) or not path.startswith(("kodecs-", "rattle/")):
                 continue
             for match in re.finditer(r"\bunsafe\b", code):
                 if path in UNSAFE:

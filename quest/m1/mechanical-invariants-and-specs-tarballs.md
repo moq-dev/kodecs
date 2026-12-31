@@ -32,8 +32,7 @@ tarballs of all six certified Rattle crates currently omitting `/specs/**` from
    OS-independent `just lint` phase.
 
 Non-goals: expanding `just/invariants.py`'s `unsafe` scan outside `/src/` or
-adding Android/Apple cross-checks (owned by
-[ci-platform-cross-checks-and-invariants](/quest/m1/ci-platform-cross-checks-and-invariants.md));
+adding Android/Apple cross-checks (both done);
 adding `specs/Allows.antt` to `kodecs-srt` (owned by
 [srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md));
 or adopting `snek#691` fail-closed MIR hash verification (owned by
@@ -102,7 +101,6 @@ Decided 2026-12-31 (maintainer direction + `/quest-plan` context audit):
 
 ## Related
 
-- [ci-platform-cross-checks-and-invariants](/quest/m1/ci-platform-cross-checks-and-invariants.md) - sibling `m1` CI and `just/invariants.py` `unsafe`-scan quest
 - [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - upstream `snek#691` fail-closed MIR hash verification
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - tracks `kixel-ai/snek#699` automatic `RefUnwindSafe` on opaque `mir2rs` handles
 - [srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md) - remaining `UNCERTIFIED` crate awaiting `specs/Allows.antt`

@@ -39,4 +39,3 @@ weakening `kodecs-flv/specs/Allows.antt` (`("", no_more)`); breaking
 ## Related
 
 - [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md) - validated FLV track cursor replay
-- [ci-platform-cross-checks-and-invariants](/quest/m1/ci-platform-cross-checks-and-invariants.md) - adds `kodecs-flv/tests/fuzz.rs` regression replay

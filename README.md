@@ -187,7 +187,7 @@ nix develop --command just bench           # run swole benchmarks (pass a commit
 nix develop --command just fuzz <target>   # run libFuzzer on a target (--minimize to shrink its corpus)
 nix develop --command just semver          # check released crates (all, or those named) against crates.io
 
-# Hardware, sanitizers and interop (Linux)
+# Hardware, sanitizers and interop (Linux, except videotoolbox)
 nix develop --command just miri            # offline FFI tests and translated Rattle under Miri
 nix develop --command just sanitize        # live FFI tests under ASan and LSan
 nix develop --command just nvidia          # kodecs-nvenc NVENC/NVDEC tests on NVIDIA GPUs
@@ -195,6 +195,7 @@ nix develop --command just vaapi           # kodecs-vaapi tests on each Intel an
 nix develop --command just vkvideo         # kodecs-vkvideo tests on a Mesa Vulkan Video GPU
 nix develop --command just v4l2            # kodecs-v4l tests against vivid and vicodec
 nix develop --command just pipewire-1_0    # kodecs-pipewire tests against libpipewire 1.0
+nix develop --command just videotoolbox    # lint and test kodecs-videotoolbox on macOS (--include-ignored for Apple Silicon hardware)
 nix develop --command just interop         # RTMP, SRT and WebRTC against FFmpeg, libsrt and str0m
 ```
 

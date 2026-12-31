@@ -66,8 +66,15 @@ class Invariants(unittest.TestCase):
         self.write("kodecs-rtmp/src/amf0/allocation.rs", "// unsafe\n")
         self.fails("allocation.rs: has no unsafe")
 
-    def test_unsafe_outside_pure_sources(self):
-        for path in ("kodecs-alsa/src/a.rs", "kodecs-new-harness/src/a.rs", "kodecs-new/tests/a.rs"):
+    def test_unsafe_outside_src(self):
+        paths = ("benches/a.rs", "build.rs", "examples/a.rs", "fuzz/fuzz_targets/a.rs", "tests/a/mod.rs")
+        for path in paths:
+            self.write(f"kodecs-new/{path}", "unsafe fn f() {}\n")
+        self.write("rattle/new/tests/a.rs", "unsafe fn f() {}\n")
+        self.fails(*(f"kodecs-new/{path}:1:" for path in paths), "rattle/new/tests/a.rs:1:")
+
+    def test_unsafe_in_ffi_crates(self):
+        for path in ("kodecs-alsa/src/a.rs", "kodecs-alsa/tests/a.rs", "kodecs-new-harness/src/a.rs", "demo/a.rs"):
             self.write(path, "unsafe fn f() {}\n")
         self.fails()
 

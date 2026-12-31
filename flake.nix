@@ -57,7 +57,13 @@
         };
 
         rust-toolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-          targets = [ "x86_64-pc-windows-gnu" "wasm32-unknown-unknown" ];
+          # What `just clippy` cross-checks. Each needs only its std: a check links nothing.
+          targets = [
+            "x86_64-pc-windows-gnu"
+            "wasm32-unknown-unknown"
+            "aarch64-linux-android"
+            "aarch64-apple-darwin"
+          ];
         };
         quest-cli = quest.packages.${system}.default;
         swole-cli = swole.packages.${system}.default;

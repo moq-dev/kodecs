@@ -713,6 +713,32 @@ jobs:
             exit 1
           fi
 
+  # kodecs-videotoolbox's Apple code, which the merge queue only type-checks from Linux. Hosted
+  # runners are virtual machines, so its hardware tests stay ignored here: run
+  # `just videotoolbox --include-ignored` on a Mac.
+  macos:
+    needs: mir-ready
+    name: macOS
+    runs-on: macos-latest
+    if: github.repository == 'moq-dev/kodecs'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      # .#ci, as no cache serves macOS the default shell's swole.
+      - name: Lint and test
+        run: exec nix develop .#ci --command just videotoolbox
+
   # Native Windows (MSVC, no Nix) as a breakage signal; the merge queue gates
   # on Linux only. Tool versions match the flake's.
   windows:

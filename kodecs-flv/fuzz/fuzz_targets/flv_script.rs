@@ -1,10 +1,11 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
-use kodecs_flv::Script;
 use libfuzzer_sys::fuzz_target;
 
+#[path = "../../tests/support/mod.rs"]
+pub mod support;
+
 fuzz_target!(|data: &[u8]| {
-	if let Ok(script) = Script::parse(data) {
-		assert_eq!(script.encode().expect("a parsed script must encode"), data);
-	}
+	support::flv_script(data);
 });

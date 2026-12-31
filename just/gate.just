@@ -267,6 +267,18 @@ clippy *crates:
 				--no-deps --all-features --locked
 		fi
 	fi
+	# The only merge-queue build of these crates' Android and Apple code, which other targets leave
+	# out. It needs neither the NDK nor Xcode: their bindings carry no headers, and a check never links.
+	if ! command -v cygpath > /dev/null; then
+		if selected kodecs-mediacodec; then
+			RUSTFLAGS="-D warnings" cargo check --package=kodecs-mediacodec --target aarch64-linux-android \
+				--lib --tests --all-features --locked
+		fi
+		if selected kodecs-videotoolbox; then
+			RUSTFLAGS="-D warnings" cargo check --package=kodecs-videotoolbox --target aarch64-apple-darwin \
+				--lib --tests --all-features --locked
+		fi
+	fi
 	# kodecs-h264's syntax alone, as kodecs-mpegts takes it, which the workspace's feature
 	# unification would otherwise hide.
 	syntax=()
