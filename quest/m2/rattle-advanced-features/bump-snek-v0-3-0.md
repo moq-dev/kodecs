@@ -74,16 +74,24 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      shifts lower to scalar runtime calls (`kixel-ai/snek` `2b6f03a385`), and
      verify native + `wasm32 +simd128` speed and accuracy tests.
    - **Per-function AVX2 + SSSE3/SSE4.1 lowering (`kixel-ai/snek` `a42d37caae`)**:
-     verify `kodecs-h264`, `kodecs-aac`, `kodecs-aec`, `kodecs-yuv`,
-     and `rattle/rbsp` SIMD parity tests and binary sizes improve without
-     regressions, and re-evaluate per-function AVX2 on `kodecs-opus`'s four
-     lane-vectorized kernels (using kebab-case `avx2-roots` per
-     `kixel-ai/snek#702` if per-function roots are configured; reverted from
-     crate-wide `avx2 = true` by
+     configure `avx2-roots` (kebab-case per `kixel-ai/snek#702`) in
+     `kodecs-h264/snek.toml` so `mir2rs` clones only SIMD kernels instead of
+     duplicating CABAC/CAVLC/syntax parsing, and ratchet
+     `scripts/size-budgets.json` back down across both `x86_64` and `aarch64`
+     (reversing `#899`'s +19%/+16.5% `x86_64` ceiling bump once sizes drop).
+     Also verify `kodecs-aac`, `kodecs-aec`, `kodecs-yuv`, and `rattle/rbsp`
+     SIMD parity tests and binary sizes improve without regressions, and
+     re-evaluate per-function AVX2 on `kodecs-opus`'s four lane-vectorized
+     kernels (reverted from crate-wide `avx2 = true` by
      [#848](https://github.com/moq-dev/kodecs/pull/848), whose
      `## Validation` records the size and `celt-10ms` baselines,
      isolating any forced-dispatch test in its own test binary rather than
      `--lib`).
+   - **Generated `#[non_exhaustive]` preservation
+     ([kixel-ai/snek#783](https://github.com/kixel-ai/snek/issues/783))**:
+     if included in `snek-v0.3.0`, delete the `restore_non_exhaustive` regex
+     workaround in `just/rattle.py:333` (and its tests in `just/rattle_test.py`)
+     once `mir2rs` emits `#[non_exhaustive]` directly.
    - **Safe-boundary borrowed arrays/`NonZero`/`Range` (`97052c7cf2`) &
      borrowed `Value` structs (`kixel-ai/snek#629` / PR #639 if included in
      `snek-v0.3.0`)**: delete the manually duplicated Rust reimplementations of
@@ -200,4 +208,5 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 - [kixel-ai/snek#706](https://github.com/kixel-ai/snek/pull/706) - required `[rattle.hosts.*].manifest` stdlib hash and `SNEK_RUNNER` removal
 - [kixel-ai/snek#717](https://github.com/kixel-ai/snek/pull/717) - host-independent `mir/sources.sha256` schema
 - [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR freshness checks
+- [kixel-ai/snek#783](https://github.com/kixel-ai/snek/issues/783) - preserve `#[non_exhaustive]` in `mir2rs` so `just/rattle.py`'s `restore_non_exhaustive` shim can be deleted
 - [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - owns `#879`: full `build.rs`, `Cargo.toml`, and `manifest.sha256` adoption once `kixel-ai/snek#691` ships
