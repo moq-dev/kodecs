@@ -86,9 +86,8 @@ impl Session {
 		let granularity = encode.encode_input_picture_granularity;
 		// Whole macroblocks, or for H.265 any minimum coding block up to 16.
 		let align = |visible: u32, min: u32, access: u32, input: u32| {
-			visible
-				.max(min)
-				.checked_next_multiple_of(access.max(input).max(16).next_multiple_of(16))
+			let step = access.max(input).max(16).checked_next_multiple_of(16)?;
+			visible.max(min).checked_next_multiple_of(step)
 		};
 		let coded = align(config.width.get(), min.width, access.width, granularity.width)
 			.zip(align(
@@ -386,18 +385,27 @@ impl Session {
 
 	/// A query of where in its buffer a picture's bytes are. The caller destroys it.
 	pub(crate) fn query(&self) -> Result<vk::QueryPool, Error> {
-		codec::profile(self.codec, |profile| {
-			let mut profile = *profile;
-			let mut feedback = vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR::default().encode_feedback_flags(FEEDBACK);
-			let info = vk::QueryPoolCreateInfo::default()
-				.query_type(vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR)
-				.query_count(1)
-				.push_next(&mut feedback)
-				.push_next(&mut profile);
-			// SAFETY: opening the session checked the profile and the feedback.
-			check("create a feedback query", unsafe {
-				self.device.raw.create_query_pool(&info, None)
-			})
+		codec::profile(self.codec, |profile| self.query_for(profile))
+	}
+
+	/// The [`query`](Self::query) of a profile, whose chain it leaves as it was.
+	pub(crate) fn query_for(&self, profile: &vk::VideoProfileInfoKHR<'_>) -> Result<vk::QueryPool, Error> {
+		// The profile is shared, and `push_next` would write to the tail of its chain, so the
+		// feedback is linked ahead of it by hand.
+		let feedback = vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR {
+			p_next: std::ptr::from_ref(profile).cast(),
+			..Default::default()
+		}
+		.encode_feedback_flags(FEEDBACK);
+		let info = vk::QueryPoolCreateInfo {
+			p_next: std::ptr::from_ref(&feedback).cast(),
+			..Default::default()
+		}
+		.query_type(vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR)
+		.query_count(1);
+		// SAFETY: opening the session checked the profile and the feedback.
+		check("create a feedback query", unsafe {
+			self.device.raw.create_query_pool(&info, None)
 		})
 	}
 }

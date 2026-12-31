@@ -134,6 +134,8 @@ impl Level {
 }
 
 /// Calls `with` with the Vulkan Video profile of `codec`, which every object of a session names.
+/// It heads a chain of its own that `push_next` must not extend, as that writes to the chain's tail
+/// through this shared borrow. Link other structures ahead of it.
 pub(crate) fn profile<T>(codec: Codec, with: impl FnOnce(&vk::VideoProfileInfoKHR<'_>) -> T) -> T {
 	let mut usage = vk::VideoEncodeUsageInfoKHR::default()
 		.video_usage_hints(vk::VideoEncodeUsageFlagsKHR::STREAMING)
@@ -216,7 +218,7 @@ impl Capabilities {
 
 /// The largest coding tree and widest transforms the driver has. A driver that codes otherwise
 /// overrides them in the parameter sets it returns.
-fn tools(caps: &vk::VideoEncodeH265CapabilitiesKHR<'_>) -> Result<h265::Tools, Error> {
+pub(crate) fn tools(caps: &vk::VideoEncodeH265CapabilitiesKHR<'_>) -> Result<h265::Tools, Error> {
 	use vk::VideoEncodeH265CtbSizeFlagsKHR as Ctb;
 	use vk::VideoEncodeH265TransformBlockSizeFlagsKHR as Transform;
 	let ctb = [(Ctb::TYPE_64, 6), (Ctb::TYPE_32, 5), (Ctb::TYPE_16, 4)]
@@ -235,13 +237,22 @@ fn tools(caps: &vk::VideoEncodeH265CapabilitiesKHR<'_>) -> Result<h265::Tools, E
 	let (Some(log2_ctb), Some(log2_min_tb)) = (ctb, min_transform) else {
 		return Err(unsupported("the driver reports no H.265 block sizes"));
 	};
+	// Annex A allows no coding block under 8 samples, nor one that is not above the least transform.
+	let log2_min_cb = 3.max(log2_min_tb + 1);
+	if log2_min_cb > log2_ctb {
+		return Err(unsupported(format!(
+			"the driver pairs H.265 coding trees of {} samples with transforms of {} or more",
+			1 << log2_ctb,
+			1 << log2_min_tb
+		)));
+	}
 	let log2_max_tb = transforms.next_back().unwrap_or(log2_min_tb).min(log2_ctb);
 	// Vulkan has no capability for the transform hierarchy, and a driver that gets it wrong corrupts
 	// P pictures without an error. RADV leaves the SPS as given, yet AMD's hardware codes at these
 	// depths alone: measured on an RX 9070 with Mesa 26.3.2, where any other pair decodes to noise.
 	let deepest = log2_ctb - log2_min_tb;
 	Ok(h265::Tools {
-		log2_min_cb: 3.max(log2_min_tb + 1),
+		log2_min_cb,
 		log2_ctb,
 		log2_min_tb,
 		log2_max_tb,

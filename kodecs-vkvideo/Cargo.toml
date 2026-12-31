@@ -13,6 +13,11 @@ categories = ["multimedia::encoding", "hardware-support"]
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+# Exposes the fuzz target body and seeds to the `fuzz/` harness through the `fuzz` module. Off
+# by default.
+fuzz = []
+
 [dependencies]
 ash = "0.38"
 bytes = "1"
@@ -23,6 +28,13 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 kodecs-h264 = { path = "../kodecs-h264", version = "0.9.0", default-features = false, features = ["decode"] }
+
+# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# `--all-targets` build skips it rather than failing to find the module.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
 
 [lints]
 workspace = true

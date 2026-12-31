@@ -98,5 +98,10 @@ fn check<T>(operation: &'static str, result: Result<T, ash::vk::Result>) -> Resu
 	result.map_err(|error| vk_error(operation, error))
 }
 
+#[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
+pub mod fuzz;
+#[cfg(all(test, unix))]
+mod mock;
 #[cfg(test)]
 mod test;

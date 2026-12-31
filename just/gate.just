@@ -697,6 +697,7 @@ miri-crates *crates:
 	set -euo pipefail
 	if [[ $# -eq 0 ]]; then
 		set -- kodecs-alsa kodecs-mediacodec kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc \
+			kodecs-vkvideo \
 			kodecs-aac kodecs-aec kodecs-flv kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-mpegts \
 			kodecs-opus kodecs-rbsp kodecs-rtmp kodecs-rtsp kodecs-srt kodecs-webrtc kodecs-yuv
 	fi
@@ -708,7 +709,7 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa) targets+=("$narrow") ;;
-			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc) ;;
+			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mp4 | kodecs-mpegts | \
 				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
@@ -926,6 +927,18 @@ miri-crates *crates:
 						END { if (!passed) { print "just miri: no VA-API leaks_* test passed"; exit 1 } }') &
 				crates+=("$crate")
 				pids+=("$!")
+				;;
+			# The scripted driver takes descriptors of real files, which isolation refuses. ash 0.38's
+			# `push_next` keeps a pointer across a mutable reborrow of what it points to, which Stacked
+			# Borrows refuses in every chained call, and Tree Borrows allows.
+			# Miri runs a binary's tests one at a time, so split them.
+			kodecs-vkvideo)
+				vkvideo() { MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" miri kodecs-vkvideo "$@"; }
+				vkvideo --lib -- mock::test::a_failed
+				vkvideo --lib -- mock::test::a_ --skip mock::test::a_failed
+				vkvideo --lib -- mock::test::every_call
+				vkvideo --lib -- mock:: --skip mock::test::a_ --skip mock::test::every_call
+				vkvideo -- --skip mock::
 				;;
 			# The crate's other tests issue real system calls, which Miri refuses.
 			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;

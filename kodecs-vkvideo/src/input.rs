@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::Error;
+use std::mem::MaybeUninit;
 
 /// A borrowed NV12 frame with independent plane strides.
 #[derive(Clone, Copy, Debug)]
@@ -60,16 +61,24 @@ impl<'a> Nv12Frame<'a> {
 	}
 
 	/// Copies the visible samples into packed NV12 of the coded size, repeating the last column and
-	/// row past them so the cropped edge costs few bits.
-	pub(crate) fn copy_padded(&self, visible: (usize, usize), coded: (usize, usize), out: &mut [u8]) {
-		let plane = |source: &[u8], stride: usize, rows: usize, sample: usize, out: &mut [u8]| {
+	/// row past them so the cropped edge costs few bits. It initializes every byte of `out`, which
+	/// holds exactly the coded size.
+	pub(crate) fn copy_padded(&self, visible: (usize, usize), coded: (usize, usize), out: &mut [MaybeUninit<u8>]) {
+		debug_assert_eq!(out.len(), coded.0 * coded.1 * 3 / 2);
+		let copy = |out: &mut [MaybeUninit<u8>], source: &[u8]| {
+			for (out, &byte) in out.iter_mut().zip(source) {
+				out.write(byte);
+			}
+		};
+		let plane = |source: &[u8], stride: usize, rows: usize, sample: usize, out: &mut [MaybeUninit<u8>]| {
 			for (y, row) in out.chunks_exact_mut(coded.0).enumerate() {
 				let start = y.min(rows - 1) * stride;
+				let source = &source[start..start + visible.0];
 				let (inside, outside) = row.split_at_mut(visible.0);
-				inside.copy_from_slice(&source[start..start + visible.0]);
-				let last = &inside[visible.0 - sample..];
+				copy(inside, source);
+				let last = &source[visible.0 - sample..];
 				for pad in outside.chunks_exact_mut(sample) {
-					pad.copy_from_slice(last);
+					copy(pad, last);
 				}
 			}
 		};

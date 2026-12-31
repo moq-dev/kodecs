@@ -53,11 +53,7 @@ pub(crate) struct Instance {
 }
 
 impl Instance {
-	fn open() -> Result<Self, Error> {
-		// SAFETY: loading the system's Vulkan loader runs only its own initializers, and the entry
-		// outlives every object whose functions come from it.
-		let entry =
-			unsafe { ash::Entry::load() }.map_err(|e| unsupported(format!("the Vulkan loader is unavailable: {e}")))?;
+	fn open(entry: ash::Entry) -> Result<Self, Error> {
 		let app = vk::ApplicationInfo::default()
 			.application_name(c"kodecs-vkvideo")
 			.api_version(vk::API_VERSION_1_3);
@@ -117,7 +113,16 @@ impl Device {
 		if codecs.is_empty() {
 			return Err(unsupported("name at least one codec to encode"));
 		}
-		let instance = Instance::open()?;
+		// SAFETY: loading the system's Vulkan loader runs only its own initializers, and the entry
+		// outlives every object whose functions come from it.
+		let entry =
+			unsafe { ash::Entry::load() }.map_err(|e| unsupported(format!("the Vulkan loader is unavailable: {e}")))?;
+		Self::with_entry(entry, select, codecs)
+	}
+
+	/// Opens a device as [`open`](Self::open) does, through an entry already loaded.
+	pub(crate) fn with_entry(entry: ash::Entry, select: &DeviceSelect, codecs: &[Codec]) -> Result<Self, Error> {
+		let instance = Instance::open(entry)?;
 		#[cfg(target_os = "linux")]
 		let render_node = match select {
 			DeviceSelect::RenderNode(path) => Some(render_node(path)?),

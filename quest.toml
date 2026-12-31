@@ -173,7 +173,7 @@ exclude_units = ["kodecs-h264-reference"]
 cache = false
 run = "just semver $QUEST_UNITS"
 
-# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all six
+# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all seven
 # suites daily to cover source changes in the codec crates they call.
 [tests.miri-alsa]
 tier = "gate"
@@ -238,6 +238,14 @@ inputs = [
     "rattle/rbsp/",
 ]
 run = "just miri kodecs-nvenc"
+
+[tests.miri-vkvideo]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-vkvideo/"]
+inputs = ["kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+run = "just miri kodecs-vkvideo"
 
 # Run Miri on the Rust that mir2rs makes of each Rattle crate, which no proof covers, for 64 and 32
 # bits. snek's own 32-bit tests, which `test-32bit` in snek.toml selects, can't run in this workspace.

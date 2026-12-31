@@ -1,15 +1,17 @@
 //! What needs no GPU: configuration, levels, and the syntax and references of each picture.
 
 use crate::codec::{self, Coded, H264, H265, Header, MAX_GOP, Picture, Stream};
+use crate::fuzz::{self, TOOLS};
 use crate::{Codec, Color, Config, Error, FrameRate, Level, Matrix, Nv12Frame, Qp, RateControl};
 use ash::vk::{self, native::*};
+use std::mem::MaybeUninit;
 use std::num::{NonZeroU32, NonZeroU64};
 
-fn n(value: u32) -> NonZeroU32 {
+pub(crate) fn n(value: u32) -> NonZeroU32 {
 	NonZeroU32::new(value).unwrap()
 }
 
-fn config(codec: Codec, width: u32, height: u32, fps: u32, bitrate: u64) -> Config {
+pub(crate) fn config(codec: Codec, width: u32, height: u32, fps: u32, bitrate: u64) -> Config {
 	Config::new(
 		codec,
 		n(width),
@@ -20,23 +22,9 @@ fn config(codec: Codec, width: u32, height: u32, fps: u32, bitrate: u64) -> Conf
 	.unwrap()
 }
 
-fn extent(width: u32, height: u32) -> vk::Extent2D {
+pub(crate) fn extent(width: u32, height: u32) -> vk::Extent2D {
 	vk::Extent2D { width, height }
 }
-
-const TOOLS: kodecs_h265::Tools = kodecs_h265::Tools {
-	log2_min_cb: 3,
-	log2_ctb: 6,
-	log2_min_tb: 2,
-	log2_max_tb: 5,
-	depth_inter: 2,
-	depth_intra: 2,
-	amp: false,
-	sao: false,
-	temporal_mvp: false,
-	transform_skip: false,
-	cu_qp_delta: true,
-};
 
 fn h264(config: &Config, coded: vk::Extent2D) -> H264 {
 	let (level, _) = Level::lowest(config, coded, 18).unwrap();
@@ -103,8 +91,10 @@ fn padding_repeats_the_last_column_and_row() {
 		uv: &uv,
 		uv_stride: 3,
 	};
-	let mut out = [0; 24];
+	let mut out = [MaybeUninit::uninit(); 24];
 	frame.copy_padded((2, 2), (4, 4), &mut out);
+	// SAFETY: the copy initializes every byte.
+	let out = out.map(|byte| unsafe { byte.assume_init() });
 	assert_eq!(out[..16], [1, 2, 2, 2, 3, 4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4]);
 	assert_eq!(out[16..], [5, 6, 5, 6, 5, 6, 5, 6]);
 }
@@ -237,6 +227,7 @@ fn an_abandoned_picture_changes_nothing() {
 
 /// The longest GOP neither wraps a count nor loses its reference.
 #[test]
+#[cfg_attr(miri, ignore = "slow")]
 fn the_longest_gop_never_wraps() {
 	for mut stream in streams() {
 		for number in 0..MAX_GOP {
@@ -417,39 +408,51 @@ fn pictures_map_to_standard_video() {
 fn rewritten_parameter_sets_are_verified() {
 	let coded = extent(192, 112);
 	let config264 = config(Codec::H264, 166, 98, 30, 500_000);
-	let written = |stream: &H264| {
-		let mut out = Vec::new();
-		stream.sps.write(3, &mut out).unwrap();
-		stream.pps.write(3, &mut out).unwrap();
-		out
-	};
+	let written = |visible, coded| fuzz::parameter_sets(Codec::H264, visible, coded).unwrap();
 	let stream = Stream::H264(h264(&config264, coded));
-	stream.verify(&config264, &written(&h264(&config264, coded))).unwrap();
+	stream.verify(&config264, &written((166, 98), (192, 112))).unwrap();
 	// Coding it at another size is the driver's choice, but showing another size is not.
-	stream
-		.verify(&config264, &written(&h264(&config264, extent(176, 112))))
-		.unwrap();
-	let other = config(Codec::H264, 164, 98, 30, 500_000);
-	let error = stream.verify(&config264, &written(&h264(&other, coded))).unwrap_err();
+	stream.verify(&config264, &written((166, 98), (176, 112))).unwrap();
+	let error = stream.verify(&config264, &written((164, 98), (192, 112))).unwrap_err();
 	assert!(matches!(error, Error::Headers(_)), "{error}");
 	assert!(stream.verify(&config264, &[]).is_err());
 
 	let config265 = config(Codec::H265, 166, 98, 30, 500_000);
-	let written = |visible: (u32, u32), coded: (u32, u32)| {
-		[
-			kodecs_h265::VpsBuilder::new(60).build().unwrap().into_bytes(),
-			kodecs_h265::SpsBuilder::new(60, TOOLS)
-				.resolution(coded.0, coded.1, visible.0, visible.1)
-				.build()
-				.unwrap()
-				.into_bytes(),
-			kodecs_h265::PpsBuilder::new(TOOLS).build().unwrap().into_bytes(),
-		]
-		.concat()
-	};
+	let written = |visible, coded| fuzz::parameter_sets(Codec::H265, visible, coded).unwrap();
 	let stream = Stream::H265(h265(&config265, coded));
 	stream.verify(&config265, &written((166, 98), (192, 112))).unwrap();
 	stream.verify(&config265, &written((166, 98), (256, 128))).unwrap();
 	assert!(stream.verify(&config265, &written((168, 98), (192, 112))).is_err());
 	assert!(stream.verify(&config265, &[]).is_err());
+}
+
+/// Every set of block sizes a driver can report makes parameter sets or is refused.
+#[test]
+fn every_h265_block_size_is_coded_or_refused() {
+	let config = config(Codec::H265, 166, 98, 30, 500_000);
+	for ctb in 0..8 {
+		for transform in 0..16 {
+			let caps = vk::VideoEncodeH265CapabilitiesKHR::default()
+				.ctb_sizes(vk::VideoEncodeH265CtbSizeFlagsKHR::from_raw(ctb))
+				.transform_block_sizes(vk::VideoEncodeH265TransformBlockSizeFlagsKHR::from_raw(transform));
+			// The least transform must be under the largest tree, and only a 32-sample one can fail to be.
+			let largest = [0, 16, 32, 64][(u32::BITS - ctb.leading_zeros()) as usize];
+			let coded = transform != 0 && 4 << transform.trailing_zeros() < largest;
+			match codec::tools(&caps) {
+				Ok(tools) => {
+					assert!(coded, "{ctb:#b} {transform:#b}");
+					// Miri takes a second for each.
+					if cfg!(miri) && transform != 0b1111 {
+						continue;
+					}
+					let (level, _) = Level::lowest(&config, extent(192, 128), 12).unwrap();
+					H265::new(&config, extent(192, 128), level, tools).unwrap();
+				}
+				Err(error) => {
+					assert!(!coded, "{ctb:#b} {transform:#b}");
+					assert!(matches!(error, Error::Unsupported(_)), "{error}");
+				}
+			}
+		}
+	}
 }

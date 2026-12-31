@@ -124,6 +124,9 @@ impl Device {
 	/// - An `OPAQUE_FD` comes from this device and driver, as their UUIDs tell, and is a dedicated
 	///   allocation bound at offset 0 to an image of optimal tiling and `TRANSFER_DST | SAMPLED |
 	///   STORAGE` usage.
+	/// - A DMA-BUF's `planes` give the `offset` and `stride` its exporter laid each plane out with
+	///   under `modifier`, and every byte those layouts span for the image's size and format lies
+	///   within the DMA-BUF. The driver trusts them: it may neither check nor report a wrong one.
 	/// - Between a [`release`](ImportedImage::release) and the next
 	///   [`acquire`](ImportedImage::acquire) that waits for it, the producer leaves the image in
 	///   `GENERAL` layout and releases its queue family ownership with both layouts `GENERAL`: to
@@ -402,11 +405,17 @@ fn plane_count(device: &Inner, format: vk::Format, modifier: u64) -> Result<u32,
 }
 
 /// The bytes a DMA-BUF holds, which it reports as the position of its end.
-fn dma_buf_size(fd: &OwnedFd) -> Result<u64, Error> {
+///
+/// The producer's descriptor shares the position this moves. The kernel lets a DMA-BUF's be only the
+/// start or the end, and does not tell which (it refuses `SEEK_CUR`), so this leaves it at the start.
+pub(crate) fn dma_buf_size(fd: &OwnedFd) -> Result<u64, Error> {
 	use std::io::{Seek, SeekFrom};
-	let size = fd
-		.try_clone()
-		.and_then(|fd| std::fs::File::from(fd).seek(SeekFrom::End(0)));
+	let size = fd.try_clone().and_then(|fd| {
+		let mut file = std::fs::File::from(fd);
+		let size = file.seek(SeekFrom::End(0))?;
+		file.seek(SeekFrom::Start(0))?;
+		Ok(size)
+	});
 	size.map_err(|e| unsupported(format!("the DMA-BUF's size is unknown: {e}")))
 }
 

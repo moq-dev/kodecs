@@ -60,6 +60,7 @@ pub struct Encoder {
 	device: Device,
 }
 
+#[derive(Clone, Copy)]
 enum Source<'a> {
 	Nv12(Nv12Frame<'a>),
 	#[cfg(unix)]
@@ -291,7 +292,12 @@ impl Encoder {
 			self.applied_rate,
 			self.desired_rate,
 		)?;
-		job.submit(timestamp, idr)?;
+		job.submit(
+			#[cfg(unix)]
+			source,
+			timestamp,
+			idr,
+		)?;
 		self.pending.push_back(index);
 		self.stream = next;
 		self.applied_rate = Some(self.desired_rate);
@@ -432,7 +438,7 @@ impl Job {
 				// SAFETY: the job is idle, and the buffer host-visible and coherent. Submitting makes
 				// the host's writes available to the copy.
 				unsafe {
-					staging.map(|out| {
+					staging.write(|out| {
 						frame.copy_padded(
 							(visible.0 as usize, visible.1 as usize),
 							(coded.width as usize, coded.height as usize),
@@ -453,9 +459,8 @@ impl Job {
 					Some(conversion) => conversion,
 					None => self.conversion.insert(pipeline.conversion()?),
 				};
-				self.external = Some(import.clone());
-				// SAFETY: the job is idle and now keeps the image alive, which was acquired on the
-				// compute queue in `GENERAL` layout.
+				// SAFETY: the job is idle, and the image was acquired on the compute queue in
+				// `GENERAL` layout. Submitting keeps it alive.
 				unsafe {
 					self.fill
 						.record(|command| pipeline.record(command, conversion, &import.image, &self.input))
@@ -491,8 +496,8 @@ impl Job {
 		}
 	}
 
-	/// Submits both commands, the encode waiting for the fill.
-	fn submit(&mut self, timestamp: u64, keyframe: bool) -> Result<(), Error> {
+	/// Submits both commands, the encode waiting for the fill of `source`.
+	fn submit(&mut self, #[cfg(unix)] source: Source<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
 		let device = &self.device;
 		let filled = (self.timeline, self.filled + 1);
 		// SAFETY: both commands were just recorded, and the job keeps what they use until it waits
@@ -504,6 +509,11 @@ impl Job {
 				.submit(device, self.fill.raw, None, Some(filled), vk::Fence::null())?;
 			self.filled = filled.1;
 			self.phase = Phase::Filled;
+			// The fill reads the image from here on, even if submitting the encode fails.
+			#[cfg(unix)]
+			if let Source::External(import) = source {
+				self.external = Some(import.clone());
+			}
 			device
 				.video
 				.submit(device, self.encode.raw, Some(filled), None, self.fence)?;
@@ -560,19 +570,12 @@ impl Job {
 			return Err(Error::EncodeStatus { status: status as i32 });
 		}
 		let headers = if keyframe { headers } else { &[] };
-		let (start, size) = (offset as usize, size as usize);
-		// SAFETY: the encode has finished and made its writes available to the host, and the buffer
-		// is host-visible and coherent.
+		// SAFETY: the encode has finished and made its writes available to the host, the driver
+		// reports the range it wrote, and the buffer is host-visible and coherent.
 		let payload = unsafe {
-			self.output.map(|bytes| {
-				let picture = bytes.get(start..)?.get(..size).filter(|it| !it.is_empty())?;
-				let mut payload = Vec::with_capacity(headers.len() + size);
-				payload.extend_from_slice(headers);
-				payload.extend_from_slice(picture);
-				Some(payload)
-			})
+			self.output
+				.read(offset.into(), size.into(), |picture| [headers, picture].concat())
 		}?;
-		let payload = payload.ok_or_else(|| unsupported("the driver reported bytes outside the bitstream buffer"))?;
 		Ok(EncodedFrame {
 			timestamp,
 			payload: payload.into(),

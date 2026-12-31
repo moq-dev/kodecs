@@ -2,6 +2,7 @@
 
 use crate::{Error, check, device::Inner, unsupported};
 use ash::vk;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 pub(crate) const RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -245,36 +246,85 @@ impl Buffer {
 		Ok(buffer)
 	}
 
-	/// Accesses the bytes of a host-visible, host-coherent buffer.
+	/// Writes a host-visible, host-coherent buffer, whose bytes nothing may have initialized.
 	///
 	/// # Safety
 	///
 	/// The memory is host-visible and coherent, and no pending work uses the buffer.
-	pub(crate) unsafe fn map<T>(&mut self, access: impl FnOnce(&mut [u8]) -> T) -> Result<T, Error> {
-		let api = &self.device.raw;
-		// SAFETY: `&mut self` makes this the only mapping, of exactly the buffer's bytes, which any
-		// bit pattern initializes. Nothing on the device touches them meanwhile.
-		unsafe {
-			let data = check(
-				"map a buffer",
-				api.map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty()),
-			)?;
-			let _unmap = Unmap(self);
-			Ok(access(std::slice::from_raw_parts_mut(
-				data.cast::<u8>(),
-				self.size as usize,
-			)))
+	pub(crate) unsafe fn write<T>(&mut self, access: impl FnOnce(&mut [MaybeUninit<u8>]) -> T) -> Result<T, Error> {
+		// SAFETY: the caller's, and the range is the whole buffer.
+		let mapping = unsafe { self.map(0, self.size)? };
+		// SAFETY: `&mut self` makes this the only mapping, of `len` bytes that need no initial value.
+		// Nothing on the device touches them meanwhile.
+		Ok(access(unsafe {
+			std::slice::from_raw_parts_mut(mapping.data.cast(), mapping.len)
+		}))
+	}
+
+	/// Reads `size` bytes at `offset` of a host-visible, host-coherent buffer.
+	///
+	/// # Errors
+	///
+	/// [`Error::Unsupported`] if the range is empty or not within the buffer.
+	///
+	/// # Safety
+	///
+	/// The memory is host-visible and coherent, no pending work uses the buffer, and finished work
+	/// wrote the whole range if it is within the buffer.
+	pub(crate) unsafe fn read<T>(
+		&mut self,
+		offset: u64,
+		size: u64,
+		access: impl FnOnce(&[u8]) -> T,
+	) -> Result<T, Error> {
+		// SAFETY: the caller's.
+		let mapping = unsafe { self.map(offset, size)? };
+		// SAFETY: `&mut self` makes this the only mapping, of `len` bytes the caller says are written.
+		// Nothing on the device touches them meanwhile.
+		Ok(access(unsafe { std::slice::from_raw_parts(mapping.data, mapping.len) }))
+	}
+
+	/// Maps a range, which is not empty and within the buffer or refused.
+	///
+	/// # Safety
+	///
+	/// The memory is host-visible, and no other mapping of it is live.
+	unsafe fn map(&self, offset: u64, size: u64) -> Result<Mapping<'_>, Error> {
+		if size == 0 || offset.checked_add(size).is_none_or(|end| end > self.size) {
+			return Err(unsupported(format!(
+				"{size} bytes at {offset} are not within a buffer of {}",
+				self.size
+			)));
 		}
+		// A slice spans at most `isize::MAX` bytes, which a 32-bit host's buffers can exceed.
+		let len = isize::try_from(size)
+			.map_err(|_| unsupported(format!("a mapping of {size} bytes exceeds the address space")))?
+			.unsigned_abs();
+		// SAFETY: the caller's, and the range is not empty and within the buffer's memory.
+		let data = check("map a buffer", unsafe {
+			self.device
+				.raw
+				.map_memory(self.memory, offset, size, vk::MemoryMapFlags::empty())
+		})?;
+		Ok(Mapping {
+			buffer: self,
+			data: data.cast(),
+			len,
+		})
 	}
 }
 
-/// Unmaps a buffer, also when the access panics.
-struct Unmap<'a>(&'a Buffer);
+/// Mapped bytes of a buffer, unmapped also when the access panics.
+struct Mapping<'a> {
+	buffer: &'a Buffer,
+	data: *mut u8,
+	len: usize,
+}
 
-impl Drop for Unmap<'_> {
+impl Drop for Mapping<'_> {
 	fn drop(&mut self) {
 		// SAFETY: only [`Buffer::map`] makes this, over a live mapping.
-		unsafe { self.0.device.raw.unmap_memory(self.0.memory) };
+		unsafe { self.buffer.device.raw.unmap_memory(self.buffer.memory) };
 	}
 }
 
