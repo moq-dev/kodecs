@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-	cell::RefCell,
+	cell::{Cell, RefCell},
 	ffi::CString,
 	ops::Deref,
 	ptr,
@@ -120,13 +120,13 @@ impl CoreRc {
 		crate::stream::assert_can_iterate();
 		let start = Instant::now();
 		let outcome = Rc::new(RefCell::new(None));
-		let pending = self.sync(0)?;
+		let pending = Rc::new(Cell::new(None));
 		let _listener = self
 			.add_listener_local()
 			.done({
-				let outcome = outcome.clone();
+				let (outcome, pending) = (outcome.clone(), pending.clone());
 				move |id, seq| {
-					if id == PW_ID_CORE && seq == pending {
+					if id == PW_ID_CORE && pending.get() == Some(seq) {
 						outcome.borrow_mut().get_or_insert(Ok(()));
 					}
 				}
@@ -145,20 +145,25 @@ impl CoreRc {
 				}
 			})
 			.register();
+		// Listen first, so an error the request itself emits is not missed.
+		pending.set(Some(self.sync(0)?));
+		let mut expired = false;
 		loop {
+			// Checked before waiting too, since that error leaves nothing to wake the loop.
+			if let Some(outcome) = outcome.take() {
+				return outcome;
+			}
+			if expired {
+				return Err(Error::Timeout);
+			}
 			let left = timeout.saturating_sub(start.elapsed());
 			let wait = match left.is_zero() {
 				true => Timeout::None,
 				// The loop truncates to whole milliseconds, so a shorter wait would spin.
 				false => Timeout::Finite(left.max(Duration::from_millis(1))),
 			};
+			expired = left.is_zero();
 			self.loop_().iterate(wait)?;
-			if let Some(outcome) = outcome.take() {
-				return outcome;
-			}
-			if left.is_zero() {
-				return Err(Error::Timeout);
-			}
 		}
 	}
 

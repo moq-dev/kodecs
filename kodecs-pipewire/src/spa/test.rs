@@ -1,6 +1,6 @@
 //! The layouts and calls the safe wrappers rest on.
 
-use super::{spa_interface_call_method, sys};
+use super::{slice_len, spa_interface_call_method, sys};
 use std::mem::offset_of;
 
 const _: () = {
@@ -44,5 +44,23 @@ fn interface_uses_callback_data() {
 	assert_eq!(
 		unsafe { spa_interface_call_method!(ptr, Methods, version = 1, sync, 3) },
 		None
+	);
+}
+
+#[test]
+fn slices_span_at_most_isize_max_bytes() {
+	// A sixteenth of the address space, so small counts reach both limits at any pointer width.
+	type Huge = [u8; 1 << (usize::BITS - 4)];
+	assert_eq!(slice_len::<Huge>(0), Some(0));
+	assert_eq!(slice_len::<Huge>(7), Some(7));
+	// Past `isize::MAX`, then past `usize::MAX`.
+	assert_eq!(slice_len::<Huge>(8), None);
+	assert_eq!(slice_len::<Huge>(16), None);
+
+	assert_eq!(slice_len::<u8>(i32::MAX as u32), Some(i32::MAX as usize));
+	assert_eq!(
+		slice_len::<u8>(1 << 31).is_some(),
+		isize::try_from(1u32 << 31).is_ok(),
+		"a plane over 2 GiB fits only a 64-bit slice"
 	);
 }

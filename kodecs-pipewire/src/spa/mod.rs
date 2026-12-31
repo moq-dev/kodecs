@@ -9,6 +9,23 @@ pub mod support;
 mod test;
 pub mod utils;
 
+/// The length of a slice over `count` elements that C describes, or `None` when they span more
+/// than `isize::MAX` bytes, which no Rust slice may. Only a 32-bit target can get there.
+pub(crate) fn slice_len<T>(count: u32) -> Option<usize> {
+	let len = usize::try_from(count).ok()?;
+	isize::try_from(len.checked_mul(size_of::<T>())?).ok()?;
+	Some(len)
+}
+
+/// [`slice_len`] for an array that PipeWire allocated whole.
+///
+/// # Panics
+/// When it exceeds `isize::MAX` bytes, so `count` cannot describe an allocation.
+pub(crate) fn array_len<T>(count: u32) -> usize {
+	#[expect(clippy::expect_used, reason = "no allocation is that large")]
+	slice_len::<T>(count).expect("an SPA array larger than any allocation")
+}
+
 // C ABI declarations generated from the PipeWire SPA headers.
 #[expect(clippy::allow_attributes, reason = "bindgen output")]
 #[allow(

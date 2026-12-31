@@ -1163,6 +1163,34 @@ fn stream_listener_outlives_its_stream() {
 
 #[test]
 #[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn destroy_callbacks_cannot_change_the_stream() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let stream = InputStream::new(core, "kodecs-destroyed", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
+	let refused = Rc::new(RefCell::new(Vec::new()));
+	let _listener = stream
+		.add_listener_local()
+		.state_changed({
+			let refused = refused.clone();
+			move |stream, _, new| {
+				if new == StreamState::Unconnected {
+					refused.borrow_mut().push([
+						errno(stream.update_params(&[])),
+						errno(stream.set_active(true)),
+						errno(stream.set_error(-libc::EIO, "destroying")),
+					]);
+				}
+			}
+		})
+		.register();
+	stream.connect(Connect::default()).unwrap();
+	assert!(refused.borrow().is_empty());
+	drop(stream);
+	assert_eq!(*refused.borrow(), [[Some(libc::EBUSY); 3]]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn unconnected_stream_has_no_node() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);

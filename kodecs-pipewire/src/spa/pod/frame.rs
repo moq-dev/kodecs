@@ -32,11 +32,12 @@ impl Pod {
 	/// initialized and immutable for the returned lifetime.
 	pub(crate) unsafe fn from_raw<'a>(ptr: *const sys::spa_pod) -> &'a Self {
 		let size = unsafe { (*ptr).size } as usize;
-		// Only a 32-bit target can overflow, where no frame that large fits in memory.
+		// Only a 32-bit target can exceed a slice's `isize::MAX` bytes, where no frame that large fits in memory.
 		#[expect(clippy::expect_used, reason = "the safety contract rules it out")]
 		let len = size
 			.checked_add(size_of::<sys::spa_pod>())
 			.and_then(|n| n.checked_next_multiple_of(8))
+			.filter(|&n| isize::try_from(n).is_ok())
 			.expect("invalid SPA frame size");
 		let bytes = unsafe { std::slice::from_raw_parts(ptr.cast(), len) };
 		unsafe { &*(bytes as *const [u8] as *const Pod) }

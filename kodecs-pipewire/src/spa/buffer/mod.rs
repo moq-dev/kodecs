@@ -3,7 +3,7 @@
 
 pub mod meta;
 
-use crate::spa::utils::Region;
+use crate::spa::{array_len, slice_len, utils::Region};
 use meta::MetaType;
 use std::{
 	fmt::Debug,
@@ -110,13 +110,15 @@ impl Data {
 		self.0.maxsize
 	}
 
-	/// Borrow the entire plane mapping, or `None` if unmapped or unreadable.
+	/// Borrow the entire plane mapping, or `None` if unmapped, unreadable, or larger than the
+	/// `isize::MAX` bytes a slice can hold.
 	/// Consult [`Self::chunk`] for the valid region within these bytes.
 	pub fn data(&self) -> Option<&[u8]> {
 		if self.0.data.is_null() || !self.flags().contains(DataFlags::READABLE) {
 			return None;
 		}
-		Some(unsafe { std::slice::from_raw_parts(self.0.data.cast(), self.0.maxsize as usize) })
+		let len = slice_len::<u8>(self.0.maxsize)?;
+		Some(unsafe { std::slice::from_raw_parts(self.0.data.cast(), len) })
 	}
 
 	/// The plane's chunk, which says where its valid bytes lie, or `None` when it has none.
@@ -225,11 +227,12 @@ impl Buffer {
 		if self.0.n_datas == 0 || self.0.datas.is_null() {
 			return &[];
 		}
-		unsafe { std::slice::from_raw_parts(self.0.datas.cast(), self.0.n_datas as usize) }
+		unsafe { std::slice::from_raw_parts(self.0.datas.cast(), array_len::<Data>(self.0.n_datas)) }
 	}
 
 	/// Mutably borrow the mapped bytes of writable plane `index`.
-	/// Returns `None` for an absent, unmapped or read-only plane.
+	/// Returns `None` for an absent, unmapped or read-only plane, or one larger than the
+	/// `isize::MAX` bytes a slice can hold.
 	///
 	/// Planes can share memory, such as NV12's two planes in one `MemFd`, so only one is
 	/// borrowed at a time.
@@ -238,9 +241,10 @@ impl Buffer {
 		if data.data.is_null() || !DataFlags::from_bits_retain(data.flags).contains(DataFlags::WRITABLE) {
 			return None;
 		}
+		let len = slice_len::<u8>(data.maxsize)?;
 		// SAFETY: `from_raw` makes the plane's mapping exclusively writable while `self` is
 		// borrowed, and `&mut self` keeps every other plane, which may overlap it, unborrowed.
-		Some(unsafe { std::slice::from_raw_parts_mut(data.data.cast(), data.maxsize as usize) })
+		Some(unsafe { std::slice::from_raw_parts_mut(data.data.cast(), len) })
 	}
 
 	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie, or
@@ -256,7 +260,8 @@ impl Buffer {
 		if self.0.n_metas == 0 || self.0.metas.is_null() {
 			return None;
 		}
-		let records = unsafe { std::slice::from_raw_parts(self.0.metas, self.0.n_metas as usize) };
+		let len = array_len::<crate::spa::sys::spa_meta>(self.0.n_metas);
+		let records = unsafe { std::slice::from_raw_parts(self.0.metas, len) };
 		let meta = records.iter().find(|m| m.type_ == kind.as_raw())?;
 		if meta.size == 0 {
 			return Some(&[]);
@@ -264,7 +269,8 @@ impl Buffer {
 		if meta.data.is_null() {
 			return None;
 		}
-		Some(unsafe { std::slice::from_raw_parts(meta.data.cast(), meta.size as usize) })
+		let len = slice_len::<u8>(meta.size)?;
+		Some(unsafe { std::slice::from_raw_parts(meta.data.cast(), len) })
 	}
 
 	/// The visible region of a video frame, or `None` when the producer set none.

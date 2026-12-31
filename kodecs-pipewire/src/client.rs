@@ -309,9 +309,10 @@ impl<'a> ClientListenerLocalBuilder<'a> {
 			let permissions = if permissions.is_null() {
 				&[]
 			} else {
+				let len = crate::spa::array_len::<Permission>(n_permissions);
 				// SAFETY: the event carries `n_permissions` entries, live until it returns, and
 				// `Permission` is `repr(transparent)` over them.
-				unsafe { std::slice::from_raw_parts(permissions.cast::<Permission>(), n_permissions as usize) }
+				unsafe { std::slice::from_raw_parts(permissions.cast::<Permission>(), len) }
 			};
 			// SAFETY: `data` is the pointer `Registration` passed.
 			unsafe {

@@ -225,7 +225,8 @@ impl NodeInfoRef {
 			if params_ptr.is_null() {
 				&[]
 			} else {
-				std::slice::from_raw_parts(params_ptr as *const _, self.0.n_params as usize)
+				let len = crate::spa::array_len::<crate::spa::param::ParamInfo>(self.0.n_params);
+				std::slice::from_raw_parts(params_ptr as *const _, len)
 			}
 		}
 	}

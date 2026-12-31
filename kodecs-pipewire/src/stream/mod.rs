@@ -400,16 +400,28 @@ impl<D: Direction> Stream<D> {
 		}
 	}
 
+	/// Fail with `EBUSY` once the stream is being destroyed, when libpipewire is freeing what a
+	/// callback's call would use.
+	fn require_live(&self) -> Result<(), Error> {
+		match self.node.get() {
+			Some(Node::Destroying) => Err(busy()),
+			_ => Ok(()),
+		}
+	}
+
 	/// Submit new parameter PODs. Returns `EINVAL` for more than `u32::MAX` entries or propagates a PipeWire error.
 	///
 	/// Call from the `param_changed` callback to negotiate a new set of
 	/// parameters for the stream.
+	///
+	/// Fails with `EBUSY` while the stream is being destroyed, including during callbacks that emits.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
 	// FIXME: high-level API for params
 	pub fn update_params(&self, params: &[&Pod]) -> Result<(), Error> {
 		assert_none_dequeued("update stream params");
+		self.require_live()?;
 		let mut raw = raw_pods(params);
 		let len = u32::try_from(raw.len()).map_err(|_| too_many())?;
 		let r = unsafe { crate::loaded().pw_stream_update_params(self.as_raw_ptr(), raw.as_mut_ptr(), len) };
@@ -420,10 +432,13 @@ impl<D: Direction> Stream<D> {
 
 	/// Request activation or deactivation, propagating any PipeWire error.
 	///
+	/// Fails with `EBUSY` while the stream is being destroyed, including during callbacks that emits.
+	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_active(&self, active: bool) -> Result<(), Error> {
 		assert_none_dequeued("activate a stream");
+		self.require_live()?;
 		let r = unsafe { crate::loaded().pw_stream_set_active(self.as_raw_ptr(), active) };
 
 		SpaResult::from_c(r).into_sync_result()?;
@@ -504,8 +519,9 @@ impl<D: Direction> Stream<D> {
 	/// Put the stream in its error state with a negative errno `res`, such as `-libc::EIO`.
 	///
 	/// # Errors
-	/// [`Error::InteriorNul`] when `error` holds a NUL byte, and `EINVAL` when `res` is not
-	/// negative, which libpipewire would ignore.
+	/// [`Error::InteriorNul`] when `error` holds a NUL byte, `EINVAL` when `res` is not
+	/// negative, which libpipewire would ignore, and `EBUSY` while the stream is being destroyed,
+	/// including during callbacks that emits.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
@@ -515,6 +531,7 @@ impl<D: Direction> Stream<D> {
 		if res >= 0 {
 			return Err(crate::spa::utils::result::Error::new(libc::EINVAL).into());
 		}
+		self.require_live()?;
 		unsafe {
 			// The message is a printf format; route it through `%s` so `%` stays literal.
 			(crate::loaded().pw_stream_set_error)(self.as_raw_ptr(), res, c"%s".as_ptr(), error.as_ptr());
@@ -1039,3 +1056,6 @@ bitflags! {
 		const TRIGGER = crate::sys::PW_STREAM_FLAG_TRIGGER;
 	}
 }
+
+#[cfg(test)]
+mod test;

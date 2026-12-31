@@ -33,7 +33,8 @@ impl DictRef {
 		if self.0.items.is_null() {
 			&[]
 		} else {
-			unsafe { std::slice::from_raw_parts(self.0.items, self.len()) }
+			let len = crate::spa::array_len::<crate::spa::sys::spa_dict_item>(self.0.n_items);
+			unsafe { std::slice::from_raw_parts(self.0.items, len) }
 		}
 	}
 
