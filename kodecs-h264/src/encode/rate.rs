@@ -65,7 +65,7 @@ fn picture_scale(idr: bool, qp: u8) -> f64 {
 }
 
 /// The most a P picture's QP falls below the last one's, as x264's `qpstep`, so an easy frame's
-/// mispredicted bits don't overspend. It rises freely, so a scene change pays at once.
+/// mispredicted bits don't overspend. It rises freely, so an overspend is repaid at once.
 const STEP: u8 = 4;
 
 /// How much lower an IDR picture's QP may go than the last P picture's: x264's `ipratio` of 1.4,
@@ -120,6 +120,8 @@ pub(super) struct Control {
 	models: [Model; 2],
 	/// The last P picture's QP.
 	last: Option<u8>,
+	/// The recent P pictures' peak complexity, fading by [`DECAY`] a picture.
+	peak: f64,
 	/// The least complexity a picture's bits teach the models: one unit a macroblock. Below it,
 	/// as when every macroblock skips, the slice header's fixed bits outweigh the complexity's.
 	least: f64,
@@ -146,6 +148,7 @@ impl Control {
 			// half that at the median.
 			models: [Model::new(1.0), Model::new(0.5)],
 			last: None,
+			peak: 0.0,
 			least: f64::from(macroblocks),
 			caps,
 		}
@@ -176,7 +179,15 @@ impl Control {
 		let qp = match (idr, self.last) {
 			// A key frame takes a quarter of the room left in the window.
 			(true, last) => lowest(budget.max(space / 4.0)).max(last.map_or(0, |last| last.saturating_sub(KEY_OFFSET))),
-			(false, Some(last)) => lowest(budget).max(last.saturating_sub(STEP)),
+			// So does a scene change, in proportion to how much of its complexity is new: held to a
+			// frame's bits, it would climb back by only STEP a frame. Measuring from the recent peak
+			// keeps motion that alternates easy and hard frames from counting as one. The picture after
+			// a coarse key frame, or one recovering from an older reference, may also draw on it to
+			// restore quality, within `room`.
+			(false, Some(last)) => {
+				let new = (1.0 - self.peak / complexity).max(0.0);
+				lowest(budget.max(new * space / 4.0)).max(last.saturating_sub(STEP))
+			}
 			// The first frame is an IDR picture.
 			(false, None) => lowest(budget),
 		};
@@ -229,6 +240,7 @@ impl Control {
 		};
 		if !idr {
 			self.last = Some(qp);
+			self.peak = complexity.max(self.peak * DECAY);
 		}
 	}
 }

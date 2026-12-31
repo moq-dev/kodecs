@@ -8,10 +8,9 @@ eliminate the quadratic 288-slot parameter-set deep copy in `Parser::refresh()`
 on every malformed NAL (which also masks the original parse error on OOM), and
 cover `Profile::High` and trailing-NAL OOM in `tests/out_of_memory.rs`.
 
-Non-goals: refactoring `kodecs-h264`'s decode performance regression or slides
-rate control (owned by
-[h264-decode-and-slides-rc-regressions](/quest/m1/h264-decode-and-slides-rc-regressions.md)
-/ PR `#951`); converting Rust-shell caches (`halves`, `Arc<Picture>`) to
+Non-goals: refactoring `kodecs-h264`'s decode performance regression (owned by
+[h264-decode-and-slides-rc-regressions](/quest/m1/h264-decode-and-slides-rc-regressions.md));
+converting Rust-shell caches (`halves`, `Arc<Picture>`) to
 fallible allocations.
 
 ## Plan
@@ -60,5 +59,5 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 
 ## Related
 
-- [h264-decode-and-slides-rc-regressions](/quest/m1/h264-decode-and-slides-rc-regressions.md) - coordinate if touching `decode/decoder.rs` alongside `#951`
+- [h264-decode-and-slides-rc-regressions](/quest/m1/h264-decode-and-slides-rc-regressions.md) - coordinate if touching `decode/decoder.rs` alongside it
 - [h264-encoder-ltr-wrap-and-ref-uniform](/quest/m1/h264-encoder-ltr-wrap-and-ref-uniform.md) - sibling `kodecs-h264` encoder quest

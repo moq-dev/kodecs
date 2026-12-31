@@ -433,7 +433,7 @@ fn idr_telemetry(source: &Source, encoded: &Encoded, target: u32) -> Vec<(usize,
 
 /// The still-source quality at the midpoint rung remains at least the pre-change quarter-window
 /// baseline in both rate modes. The thresholds are rounded down by 0.01 dB from that measurement, and High's from its
-/// first.
+/// first. Constrained Baseline's on `slides-1080p` is from the scene-change budget, which fixed an inversion.
 #[test]
 fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 	use std::num::{NonZeroU32, NonZeroUsize};
@@ -450,7 +450,7 @@ fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 		("slides-720p", Profile::ConstrainedBaseline) => 68.93,
 		("slides-720p", Profile::Main) => 70.28,
 		("slides-720p", Profile::High) => 69.73,
-		("slides-1080p", Profile::ConstrainedBaseline) => 51.83,
+		("slides-1080p", Profile::ConstrainedBaseline) => 76.76,
 		("slides-1080p", Profile::Main) => 76.83,
 		("slides-1080p", Profile::High) => 75.57,
 		_ => panic!("no still-source threshold for {name} {profile:?}"),
@@ -493,4 +493,72 @@ fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 			}
 		}
 	}
+}
+
+/// A slide transition must not make a higher variable bitrate lose quality.
+/// The stream remains deterministic when the encoder changes its worker count.
+#[test]
+fn kodecs_variable_slides_rate_is_monotonic_and_deterministic() {
+	use std::num::{NonZeroU32, NonZeroUsize};
+
+	use kodecs_h264::encode::{Config, Rate as KodecsRate};
+
+	let source = Source::open("slides-1080p").unwrap();
+	let encode = |target, threads| {
+		let frame = &source.frames[0];
+		let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
+		config.rate = KodecsRate::Variable {
+			bitrate: NonZeroU32::new(target).unwrap(),
+		};
+		config.profile = Profile::ConstrainedBaseline;
+		config.threads = NonZeroUsize::new(threads).unwrap();
+		let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+		let key = source.frames.len() / 2;
+		encode::encode(
+			&mut encoder,
+			source.frames.iter().enumerate().map(|(n, frame)| (frame, n == key)),
+		)
+		.unwrap()
+	};
+
+	// Every rung, since a rate-control inversion shows between neighbors.
+	let rungs: Vec<u32> = (2..=10).map(|mbits| mbits * 1_000_000).collect();
+	let streams: Vec<(f64, Vec<u8>)> = rungs
+		.iter()
+		.map(|&target| {
+			let encoded = encode(target, 1);
+			let quality = metrics::quality(&source.frames, encoded.reconstruction.as_ref().unwrap());
+			(quality.psnr, encoded.stream)
+		})
+		.collect();
+	for (target, (psnr, stream)) in rungs.iter().zip(&streams) {
+		eprintln!("{target}: {} bits, PSNR {psnr:.3}", stream.len() * 8);
+	}
+	for (pair, target) in streams.windows(2).zip(&rungs[1..]) {
+		assert!(
+			pair[1].0 >= pair[0].0,
+			"PSNR {:.3} at {target} regressed from {:.3}",
+			pair[1].0,
+			pair[0].0
+		);
+	}
+	let at = |target| &streams[rungs.iter().position(|&rung| rung == target).unwrap()];
+	// The measured 69.3 and 76.2 dB, less a margin; held to one frame's bits, they were 57.2 and 48.1.
+	assert!(
+		at(3_000_000).0 > 68.0,
+		"3000k PSNR {:.3} lost slide quality",
+		at(3_000_000).0
+	);
+	assert!(
+		at(6_000_000).0 > 75.0,
+		"6000k PSNR {:.3} lost slide quality",
+		at(6_000_000).0
+	);
+
+	let parallel = encode(6_000_000, 4);
+	assert_eq!(
+		parallel.stream,
+		at(6_000_000).1,
+		"thread count changed the encoded stream"
+	);
 }
