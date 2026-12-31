@@ -62,7 +62,8 @@ pub struct Hint {
 impl Hint {
 	fn get_str(p: *const c_void, name: &CStr) -> Option<String> {
 		let c = unsafe { crate::loaded().snd_device_name_get_hint(p, name.as_ptr()) };
-		from_alloc("snd_device_name_get_hint", c).ok()
+		// SAFETY: ALSA returns null or a string it allocated for the caller.
+		unsafe { from_alloc("snd_device_name_get_hint", c) }.ok()
 	}
 
 	fn new(p: *const c_void) -> Hint {

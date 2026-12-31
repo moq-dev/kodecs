@@ -2,10 +2,7 @@
 use super::{Card, Direction, error::*, pcm::Info};
 use crate::alsa;
 use libc::c_int;
-use std::{
-	ffi::{CStr, CString},
-	ptr,
-};
+use std::ffi::{CStr, CString};
 
 /// [snd_ctl_pcm_next_device](https://www.alsa-project.org/alsa-doc/alsa-lib/control_8c.html#accbb0be6e5ca7361ffec0ea304ed1b05) wrapper.
 ///
@@ -53,9 +50,8 @@ impl Ctl {
 	/// With `nonblock`, operations that would wait fail with `EAGAIN` instead. ALSA's async
 	/// (signal) mode is not supported.
 	pub fn open(c: &CStr, nonblock: bool) -> Result<Ctl> {
-		let mut r = ptr::null_mut();
 		let flags = if nonblock { alsa::SND_CTL_NONBLOCK as c_int } else { 0 };
-		acheck!(snd_ctl_open(&mut r, c.as_ptr(), flags)).map(|_| Ctl(r))
+		acreate!(snd_ctl_open(c.as_ptr(), flags)).map(Ctl)
 	}
 
 	/// Open the control handle for `c`, as `hw:<index>`.

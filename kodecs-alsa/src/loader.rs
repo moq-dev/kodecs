@@ -97,5 +97,16 @@ pub unsafe fn load_from(path: impl AsRef<OsStr>) -> Result<(), LoadError> {
 	load_with(&SELECTION, path.as_ref()).map(|_| ())
 }
 
+/// Select the mock driver for this process, panicking if a real library was selected first.
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) fn select_mock() {
+	const PATH: &str = "mock";
+	let selection = SELECTION.get_or_init(|| Selection {
+		path: PATH.into(),
+		table: Ok(crate::mock::symbols()),
+	});
+	assert_eq!(selection.path, PATH, "the process already selected a library");
+}
+
 #[cfg(test)]
 mod test;

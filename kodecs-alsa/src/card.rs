@@ -48,12 +48,16 @@ impl Card {
 	/// Read the card's short name, such as `HDA Intel PCH`.
 	pub fn get_name(&self) -> Result<String> {
 		let mut c: *mut c_char = ::core::ptr::null_mut();
-		acheck!(snd_card_get_name(self.0, &mut c)).and_then(|_| from_alloc("snd_card_get_name", c))
+		acheck!(snd_card_get_name(self.0, &mut c))?;
+		// SAFETY: on success ALSA stores a string it allocated for the caller, or leaves the null.
+		unsafe { from_alloc("snd_card_get_name", c) }
 	}
 	/// Read the card's long name, which usually includes its bus address and IRQ.
 	pub fn get_longname(&self) -> Result<String> {
 		let mut c: *mut c_char = ::core::ptr::null_mut();
-		acheck!(snd_card_get_longname(self.0, &mut c)).and_then(|_| from_alloc("snd_card_get_longname", c))
+		acheck!(snd_card_get_longname(self.0, &mut c))?;
+		// SAFETY: as in `get_name`.
+		unsafe { from_alloc("snd_card_get_longname", c) }
 	}
 
 	/// The card's index, as used in device names like `hw:0`.

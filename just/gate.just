@@ -702,14 +702,16 @@ miri-crates *crates:
 	fi
 	# Rattle proves 64-bit MIR, so its Rust runs for that width and for 32 bits. mir2rs supports only
 	# little-endian 64-bit targets, wasm32, and Arm, and Miri interprets either of these on any host.
-	widths=(x86_64-unknown-linux-gnu armv7-unknown-linux-gnueabihf)
+	narrow=armv7-unknown-linux-gnueabihf
+	widths=(x86_64-unknown-linux-gnu "$narrow")
 	targets=()
 	for crate in "$@"; do
 		case $crate in
-			kodecs-alsa | kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc) ;;
+			kodecs-alsa) targets+=("$narrow") ;;
+			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mp4 | kodecs-mpegts | \
 				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-webrtc | kodecs-yuv)
-				targets=("${widths[@]}") ;;
+				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
 	done
@@ -740,6 +742,8 @@ miri-crates *crates:
 		' setup_miri "$target"
 	}
 	setup_miri "$(sed -n 's/^host: //p' <<< "$compiler")"
+	# Crates share targets, and with none printf still ends one empty line.
+	mapfile -t targets < <(printf '%s\n' "${targets[@]}" | sort -u | sed '/^$/d')
 	for target in "${targets[@]}"; do setup_miri "$target"; done
 	# These crates' tests decode with Rattle crates, whose NEON shifts Miri can't interpret on Arm:
 	# there it takes the translation's scalar loops, as the unsafe code under test is the FFI.
@@ -887,7 +891,15 @@ miri-crates *crates:
 				rattle kodecs-webrtc --test sdp -- a_minimal_answer debug_hides sections_and
 				;;
 			kodecs-yuv) rattle kodecs-yuv --test conversion ;;
-			kodecs-alsa) miri kodecs-alsa ;;
+			kodecs-alsa)
+				# Frame counts are C longs, so 32 bits too. The fuzz regression replay reads its inputs
+				# from disk, which isolation refuses. Miri runs a binary's tests one at a time, so split
+				# off the slowest.
+				for width in "" "$narrow"; do
+					MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-alsa ${width:+--target "$width"} --lib -- every_call_can_fail
+					MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-alsa ${width:+--target "$width"} -- --skip every_call_can_fail
+				done
+				;;
 			# Miri runs a binary's tests one at a time, so split them.
 			kodecs-mediacodec)
 				miri kodecs-mediacodec --lib -- fuzz::test::seeded_inputs

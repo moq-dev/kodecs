@@ -390,7 +390,7 @@ pub struct _snd_ctl {
 }
 pub type snd_ctl_t = _snd_ctl;
 pub struct Symbols {
-	__library: ::libloading::Library,
+	pub(crate) __library: ::libloading::Library,
 	pub snd_pcm_open: unsafe extern "C" fn(
 		pcm: *mut *mut snd_pcm_t,
 		name: *const ::std::os::raw::c_char,

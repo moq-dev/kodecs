@@ -23,8 +23,7 @@ pub struct Info(pub(crate) *mut alsa::snd_pcm_info_t);
 
 impl Info {
 	pub(crate) fn new() -> Result<Info> {
-		let mut p = ptr::null_mut();
-		acheck!(snd_pcm_info_malloc(&mut p)).map(|_| Info(p))
+		acreate!(snd_pcm_info_malloc()).map(Info)
 	}
 
 	/// The card index, or a negative value for a device not on a card.
@@ -177,13 +176,9 @@ impl CaptureBuilder {
 
 impl<D> Builder<D> {
 	fn new(name: &CStr, stream: alsa::snd_pcm_stream_t, nonblock: bool) -> Result<Self> {
-		let mut raw = ptr::null_mut();
 		let flags = if nonblock { alsa::SND_PCM_NONBLOCK as c_int } else { 0 };
-		acheck!(snd_pcm_open(&mut raw, name.as_ptr(), stream, flags))?;
-		let pcm = RawPcm(raw);
-		let mut params = ptr::null_mut();
-		acheck!(snd_pcm_hw_params_malloc(&mut params))?;
-		let hw = HwParams(params);
+		let pcm = RawPcm(acreate!(snd_pcm_open(name.as_ptr(), stream, flags))?);
+		let hw = HwParams(acreate!(snd_pcm_hw_params_malloc())?);
 		acheck!(snd_pcm_hw_params_any(pcm.0, hw.0))?;
 		acheck!(snd_pcm_hw_params_set_access(
 			pcm.0,
@@ -540,9 +535,7 @@ impl<D, S: IoFormat> Stream<D, S> {
 	/// Edit a copy of the current software parameters. Only a successful closure
 	/// installs the changes, always on this stream.
 	pub fn configure_sw(&mut self, f: impl FnOnce(&mut SwParams<'_>) -> Result<()>) -> Result<()> {
-		let mut raw = ptr::null_mut();
-		acheck!(snd_pcm_sw_params_malloc(&mut raw))?;
-		let mut sw = SwParams(raw, &mut self.pcm);
+		let mut sw = SwParams(acreate!(snd_pcm_sw_params_malloc())?, &mut self.pcm);
 		acheck!(snd_pcm_sw_params_current(sw.1.0, sw.0))?;
 		f(&mut sw)?;
 		acheck!(snd_pcm_sw_params(sw.1.0, sw.0)).map(|_| ())
@@ -1214,16 +1207,14 @@ impl StatusBuilder {
 	}
 	/// Snapshot `pcm`'s status.
 	pub fn build<D, S: IoFormat>(self, pcm: &Stream<D, S>) -> Result<Status> {
-		let mut raw = ptr::null_mut();
-		acheck!(snd_pcm_status_malloc(&mut raw))?;
-		let status = Status(raw);
+		let status = Status(acreate!(snd_pcm_status_malloc())?);
 		if let Some((clock, delay)) = self.clock {
 			let mut config: alsa::snd_pcm_audio_tstamp_config_t = unsafe { std::mem::zeroed() };
 			config.set_type_requested(clock as _);
 			config.set_report_delay(delay.into());
-			unsafe { crate::loaded().snd_pcm_status_set_audio_htstamp_config(raw, &mut config) };
+			unsafe { crate::loaded().snd_pcm_status_set_audio_htstamp_config(status.0, &mut config) };
 		}
-		acheck!(snd_pcm_status(pcm.pcm.0, raw))?;
+		acheck!(snd_pcm_status(pcm.pcm.0, status.0))?;
 		Ok(status)
 	}
 }

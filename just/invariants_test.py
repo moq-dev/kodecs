@@ -191,7 +191,7 @@ exec "$@"
 
             def run(toolchain, mode="ok"):
                 result = subprocess.run(
-                    ["just", "miri", "kodecs-alsa"],
+                    ["just", "miri", "kodecs-pipewire"],
                     env=dict(env, TOOLCHAIN=toolchain, MODE=mode),
                     capture_output=True, text=True,
                 )

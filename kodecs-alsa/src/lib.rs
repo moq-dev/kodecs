@@ -182,6 +182,11 @@ pub use card::Card;
 pub mod ctl;
 pub use ctl::Ctl;
 pub mod device_name;
+#[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
+pub mod fuzz;
+#[cfg(any(test, feature = "fuzz"))]
+mod mock;
 pub mod pcm;
 pub use pcm::{Capture, CaptureBuilder, CaptureConfig, Playback, PlaybackBuilder, PlaybackConfig};
 pub mod poll;

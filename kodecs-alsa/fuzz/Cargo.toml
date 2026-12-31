@@ -1,0 +1,29 @@
+# The libFuzzer harness for kodecs-alsa's streams on its mock driver. `just fuzz alsa_pcm` drives it,
+# and fuzz.yml runs it nightly for five minutes.
+#
+# The target body lives in kodecs-alsa's `fuzz` module, not here: sharing the body is what
+# lets the crate's own tests replay the corpus on stable.
+[package]
+name = "kodecs-alsa-fuzz"
+version = "0.0.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "alsa_pcm"
+path = "fuzz_targets/alsa_pcm.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+kodecs-alsa = { path = "..", features = ["fuzz"] }
+libfuzzer-sys = "0.4"
+
+# Its own workspace: it builds on nightly, apart from the crates.
+[workspace]

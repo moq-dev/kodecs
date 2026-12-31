@@ -55,6 +55,17 @@ macro_rules! acheck {
     }}
 }
 
+/// Call a libasound function that creates an object through its first argument, and take the pointer it
+/// wrote. A null pointer on success is `ENOTSUP`, so no wrapper ever owns, uses or frees one.
+macro_rules! acreate {
+    ($f:ident ( $($arg:expr),* )) => {{
+        let mut created = ::core::ptr::null_mut();
+        acheck!($f(&mut created $(, $arg)*)).and_then(|_| {
+            if created.is_null() { Err(Error::unsupported(stringify!($f))) } else { Ok(created) }
+        })
+    }}
+}
+
 /// The errno for a negative ALSA return value, which is `-errno`.
 ///
 /// `ERANGE` stands in for a value that has no `c_int` errno, such as `MIN`, which cannot be negated.
@@ -72,6 +83,11 @@ pub(crate) fn from_code(func: &'static str, r: i32) -> Result<i32> {
 #[cfg(test)]
 mod test;
 
+/// Borrow a string libasound owns. Null fails with `ENOENT` and invalid UTF-8 with `EILSEQ`.
+///
+/// # Safety
+///
+/// `p` must be null or point to a NUL-terminated string that nothing modifies or frees during `'a`.
 pub(crate) unsafe fn from_const<'a>(func: &'static str, p: *const c_char) -> Result<&'a str> {
 	if p.is_null() {
 		return Err(Error::new(func, libc::ENOENT));
@@ -81,7 +97,13 @@ pub(crate) unsafe fn from_const<'a>(func: &'static str, p: *const c_char) -> Res
 		.map_err(|_| Error::new(func, libc::EILSEQ))
 }
 
-pub(crate) fn from_alloc(func: &'static str, p: *mut c_char) -> Result<String> {
+/// Copy a string libasound allocated for the caller, then free it, on failure included.
+///
+/// # Safety
+///
+/// `p` must be null or an owned, NUL-terminated string from the C allocator, which this call frees:
+/// nothing may use it afterwards.
+pub(crate) unsafe fn from_alloc(func: &'static str, p: *mut c_char) -> Result<String> {
 	let value = unsafe { from_const(func, p) }.map(str::to_owned);
 	unsafe { libc::free(p.cast()) };
 	value
