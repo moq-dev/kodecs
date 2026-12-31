@@ -6,6 +6,24 @@ use kodecs_webrtc::{
 };
 use std::num::NonZeroUsize;
 
+pub mod agent;
+
+/// An input that a stateful target reads as events. Past its end, every byte is zero.
+pub struct Events<'a>(pub &'a [u8]);
+
+impl<'a> Events<'a> {
+	pub fn byte(&mut self) -> u8 {
+		self.take(1).first().copied().unwrap_or(0)
+	}
+
+	/// At most this many bytes.
+	pub fn take(&mut self, len: usize) -> &'a [u8] {
+		let (taken, rest) = self.0.split_at(len.min(self.0.len()));
+		self.0 = rest;
+		taken
+	}
+}
+
 pub fn webrtc_rtp(data: &[u8]) -> bool {
 	RtpPacket::parse(data).is_ok()
 }

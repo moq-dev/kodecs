@@ -1,0 +1,168 @@
+-- What a change of one slot does to the slots that sessions share, and to those that are free.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], cond, eqb, false, length, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, inl, inr
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_front, at_set_other, at_set_same, same_or_not, with_last
+from Rattle.kodecs_webrtc.specs use Aged, Free, Held, Shared, Vacant, living, named
+from Rattle.kodecs_webrtc.types use mux-IceSession, mux-Slot
+from native.List use get_elem?, lengths, set
+
+-- ---- How many sessions there are
+
+pub living-append : (xs : List mux-Slot) (x : mux-Slot) → living (xs ++ [ x ]) ≡ living xs + cond x.live 1 0
+living-append [] x = grind
+living-append (y ∷ xs) x = grind (living-append xs x)
+
+pub living-set : (xs : List mux-Slot) (at : ℕ) (old new : mux-Slot) → get_elem? xs at ≡ Some old
+    → living (set xs at new) + cond old.live 1 0 ≡ living xs + cond new.live 1 0
+living-set [] _ _ _ is = grind
+living-set (y ∷ xs) zero old new is = grind
+living-set (y ∷ xs) (suc at) old new is = grind (living-set xs at old new is)
+
+-- ---- The free slots
+
+pub named-append : (slot : ℕ) (xs : List ℕ) (x : ℕ) → named slot (xs ++ [ x ]) ≡ (named slot xs || eqb x slot)
+named-append slot [] x = grind
+named-append slot (y ∷ xs) x = grind (named-append slot xs x)
+
+pub free-split : (slots : List mux-Slot) (xs : List ℕ) (x : ℕ) → Free slots (xs ++ [ x ])
+    → Free slots xs × Vacant slots x × (named x xs ≡ false)
+free-split slots [] x (vacant, _, _) = (tt, vacant, grind)
+free-split slots (y ∷ xs) x (vacant, once, rest) =
+    let (front, last, apart) = free-split slots xs x rest in
+    ((vacant, grind (named-append y xs x, once), front), last, grind (named-append y xs x, once, apart))
+
+pub free-join : (slots : List mux-Slot) (xs : List ℕ) (x : ℕ) → Free slots xs → Vacant slots x → named x xs ≡ false
+    → Free slots (xs ++ [ x ])
+free-join slots [] x _ vacant _ = (vacant, grind, tt)
+free-join slots (y ∷ xs) x (first, once, rest) vacant apart =
+    (first, grind (named-append y xs x, once, apart), free-join slots xs x rest vacant (grind (apart)))
+
+-- A slot that isn't free may change at will.
+pub free-set : (slots : List mux-Slot) (at : ℕ) (new : mux-Slot) (xs : List ℕ) → named at xs ≡ false → Free slots xs
+    → Free (set slots at new) xs
+free-set slots at new [] _ _ = tt
+free-set slots at new (x ∷ xs) apart ((slot, is, dead), once, rest) =
+    ((slot, grind (at_set_other slots at x new (λ same. grind (same, apart)), is), dead), once,
+      free-set slots at new xs (grind (apart)) rest)
+
+pub free-same : (slots : List mux-Slot) (at : ℕ) (old new : mux-Slot) (xs : List ℕ) → get_elem? slots at ≡ Some old
+    → new.live ≡ old.live → Free slots xs → Free (set slots at new) xs
+free-same slots at old new [] _ _ _ = tt
+free-same slots at old new (x ∷ xs) is same ((slot, there, dead), once, rest) =
+    (elim (same_or_not x at) [
+        inl here ↦ (new, grind (here, at_set_same slots at new (at_bound slots at is)), grind (here, is, there, same, dead))
+      | inr apart ↦ (slot, grind (at_set_other slots at x new apart, there), dead) ],
+      once, free-same slots at old new xs is same rest)
+
+pub free-grown : (slots : List mux-Slot) (new : mux-Slot) (xs : List ℕ) → Free slots xs → Free (slots ++ [ new ]) xs
+free-grown slots new [] _ = tt
+free-grown slots new (x ∷ xs) ((slot, is, dead), once, rest) =
+    ((slot, grind (at_front slots [ new ] x (at_bound slots x is), is), dead), once, free-grown slots new xs rest)
+
+pub free-not_live : (slots : List mux-Slot) (at : ℕ) (slot : mux-Slot) (xs : List ℕ) → get_elem? slots at ≡ Some slot
+    → slot.live ≡ true → Free slots xs → named at xs ≡ false
+free-not_live slots at slot [] _ _ _ = grind
+free-not_live slots at slot (x ∷ xs) is live ((other, there, dead), once, rest) =
+    let later = free-not_live slots at slot xs is live rest in
+    elim (same_or_not x at) [
+        inl here ↦ absurd (grind (here, is, there, live, dead))
+      | inr apart ↦ grind (apart, later) ]
+
+-- ---- Generations
+
+pub aged-more : (one two : ℕ) (xs : List mux-Slot) → one ≤ two → Aged one xs → Aged two xs
+aged-more one two [] _ _ = tt
+aged-more one two (x ∷ xs) less (first, rest) = (omega (less, first), aged-more one two xs less rest)
+
+pub aged-append : (generation : ℕ) (xs : List mux-Slot) (x : mux-Slot) → Aged generation xs → x.generation ≤ generation
+    → Aged generation (xs ++ [ x ])
+aged-append generation [] x _ new = (new, tt)
+aged-append generation (y ∷ xs) x (first, rest) new = (first, aged-append generation xs x rest new)
+
+pub aged-set : (generation : ℕ) (xs : List mux-Slot) (at : ℕ) (x : mux-Slot) → Aged generation xs → x.generation ≤ generation
+    → Aged generation (set xs at x)
+aged-set generation [] _ x _ new = tt
+aged-set generation (y ∷ xs) zero x (first, rest) new = (new, rest)
+aged-set generation (y ∷ xs) (suc at) x (first, rest) new = (first, aged-set generation xs at x rest new)
+
+pub aged-at : (generation : ℕ) (xs : List mux-Slot) (at : ℕ) (x : mux-Slot) → Aged generation xs → get_elem? xs at ≡ Some x
+    → x.generation ≤ generation
+aged-at generation [] _ x _ is = grind
+aged-at generation (y ∷ xs) zero x (first, rest) is = grind
+aged-at generation (y ∷ xs) (suc at) x (first, rest) is = aged-at generation xs at x rest is
+
+-- ---- Each step keeps every slot either a session's or free
+
+pub shared-reused : (limit generation : ℕ) (slots : List mux-Slot) (free : List ℕ) (at : ℕ) (new : mux-Slot)
+    → Shared limit generation slots free → get_elem? free (length free - 1) ≡ Some at → new.live ≡ true
+    → new.generation ≡ generation + 1 → Shared limit (generation + 1) (set slots at new) (take (length free - 1) free)
+shared-reused limit generation slots free at new (few, all, sound, aged) last live newer =
+    let whole = with_last free (length free - 1) (omega) last in
+    let (front, (old, is, dead), apart) = free-split slots (take (length free - 1) free) at (grind (whole, sound)) in
+    (grind (lengths, few), grind (living-set slots at old new is, live, dead, lengths, all, at_bound free (length free - 1) last),
+      free-set slots at new (take (length free - 1) free) apart front,
+      aged-set (generation + 1) slots at new (aged-more generation (generation + 1) slots omega aged) (omega newer))
+
+pub shared-grown : (limit generation : ℕ) (slots : List mux-Slot) (free : List ℕ) (new : mux-Slot)
+    → Shared limit generation slots free → length slots < limit → new.live ≡ true
+    → new.generation ≡ generation + 1 → Shared limit (generation + 1) (slots ++ [ new ]) free
+shared-grown limit generation slots free new (few, all, sound, aged) room live newer =
+    (grind (lengths, room), grind (living-append slots new, live, lengths, all), free-grown slots new free sound,
+      aged-append (generation + 1) slots new (aged-more generation (generation + 1) slots omega aged) (omega newer))
+
+pub shared-removed : (limit generation : ℕ) (slots : List mux-Slot) (free : List ℕ) (at : ℕ) (old new : mux-Slot)
+    → Shared limit generation slots free → get_elem? slots at ≡ Some old → old.live ≡ true → new.live ≡ false
+    → new.generation ≡ old.generation → Shared limit generation (set slots at new) (free ++ [ at ])
+shared-removed limit generation slots free at old new (few, all, sound, aged) is live dead same =
+    let apart = free-not_live slots at old free is live sound in
+    (grind (lengths, few), grind (living-set slots at old new is, live, dead, lengths, all),
+      free-join (set slots at new) free at (free-set slots at new free apart sound)
+        (new, at_set_same slots at new (at_bound slots at is), dead) apart,
+      aged-set generation slots at new aged (grind (same, aged-at generation slots at old aged is)))
+
+pub shared-same : (limit generation : ℕ) (slots : List mux-Slot) (free : List ℕ) (at : ℕ) (old new : mux-Slot)
+    → Shared limit generation slots free → get_elem? slots at ≡ Some old → new.live ≡ old.live
+    → new.generation ≡ old.generation → Shared limit generation (set slots at new) free
+shared-same limit generation slots free at old new (few, all, sound, aged) is live same =
+    (grind (lengths, few), grind (living-set slots at old new is, live, lengths, all),
+      free-same slots at old new free is live sound,
+      aged-set generation slots at new aged (grind (same, aged-at generation slots at old aged is)))
+
+-- What the free list ends with is vacant.
+pub vacant-last : (limit generation : ℕ) (slots : List mux-Slot) (free : List ℕ) (at : ℕ) → Shared limit generation slots free
+    → get_elem? free (length free - 1) ≡ Some at → Vacant slots at
+vacant-last limit generation slots free at (few, all, sound, aged) last =
+    let whole = with_last free (length free - 1) (omega) last in
+    (free-split slots (take (length free - 1) free) at (grind (whole, sound))).1
+
+-- ---- Which sessions there are after each step
+
+pub held-now : (slots : List mux-Slot) (session : mux-IceSession) (new : mux-Slot) → session.slot < length slots
+    → new.live ≡ true → new.generation ≡ session.generation → Held (set slots session.slot new) session
+held-now slots session new inside live same = (new, at_set_same slots session.slot new inside, live, same)
+
+pub held-set : (slots : List mux-Slot) (at : ℕ) (new : mux-Slot) (session : mux-IceSession) → session.slot ≢ at
+    → Held slots session → Held (set slots at new) session
+held-set slots at new session apart (slot, is, live, same) =
+    (slot, grind (at_set_other slots at session.slot new apart, is), live, same)
+
+pub held-same : (slots : List mux-Slot) (at : ℕ) (old new : mux-Slot) (session : mux-IceSession) → get_elem? slots at ≡ Some old
+    → new.live ≡ old.live → new.generation ≡ old.generation → Held slots session → Held (set slots at new) session
+held-same slots at old new session there live same held = elim (same_or_not session.slot at) [
+    inl here ↦ (new, grind (here, at_set_same slots at new (at_bound slots at there)),
+        grind (here, there, held.1, held.2, live), grind (here, there, held.1, held.3, same))
+  | inr apart ↦ held-set slots at new session apart held ]
+
+pub held-grown : (slots : List mux-Slot) (new : mux-Slot) (session : mux-IceSession) → Held slots session
+    → Held (slots ++ [ new ]) session
+held-grown slots new session (slot, is, live, same) =
+    (slot, grind (at_front slots [ new ] session.slot (at_bound slots session.slot is), is), live, same)
+
+pub held-not_vacant : (slots : List mux-Slot) (at : ℕ) (session : mux-IceSession) → Vacant slots at → Held slots session
+    → session.slot ≢ at
+held-not_vacant slots at session (slot, is, dead) (other, there, live, _) here = grind (here, is, there, dead, live)
+
+pub not_held : (slots : List mux-Slot) (session : mux-IceSession) (new : mux-Slot) → session.slot < length slots
+    → new.live ≡ false → Held (set slots session.slot new) session → ⊥
+not_held slots session new inside dead (slot, is, live, _) = grind (at_set_same slots session.slot new inside, is, dead, live)

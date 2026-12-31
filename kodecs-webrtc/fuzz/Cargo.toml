@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-kodecs-webrtc = { path = ".." }
+kodecs-webrtc = { path = "..", features = ["session"] }
 
 [[bin]]
 name = "webrtc_rtp"
@@ -56,6 +56,27 @@ bench = false
 [[bin]]
 name = "webrtc_demux"
 path = "fuzz_targets/webrtc_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_ice"
+path = "fuzz_targets/webrtc_ice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_mux"
+path = "fuzz_targets/webrtc_mux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_session"
+path = "fuzz_targets/webrtc_session.rs"
 test = false
 doc = false
 bench = false

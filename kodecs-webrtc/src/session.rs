@@ -150,10 +150,51 @@ pub struct Session {
 	reply: Option<Transmit>,
 	reply_data: [u8; REPLY],
 	mtu: usize,
-	/// The caller's origin on the engine's clock, which only takes `Instant`s.
-	epoch: Instant,
-	start: Duration,
+	clock: Clock,
 	now: Duration,
+}
+
+/// The caller's time on the engine's clock, which only takes `Instant`s.
+struct Clock {
+	start: Duration,
+	epoch: Instant,
+	latest: Instant,
+}
+
+impl Clock {
+	fn new(start: Duration) -> Self {
+		let epoch = Instant::now();
+		Self {
+			start,
+			epoch,
+			latest: epoch,
+		}
+	}
+
+	/// Never earlier than the last answer. An `Instant` past the end of time stops there instead.
+	fn instant(&mut self, now: Duration) -> Instant {
+		let elapsed = now.saturating_sub(self.start);
+		let at = self.epoch.checked_add(elapsed).unwrap_or(self.latest);
+		self.latest = self.latest.max(at);
+		self.latest
+	}
+
+	fn since_origin(&self, at: Instant) -> Duration {
+		self.start.saturating_add(at.saturating_duration_since(self.epoch))
+	}
+}
+
+/// The largest peer certificate to take, far above any self-signed one.
+const CERTIFICATE: usize = 1 << 16;
+
+/// Room for a peer certificate that is larger than a datagram, unless it is too large.
+fn room(needed: usize) -> Option<Vec<u8>> {
+	let mut room = Vec::new();
+	if needed > CERTIFICATE || room.try_reserve_exact(needed).is_err() {
+		return None;
+	}
+	room.resize(needed, 0);
+	Some(room)
 }
 
 // Every operation on the core is proven not to panic, and nothing here is shared.
@@ -216,20 +257,20 @@ impl Session {
 			return Err(Error::Limit.into());
 		}
 		let ice = IceAgent::new(now, config.ice)?;
-		let epoch = Instant::now();
+		let clock = Clock::new(now);
 		let certificate = DtlsCertificate {
 			certificate: config.identity.certificate().to_vec(),
 			private_key: config.identity.private_key().to_vec(),
 		};
 		let dtls = dtls_config(config.mtu).map_err(|_| SessionError::Failed(SessionFailure::Dtls))?;
-		let mut dtls = Dtls::new_auto(Arc::new(dtls), certificate, epoch);
+		let mut dtls = Dtls::new_auto(Arc::new(dtls), certificate, clock.epoch);
 		dtls.set_active(active);
 		Ok(Self {
 			ice,
 			gate: Gate::new(),
 			dtls,
 			dirty: true,
-			dtls_deadline: Some(epoch),
+			dtls_deadline: Some(clock.epoch),
 			dtls_error: None,
 			closing: false,
 			remote_fingerprint: config.remote_fingerprint,
@@ -238,8 +279,7 @@ impl Session {
 			reply: None,
 			reply_data: [0; REPLY],
 			mtu: config.mtu,
-			epoch,
-			start: now,
+			clock,
 			now,
 		})
 	}
@@ -260,7 +300,8 @@ impl Session {
 		self.gate.state()
 	}
 
-	/// Why DTLS failed, for a log.
+	/// Why the DTLS engine failed, for a log. `None` if the session refused the peer's certificate
+	/// itself, such as for its size.
 	pub fn dtls_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		self.dtls_error.as_ref().map(|error| error as _)
 	}
@@ -277,12 +318,6 @@ impl Session {
 		self.now = self.now.max(now);
 		self.gate.ice(self.ice.state(self.now));
 		self.verdict()
-	}
-
-	fn instant(&self) -> Instant {
-		let elapsed = self.now.saturating_sub(self.start);
-		// A clock past the end of time stops there.
-		self.epoch.checked_add(elapsed).unwrap_or(self.epoch)
 	}
 
 	fn dtls_failed(&mut self, error: dimpl::Error) -> SessionError {
@@ -349,7 +384,7 @@ impl Session {
 		if self.dirty || self.ice.selected(self.now).is_none() {
 			return Ok(Received::Dropped(Error::NotReady));
 		}
-		let at = self.instant();
+		let at = self.clock.instant(self.now);
 		if let Err(error) = self.dtls.handle_timeout(at) {
 			return Err(self.dtls_failed(error));
 		}
@@ -383,7 +418,7 @@ impl Session {
 		let Some((local, remote)) = self.ice.selected(self.now) else {
 			return Ok(None);
 		};
-		let at = self.instant();
+		let at = self.clock.instant(self.now);
 		if self.dtls_deadline.is_some_and(|deadline| deadline <= at) {
 			if let Err(error) = self.dtls.handle_timeout(at) {
 				return Err(self.dtls_failed(error));
@@ -396,14 +431,18 @@ impl Session {
 
 	fn poll_dtls(&mut self, out: &mut [u8]) -> Result<Option<usize>, SessionError> {
 		while self.dirty {
-			let mut large = Vec::new();
+			let mut large;
 			let mut output = self.dtls.poll_output(out);
 			let mut oversized = false;
 			if let Output::BufferTooSmall { needed } = output {
 				// Only a certificate may be larger than a datagram, as the engine splits its own
 				// messages to fit the MTU.
 				oversized = true;
-				large.resize(needed, 0);
+				let Some(room) = room(needed) else {
+					self.gate.dtls(DtlsStep::Failed);
+					return self.verdict().map(|()| None);
+				};
+				large = room;
 				output = self.dtls.poll_output(&mut large);
 			}
 			match output {
@@ -448,7 +487,7 @@ impl Session {
 		let dtls = self
 			.dtls_deadline
 			.filter(|_| selected)
-			.map(|at| self.start.saturating_add(at.saturating_duration_since(self.epoch)));
+			.map(|at| self.clock.since_origin(at));
 		self.ice.deadline().into_iter().chain(dtls).min()
 	}
 

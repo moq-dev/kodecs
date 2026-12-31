@@ -1,1 +1,86 @@
+-- What the contracts of the WebRTC core say.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Option, Some, [], cond, eqb, false, length, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌||◌, ◌⊎◌
+from Rattle.kodecs_webrtc.types use address-Address, address-Path, ice-Pair, mux-IceSession, mux-Mux, mux-Slot, srtp-Window
+from native.Bits use test_bit
+from native.List use get_elem?, get_or
 pub mod Allows
+
+-- ---- The SRTP replay window
+
+-- An index that must be refused: below the highest, and either too old to tell or marked.
+abbrev pub Replayed : srtp-Window → ℕ → Type 0
+Replayed it index = (index < it.next)
+    × ((index / 64 + 16 ≤ (it.next - 1) / 64) ⊎ (test_bit (get_or it.seen (index / 64 % 16) 0) (index % 64) ≡ true))
+
+-- ---- The sessions that share a port
+
+abbrev pub living : List mux-Slot → ℕ
+living [] = 0
+living (slot ∷ rest) = cond slot.live 1 0 + living rest
+
+abbrev pub named : ℕ → List ℕ → Bool
+named _ [] = false
+named slot (first ∷ rest) = eqb first slot || named slot rest
+
+-- The slot is there, and no session has it.
+abbrev pub Vacant : List mux-Slot → ℕ → Type 0
+Vacant slots at = (slot : mux-Slot) × (get_elem? slots at ≡ Some slot) × (slot.live ≡ false)
+
+-- No slot is free twice, and none that a session has.
+abbrev pub Free : List mux-Slot → List ℕ → Type 0
+Free _ [] = ⊤
+Free slots (first ∷ rest) = Vacant slots first × (named first rest ≡ false) × Free slots rest
+
+-- No slot is newer than the counter, so the next generation is new.
+abbrev pub Aged : ℕ → List mux-Slot → Type 0
+Aged _ [] = ⊤
+Aged generation (slot ∷ rest) = (slot.generation ≤ generation) × Aged generation rest
+
+-- Every slot is a session's or free, so none is lost.
+abbrev pub Shared : (limit generation : ℕ) → List mux-Slot → List ℕ → Type 0
+Shared limit generation slots free =
+    (length slots ≤ limit) × (living slots + length free ≡ length slots) × Free slots free × Aged generation slots
+
+abbrev pub Held : List mux-Slot → mux-IceSession → Type 0
+Held slots session = (slot : mux-Slot) × (get_elem? slots session.slot ≡ Some slot) × (slot.live ≡ true)
+    × (slot.generation ≡ session.generation)
+
+-- The session has not ended.
+abbrev pub Holds : mux-Mux → mux-IceSession → Type 0
+Holds it session = Held it.slots session
+
+-- ---- The pairs an agent checks
+
+-- All of a pair that decides how much may be sent to it unproven.
+abbrev pub credits : List ice-Pair → List (address-Path × ℕ)
+credits [] = []
+credits (pair ∷ rest) = (pair.path, pair.credit) ∷ credits rest
+
+abbrev pub spend : List (address-Path × ℕ) → (at credit : ℕ) → List (address-Path × ℕ)
+spend [] _ _ = []
+spend (first ∷ rest) zero credit = (first.0, credit) ∷ rest
+spend (first ∷ rest) (suc at) credit = first ∷ spend rest at credit
+
+abbrev pub Missing : address-Path → List (address-Path × ℕ) → Type 0
+Missing _ [] = ⊤
+Missing path (first ∷ rest) = (first.0 ≢ path) × Missing path rest
+
+-- No pair has the path.
+abbrev pub Absent : address-Path → List ice-Pair → Type 0
+Absent path pairs = Missing path (credits pairs)
+
+abbrev pub Distinct : List (address-Path × ℕ) → Type 0
+Distinct [] = ⊤
+Distinct (first ∷ rest) = Missing first.0 rest × Distinct rest
+
+-- RFC 8445 section 6.1.2.5. With one pair for each path, a path has one budget.
+abbrev pub Bounded : List address-Address → List ice-Pair → Type 0
+Bounded locals pairs = (length locals ≤ 100) × (length pairs ≤ 100) × Distinct (credits pairs)
+
+-- How many more checks a lite agent may send to a path.
+abbrev pub Budget : List ice-Pair → address-Path → ℕ → Type 0
+Budget pairs path credit = (at : ℕ) × (get_elem? (credits pairs) at ≡ Some (path, credit))
+
+abbrev pub Earned : List ice-Pair → address-Path → Type 0
+Earned pairs path = (credit : ℕ) × (0 < credit) × Budget pairs path credit

@@ -178,26 +178,31 @@ impl Window {
     }
 
     /// Refuse an index that arrived before, or is too old to tell.
-    pub fn check(&self, index: u64) -> Result<(), Error> {
+    pub fn check(&self, index: u64) -> Result<(), Error>
+        ensures { result ≡ Ok tt → specs.Replayed self.now index → ⊥ }
+    {
         if index >= self.next { return Ok(()); }
         if (self.next - 1) / 64 - index / 64 >= 16 { return Err(Error::Replay); }
-        let &word = self.seen.get((index / 64 % 16) as usize).ok_or(Error::Replay)?;
+        let word = self.seen[(index / 64 % 16) as usize];
         if (word >> (index % 64)) & 1 != 0 { return Err(Error::Replay); }
         Ok(())
     }
 
     /// Record an index whose packet passed authentication. Anything else would let a stranger
     /// move the window past the real packets.
-    pub fn accept(&mut self, index: u64) {
+    pub fn accept(&mut self, index: u64)
+        ensures taken { index < 2 ^ 64 - 1 → specs.Replayed self.new index }
+        ensures kept { (other : ℕ) → specs.Replayed self.old other → specs.Replayed self.new other }
+    {
         let word = index / 64;
         if index >= self.next {
             // Words that the window moves onto still hold bits from 1024 indices ago.
             let last = self.next.saturating_sub(1) / 64;
-            for step in 1..=(word.saturating_sub(last)).min(16) {
-                if let Some(slot) = self.seen.get_mut((last.saturating_add(step) % 16) as usize) { *slot = 0; }
+            'clear: for step in 0..word.saturating_sub(last).min(16) {
+                self.seen[((last + 1 + step) % 16) as usize] = 0;
             }
             self.next = index.saturating_add(1);
         }
-        if let Some(slot) = self.seen.get_mut((word % 16) as usize) { *slot |= 1 << (index % 64); }
+        self.seen[(word % 16) as usize] |= 1 << (index % 64);
     }
 }

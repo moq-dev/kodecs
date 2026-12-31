@@ -1,0 +1,41 @@
+-- What a write to the SRTP replay window does to the marks in it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], bit_and, bit_or, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, inl, inr
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from native.Bits use bit_and-one, digit_laws, test_bit, test_bit-bit_or, test_bit-div-two-pow
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, set
+
+pub word_at : (xs : List ℕ) (at x : ℕ) → get_elem? xs at ≡ Some x → get_or xs at 0 ≡ x
+word_at [] at x is = grind
+word_at (y ∷ xs) zero x is = grind
+word_at (y ∷ xs) (suc at) x is = grind (word_at xs at x is)
+
+-- What `check` reads as zero is not marked.
+pub unmarked : (word bit : ℕ) → bit_and (word / 2 ^ bit) 1 ≡ 0 → test_bit word bit ≡ true → ⊥
+unmarked word bit none is =
+    grind (bit_and-one (word / 2 ^ bit), test_bit-div-two-pow bit word 0, none, is)
+
+pub marks : (word bit : ℕ) → bit < 64 → test_bit (bit_or word (1 * 2 ^ bit % 2 ^ 64)) bit ≡ true
+marks word bit small = simp digit_laws grind_qf
+
+pub keeps_marks : (word more bit : ℕ) → test_bit word bit ≡ true → test_bit (bit_or word more) bit ≡ true
+keeps_marks word more bit is = grind (test_bit-bit_or word more bit, is)
+
+-- The words cleared on the way to `word` are none of the 16 up to it that `last` already reached.
+pub not_cleared : (last word at : ℕ) → at ≤ last → word < at + 16
+    → (step : ℕ) → step < min (word - last) 16 → (last + 1 + step) % 16 ≢ at % 16
+not_cleared last word at old near step below = omega
+
+-- Setting bits of one word loses no mark in any.
+pub still_marked : (seen : List ℕ) (slot at value more bit : ℕ) → slot < length seen → get_elem? seen slot ≡ Some value
+    → test_bit (get_or seen at 0) bit ≡ true → test_bit (get_or (set seen slot (bit_or value more)) at 0) bit ≡ true
+still_marked seen slot at value more bit inside is marked = elim (same_or_not at slot) [
+    inl same ↦ grind (same, word_at seen slot value is, get_or-set_same seen slot (bit_or value more) 0 inside,
+        keeps_marks value more bit (grind (same, word_at seen slot value is, marked)))
+  | inr apart ↦ grind (get_or-set-ne seen slot at (bit_or value more) 0 (λ same. apart (grind same)), marked) ]
+
+pub now_marked : (seen : List ℕ) (slot value bit : ℕ) → slot < length seen → bit < 64
+    → test_bit (get_or (set seen slot (bit_or value (1 * 2 ^ bit % 2 ^ 64))) slot 0) bit ≡ true
+now_marked seen slot value bit inside small =
+    grind (get_or-set_same seen slot (bit_or value (1 * 2 ^ bit % 2 ^ 64)) 0 inside, marks value bit small)

@@ -1,8 +1,14 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "session")]
+#[path = "support/session.rs"]
+mod session;
 mod support;
 use std::path::Path;
-use support::{webrtc_codec, webrtc_demux, webrtc_rtcp, webrtc_rtp, webrtc_sdp, webrtc_srtp, webrtc_stun};
+use support::{
+	agent::{webrtc_ice, webrtc_mux},
+	webrtc_codec, webrtc_demux, webrtc_rtcp, webrtc_rtp, webrtc_sdp, webrtc_srtp, webrtc_stun,
+};
 
 #[test]
 fn seeds() {
@@ -29,8 +35,33 @@ fn seeds() {
 		assert!(webrtc_srtp(&[config, 128, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xf8]));
 		assert!(!webrtc_srtp(&[config, 128, 96]));
 	}
+	// A request that nominates, its check, the answer to that, and what a stranger sends.
+	assert!(webrtc_ice(&[0, 2, 5, 5, 6, 0, 3, 5, 0, 5, 5, 2, 0, 1, 0, 200, 9, 6, 0]));
+	// More checks than one request pays for are never sent.
+	assert!(!webrtc_ice(&[0, 2, 5, 5, 6, 0, 0, 0, 255, 6, 0, 0, 0, 255, 6, 0]));
+	assert!(!webrtc_ice(&[1, 1, 5, 6, 0]));
+	// Two sessions hear from one address, and then the second one proves its peer is there.
+	assert!(webrtc_mux(&[0, 0, 0, 0, 2, 3, 8, 3, 9, 3, 8, 3, 1, 0, 5, 3]));
+	assert!(!webrtc_mux(&[0, 0, 0, 0, 2, 3, 8, 3]));
+	// Past 16 addresses, the oldest that proved nothing makes room.
+	let mut full = vec![0, 0, 3, 0, 2, 0];
+	full.extend((1..24).flat_map(|address| [2, address]));
+	assert!(!webrtc_mux(&full));
 	// A start without its end.
 	assert!(!webrtc_codec(&[0, 3, 124, 133, 129]));
+}
+
+/// A forged fatal alert in the plaintext format, before and after the handshake.
+#[cfg(feature = "session")]
+#[test]
+fn session_seeds() {
+	let alert = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 40];
+	for config in 0..4 {
+		for side in [0, 0x80] {
+			let input = [&[config, side, 30], &alert[..], &[side | 7, 20, side | 2, 0]].concat();
+			assert_eq!(session::webrtc_session(&input), config & 1 == 1);
+		}
+	}
 }
 
 #[test]
@@ -49,6 +80,12 @@ fn regressions() {
 			"webrtc_codec" => webrtc_codec,
 			"webrtc_stun" => webrtc_stun,
 			"webrtc_sdp" => webrtc_sdp,
+			"webrtc_ice" => webrtc_ice,
+			"webrtc_mux" => webrtc_mux,
+			#[cfg(feature = "session")]
+			"webrtc_session" => session::webrtc_session,
+			#[cfg(not(feature = "session"))]
+			"webrtc_session" => continue,
 			name => panic!("unknown target {name}"),
 		};
 		for file in dir.path().read_dir().unwrap() {

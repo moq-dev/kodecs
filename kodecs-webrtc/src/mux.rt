@@ -10,6 +10,8 @@
 use crate::address::Address;
 use crate::wire::Error;
 
+ghost { from native.List use get_elem? };
+
 /// Addresses held for each session. A peer checks from a handful, and the one in use is the latest.
 const HELD: usize = 16;
 
@@ -38,7 +40,9 @@ pub struct Mux {
     limit: u32,
     generation: u64,
     slots: Vec<Slot>,
+    /// The slots of ended sessions, each once.
     free: Vec<u32>,
+    ghost sound: { specs.Shared limit generation slots free },
 }
 
 const ALPHABET: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -80,44 +84,51 @@ impl Mux {
         Mux { limit, generation: 0, slots: Vec::new(), free: Vec::new() }
     }
 
-    pub fn len(&self) -> usize { self.slots.len().saturating_sub(self.free.len()) }
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.living self.now.slots }
+    { self.slots.len().saturating_sub(self.free.len()) }
 
-    pub fn insert(&mut self, tail: [u8; 5]) -> Result<IceSession, Error> {
-        let generation = self.generation.checked_add(1).ok_or(Error::Exhausted)?;
+    pub fn insert(&mut self, tail: [u8; 5]) -> Result<IceSession, Error>
+        ensures added { (session : _) → result ≡ Ok session → specs.Holds self.new session × (session.generation ≡ self.old.generation + 1) }
+        ensures others { (other : _) → specs.Holds self.old other → specs.Holds self.new other }
+        ensures refused { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        if self.generation == u64::MAX { return Err(Error::Exhausted); }
+        let generation = self.generation + 1;
         let fresh = Slot { generation, live: true, tail, held: [None; 16] };
-        let mut slot = 0;
-        if let Some(&reused) = self.free.last() {
-            slot = reused;
-            let place = self.slots.get_mut(slot as usize).ok_or(Error::Session)?;
-            *place = fresh;
-            self.free.pop();
-        } else {
-            if self.slots.len() >= self.limit as usize { return Err(Error::Limit); }
-            slot = self.slots.len() as u32;
-            // Reserve what removing this session needs, so that removal cannot fail.
-            self.free.try_reserve(self.slots.len().saturating_add(1)).map_err(|_| Error::Allocation)?;
-            self.slots.try_push(fresh).map_err(|_| Error::Allocation)?;
+        if let Some(slot) = self.free.pop() {
+            self.slots[slot as usize] = fresh;
+            self.generation = generation;
+            return Ok(IceSession { slot, generation });
         }
+        if self.slots.len() >= self.limit as usize { return Err(Error::Limit); }
+        let slot = self.slots.len() as u32;
+        // Reserve what removing this session needs, so that removal cannot fail.
+        if self.free.try_reserve(self.slots.len().saturating_add(1)).is_err() { return Err(Error::Allocation); }
+        if self.slots.try_push(fresh).is_err() { return Err(Error::Allocation); }
         self.generation = generation;
         Ok(IceSession { slot, generation })
     }
 
-    fn get(&self, session: IceSession) -> Option<Slot> {
+    fn get(&self, session: IceSession) -> Option<Slot>
+        ensures { (slot : _) → result ≡ Some slot → (get_elem? self.now.slots session.slot ≡ Some slot) × (slot.live ≡ true) × (slot.generation ≡ session.generation) }
+    {
         let &slot = self.slots.get(session.slot as usize)?;
         if slot.live && slot.generation == session.generation { Some(slot) } else { None }
     }
 
     /// End a session. Returns the addresses to forget, or None if it already ended.
-    pub fn remove(&mut self, session: IceSession) -> Option<[Option<Address>; 16]> {
+    pub fn remove(&mut self, session: IceSession) -> Option<[Option<Address>; 16]>
+        ensures gone { (freed : _) → result ≡ Some freed → specs.Holds self.new session → ⊥ }
+        ensures others { (other : _) → other.slot ≢ session.slot → specs.Holds self.old other → specs.Holds self.new other }
+    {
         let slot = self.get(session)?;
         let mut freed = [None; 16];
         for (place, hold) in freed.iter_mut().zip(slot.held) { *place = hold.map(|h| h.address); }
-        if let Some(place) = self.slots.get_mut(session.slot as usize) {
-            place.live = false;
-            place.held = [None; 16];
-        }
-        // `insert` reserved this place.
+        // `insert` reserved this place. Without one the session would have to stay, or its slot would
+        // be lost.
         if self.free.push_within_capacity(session.slot).is_err() { return None; }
+        self.slots[session.slot as usize] = Slot { live: false, held: [None; 16], ..slot };
         Some(freed)
     }
 
@@ -151,14 +162,25 @@ impl Mux {
         self.place(u32::from_be_bytes([a, b, c, d]))
     }
 
+    /// Replace the addresses of a slot, which ends no session.
+    fn hold(&mut self, at: u32, held: [Option<Hold>; 16])
+        ensures { (other : _) → specs.Holds self.old other → specs.Holds self.new other }
+    {
+        if at as usize >= self.slots.len() { return; }
+        let slot = self.slots[at as usize];
+        self.slots[at as usize] = Slot { held, ..slot };
+    }
+
     /// Record where a session's peer is heard from, given the slot that holds the address now.
-    pub fn learn(&mut self, session: IceSession, address: Address, proven: bool, owner: Option<u32>) -> Result<Learned, Error> {
+    pub fn learn(&mut self, session: IceSession, address: Address, proven: bool, owner: Option<u32>) -> Result<Learned, Error>
+        ensures { (other : _) → specs.Holds self.old other → specs.Holds self.new other }
+    {
         let slot = self.get(session).ok_or(Error::Session)?;
         let mut proven = proven;
         if let Some(other) = owner {
             if other != session.slot {
                 if !proven { return Ok(Learned { taken: false, evicted: None }); }
-                if let Some(place) = self.slots.get_mut(other as usize) { place.held = without(place.held, address); }
+                if let Some(&place) = self.slots.get(other as usize) { self.hold(other, without(place.held, address)); }
             }
         }
         for hold in slot.held {
@@ -186,7 +208,7 @@ impl Mux {
             if let Some(place) = next.get_mut(at) { *place = Some(hold); }
             at = at.saturating_add(1);
         }
-        if let Some(place) = self.slots.get_mut(session.slot as usize) { place.held = next; }
+        self.hold(session.slot, next);
         Ok(Learned { taken: true, evicted: drop.map(|h| h.address) })
     }
 }

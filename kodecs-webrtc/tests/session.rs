@@ -2,13 +2,14 @@
 //! input.
 #![forbid(unsafe_code)]
 use bytes::Bytes;
+use dimpl::{Dtls, DtlsCertificate, Output, ProtocolVersion};
 use kodecs_webrtc::*;
 use std::{
 	collections::BTreeMap,
 	net::SocketAddr,
 	num::{NonZeroU16, NonZeroUsize},
-	sync::LazyLock,
-	time::Duration,
+	sync::{Arc, LazyLock},
+	time::{Duration, Instant},
 };
 
 const fn ms(n: u64) -> Duration {
@@ -49,6 +50,7 @@ struct Net {
 	flight: BTreeMap<(Duration, u64), (usize, Vec<u8>)>,
 	count: u64,
 	delay: Delay,
+	mtu: usize,
 	/// Whatever each side received, as clear RTP.
 	media: [Vec<Vec<u8>>; 2],
 	feedback: [Vec<RtcpPacket>; 2],
@@ -69,6 +71,7 @@ impl Net {
 	fn with(configs: [SessionConfig; 2], delay: Delay) -> Self {
 		// The origin of time is the caller's.
 		let now = Duration::from_secs(1000);
+		let mtu = configs[0].mtu;
 		let mut sessions = configs.map(|config| Session::new(now, config).unwrap());
 		sessions[1].add_remote(address(0), 1).unwrap();
 		Self {
@@ -77,6 +80,7 @@ impl Net {
 			flight: BTreeMap::new(),
 			count: 0,
 			delay,
+			mtu,
 			media: [vec![], vec![]],
 			feedback: [vec![], vec![]],
 			ended: [None; 2],
@@ -93,7 +97,7 @@ impl Net {
 	}
 
 	fn poll(&mut self, side: usize) {
-		let mut out = [0; 1200];
+		let mut out = vec![0; self.mtu];
 		loop {
 			match self.sessions[side].poll_transmit(self.now, &mut out) {
 				Ok(None) => return,
@@ -326,8 +330,8 @@ fn survives_a_bad_network() {
 	}
 }
 
-/// The identity with a signature of 4000 bytes, which nobody checks.
-fn enlarge(identity: &DtlsIdentity) -> DtlsIdentity {
+/// The identity with a signature of this many bytes, which nobody checks.
+fn enlarge(identity: &DtlsIdentity, signature: usize) -> DtlsIdentity {
 	/// The header and contents lengths of the element that starts here.
 	fn lengths(der: &[u8]) -> (usize, usize) {
 		match der[1] {
@@ -342,11 +346,11 @@ fn enlarge(identity: &DtlsIdentity) -> DtlsIdentity {
 	};
 	let body = &identity.certificate()[lengths(identity.certificate()).0..];
 	// The signed part, the algorithm, and then the signature.
-	let signature = (0..2).fold(0, |at, _| {
+	let end = (0..2).fold(0, |at, _| {
 		let (header, contents) = lengths(&body[at..]);
 		at + header + contents
 	});
-	let body = [&body[..signature], &element(3, &[0; 4000])].concat();
+	let body = [&body[..end], &element(3, &vec![0; signature])].concat();
 	DtlsIdentity::from_der(&element(0x30, &body), identity.private_key()).unwrap()
 }
 
@@ -361,13 +365,33 @@ fn splits_a_large_certificate() {
 		};
 		let mut configs = [config(0, server), config(1, client)];
 		for side in 0..2 {
-			configs[side].identity = enlarge(&IDENTITIES[side]);
+			configs[side].identity = enlarge(&IDENTITIES[side], 4000);
 			configs[1 - side].remote_fingerprint = configs[side].identity.fingerprint();
 		}
 		// `poll` takes nothing longer than its buffer of one MTU.
 		let mut net = Net::with(configs, steady());
 		net.run(Duration::from_secs(2));
 		assert_eq!(net.states(), [SessionState::Connected; 2]);
+	}
+}
+
+/// The most that DER's two length bytes hold passes the limit, which ends the session.
+#[test]
+fn refuses_a_huge_certificate() {
+	let plain = enlarge(&IDENTITIES[1], 256).certificate().len() - 256;
+	for (size, state) in [
+		(1 << 16, SessionState::Connected),
+		((1 << 16) + 1, SessionState::Failed(SessionFailure::Dtls)),
+	] {
+		let mut configs = [config(0, Setup::Passive), config(1, Setup::Active)];
+		// The engine queues few datagrams, so these are large.
+		configs.iter_mut().for_each(|config| config.mtu = 12_000);
+		configs[1].identity = enlarge(&IDENTITIES[1], size - plain);
+		assert_eq!(configs[1].identity.certificate().len(), size);
+		configs[0].remote_fingerprint = configs[1].identity.fingerprint();
+		let mut net = Net::with(configs, steady());
+		net.run(Duration::from_secs(5));
+		assert_eq!(net.sessions[0].state(), state, "{size}");
 	}
 }
 
@@ -431,6 +455,202 @@ fn drops_garbage() {
 	}
 	net.run(Duration::from_secs(3));
 	assert_eq!(net.states(), [SessionState::Connected; 2]);
+}
+
+/// Every kind of DTLS record that a stranger who forges the peer's address can write without keys:
+/// each content type, version, epoch and sequence number that matters.
+fn forged_records() -> Vec<Vec<u8>> {
+	let handshake = |kind: u8, sequence: u8, body: &[u8]| {
+		let len = [0, 0, body.len() as u8];
+		[&[kind], &len[..], &[0, sequence, 0, 0, 0], &len, body].concat()
+	};
+	let mut bodies = vec![vec![], vec![0; 40]];
+	// Alerts at each level: close_notify, unexpected_message, handshake_failure and internal_error.
+	bodies.extend(
+		[1, 2]
+			.into_iter()
+			.flat_map(|level| [0, 10, 40, 80].map(|code| vec![level, code])),
+	);
+	// HelloRequest, ClientHello, ServerHello, HelloVerifyRequest, Certificate, Finished and KeyUpdate.
+	for kind in [0, 1, 2, 3, 11, 20, 24] {
+		for sequence in [0, 1, 7, 255] {
+			bodies.push(handshake(kind, sequence, &[]));
+			bodies.push(handshake(kind, sequence, &[1; 40]));
+		}
+	}
+	// A fragment that claims to be the end of a far larger message.
+	bodies.push([&[1, 0xff, 0xff, 0xff, 0, 0, 0xff, 0xff, 0xf0, 0, 0, 0xf][..], &[0; 15]].concat());
+	let mut records = vec![];
+	for body in &bodies {
+		// ChangeCipherSpec, Alert, Handshake, ApplicationData and ACK.
+		for content in [20, 21, 22, 23, 26] {
+			for version in [[0xfe, 0xfd], [0xfe, 0xff], [0xfe, 0xfc]] {
+				for epoch in [0u16, 1, 2, 3, 0xffff] {
+					for sequence in [0, 0xffff_ffff_ffffu64] {
+						let mut record = vec![content];
+						record.extend(version);
+						record.extend(epoch.to_be_bytes());
+						record.extend(&sequence.to_be_bytes()[2..]);
+						record.extend((body.len() as u16).to_be_bytes());
+						record.extend(body);
+						records.push(record);
+					}
+				}
+			}
+		}
+	}
+	// DTLS 1.3's unified header (RFC 9147 section 4), in each form, over what cannot decrypt.
+	records.extend((0x20..0x40).map(|first| [&[first][..], &[7; 60]].concat()));
+	records
+}
+
+/// Alerts and handshake messages without keys cannot end a connected session. RFC 6347 section
+/// 4.1.2.7 and RFC 9147 section 4.5.2 say to drop them, as anyone can forge the peer's address.
+#[test]
+fn survives_forged_records() {
+	for active in [true, false] {
+		let mut net = Net::new(active, steady());
+		net.run(ms(500));
+		assert_eq!(net.states(), [SessionState::Connected; 2]);
+		for side in 0..2 {
+			for record in forged_records() {
+				// From the very path that the peer proved.
+				net.deliver(side, record.clone());
+				assert_eq!(net.states(), [SessionState::Connected; 2], "{side}: {record:x?}");
+			}
+		}
+		// Keys, sequence numbers and the engine still work.
+		net.run(Duration::from_secs(60));
+		let mut out = [0; 1200];
+		let report = [RtcpPacket::Pli { sender: 1, media: 2 }];
+		for side in 0..2 {
+			let transmit = net.sessions[side].send_rtcp(net.now, &report, &mut out).unwrap();
+			net.send(side, transmit, &out);
+		}
+		net.run(ms(50));
+		assert_eq!(net.feedback, [report.to_vec(), report.to_vec()]);
+		net.sessions[1].close();
+		net.poll(1);
+		// Only DTLS 1.3 has records that start like this. The test below covers 1.2.
+		assert!(net.flight.values().any(|(_, data)| (0x20..0x40).contains(&data[0])));
+		net.run(ms(50));
+		assert_eq!(net.ended, [Some(SessionFailure::Closed); 2]);
+	}
+}
+
+/// A client that speaks no DTLS 1.3, over an agent of its own.
+struct Dtls12Client {
+	ice: IceAgent,
+	dtls: Dtls,
+	connected: bool,
+	epoch: Instant,
+}
+
+impl Dtls12Client {
+	fn new(now: Duration) -> Self {
+		let config = config(1, Setup::Active);
+		let mut ice = IceAgent::new(now, config.ice).unwrap();
+		ice.add_remote(address(0), 1).unwrap();
+		let certificate = DtlsCertificate {
+			certificate: config.identity.certificate().to_vec(),
+			private_key: config.identity.private_key().to_vec(),
+		};
+		let epoch = Instant::now();
+		let mut dtls = Dtls::new_12(Arc::new(dimpl::Config::default()), certificate, epoch);
+		dtls.set_active(true);
+		Self {
+			ice,
+			dtls,
+			connected: false,
+			epoch,
+		}
+	}
+
+	/// Everything it has to send at `now`, after the start at `ms(0)`.
+	fn poll(&mut self, now: Duration) -> Vec<Vec<u8>> {
+		let mut out = [0; 2048];
+		let mut sent = vec![];
+		while let Some(transmit) = self.ice.poll(now, &mut out).unwrap() {
+			sent.push(out[..transmit.len].to_vec());
+		}
+		if self.ice.selected(now).is_some() {
+			self.dtls.handle_timeout(self.epoch + now).unwrap();
+			loop {
+				match self.dtls.poll_output(&mut out) {
+					Output::Packet(packet) => sent.push(packet.to_vec()),
+					Output::Timeout(_) => break,
+					Output::Connected => self.connected = true,
+					Output::BufferTooSmall { needed } => panic!("{needed}"),
+					_ => {}
+				}
+			}
+		}
+		sent
+	}
+
+	fn handle(&mut self, now: Duration, data: &[u8]) -> Option<Vec<u8>> {
+		if demux(data) == Some(Protocol::Stun) {
+			let mut out = [0; 76];
+			let reply = self.ice.handle(now, address(1), address(0), data, &mut out).unwrap();
+			return reply.map(|len| out[..len].to_vec());
+		}
+		self.dtls.handle_packet(data).unwrap();
+		None
+	}
+}
+
+/// Run a session and a DTLS 1.2 client over a network without delay.
+fn run_dtls12(now: &mut Duration, session: &mut Session, client: &mut Dtls12Client, time: Duration) {
+	let end = *now + time;
+	while *now < end {
+		*now += ms(10);
+		let mut arrived = client.poll(*now);
+		while !arrived.is_empty() {
+			let mut replies = vec![];
+			for mut data in arrived {
+				let received = session.handle_input(*now, address(0), address(1), &mut data);
+				if !matches!(received, Ok(Received::Handled | Received::Dropped(_))) {
+					return;
+				}
+				let mut out = [0; 1200];
+				while let Ok(Some(transmit)) = session.poll_transmit(*now, &mut out) {
+					replies.extend(client.handle(*now, &out[..transmit.len]));
+				}
+			}
+			replies.extend(client.poll(*now));
+			arrived = replies;
+		}
+	}
+}
+
+/// As above for DTLS 1.2, whose records are all in the plaintext format.
+#[test]
+fn survives_forged_dtls12_records() {
+	let mut now = ms(0);
+	let mut session = Session::new(now, config(0, Setup::Passive)).unwrap();
+	let mut client = Dtls12Client::new(now);
+	run_dtls12(&mut now, &mut session, &mut client, Duration::from_secs(1));
+	assert!(client.connected);
+	assert_eq!(client.dtls.protocol_version(), Some(ProtocolVersion::DTLS1_2));
+	assert_eq!(session.state(), SessionState::Connected);
+	let mut out = [0; 1200];
+	for record in forged_records() {
+		let mut data = record.clone();
+		let received = session.handle_input(now, address(0), address(1), &mut data);
+		assert!(
+			matches!(received, Ok(Received::Handled | Received::Dropped(_))),
+			"{record:x?}: {received:?}"
+		);
+		while session.poll_transmit(now, &mut out).unwrap().is_some() {}
+		assert_eq!(session.state(), SessionState::Connected, "{record:x?}");
+	}
+	run_dtls12(&mut now, &mut session, &mut client, Duration::from_secs(60));
+	let report = [RtcpPacket::Pli { sender: 1, media: 2 }];
+	session.send_rtcp(now, &report, &mut out).unwrap();
+	// The engine still takes what is authentic.
+	client.dtls.close().unwrap();
+	run_dtls12(&mut now, &mut session, &mut client, ms(50));
+	assert_eq!(session.state(), SessionState::Failed(SessionFailure::Closed));
 }
 
 #[test]

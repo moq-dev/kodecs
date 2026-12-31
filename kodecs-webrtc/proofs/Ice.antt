@@ -1,0 +1,144 @@
+-- What a change of the pairs does to their paths and to what each may still be sent.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], drop, length, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌%◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, refl
+from Rattle.kodecs_webrtc.specs use Absent, Bounded, Budget, Distinct, Missing, credits, spend
+from Rattle.kodecs_webrtc.types use address-Address, address-Path, ice-Pair
+from native.List use get_elem?, lengths, set
+from std.Path use ap
+
+pub length-credits : (xs : List ice-Pair) → length (credits xs) ≡ length xs
+length-credits [] = grind
+length-credits (x ∷ xs) = grind (length-credits xs)
+
+pub credits-append : (xs : List ice-Pair) (x : ice-Pair) → credits (xs ++ [ x ]) ≡ credits xs ++ [ (x.path, x.credit) ]
+credits-append [] x = refl
+credits-append (y ∷ xs) x = grind (credits-append xs x)
+
+pub credits-at : (xs : List ice-Pair) (at : ℕ) (x : ice-Pair) → get_elem? xs at ≡ Some x
+    → get_elem? (credits xs) at ≡ Some (x.path, x.credit)
+credits-at [] at x is = grind
+credits-at (y ∷ xs) zero x is = grind
+credits-at (y ∷ xs) (suc at) x is = grind (credits-at xs at x is)
+
+pub credits-set : (xs : List ice-Pair) (at : ℕ) (old new : ice-Pair) → get_elem? xs at ≡ Some old → old.path ≡ new.path
+    → credits (set xs at new) ≡ spend (credits xs) at new.credit
+credits-set [] at old new is same = grind
+credits-set (y ∷ xs) zero old new is same = grind
+credits-set (y ∷ xs) (suc at) old new is same = grind (credits-set xs at old new is same)
+
+pub spend-same : (xs : List ice-Pair) (at : ℕ) (x : ice-Pair) (credit : ℕ) → get_elem? xs at ≡ Some x → credit ≡ x.credit
+    → spend (credits xs) at credit ≡ credits xs
+spend-same [] at x credit is same = grind
+spend-same (y ∷ xs) zero x credit is same = grind
+spend-same (y ∷ xs) (suc at) x credit is same = grind (spend-same xs at x credit is same)
+
+pub length-spend : (cs : List (address-Path × ℕ)) (at credit : ℕ) → length (spend cs at credit) ≡ length cs
+length-spend [] at credit = grind
+length-spend (c ∷ cs) zero credit = grind
+length-spend (c ∷ cs) (suc at) credit = grind (length-spend cs at credit)
+
+pub remainder_below : (n size : ℕ) → n < size → n % size ≡ n
+remainder_below n size below = first_of (omega, grind_qf, grind)
+
+pub take_all : (cs : List (address-Path × ℕ)) (n : ℕ) → length cs ≤ n → take n cs ≡ cs
+take_all [] n _ = grind
+take_all (c ∷ cs) zero every = absurd (grind (every))
+take_all (c ∷ cs) (suc n) every = grind (take_all cs n (omega (every)))
+
+-- ---- One pair for each path
+
+pub missing-spend : (path : address-Path) (cs : List (address-Path × ℕ)) (at credit : ℕ) → Missing path cs
+    → Missing path (spend cs at credit)
+missing-spend path [] at credit _ = tt
+missing-spend path (c ∷ cs) zero credit known = known
+missing-spend path (c ∷ cs) (suc at) credit (first, rest) = (first, missing-spend path cs at credit rest)
+
+pub distinct-spend : (cs : List (address-Path × ℕ)) (at credit : ℕ) → Distinct cs → Distinct (spend cs at credit)
+distinct-spend [] at credit _ = tt
+distinct-spend (c ∷ cs) zero credit known = known
+distinct-spend (c ∷ cs) (suc at) credit (first, rest) = (missing-spend c.0 cs at credit first, distinct-spend cs at credit rest)
+
+pub missing-append : (path : address-Path) (cs : List (address-Path × ℕ)) (c : address-Path × ℕ) → Missing path cs → c.0 ≢ path
+    → Missing path (cs ++ [ c ])
+missing-append path [] c _ apart = (apart, tt)
+missing-append path (d ∷ cs) c (first, rest) apart = (first, missing-append path cs c rest apart)
+
+pub distinct-append : (cs : List (address-Path × ℕ)) (c : address-Path × ℕ) → Distinct cs → Missing c.0 cs → Distinct (cs ++ [ c ])
+distinct-append [] c _ _ = (tt, tt)
+distinct-append (d ∷ cs) c (first, rest) (apart, missing) =
+    (missing-append d.0 cs c first (λ same. apart (grind (same))), distinct-append cs c rest missing)
+
+pub missing-removed : (path : address-Path) (xs : List ice-Pair) (at : ℕ) → Missing path (credits xs)
+    → Missing path (credits (take at xs ++ drop (at + 1) xs))
+missing-removed path [] at _ = grind
+missing-removed path (x ∷ xs) zero (_, rest) = grind (rest)
+missing-removed path (x ∷ xs) (suc at) (first, rest) = grind (first, missing-removed path xs at rest)
+
+pub distinct-removed : (xs : List ice-Pair) (at : ℕ) → Distinct (credits xs)
+    → Distinct (credits (take at xs ++ drop (at + 1) xs))
+distinct-removed [] at _ = grind
+distinct-removed (x ∷ xs) zero (_, rest) = grind (rest)
+distinct-removed (x ∷ xs) (suc at) (first, rest) = grind (missing-removed x.path xs at first, distinct-removed xs at rest)
+
+pub missing-at : (path : address-Path) (cs : List (address-Path × ℕ)) (at credit : ℕ) → Missing path cs
+    → get_elem? cs at ≡ Some (path, credit) → ⊥
+missing-at path [] at credit _ is = grind
+missing-at path (c ∷ cs) zero credit (first, _) is = first (grind (is))
+missing-at path (c ∷ cs) (suc at) credit (_, rest) is = missing-at path cs at credit rest is
+
+-- A path has one place, so one budget.
+pub one-place : (cs : List (address-Path × ℕ)) (path : address-Path) (one two a b : ℕ) → Distinct cs
+    → get_elem? cs one ≡ Some (path, a) → get_elem? cs two ≡ Some (path, b) → one ≡ two
+one-place [] path one two a b _ is _ = grind
+one-place (c ∷ cs) path zero zero a b _ _ _ = refl
+one-place (c ∷ cs) path zero (suc two) a b (first, _) is there = absurd (missing-at c.0 cs two b first (grind (is, there)))
+one-place (c ∷ cs) path (suc one) zero a b (first, _) is there = absurd (missing-at c.0 cs one a first (grind (is, there)))
+one-place (c ∷ cs) path (suc one) (suc two) a b (_, rest) is there = ap suc (one-place cs path one two a b rest is there)
+
+pub spent-at : (cs : List (address-Path × ℕ)) (path : address-Path) (at old credit : ℕ) → get_elem? cs at ≡ Some (path, old)
+    → get_elem? (spend cs at credit) at ≡ Some (path, credit)
+spent-at [] path at old credit is = grind
+spent-at (c ∷ cs) path zero old credit is = grind
+spent-at (c ∷ cs) path (suc at) old credit is = grind (spent-at cs path at old credit is)
+
+pub bounded-spend : (locals : List address-Address) (pairs new : List ice-Pair) (at credit : ℕ) → Bounded locals pairs
+    → credits new ≡ spend (credits pairs) at credit → Bounded locals new
+bounded-spend locals pairs new at credit (few, most, once) is =
+    (few, omega (length-credits new, length-credits pairs, length-spend (credits pairs) at credit, ap length is, most),
+      grind (distinct-spend (credits pairs) at credit once, is))
+
+pub bounded-same : (locals : List address-Address) (pairs new : List ice-Pair) → Bounded locals pairs
+    → credits new ≡ credits pairs → Bounded locals new
+bounded-same locals pairs new (few, most, once) is =
+    (few, omega (length-credits new, length-credits pairs, ap length is, most), grind (once, is))
+
+pub same-count : (xs ys : List ice-Pair) → credits xs ≡ credits ys → length xs ≡ length ys
+same-count xs ys is = omega (length-credits xs, length-credits ys, ap length is)
+
+-- Changing a pair without its credit keeps every credit.
+pub stored : (pairs new : List ice-Pair) (at : ℕ) (x : ice-Pair) (credit : ℕ) → get_elem? pairs at ≡ Some x → credit ≡ x.credit
+    → credits new ≡ spend (credits pairs) at credit → credits new ≡ credits pairs
+stored pairs new at x credit is same change = grind only (spend-same pairs at x credit is same, change)
+
+pub bounded-removed : (locals : List address-Address) (pairs : List ice-Pair) (at : ℕ) → Bounded locals pairs
+    → length pairs ≡ length (take at pairs ++ drop (at + 1) pairs) + 1 → Bounded locals (take at pairs ++ drop (at + 1) pairs)
+bounded-removed locals pairs at (few, most, once) shorter = (few, omega (most, shorter), distinct-removed pairs at once)
+
+pub bounded-grown : (locals : List address-Address) (pairs : List ice-Pair) (x : ice-Pair) → Bounded locals pairs
+    → length pairs < 100 → Absent x.path pairs → Bounded locals (pairs ++ [ x ])
+bounded-grown locals pairs x (few, most, once) room absent =
+    (few, grind (lengths, room), grind (credits-append pairs x, distinct-append (credits pairs) (x.path, x.credit) once absent))
+
+pub missing-next : (path : address-Path) (xs : List ice-Pair) (at : ℕ) (x : ice-Pair) → Missing path (take at (credits xs))
+    → get_elem? xs at ≡ Some x → x.path ≢ path → Missing path (take (at + 1) (credits xs))
+missing-next path [] at x _ is _ = grind
+missing-next path (y ∷ xs) zero x _ is apart = grind (is, apart)
+missing-next path (y ∷ xs) (suc at) x (first, rest) is apart = grind (first, missing-next path xs at x rest is apart)
+
+pub budget-spent : (pairs new : List ice-Pair) (path : address-Path) (at : ℕ) (x : ice-Pair) (credit left : ℕ)
+    → Distinct (credits pairs) → get_elem? pairs at ≡ Some x → x.path ≡ path → left ≡ x.credit - 1
+    → credits new ≡ spend (credits pairs) at left → Budget pairs path credit → Budget new path (credit - 1)
+budget-spent pairs new path at x credit left once is same paid change (there, held) =
+    let here : get_elem? (credits pairs) at ≡ Some (path, x.credit) = grind (credits-at pairs at x is, same) in
+    let one = one-place (credits pairs) path at there x.credit credit once here held in
+    (at, grind (spent-at (credits pairs) path at x.credit left here, change, paid, one, here, held))

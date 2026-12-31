@@ -56,4 +56,3 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 ## Related
 
 - [aec-nan-recovery-and-fuzz-coverage](/quest/m1/aec-nan-recovery-and-fuzz-coverage.md) - `m1` NaN recovery bug and fuzz coverage
-- [webrtc-dtls-alloc-bounds-and-session-fuzzing](/quest/m1/webrtc-dtls-alloc-bounds-and-session-fuzzing.md) - `m1` `kodecs-webrtc` DTLS bounds and fuzzing

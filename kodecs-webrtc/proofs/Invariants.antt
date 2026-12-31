@@ -1,0 +1,50 @@
+-- What each loop keeps true.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_webrtc.crate.given use
+    ice-impl-Agent-add_remote-given, ice-impl-Agent-find-given, ice-impl-Agent-next-given, ice-impl-Agent-select-given,
+    ice-impl-Agent-tick-given, srtp-impl-Window-accept-given
+from Rattle.kodecs_webrtc.specs use Bounded, Missing, credits
+from Rattle.kodecs_webrtc.types use ice-IceMode, ice-Pair
+from native.List use get_elem?, get_or
+from RattleGenerated.Prelude use Some, length, take, ℕ, ⊤, ◌%◌, ◌+◌, ◌≡◌, ◌≢◌, ◌<◌
+
+abbrev pub srtp-impl-Window-accept {𝓁} : srtp-impl-Window-accept-given {𝓁, _}
+srtp-impl-Window-accept = record {
+  -- Only the words that the window moves onto were cleared.
+  clear = λ now. (now.self.old.next ≡ now.args.self.old.next) × (length now.self.old.seen ≡ 16)
+    × ((word : ℕ) → ((step : ℕ) → step < now.step → (now.last + 1 + step) % 16 ≢ word)
+        → get_or now.self.old.seen word 0 ≡ get_or now.args.self.old.seen word 0);
+}
+
+abbrev pub ice-impl-Agent-add_remote {𝓁} : ice-impl-Agent-add_remote-given {𝓁, _}
+ice-impl-Agent-add_remote = record {
+  loop-local = λ _. ⊤;
+  loop-index = λ now. Bounded now.self.old.locals now.self.old.pairs;
+}
+
+abbrev pub ice-impl-Agent-find {𝓁} : ice-impl-Agent-find-given {𝓁, _}
+ice-impl-Agent-find = record {
+  pairs = λ now. Missing now.path (take now.i (credits now.args.self.now.pairs));
+}
+
+abbrev pub ice-impl-Agent-tick {𝓁} : ice-impl-Agent-tick-given {𝓁, _}
+ice-impl-Agent-tick = record {
+  pairs = λ now. (now.self.old.mode ≡ now.args.self.old.mode) × (now.self.old.selected ≡ now.args.self.old.selected)
+    × (now.self.old.locals ≡ now.args.self.old.locals)
+    × (credits now.self.old.pairs ≡ credits now.args.self.old.pairs);
+}
+
+abbrev pub ice-impl-Agent-select {𝓁} : ice-impl-Agent-select-given {𝓁, _}
+ice-impl-Agent-select = record {
+  pairs = λ now. (now.self.old.mode ≡ now.args.self.old.mode) × (now.self.old.locals ≡ now.args.self.old.locals)
+    × (credits now.self.old.pairs ≡ credits now.args.self.old.pairs);
+}
+
+abbrev pub ice-impl-Agent-next {𝓁} : ice-impl-Agent-next-given {𝓁, _}
+ice-impl-Agent-next = record {
+  -- What was picked is there, and paid for if this agent is a lite one.
+  pairs = λ now. (best : _) → now.best ≡ Some best → (pair : ice-Pair) × (get_elem? now.self.old.pairs best.2 ≡ Some pair)
+    × (now.self.old.mode ≡ ice-IceMode.Lite → 0 < pair.credit);
+}

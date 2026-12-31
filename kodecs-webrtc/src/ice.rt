@@ -12,6 +12,8 @@ use crate::address::{Address, Path, routable, usable};
 use crate::stun::Role;
 use crate::wire::Error;
 
+ghost { from native.List use get_elem? };
+
 /// RFC 7675 section 5.1. Also how long a session may take to connect.
 const CONSENT: u64 = 30_000;
 /// RFC 8445 section 14.2, between checks.
@@ -73,6 +75,7 @@ struct Pair {
     /// outlasts a round trip of 16.
     checks: [Option<Check>; 4],
     active: u64,
+    ghost credited: { credit ≤ types.ice-CREDIT },
 }
 
 fn live(proven: Option<u64>, now: u64) -> bool {
@@ -87,16 +90,20 @@ impl Pair {
         ((g.min(d) as u64) << 32) | ((g.max(d) as u64).saturating_mul(2).saturating_add(if g > d { 1 } else { 0 }) & 0xffff_ffff)
     }
 
-    fn record(&mut self, check: Check) {
+    fn record(&mut self, check: Check)
+        ensures { (self.new.path ≡ self.old.path) × (self.new.credit ≡ self.old.credit) }
+    {
         let [a, b, c, _] = self.checks;
         self.checks = [Some(check), a, b, c];
     }
 
-    fn take(&mut self, id: [u8; 12]) -> Option<Check> {
-        for slot in self.checks.iter_mut() {
-            if let Some(check) = *slot {
+    fn take(&mut self, id: [u8; 12]) -> Option<Check>
+        ensures { (self.new.path ≡ self.old.path) × (self.new.credit ≡ self.old.credit) }
+    {
+        for i in 0..4 {
+            if let Some(check) = self.checks[i] {
                 if check.id == id {
-                    *slot = None;
+                    self.checks[i] = None;
                     return Some(check);
                 }
             }
@@ -108,7 +115,9 @@ impl Pair {
         match self.checks[0] { Some(check) => self.phase == Phase::Checking && check.nominate, None => false }
     }
 
-    fn restart(&mut self) {
+    fn restart(&mut self)
+        ensures { (self.new.path ≡ self.old.path) × (self.new.credit ≡ self.old.credit) }
+    {
         self.phase = Phase::Waiting;
         self.triggered = true;
         self.tries = 0;
@@ -128,6 +137,7 @@ pub struct Agent {
     /// When the next paced check, and the next consent check, may leave.
     pace: u64,
     consent: u64,
+    ghost bounded: { specs.Bounded locals pairs },
 }
 
 // RFC 8445 section 5.1.2.1. Locals are host candidates, most preferred first.
@@ -145,7 +155,7 @@ impl Agent {
         if !usable(address) { return Err(Error::Candidate); }
         if self.locals.iter().any(|a| *a == address) { return Ok(()); }
         if self.locals.len() >= PAIRS { return Err(Error::Limit); }
-        self.locals.try_push(address).map_err(|_| Error::Allocation)?;
+        if self.locals.try_push(address).is_err() { return Err(Error::Allocation); }
         Ok(())
     }
 
@@ -169,26 +179,49 @@ impl Agent {
         Ok(())
     }
 
-    fn find(&self, path: Path) -> Option<usize> {
-        for (i, pair) in self.pairs.iter().enumerate() {
-            if pair.path == path { return Some(i); }
+    fn find(&self, path: Path) -> Option<usize>
+        ensures some { (at : _) → result ≡ Some at → (pair : _) × (get_elem? self.now.pairs at ≡ Some pair) × (pair.path ≡ path) }
+        ensures inside { (at : _) → result ≡ Some at → at < length self.now.pairs }
+        ensures none { result ≡ None → specs.Absent path self.now.pairs }
+    {
+        'pairs: for i in 0..self.pairs.len() {
+            if self.pairs[i].path == path { return Some(i); }
         }
         None
     }
 
-    fn pair(&mut self, path: Path, index: usize, theirs: u32) -> Result<(), Error> {
+    // The one place that changes a pair, whose path stays.
+    fn store(&mut self, at: usize, pair: Pair)
+        requires inside { at < length self.old.pairs }
+        requires path { (old : _) → get_elem? self.old.pairs at ≡ Some old → old.path ≡ pair.path }
+        ensures rest { self.new ≡ record self.old { pairs = self.new.pairs } }
+        ensures credits { specs.credits self.new.pairs ≡ specs.spend (specs.credits self.old.pairs) at pair.credit }
+        ensures length { length self.new.pairs ≡ length self.old.pairs }
+    {
+        self.pairs[at] = pair;
+    }
+
+    // The one place that adds a pair, so the limit holds here whoever asks.
+    fn pair(&mut self, path: Path, index: usize, theirs: u32) -> Result<(), Error>
+        requires { specs.Absent path self.old.pairs }
+        ensures { result ≡ Ok tt → length self.new.pairs ≡ length self.old.pairs + 1 }
+    {
+        if self.pairs.len() >= PAIRS { return Err(Error::Limit); }
         let pair = Pair { path, mine: preference(126, index), theirs, phase: Phase::Waiting, triggered: false,
             nominated: false, tries: 0, credit: 0, rto: RTO, due: self.now, proven: None, checks: [None; 4], active: self.now };
-        self.pairs.try_push(pair).map_err(|_| Error::Allocation)?;
+        if self.pairs.try_push(pair).is_err() { return Err(Error::Allocation); }
         Ok(())
     }
 
     // Authenticated requests can come from any number of addresses. The pair heard from longest
     // ago makes room, a failed one first, and never the selected one.
-    fn evict(&mut self) {
+    fn evict(&mut self)
+        ensures { (path : _) → specs.Absent path self.old.pairs → specs.Absent path self.new.pairs }
+    {
         if self.pairs.len() < PAIRS { return; }
         let mut victim: Option<(bool, u64, usize)> = None;
-        for (i, pair) in self.pairs.iter().enumerate() {
+        for i in 0..self.pairs.len() {
+            let pair = &self.pairs[i];
             if Some(pair.path) == self.selected { continue; }
             let working = pair.phase != Phase::Failed;
             let older = match victim {
@@ -203,16 +236,17 @@ impl Agent {
     }
 
     /// Advance the clock, which never runs back, and apply what expired.
-    pub fn tick(&mut self, now: u64) {
+    pub fn tick(&mut self, now: u64)
+        ensures { (self.new.mode ≡ self.old.mode) × (self.new.selected ≡ self.old.selected) × (specs.credits self.new.pairs ≡ specs.credits self.old.pairs) }
+    {
         self.now = self.now.max(now);
         let now = self.now;
         if now >= self.expires() { self.failed = true; }
         if self.mode == IceMode::Lite { return; }
-        for pair in self.pairs.iter_mut() {
+        'pairs: for i in 0..self.pairs.len() {
+            let pair = self.pairs[i];
             if pair.phase == Phase::Checking && pair.tries >= RC && now >= pair.due {
-                pair.phase = Phase::Failed;
-                pair.triggered = false;
-                pair.proven = None;
+                self.store(i, Pair { phase: Phase::Failed, triggered: false, proven: None, ..pair });
             }
         }
     }
@@ -229,13 +263,15 @@ impl Agent {
         since.saturating_add(CONSENT)
     }
 
-    fn select(&mut self, path: Path) {
-        for pair in self.pairs.iter_mut() {
+    fn select(&mut self, path: Path)
+        ensures { (self.new.mode ≡ self.old.mode) × (specs.credits self.new.pairs ≡ specs.credits self.old.pairs) }
+    {
+        'pairs: for i in 0..self.pairs.len() {
+            let pair = self.pairs[i];
             if pair.path == path {
                 self.consent = self.now.max(pair.proven.unwrap_or(0).saturating_add(5000));
             } else {
-                pair.nominated = false;
-                pair.triggered = false;
+                self.store(i, Pair { nominated: false, triggered: false, ..pair });
             }
         }
         self.selected = Some(path);
@@ -264,21 +300,24 @@ impl Agent {
             }
             _ => {}
         }
-        if self.find(path).is_none() {
-            self.evict();
-            self.pair(path, index, priority)?;
-        }
+        let at = match self.find(path) {
+            Some(at) => at,
+            None => {
+                self.evict();
+                self.pair(path, index, priority)?;
+                self.pairs.len() - 1
+            }
+        };
         let controlling = self.mode == IceMode::Controlling;
         let lite = self.mode == IceMode::Lite;
         let settled = self.selected.is_some();
         let current = self.selected == Some(path);
         let now = self.now;
+        let mut pair = self.pairs[at];
         let mut chosen = false;
-        for pair in self.pairs.iter_mut() {
-            if pair.path != path { continue; }
-            pair.active = now;
-            pair.credit = CREDIT;
-            if current { continue; }
+        pair.active = now;
+        pair.credit = CREDIT;
+        if !current {
             if use_candidate && !controlling { pair.nominated = true; }
             if live(pair.proven, now) {
                 chosen = pair.nominated;
@@ -292,20 +331,26 @@ impl Agent {
                 else { pair.due = pair.due.min(now.saturating_add(RTO)); }
             }
         }
+        self.store(at, pair);
         if chosen { self.select(path); }
         Ok(Verdict::Success)
     }
 
-    fn check(&mut self, path: Path, id: [u8; 12]) -> Result<Check, Error> {
+    fn check(&mut self, path: Path, id: [u8; 12]) -> Result<Check, Error>
+        ensures { (self.new.mode ≡ self.old.mode) × (specs.credits self.new.pairs ≡ specs.credits self.old.pairs) }
+    {
         if self.failed { return Err(Error::Session); }
-        for pair in self.pairs.iter_mut() {
-            if pair.path == path { return pair.take(id).ok_or(Error::Transaction); }
-        }
-        Err(Error::Transaction)
+        let Some(at) = self.find(path) else { return Err(Error::Transaction) };
+        let mut pair = self.pairs[at];
+        let check = pair.take(id);
+        self.store(at, pair);
+        check.ok_or(Error::Transaction)
     }
 
     /// The peer answered a check, from the address that the check went to.
-    pub fn success(&mut self, now: u64, path: Path, id: [u8; 12]) -> Result<(), Error> {
+    pub fn success(&mut self, now: u64, path: Path, id: [u8; 12]) -> Result<(), Error>
+        ensures { specs.credits self.new.pairs ≡ specs.credits self.old.pairs }
+    {
         self.tick(now);
         let check = self.check(path, id)?;
         // Consent runs from when the check left, so an answer held back proves nothing.
@@ -314,24 +359,26 @@ impl Agent {
         let current = self.selected == Some(path);
         let settled = self.selected.is_some();
         let now = self.now;
+        let Some(at) = self.find(path) else { return Err(Error::Transaction) };
+        let mut pair = self.pairs[at];
         let mut chosen = false;
-        for pair in self.pairs.iter_mut() {
-            if pair.path != path { continue; }
-            pair.proven = Some(match pair.proven { Some(at) => at.max(check.sent), None => check.sent });
-            if current { continue; }
-            // The answer to an earlier check must not end a nomination in flight.
-            if pair.nominating() { continue; }
+        pair.proven = Some(match pair.proven { Some(at) => at.max(check.sent), None => check.sent });
+        // The answer to an earlier check must not end a nomination in flight.
+        if !current && !pair.nominating() {
             pair.phase = Phase::Valid;
             pair.triggered = false;
             pair.due = now.saturating_add(RTO);
             chosen = if controlling { !settled && check.nominate && check.controlling } else { pair.nominated };
         }
+        self.store(at, pair);
         if chosen { self.select(path); }
         Ok(())
     }
 
     /// The peer refused a check with an authenticated error.
-    pub fn failure(&mut self, now: u64, path: Path, id: [u8; 12], code: u16, tie: u64) -> Result<(), Error> {
+    pub fn failure(&mut self, now: u64, path: Path, id: [u8; 12], code: u16, tie: u64) -> Result<(), Error>
+        ensures { specs.credits self.new.pairs ≡ specs.credits self.old.pairs }
+    {
         self.tick(now);
         let check = self.check(path, id)?;
         let current = self.selected == Some(path);
@@ -347,22 +394,25 @@ impl Agent {
             if code == 403 { self.failed = true; }
         }
         if current { return Ok(()); }
-        for pair in self.pairs.iter_mut() {
-            if pair.path != path { continue; }
-            if code == 487 { pair.restart(); }
-            else {
-                pair.phase = Phase::Failed;
-                pair.triggered = false;
-                pair.proven = None;
-            }
+        let Some(at) = self.find(path) else { return Err(Error::Transaction) };
+        let mut pair = self.pairs[at];
+        if code == 487 { pair.restart(); }
+        else {
+            pair.phase = Phase::Failed;
+            pair.triggered = false;
+            pair.proven = None;
         }
+        self.store(at, pair);
         Ok(())
     }
 
     // When this pair next wants a check, or None until something else happens.
-    fn ready(&self, pair: &Pair) -> Option<u64> {
-        let lite = self.mode == IceMode::Lite;
-        let open = pair.triggered || (!lite && self.selected.is_none());
+    // A lite agent only sends what the peer's requests to this very pair paid for.
+    fn ready(&self, pair: &Pair) -> Option<u64>
+        ensures { (at : _) → result ≡ Some at → self.now.mode ≡ types.ice-IceMode.Lite → 0 < pair.now.credit }
+    {
+        let open = if self.mode == IceMode::Lite { pair.triggered && pair.credit > 0 }
+            else { pair.triggered || self.selected.is_none() };
         if self.selected == Some(pair.path) || !open { return None; }
         match pair.phase {
             Phase::Waiting => Some(0),
@@ -388,7 +438,9 @@ impl Agent {
         }
     }
 
-    fn probe(&self, pair: &Pair) -> Probe {
+    fn probe(&self, pair: &Pair) -> Probe
+        ensures { result.path ≡ pair.now.path }
+    {
         let controlling = self.mode == IceMode::Controlling;
         let current = self.selected == Some(pair.path);
         let mut repeat = None;
@@ -407,19 +459,23 @@ impl Agent {
     }
 
     /// The next check to send now. It stays due until `sent`.
-    pub fn next(&mut self, now: u64) -> Option<Probe> {
+    pub fn next(&mut self, now: u64) -> Option<Probe>
+        ensures credits { specs.credits self.new.pairs ≡ specs.credits self.old.pairs }
+        ensures earned { (probe : _) → result ≡ Some probe → self.new.mode ≡ types.ice-IceMode.Lite → (self.new.selected ≡ Some probe.path) ⊎ specs.Earned self.new.pairs probe.path }
+    {
         self.tick(now);
         if self.failed { return None; }
         if self.selected.is_some() && self.now >= self.consent {
-            for pair in &self.pairs {
-                if self.selected == Some(pair.path) { return Some(self.probe(pair)); }
+            if let Some(path) = self.selected {
+                if let Some(at) = self.find(path) { return Some(self.probe(&self.pairs[at])); }
             }
         }
         // The peer's requests pace a lite agent.
         if self.mode != IceMode::Lite && self.now < self.pace { return None; }
         let controlling = self.mode == IceMode::Controlling;
-        let mut best: Option<(bool, u64, &Pair)> = None;
-        for pair in &self.pairs {
+        let mut best: Option<(bool, u64, usize)> = None;
+        'pairs: for i in 0..self.pairs.len() {
+            let pair = &self.pairs[i];
             let Some(at) = self.ready(pair) else { continue };
             if at > self.now { continue; }
             let rank = pair.rank(controlling);
@@ -427,14 +483,16 @@ impl Agent {
                 Some((triggered, other, _)) => (pair.triggered && !triggered) || (pair.triggered == triggered && rank > other),
                 None => true,
             };
-            if better { best = Some((pair.triggered, rank, pair)); }
+            if better { best = Some((pair.triggered, rank, i)); }
         }
-        let (_, _, pair) = best?;
-        Some(self.probe(pair))
+        let (_, _, i) = best?;
+        Some(self.probe(&self.pairs[i]))
     }
 
     /// The probe left as transaction `id`. `jitter` spreads consent checks.
-    pub fn sent(&mut self, probe: Probe, id: [u8; 12], jitter: u16) {
+    pub fn sent(&mut self, probe: Probe, id: [u8; 12], jitter: u16)
+        ensures spent { (credit : ℕ) → self.old.mode ≡ types.ice-IceMode.Lite → self.old.selected ≢ Some probe.path → specs.Budget self.old.pairs probe.path credit → specs.Budget self.new.pairs probe.path (credit - 1) }
+    {
         let now = self.now;
         let lite = self.mode == IceMode::Lite;
         let controlling = self.mode == IceMode::Controlling;
@@ -442,8 +500,10 @@ impl Agent {
         if self.selected == Some(probe.path) {
             // RFC 7675 section 5.1: 5 seconds, randomized by a fifth.
             self.consent = now.saturating_add(4000).saturating_add((jitter % 2001) as u64);
-            for pair in self.pairs.iter_mut() {
-                if pair.path == probe.path { pair.record(check); }
+            if let Some(at) = self.find(probe.path) {
+                let mut pair = self.pairs[at];
+                pair.record(check);
+                self.store(at, pair);
             }
             return;
         }
@@ -452,8 +512,8 @@ impl Agent {
         for pair in &self.pairs {
             if pair.phase == Phase::Waiting || pair.phase == Phase::Checking { busy = busy.saturating_add(1); }
         }
-        for pair in self.pairs.iter_mut() {
-            if pair.path != probe.path { continue; }
+        if let Some(at) = self.find(probe.path) {
+            let mut pair = self.pairs[at];
             if probe.repeat.is_none() {
                 pair.record(check);
                 pair.phase = Phase::Checking;
@@ -462,13 +522,11 @@ impl Agent {
             }
             pair.tries = pair.tries.saturating_add(1);
             let mut wait = pair.rto;
-            if lite {
-                pair.credit = pair.credit.saturating_sub(1);
-                pair.triggered = pair.credit > 0;
-            }
+            if lite { pair.credit = pair.credit.saturating_sub(1); }
             else if pair.tries >= RC { wait = wait.saturating_mul(RM); }
             else { for _ in 1..pair.tries { wait = wait.saturating_mul(2); } }
             pair.due = now.saturating_add(wait);
+            self.store(at, pair);
         }
         if !lite { self.pace = now.saturating_add(TA); }
     }

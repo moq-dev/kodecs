@@ -123,6 +123,28 @@ fn splits_the_exported_keys() {
 }
 
 #[test]
+fn the_clock_never_runs_back() {
+	let origin = Duration::from_secs(5);
+	let mut clock = Clock::new(origin);
+	let epoch = clock.epoch;
+	assert_eq!(clock.instant(Duration::ZERO), epoch);
+	let hour = Duration::from_secs(3600);
+	assert_eq!(clock.instant(origin + hour), epoch + hour);
+	assert_eq!(clock.since_origin(epoch + hour), origin + hour);
+	// Past the last `Instant`, time stops where it was rather than at the start.
+	assert_eq!(clock.instant(Duration::MAX), epoch + hour);
+	assert_eq!(clock.instant(origin), epoch + hour);
+}
+
+#[test]
+fn bounds_a_certificate() {
+	assert_eq!(room(0), Some(vec![]));
+	assert_eq!(room(CERTIFICATE).unwrap().len(), CERTIFICATE);
+	assert_eq!(room(CERTIFICATE + 1), None);
+	assert_eq!(room(usize::MAX), None);
+}
+
+#[test]
 fn unwind_safe() {
 	fn check<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
 	check::<Session>();

@@ -1,0 +1,30 @@
+-- The derived `==` of an address and of a path is equality.
+from RattleGenerated.Prelude use ThisTarget
+mod Address {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.kodecs_webrtc.contracts use address-Address-impl-PartialEq-members, address-Path-impl-PartialEq-members
+from Rattle.kodecs_webrtc.types use address-Address, address-Path
+from Rattle.core.contracts use option-Option-impl-PartialEq-members
+from RattleGenerated.Prelude use None, Option, Some, true, ◌≡◌
+
+address-same : (x y : address-Address) → (address-Address-impl-PartialEq-members {𝓁}).eq x y ≡ true → x ≡ y
+address-same (address-Address.V4 a p) (address-Address.V4 b q) same = grind (same, same_bytes a b)
+address-same (address-Address.V6 a p) (address-Address.V6 b q) same = grind (same, same_bytes a b)
+address-same (address-Address.V4 a p) (address-Address.V6 b q) same = grind (same)
+address-same (address-Address.V6 a p) (address-Address.V4 b q) same = grind (same)
+
+pub path-same : (x y : address-Path) → (address-Path-impl-PartialEq-members {𝓁}).eq x y ≡ true → x ≡ y
+path-same x y same = grind (same, address-same x.local y.local, address-same x.remote y.remote)
+
+address-itself : (x : address-Address) → (address-Address-impl-PartialEq-members {𝓁}).eq x x ≡ true
+address-itself (address-Address.V4 a p) = grind (same_bytes a a)
+address-itself (address-Address.V6 a p) = grind (same_bytes a a)
+
+pub path-itself : (x : address-Path) → (address-Path-impl-PartialEq-members {𝓁}).eq x x ≡ true
+path-itself x = grind (address-itself x.local, address-itself x.remote)
+
+pub chosen-same : (x : Option address-Path) (y : address-Path)
+    → (option-Option-impl-PartialEq-members address-Path (address-Path-impl-PartialEq-members {𝓁})).eq x (Some y) ≡ true → x ≡ Some y
+chosen-same None y same = grind (same)
+chosen-same (Some x) y same = grind (same, path-same x y)

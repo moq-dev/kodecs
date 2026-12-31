@@ -1,1 +1,436 @@
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Address
+pub mod Ice
+pub mod Mux
+pub mod Window
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, is_nil
+from Rattle.kodecs_webrtc.crate.needs use
+    mux-impl-Mux-hold-invariant_of-self-goal, mux-impl-Mux-hold-returns-goal, mux-impl-Mux-insert-in_bounds-value-goal,
+    mux-impl-Mux-insert-invariant_of-self-2-goal, mux-impl-Mux-insert-invariant_of-self-goal,
+    mux-impl-Mux-insert-returns-clause-added-goal, mux-impl-Mux-insert-returns-clause-others-goal,
+    mux-impl-Mux-insert-returns-in-Some-clause-added-goal, mux-impl-Mux-insert-returns-in-Some-clause-others-goal,
+    mux-impl-Mux-remove-in_bounds-value-goal, mux-impl-Mux-remove-invariant_of-self-2-goal,
+    mux-impl-Mux-remove-returns-clause-gone-goal, mux-impl-Mux-remove-returns-clause-others-goal,
+    srtp-impl-Window-accept-clear-preserved-goal, srtp-impl-Window-accept-returns-clause-kept-goal,
+    srtp-impl-Window-accept-returns-clause-taken-goal, srtp-impl-Window-check-returns-goal
+from Rattle.kodecs_webrtc.crate.needs use
+    ice-impl-Agent-find-returns-then-eq-clause-some-goal, ice-impl-Agent-find-pairs-preserved-goal,
+    ice-impl-Agent-find-returns-clause-none-goal, ice-impl-Agent-store-invariant_of-self-goal,
+    ice-impl-Agent-store-returns-clause-credits-goal, ice-impl-Agent-pair-invariant_of-self-2-goal,
+    ice-impl-Agent-evict-invariant_of-self-goal, ice-impl-Agent-evict-returns-goal,
+    ice-impl-Agent-tick-in_bounds-value-goal, ice-impl-Agent-tick-invariant_of-self-then-now-due-goal,
+    ice-impl-Agent-tick-store-requires-clause-inside-goal, ice-impl-Agent-tick-pairs-preserved-goal,
+    ice-impl-Agent-tick-invariant_of-self-2-goal, ice-impl-Agent-select-in_bounds-value-goal,
+    ice-impl-Agent-select-invariant_of-self-goal, ice-impl-Agent-select-store-requires-clause-inside-goal,
+    ice-impl-Agent-select-pairs-preserved-goal, ice-impl-Agent-select-invariant_of-self-2-goal,
+    ice-impl-Agent-check-returns-goal, ice-impl-Agent-success-returns-goal, ice-impl-Agent-failure-returns-goal,
+    ice-impl-Agent-next-in_bounds-value-3-goal, ice-impl-Agent-next-returns-clause-earned-goal,
+    ice-impl-Agent-sent-returns-then-eq-clause-spent-goal, ice-impl-Agent-sent-returns-clause-spent-goal
+from Rattle.kodecs_webrtc.crate.proofs.Address use chosen-same, path-itself, path-same
+from Rattle.kodecs_webrtc.crate.proofs.Ice use
+    bounded-grown, bounded-removed, bounded-same, bounded-spend, budget-spent, credits-at, credits-set, length-credits,
+    remainder_below, take_all, missing-at, missing-next, missing-removed, same-count, stored
+from Rattle.kodecs_webrtc.crate.proofs.Mux use
+    held-grown, held-not_vacant, held-now, held-same, held-set, not_held, shared-grown, shared-removed, shared-reused,
+    shared-same, vacant-last
+from Rattle.kodecs_webrtc.crate.proofs.Window use not_cleared, now_marked, still_marked, unmarked, word_at
+from RattleGenerated.Prelude use
+    List, None, Some, [], take, ◌∷◌, ◌++◌, false, true, inl, inr, refl, length, ◌*◌, ◌^◌, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from std.Path use subst
+from Rattle.kodecs_webrtc.types use address-Path, ice-Pair, ice-Phase, mux-Slot
+from Rattle.kodecs_webrtc.specs use Bounded, Held, Missing, Shared, credits
+from native.List use get_elem?, replicate, set, get_or-set-ne, lengths
+
+pub ruleset default_tactic = (auto)
+
+pub srtp-impl-Window-check-returns {𝓁} : srtp-impl-Window-check-returns-goal {𝓁}
+srtp-impl-Window-check-returns known _ replayed = elim replayed.1 [
+    inl old ↦ omega (old, known.if-next-ge16.is)
+  | inr marked ↦ unmarked known.element-self-seen.value (known.args.index % 64) known.if-word-ne0.is
+        (grind (word_at known.args.self.now.seen (known.args.index / 64 % 16) known.element-self-seen.value known.element-self-seen.is, marked)) ]
+
+pub srtp-impl-Window-accept-clear-preserved {𝓁} : srtp-impl-Window-accept-clear-preserved-goal {𝓁}
+srtp-impl-Window-accept-clear-preserved known =
+    let cleared = (known.last.result + 1 + known.clear.step) % 16 in
+    let next : (known.clear.step + 1) % 2 ^ 64 ≡ known.clear.step + 1 = omega (known.clear-test.is, known.min.ensures.value) in
+    (refl, grind (lengths, known.clear.invariant.1),
+      λ word apart. grind (
+        get_or-set-ne known.clear.self-seen cleared word 0 0 (apart known.clear.step (omega next)),
+        known.clear.invariant.2 word (λ step below. apart step (omega (next, below)))))
+
+pub srtp-impl-Window-accept-returns-clause-taken {𝓁} : srtp-impl-Window-accept-returns-clause-taken-goal {𝓁}
+srtp-impl-Window-accept-returns-clause-taken known small =
+    let marked = now_marked known.if-index-next.self-seen (known.word.result % 16) known.element-self-seen.value
+        (known.args.index % 64) (omega (known.ranges-if-index-next.self-seen-length)) omega in
+    let below : known.args.index < known.if-index-next.self-next = elim known.if-index-next.branch [
+        inl way ↦ omega (small, way.self-next-is, way.saturating_add-next.ensures.value)
+      | inr way ↦ omega (way.self-next-is, way.if-index-next.is) ] in
+    (grind (known.end-self, below), inr (grind (known.end-self, known.word.is, marked)))
+
+pub srtp-impl-Window-accept-returns-clause-kept {𝓁} : srtp-impl-Window-accept-returns-clause-kept-goal {𝓁}
+srtp-impl-Window-accept-returns-clause-kept known other replayed =
+    let still = still_marked known.if-index-next.self-seen (known.word.result % 16) (other / 64 % 16) known.element-self-seen.value
+        (1 * 2 ^ (known.args.index % 64) % 2 ^ 64) (other % 64) (omega (known.ranges-if-index-next.self-seen-length))
+        known.element-self-seen.is in
+    elim known.if-index-next.branch [
+        inr way ↦ (grind (known.end-self, way.self-next-is, replayed.0), elim replayed.1 [
+            inl old ↦ inl (grind (known.end-self, way.self-next-is, old))
+          | inr marked ↦ inr (grind (known.end-self, still (grind (way.self-seen-is, marked)))) ])
+      | inl way ↦
+        let last : (known.if-index-next.self-next - 1) / 64 ≡ known.word.result =
+            omega (way.self-next-is, way.saturating_add-next.ensures.value, known.word.is, known.ranges.index) in
+        let cases : (other / 64 + 16 ≤ known.word.result) ⊎ (known.word.result < other / 64 + 16) = omega in
+        let below : other < known.if-index-next.self-next =
+            omega (way.self-next-is, way.saturating_add-next.ensures.value, way.if-index-next.is, replayed.0, known.ranges.self-next) in
+        (grind (known.end-self, below),
+          elim cases [
+            inl old ↦ inl (grind (known.end-self, last, old))
+          | inr near ↦ elim replayed.1 [
+              inl old ↦ absurd (omega (old, near, known.word.is, way.if-index-next.is))
+            | inr marked ↦
+              let same = way.clear.invariant.2 (other / 64 % 16) (λ step below.
+                  not_cleared way.last.result known.word.result (other / 64)
+                    (omega (way.last.is, way.saturating_sub.ensures.value, replayed.0)) near step
+                    (omega (below, way.clear-test.is, way.min.ensures.value, way.saturating_sub-then-index-next.ensures.value))) in
+              inr (grind (known.end-self, still (grind (way.self-seen-is, same, marked)))) ] ]) ]
+
+-- ---- The sessions that share a port
+
+pub mux-impl-Mux-insert-in_bounds-value {𝓁} : mux-impl-Mux-insert-in_bounds-value-goal {𝓁}
+mux-impl-Mux-insert-in_bounds-value known =
+    let self = known.args.self.old in
+    let (slot, is, dead) = vacant-last self.limit self.generation self.slots self.free known.in-Some.field-0
+        known.ranges.self-invariant.sound (grind (known.pop.ensures.last, known.in-Some.is)) in
+    grind (at_bound self.slots known.in-Some.field-0 is, known.deref_mut.ensures.before)
+
+-- The slot that a new session starts with.
+abbrev opened : (generation : ℕ) → List ℕ → mux-Slot
+opened generation tail = record { generation = generation; live = true; tail = tail; held = replicate 16 None }
+
+pub mux-impl-Mux-insert-invariant_of-self {𝓁} : mux-impl-Mux-insert-invariant_of-self-goal {𝓁}
+mux-impl-Mux-insert-invariant_of-self known =
+    let self = known.args.self.old in
+    let new = opened known.generation.result known.args.tail in
+    let slots : set self.slots known.in-Some.field-0 new ≡ known.borrow-deref_mut.new =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    let whole = shared-reused self.limit self.generation self.slots self.free known.in-Some.field-0 new
+        known.ranges.self-invariant.sound (grind (known.pop.ensures.last, known.in-Some.is)) refl known.generation.is in
+    record { sound = grind (whole, slots, known.pop.ensures.rest, known.generation.is) }
+
+pub mux-impl-Mux-insert-returns-in-Some-clause-added {𝓁} : mux-impl-Mux-insert-returns-in-Some-clause-added-goal {𝓁}
+mux-impl-Mux-insert-returns-in-Some-clause-added known session is =
+    let self = known.args.self.old in
+    let new = opened known.generation.result known.args.tail in
+    let slots : set self.slots session.slot new ≡ known.args.self.new.slots =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.end-self, is) in
+    let inside : session.slot < length self.slots =
+        grind (known.deref_mut.ensures.before, at_bound known.deref_mut.result.old known.in-Some.field-0 known.element-value.is, is) in
+    (subst (λ it. Held it session) slots (held-now self.slots session new inside refl (grind (is))),
+      grind (is, known.generation.is))
+
+pub mux-impl-Mux-insert-returns-in-Some-clause-others {𝓁} : mux-impl-Mux-insert-returns-in-Some-clause-others-goal {𝓁}
+mux-impl-Mux-insert-returns-in-Some-clause-others known other held =
+    let self = known.args.self.old in
+    let new = opened known.generation.result known.args.tail in
+    let slots : set self.slots known.in-Some.field-0 new ≡ known.args.self.new.slots =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.end-self) in
+    let vacant = vacant-last self.limit self.generation self.slots self.free known.in-Some.field-0
+        known.ranges.self-invariant.sound (grind (known.pop.ensures.last, known.in-Some.is)) in
+    subst (λ it. Held it other) slots (held-set self.slots known.in-Some.field-0 new other
+        (held-not_vacant self.slots known.in-Some.field-0 other vacant held) held)
+
+pub mux-impl-Mux-insert-invariant_of-self-2 {𝓁} : mux-impl-Mux-insert-invariant_of-self-2-goal {𝓁}
+mux-impl-Mux-insert-invariant_of-self-2 known =
+    let self = known.args.self.old in
+    let new = opened known.generation.result known.args.tail in
+    let slots : self.slots ++ [ new ] ≡ known.borrow-try_push.new =
+        grind (known.try_push.ensures.value, known.is_err-2.ensures.value, known.if-is_err-2.is) in
+    let free : self.free ≡ known.borrow-try_reserve.new =
+        grind (lengths, known.try_reserve.ensures.keeps, known.pop.ensures, known.in-None.is, is_nil self.free, is_nil known.borrow-pop.new) in
+    let whole = shared-grown self.limit self.generation self.slots self.free new
+        known.ranges.self-invariant.sound (grind (known.len.ensures.value, known.if-len-limit.is)) refl known.generation.is in
+    record { sound = grind (whole, slots, free, known.generation.is) }
+
+pub mux-impl-Mux-insert-returns-clause-added {𝓁} : mux-impl-Mux-insert-returns-clause-added-goal {𝓁}
+mux-impl-Mux-insert-returns-clause-added known session is =
+    let self = known.args.self.old in
+    let new = opened known.generation.result known.args.tail in
+    let slots : self.slots ++ [ new ] ≡ known.args.self.new.slots =
+        grind (known.try_push.ensures.value, known.is_err-2.ensures.value, known.if-is_err-2.is, known.end-self) in
+    let at : length self.slots ≡ session.slot = grind (known.slot.is, known.len-2.ensures.value, is) in
+    ((new, grind (at_end self.slots new, slots, at), refl, grind (is)), grind (is, known.generation.is))
+
+pub mux-impl-Mux-insert-returns-clause-others {𝓁} : mux-impl-Mux-insert-returns-clause-others-goal {𝓁}
+mux-impl-Mux-insert-returns-clause-others known other held =
+    let self = known.args.self.old in
+    let new = opened known.generation.result known.args.tail in
+    let slots : self.slots ++ [ new ] ≡ known.args.self.new.slots =
+        grind (known.try_push.ensures.value, known.is_err-2.ensures.value, known.if-is_err-2.is, known.end-self) in
+    subst (λ it. Held it other) slots (held-grown self.slots new other held)
+
+pub mux-impl-Mux-hold-invariant_of-self {𝓁} : mux-impl-Mux-hold-invariant_of-self-goal {𝓁}
+mux-impl-Mux-hold-invariant_of-self known =
+    let self = known.args.self.old in
+    let new = record known.element-value.value { held = known.args.held } in
+    let slots : set self.slots known.args.at new ≡ known.borrow-deref_mut.new =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    record { sound = subst (λ it. Shared self.limit self.generation it self.free) slots
+        (shared-same self.limit self.generation self.slots self.free known.args.at known.element-value.value new
+            known.ranges.self-invariant.sound (grind (known.deref-slot.ensures.value, known.element-value.is)) refl refl) }
+
+pub mux-impl-Mux-hold-returns {𝓁} : mux-impl-Mux-hold-returns-goal {𝓁}
+mux-impl-Mux-hold-returns known other held =
+    let self = known.args.self.old in
+    let new = record known.element-value.value { held = known.args.held } in
+    let slots : set self.slots known.args.at new ≡ known.args.self.new.slots =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.end-self) in
+    subst (λ it. Held it other) slots (held-same self.slots known.args.at known.element-value.value new other
+        (grind (known.deref-slot.ensures.value, known.element-value.is)) refl refl held)
+
+-- The slot that an ended session leaves.
+abbrev closed : mux-Slot → mux-Slot
+closed slot = record slot { live = false; held = replicate 16 None }
+
+pub mux-impl-Mux-remove-in_bounds-value {𝓁} : mux-impl-Mux-remove-in_bounds-value-goal {𝓁}
+mux-impl-Mux-remove-in_bounds-value known =
+    let (there, _, _) = known.get-slot.ensures.value known.in_ok-slot.field-0 known.in_ok-slot.is in
+    grind (known.deref_mut.ensures.before, at_bound known.args.self.old.slots known.args.session.slot there)
+
+pub mux-impl-Mux-remove-invariant_of-self-2 {𝓁} : mux-impl-Mux-remove-invariant_of-self-2-goal {𝓁}
+mux-impl-Mux-remove-invariant_of-self-2 known =
+    let self = known.args.self.old in
+    let slot = known.in_ok-slot.field-0 in
+    let (there, live, _) = known.get-slot.ensures.value slot known.in_ok-slot.is in
+    let slots : set self.slots known.args.session.slot (closed slot) ≡ known.borrow-deref_mut.new =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value-2) in
+    let free : self.free ++ [ known.args.session.slot ] ≡ known.borrow-push_within_capacity.new =
+        grind (known.push_within_capacity.ensures.value, known.is_err.ensures.value, known.if-is_err.is) in
+    let whole = shared-removed self.limit self.generation self.slots self.free known.args.session.slot slot (closed slot)
+        known.ranges.self-invariant.sound there live refl refl in
+    record { sound = grind (whole, slots, free) }
+
+pub mux-impl-Mux-remove-returns-clause-gone {𝓁} : mux-impl-Mux-remove-returns-clause-gone-goal {𝓁}
+mux-impl-Mux-remove-returns-clause-gone known _ _ held =
+    let self = known.args.self.old in
+    let slot = known.in_ok-slot.field-0 in
+    let (there, _, _) = known.get-slot.ensures.value slot known.in_ok-slot.is in
+    let slots : known.args.self.new.slots ≡ set self.slots known.args.session.slot (closed slot) =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value-2, known.end-self) in
+    not_held self.slots known.args.session (closed slot) (at_bound self.slots known.args.session.slot there) refl
+        (subst (λ it. Held it known.args.session) slots held)
+
+pub mux-impl-Mux-remove-returns-clause-others {𝓁} : mux-impl-Mux-remove-returns-clause-others-goal {𝓁}
+mux-impl-Mux-remove-returns-clause-others known other apart held =
+    let self = known.args.self.old in
+    let slot = known.in_ok-slot.field-0 in
+    let slots : set self.slots known.args.session.slot (closed slot) ≡ known.args.self.new.slots =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value-2, known.end-self) in
+    subst (λ it. Held it other) slots (held-set self.slots known.args.session.slot (closed slot) other apart held)
+
+-- ---- The pairs of an ICE agent
+
+pub ice-impl-Agent-find-returns-then-eq-clause-some {𝓁} : ice-impl-Agent-find-returns-then-eq-clause-some-goal {𝓁}
+ice-impl-Agent-find-returns-then-eq-clause-some known at is =
+    (known.element-value.value, grind (known.element-value.is, known.deref.ensures.value, is),
+      path-same {𝓁} known.element-value.value.path known.args.path (grind (known.eq.ensures.value, known.if-eq.is)))
+
+pub ice-impl-Agent-find-pairs-preserved {𝓁} : ice-impl-Agent-find-pairs-preserved-goal {𝓁}
+ice-impl-Agent-find-pairs-preserved known =
+    let pairs = known.args.self.now.pairs in
+    let next : (known.pairs.i + 1) % address_space known.target ≡ known.pairs.i + 1 = remainder_below (known.pairs.i + 1) (address_space known.target) (omega (known.pairs-test.is, known.len.range)) in
+    subst (λ it. Missing known.args.path (take it (credits pairs))) (grind (next))
+      (missing-next known.args.path pairs known.pairs.i known.element-value.value known.pairs.invariant
+        (grind (known.element-value.is, known.deref.ensures.value))
+        (λ same. grind (path-itself {𝓁} known.args.path, known.eq.ensures.value, known.if-eq.is, same)))
+
+pub ice-impl-Agent-find-returns-clause-none {𝓁} : ice-impl-Agent-find-returns-clause-none-goal {𝓁}
+ice-impl-Agent-find-returns-clause-none known _ =
+    let pairs = known.args.self.now.pairs in
+    let every : length (credits pairs) ≤ known.pairs.i = omega (length-credits pairs, known.pairs-test.is, known.len.ensures.value) in
+    subst (λ it. Missing known.args.path it) (take_all (credits pairs) known.pairs.i every) known.pairs.invariant
+
+pub ice-impl-Agent-store-invariant_of-self {𝓁} : ice-impl-Agent-store-invariant_of-self-goal {𝓁}
+ice-impl-Agent-store-invariant_of-self known =
+    let self = known.args.self.old in
+    let old = known.element-value.value in
+    let is : get_elem? self.pairs known.args.at ≡ Some old = grind (known.element-value.is, known.deref_mut.ensures.before) in
+    let new : known.borrow-deref_mut.new ≡ set self.pairs known.args.at known.args.pair =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    let change = credits-set self.pairs known.args.at old known.args.pair is (known.requires.path old is) in
+    record { bounded = bounded-spend self.locals self.pairs known.borrow-deref_mut.new known.args.at known.args.pair.credit
+        known.ranges.self-invariant.bounded (grind (new, change)) }
+
+pub ice-impl-Agent-store-returns-clause-credits {𝓁} : ice-impl-Agent-store-returns-clause-credits-goal {𝓁}
+ice-impl-Agent-store-returns-clause-credits known =
+    let self = known.args.self.old in
+    let old = known.element-value.value in
+    let is : get_elem? self.pairs known.args.at ≡ Some old = grind (known.element-value.is, known.deref_mut.ensures.before) in
+    let new : known.borrow-deref_mut.new ≡ set self.pairs known.args.at known.args.pair =
+        grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    let change = credits-set self.pairs known.args.at old known.args.pair is (known.requires.path old is) in
+    grind (new, change, known.end-self)
+
+-- The pair that a new path starts with.
+abbrev added : address-Path → (mine theirs now : ℕ) → ice-Pair
+added path mine theirs now = record {
+  path = path; mine = mine; theirs = theirs; phase = ice-Phase.Waiting; triggered = false; nominated = false; tries = 0; credit = 0;
+  rto = 500; due = now; proven = None; checks = replicate 4 None; active = now
+}
+
+pub ice-impl-Agent-pair-invariant_of-self-2 {𝓁} : ice-impl-Agent-pair-invariant_of-self-2-goal {𝓁}
+ice-impl-Agent-pair-invariant_of-self-2 known =
+    let self = known.args.self.old in
+    let new = added known.args.path known.preference.result known.args.theirs self.now in
+    let pairs : self.pairs ++ [ new ] ≡ known.borrow-try_push.new =
+        grind (known.try_push.ensures.value, known.is_err.ensures.value, known.if-is_err.is) in
+    record { bounded = subst (λ it. Bounded self.locals it) pairs (bounded-grown self.locals self.pairs new
+        known.ranges.self-invariant.bounded (grind (known.len.ensures.value, known.if-len-ge100.is)) known.requires) }
+
+pub ice-impl-Agent-evict-invariant_of-self {𝓁} : ice-impl-Agent-evict-invariant_of-self-goal {𝓁}
+ice-impl-Agent-evict-invariant_of-self known =
+    let self = known.args.self.old in
+    let whole = known.ranges.self-invariant.bounded in
+    record { bounded = elim known.after-match-victim.branch [
+        inr way ↦ grind (whole, way.self-pairs-is)
+      | inl way ↦ elim way.if-i-len.branch [
+          inr stay ↦ grind (whole, way.self-pairs-is, stay.self-pairs-is)
+        | inl gone ↦ subst (λ it. Bounded self.locals it) (grind (gone.remove.ensures.rest, way.self-pairs-is, gone.self-pairs-is))
+            (bounded-removed self.locals self.pairs way.in-Some-victim.field-0.2 whole
+              (grind (gone.remove.ensures.rest, gone.remove.ensures.len))) ] ] }
+
+pub ice-impl-Agent-evict-returns {𝓁} : ice-impl-Agent-evict-returns-goal {𝓁}
+ice-impl-Agent-evict-returns known path absent =
+    let self = known.args.self.old in
+    elim known.after-match-victim.branch [
+        inr way ↦ grind (absent, known.end-self, way.self-pairs-is)
+      | inl way ↦ elim way.if-i-len.branch [
+          inr stay ↦ grind (absent, known.end-self, way.self-pairs-is, stay.self-pairs-is)
+        | inl gone ↦ grind (missing-removed path self.pairs way.in-Some-victim.field-0.2 absent, gone.remove.ensures.rest,
+            known.end-self, way.self-pairs-is, gone.self-pairs-is) ] ]
+
+pub ice-impl-Agent-tick-in_bounds-value {𝓁} : ice-impl-Agent-tick-in_bounds-value-goal {𝓁}
+ice-impl-Agent-tick-in_bounds-value known =
+    grind (same-count known.pairs.self.pairs known.args.self.old.pairs known.pairs.invariant.3, known.pairs-test.is, known.len.ensures.value, known.deref-pair.ensures.value)
+
+pub ice-impl-Agent-tick-invariant_of-self-then-now-due {𝓁} : ice-impl-Agent-tick-invariant_of-self-then-now-due-goal {𝓁}
+ice-impl-Agent-tick-invariant_of-self-then-now-due known =
+    record { bounded = subst (λ it. Bounded it known.pairs.self.pairs) (grind (known.pairs.invariant))
+        (bounded-same known.args.self.old.locals known.args.self.old.pairs known.pairs.self.pairs
+          known.ranges.self-invariant.bounded known.pairs.invariant.3) }
+
+pub ice-impl-Agent-tick-store-requires-clause-inside {𝓁} : ice-impl-Agent-tick-store-requires-clause-inside-goal {𝓁}
+ice-impl-Agent-tick-store-requires-clause-inside known =
+    grind (same-count known.pairs.self.pairs known.args.self.old.pairs known.pairs.invariant.3, known.pairs-test.is, known.len.ensures.value)
+
+pub ice-impl-Agent-tick-pairs-preserved {𝓁} : ice-impl-Agent-tick-pairs-preserved-goal {𝓁}
+ice-impl-Agent-tick-pairs-preserved known =
+    elim known.after-if-eq.branch [
+        inr way ↦ (grind (known.pairs.invariant.0, way.self-is), grind (known.pairs.invariant.1, way.self-is), grind (known.pairs.invariant.2, way.self-is), grind (known.pairs.invariant.3, way.self-is))
+      | inl way ↦
+          let kept = stored known.pairs.self.pairs way.borrow-store.new.pairs known.pairs.i known.element-value.value
+              known.element-value.value.credit (grind (known.element-value.is, known.deref-pair.ensures.value)) refl way.store.ensures.credits in
+          (grind (known.pairs.invariant.0, way.self-is, way.store.ensures.rest, kept), grind (known.pairs.invariant.1, way.self-is, way.store.ensures.rest, kept), grind (known.pairs.invariant.2, way.self-is, way.store.ensures.rest, kept), grind (known.pairs.invariant.3, way.self-is, way.store.ensures.rest, kept)) ]
+
+pub ice-impl-Agent-tick-invariant_of-self-2 {𝓁} : ice-impl-Agent-tick-invariant_of-self-2-goal {𝓁}
+ice-impl-Agent-tick-invariant_of-self-2 known =
+    record { bounded = subst (λ it. Bounded it known.pairs.self.pairs) (grind (known.pairs.invariant))
+        (bounded-same known.args.self.old.locals known.args.self.old.pairs known.pairs.self.pairs
+          known.ranges.self-invariant.bounded known.pairs.invariant.3) }
+
+pub ice-impl-Agent-select-in_bounds-value {𝓁} : ice-impl-Agent-select-in_bounds-value-goal {𝓁}
+ice-impl-Agent-select-in_bounds-value known =
+    grind (same-count known.pairs.self.pairs known.args.self.old.pairs known.pairs.invariant.2, known.pairs-test.is, known.len.ensures.value, known.deref-pair.ensures.value)
+
+pub ice-impl-Agent-select-invariant_of-self {𝓁} : ice-impl-Agent-select-invariant_of-self-goal {𝓁}
+ice-impl-Agent-select-invariant_of-self known =
+    record { bounded = subst (λ it. Bounded it known.pairs.self.pairs) (grind (known.pairs.invariant))
+        (bounded-same known.args.self.old.locals known.args.self.old.pairs known.pairs.self.pairs
+          known.ranges.self-invariant.bounded known.pairs.invariant.2) }
+
+pub ice-impl-Agent-select-store-requires-clause-inside {𝓁} : ice-impl-Agent-select-store-requires-clause-inside-goal {𝓁}
+ice-impl-Agent-select-store-requires-clause-inside known =
+    grind (same-count known.pairs.self.pairs known.args.self.old.pairs known.pairs.invariant.2, known.pairs-test.is, known.len.ensures.value)
+
+pub ice-impl-Agent-select-pairs-preserved {𝓁} : ice-impl-Agent-select-pairs-preserved-goal {𝓁}
+ice-impl-Agent-select-pairs-preserved known =
+    elim known.if-eq.branch [
+        inl way ↦ (grind (known.pairs.invariant.0, way.self-is), grind (known.pairs.invariant.1, way.self-is), grind (known.pairs.invariant.2, way.self-is))
+      | inr way ↦
+          let kept = stored known.pairs.self.pairs way.borrow-store.new.pairs known.pairs.i known.element-value.value
+              known.element-value.value.credit (grind (known.element-value.is, known.deref-pair.ensures.value)) refl way.store.ensures.credits in
+          (grind (known.pairs.invariant.0, way.self-is, way.store.ensures.rest, kept), grind (known.pairs.invariant.1, way.self-is, way.store.ensures.rest, kept), grind (known.pairs.invariant.2, way.self-is, way.store.ensures.rest, kept)) ]
+
+pub ice-impl-Agent-select-invariant_of-self-2 {𝓁} : ice-impl-Agent-select-invariant_of-self-2-goal {𝓁}
+ice-impl-Agent-select-invariant_of-self-2 known =
+    record { bounded = subst (λ it. Bounded it known.pairs.self.pairs) (grind (known.pairs.invariant))
+        (bounded-same known.args.self.old.locals known.args.self.old.pairs known.pairs.self.pairs
+          known.ranges.self-invariant.bounded known.pairs.invariant.2) }
+
+pub ice-impl-Agent-check-returns {𝓁} : ice-impl-Agent-check-returns-goal {𝓁}
+ice-impl-Agent-check-returns known =
+    let kept = stored known.args.self.old.pairs known.args.self.new.pairs known.in-Some.field-0 known.element-value.value
+        known.borrow-take.new.credit (grind (known.element-value.is, known.deref-pair.ensures.value)) (grind (known.take-check.ensures.value)) known.store.ensures.credits in
+    (grind (known.store.ensures.rest), kept)
+
+pub ice-impl-Agent-success-returns {𝓁} : ice-impl-Agent-success-returns-goal {𝓁}
+ice-impl-Agent-success-returns known =
+    let kept = stored known.borrow-check.new.pairs known.borrow-store.new.pairs known.in-Some.field-0 known.element-value.value
+        known.element-value.value.credit (grind (known.element-value.is, known.deref-pair.ensures.value)) refl known.store.ensures.credits in
+    let before : credits known.borrow-store.new.pairs ≡ credits known.args.self.old.pairs =
+        grind only (kept, known.check-check.ensures.value.1, known.tick.ensures.value.2) in
+    elim known.if-chosen.branch [
+        inl way ↦ grind only (before, way.select.ensures.value.1)
+      | inr way ↦ grind (before, way.end-self) ]
+
+pub ice-impl-Agent-failure-returns {𝓁} : ice-impl-Agent-failure-returns-goal {𝓁}
+ice-impl-Agent-failure-returns known =
+    let credit : known.if-code-eq487-2.pair.credit ≡ known.element-value.value.credit = elim known.if-code-eq487-2.branch [
+        inl way ↦ grind (way.pair-is, way.restart.ensures.value)
+      | inr way ↦ grind (way.pair-is) ] in
+    let kept = stored known.borrow-check.new.pairs known.args.self.new.pairs known.in-Some.field-0 known.element-value.value
+        known.if-code-eq487-2.pair.credit (grind (known.element-value.is, known.deref-pair.ensures.value)) credit known.store.ensures.credits in
+    grind only (kept, known.check-check.ensures.value.1, known.tick.ensures.value.2)
+
+pub ice-impl-Agent-next-in_bounds-value-3 {𝓁} : ice-impl-Agent-next-in_bounds-value-3-goal {𝓁}
+ice-impl-Agent-next-in_bounds-value-3 known =
+    let (pair, is, _) = known.pairs.invariant known.in_ok-best.field-0 known.in_ok-best.is in
+    grind (at_bound known.borrow-tick.new.pairs known.in_ok-best.field-0.2 is, known.deref-2.ensures.value)
+
+pub ice-impl-Agent-next-returns-clause-earned {𝓁} : ice-impl-Agent-next-returns-clause-earned-goal {𝓁}
+ice-impl-Agent-next-returns-clause-earned known probe is lite =
+    let (pair, there, paid) = known.pairs.invariant known.in_ok-best.field-0 known.in_ok-best.is in
+    let at = known.in_ok-best.field-0.2 in
+    let same : pair ≡ known.element-value.value = grind (there, known.element-value.is, known.deref-2.ensures.value) in
+    let path : pair.path ≡ probe.path = grind (is, same, known.probe-2.ensures.value) in
+    inr (pair.credit, paid (grind (lite, known.end-self)), (at, grind (credits-at known.borrow-tick.new.pairs at pair there, path, known.end-self)))
+
+pub ice-impl-Agent-sent-returns-then-eq-clause-spent {𝓁} : ice-impl-Agent-sent-returns-then-eq-clause-spent-goal {𝓁}
+ice-impl-Agent-sent-returns-then-eq-clause-spent known credit lite apart paid =
+    absurd (apart (chosen-same {𝓁} known.args.self.old.selected known.args.probe.path (grind (known.eq.ensures.value, known.if-eq.is))))
+
+pub ice-impl-Agent-sent-returns-clause-spent {𝓁} : ice-impl-Agent-sent-returns-clause-spent-goal {𝓁}
+ice-impl-Agent-sent-returns-clause-spent known credit lite apart paid =
+    let self = known.args.self.old in
+    elim known.after-match-find-2.branch [
+        inr way ↦ absurd (missing-at known.args.probe.path (credits self.pairs) paid.0 credit
+          (known.find-2.ensures.none (grind (way.in-None-find.is))) paid.1)
+      | inl way ↦
+        let at = way.in-Some-find.field-0 in
+        let old = way.element-value.value in
+        let is : get_elem? self.pairs at ≡ Some old = grind (way.element-value.is, way.deref-pair-in-Some.ensures.value) in
+        let (pair, there, same) = known.find-2.ensures.some at (grind (way.in-Some-find.is)) in
+        let path : old.path ≡ known.args.probe.path = grind (is, there, same) in
+        let kept : way.if-is_none.pair.credit ≡ old.credit = elim way.if-is_none.branch [
+            inl fresh ↦ grind (fresh.pair-is, fresh.record-then-is_none.ensures.value)
+          | inr again ↦ grind (again.pair-is) ] in
+        let left : way.if-lite.pair-credit ≡ old.credit - 1 = elim way.if-lite.branch [
+            inl it ↦ grind (it.pair-credit-is, it.saturating_sub-credit.ensures.value, kept)
+          | inr it ↦ absurd (grind (it.if-lite.is, known.eq-lite.ensures.value, lite)) ] in
+        grind (budget-spent self.pairs way.borrow-store-in-Some.new.pairs known.args.probe.path at old credit way.if-lite.pair-credit
+          known.ranges.self-invariant.bounded.2 is path left way.store-in-Some.ensures.credits paid, way.self-is, known.end-self) ]
