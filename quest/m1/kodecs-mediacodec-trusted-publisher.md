@@ -1,0 +1,85 @@
+# [XS] Publish kodecs-mediacodec 0.1.0 and configure crates.io Trusted Publisher
+
+## Goal
+
+Publish `kodecs-mediacodec 0.1.0` on crates.io with git tag
+`kodecs-mediacodec-v0.1.0` and a crates.io Trusted Publisher for
+`moq-dev/kodecs` (workflow `release.yml`, environment `publish`), then delete
+its `release = false` entry from `.release-plz.toml` (or root `snek.toml` if
+[replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md)
+has landed) and add its crates.io link to `README.md` and
+`site/public/index.html`.
+
+Non-goals: blocking `0.1.0` on [#956](https://github.com/moq-dev/kodecs/issues/956)
+(the Android 10–11 API 29–30 Codec2 missing `stride`/`slice-height` caveat is
+already fail-closed with `Error::Codec` and documented in
+`kodecs-mediacodec/src/lib.rs:8-11`, `kodecs-mediacodec/README.md:3-4,31-36`,
+and `llms.txt:43`); or bundling other unpublished crates
+(`kodecs-mediafoundation`, `kodecs-videotoolbox`, `kodecs-vkvideo`,
+`kodecs-webrtc`).
+
+## Plan
+
+Decided 2026-12-31 (orchestrator, `/quest-import` triage of
+[#954](https://github.com/moq-dev/kodecs/issues/954)):
+
+- ✅ Track manual crates.io `0.1.0` publish, tag `kodecs-mediacodec-v0.1.0`,
+  Trusted Publisher setup, and `release = false` cleanup under
+  `Maintainer (action)` without blocking on `#956` (rejected: inline fix before
+  publish; blocking `0.1.0` on `#956`; bundling other unpublished crates).
+
+`kodecs-mediacodec` is verified on a Pixel 8a (`#955`, commit `18ee066c`), is
+not a Rattle crate (no `snek.toml`, excluded from `rattle-package` at
+`quest.toml:72`), depends only on published crates (`bytes = "1"`,
+`ndk = "0.9"`), packages cleanly (`cargo package --list --locked -p kodecs-mediacodec`),
+and is already listed in `llms.txt:43` and `just/invariants.py:28`.
+
+1. **Dry-run and publish `0.1.0`**: Maintainer runs
+   `cargo publish --dry-run --locked -p kodecs-mediacodec` and then publishes
+   `kodecs-mediacodec 0.1.0` from the landed tree with a short-lived crates.io
+   token (`cargo publish --locked -p kodecs-mediacodec`).
+2. **Tag the published commit**: Maintainer creates and pushes git tag
+   `kodecs-mediacodec-v0.1.0` on that exact commit (required so `just semver`
+   has a tag baseline and `just release` includes the crate).
+3. **Configure crates.io Trusted Publisher**: Maintainer adds the crates.io
+   Trusted Publisher for `kodecs-mediacodec` (repository `moq-dev/kodecs`,
+   workflow `release.yml`, environment `publish`).
+4. **Remove `release = false` and link crates.io (only after steps 1–3)**:
+   Do not run this step before steps 1–3 complete and `cargo info kodecs-mediacodec`
+   resolves `0.1.0`, because `just semver` fails on unpublished crates without
+   `release = false`. Once verified, land one PR that:
+   - Removes the `kodecs-mediacodec` `release = false` entry from
+     `.release-plz.toml:27-29` (or the root `snek.toml` equivalent if
+     [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md)
+     has already landed).
+   - Adds `[↗](https://crates.io/crates/kodecs-mediacodec "crates.io")` to the
+     `kodecs-mediacodec` row at `README.md:118`, and updates the matching row
+     at `site/public/index.html:133` to link
+     `https://crates.io/crates/kodecs-mediacodec` with the
+     `<button class="add" type="button" data-copy="cargo add kodecs-mediacodec">Copy cargo add</button>`
+     action (required by `site/check.py:51-64`).
+   - Runs `just semver kodecs-mediacodec`, `nix develop .#demo --command just site-test`,
+     and `nix develop --command just ci`, and deletes this quest.
+
+## Waiting
+
+- Maintainer (action): publish `kodecs-mediacodec 0.1.0` from the landed tree
+  with a short-lived crates.io token (`cargo publish --locked -p kodecs-mediacodec`),
+  push git tag `kodecs-mediacodec-v0.1.0` on that exact commit, and add the
+  crates.io Trusted Publisher for `moq-dev/kodecs` (workflow `release.yml`,
+  environment `publish`); verify via `cargo info kodecs-mediacodec` resolving
+  `0.1.0`, `git ls-remote --tags origin kodecs-mediacodec-v0.1.0`, and the
+  crate's Settings page on crates.io.
+
+## Hosts
+
+- linux - run `just semver kodecs-mediacodec`, `nix develop .#demo --command just site-test`, and `nix develop --command just ci` after removing `release = false`.
+
+## Closes
+
+- [#954](https://github.com/moq-dev/kodecs/issues/954)
+
+## Related
+
+- [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - if it lands first, remove `kodecs-mediacodec`'s `release = false` from root `snek.toml` instead of `.release-plz.toml`
+- [#956](https://github.com/moq-dev/kodecs/issues/956) - Android 10–11 Codec2 caveat (already fail-closed and documented; non-blocking for `0.1.0`)
