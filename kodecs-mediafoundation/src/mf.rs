@@ -218,6 +218,18 @@ impl Mft {
 		output: GUID,
 		setup: impl Fn(&Self) -> Result<T, Error>,
 	) -> Result<(Self, T), Error> {
+		let mut failure = None;
+		for activate in Self::list(category, flags, input, output)? {
+			match Self::new(&activate).and_then(|mft| setup(&mft).map(|state| (mft, state))) {
+				Ok(ready) => return Ok(ready),
+				Err(error) => failure = failure.or(Some(error)),
+			}
+		}
+		Err(failure.unwrap_or(Error::Unsupported("no Media Foundation MFT for this codec")))
+	}
+
+	/// Every MFT converting `input` to `output`, in the order `flags` asks for.
+	fn list(category: GUID, flags: MFT_ENUM_FLAG, input: GUID, output: GUID) -> Result<Vec<IMFActivate>, Error> {
 		let info = |subtype| MFT_REGISTER_TYPE_INFO {
 			guidMajorType: MFMediaType_Video,
 			guidSubtype: subtype,
@@ -228,30 +240,25 @@ impl Mft {
 		// SAFETY: the filters and out pointers live through the call.
 		unsafe { MFTEnumEx(category, flags, Some(&input), Some(&output), &mut list, &mut count) }
 			.map_err(win("MFTEnumEx"))?;
-		let activates: Vec<IMFActivate> = if list.is_null() {
-			Vec::new()
-		} else {
-			// SAFETY: the call returned `count` owned references in one task
-			// allocation. Taking them all leaves only the block to free.
-			unsafe {
-				let entries = std::slice::from_raw_parts_mut(list, count as usize);
-				let taken = entries.iter_mut().filter_map(Option::take).collect();
-				CoTaskMemFree(Some(list.cast::<c_void>()));
-				taken
-			}
-		};
-		let mut failure = None;
-		for activate in activates {
-			// SAFETY: the activation object is live and COM is initialized.
-			let mft = unsafe { activate.ActivateObject::<IMFTransform>() }
-				.map(Self)
-				.map_err(win("activate MFT"));
-			match mft.and_then(|mft| setup(&mft).map(|state| (mft, state))) {
-				Ok(ready) => return Ok(ready),
-				Err(error) => failure = failure.or(Some(error)),
-			}
+		if list.is_null() {
+			return Ok(Vec::new());
 		}
-		Err(failure.unwrap_or(Error::Unsupported("no Media Foundation MFT for this codec")))
+		// SAFETY: the call returned `count` owned references in one task
+		// allocation. Taking them all leaves only the block to free.
+		unsafe {
+			let entries = std::slice::from_raw_parts_mut(list, count as usize);
+			let taken = entries.iter_mut().filter_map(Option::take).collect();
+			CoTaskMemFree(Some(list.cast::<c_void>()));
+			Ok(taken)
+		}
+	}
+
+	/// Activate a listed MFT. The caller holds a `Com`.
+	fn new(activate: &IMFActivate) -> Result<Self, Error> {
+		// SAFETY: the activation object is live and COM is initialized.
+		unsafe { activate.ActivateObject::<IMFTransform>() }
+			.map(Self)
+			.map_err(win("activate MFT"))
 	}
 
 	/// The PCI vendor of a hardware MFT, such as `VEN_8086`.

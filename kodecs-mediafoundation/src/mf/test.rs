@@ -222,7 +222,7 @@ mod stall {
 	}
 }
 
-/// Every type a hardware encoder offers has to survive the config set over it.
+/// The type each hardware encoder offers has to survive the config set over it.
 #[test]
 #[ignore = "requires Media Foundation hardware MFT"]
 fn an_offered_output_type_is_accepted() {
@@ -234,22 +234,26 @@ fn an_offered_output_type_is_accepted() {
 	};
 	for profile in [Profile::H264High, Profile::H265Main] {
 		let config = Config::new(profile, nz(640), nz(480), rate, RateControl::Capped(nz(1_000_000)));
-		Mft::activate(
+		let listed = Mft::list(
 			MFT_CATEGORY_VIDEO_ENCODER,
 			MFT_ENUM_FLAG_HARDWARE,
 			MFVideoFormat_NV12,
 			subtype(profile.codec()),
-			|mft| {
-				// SAFETY: the MFT is live.
-				unsafe {
-					mft.GetAttributes()
-						.unwrap()
-						.SetUINT32(&windows::Win32::Media::MediaFoundation::MF_TRANSFORM_ASYNC_UNLOCK, 1)
-						.unwrap();
-				}
-				encode::renegotiate(mft, &config)
-			},
 		)
 		.unwrap();
+		assert!(!listed.is_empty(), "no {profile:?} encoder");
+		for activate in &listed {
+			let mft = Mft::new(activate).unwrap();
+			let vendor = mft.vendor();
+			eprintln!("{vendor:?} {profile:?}");
+			// SAFETY: the MFT is live.
+			unsafe {
+				mft.GetAttributes()
+					.unwrap()
+					.SetUINT32(&windows::Win32::Media::MediaFoundation::MF_TRANSFORM_ASYNC_UNLOCK, 1)
+					.unwrap();
+			}
+			encode::renegotiate(&mft, &config).unwrap_or_else(|error| panic!("{vendor:?} {profile:?}: {error}"));
+		}
 	}
 }
