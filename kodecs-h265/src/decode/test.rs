@@ -890,7 +890,12 @@ fn access_units(name: &str) -> Vec<Vec<Vec<u8>>> {
 }
 
 fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
-	units.iter().flat_map(|unit| [&[0, 0, 1], &unit[..]].concat()).collect()
+	let mut all = Vec::new();
+	for unit in units {
+		all.extend([0, 0, 1]);
+		all.extend(unit);
+	}
+	all
 }
 
 fn kind(unit: &[u8]) -> u8 {
@@ -959,6 +964,240 @@ fn damaged_parameter_sets() {
 	assert_eq!(decoder.decode_access_unit(&annex_b(&slices), 1).unwrap().lost, None);
 	decoder.flush();
 	assert_eq!(ready(&mut decoder), [1]);
+}
+
+/// A decoder that took the first access units of a stream, with their numbers as tags.
+fn joined(units: &[Vec<Vec<u8>>]) -> Decoder {
+	let mut decoder = Decoder::new();
+	for (tag, unit) in units.iter().enumerate() {
+		assert_eq!(
+			decoder.decode_access_unit(&annex_b(unit), tag as u64).unwrap().lost,
+			None
+		);
+	}
+	decoder
+}
+
+/// Every segment of a picture has the type, the parameter sets, the order count and the references of its first.
+#[test]
+fn segments_of_another_picture_lose_it() {
+	let units = access_units("main_200x130_wpp_slices_5f.h265");
+	let unit = &units[1];
+	let segments: Vec<usize> = (0..unit.len()).filter(|&at| kind(&unit[at]) < 32).collect();
+	assert!(segments.len() > 1);
+	let find = |wanted| units[0].iter().find(|unit| kind(unit) == wanted).unwrap();
+	let (sps, pps) = (find(33), find(34));
+	// What is wrong with the picture, if its segment `at` is `segment`, with `sets` before it.
+	let lost = |at: usize, sets: &[Vec<u8>], segment: Vec<u8>| {
+		let mut decoder = joined(&units[..1]);
+		let other = annex_b(&[crate::fuzz::under_pps_15(pps).unwrap()]);
+		assert!(!decoder.decode_access_unit(&other, 1).unwrap().picture);
+		let mut unit = unit.clone();
+		unit.splice(at..=at, sets.iter().cloned().chain([segment]));
+		let result = decoder.decode_access_unit(&annex_b(&unit), 2);
+		decoder.flush();
+		let came = ready(&mut decoder).contains(&2);
+		assert_eq!(came, result.is_ok_and(|it| it.lost.is_none()));
+		result.map(|it| it.lost)
+	};
+	let invalid = |what| Ok(Some(DecodeError::Parse(ParseError::Invalid(what))));
+
+	let mut seen = std::collections::BTreeSet::new();
+	for &at in &segments[1..] {
+		let segment = &unit[at];
+		// The parameter sets may come again.
+		assert_eq!(lost(at, &[sps.clone(), pps.clone()], segment.clone()), Ok(None));
+		assert_eq!(
+			lost(at, &[], crate::fuzz::under_pps_15(segment).unwrap()),
+			invalid("slice_pic_parameter_set_id")
+		);
+		for other in [0, 1, 9].into_iter().filter(|&it| it != kind(segment)) {
+			let mut segment = segment.clone();
+			segment[0] = other << 1;
+			assert_eq!(lost(at, &[], segment), invalid("nal_unit_type"));
+		}
+		let mut higher = segment.clone();
+		higher[1] += 1;
+		assert_eq!(lost(at, &[], higher), invalid("nuh_temporal_id_plus1"));
+		// Any other bit of the header.
+		for bit in 16..16 + 64 {
+			let mut segment = segment.clone();
+			segment[bit / 8] ^= 0x80 >> (bit % 8);
+			if let Ok(Some(DecodeError::Parse(ParseError::Invalid(what)))) = lost(at, &[], segment) {
+				seen.insert(what);
+			}
+		}
+		// Parameter sets of the same ids that say something else.
+		for set in [sps, pps] {
+			for bit in 16..8 * set.len() {
+				let mut set = set.clone();
+				set[bit / 8] ^= 0x80 >> (bit % 8);
+				if let Ok(Some(DecodeError::Parse(ParseError::Invalid(what)))) = lost(at, &[set], segment.clone()) {
+					seen.insert(what);
+				}
+			}
+		}
+	}
+	for what in [
+		"slice_pic_order_cnt_lsb",
+		"short_term_ref_pic_set",
+		"slice_temporal_mvp_enabled_flag",
+		"seq_parameter_set_rbsp",
+		"pic_parameter_set_rbsp",
+	] {
+		assert!(seen.contains(what), "{what} isn't among {seen:?}");
+	}
+}
+
+/// However an IRAP picture is lost, nothing after it is predicted from what came before it, and its leading pictures are left out.
+#[test]
+fn a_lost_irap_ends_prediction() {
+	let units = access_units("main_200x130_wpp_slices_5f.h265");
+	let irap = &units[0];
+	let at = |wanted: fn(u8) -> bool| irap.iter().position(|unit| wanted(kind(unit))).unwrap();
+	let (first, last) = (at(|kind| kind < 32), irap.len() - 1);
+	assert!(kind(&irap[last]) < 32 && last > first);
+	let changed = |change: &dyn Fn(&mut Vec<Vec<u8>>)| {
+		let mut unit = irap.clone();
+		change(&mut unit);
+		unit
+	};
+	let end = vec![36 << 1, 1];
+	let damaged = [
+		(
+			"of a missing PPS",
+			changed(&|unit| unit[first] = crate::fuzz::under_pps_15(&unit[first]).unwrap()),
+		),
+		(
+			"cut short",
+			changed(&|unit| {
+				let half = unit[first].len() / 2;
+				unit[first].truncate(half);
+			}),
+		),
+		("without its first segment", changed(&|unit| drop(unit.remove(first)))),
+		("without its last segment", changed(&|unit| drop(unit.pop()))),
+		(
+			"without its last segment before an end of sequence",
+			changed(&|unit| unit[last] = end.clone()),
+		),
+		(
+			"of a damaged SPS",
+			changed(&|unit| unit[at(|kind| kind == 33)].truncate(4)),
+		),
+		(
+			"before a unit over the budget",
+			changed(&|unit| unit.push(vec![0xff; decoder::MAX_NAL_BYTES + 1])),
+		),
+		("of a segment of another type", changed(&|unit| unit[last][0] = 1 << 1)),
+		(
+			"of segments of two pictures",
+			changed(&|unit| unit.push(irap[first].clone())),
+		),
+	];
+	for (what, damaged) in damaged {
+		let mut decoder = joined(&units[..3]);
+		let result = decoder.decode_access_unit(&annex_b(&damaged), 3);
+		assert!(
+			!matches!(result, Ok(AccessUnit { lost: None, .. })),
+			"an IRAP picture {what}"
+		);
+		// The pictures before it still come out.
+		let mut tags = ready(&mut decoder);
+		tags.sort_unstable();
+		assert_eq!(tags, [0, 1, 2], "{what}");
+
+		// The parameter sets that it may have damaged.
+		let sets: Vec<_> = irap
+			.iter()
+			.filter(|unit| (32..35).contains(&kind(unit)))
+			.cloned()
+			.collect();
+		assert!(!decoder.decode_access_unit(&annex_b(&sets), 4).unwrap().picture);
+		let leading: Vec<_> = units[3]
+			.iter()
+			.map(|unit| {
+				let mut unit = unit.clone();
+				if kind(&unit) < 32 {
+					unit[0] = 9 << 1;
+				}
+				unit
+			})
+			.collect();
+		let leading = decoder.decode_access_unit(&annex_b(&leading), 5).unwrap();
+		assert!(leading.picture && leading.lost.is_none(), "{what}: {leading:?}");
+		assert_eq!(
+			decoder.decode_access_unit(&annex_b(&units[3]), 6).unwrap().lost,
+			Some(DecodeError::Dpb(crate::dpb::Error::MissingReference)),
+			"{what}"
+		);
+		for (tag, unit) in (7..).zip(&units) {
+			assert_eq!(
+				decoder.decode_access_unit(&annex_b(unit), tag).unwrap().lost,
+				None,
+				"{what}"
+			);
+		}
+		decoder.flush();
+		let mut tags = ready(&mut decoder);
+		tags.sort_unstable();
+		assert_eq!(tags, [7, 8, 9, 10, 11], "{what}");
+	}
+}
+
+/// The leading pictures of an IRAP picture outside of the decoder's scope are refused as it is, rather than left out without a word.
+#[test]
+fn leading_pictures_of_a_refused_irap_are_refused() {
+	let refused = |result| matches!(result, Err(DecodeError::Unsupported(_)));
+	let units = access_units("main_64x64_bframes_10f.h265");
+	let main10 = access_units("main10_64x64_hdr10_5f.h265");
+	let mut decoder = joined(&units[..1]);
+	assert!(refused(decoder.decode_access_unit(&annex_b(&main10[0]), 1)));
+	let mut leading = main10[1].clone();
+	for unit in leading.iter_mut().filter(|unit| kind(unit) < 32) {
+		unit[0] = 9 << 1;
+	}
+	for tag in 2..4 {
+		assert!(refused(decoder.decode_access_unit(&annex_b(&leading), tag)));
+	}
+	// The next IRAP picture that is lost for another reason ends that, as one that decodes does.
+	let mut cut = units[0].clone();
+	cut.last_mut().unwrap().truncate(8);
+	assert!(decoder.decode_access_unit(&annex_b(&cut), 4).unwrap().lost.is_some());
+	assert_eq!(decoder.decode_access_unit(&annex_b(&leading), 5).unwrap().lost, None);
+	assert_eq!(decoder.decode_access_unit(&annex_b(&units[0]), 6).unwrap().lost, None);
+	decoder.flush();
+	assert_eq!(ready(&mut decoder), [0, 6]);
+}
+
+/// An access unit has one picture, before the end of its sequence.
+#[test]
+fn nothing_follows_the_end_of_a_sequence() {
+	let units = access_units("main_64x64_bframes_10f.h265");
+	let slices: Vec<_> = units[0].iter().filter(|unit| kind(unit) < 32).cloned().collect();
+	for end in [vec![36 << 1, 1], vec![37 << 1, 1]] {
+		let refused = Err(DecodeError::Parse(ParseError::Invalid(
+			"slice segment after the end of its sequence",
+		)));
+		let mut decoder = Decoder::new();
+		let two = [&units[0][..], std::slice::from_ref(&end), &slices].concat();
+		assert_eq!(decoder.decode_access_unit(&annex_b(&two), 0), refused);
+		// The first was complete, and comes out once. Nothing may refer to it instead of the second.
+		assert_eq!(ready(&mut decoder), [0]);
+		assert!(
+			decoder
+				.decode_access_unit(&annex_b(&units[1]), 1)
+				.unwrap()
+				.lost
+				.is_some()
+		);
+
+		let mut decoder = Decoder::new();
+		let late = [&[end], &units[0][..]].concat();
+		assert_eq!(decoder.decode_access_unit(&annex_b(&late), 0), refused);
+		decoder.flush();
+		assert!(ready(&mut decoder).is_empty());
+	}
 }
 
 #[test]

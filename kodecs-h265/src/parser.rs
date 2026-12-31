@@ -268,23 +268,34 @@ impl Parser {
 			checked: Arc::new(checked),
 			parsed: Arc::new(view),
 		};
+		// Nothing changes until every waiting PPS was read, so without memory they all keep waiting for the SPS to come again.
+		// None waits while the parser has an SPS of this id, so there is none to remove either.
+		let mut read = Vec::new();
+		for (index, slot) in self.state.pps.iter().enumerate() {
+			let Some(PpsSlot::Pending { payload, sps_id }) = slot else {
+				continue;
+			};
+			if *sps_id != id {
+				continue;
+			}
+			let stored = match StoredPps::read(payload, &sps, id) {
+				Ok(stored) => Some(PpsSlot::Parsed(stored)),
+				Err(ParseError::OutOfMemory) => return Err(ParseError::OutOfMemory),
+				Err(_) => None,
+			};
+			read.try_reserve(1).map_err(|_| ParseError::OutOfMemory)?;
+			read.push((index, stored));
+		}
 		let state = Arc::make_mut(&mut self.state);
 		for slot in &mut state.pps {
-			match slot {
-				Some(PpsSlot::Parsed(stored)) if stored.sps_id == id => stored.stale = true,
-				Some(PpsSlot::Pending { payload, sps_id }) if *sps_id == id => {
-					*slot = match StoredPps::read(payload, &sps, id) {
-						Ok(stored) => Some(PpsSlot::Parsed(stored)),
-						// The PPS may be fine, so it keeps waiting for the SPS to come again.
-						Err(ParseError::OutOfMemory) => {
-							state.sps[id as usize] = None;
-							return Err(ParseError::OutOfMemory);
-						}
-						Err(_) => None,
-					};
-				}
-				_ => {}
+			if let Some(PpsSlot::Parsed(stored)) = slot
+				&& stored.sps_id == id
+			{
+				stored.stale = true;
 			}
+		}
+		for (index, stored) in read {
+			state.pps[index] = stored;
 		}
 		state.sps[id as usize] = Some(sps);
 		Ok(id)
@@ -427,65 +438,22 @@ fn expect_kind(nalu: &Nalu<'_>, kind: u8) -> Result<(), ParseError> {
 impl Sps {
 	/// The part of the picture that is shown (7.4.3.2.1).
 	pub fn visible_rectangle(&self) -> crate::Rect {
-		let (x, y) = match self.chroma_array_type {
-			1 => (2, 2),
-			2 => (2, 1),
-			_ => (1, 1),
-		};
-		let width = u32::from(self.pic_width_in_luma_samples);
-		let height = u32::from(self.pic_height_in_luma_samples);
-		let window = self
-			.conformance_window
-			.as_ref()
-			.copied()
-			.unwrap_or(crate::ConformanceWindow {
-				left: 0,
-				right: 0,
-				top: 0,
-				bottom: 0,
-			});
-		crate::Rect {
-			min: crate::Point {
-				x: x * window.left,
-				y: y * window.top,
-			},
-			max: crate::Point {
-				x: width.saturating_sub(x * window.right),
-				y: height.saturating_sub(y * window.bottom),
-			},
-		}
+		crate::api::visible_rectangle(
+			self.chroma_array_type,
+			self.pic_width_in_luma_samples,
+			self.pic_height_in_luma_samples,
+			self.conformance_window,
+		)
 	}
 
 	/// `MaxDpbSize` (A-2).
 	pub fn max_dpb_size(&self) -> usize {
-		let level = match self.profile_tier_level.general_level_idc {
-			30 => 36_864,
-			60 => 122_880,
-			63 => 245_760,
-			90 => 552_960,
-			93 => 983_040,
-			120 | 123 => 2_228_224,
-			150 | 153 | 156 => 8_912_896,
-			_ => 35_651_584,
-		};
-		let profile = &self.profile_tier_level.general;
-		let screens = profile.profile_idc == 9
-			|| profile.profile_idc == 11
-			|| profile.profile_compatibility_flag[9]
-			|| profile.profile_compatibility_flag[11];
-		let screen = screens || self.scc.as_ref().is_some_and(|it| it.curr_pic_ref_enabled_flag);
-		let pictures = if screen { 7 } else { 6 };
-		let size = self.pic_size_in_samples_y;
-		let all = if size <= level / 4 {
-			4 * pictures
-		} else if size <= level / 2 {
-			2 * pictures
-		} else if size <= 3 * level / 4 {
-			4 * pictures / 3
-		} else {
-			pictures
-		};
-		all.min(16)
+		crate::api::max_dpb_size(
+			self.profile_tier_level.general_level_idc,
+			self.profile_tier_level.general,
+			self.scc.as_ref().is_some_and(|it| it.curr_pic_ref_enabled_flag),
+			self.pic_size_in_samples_y,
+		)
 	}
 }
 
@@ -493,32 +461,18 @@ impl SpsMetadata {
 	/// The part of the picture that is shown (7.4.3.2.1), using catalog fields
 	/// that remain available when VUI parsing fails.
 	pub fn visible_rectangle(&self) -> crate::Rect {
-		let chroma = if self.separate_colour_plane_flag {
+		// `ChromaArrayType` (7.4.3.2.1).
+		let chroma_array_type = if self.separate_colour_plane_flag {
 			0
 		} else {
 			self.chroma_format_idc
 		};
-		let (x, y) = match chroma {
-			1 => (2, 2),
-			2 => (2, 1),
-			_ => (1, 1),
-		};
-		let window = self.conformance_window.unwrap_or(crate::ConformanceWindow {
-			left: 0,
-			right: 0,
-			top: 0,
-			bottom: 0,
-		});
-		crate::Rect {
-			min: crate::Point {
-				x: x * window.left,
-				y: y * window.top,
-			},
-			max: crate::Point {
-				x: u32::from(self.pic_width_in_luma_samples).saturating_sub(x * window.right),
-				y: u32::from(self.pic_height_in_luma_samples).saturating_sub(y * window.bottom),
-			},
-		}
+		crate::api::visible_rectangle(
+			chroma_array_type,
+			self.pic_width_in_luma_samples,
+			self.pic_height_in_luma_samples,
+			self.conformance_window,
+		)
 	}
 }
 

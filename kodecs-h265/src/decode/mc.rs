@@ -8,9 +8,9 @@ pub(crate) mod check;
 mod test;
 
 /// The vectors that the generated runtime picks.
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, fuzzing, feature = "internals"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Vectors {
+pub enum Vectors {
 	/// SSE2 alone, forced on an x86-64 CPU that has AVX2.
 	Sse2,
 	/// The widest this CPU runs, as a decoder picks them.
@@ -21,8 +21,8 @@ pub(crate) enum Vectors {
 ///
 /// The choice is the whole process's, so callers take turns, and must not nest. A thread outside `check` may run either path
 /// meanwhile, which compute the same samples.
-#[cfg(any(test, fuzzing))]
-pub(crate) fn each_vectors(mut check: impl FnMut(Vectors)) {
+#[cfg(any(test, fuzzing, feature = "internals"))]
+pub fn each_vectors(mut check: impl FnMut(Vectors)) {
 	use std::sync::{Mutex, PoisonError};
 
 	use crate::simd::allow_avx2;

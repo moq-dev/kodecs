@@ -31,6 +31,8 @@ bindgen = { version = "0.73.2", default-features = false, features = ["runtime"]
 pkg-config = "0.3.34"
 
 [dev-dependencies]
+# The conformance tests run each vector set.
+kodecs-h265 = { path = "../kodecs-h265", features = ["internals"] }
 # Must speak the wire protocol of the swole CLI flake.nix pins.
 swole = "0.3.0"
 

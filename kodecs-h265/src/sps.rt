@@ -4,7 +4,7 @@ use rbsp::bits::BitReader;
 use rbsp::escape::unescape;
 use crate::error::{ensure, ParseError};
 use crate::nal::{self, Nalu};
-use crate::ptl::{self, ProfileTierLevel, MAX_SUB_LAYERS};
+use crate::ptl::{self, ProfileInfo, ProfileTierLevel, MAX_SUB_LAYERS};
 use crate::rps::ShortTermRefPicSet;
 use crate::scaling::ScalingLists;
 use crate::vps::Ordering;
@@ -769,36 +769,24 @@ impl Sps {
 
     /// The part of the picture that is shown (7.4.3.2.1).
     pub fn visible_rectangle(&self) -> Rect {
-        let (x, y) = window_units(self.chroma_array_type);
-        let (width, height) = (self.pic_width_in_luma_samples as u32, self.pic_height_in_luma_samples as u32);
-        let window = self.conformance_window.unwrap_or(ConformanceWindow { left: 0, right: 0, top: 0, bottom: 0 });
-        Rect {
-            min: Point { x: x.saturating_mul(window.left), y: y.saturating_mul(window.top) },
-            max: Point {
-                x: width.saturating_sub(x.saturating_mul(window.right)),
-                y: height.saturating_sub(y.saturating_mul(window.bottom)),
-            },
-        }
+        visible_rectangle(
+            self.chroma_array_type,
+            self.pic_width_in_luma_samples,
+            self.pic_height_in_luma_samples,
+            self.conformance_window,
+        )
     }
 
     /// `MaxDpbSize` (A-2): how many pictures a decoder keeps at the level that the stream says, up to 16.
     pub fn max_dpb_size(&self) -> usize
         ensures { (6 ≤ result) × (result ≤ 16) }
     {
-        let most = ptl::max_luma_samples(self.profile_tier_level.general_level_idc);
-        let screen = self.profile_tier_level.general.is_for_screens() || self.scc.as_ref().map_or(false, |it| it.curr_pic_ref_enabled_flag);
-        let pictures: usize = if screen { 7 } else { 6 };
-        let size = self.pic_size_in_samples_y;
-        let all = if size <= most / 4 {
-            4 * pictures
-        } else if size <= most / 2 {
-            2 * pictures
-        } else if size <= 3 * most / 4 {
-            4 * pictures / 3
-        } else {
-            pictures
-        };
-        all.min(16)
+        max_dpb_size(
+            self.profile_tier_level.general_level_idc,
+            self.profile_tier_level.general,
+            self.scc.as_ref().map_or(false, |it| it.curr_pic_ref_enabled_flag),
+            self.pic_size_in_samples_y,
+        )
     }
 }
 
@@ -934,15 +922,37 @@ impl SpsMetadata {
     }
 }
 
-/// Rust shell entry point for the borrowed SPS helpers. The argument is
-/// consumed only at the generated boundary, where mir2rs cannot yet borrow
-/// vectors in a public method.
-pub fn visible_rectangle(sps: Sps) -> Rect {
-    sps.visible_rectangle()
+/// The part of a picture that is shown (7.4.3.2.1). Offsets that no valid stream has saturate.
+///
+/// It takes the fields rather than an SPS, so the Rust shell calls it for complete SPSs and their metadata without copying either.
+pub fn visible_rectangle(chroma_array_type: u8, width: u16, height: u16, window: Option<ConformanceWindow>) -> Rect {
+    let (x, y) = window_units(chroma_array_type);
+    let window = window.unwrap_or(ConformanceWindow { left: 0, right: 0, top: 0, bottom: 0 });
+    Rect {
+        min: Point { x: x.saturating_mul(window.left), y: y.saturating_mul(window.top) },
+        max: Point {
+            x: (width as u32).saturating_sub(x.saturating_mul(window.right)),
+            y: (height as u32).saturating_sub(y.saturating_mul(window.bottom)),
+        },
+    }
 }
 
-pub fn max_dpb_size(sps: Sps) -> usize {
-    sps.max_dpb_size()
+/// `MaxDpbSize` (A-2) of a level, a profile, whether a picture can refer to itself, and how many luma samples it has.
+pub fn max_dpb_size(level: u8, profile: ProfileInfo, curr_pic_ref: bool, size: u32) -> usize
+    ensures { (6 ≤ result) × (result ≤ 16) }
+{
+    let most = ptl::max_luma_samples(level);
+    let pictures: usize = if profile.is_for_screens() || curr_pic_ref { 7 } else { 6 };
+    let all = if size <= most / 4 {
+        4 * pictures
+    } else if size <= most / 2 {
+        2 * pictures
+    } else if size <= 3 * most / 4 {
+        4 * pictures / 3
+    } else {
+        pictures
+    };
+    all.min(16)
 }
 
 /// Whether there is a VUI, and what it says.

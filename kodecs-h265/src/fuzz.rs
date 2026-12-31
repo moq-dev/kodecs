@@ -310,41 +310,190 @@ pub fn decode(data: &[u8]) -> usize {
 	predictor.units
 }
 
-/// Gives the access units of an Annex B stream to the public decoder, which must neither panic nor output a picture that differs from its
-/// size. The stream's tags come back at most once each.
+/// Gives an Annex B stream to the public decoder, first in its own access units and then in the damaged ones of [`scrambled`], whose
+/// script is `data` from its end. [`Account`] says what has to hold.
 #[cfg(feature = "decode")]
 pub fn decode_api(data: &[u8]) {
-	let mut decoder = crate::Decoder::new();
-	let mut seen = std::collections::BTreeSet::new();
-	let mut receive = |decoder: &mut crate::Decoder| {
-		while let Some(picture) = decoder.next_picture() {
-			assert!(seen.insert(picture.tag()), "a picture came out twice");
+	let mut account = Account::default();
+	let mut units = Units::new(data);
+	let (mut access_unit, mut has_slice) = (Vec::new(), false);
+	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
+		let (starts, is_slice) = crate::au_boundary(nalu.data()).unwrap_or((false, false));
+		if starts && has_slice {
+			account.decode(&std::mem::take(&mut access_unit));
+			has_slice = false;
+		}
+		has_slice |= is_slice;
+		access_unit.push(nalu.data().to_vec());
+	}
+	account.decode(&access_unit);
+	account.finish();
+
+	let script: Vec<u8> = data.iter().rev().take(64).copied().collect();
+	scrambled(data, &script);
+}
+
+/// Decodes an Annex B stream whose access units `script` joins, cuts and damages: with pictures that share one or miss segments,
+/// ends of sequences anywhere, and segments of another PPS.
+#[cfg(feature = "decode")]
+pub(crate) fn scrambled(data: &[u8], script: &[u8]) {
+	let mut account = Account::default();
+	let mut units = Units::new(data);
+	let (mut access_unit, mut has_slice) = (Vec::new(), false);
+	let mut script = script.iter().copied().cycle();
+	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
+		let (starts, is_slice) = crate::au_boundary(nalu.data()).unwrap_or((false, false));
+		let step = script.next().unwrap_or(0);
+		// Most steps keep the stream as it is, so that some pictures are whole.
+		let (join, cut) = (step == 1, step == 2);
+		if cut || starts && has_slice && !join {
+			account.decode(&std::mem::take(&mut access_unit));
+			has_slice = false;
+		}
+		has_slice |= is_slice;
+		let nal = nalu.data();
+		match step {
+			// Nothing: the unit is missing.
+			3 => {}
+			4 => access_unit.extend([nal.to_vec(), nal.to_vec()]),
+			5 => access_unit.extend([nal.to_vec(), vec![36 << 1, 1]]),
+			6 => access_unit.extend([nal.to_vec(), vec![37 << 1, 1]]),
+			7 => access_unit.extend([vec![36 << 1, 1], nal.to_vec()]),
+			8 if is_slice => access_unit.extend(under_pps_15(nal)),
+			_ => access_unit.push(nal.to_vec()),
+		}
+		if nalu.kind() == 34 {
+			// So that the segments of step 8 have a PPS.
+			access_unit.extend(under_pps_15(nal));
+		}
+	}
+	account.decode(&access_unit);
+	account.finish();
+}
+
+/// A copy of a PPS, or of a slice segment, of PPS 0 that is of PPS 15 instead, or `None` for others.
+///
+/// The code of 15 is a byte longer than that of 0, so what follows stays aligned.
+#[cfg(feature = "decode")]
+pub(crate) fn under_pps_15(nal: &[u8]) -> Option<Vec<u8>> {
+	let [first, second, byte, rest @ ..] = nal else {
+		return None;
+	};
+	// The flags before `slice_pic_parameter_set_id`.
+	let flags = match first >> 1 & 63 {
+		34 => 0,
+		16..=23 => 2,
+		0..=31 => 1,
+		_ => return None,
+	};
+	if byte << flags & 0x80 == 0 {
+		return None;
+	}
+	let byte = u32::from(*byte);
+	let (before, after) = (byte >> (8 - flags) << (16 - flags), byte & (0x7f >> flags));
+	let [_, _, high, low] = (before | 0b1_0000 << (7 - flags) | after).to_be_bytes();
+	Some([&[*first, *second, high, low], rest].concat())
+}
+
+/// What becomes of each picture that a decoder takes: it comes out once, or is reported lost, never both, and is only missing without a
+/// report if the stream itself hides it.
+#[cfg(feature = "decode")]
+#[derive(Default)]
+struct Account {
+	decoder: crate::Decoder,
+	/// Reads the headers of the same units, to tell what the stream hides.
+	parser: Option<Parser>,
+	/// What each access unit was, by its tag.
+	fates: Vec<Fate>,
+}
+
+#[cfg(feature = "decode")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+	/// It is in the decoder.
+	Waiting,
+	/// It is in the decoder, but the stream may hide it.
+	Hidden,
+	/// The whole unit failed, but maybe after its picture was complete.
+	Failed,
+	/// It is lost, or the unit has no picture.
+	Gone,
+	Output,
+}
+
+#[cfg(feature = "decode")]
+impl Account {
+	/// Gives the decoder an access unit.
+	fn decode(&mut self, units: &[Vec<u8>]) {
+		let parser = self.parser.get_or_insert_with(|| Parser::new(MAX_BYTES));
+		let (mut hides, mut drops) = (false, false);
+		for nal in units {
+			let Ok(nalu) = crate::Nalu::new(nal, MAX_BYTES) else {
+				continue;
+			};
+			if nalu.layer() != 0 {
+				continue;
+			}
+			// A leading picture may be left out (8.1.3), and a CRA picture may drop those before it (C.5.2.2).
+			hides |= matches!(nalu.kind(), 8 | 9);
+			drops |= nalu.kind() == 21;
+			if let Ok(crate::Unit::Slice { header, .. }) = parser.parse_unit(nalu, nal.len()) {
+				hides |= !header.pic_output_flag;
+				drops |= header.no_output_of_prior_pics_flag;
+			}
+		}
+
+		let tag = self.fates.len() as u64;
+		let bytes: Vec<u8> = units.iter().flat_map(|nal| [&[0, 0, 1], &nal[..]].concat()).collect();
+		let fate = match self.decoder.decode_access_unit(&bytes, tag) {
+			Ok(crate::AccessUnit { picture, lost }) => {
+				assert!(
+					picture || lost.is_none(),
+					"an access unit lost a picture that it doesn't have"
+				);
+				match (picture && lost.is_none(), hides) {
+					(true, false) => Fate::Waiting,
+					(true, true) => Fate::Hidden,
+					(false, _) => Fate::Gone,
+				}
+			}
+			Err(_) => Fate::Failed,
+		};
+		self.fates.push(fate);
+		self.receive();
+		if drops {
+			for fate in &mut self.fates[..tag as usize] {
+				if *fate == Fate::Waiting {
+					*fate = Fate::Hidden;
+				}
+			}
+		}
+	}
+
+	fn receive(&mut self) {
+		while let Some(picture) = self.decoder.next_picture() {
+			let fate = &mut self.fates[picture.tag() as usize];
+			assert!(
+				!matches!(*fate, Fate::Gone | Fate::Output),
+				"picture {} came out, but it was {fate:?}",
+				picture.tag()
+			);
+			*fate = Fate::Output;
 			let planes = picture.planes();
 			for (plane, shift) in [(planes.y, 0), (planes.cb, 1), (planes.cr, 1)] {
 				assert_eq!(plane.width, picture.width() >> shift);
 				assert_eq!(plane.rows().count(), picture.height() >> shift);
 			}
 		}
-	};
-	let mut units = Units::new(data);
-	let (mut access_unit, mut has_slice, mut tag) = (Vec::new(), false, 0);
-	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
-		let (starts, is_slice) = crate::au_boundary(nalu.data()).unwrap_or((false, false));
-		if starts && has_slice {
-			let _ = decoder.decode_access_unit(&access_unit, tag);
-			receive(&mut decoder);
-			access_unit.clear();
-			has_slice = false;
-			tag += 1;
-		}
-		has_slice |= is_slice;
-		access_unit.extend([0, 0, 1]);
-		access_unit.extend(nalu.data());
 	}
-	let _ = decoder.decode_access_unit(&access_unit, tag);
-	receive(&mut decoder);
-	decoder.flush();
-	receive(&mut decoder);
+
+	/// Ends the stream, after which no picture is left.
+	fn finish(mut self) {
+		self.decoder.flush();
+		self.receive();
+		let missing = self.fates.iter().position(|fate| *fate == Fate::Waiting);
+		assert_eq!(missing, None, "a picture neither came out nor was lost");
+	}
 }
 
 /// How many bytes [`filter_kernels`] takes.
@@ -484,6 +633,30 @@ mod tests {
 			super::decode(&crate::tests::fixture(name));
 			#[cfg(feature = "decode")]
 			super::decode_api(&crate::tests::fixture(name));
+		}
+	}
+
+	/// Every picture is accounted for, wherever the access units are cut and whatever they miss.
+	#[cfg(feature = "decode")]
+	#[test]
+	fn scrambled_access_units() {
+		// SplitMix64.
+		let mut state = 961_u64;
+		let mut random = || {
+			state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+			let mut it = state;
+			it = (it ^ it >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+			it = (it ^ it >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+			it ^ it >> 31
+		};
+		for name in crate::tests::FIXTURES {
+			let data = crate::tests::fixture(name);
+			for index in 0..100 {
+				// The later scripts do less, so that more pictures are whole.
+				let spread = 9 << (index % 4);
+				let script: Vec<u8> = (0..64).map(|_| (random() % spread) as u8).collect();
+				super::scrambled(&data, &script);
+			}
 		}
 	}
 

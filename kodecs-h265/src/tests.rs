@@ -618,6 +618,29 @@ fn any_sps_has_a_window() {
 	let shown = sps.visible_rectangle();
 	assert_eq!((shown.min.x, shown.max.y), (u32::MAX, 0));
 	assert_eq!(sps.max_dpb_size(), 6);
+
+	// Offsets whose luma samples don't fit are all of the picture.
+	let nalu = Nalu::new(vectors::SPS, MAX_BYTES).unwrap();
+	let mut metadata = SpsMetadata::parse(&nalu).unwrap();
+	metadata.conformance_window = Some(ConformanceWindow {
+		left: u32::MAX,
+		right: u32::MAX,
+		top: 1 << 31,
+		bottom: 1 << 31,
+	});
+	sps.conformance_window = metadata.conformance_window;
+	sps.chroma_array_type = 1;
+	let nothing = Rect {
+		min: Point {
+			x: u32::MAX,
+			y: u32::MAX,
+		},
+		max: Point { x: 0, y: 0 },
+	};
+	assert_eq!(
+		(metadata.visible_rectangle(), sps.visible_rectangle()),
+		(nothing, nothing)
+	);
 }
 
 #[test]

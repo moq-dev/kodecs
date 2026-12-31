@@ -24,8 +24,9 @@ just fuzz h265_decode_api -- -max_total_time=300
 just fuzz h265_kernels -- -max_total_time=300
 ```
 
-`h265_decode_api` gives whole streams to the public `Decoder`, and checks that each
-picture has its size and comes out once. Its body is `kodecs_h265::fuzz::decode_api`.
+`h265_decode_api` gives whole streams to the public `Decoder`, and then the same with access units that are joined, cut,
+ended early, or of two PPSs. It checks that each
+picture has its size, and either comes out once or is reported lost. Its body is `kodecs_h265::fuzz::decode_api`.
 
 `tests/data` seeds the corpus with libx265 streams and a camera's; libFuzzer
 writes what it discovers to `corpus/<target>/`, which `.gitignore` keeps out of git.

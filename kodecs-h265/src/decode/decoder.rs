@@ -9,7 +9,7 @@ use crate::dpb::{self, Dpb, Entry, MAX_FRAMES, RefPicSet};
 use crate::{Nalu, ParseError, Parser, PocTracker, Pps, Rect, SliceHeader, Sps, Unit, Units};
 
 /// The largest NAL unit a [`Decoder`] takes: far more than any picture of level 6.2 needs.
-const MAX_NAL_BYTES: usize = 1 << 26;
+pub(super) const MAX_NAL_BYTES: usize = 1 << 26;
 
 /// Why a [`Decoder`] refuses a stream, or lost a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,8 @@ pub struct AccessUnit {
 	/// Whether the unit held slices, and so a picture, rather than only parameter sets or the
 	/// like.
 	pub picture: bool,
-	/// Why the unit's picture is lost, if it is: it never comes out.
+	/// Why the unit's picture is lost, if it is: it never comes out. A leading picture that is left out because the picture it
+	/// follows doesn't start the stream, or was lost, isn't lost itself.
 	pub lost: Option<DecodeError>,
 }
 
@@ -157,8 +158,107 @@ impl DecodedPicture {
 	}
 }
 
+/// What every slice segment of a picture has in common with its first (7.4.2.2 and 7.4.7.1).
+struct Identity {
+	nalu_type: u8,
+	temporal_id: u8,
+	sps: Arc<Sps>,
+	pps: Arc<Pps>,
+	header: SliceHeader,
+}
+
+impl Identity {
+	/// Refuses a segment of another picture, saying what differs.
+	fn check(&self, nalu: &Nalu<'_>, header: &SliceHeader, sps: &Arc<Sps>, pps: &Arc<Pps>) -> Result<(), ParseError> {
+		let first = &self.header;
+		let same = |same: bool, what: &'static str| if same { Ok(()) } else { Err(ParseError::Invalid(what)) };
+		same(nalu.kind() == self.nalu_type, "nal_unit_type")?;
+		same(nalu.temporal_id() == self.temporal_id, "nuh_temporal_id_plus1")?;
+		same(
+			header.pic_parameter_set_id == first.pic_parameter_set_id,
+			"slice_pic_parameter_set_id",
+		)?;
+		// Repeating a parameter set changes nothing, but one of the same id can say something else.
+		same(
+			Arc::ptr_eq(sps, &self.sps) || *sps == self.sps,
+			"seq_parameter_set_rbsp",
+		)?;
+		same(
+			Arc::ptr_eq(pps, &self.pps) || *pps == self.pps,
+			"pic_parameter_set_rbsp",
+		)?;
+		same(
+			header.no_output_of_prior_pics_flag == first.no_output_of_prior_pics_flag,
+			"no_output_of_prior_pics_flag",
+		)?;
+		if header.dependent_slice_segment_flag {
+			// The rest is that of the independent segment before it.
+			return Ok(());
+		}
+		same(header.pic_output_flag == first.pic_output_flag, "pic_output_flag")?;
+		same(
+			header.pic_order_cnt_lsb == first.pic_order_cnt_lsb,
+			"slice_pic_order_cnt_lsb",
+		)?;
+		let (set, wanted) = (&header.short_term_ref_pic_set, &first.short_term_ref_pic_set);
+		same(
+			header.short_term_ref_pic_set_sps_flag == first.short_term_ref_pic_set_sps_flag
+				&& header.short_term_ref_pic_set_idx == first.short_term_ref_pic_set_idx
+				&& header.curr_rps_idx == first.curr_rps_idx
+				// How each segment writes the set may differ, but not the pictures in it.
+				&& set.num_negative_pics == wanted.num_negative_pics
+				&& set.num_positive_pics == wanted.num_positive_pics
+				&& set.used_by_curr_pic_s0 == wanted.used_by_curr_pic_s0
+				&& set.used_by_curr_pic_s1 == wanted.used_by_curr_pic_s1
+				&& set.delta_poc_s0 == wanted.delta_poc_s0
+				&& set.delta_poc_s1 == wanted.delta_poc_s1,
+			"short_term_ref_pic_set",
+		)?;
+		same(
+			header.num_long_term_sps == first.num_long_term_sps
+				&& header.num_long_term_pics == first.num_long_term_pics
+				&& header.poc_lsb_lt == first.poc_lsb_lt
+				&& header.used_by_curr_pic_lt == first.used_by_curr_pic_lt
+				&& header.delta_poc_msb_present_flag == first.delta_poc_msb_present_flag
+				&& header.delta_poc_msb_cycle_lt == first.delta_poc_msb_cycle_lt,
+			"long_term_ref_pics",
+		)?;
+		same(
+			header.temporal_mvp_enabled_flag == first.temporal_mvp_enabled_flag,
+			"slice_temporal_mvp_enabled_flag",
+		)
+	}
+}
+
+/// How far an access unit is.
+struct Progress {
+	tag: u64,
+	/// Whether it held slices.
+	picture: bool,
+	/// Whether it held an IRAP picture that the picture buffer doesn't have.
+	irap: bool,
+	/// Whether its slices are of a leading picture that is left out.
+	skipped: bool,
+	/// Whether its sequence ended, so that no slice may follow.
+	ended: bool,
+	current: Option<Current>,
+	/// Why its picture is lost.
+	lost: Option<DecodeError>,
+	/// What is wrong with more than its picture.
+	failed: Option<DecodeError>,
+}
+
+impl Progress {
+	/// Drops the picture for an error that is about more than it, of which the first counts.
+	fn fail(&mut self, error: impl Into<DecodeError>) {
+		self.failed.get_or_insert(error.into());
+		self.current = None;
+	}
+}
+
 /// The picture of the access unit that is being decoded.
 struct Current {
+	identity: Identity,
 	picture: Picture,
 	described: dpb::Picture,
 	sets: RefPicSet,
@@ -216,12 +316,15 @@ struct Current {
 ///
 /// Nothing is concealed. A picture that is damaged, or that predicts from one that isn't there, is lost, and so are those
 /// predicted from it. The leading pictures that can't be decoded after joining a stream at a CRA picture are left out without
-/// being lost, as 8.1.3 says.
+/// being lost, as 8.1.3 says. So are those that follow an IRAP picture that is lost, which also ends prediction from any picture
+/// before it.
 pub struct Decoder {
 	parser: Parser,
 	tracker: PocTracker,
 	dpb: Dpb<DecodedPicture>,
 	unit: Option<CodingTreeUnit>,
+	/// Why the last IRAP picture was refused, if it is outside of the decoder's scope. So are its leading pictures.
+	refused: Option<DecodeError>,
 	/// Pictures ready for output, in order.
 	out: VecDeque<DecodedPicture>,
 	/// The picture that [`next_picture`](Self::next_picture) last returned.
@@ -242,6 +345,7 @@ impl Decoder {
 			tracker: PocTracker::new(),
 			dpb: Dpb::new(),
 			unit: None,
+			refused: None,
 			out: VecDeque::new(),
 			shown: None,
 		}
@@ -262,68 +366,98 @@ impl Decoder {
 		if !matches!(annex_b.iter().position(|&byte| byte != 0), Some(at @ 2..) if annex_b[at] == 1) {
 			return Err(ParseError::Invalid("annex_b_start_code").into());
 		}
-		let mut current = None;
-		let mut result = AccessUnit {
+		let mut unit = Progress {
+			tag,
 			picture: false,
+			irap: false,
+			skipped: false,
+			ended: false,
+			current: None,
 			lost: None,
+			failed: None,
 		};
-		let mut skipped = false;
-		let mut failed = None;
 		let mut units = Units::new(annex_b);
-		while let Some(nalu) = units.next(MAX_NAL_BYTES)? {
-			// Higher layers are of extensions (F.8.1.1).
-			if nalu.layer() != 0 {
-				continue;
-			}
-			let kind = nalu.kind();
-			// Nothing here depends on a VPS, so one that is damaged doesn't matter.
-			if kind == 32 {
-				continue;
-			}
-			if !nalu.is_slice() {
-				let raw_bytes = nalu.data().len();
-				match self.parser.parse_unit(nalu, raw_bytes) {
-					Ok(Unit::EndOfSequence { .. } | Unit::EndOfBitstream { .. }) => {
-						self.finish(current.take(), &mut result, skipped);
-						skipped = true;
-						if kind == 37 {
-							self.tracker.end_of_bitstream();
-						} else {
-							self.tracker.end_of_sequence();
-						}
-					}
-					Ok(_) => {}
-					Err(error) => {
-						failed.get_or_insert(DecodeError::from(error));
-					}
-				}
-				continue;
-			}
-			result.picture = true;
-			if self.dpb.should_skip_rasl(kind) {
-				skipped = true;
-				continue;
-			}
-			// The slices may be of a parameter set that is damaged, rather than the one before it.
-			if result.lost.is_some() || failed.is_some() {
-				continue;
-			}
-			match self.slice(nalu, &mut current, tag) {
-				Ok(()) => {}
-				Err(error @ DecodeError::Unsupported(_)) => {
-					failed = Some(error);
-					current = None;
-				}
+		loop {
+			match units.next(MAX_NAL_BYTES) {
+				Ok(Some(nalu)) => self.nalu(nalu, &mut unit),
+				Ok(None) => break,
 				Err(error) => {
-					result.lost = Some(error);
-					current = None;
+					unit.fail(error);
+					break;
 				}
 			}
 		}
-		self.finish(current, &mut result, skipped);
-		match failed {
+		self.finish(&mut unit);
+		match unit.failed {
 			Some(error) => Err(error),
-			None => Ok(result),
+			None => Ok(AccessUnit {
+				picture: unit.picture,
+				lost: unit.lost,
+			}),
+		}
+	}
+
+	/// Takes the next NAL unit of an access unit.
+	fn nalu(&mut self, nalu: Nalu<'_>, unit: &mut Progress) {
+		let kind = nalu.kind();
+		// Higher layers are of extensions (F.8.1.1), and nothing here depends on a VPS, so one that is damaged doesn't matter.
+		if nalu.layer() != 0 || kind == 32 {
+			return;
+		}
+		if !nalu.is_slice() {
+			let raw_bytes = nalu.data().len();
+			match self.parser.parse_unit(nalu, raw_bytes) {
+				Ok(Unit::EndOfSequence { .. }) => {
+					self.finish(unit);
+					unit.ended = true;
+					self.tracker.end_of_sequence();
+				}
+				Ok(Unit::EndOfBitstream { .. }) => {
+					self.finish(unit);
+					unit.ended = true;
+					self.tracker.end_of_bitstream();
+				}
+				Ok(_) => {}
+				// What was decoded so far doesn't depend on it.
+				Err(error) => {
+					unit.failed.get_or_insert(error.into());
+				}
+			}
+			return;
+		}
+		unit.picture = true;
+		if unit.ended {
+			// It is of another picture, which the tag isn't of.
+			unit.irap |= nalu.is_irap();
+			unit.fail(ParseError::Invalid("slice segment after the end of its sequence"));
+			return;
+		}
+		// Only a whole picture is left out: one that already started has no such segment.
+		if unit.current.is_none() && unit.lost.is_none() && self.dpb.should_skip_rasl(kind) {
+			match self.refused {
+				Some(error) => unit.fail(error),
+				None => unit.skipped = true,
+			}
+			return;
+		}
+		unit.irap |= nalu.is_irap();
+		// The slices may be of a parameter set that is damaged, rather than the one before it.
+		if unit.lost.is_some() || unit.failed.is_some() {
+			unit.current = None;
+			return;
+		}
+		let decoded = if unit.skipped {
+			Err(ParseError::Invalid("nal_unit_type").into())
+		} else {
+			self.slice(nalu, &mut unit.current, unit.tag)
+		};
+		match decoded {
+			Ok(()) => {}
+			Err(error @ DecodeError::Unsupported(_)) => unit.fail(error),
+			Err(error) => {
+				unit.lost = Some(error);
+				unit.current = None;
+			}
 		}
 	}
 
@@ -333,13 +467,19 @@ impl Decoder {
 		let Unit::Slice { nalu, header, sps, pps } = self.parser.parse_unit(nalu, raw_bytes)? else {
 			return Err(ParseError::Invalid("nal_unit_type").into());
 		};
-		if header.first_slice_segment_in_pic_flag {
-			if current.is_some() {
+		let current = match current {
+			Some(_) if header.first_slice_segment_in_pic_flag => {
 				return Err(ParseError::Invalid("first_slice_segment_in_pic_flag").into());
 			}
-			*current = Some(self.start(&nalu, &header, &sps, &pps, tag)?);
-		}
-		let current = current.as_mut().ok_or(DecodeError::Incomplete)?;
+			Some(current) => {
+				current.identity.check(&nalu, &header, &sps, &pps)?;
+				current
+			}
+			None if header.first_slice_segment_in_pic_flag => {
+				current.insert(self.start(&nalu, header.clone(), sps, pps, tag)?)
+			}
+			None => return Err(DecodeError::Incomplete),
+		};
 		let Current {
 			picture,
 			described,
@@ -382,17 +522,17 @@ impl Decoder {
 	fn start(
 		&mut self,
 		nalu: &Nalu<'_>,
-		header: &SliceHeader,
-		sps: &Sps,
-		pps: &Pps,
+		header: SliceHeader,
+		sps: Arc<Sps>,
+		pps: Arc<Pps>,
 		tag: u64,
 	) -> Result<Current, DecodeError> {
-		let picture = Picture::new(sps, pps)?;
+		let picture = Picture::new(&sps, &pps)?;
 		let (poc, update) = self
 			.tracker
-			.derive(nalu, header, sps.log2_max_pic_order_cnt_lsb_minus4)?;
+			.derive(nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4)?;
 		if nalu.is_irap() {
-			self.dpb.configure(MAX_FRAMES, sps)?;
+			self.dpb.configure(MAX_FRAMES, &sps)?;
 		}
 		let count = i32::try_from(poc.pic_order_cnt).map_err(|_| ParseError::Invalid("PicOrderCntVal"))?;
 		let described = dpb::Picture {
@@ -403,7 +543,7 @@ impl Decoder {
 			pic_output_flag: header.pic_output_flag,
 			short_term_ref_pic_set_size_bits: 0,
 		};
-		let (sets, prior) = self.dpb.prepare_picture(described, poc, header, sps)?;
+		let (sets, prior) = self.dpb.prepare_picture(described, poc, &header, &sps)?;
 		self.out.extend(prior.into_iter().map(|entry| entry.handle));
 		// The counts of later pictures follow this one's even if it is lost.
 		self.tracker.commit(update);
@@ -411,26 +551,41 @@ impl Decoder {
 			described,
 			sets,
 			inter: Inter::new(&picture)?,
-			reconstruction: Reconstruction::new(sps, pps)?,
+			reconstruction: Reconstruction::new(&sps, &pps)?,
 			filter: Filter::new(&picture)?,
 			frame: Frame::new(&picture, count)?,
 			references: None,
 			shown: sps.visible_rectangle(),
 			picture,
 			tag,
+			identity: Identity {
+				nalu_type: nalu.kind(),
+				temporal_id: nalu.temporal_id(),
+				sps,
+				pps,
+				header,
+			},
 		})
 	}
 
-	/// Ends the unit's picture, unless there is none, or it is lost or skipped.
-	fn finish(&mut self, current: Option<Current>, result: &mut AccessUnit, skipped: bool) {
-		if !result.picture || result.lost.is_some() {
-			return;
+	/// Ends the access unit's picture, if one is left.
+	fn finish(&mut self, unit: &mut Progress) {
+		if let Some(current) = unit.current.take() {
+			match self.store(current) {
+				Ok(()) => {
+					if std::mem::take(&mut unit.irap) {
+						self.refused = None;
+					}
+				}
+				Err(error) => unit.lost = Some(error),
+			}
 		}
-		result.lost = match current {
-			Some(current) => self.store(current).err(),
-			None if skipped => None,
-			None => Some(DecodeError::Incomplete),
-		};
+		// Nothing after an IRAP picture may refer to what came before it, even if it is lost.
+		if std::mem::take(&mut unit.irap) {
+			self.refused = unit.failed.filter(|error| matches!(error, DecodeError::Unsupported(_)));
+			self.out
+				.extend(self.dpb.lose_irap().into_iter().map(|entry| entry.handle));
+		}
 	}
 
 	/// Filters a picture that is complete, and gives it to the picture buffer (C.5.2.3).

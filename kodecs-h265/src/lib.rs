@@ -56,6 +56,11 @@ pub mod decode;
 pub use decode::{AccessUnit, DecodeError, DecodedPicture, Decoder, PlaneRef, Yuv420};
 pub mod dpb;
 
+#[cfg(feature = "internals")]
+#[doc(hidden)]
+#[forbid(unsafe_code)]
+pub mod internals;
+
 #[forbid(unsafe_code)]
 mod parser;
 pub use parser::{Parser, Unit};

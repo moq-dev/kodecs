@@ -33,12 +33,19 @@ default = []
 # The software decoder of Main-profile streams. Without it
 # the crate is the syntax of headers and the decoded picture buffer.
 decode = []
+# Picks the decoder's vectors, for kodecs-h264-reference's conformance tests: the `internals` module,
+# which no semver promise covers.
+internals = ["decode"]
 
 [dev-dependencies]
 klaw = "0.8"
 
 [[example]]
 name = "parity"
+required-features = ["decode"]
+
+[[test]]
+name = "out_of_memory"
 required-features = ["decode"]
 
 [lints]
