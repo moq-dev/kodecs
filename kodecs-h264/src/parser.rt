@@ -1,17 +1,18 @@
 //! A stream's parameter sets, and the NAL units that use them (7.3.1).
 
-use std::collections::BTreeMap;
-
 use rbsp::bits::BitReader;
 
-use crate::error::{ensure, Error};
-use crate::nal::{split_annex_b, unescape, unescape_prefix, Nalu, NaluHeader, NaluType};
+use crate::error::{copied, ensure, push, Error};
+use crate::nal::{split_annex_b, unescape, Nalu, NaluHeader, NaluType};
 use crate::pps::Pps;
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
 
+/// How far to look for the id of a parameter set.
+const ID_BYTES: usize = 16;
+
 /// What a NAL unit held.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub enum Unit<'a> {
     /// A sequence parameter set, now stored under its id.
     Sps {
@@ -57,14 +58,14 @@ pub enum Unit<'a> {
 }
 
 /// An SPS that was read, so its sizes are within the limits.
-#[derive(Clone, Drop)]
+#[derive(Drop)]
 struct StoredSps {
     sps: Sps,
     ghost within: { specs.SpsWithin sps },
 }
 
 /// A PPS as sent, to parse again when the SPS it names changes.
-#[derive(Clone, Drop)]
+#[derive(Drop)]
 struct StoredPps {
     rbsp: Vec<u8>,
     sps_id: u8,
@@ -74,29 +75,68 @@ struct StoredPps {
     ghost within: { (it : _) → parsed ≡ Some it → specs.PpsWithin it },
 }
 
-/// The parameter sets a stream has sent, by id.
-#[derive(Clone, Drop)]
+impl StoredSps {
+    fn copy(&self) -> Result<StoredSps, Error> {
+        Ok(StoredSps { sps: self.sps.copy()? })
+    }
+}
+
+impl StoredPps {
+    fn copy(&self) -> Result<StoredPps, Error> {
+        Ok(StoredPps {
+            rbsp: copied(&self.rbsp)?,
+            sps_id: self.sps_id,
+            parsed: match &self.parsed { Some(it) => Some(it.copy()?), None => None },
+        })
+    }
+}
+
+/// Puts a parameter set under its id.
+fn store<T: Drop>(table: &mut Vec<Option<T>>, id: u8, set: T) -> Result<(), Error> {
+    if let Some(slot) = table.get_mut(id as usize) {
+        *slot = Some(set);
+        return Ok(());
+    }
+    'grow: for _ in table.len()..id as usize {
+        push(table, None)?;
+    }
+    push(table, Some(set))
+}
+
+/// Removes the parameter set of this id, if there is one.
+fn evict<T: Drop>(table: &mut Vec<Option<T>>, id: u8) {
+    if let Some(slot) = table.get_mut(id as usize) {
+        *slot = None;
+    }
+}
+
+/// The parameter sets a stream has sent. Each table's index is an id, and it grows to the largest one sent: to 32 SPSs and
+/// 256 PPSs at most.
+#[derive(Drop)]
 pub struct Parser {
     max_bytes: usize,
     initial_max_bytes: usize,
-    sps: BTreeMap<u8, StoredSps>,
-    pps: BTreeMap<u8, StoredPps>,
+    sps: Vec<Option<StoredSps>>,
+    pps: Vec<Option<StoredPps>>,
 }
 
 impl Parser {
     /// A parser that has seen no parameter sets, for NAL units of at most `max_bytes`.
     pub fn new(max_bytes: usize) -> Parser {
-        Parser { max_bytes, initial_max_bytes: max_bytes, sps: BTreeMap::new(), pps: BTreeMap::new() }
+        Parser { max_bytes, initial_max_bytes: max_bytes, sps: Vec::new(), pps: Vec::new() }
     }
 
     /// Copies the parser state so the copy may follow its own stream.
-    pub fn copy(&self) -> Parser {
-        Parser {
-            max_bytes: self.max_bytes,
-            initial_max_bytes: self.initial_max_bytes,
-            sps: self.sps.clone(),
-            pps: self.pps.clone(),
+    pub fn copy(&self) -> Result<Parser, Error> {
+        let mut sps = Vec::new();
+        'sps: for stored in self.sps.iter() {
+            push(&mut sps, match stored { Some(it) => Some(it.copy()?), None => None })?;
         }
+        let mut pps = Vec::new();
+        'pps: for stored in self.pps.iter() {
+            push(&mut pps, match stored { Some(it) => Some(it.copy()?), None => None })?;
+        }
+        Ok(Parser { max_bytes: self.max_bytes, initial_max_bytes: self.initial_max_bytes, sps, pps })
     }
 
     /// Current raw NAL budget, including transport padding.
@@ -105,22 +145,22 @@ impl Parser {
     }
 
     /// The SPS stored under `id`.
-    pub fn sps(&self, id: u8) -> Option<Sps>
-        ensures within { (it : _) → result ≡ Some it → specs.SpsWithin it }
+    pub fn sps(&self, id: u8) -> Result<Option<Sps>, Error>
+        ensures within { (it : _) → result ≡ Ok (Some it) → specs.SpsWithin it }
     {
-        match self.sps.get(&id) {
-            Some(it) => Some(it.sps.clone()),
-            None => None,
+        match self.sps.get(id as usize) {
+            Some(Some(stored)) => Ok(Some(stored.sps.copy()?)),
+            _ => Ok(None),
         }
     }
 
     /// The PPS stored under `id`, if the SPS it names can read it.
-    pub fn pps(&self, id: u8) -> Option<Pps>
-        ensures within { (it : _) → result ≡ Some it → specs.PpsWithin it }
+    pub fn pps(&self, id: u8) -> Result<Option<Pps>, Error>
+        ensures within { (it : _) → result ≡ Ok (Some it) → specs.PpsWithin it }
     {
-        match self.pps.get(&id) {
-            Some(it) => it.parsed.clone(),
-            None => None,
+        match self.pps.get(id as usize) {
+            Some(Some(StoredPps { parsed: Some(pps), .. })) => Ok(Some(pps.copy()?)),
+            _ => Ok(None),
         }
     }
 
@@ -178,7 +218,7 @@ impl Parser {
                 Err(error) => {
                     // seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
                     if let Ok(id) = peek_id(nal.payload, 24, 31) {
-                        self.sps.remove(&id);
+                        evict(&mut self.sps, id);
                         self.max_bytes = self.framing_budget();
                     }
                     Err(error)
@@ -188,7 +228,7 @@ impl Parser {
                 Ok(pps) => Ok(Unit::Pps { pps, raw: nal.raw }),
                 Err(error) => {
                     if let Ok(id) = peek_id(nal.payload, 0, 255) {
-                        self.pps.remove(&id);
+                        evict(&mut self.pps, id);
                     }
                     Err(error)
                 }
@@ -226,8 +266,8 @@ impl Parser {
             Ok(id) => id,
             Err(error) => if ahead.valid() { return Err(error) } else { return Err(Error::Range) },
         };
-        let Some(StoredPps { parsed: Some(pps), .. }) = self.pps.get(&id) else { return Err(Error::Missing) };
-        let Some(stored) = self.sps.get(&pps.sps_id) else { return Err(Error::Missing) };
+        let Some(Some(StoredPps { parsed: Some(pps), .. })) = self.pps.get(id as usize) else { return Err(Error::Missing) };
+        let Some(Some(stored)) = self.sps.get(pps.sps_id as usize) else { return Err(Error::Missing) };
         if raw_bytes > stored.sps.limits.max_nal_bytes {
             return Err(Error::Budget);
         }
@@ -240,8 +280,8 @@ impl Parser {
         Ok(Unit::Slice {
             nal: nal.header,
             header,
-            sps: stored.sps.clone(),
-            pps: pps.clone(),
+            sps: stored.sps.copy()?,
+            pps: pps.copy()?,
             raw: nal.raw,
         })
     }
@@ -253,11 +293,11 @@ impl Parser {
         nal: NaluHeader,
     ) -> Result<(SliceHeader, Sps, Pps), Error> {
         let id = SliceHeader::pps_id(rbsp)?;
-        let Some(StoredPps { parsed: Some(pps), .. }) = self.pps.get(&id) else { return Err(Error::Missing) };
-        let Some(stored) = self.sps.get(&pps.sps_id) else { return Err(Error::Missing) };
+        let Some(Some(StoredPps { parsed: Some(pps), .. })) = self.pps.get(id as usize) else { return Err(Error::Missing) };
+        let Some(Some(stored)) = self.sps.get(pps.sps_id as usize) else { return Err(Error::Missing) };
         let header = SliceHeader::read(rbsp, nal, &stored.sps, pps)?;
         ensure(header.pps_id == id, Error::Missing)?;
-        Ok((header, stored.sps.clone(), pps.clone()))
+        Ok((header, stored.sps.copy()?, pps.copy()?))
     }
 
     /// Parses and stores an SPS, parsing each PPS that names it again.
@@ -265,13 +305,21 @@ impl Parser {
         ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
     {
         let sps = Sps::read(&unescape(payload, self.max_bytes)?)?;
-        // Those that it can't read stay, for the next SPS of its id.
-        'sets: for (_, stored) in self.pps.iter_mut() {
-            if stored.sps_id == sps.id {
-                stored.parsed = Pps::read(&stored.rbsp, &sps).ok();
+        let stored = StoredSps { sps: sps.copy()? };
+        // Those that it can't read stay, for the next SPS of its id. Without memory for one the caller evicts the SPS of this id,
+        // so none stays paired with an SPS that it wasn't read against.
+        'sets: for slot in self.pps.iter_mut() {
+            if let Some(pps) = slot {
+                if pps.sps_id == sps.id {
+                    pps.parsed = match Pps::read(&pps.rbsp, &sps) {
+                        Ok(it) => Some(it),
+                        Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                        Err(_) => None,
+                    };
+                }
             }
         }
-        self.sps.insert(sps.id, StoredSps { sps: sps.clone() });
+        store(&mut self.sps, sps.id, stored)?;
         self.max_bytes = self.framing_budget();
         Ok(sps)
     }
@@ -285,20 +333,22 @@ impl Parser {
     {
         let rbsp = unescape(payload, self.max_bytes)?;
         let (id, sps_id) = Pps::ids(&rbsp)?;
-        let Some(stored) = self.sps.get(&sps_id) else { return Err(Error::Missing) };
+        let Some(Some(stored)) = self.sps.get(sps_id as usize) else { return Err(Error::Missing) };
         if raw_bytes > stored.sps.limits.max_nal_bytes {
             return Err(Error::Budget);
         }
         let pps = Pps::read(&rbsp, &stored.sps)?;
-        self.pps.insert(id, StoredPps { rbsp, sps_id, parsed: Some(pps.clone()) });
+        store(&mut self.pps, id, StoredPps { rbsp, sps_id, parsed: Some(pps.copy()?) })?;
         Ok(pps)
     }
 
     /// Before the unit identifies its SPS, any of the stored levels could apply.
     fn framing_budget(&self) -> usize {
         let mut largest = 0;
-        'sets: for (_, stored) in self.sps.iter() {
-            largest = largest.max(stored.sps.limits.max_nal_bytes);
+        'sets: for slot in self.sps.iter() {
+            if let Some(stored) = slot {
+                largest = largest.max(stored.sps.limits.max_nal_bytes);
+            }
         }
         // With no SPS left, no level bounds the stream yet.
         if largest == 0 { self.initial_max_bytes } else { self.initial_max_bytes.min(largest) }
@@ -306,10 +356,10 @@ impl Parser {
 }
 
 /// Reads the `ue(v)` id after `skip` bits of a parameter set's payload, as far as its damage allows, to evict the set of that id
-/// when the rest fails to parse.
+/// when the rest fails to parse. It needs no memory, so a set that found none is evicted too.
 fn peek_id(payload: &[u8], skip: u32, max: u8) -> Result<u8, Error> {
-    let (rbsp, _) = unescape_prefix(payload);
-    let mut r = BitReader::new(&rbsp)?;
+    // The longest code that may be an id ends within 5 bytes, or 7 with their escapes.
+    let mut r = BitReader::ebsp(&payload[..payload.len().min(ID_BYTES)])?;
     r.skip(skip)?;
     Ok(r.upto8(max)?)
 }

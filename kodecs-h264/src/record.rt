@@ -1,0 +1,306 @@
+//! Hashes of what owns lists, for the cases. `Vec`'s own `Hash` may allocate as far as its contract says, so none of these types has
+//! one here, and each list goes in as a slice. The patterns name every field, so none can be left out. The Rust types derive theirs.
+
+use std::hash::Hash;
+
+use crate::error::Error;
+use crate::parser::Unit;
+use crate::pps::Pps;
+use crate::scaling::Matrix;
+use crate::slice::{Marking, SliceHeader, WeightTable};
+use crate::sps::{PicOrderCnt, Sps, SpsMetadata};
+use crate::syntax_cases::Fnv;
+use crate::vui::{Hrd, Vui};
+
+/// Which of several variants there is, as a derived `Hash` starts.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+enum Variant {
+    First,
+    Second,
+    Third,
+    Fourth,
+    Fifth,
+}
+
+/// Which of two variants there is, as an `Option` or a `Result` hashes it.
+pub(crate) fn variant(second: bool, hash: &mut Fnv) {
+    if second { Variant::Second } else { Variant::First }.hash(hash);
+}
+
+/// Why something couldn't be read.
+pub(crate) fn failed(error: &Error, hash: &mut Fnv) {
+    variant(true, hash);
+    error.hash(hash);
+}
+
+pub(crate) fn hash_matrix(it: &Matrix, hash: &mut Fnv) {
+    let Matrix {
+        lists_4x4, lists_8x8,
+    } = it;
+    lists_4x4.as_slice().hash(hash);
+    lists_8x8.as_slice().hash(hash);
+}
+
+pub(crate) fn hash_hrd(it: &Hrd, hash: &mut Fnv) {
+    let Hrd {
+        bit_rate_scale, cpb_size_scale, cpbs, initial_cpb_removal_delay_length_minus1,
+        cpb_removal_delay_length_minus1, dpb_output_delay_length_minus1, time_offset_length,
+    } = it;
+    bit_rate_scale.hash(hash);
+    cpb_size_scale.hash(hash);
+    cpbs.as_slice().hash(hash);
+    initial_cpb_removal_delay_length_minus1.hash(hash);
+    cpb_removal_delay_length_minus1.hash(hash);
+    dpb_output_delay_length_minus1.hash(hash);
+    time_offset_length.hash(hash);
+}
+
+pub(crate) fn hash_vui(it: &Vui, hash: &mut Fnv) {
+    let Vui {
+        aspect_ratio, overscan_appropriate, video_signal, chroma_loc, timing, nal_hrd, vcl_hrd, low_delay_hrd,
+        pic_struct_present, restriction,
+    } = it;
+    aspect_ratio.hash(hash);
+    overscan_appropriate.hash(hash);
+    video_signal.hash(hash);
+    chroma_loc.hash(hash);
+    timing.hash(hash);
+    variant(nal_hrd.is_some(), hash);
+    if let Some(it) = nal_hrd {
+        hash_hrd(it, hash);
+    }
+    variant(vcl_hrd.is_some(), hash);
+    if let Some(it) = vcl_hrd {
+        hash_hrd(it, hash);
+    }
+    low_delay_hrd.hash(hash);
+    pic_struct_present.hash(hash);
+    restriction.hash(hash);
+}
+
+fn hash_order(it: &PicOrderCnt, hash: &mut Fnv) {
+    match it {
+        PicOrderCnt::Lsb { log2_max_lsb } => {
+            Variant::First.hash(hash);
+            log2_max_lsb.hash(hash);
+        }
+        PicOrderCnt::Cycle {
+            delta_always_zero, offset_for_non_ref_pic, offset_for_top_to_bottom_field, offset_for_ref_frame,
+        } => {
+            Variant::Second.hash(hash);
+            delta_always_zero.hash(hash);
+            offset_for_non_ref_pic.hash(hash);
+            offset_for_top_to_bottom_field.hash(hash);
+            offset_for_ref_frame.as_slice().hash(hash);
+        }
+        PicOrderCnt::Decode => Variant::Third.hash(hash),
+    }
+}
+
+pub(crate) fn hash_sps(it: &Sps, hash: &mut Fnv) {
+    let Sps {
+        profile, constraint_flags, level, limits, id, chroma_format_idc, separate_colour_plane, bit_depth_luma,
+        bit_depth_chroma, transform_bypass, scaling, log2_max_frame_num, pic_order_cnt, max_num_ref_frames,
+        gaps_in_frame_num_allowed, width_mbs, height_mbs, frame_mbs_only, mb_adaptive_frame_field,
+        direct_8x8_inference, crop, vui, max_dpb_frames,
+    } = it;
+    profile.hash(hash);
+    constraint_flags.hash(hash);
+    level.hash(hash);
+    limits.hash(hash);
+    id.hash(hash);
+    chroma_format_idc.hash(hash);
+    separate_colour_plane.hash(hash);
+    bit_depth_luma.hash(hash);
+    bit_depth_chroma.hash(hash);
+    transform_bypass.hash(hash);
+    variant(scaling.is_some(), hash);
+    if let Some(it) = scaling {
+        hash_matrix(it, hash);
+    }
+    log2_max_frame_num.hash(hash);
+    hash_order(pic_order_cnt, hash);
+    max_num_ref_frames.hash(hash);
+    gaps_in_frame_num_allowed.hash(hash);
+    width_mbs.hash(hash);
+    height_mbs.hash(hash);
+    frame_mbs_only.hash(hash);
+    mb_adaptive_frame_field.hash(hash);
+    direct_8x8_inference.hash(hash);
+    crop.hash(hash);
+    variant(vui.is_some(), hash);
+    if let Some(it) = vui {
+        hash_vui(it, hash);
+    }
+    max_dpb_frames.hash(hash);
+}
+
+pub(crate) fn hash_metadata(it: &SpsMetadata, hash: &mut Fnv) {
+    let SpsMetadata {
+        profile, constraint_flags, level, id, width, height, frame_mbs_only, log2_max_frame_num, pic_order_cnt, vui,
+    } = it;
+    profile.hash(hash);
+    constraint_flags.hash(hash);
+    level.hash(hash);
+    id.hash(hash);
+    width.hash(hash);
+    height.hash(hash);
+    frame_mbs_only.hash(hash);
+    log2_max_frame_num.hash(hash);
+    hash_order(pic_order_cnt, hash);
+    match vui {
+        Ok(it) => {
+            variant(false, hash);
+            variant(it.is_some(), hash);
+            if let Some(it) = it {
+                hash_vui(it, hash);
+            }
+        }
+        Err(error) => failed(error, hash),
+    }
+}
+
+pub(crate) fn hash_pps(it: &Pps, hash: &mut Fnv) {
+    let Pps {
+        id, sps_id, entropy_coding_mode, bottom_field_pic_order_in_frame_present, num_ref_idx_l0_default_active,
+        num_ref_idx_l1_default_active, weighted_pred, weighted_bipred_idc, pic_init_qp, pic_init_qs,
+        chroma_qp_index_offset, deblocking_filter_control_present, constrained_intra_pred, redundant_pic_cnt_present,
+        transform_8x8_mode, scaling, second_chroma_qp_index_offset,
+    } = it;
+    id.hash(hash);
+    sps_id.hash(hash);
+    entropy_coding_mode.hash(hash);
+    bottom_field_pic_order_in_frame_present.hash(hash);
+    num_ref_idx_l0_default_active.hash(hash);
+    num_ref_idx_l1_default_active.hash(hash);
+    weighted_pred.hash(hash);
+    weighted_bipred_idc.hash(hash);
+    pic_init_qp.hash(hash);
+    pic_init_qs.hash(hash);
+    chroma_qp_index_offset.hash(hash);
+    deblocking_filter_control_present.hash(hash);
+    constrained_intra_pred.hash(hash);
+    redundant_pic_cnt_present.hash(hash);
+    transform_8x8_mode.hash(hash);
+    variant(scaling.is_some(), hash);
+    if let Some(it) = scaling {
+        hash_matrix(it, hash);
+    }
+    second_chroma_qp_index_offset.hash(hash);
+}
+
+pub(crate) fn hash_weights(it: &WeightTable, hash: &mut Fnv) {
+    let WeightTable {
+        luma_log2_denom, chroma_log2_denom, l0, l1,
+    } = it;
+    luma_log2_denom.hash(hash);
+    chroma_log2_denom.hash(hash);
+    l0.as_slice().hash(hash);
+    l1.as_slice().hash(hash);
+}
+
+fn hash_marking(it: &Marking, hash: &mut Fnv) {
+    match it {
+        Marking::Idr(no_output_of_prior_pics, long_term) => {
+            Variant::First.hash(hash);
+            no_output_of_prior_pics.hash(hash);
+            long_term.hash(hash);
+        }
+        Marking::Sliding => Variant::Second.hash(hash),
+        Marking::Adaptive(ops) => {
+            Variant::Third.hash(hash);
+            ops.as_slice().hash(hash);
+        }
+    }
+}
+
+pub(crate) fn hash_slice(it: &SliceHeader, hash: &mut Fnv) {
+    let SliceHeader {
+        header_bit_size, first_mb_in_slice, slice_type_raw, slice_type, pps_id, colour_plane_id, frame_num, field_pic,
+        bottom_field, idr_pic_id, pic_order_cnt_lsb, delta_pic_order_cnt_bottom, delta_pic_order_cnt,
+        redundant_pic_cnt, direct_spatial_mv_pred, num_ref_idx_l0_active, num_ref_idx_l1_active, modification_l0,
+        modification_l1, weights, marking, cabac_init_idc, slice_qp, sp_for_switch, slice_qs,
+        disable_deblocking_filter_idc, slice_alpha_c0_offset_div2, slice_beta_offset_div2,
+    } = it;
+    header_bit_size.hash(hash);
+    first_mb_in_slice.hash(hash);
+    slice_type_raw.hash(hash);
+    slice_type.hash(hash);
+    pps_id.hash(hash);
+    colour_plane_id.hash(hash);
+    frame_num.hash(hash);
+    field_pic.hash(hash);
+    bottom_field.hash(hash);
+    idr_pic_id.hash(hash);
+    pic_order_cnt_lsb.hash(hash);
+    delta_pic_order_cnt_bottom.hash(hash);
+    delta_pic_order_cnt.hash(hash);
+    redundant_pic_cnt.hash(hash);
+    direct_spatial_mv_pred.hash(hash);
+    num_ref_idx_l0_active.hash(hash);
+    num_ref_idx_l1_active.hash(hash);
+    variant(modification_l0.is_some(), hash);
+    if let Some(it) = modification_l0 {
+        it.as_slice().hash(hash);
+    }
+    variant(modification_l1.is_some(), hash);
+    if let Some(it) = modification_l1 {
+        it.as_slice().hash(hash);
+    }
+    variant(weights.is_some(), hash);
+    if let Some(it) = weights {
+        hash_weights(it, hash);
+    }
+    variant(marking.is_some(), hash);
+    if let Some(it) = marking {
+        hash_marking(it, hash);
+    }
+    cabac_init_idc.hash(hash);
+    slice_qp.hash(hash);
+    sp_for_switch.hash(hash);
+    slice_qs.hash(hash);
+    disable_deblocking_filter_idc.hash(hash);
+    slice_alpha_c0_offset_div2.hash(hash);
+    slice_beta_offset_div2.hash(hash);
+}
+
+/// What `Parser::next` gave.
+pub(crate) fn hash_unit(it: &Result<Option<Unit<'_>>, Error>, hash: &mut Fnv) {
+    let unit = match it {
+        Ok(unit) => unit,
+        Err(error) => return failed(error, hash),
+    };
+    variant(false, hash);
+    variant(unit.is_some(), hash);
+    let Some(unit) = unit else { return };
+    match unit {
+        Unit::Sps { sps, raw } => {
+            Variant::First.hash(hash);
+            hash_sps(sps, hash);
+            raw.hash(hash);
+        }
+        Unit::Pps { pps, raw } => {
+            Variant::Second.hash(hash);
+            hash_pps(pps, hash);
+            raw.hash(hash);
+        }
+        Unit::Slice { nal, header, sps, pps, raw } => {
+            Variant::Third.hash(hash);
+            nal.hash(hash);
+            hash_slice(header, hash);
+            hash_sps(sps, hash);
+            hash_pps(pps, hash);
+            raw.hash(hash);
+        }
+        Unit::Unsupported { nal, raw } => {
+            Variant::Fourth.hash(hash);
+            nal.hash(hash);
+            raw.hash(hash);
+        }
+        Unit::Other { nal, raw } => {
+            Variant::Fifth.hash(hash);
+            nal.hash(hash);
+            raw.hash(hash);
+        }
+    }
+}

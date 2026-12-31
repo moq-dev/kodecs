@@ -60,12 +60,12 @@ pub enum Slice {
 
 impl Slice {
 	/// The start of a slice after `header`, of a P slice if `ctx.p`, at `qp`.
-	pub fn new(cabac: bool, header: BitWriter, ctx: &Context, qp: i32) -> Self {
-		if cabac {
-			Self::Cabac(Box::new(Writer::new(header, ctx.p, qp)))
+	pub fn new(cabac: bool, header: BitWriter, ctx: &Context, qp: i32) -> Result<Self, Error> {
+		Ok(if cabac {
+			Self::Cabac(Box::new(Writer::new(header, ctx.p, qp)?))
 		} else {
 			Self::Cavlc { w: header, skipped: 0 }
-		}
+		})
 	}
 
 	/// The states of a CABAC slice's contexts after the rows so far.
@@ -88,7 +88,7 @@ impl Slice {
 	pub fn append(&mut self, ctx: &Context, row: &Row) -> Result<Result<(), Overflow>, Error> {
 		match (self, row) {
 			(Self::Cavlc { w, skipped }, Row::Cavlc(row)) => row.append(ctx, skipped, w).map(Ok),
-			(Self::Cabac(w), Row::Cabac(row)) => Ok(w.append(row)),
+			(Self::Cabac(w), Row::Cabac(row)) => w.append(row),
 			_ => unreachable!("a slice's rows share its entropy coding"),
 		}
 	}
@@ -98,7 +98,7 @@ impl Slice {
 		match self {
 			Self::Cavlc { w, skipped } => api::finish_cavlc(w, skipped),
 			Self::Cabac(w) => {
-				let (mut rbsp, bins) = w.finish();
+				let (mut rbsp, bins) = w.finish()?;
 				// Its NAL unit is at least a header byte longer, or more with emulation prevention, so this may
 				// add a word or two more than it must.
 				let words = zero_words(bins, macroblocks as u64, rbsp.len() as u64 + 1);

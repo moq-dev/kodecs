@@ -1,7 +1,7 @@
 //! Annex B syntax emission (7.3.2.1.1, 7.3.2.2 and 7.3.3).
 
 use core::slice::copy_chunk_at;
-use crate::error::Error;
+use crate::error::{extend, push, Error};
 
 use crate::level::{Level, Limits, Profile};
 use crate::nal::{escape, NaluHeader, NaluType};
@@ -15,8 +15,8 @@ use crate::vui::{Hrd, Vui};
 /// The start code every written NAL unit begins with.
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
-/// Accumulates an RBSP, most significant bit first.
-#[derive(Debug, Drop, Clone)]
+/// Accumulates an RBSP, most significant bit first. Without memory it loses bits, and then gives an error in place of its bytes.
+#[derive(Drop)]
 pub struct BitWriter {
     /// The bits written, in whole words.
     bytes: Vec<u8>,
@@ -24,17 +24,22 @@ pub struct BitWriter {
     word: u64,
     /// How many bits that is, under 64.
     used: u32,
+    /// Whether there was no memory for some of the bits.
+    failed: bool,
     ghost pending: { used < 64 },
 }
 
 impl BitWriter {
-    pub fn new() -> BitWriter { BitWriter { bytes: Vec::new(), word: 0, used: 0 } }
+    pub fn new() -> BitWriter { BitWriter { bytes: Vec::new(), word: 0, used: 0, failed: false } }
 
     /// Writes the low `n` bits of `value`, under 64, and whose others are zero.
     #[inline]
     fn put(&mut self, n: u32, value: u64)
         requires { n < 64 }
-        ensures { 8 * length self.new.bytes + self.new.used ≡ 8 * length self.old.bytes + self.old.used + n }
+        ensures adds {
+            self.new.failed ≡ false → 8 * length self.new.bytes + self.new.used ≡ 8 * length self.old.bytes + self.old.used + n
+        }
+        ensures sticks { self.old.failed ≡ true → self.new.failed ≡ true }
     {
         let free = 64 - self.used;
         if n < free {
@@ -43,8 +48,9 @@ impl BitWriter {
         } else {
             // `n` is under 64, so `free` is too.
             let left = n - free;
-            self.bytes
-                .extend_from_slice(&(self.word << free | value >> left).to_be_bytes());
+            if extend(&mut self.bytes, &(self.word << free | value >> left).to_be_bytes()).is_err() {
+                self.failed = true;
+            }
             self.word = value;
             self.used = left;
         }
@@ -97,9 +103,16 @@ impl BitWriter {
     }
 
     /// Appends every bit `other` holds.
-    pub fn append(&mut self, other: &BitWriter) {
+    pub fn append(&mut self, other: &BitWriter)
+        ensures sticks { (self.old.failed ≡ true) ⊎ (other.now.failed ≡ true) → self.new.failed ≡ true }
+    {
+        if other.failed {
+            self.failed = true;
+        }
         if self.used == 0 {
-            self.bytes.extend_from_slice(&other.bytes);
+            if extend(&mut self.bytes, &other.bytes).is_err() {
+                self.failed = true;
+            }
         } else {
             for i in 0..other.bytes.len() / 4 {
                 let half = u32::from_be_bytes(copy_chunk_at(&other.bytes, 4 * i));
@@ -118,6 +131,7 @@ impl BitWriter {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.used = 0;
+        self.failed = false;
     }
 
     /// Writes zeros up to a whole byte, returning how many.
@@ -130,32 +144,45 @@ impl BitWriter {
     }
 
     /// The whole bytes written, once [`byte_aligned`](Self::byte_aligned).
-    pub fn into_bytes(mut self) -> Vec<u8> {
+    pub fn into_bytes(mut self) -> Result<Vec<u8>, Error>
+        ensures whole { (it : _) → result ≡ Ok it → self.failed ≡ false }
+    {
+        if self.failed {
+            return Err(Error::OutOfMemory);
+        }
         if self.used > 0 {
             let word = (self.word << (64 - self.used)).to_be_bytes();
-            self.bytes.extend_from_slice(&word[..self.used as usize / 8]);
+            extend(&mut self.bytes, &word[..self.used as usize / 8])?;
         }
-        self.bytes
+        Ok(self.bytes)
     }
 
     /// Writes `rbsp_trailing_bits()` (7.3.2.11).
-    pub fn trailing(mut self) -> Vec<u8> {
+    pub fn trailing(mut self) -> Result<Vec<u8>, Error> {
         self.bit(true);
         self.pad();
         self.into_bytes()
     }
 }
 
-/// Appends a start code, the NAL header byte, and the escaped RBSP.
+/// Appends a start code, the NAL header byte, and the escaped RBSP, or nothing.
 pub fn nal(header: NaluHeader, rbsp: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     let unit_type = header.type_.value();
     if header.ref_idc > 3 || unit_type > 31 {
         return Err(Error::Range);
     }
-    out.extend_from_slice(&START_CODE);
-    out.push(header.ref_idc << 5 | unit_type);
-    escape(rbsp, out);
-    Ok(())
+    let start = out.len();
+    let written = framed(header.ref_idc << 5 | unit_type, rbsp, out);
+    if written.is_err() {
+        out.truncate(start);
+    }
+    written
+}
+
+fn framed(header: u8, rbsp: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    extend(out, &START_CODE)?;
+    push(out, header)?;
+    escape(rbsp, out)
 }
 
 /// The header of a parameter set, which must be a reference (7.4.1).
@@ -359,7 +386,7 @@ fn sps_rbsp(sps: &Sps) -> Result<Vec<u8>, Error> {
     }
     w.bit(sps.vui.is_some());
     if let Some(v) = &sps.vui { vui(&mut w, v)?; }
-    Ok(w.trailing())
+    w.trailing()
 }
 
 impl Sps {
@@ -397,7 +424,7 @@ fn pps_rbsp(pps: &Pps) -> Result<Vec<u8>, Error> {
         if let Some(m) = &pps.scaling { scaling(&mut w, m, pps.transform_8x8_mode)?; }
         w.se(pps.second_chroma_qp_index_offset)?;
     }
-    Ok(w.trailing())
+    w.trailing()
 }
 
 impl Pps {
@@ -648,7 +675,7 @@ pub fn slice_bits(header: SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) ->
 pub fn write_slice(slice: SliceHeader, header: NaluHeader, sps: &Sps, pps: &Pps, out: &mut Vec<u8>) -> Result<u8, Error> {
     let mut w = slice_bits(slice, header, sps, pps)?;
     let padding = w.pad();
-    let bytes = w.into_bytes();
+    let bytes = w.into_bytes()?;
     nal(header, &bytes, out)?;
     if matches!(bytes.as_slice(), [.., 0, 0]) && matches!(out.as_slice(), [.., 0, 0, 3]) {
         out.pop();
@@ -663,7 +690,7 @@ pub fn build_sps(mut sps: Sps, width: u32, height: u32) -> Result<Sps, Error> {
     let right = (16 - width % 16) % 16;
     let bottom = (16 - height % 16) % 16;
     sps.crop = if right != 0 || bottom != 0 { Some(Crop { left: 0, right, top: 0, bottom }) } else { None };
-    let raw = nal_bytes(0x67, &sps_rbsp(&sps)?);
+    let raw = nal_bytes(0x67, &sps_rbsp(&sps)?)?;
     let built = Sps::parse(&raw, raw.len())?;
     let requested = Level::new(sps.level.value());
     if Limits::new(sps.profile, sps.constraint_flags & 0x10 != 0, requested).is_ok()
@@ -674,16 +701,16 @@ pub fn build_sps(mut sps: Sps, width: u32, height: u32) -> Result<Sps, Error> {
     Ok(built)
 }
 
-fn nal_bytes(header: u8, rbsp: &[u8]) -> Vec<u8> {
+fn nal_bytes(header: u8, rbsp: &[u8]) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    bytes.push(header);
-    escape(rbsp, &mut bytes);
-    bytes
+    push(&mut bytes, header)?;
+    escape(rbsp, &mut bytes)?;
+    Ok(bytes)
 }
 
 fn parameter_sets(parser: &mut Parser, sps: &Sps, pps: &Pps) -> Result<Pps, Error> {
-    let seq = nal_bytes(0x67, &sps_rbsp(sps)?);
-    let pic = nal_bytes(0x68, &pps_rbsp(pps)?);
+    let seq = nal_bytes(0x67, &sps_rbsp(sps)?)?;
+    let pic = nal_bytes(0x68, &pps_rbsp(pps)?)?;
     parser.parse(&seq)?;
     match parser.parse(&pic)? {
         Unit::Pps { pps, .. } => Ok(pps),
@@ -709,7 +736,7 @@ pub fn build_slice(mut header: SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pp
     w.bit(true);
     let mut parser = Parser::new(4_294_967_295);
     parameter_sets(&mut parser, sps, pps)?;
-    let slice = nal_bytes(nal.ref_idc << 5 | nal.type_.value(), &w.trailing());
+    let slice = nal_bytes(nal.ref_idc << 5 | nal.type_.value(), &w.trailing()?)?;
     match parser.parse(&slice)? {
         Unit::Slice { header, .. } => Ok(header),
         _ => Err(Error::Unsupported),

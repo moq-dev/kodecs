@@ -5,7 +5,7 @@ use crate::reader::Reader;
 use crate::error::Error;
 
 /// How a macroblock is predicted (Tables 7-11, 7-13, and 7-14).
-#[derive(Drop, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Drop, Clone, Copy, PartialEq, Eq)]
 pub enum MbKind {
     /// `I_NxN`: four 8x8 or sixteen 4x4 blocks, each with its own mode.
     INxN,
@@ -92,7 +92,7 @@ pub fn b_sub_mb_type(sub: u8) -> (u8, u8) {
 }
 
 /// A parsed macroblock.
-#[derive(Drop, Debug, Clone)]
+#[derive(Drop, Clone)]
 pub struct Mb {
     /// `mb_type`.
     pub kind: MbKind,
@@ -195,7 +195,7 @@ impl Mb {
 }
 
 /// What parsing a macroblock needs from its slice and neighbours.
-#[derive(Drop, Debug, Clone, Copy)]
+#[derive(Drop, Clone, Copy)]
 pub struct MbContext {
     /// A P or B slice, rather than an I slice.
     pub p: bool,

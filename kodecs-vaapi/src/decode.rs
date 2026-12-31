@@ -390,7 +390,7 @@ impl DecodeError {
 			Error::AvcSyntax(_, source) | Error::H264(source) => match source {
 				Avc::Unsupported => Unsupported,
 				Avc::Missing | Avc::Reference => MissingReference,
-				Avc::Level | Avc::Budget | Avc::MaxLevel => Limit,
+				Avc::Level | Avc::Budget | Avc::MaxLevel | Avc::OutOfMemory => Limit,
 				_ => Malformed,
 			},
 			Error::QueueFull => QueueFull,

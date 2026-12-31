@@ -77,7 +77,7 @@ fn check_matches_equations() {
 			top_left: on & 4 != 0,
 			top_right: on & 8 != 0,
 		};
-		let mut plane = Plane::new(16, 16);
+		let mut plane = Plane::allocate(16, 16).unwrap();
 		let (x, y) = (rng.below(17 - n as u64) as usize, rng.below(17 - n as u64) as usize);
 		// The block and all around it.
 		let around = |r: usize| (0..4 * n).map(move |c| (r, c));

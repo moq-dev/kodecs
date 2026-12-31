@@ -16,7 +16,7 @@ fn unwind_safety() {
 
 /// A padded plane of random samples.
 fn noise(rng: &mut Rng, width: usize, height: usize) -> Plane {
-	let mut plane = Plane::new(width, height);
+	let mut plane = Plane::allocate(width, height).unwrap();
 	for y in 0..height {
 		for x in 0..width {
 			plane.data[(y + PAD) * plane.stride + x + PAD] = rng.next() as u8;

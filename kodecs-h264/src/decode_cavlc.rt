@@ -3,7 +3,7 @@ use crate::decode_tables::{ROOTS, VLC};
 use crate::error::Error;
 use crate::reader::Reader;
 
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum CavlcBlock { Full, Ac, ChromaDc }
 
 impl CavlcBlock {

@@ -66,7 +66,7 @@ fn interpolate_refuses_blocks_outside_its_planes() {
 		let run = || interpolate(&kernels, Write::Put, &mut dst, stride, plane, block, [2, 2]);
 		std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err()
 	};
-	let plane = Plane::new(32, 32);
+	let plane = Plane::allocate(32, 32).unwrap();
 	let block = Block {
 		x: 8,
 		y: 8,
@@ -114,7 +114,7 @@ fn matches_the_equations(vectors: Vectors) {
 	let kernels = [Kernels::Scalar, Kernels::Simd];
 	let mut rng = crate::rng::Rng::new(5);
 	let (width, height) = (24, 20);
-	let mut plane = Plane::new(width, height);
+	let mut plane = Plane::allocate(width, height).unwrap();
 	// Extremes as well as noise, so the filters clip both ways.
 	for y in 0..height {
 		for x in 0..width {
@@ -197,7 +197,7 @@ fn matches_the_equations(vectors: Vectors) {
 fn extend_replicates_edges() {
 	let mut rng = crate::rng::Rng::new(3);
 	for (width, height) in [(1, 1), (3, 5), (16, 16), (37, 9)] {
-		let mut plane = Plane::new(width, height);
+		let mut plane = Plane::allocate(width, height).unwrap();
 		for y in 0..height {
 			for x in 0..width {
 				plane.data[(y + PAD) * plane.stride + x + PAD] = rng.next() as u8;

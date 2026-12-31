@@ -2,8 +2,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.kodecs_h264.types use
     level-Limits, parser-Parser, parser-StoredPps, parser-StoredSps, parser-Unit, pps-Pps, scaling-Matrix, slice-SliceHeader, sps-Crop, sps-PicOrderCnt, sps-Sps, vui-Hrd, vui-Vui
 pub from Rattle.kodecs_h264.types use Adaptive, Cycle, Lsb, Pps, Slice, Sps
-from Rattle.core.specs.Traits.Cmp use nat_cmp
-from Rattle.std.specs.Collections.BTree use entries, lookup
+from Rattle.core.specs.Sequences.Slice use HasAt
 from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌, ◌≤ℤ◌
 from native.Bool use eqb
 from native.List use length
@@ -98,8 +97,8 @@ HeaderWithin sps it =
 abbrev pub SliceWithin : parser-Parser → slice-SliceHeader → Type 0
 SliceWithin parser it =
     (named : parser-StoredPps) × (pps : pps-Pps) × (stored : parser-StoredSps)
-    × (lookup (nat_cmp it.pps_id) (entries parser.pps) ≡ Some named) × (named.parsed ≡ Some pps)
-    × (lookup (nat_cmp pps.sps_id) (entries parser.sps) ≡ Some stored)
+    × HasAt parser.pps it.pps_id (Some named) × (named.parsed ≡ Some pps)
+    × HasAt parser.sps pps.sps_id (Some stored)
     × HeaderWithin stored.sps it
 
 -- What a unit holds is within the limits, given the parser as it is after that unit.

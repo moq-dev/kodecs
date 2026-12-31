@@ -51,7 +51,7 @@ pub struct PocHeader {
 }
 
 /// The fields clause 7.4.1.2.4 compares between primary H.264 pictures.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct PictureId {
     pub frame_num: u32,
     pub pps_id: u8,
@@ -106,7 +106,7 @@ impl PictureId {
 }
 
 /// The derived H.264 picture order counts.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct PocOutput {
     /// `TopFieldOrderCnt` from 8.2.1.
     pub top_field_order_cnt: i64,
@@ -121,11 +121,11 @@ pub struct PocOutput {
 }
 
 /// A state transition returned by [`PocTracker::picture`].
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct PocUpdate { pub next: PocTracker }
 
 /// H.264 8.2.1 picture order state.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct PocTracker {
     pub frame_num: u32,
     pub frame_offset: i64,

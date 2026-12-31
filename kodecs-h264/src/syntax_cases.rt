@@ -3,8 +3,10 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::error::{extend, Error};
 use crate::nal::{Nalu, NaluType};
 use crate::parser::{Parser, Unit};
+use crate::record::{failed, hash_metadata, hash_pps, hash_sps, hash_unit, variant};
 use crate::sps::{Sps, SpsMetadata};
 
 /// The most bytes of a unit.
@@ -32,22 +34,32 @@ impl Hasher for Fnv {
 
 /// A hash of all that an Annex B stream says.
 pub fn stream_cases(bytes: &[u8]) -> u64 {
+    stream(bytes).unwrap_or(0)
+}
+
+fn stream(bytes: &[u8]) -> Result<u64, Error> {
     let mut hash = Fnv::new();
     let mut parser = Parser::new(MAX_BYTES);
     let mut stream = bytes;
     'units: loop {
         let before = stream;
         let (unit, rest) = parser.next(stream);
-        unit.hash(&mut hash);
+        hash_unit(&unit, &mut hash);
         rest.len().hash(&mut hash);
         parser.max_nal_bytes().hash(&mut hash);
         match unit {
             Ok(None) => break,
             Ok(Some(Unit::Sps { sps, .. })) => {
                 sps.check_decoder_scope().hash(&mut hash);
-                parser.sps(sps.id).hash(&mut hash);
+                let stored = parser.sps(sps.id)?;
+                variant(stored.is_some(), &mut hash);
+                if let Some(it) = &stored { hash_sps(it, &mut hash); }
             }
-            Ok(Some(Unit::Pps { pps, .. })) => parser.pps(pps.id).hash(&mut hash),
+            Ok(Some(Unit::Pps { pps, .. })) => {
+                let stored = parser.pps(pps.id)?;
+                variant(stored.is_some(), &mut hash);
+                if let Some(it) = &stored { hash_pps(it, &mut hash); }
+            }
             _ => {}
         }
         if let Ok(Some((nal, _))) = Nalu::next(before, MAX_BYTES) {
@@ -55,10 +67,22 @@ pub fn stream_cases(bytes: &[u8]) -> u64 {
             if nal.header.type_ == NaluType::Sps {
                 // With its header, which has the same bits but for those of `nal_ref_idc`.
                 let mut unit = Vec::new();
-                unit.push(0x67);
-                unit.extend_from_slice(nal.payload);
-                Sps::parse(&unit, MAX_BYTES).hash(&mut hash);
-                SpsMetadata::parse(&unit, MAX_BYTES).hash(&mut hash);
+                extend(&mut unit, &[0x67])?;
+                extend(&mut unit, nal.payload)?;
+                match Sps::parse(&unit, MAX_BYTES) {
+                    Ok(it) => {
+                        variant(false, &mut hash);
+                        hash_sps(&it, &mut hash);
+                    }
+                    Err(error) => failed(&error, &mut hash),
+                }
+                match SpsMetadata::parse(&unit, MAX_BYTES) {
+                    Ok(it) => {
+                        variant(false, &mut hash);
+                        hash_metadata(&it, &mut hash);
+                    }
+                    Err(error) => failed(&error, &mut hash),
+                }
             }
         }
         // Only a unit over the budget takes nothing, and it empties the stream.
@@ -67,5 +91,5 @@ pub fn stream_cases(bytes: &[u8]) -> u64 {
         }
         stream = rest;
     }
-    hash.finish()
+    Ok(hash.finish())
 }

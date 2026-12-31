@@ -1,6 +1,8 @@
 //! The RBSP bit reader (7.2): fixed-length and Exp-Golomb codes (9.1), and emulation
 //! prevention removal (7.4.1).
 
+use std::alloc::{Layout, handle_alloc_error};
+
 /// Why a NAL unit failed to parse.
 pub use crate::api::Error;
 
@@ -21,6 +23,7 @@ impl std::fmt::Display for Error {
 			Self::MaxLevel => "the stream's level is above the configured maximum",
 			Self::NoStartCode => "an access unit opens with no Annex B start code",
 			Self::SecondPicture => "an access unit holds a second picture",
+			Self::OutOfMemory => "out of memory",
 		};
 		f.write_str(message)
 	}
@@ -142,9 +145,12 @@ impl<'a> BitReader<'a> {
 }
 
 /// Removes emulation prevention bytes as [`unescape`] does, stopping at the first damaged sequence.
+/// Without memory for them it returns no bytes and [`Error::OutOfMemory`].
 pub fn unescape_prefix(ebsp: &[u8]) -> (Vec<u8>, Result<(), Error>) {
-	let (out, whole) = crate::api::unescape_prefix(ebsp);
-	(out, whole.then_some(()).ok_or(Error::Range))
+	match crate::api::unescape_prefix(ebsp) {
+		Ok((out, whole)) => (out, whole.then_some(()).ok_or(Error::Range)),
+		Err(error) => (Vec::new(), Err(error)),
+	}
 }
 
 /// Removes emulation prevention bytes (7.4.1).
@@ -155,9 +161,17 @@ pub fn unescape(ebsp: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
 	crate::api::unescape(ebsp, max_bytes)
 }
 
-/// Appends an RBSP to `out` with emulation prevention (7.4.1).
+/// Appends an RBSP to `out` with emulation prevention (7.4.1). Without memory for it, this ends as
+/// growing any [`Vec`] does, in [`handle_alloc_error`].
 pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
-	crate::api::escape(rbsp, out);
+	if crate::api::escape(rbsp, out).is_err() {
+		out_of_memory(rbsp.len());
+	}
+}
+
+/// Ends an infallible call that found no memory for about `bytes`, as the standard library's do.
+pub(super) fn out_of_memory(bytes: usize) -> ! {
+	handle_alloc_error(Layout::array::<u8>(bytes).unwrap_or(Layout::new::<u8>()))
 }
 
 #[cfg(test)]

@@ -19,10 +19,6 @@ pub use crate::api::Plane;
 pub const PAD: usize = 32;
 
 impl Plane {
-	pub fn new(width: usize, height: usize) -> Self {
-		Self::allocate(width, height).expect("bounded coded dimensions")
-	}
-
 	pub fn extend(&mut self) {
 		assert!(
 			crate::api::extend_plane(&mut self.data, self.width, self.height, self.stride),

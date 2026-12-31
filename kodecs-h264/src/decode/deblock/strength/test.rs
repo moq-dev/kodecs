@@ -36,9 +36,9 @@ fn check_matches_blocks() {
 	let mut seen = [0; 5];
 	for _ in 0..50_000 {
 		let mut motion = Motion::new();
-		motion.reset(4);
+		motion.reset_motion(4).unwrap();
 		let mut mbs = Mbs::default();
-		mbs.reset(2, 2);
+		mbs.reset_picture(2, 2).unwrap();
 		let (intra, pictures, lists) = (rng.below(3) == 0, 1 + rng.below(2), 1 + rng.below(3));
 		let spread = [1, 2, 4, 12][rng.below(4) as usize];
 		let centre = [0, i16::MIN, i16::MAX][rng.below(3) as usize];

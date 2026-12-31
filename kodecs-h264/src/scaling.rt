@@ -2,7 +2,7 @@
 
 use rbsp::bits::BitReader;
 
-use crate::error::Error;
+use crate::error::{copied, extend, Error};
 
 /// `Default_4x4_Intra`, in zig-zag scan order (Table 7-3).
 const DEFAULT_4X4_INTRA: [u8; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42];
@@ -22,7 +22,7 @@ const DEFAULT_8X8_INTER: [u8; 64] = [
 ];
 
 /// The scaling lists: six 4x4, and two 8x8 or, in 4:4:4, six, each in scan order.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Matrix {
     /// Lists 0 to 5, 16 entries each, concatenated.
     pub lists_4x4: Vec<u8>,
@@ -64,8 +64,7 @@ fn append<const N: usize>(
     ensures longer { result ≡ Ok _ → length out.new ≡ length out.old + N }
 {
     let read = if coded && r.flag()? { list::<N>(r)?.unwrap_or(*default) } else { absent };
-    out.extend_from_slice(&read);
-    Ok(())
+    extend(out, &read)
 }
 
 /// `N` entries from `start` on.
@@ -78,6 +77,12 @@ fn part<const N: usize>(lists: &[u8], start: usize) -> [u8; N]
 }
 
 impl Matrix {
+    pub(crate) fn copy(&self) -> Result<Matrix, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Matrix { lists_4x4: copied(&self.lists_4x4)?, lists_8x8: copied(&self.lists_8x8)? })
+    }
+
     /// Reads `count` present-flagged scaling lists (8 or 12 for an SPS; 6, 8, or 12 for a PPS), resolving absent and default
     /// ones by fall-back rule A without `fallback` (an SPS's) or rule B with it (a PPS's, falling back to its SPS's lists). The
     /// matrix holds six 8x8 lists when `chroma_444`, else two.

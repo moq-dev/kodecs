@@ -25,12 +25,6 @@ impl std::fmt::Debug for Format {
 	}
 }
 
-impl Motion {
-	pub fn reset(&mut self, n: usize) {
-		assert!(self.reset_motion(n), "macroblock count within MaxFS");
-	}
-}
-
 /// A decoded 8-bit 4:2:0 frame. The planes retain the coded size and
 /// motion-compensation padding. Its accessors apply the SPS cropping.
 #[derive(Debug, Clone)]
@@ -70,17 +64,17 @@ pub struct PlaneRef<'a> {
 }
 
 impl Picture {
-	pub(crate) fn new(format: &Format, tag: u64) -> Self {
-		let planes = [false, true, true].map(|chroma| {
+	pub(crate) fn new(format: &Format, tag: u64) -> Result<Self, Error> {
+		let plane = |chroma| {
 			let (width, height) = format.coded(chroma);
-			Plane::new(width, height)
-		});
-		Self {
-			planes,
+			Plane::allocate(width, height)
+		};
+		Ok(Self {
+			planes: [plane(false)?, plane(true)?, plane(true)?],
 			format: *format,
 			tag,
 			motion: Motion::new(),
-		}
+		})
 	}
 
 	pub(super) fn reuse(mut self, format: &Format, tag: u64) -> Option<Self> {

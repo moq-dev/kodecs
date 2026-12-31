@@ -2,13 +2,13 @@
 
 use rbsp::bits::BitReader;
 
-use crate::error::{ensure, Error};
+use crate::error::{copied, ensure, push, Error};
 use crate::nal::{NaluHeader, NaluType};
 use crate::pps::Pps;
 use crate::sps::{PicOrderCnt, Sps};
 
 /// One `ref_pic_list_modification()` operation (7.3.3.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Modification {
     /// `modification_of_pic_nums_idc`: 0 to 2.
     pub idc: u8,
@@ -17,7 +17,7 @@ pub struct Modification {
 }
 
 /// One reference's explicit weights (7.3.3.2), or their inferred defaults.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Weight {
     /// `luma_weight_lX`, in -128..=127, or `2^luma_log2_weight_denom`.
     pub luma_weight: i32,
@@ -30,7 +30,7 @@ pub struct Weight {
 }
 
 /// `pred_weight_table()` (7.3.3.2).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct WeightTable {
     /// `luma_log2_weight_denom`, up to 7.
     pub luma_log2_denom: u8,
@@ -43,7 +43,7 @@ pub struct WeightTable {
 }
 
 /// One `memory_management_control_operation` (7.3.3.3).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Mmco {
     /// 1: unmark the short-term picture `difference_of_pic_nums_minus1 + 1` back.
     ForgetShort(u32),
@@ -61,7 +61,7 @@ pub enum Mmco {
 }
 
 /// `dec_ref_pic_marking()` (7.3.3.3).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub enum Marking {
     /// An IDR picture's `no_output_of_prior_pics_flag` and `long_term_reference_flag`.
     Idr(bool, bool),
@@ -73,7 +73,7 @@ pub enum Marking {
 }
 
 /// `slice_type % 5` (Table 7-6).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum SliceType {
     /// P: list 0 prediction.
     P,
@@ -88,7 +88,7 @@ pub enum SliceType {
 }
 
 /// A slice header (7.3.3).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct SliceHeader {
     /// Size of the NAL and slice headers in bits, excluding emulation prevention bytes.
     pub header_bit_size: usize,
@@ -369,7 +369,7 @@ fn modifications(r: &mut BitReader<'_>, active: u8, max_pic_num: u32) -> Result<
         if idc == 3 {
             return Ok(Some(ops));
         }
-        ops.push(Modification { idc, value: if idc == 2 { r.code()? } else { r.upto(max_pic_num - 1)? } });
+        push(&mut ops, Modification { idc, value: if idc == 2 { r.code()? } else { r.upto(max_pic_num - 1)? } })?;
     }
     ensure(r.upto(3)? == 3, Error::Range)?;
     Ok(Some(ops))
@@ -403,7 +403,7 @@ impl Weight {
     {
         let mut all = Vec::new();
         'weights: for i in 0..count {
-            all.push(Weight::read(r, luma, chroma)?);
+            push(&mut all, Weight::read(r, luma, chroma)?)?;
         }
         Ok(all)
     }
@@ -428,6 +428,16 @@ impl WeightTable {
 }
 
 impl Marking {
+    pub(crate) fn copy(&self) -> Result<Marking, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(match self {
+            Marking::Idr(no_output_of_prior_pics, long_term) => Marking::Idr(*no_output_of_prior_pics, *long_term),
+            Marking::Sliding => Marking::Sliding,
+            Marking::Adaptive(ops) => Marking::Adaptive(copied(ops)?),
+        })
+    }
+
     /// Reads `dec_ref_pic_marking()` (7.3.3.3) of a frame, or of a field when `field`.
     fn read(r: &mut BitReader<'_>, idr: bool, refs: u8, field: bool) -> Result<Marking, Error>
         requires { refs ≤ 16 }
@@ -459,14 +469,15 @@ impl Marking {
                 _ => cleared,
             };
             ensure(!again, Error::Range)?;
-            ops.push(match op {
+            let command = match op {
                 1 => Mmco::ForgetShort(r.code()?),
                 2 => Mmco::ForgetLong(r.code()?),
                 3 => Mmco::ShortToLong(r.code()?, long_term_frame_idx(r, refs)?),
                 4 => Mmco::MaxLong(r.upto(refs as u32)?),
                 5 => Mmco::ForgetAll,
                 _ => Mmco::CurrentToLong(long_term_frame_idx(r, refs)?),
-            });
+            };
+            push(&mut ops, command)?;
             moved = moved || op <= 3;
             limited = limited || op == 4;
             cleared = cleared || op == 5;

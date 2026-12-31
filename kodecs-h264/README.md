@@ -225,9 +225,16 @@ and overflow checks that the proofs make redundant.
 The `no_more` entries in its and `rbsp`'s `specs/Allows.antt` rule out heap allocation and
 system calls in the Rattle MIR for the decoded picture buffer, the CABAC engine, all of slice
 decoding and the decoder's policy, transform and quantization, and the other encoder kernels.
-The syntax parser, deblocking, picture allocation, and encoder writers still allow allocation.
-So does the Rust `dpb` wrapper, which boxes
-its state and returns lists as `Vec`s. Tests cover the Rust adapters.
+The rest of the core, which is the syntax parser, picture allocation and encoder writers, is held to
+`fallible_allocations`: an allocation that fails is
+`Error::OutOfMemory` rather than an abort. `tests/out_of_memory.rs` fails allocations one at a time and
+checks that a parameter set there was no memory for is forgotten, that a picture is reported lost,
+and that a frame the encoder failed on can be coded again as if it had never been tried.
+
+The Rust shell is outside that. Its own allocations, such as the encoder's cache of half samples, up to
+three luma planes for each reference, a unit received in pieces, each `Arc<Sps>` and the lists of the
+`dpb` wrapper, end the process without memory as any `Vec` does, and so do the calls that can't return an error: `escape` and cloning a `Parser`.
+Tests cover the Rust adapters.
 
 The [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same

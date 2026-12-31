@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::api;
 
-use super::bits::Error;
+use super::bits::{Error, out_of_memory};
 use super::nal::{Nalu, NaluHeader};
 use super::pps::Pps;
 use super::slice::SliceHeader;
@@ -66,7 +66,7 @@ pub enum Unit<'a> {
 
 /// The parameter sets a stream has sent, by id.
 pub struct Parser {
-	// Keep the two generated maps out of enclosing decoder enums.
+	// Keep the generated parser out of enclosing decoder enums.
 	inner: Box<api::Parser>,
 	sps: Vec<Option<Arc<Sps>>>,
 	pps: Vec<Option<Arc<Pps>>>,
@@ -75,7 +75,8 @@ pub struct Parser {
 impl Clone for Parser {
 	fn clone(&self) -> Self {
 		Self {
-			inner: Box::new(self.inner.copy()),
+			// `Clone` can't fail, so this ends as cloning any `Vec` does without memory.
+			inner: Box::new(self.inner.copy().unwrap_or_else(|_| out_of_memory(size_of::<Sps>()))),
 			sps: self.sps.clone(),
 			pps: self.pps.clone(),
 		}
@@ -119,54 +120,74 @@ impl Parser {
 	}
 
 	/// Refreshes the compatibility references after an operation that may replace or evict sets.
-	fn refresh(&mut self) {
+	/// One there is no memory to copy is left out rather than stale, and fails the refresh.
+	fn refresh(&mut self) -> Result<(), Error> {
+		let mut refreshed = Ok(());
 		for (id, slot) in self.sps.iter_mut().enumerate() {
 			let next = self.inner.sps(u8::try_from(id).expect("32 SPS entries"));
+			let next = next.unwrap_or_else(|error| {
+				refreshed = Err(error);
+				None
+			});
 			let keep = next
 				.as_ref()
 				.and_then(|sps| slot.as_ref().filter(|current| current.as_ref() == sps).cloned());
 			*slot = keep.or_else(|| next.map(Arc::new));
 		}
-		self.refresh_pps();
+		self.refresh_pps().and(refreshed)
 	}
 
 	// Replacing an SPS can change, invalidate or restore any PPS that names it.
-	fn refresh_pps(&mut self) {
+	fn refresh_pps(&mut self) -> Result<(), Error> {
+		let mut refreshed = Ok(());
 		for (id, slot) in self.pps.iter_mut().enumerate() {
 			let next = self.inner.pps(u8::try_from(id).expect("256 PPS entries"));
+			let next = next.unwrap_or_else(|error| {
+				refreshed = Err(error);
+				None
+			});
 			let keep = next
 				.as_ref()
 				.and_then(|pps| slot.as_ref().filter(|current| current.as_ref() == pps).cloned());
 			*slot = keep.or_else(|| next.map(Arc::new));
 		}
+		refreshed
 	}
 
-	fn cache_unit(&mut self, unit: &api::Unit<'_>) {
+	fn cache_unit(&mut self, unit: &api::Unit<'_>) -> Result<(), Error> {
 		match unit {
 			// Every SPS NAL starts a new parameter-set generation, including an
 			// identical retransmission. A picture that already began must reject a
 			// continuation parsed against that new generation.
 			api::Unit::Sps { sps, .. } => {
 				self.sps[usize::from(sps.id)] = Some(Arc::new(sps.clone()));
-				self.refresh_pps();
+				self.refresh_pps()?;
 			}
-			api::Unit::Pps { pps, .. } => self.pps[usize::from(pps.id)] = Some(self.arc_pps(pps.clone())),
+			api::Unit::Pps { pps, .. } => {
+				self.arc_pps(pps.clone());
+			}
 			api::Unit::Slice { .. } | api::Unit::Unsupported { .. } | api::Unit::Other { .. } => {}
 		}
+		Ok(())
 	}
 
-	fn arc_sps(&self, sps: Sps) -> Arc<Sps> {
-		self.sps(sps.id).cloned().unwrap_or_else(|| Arc::new(sps))
+	/// The stored reference to `sps`. Refills a slot that a refresh had no memory for, so that later
+	/// slices share one.
+	fn arc_sps(&mut self, sps: Sps) -> Arc<Sps> {
+		let slot = &mut self.sps[usize::from(sps.id)];
+		slot.get_or_insert_with(|| Arc::new(sps)).clone()
 	}
 
-	fn arc_pps(&self, pps: Pps) -> Arc<Pps> {
-		match self.pps(pps.id) {
+	/// The stored reference to `pps`, refilled as [`arc_sps`](Self::arc_sps) does.
+	fn arc_pps(&mut self, pps: Pps) -> Arc<Pps> {
+		let slot = &mut self.pps[usize::from(pps.id)];
+		match slot {
 			Some(current) if current.as_ref() == &pps => current.clone(),
-			_ => Arc::new(pps),
+			_ => slot.insert(Arc::new(pps)).clone(),
 		}
 	}
 
-	fn unit<'a>(&self, unit: api::Unit<'a>) -> Unit<'a> {
+	fn unit<'a>(&mut self, unit: api::Unit<'a>) -> Unit<'a> {
 		match unit {
 			api::Unit::Sps { sps, raw } => Unit::Sps {
 				sps: self.arc_sps(sps),
@@ -200,12 +221,12 @@ impl Parser {
 		*stream = rest;
 		match result {
 			Ok(Some(unit)) => {
-				self.cache_unit(&unit);
+				self.cache_unit(&unit)?;
 				Ok(Some(self.unit(unit)))
 			}
 			Ok(None) => Ok(None),
 			Err(error) => {
-				self.refresh();
+				self.refresh()?;
 				Err(error)
 			}
 		}
@@ -215,11 +236,11 @@ impl Parser {
 	pub fn parse<'a>(&mut self, nal: &'a [u8]) -> Result<Unit<'a>, Error> {
 		match self.inner.parse(nal) {
 			Ok(unit) => {
-				self.cache_unit(&unit);
+				self.cache_unit(&unit)?;
 				Ok(self.unit(unit))
 			}
 			Err(error) => {
-				self.refresh();
+				self.refresh()?;
 				Err(error)
 			}
 		}
@@ -229,11 +250,11 @@ impl Parser {
 	pub fn parse_unit<'a>(&mut self, nal: Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, Error> {
 		match self.inner.parse_unit_raw(nal.raw, raw_bytes) {
 			Ok(unit) => {
-				self.cache_unit(&unit);
+				self.cache_unit(&unit)?;
 				Ok(self.unit(unit))
 			}
 			Err(error) => {
-				self.refresh();
+				self.refresh()?;
 				Err(error)
 			}
 		}

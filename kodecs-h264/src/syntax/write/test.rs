@@ -13,7 +13,7 @@ fn exp_golomb_round_trips() {
 	for v in signed {
 		w.se(v).unwrap();
 	}
-	let bytes = w.trailing();
+	let bytes = w.trailing().unwrap();
 	let mut r = BitReader::rbsp(&bytes).unwrap();
 	for v in unsigned {
 		assert_eq!(r.read_ue(), Ok(v));
@@ -32,7 +32,7 @@ fn writer_known_vector() {
 	w.ue(0).unwrap();
 	w.ue(1).unwrap();
 	w.se(-1).unwrap();
-	assert_eq!(w.trailing(), [0xa7]);
+	assert_eq!(w.trailing().unwrap(), [0xa7]);
 }
 
 #[cfg(feature = "encode")]
@@ -91,7 +91,7 @@ fn writes_match_single_bits() {
 		want.push(true);
 		want.resize(want.len().next_multiple_of(8), false);
 		let bits = |byte: u8| (0..8).rev().map(move |i| byte >> i & 1 == 1);
-		assert!(all.trailing().into_iter().flat_map(bits).eq(want));
+		assert!(all.trailing().unwrap().into_iter().flat_map(bits).eq(want));
 	}
 }
 

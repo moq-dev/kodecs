@@ -10,7 +10,7 @@ fn matches_the_decoder() {
 	each_vectors(|vectors| {
 		let mut rng = Rng::new(1);
 		for n in 0..3200 {
-			let mut plane = Plane::new(16, 16);
+			let mut plane = Plane::allocate(16, 16).unwrap();
 			for sample in &mut plane.data {
 				*sample = rng.next() as u8;
 			}

@@ -17,6 +17,10 @@ const MAX_BYTES: usize = 0x100_0000;
 
 /// A hash of what each unit of an Annex B stream writes back as, and of its slices' order counts.
 pub fn write_cases(bytes: &[u8]) -> u64 {
+    units(bytes).unwrap_or(0)
+}
+
+fn units(bytes: &[u8]) -> Result<u64, Error> {
     let mut hash = Fnv::new();
     let mut parser = Parser::new(MAX_BYTES);
     let mut tracker = PocTracker::seeded_h264(0, 0, 0, 0, 0, false);
@@ -52,7 +56,8 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
                 if let Ok(offset) = offset {
                     PocTracker::inferred_fields(&sps.pic_order_cnt, offset, header.frame_num).hash(&mut hash);
                 }
-                match tracker.picture(nal, poc, &sps, header.marking.clone()) {
+                let marking = match &header.marking { Some(it) => Some(it.copy()?), None => None };
+                match tracker.picture(nal, poc, &sps, marking) {
                     Ok((output, update)) => {
                         output.top_field_order_cnt.hash(&mut hash);
                         output.bottom_field_order_cnt.hash(&mut hash);
@@ -67,12 +72,12 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
             }
             _ => {}
         }
-        out.hash(&mut hash);
+        out.as_slice().hash(&mut hash);
         // Only a unit over the budget takes nothing, and it empties the stream.
         if rest.len() >= stream.len() { break; }
         stream = rest;
     }
-    hash.finish()
+    Ok(hash.finish())
 }
 
 /// A hash of a slice of CAVLC rows of three macroblocks. Each byte selects one and supplies its
@@ -81,7 +86,7 @@ pub fn cavlc_cases(script: &[u8]) -> u64 {
     match rows(script) {
         Ok(rbsp) => {
             let mut hash = Fnv::new();
-            rbsp.hash(&mut hash);
+            rbsp.as_slice().hash(&mut hash);
             hash.finish()
         }
         Err(_) => 0,

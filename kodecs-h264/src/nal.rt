@@ -3,11 +3,11 @@
 use rbsp::annex_b;
 use rbsp::bits::BitReader;
 
-use crate::error::{out_of_memory, Error};
+use crate::error::Error;
 
 /// `nal_unit_type` (Table 7-1).
 #[non_exhaustive]
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum NaluType {
     /// A slice of a non-IDR picture.
     Slice,
@@ -54,7 +54,7 @@ pub enum NaluType {
 }
 
 /// The one-byte header of a NAL unit (7.3.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct NaluHeader {
     /// `nal_ref_idc`: zero when the NAL unit is not used for reference.
     pub ref_idc: u8,
@@ -64,7 +64,7 @@ pub struct NaluHeader {
 
 /// A borrowed NAL unit without its start code or transport padding.
 #[non_exhaustive]
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Nalu<'a> {
     /// The reference indication and unit type from the first byte.
     pub header: NaluHeader,
@@ -197,26 +197,20 @@ pub fn unescape(payload: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error>
     if payload.len() > max_bytes {
         return Err(Error::Budget);
     }
-    let (out, whole) = unescape_prefix(payload);
+    let (out, whole) = unescape_prefix(payload)?;
     if whole { Ok(out) } else { Err(Error::Range) }
 }
 
 /// As [`unescape`], but stops at the first sequence 7.4.1 forbids and gives the RBSP before it, and `false`.
-pub fn unescape_prefix(payload: &[u8]) -> (Vec<u8>, bool)
-    ensures { length result.0 ≤ length payload.now }
+pub fn unescape_prefix(payload: &[u8]) -> Result<(Vec<u8>, bool), Error>
+    ensures { (it : _) → result ≡ Ok it → length it.0 ≤ length payload.now }
 {
-    match rbsp::escape::unescape(payload) {
-        Ok(it) => it,
-        // It has no other error, and aborts as `Vec` does.
-        Err(_) => out_of_memory(),
-    }
+    Ok(rbsp::escape::unescape(payload)?)
 }
 
-/// Appends an RBSP to `out` with emulation prevention (7.4.1).
-pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
-    if rbsp::escape::escape(rbsp, out).is_err() {
-        out_of_memory();
-    }
+/// Appends an RBSP to `out` with emulation prevention (7.4.1). Without memory `out` keeps a part of it.
+pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    Ok(rbsp::escape::escape(rbsp, out)?)
 }
 
 /// Reads an RBSP, refusing one without a stop bit. Only a slice's may end in zero bytes, its `cabac_zero_word`s (7.3.2.10).

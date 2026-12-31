@@ -14,7 +14,7 @@ fn bounds_every_displacement() {
 			let sample = rng.next() as u8;
 			if extreme { sample >> 7 } else { sample }
 		};
-		let mut plane = Plane::new(width, height);
+		let mut plane = Plane::allocate(width, height).unwrap();
 		for row in 0..height {
 			// Whole rows at an extreme differ the most a sum can.
 			let level = sample();
@@ -62,14 +62,14 @@ fn bounds_every_displacement() {
 fn finds_the_source() {
 	let mut rng = Rng::new(2);
 	let (width, height) = (320, 304);
-	let mut plane = Plane::new(width, height);
+	let mut plane = Plane::allocate(width, height).unwrap();
 	for row in 0..height {
 		for x in 0..width {
 			plane.data[(row + PAD) * plane.stride + PAD + x] = rng.next() as u8;
 		}
 	}
 	let mut scroll = Scroll::default();
-	let flat = Plane::new(width, height);
+	let flat = Plane::allocate(width, height).unwrap();
 	let block = Block {
 		data: &flat.data,
 		stride: flat.stride,

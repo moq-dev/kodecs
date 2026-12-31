@@ -8,9 +8,3 @@ impl Default for Mbs {
 		Self::new()
 	}
 }
-
-impl Mbs {
-	pub fn reset(&mut self, width: usize, height: usize) {
-		assert!(self.reset_picture(width, height), "validated picture size");
-	}
-}

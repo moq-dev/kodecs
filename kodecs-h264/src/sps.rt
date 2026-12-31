@@ -2,7 +2,7 @@
 
 use rbsp::bits::BitReader;
 
-use crate::error::{ensure, Error};
+use crate::error::{copied, ensure, push, Error};
 use crate::level::{Level, Limits, Profile};
 use crate::nal::{reader, unescape, unescape_prefix, Nalu, NaluType};
 use crate::scaling::Matrix;
@@ -12,7 +12,7 @@ use crate::vui::Vui;
 const MAX_MBS: u32 = 1055;
 
 /// How picture order counts are coded (8.2.1).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub enum PicOrderCnt {
     /// Type 0: an LSB in every slice header.
     Lsb {
@@ -35,7 +35,7 @@ pub enum PicOrderCnt {
 }
 
 /// `frame_cropping`, in luma samples (7.4.2.1.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Crop {
     /// Columns cropped from the left.
     pub left: u32,
@@ -48,7 +48,7 @@ pub struct Crop {
 }
 
 /// Catalog and timing fields from an SPS, including field-coded pictures.
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct SpsMetadata {
     /// `profile_idc`.
     pub profile: Profile,
@@ -73,7 +73,7 @@ pub struct SpsMetadata {
 }
 
 /// A sequence parameter set (7.3.2.1.1).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Sps {
     /// `profile_idc`.
     pub profile: Profile,
@@ -143,6 +143,23 @@ fn cropped(units: (u32, u32), unit: u32, extent: u32) -> Result<(u32, u32), Erro
 }
 
 impl PicOrderCnt {
+    fn copy(&self) -> Result<PicOrderCnt, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(match self {
+            PicOrderCnt::Lsb { log2_max_lsb } => PicOrderCnt::Lsb { log2_max_lsb: *log2_max_lsb },
+            PicOrderCnt::Cycle {
+                delta_always_zero, offset_for_non_ref_pic, offset_for_top_to_bottom_field, offset_for_ref_frame,
+            } => PicOrderCnt::Cycle {
+                delta_always_zero: *delta_always_zero,
+                offset_for_non_ref_pic: *offset_for_non_ref_pic,
+                offset_for_top_to_bottom_field: *offset_for_top_to_bottom_field,
+                offset_for_ref_frame: copied(offset_for_ref_frame)?,
+            },
+            PicOrderCnt::Decode => PicOrderCnt::Decode,
+        })
+    }
+
     fn read(r: &mut BitReader<'_>) -> Result<PicOrderCnt, Error>
         ensures within { (it : _) → result ≡ Ok it → specs.OrderWithin it }
     {
@@ -159,7 +176,7 @@ impl PicOrderCnt {
         let count = r.upto(255)?;
         let mut offset_for_ref_frame = Vec::new();
         'offsets: for i in 0..count {
-            offset_for_ref_frame.push(r.signed_code()?);
+            push(&mut offset_for_ref_frame, r.signed_code()?)?;
         }
         Ok(PicOrderCnt::Cycle {
             delta_always_zero,
@@ -314,7 +331,7 @@ impl SpsMetadata {
     pub fn parse(nal: &[u8], max_bytes: usize) -> Result<SpsMetadata, Error> {
         let unit = Nalu::new(nal, max_bytes)?;
         ensure(unit.header.type_ == NaluType::Sps, Error::Range)?;
-        let (rbsp, whole) = unescape_prefix(unit.payload);
+        let (rbsp, whole) = unescape_prefix(unit.payload)?;
         let (mut r, damage) = match if whole { reader(&rbsp, false) } else { Err(Error::Range) } {
             Ok(r) => (r, None),
             // With a damaged tail, the prefix ends on data rather than a known stop bit.
@@ -328,6 +345,10 @@ impl SpsMetadata {
             (Err(error), _) => Err(Error::from(error)),
             (_, Some(error)) => Err(error),
         };
+        // That is no damage to the VUI.
+        if let Err(Error::OutOfMemory) = vui {
+            return Err(Error::OutOfMemory);
+        }
         let (width, height) = sps.frame.shown();
         Ok(SpsMetadata {
             profile,
@@ -472,6 +493,36 @@ fn promoted_level(
 }
 
 impl Sps {
+    pub(crate) fn copy(&self) -> Result<Sps, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Sps {
+            profile: self.profile,
+            constraint_flags: self.constraint_flags,
+            level: self.level,
+            limits: self.limits,
+            id: self.id,
+            chroma_format_idc: self.chroma_format_idc,
+            separate_colour_plane: self.separate_colour_plane,
+            bit_depth_luma: self.bit_depth_luma,
+            bit_depth_chroma: self.bit_depth_chroma,
+            transform_bypass: self.transform_bypass,
+            scaling: match &self.scaling { Some(it) => Some(it.copy()?), None => None },
+            log2_max_frame_num: self.log2_max_frame_num,
+            pic_order_cnt: self.pic_order_cnt.copy()?,
+            max_num_ref_frames: self.max_num_ref_frames,
+            gaps_in_frame_num_allowed: self.gaps_in_frame_num_allowed,
+            width_mbs: self.width_mbs,
+            height_mbs: self.height_mbs,
+            frame_mbs_only: self.frame_mbs_only,
+            mb_adaptive_frame_field: self.mb_adaptive_frame_field,
+            direct_8x8_inference: self.direct_8x8_inference,
+            crop: self.crop,
+            vui: match &self.vui { Some(it) => Some(it.copy()?), None => None },
+            max_dpb_frames: self.max_dpb_frames,
+        })
+    }
+
     /// Parses one SPS NAL unit, starting at its header byte.
     pub fn parse(nal: &[u8], max_bytes: usize) -> Result<Sps, Error>
         ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }

@@ -8,7 +8,7 @@ use crate::scaling::Matrix;
 use crate::sps::Sps;
 
 /// A picture parameter set, without slice groups (7.3.2.2).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Pps {
     /// `pic_parameter_set_id`.
     pub id: u8,
@@ -47,6 +47,30 @@ pub struct Pps {
 }
 
 impl Pps {
+    pub(crate) fn copy(&self) -> Result<Pps, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Pps {
+            id: self.id,
+            sps_id: self.sps_id,
+            entropy_coding_mode: self.entropy_coding_mode,
+            bottom_field_pic_order_in_frame_present: self.bottom_field_pic_order_in_frame_present,
+            num_ref_idx_l0_default_active: self.num_ref_idx_l0_default_active,
+            num_ref_idx_l1_default_active: self.num_ref_idx_l1_default_active,
+            weighted_pred: self.weighted_pred,
+            weighted_bipred_idc: self.weighted_bipred_idc,
+            pic_init_qp: self.pic_init_qp,
+            pic_init_qs: self.pic_init_qs,
+            chroma_qp_index_offset: self.chroma_qp_index_offset,
+            deblocking_filter_control_present: self.deblocking_filter_control_present,
+            constrained_intra_pred: self.constrained_intra_pred,
+            redundant_pic_cnt_present: self.redundant_pic_cnt_present,
+            transform_8x8_mode: self.transform_8x8_mode,
+            scaling: match &self.scaling { Some(it) => Some(it.copy()?), None => None },
+            second_chroma_qp_index_offset: self.second_chroma_qp_index_offset,
+        })
+    }
+
     /// Reads the PPS id and the id of the SPS that a PPS needs before parsing the rest.
     pub fn ids(rbsp: &[u8]) -> Result<(u8, u8), Error>
         ensures { (it : _) → result ≡ Ok it → it.1 ≤ 31 }

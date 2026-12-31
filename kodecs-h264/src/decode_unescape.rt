@@ -3,7 +3,7 @@ use crate::error::Error;
 
 /// A run longer than two zeros can only be trailing_zero_8bits. Leave it
 /// pending until a nonzero byte proves the sequence invalid.
-#[derive(Debug, Drop)]
+#[derive(Drop)]
 pub struct Unescaper {
     zeros: u8,
     three: bool,
@@ -14,6 +14,8 @@ impl Unescaper {
 
     /// Append complete payload bytes, keeping the valid prefix on damage.
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        // Each byte gives itself at most, and the first may follow two zeros from before.
+        if out.try_reserve(bytes.len().saturating_add(2)).is_err() { return Err(Error::OutOfMemory); }
         let mut at = 0;
         while at < bytes.len() {
             let byte = bytes[at];
@@ -26,12 +28,18 @@ impl Unescaper {
                     return Err(Error::Range);
                 }
                 self.three = self.zeros == 2 && byte == 3;
-                if self.zeros > 0 { out.push(0); }
-                if self.zeros == 2 { out.push(0); }
+                if self.zeros > 0 { append(out, 0)?; }
+                if self.zeros == 2 { append(out, 0)?; }
                 self.zeros = 0;
-                if !self.three { out.push(byte); }
+                if !self.three { append(out, byte)?; }
             }
         }
         Ok(())
     }
+}
+
+/// Appends to a vector that has room, which no contract says of its capacity.
+#[inline(always)]
+fn append(out: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
+    if out.push_within_capacity(byte).is_err() { Err(Error::OutOfMemory) } else { Ok(()) }
 }

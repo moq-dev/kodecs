@@ -1,6 +1,7 @@
 //! Macroblock binarization (7.3.5, 9.3.2) in each worker, then arithmetic coding
 //! (9.3.4) in slice order. Only the latter depends on all earlier rows.
 use rbsp::states::{normalize, transition};
+use crate::error::{extend, push};
 
 // Each operation holds a context over its bin, a terminating bin (ctxIdx 276),
 // or up to eight bypass bins with their count above the low byte.
@@ -308,7 +309,7 @@ fn dc_context(a: Neighbour, b: Neighbour, bit: usize, missing: bool) -> usize
 }
 
 #[derive(Clone, Copy, Drop)]
-pub enum CabacError { Range, Unsupported }
+pub enum CabacError { Range, Unsupported, OutOfMemory }
 
 #[derive(Drop)]
 pub struct RowBins {
@@ -318,6 +319,8 @@ pub struct RowBins {
     large: Vec<(usize, usize)>,
     states: States,
     counted: usize,
+    /// Whether there was no memory for some of the bins, until `clear`.
+    failed: bool,
 }
 
 // ctxBlockCat and context offsets from Tables 9-30 and 9-32.
@@ -328,7 +331,7 @@ impl RowBins {
     pub fn new() -> RowBins {
         RowBins {
             ops: Vec::new(), pcm: Vec::new(), large: Vec::new(),
-            states: States { range: 510, contexts: [0; 276] }, counted: 0,
+            states: States { range: 510, contexts: [0; 276] }, counted: 0, failed: false,
         }
     }
 
@@ -338,6 +341,12 @@ impl RowBins {
         self.large.clear();
         self.states = states;
         self.counted = 0;
+        self.failed = false;
+    }
+
+    #[inline(always)]
+    fn op(&mut self, op: u16) {
+        if push(&mut self.ops, op).is_err() { self.failed = true; }
     }
 
     pub fn ops(&self) -> &[u16] { self.ops.as_slice() }
@@ -349,9 +358,8 @@ impl RowBins {
     #[inline(always)]
     fn decision(&mut self, context: usize, bin: bool)
         requires { context < 276 }
-        ensures { length self.new.ops ≡ length self.old.ops + 1 }
     {
-        self.ops.push((context as u16) << 1 | bin as u16);
+        self.op((context as u16) << 1 | bin as u16);
     }
 
     /// Emit the low count bits in groups of at most eight, MSB first.
@@ -363,12 +371,12 @@ impl RowBins {
             let n = left.min(8);
             left -= n;
             let bits = (value >> left) & (255 >> (8 - n));
-            self.ops.push(BYPASS | (n as u16) << 8 | bits as u16);
+            self.op(BYPASS | (n as u16) << 8 | bits as u16);
         }
     }
 
     fn sign(&mut self, negative: bool) {
-        self.ops.push(BYPASS | 256 | negative as u16);
+        self.op(BYPASS | 256 | negative as u16);
     }
 
     /// UEGk suffix and sign (9.3.2.3). The leading bit of value + 2^k
@@ -566,13 +574,13 @@ impl RowBins {
         self.decision(first, mb.kind != CabacKind::NxN);
         match mb.kind {
             CabacKind::Pcm => {
-                self.ops.push(PCM);
-                self.pcm.push(*mb.pcm);
+                self.op(PCM);
+                if push(&mut self.pcm, *mb.pcm).is_err() { self.failed = true; }
                 return Ok(());
             }
             CabacKind::Intra16(mode) => {
                 if mode > 3 || (mb.cbp & 15 != 0 && mb.cbp & 15 != 15) { return Err(CabacError::Unsupported); }
-                self.ops.push(MORE);
+                self.op(MORE);
                 self.decision(if p { 18 } else { 6 }, mb.cbp & 15 != 0);
                 self.decision(if p { 19 } else { 7 }, mb.cbp >> 4 != 0);
                 if mb.cbp >> 4 != 0 { self.decision(if p { 19 } else { 8 }, mb.cbp >> 4 == 2); }
@@ -628,25 +636,30 @@ impl RowBins {
         check_cost(n, bits)?;
         self.states = candidate;
         self.counted = end;
-        self.large.push((layer, end));
+        if push(&mut self.large, (layer, end)).is_err() { self.failed = true; }
         Ok(())
     }
 
     pub fn push(&mut self, p: bool, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
         let start = self.ops.len();
-        if start != 0 { self.ops.push(MORE); }
+        let status = self.add(start, p, a, b, mb);
+        // Lost bins make the rest wrong, whatever it says.
+        let status = if self.failed { Err(CabacError::OutOfMemory) } else { status };
+        if status.is_err() { self.ops.truncate(start); }
+        status
+    }
+
+    #[inline(always)]
+    fn add(&mut self, start: usize, p: bool, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        if start != 0 { self.op(MORE); }
         if p {
             let skip = mb.kind == CabacKind::Skip;
             self.decision(11 + a.coded as usize + b.coded as usize, skip);
             if skip { return Ok(()); }
         }
         let layer = self.ops.len();
-        let status = match self.layer(p, a, b, mb) {
-            Err(e) => Err(e),
-            Ok(()) => if mb.kind == CabacKind::Pcm { Ok(()) } else { self.assess(start, layer) },
-        };
-        if status.is_err() { self.ops.truncate(start); }
-        status
+        self.layer(p, a, b, mb)?;
+        if mb.kind == CabacKind::Pcm { Ok(()) } else { self.assess(start, layer) }
     }
 }
 
@@ -685,14 +698,15 @@ fn carry(bytes: &mut [u8]) {
 
 /// Move whole bytes out above the low register and the remaining pending bits.
 #[inline]
-fn drain(bytes: &mut Vec<u8>, low: u64, count: u32, pending: u32) -> u64
+fn drain(bytes: &mut Vec<u8>, failed: &mut bool, low: u64, count: u32, pending: u32) -> u64
     requires { (count ≤ 6) × (pending < 8) }
-    ensures { length bytes.new ≡ length bytes.old + count }
+    ensures adds { failed.new ≡ false → length bytes.new ≡ length bytes.old + count }
+    ensures sticks { failed.old ≡ true → failed.new ≡ true }
 {
     let keep = 9 + pending;
     let out = low >> keep;
     if out >> (8 * count) != 0 { carry(bytes.as_mut_slice()); }
-    bytes.extend_from_slice(&out.to_be_bytes()[8 - count as usize..]);
+    if extend(bytes, &out.to_be_bytes()[8 - count as usize..]).is_err() { *failed = true; }
     low & ((1 << keep) - 1)
 }
 
@@ -706,12 +720,14 @@ pub struct Writer {
     pending: u32,
     bins: u64,
     started: bool,
+    /// Whether there was no memory for some of the bytes.
+    failed: bool,
     ghost space: { pending < 40 },
 }
 
 impl Writer {
     pub fn new(bytes: Vec<u8>, states: States) -> Writer {
-        Writer { bytes, states, low: 0, pending: 0, bins: 0, started: false }
+        Writer { bytes, states, low: 0, pending: 0, bins: 0, started: false, failed: false }
     }
 
     pub fn states(&self) -> States {
@@ -735,7 +751,7 @@ impl Writer {
         let low = self.low.wrapping_add((self.states.range - 2) as u64);
         let pending = self.pending + 9;
         let pad = (8 - pending % 8) % 8;
-        drain(&mut self.bytes, (low | 1) << (9 + pad), (pending + pad) / 8, 0);
+        drain(&mut self.bytes, &mut self.failed, (low | 1) << (9 + pad), (pending + pad) / 8, 0);
         self.states.range = 510;
         self.low = 0;
         self.pending = 0;
@@ -747,7 +763,7 @@ impl Writer {
     {
         let pending = self.pending + shift;
         if pending >= 40 {
-            self.low = drain(&mut self.bytes, low, 5, pending - 40);
+            self.low = drain(&mut self.bytes, &mut self.failed, low, 5, pending - 40);
             self.pending = pending - 40;
         } else {
             self.low = low;
@@ -772,7 +788,7 @@ impl Writer {
             } else if op == PCM {
                 if *index >= pcm.len() { return false; }
                 self.flush();
-                self.bytes.extend_from_slice(&pcm[*index]);
+                if extend(&mut self.bytes, &pcm[*index]).is_err() { self.failed = true; }
                 *index += 1;
             } else {
                 let count = (op >> 8 & 15) as u32;
@@ -786,9 +802,15 @@ impl Writer {
         true
     }
 
-    /// Catches the rare case where the true contexts cost more than the
+    /// `Range` is the rare case where the true contexts cost more than the
     /// worker's estimate. The encoder discards that attempt and retries.
-    pub fn append(&mut self, row: &RowBins) -> bool {
+    pub fn append(&mut self, row: &RowBins) -> Result<(), CabacError> {
+        let fits = self.add(row);
+        if self.failed || row.failed { return Err(CabacError::OutOfMemory); }
+        if fits { Ok(()) } else { Err(CabacError::Range) }
+    }
+
+    fn add(&mut self, row: &RowBins) -> bool {
         if self.started {
             self.bins = self.bins.saturating_add(1);
             self.more();
@@ -807,9 +829,10 @@ impl Writer {
         done <= row.ops.len() && self.code(&row.ops[done..], &row.pcm, &mut index) && index == row.pcm.len()
     }
 
-    pub fn finish(mut self) -> (Vec<u8>, u64) {
+    pub fn finish(mut self) -> Result<(Vec<u8>, u64), CabacError> {
         self.flush();
-        (self.bytes, self.bins.saturating_add(1))
+        if self.failed { return Err(CabacError::OutOfMemory); }
+        Ok((self.bytes, self.bins.saturating_add(1)))
     }
 }
 
@@ -848,10 +871,10 @@ pub fn encode_cases(script: &[u8]) -> u64 {
             dc: &[0; 16], luma: &luma, chroma_dc: &[[0; 4]; 2], chroma_ac: &[[[0; 16]; 4]; 2],
             total: &total, pcm: &[step; 384],
         };
-        if row.push(true, a, Neighbour::empty(false), mb).is_err() || !w.append(&row) { return 0; }
+        if row.push(true, a, Neighbour::empty(false), mb).is_err() || w.append(&row).is_err() { return 0; }
         a = Neighbour::new(mb);
     }
-    let (bytes, mut hash) = w.finish();
+    let Ok((bytes, mut hash)) = w.finish() else { return 0; };
     for &byte in &bytes { hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3); }
     hash
 }

@@ -38,6 +38,7 @@ pub mod slice;
 pub mod sps;
 pub mod vui;
 pub mod write;
+mod record;
 pub mod syntax_cases;
 pub mod write_cases;
 pub mod decode_tables;

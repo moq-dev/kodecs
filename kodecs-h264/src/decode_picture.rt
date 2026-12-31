@@ -1,5 +1,13 @@
 //! Picture geometry and reference padding (7.4.2.1.1, A.3.1 and 8-228/229).
-use crate::error::Error;
+use crate::error::{ensure, Error};
+
+/// Makes these `len` copies of `value`, keeping their memory.
+pub(crate) fn refill<T: Copy + Drop>(all: &mut Vec<T>, len: usize, value: T) -> Result<(), Error>
+    ensures { result ≡ Ok tt → length all.new ≡ len }
+{
+    all.clear();
+    if all.try_resize(len, value).is_err() { Err(Error::OutOfMemory) } else { Ok(()) }
+}
 
 // Floor(Sqrt(MaxFS * 8)) and MaxFS of levels 6..6.2.
 const MAX_MBS: usize = 1055;
@@ -65,7 +73,7 @@ impl Format {
     }
 }
 
-#[derive(Debug, Clone, Drop)]
+#[derive(Drop)]
 pub struct Plane {
     pub data: Vec<u8>,
     pub width: usize,
@@ -74,14 +82,14 @@ pub struct Plane {
 }
 
 impl Plane {
-    pub fn allocate(width: usize, height: usize) -> Option<Plane>
-        ensures { (p : _) → result ≡ Some p → (p.width ≡ width) × (p.height ≡ height) × (p.stride ≡ width + 64) × (length p.data ≡ p.stride * (height + 64)) }
+    pub fn allocate(width: usize, height: usize) -> Result<Plane, Error>
+        ensures { (p : _) → result ≡ Ok p → (p.width ≡ width) × (p.height ≡ height) × (p.stride ≡ width + 64) × (length p.data ≡ p.stride * (height + 64)) }
     {
-        if width == 0 || height == 0 || width > 16 * MAX_MBS || height > 16 * MAX_MBS { return None; }
+        if width == 0 || height == 0 || width > 16 * MAX_MBS || height > 16 * MAX_MBS { return Err(Error::Level); }
         let stride = width + 2 * PAD;
         let mut data = Vec::new();
-        data.resize_with_copies(stride * (height + 2 * PAD), 0);
-        Some(Plane { data, width, height, stride })
+        refill(&mut data, stride * (height + 2 * PAD), 0)?;
+        Ok(Plane { data, width, height, stride })
     }
 }
 
@@ -107,7 +115,7 @@ pub fn extend_plane(data: &mut [u8], width: usize, height: usize, stride: usize)
 }
 
 /// Per-macroblock motion for deblocking and co-located prediction (8.4.1.2.1).
-#[derive(Debug, Clone, Drop)]
+#[derive(Drop)]
 pub struct Motion {
     pub intra: Vec<bool>,
     pub mv: Vec<[[[i16; 2]; 16]; 2]>,
@@ -120,16 +128,11 @@ impl Motion {
         Motion { intra: Vec::new(), mv: Vec::new(), ref_idx: Vec::new(), refs: Vec::new() }
     }
 
-    pub fn reset_motion(&mut self, n: usize) -> bool {
-        if n > MAX_FS { return false; }
-        self.intra.clear();
-        self.intra.resize_with_copies(n, false);
-        self.mv.clear();
-        self.mv.resize_with_copies(n, [[[0; 2]; 16]; 2]);
-        self.ref_idx.clear();
-        self.ref_idx.resize_with_copies(n, [[-1; 4]; 2]);
-        self.refs.clear();
-        self.refs.resize_with_copies(n, [[0; 4]; 2]);
-        true
+    pub fn reset_motion(&mut self, n: usize) -> Result<(), Error> {
+        ensure(n <= MAX_FS, Error::Level)?;
+        refill(&mut self.intra, n, false)?;
+        refill(&mut self.mv, n, [[[0; 2]; 16]; 2])?;
+        refill(&mut self.ref_idx, n, [[-1; 4]; 2])?;
+        refill(&mut self.refs, n, [[0; 4]; 2])
     }
 }

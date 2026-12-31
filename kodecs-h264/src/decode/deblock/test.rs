@@ -85,7 +85,7 @@ fn check_edges_match_lines() {
 		let horizontal = rng.below(2) == 1;
 		let len = if chroma { 8 } else { 16 };
 		let mut planes: [Plane; 2] = core::array::from_fn(|_| {
-			let mut plane = Plane::new(32, 32);
+			let mut plane = Plane::allocate(32, 32).unwrap();
 			let base = rng.below(256) as i32;
 			let spread = [3, 9, 33, 256][rng.below(4) as usize];
 			for v in &mut plane.data {
@@ -172,10 +172,10 @@ fn tables() {
 #[test]
 fn chroma_offsets() {
 	let mut motion = Motion::new();
-	motion.reset(1);
+	motion.reset_motion(1).unwrap();
 	motion.intra[0] = true;
 	let mut mbs = Mbs::default();
-	mbs.reset(1, 1);
+	mbs.reset_picture(1, 1).unwrap();
 	mbs.qp[0] = 22;
 	for offsets in [[12, 12], [12, -12], [-12, 12]] {
 		let params = SliceParams {
@@ -184,14 +184,14 @@ fn chroma_offsets() {
 			beta_offset: 0,
 			chroma_qp_offset: offsets,
 		};
-		let mut plane = Plane::new(8, 8);
+		let mut plane = Plane::allocate(8, 8).unwrap();
 		let at = PAD * plane.stride + PAD;
 		for y in 0..8 {
 			let start = at + y * plane.stride;
 			plane.data[start..start + 4].fill(100);
 			plane.data[start + 4..start + 8].fill(104);
 		}
-		let mut planes = [Plane::new(16, 16), plane.clone(), plane];
+		let mut planes = [Plane::allocate(16, 16).unwrap(), plane.clone(), plane];
 		row(&mut planes, &motion, &mbs, &[params], 0);
 		for (plane, offset) in planes[1..].iter().zip(offsets) {
 			let want = if offset > 0 { [102, 102] } else { [100, 104] };
@@ -205,9 +205,9 @@ fn chroma_offsets() {
 #[test]
 fn sparse_outer_strengths() {
 	let mut motion = Motion::new();
-	motion.reset(4);
+	motion.reset_motion(4).unwrap();
 	let mut mbs = Mbs::default();
-	mbs.reset(2, 2);
+	mbs.reset_picture(2, 2).unwrap();
 	mbs.uniform.fill(true);
 	mbs.qp.fill(32);
 	let params = SliceParams {
@@ -224,7 +224,11 @@ fn sparse_outer_strengths() {
 				let (addr, bit) = if horizontal { (1, 12 + k) } else { (2, 3 + 4 * k) };
 				mbs.coded[addr] |= ((mask >> k) & 1) << bit;
 			}
-			let mut planes = [Plane::new(32, 32), Plane::new(16, 16), Plane::new(16, 16)];
+			let mut planes = [
+				Plane::allocate(32, 32).unwrap(),
+				Plane::allocate(16, 16).unwrap(),
+				Plane::allocate(16, 16).unwrap(),
+			];
 			let mut expected = planes.clone();
 			for (i, (input, output)) in planes.iter_mut().zip(&mut expected).enumerate() {
 				let n = input.width / 2;
@@ -261,10 +265,10 @@ fn check_edges_take_their_qp() {
 	let mut rng = Rng::new(9);
 	for _ in 0..5_000 {
 		let mut motion = Motion::new();
-		motion.reset(4);
+		motion.reset_motion(4).unwrap();
 		motion.intra[3] = rng.below(4) == 0;
 		let mut mbs = Mbs::default();
-		mbs.reset(2, 2);
+		mbs.reset_picture(2, 2).unwrap();
 		for addr in 1..4 {
 			mbs.qp[addr] = rng.below(52) as i8;
 			mbs.coded[addr] = rng.next() as u16;
@@ -277,7 +281,11 @@ fn check_edges_take_their_qp() {
 			beta_offset: offset(),
 			chroma_qp_offset: [offset(), offset()],
 		};
-		let mut planes = [Plane::new(32, 32), Plane::new(16, 16), Plane::new(16, 16)];
+		let mut planes = [
+			Plane::allocate(32, 32).unwrap(),
+			Plane::allocate(16, 16).unwrap(),
+			Plane::allocate(16, 16).unwrap(),
+		];
 		for sample in planes.iter_mut().flat_map(|plane| &mut plane.data) {
 			*sample = 128 + rng.below(8) as u8;
 		}

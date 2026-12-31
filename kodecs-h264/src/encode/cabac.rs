@@ -124,6 +124,15 @@ impl Default for RowBins {
 	}
 }
 
+/// Not a `From`, since a second one for the public [`Error`] could leave a caller's `?` ambiguous.
+fn failure(error: CabacError) -> Error {
+	match error {
+		CabacError::Range => Error::Range,
+		CabacError::Unsupported => Error::Unsupported,
+		CabacError::OutOfMemory => Error::OutOfMemory,
+	}
+}
+
 impl RowBins {
 	pub fn clear(&mut self, states: States) {
 		self.0.clear(states.0);
@@ -136,10 +145,7 @@ impl RowBins {
 
 	pub fn push_with_refs(&mut self, p: bool, near: [Option<&Neighbour>; 2], refs: u8, mb: &Mb) -> Result<(), Error> {
 		let [a, b] = near.map(Neighbour::beside);
-		self.0.push(p, a, b, view_with_refs(mb, refs)).map_err(|e| match e {
-			CabacError::Range => Error::Range,
-			CabacError::Unsupported => Error::Unsupported,
-		})
+		self.0.push(p, a, b, view_with_refs(mb, refs)).map_err(failure)
 	}
 }
 
@@ -149,12 +155,12 @@ pub struct Writer(api::Writer);
 pub struct Overflow;
 
 impl Writer {
-	pub fn new(mut header: BitWriter, p: bool, qp: i32) -> Self {
+	pub fn new(mut header: BitWriter, p: bool, qp: i32) -> Result<Self, Error> {
 		// cabac_alignment_one_bit
 		while !header.byte_aligned() {
 			header.bit(true);
 		}
-		Self(api::Writer::new(header.into_bytes(), States::new(p, qp).0))
+		Ok(Self(api::Writer::new(header.into_bytes()?, States::new(p, qp).0)))
 	}
 
 	pub fn states(&self) -> States {
@@ -165,12 +171,17 @@ impl Writer {
 		self.0.bits() as usize
 	}
 
-	pub fn append(&mut self, row: &RowBins) -> Result<(), Overflow> {
-		self.0.append(&row.0).then_some(()).ok_or(Overflow)
+	/// Appends `row`, or finds a macroblock in it too large.
+	pub fn append(&mut self, row: &RowBins) -> Result<Result<(), Overflow>, Error> {
+		match self.0.append(&row.0) {
+			Ok(()) => Ok(Ok(())),
+			Err(CabacError::Range) => Ok(Err(Overflow)),
+			Err(error) => Err(failure(error)),
+		}
 	}
 
-	pub fn finish(self) -> (Vec<u8>, u64) {
-		self.0.finish()
+	pub fn finish(self) -> Result<(Vec<u8>, u64), Error> {
+		self.0.finish().map_err(failure)
 	}
 }
 

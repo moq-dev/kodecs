@@ -235,7 +235,7 @@ impl Rng {
 
 	/// A plane of samples around 128, `spread` apart at most, so deblocking filters most edges.
 	fn plane(&mut self, width: usize, height: usize, spread: u64) -> Plane {
-		let mut plane = Plane::new(width, height);
+		let mut plane = Plane::allocate(width, height).expect("a small plane");
 		for v in &mut plane.data {
 			*v = (128 + self.below(spread) - spread / 2) as u8;
 		}
@@ -262,7 +262,7 @@ impl Workload {
 					let bits = rng.below(9) as u32;
 					w.ue(rng.below(1 << bits) as u32).expect("a small code");
 				}
-				bytes = w.trailing();
+				bytes = w.trailing().expect("memory for the codes");
 			}
 			Kernel::Cavlc => {
 				let mut w = BitWriter::default();
@@ -277,7 +277,7 @@ impl Workload {
 					write_cavlc::residual_block(&mut w, nc, Block::Full, &coeff).expect("a small level");
 					values.push(nc);
 				}
-				bytes = w.trailing();
+				bytes = w.trailing().expect("memory for the codes");
 			}
 			Kernel::Cabac => {
 				// Any bytes decode: the arithmetic decoder reads whatever it is given.

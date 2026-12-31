@@ -1,16 +1,20 @@
--- Keep syntax allocation-enabled. Check the decoded picture buffer, the kernel entry points and their helpers.
+-- Nothing here aborts without memory: what allocates fails instead. The decoded picture buffer, slice decoding, the kernel entry
+-- points and their helpers allocate nothing.
 mod Allows {𝓁} where
 from Prim.Native.String use String
-from RattleDescriptions.Mode {𝓁} use Allowance, allocations, no_more
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
 from std.List use List, [], ◌∷◌
 abbrev pub allowances : List (String × Allowance)
 allowances = [
-  ("", allocations),
+  ("", fallible_allocations),
   ("dpb", no_more),
   ("decode_cabac", no_more),
   ("decode_cavlc", no_more),
   ("decode_macroblock", no_more),
   ("error", no_more),
+  ("error::copied", fallible_allocations),
+  ("error::extend", fallible_allocations),
+  ("error::push", fallible_allocations),
   ("level", no_more),
   ("reader", no_more),
   ("deblock::chroma_qp", no_more),
@@ -70,23 +74,4 @@ allowances = [
   ("scalar_satd4x4", no_more),
   ("scalar_forward4x4", no_more),
   ("scalar_quant4x4", no_more),
-  -- `nal`'s escaping aborts with it, and nothing under `no_more` can call it.
-  ("error::out_of_memory", allocations),
-  -- Formatting for a test's message may do what its writer does.
-  ("error::impl-crate-fmt-Debug-for-Error", allocations),
-  ("level::impl-crate-fmt-Debug-for-Limits", allocations),
-  ("level::impl-crate-fmt-Debug-for-Profile", allocations),
-  ("level::impl-crate-fmt-Debug-for-Level", allocations),
-  ("decode_cavlc::impl-crate-fmt-Debug-for-CavlcBlock", allocations),
-  ("decode_cabac::impl-crate-fmt-Debug-for-Cat", allocations),
-  ("decode_macroblock::impl-crate-fmt-Debug-for-MbKind", allocations),
-  ("decode_macroblock::impl-crate-fmt-Debug-for-Mb", allocations),
-  ("decode_macroblock::impl-crate-fmt-Debug-for-MbContext", allocations),
-  ("decode_slice::impl-crate-fmt-Debug-for-Progress", allocations),
-  ("decode_policy::impl-crate-fmt-Debug-for-Role", allocations),
-  ("decode_policy::impl-crate-fmt-Debug-for-Start", allocations),
-  ("decode_policy::impl-crate-fmt-Debug-for-Own", allocations),
-  ("decode_policy::impl-crate-fmt-Debug-for-Admission", allocations),
-  ("decode_policy::impl-crate-fmt-Debug-for-Failure", allocations),
-  ("decode_policy::impl-crate-fmt-Debug-for-Cost", allocations),
 ]

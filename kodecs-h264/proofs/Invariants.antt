@@ -5,7 +5,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌-�
 use Rattle.kodecs_h264.crate.given as given
 use Rattle.kodecs_h264.specs as specs
 from Rattle.kodecs_h264.specs use AreWeights, Fits, along, averages, blended, column, eighth, filled, lanes, mean, painted, plane, quarter, weigh
-from RattleGenerated.Prelude use None, false, true, drop, pos, take, ⊤, ◌<ℤ◌, ◌≤ℤ◌
+from RattleGenerated.Prelude use None, false, true, drop, pos, take, ⊤, ◌⊎◌, ◌<ℤ◌, ◌≤ℤ◌
 from native.List use get_elem?, get_or, length
 from std.Bool use Bool
 from std.List use List, [], ◌++◌
@@ -265,11 +265,11 @@ parser-impl-Parser-next = record {
   units-measure = λ now. length now.stream;
 }
 
-abbrev pub syntax_cases-stream_cases {𝓁} : given.syntax_cases-stream_cases-given {𝓁, _}
-syntax_cases-stream_cases = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
+abbrev pub syntax_cases-stream {𝓁} : given.syntax_cases-stream-given {𝓁, _}
+syntax_cases-stream = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
 
-abbrev pub write_cases-write_cases {𝓁} : given.write_cases-write_cases-given {𝓁, _}
-write_cases-write_cases = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
+abbrev pub write_cases-units {𝓁} : given.write_cases-units-given {𝓁, _}
+write_cases-units = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
 
 -- ---- Parameter sets
 
@@ -340,9 +340,16 @@ encode_cabac-impl-Writer-code = record {
   loop-op = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
 }
 
-abbrev pub encode_cabac-impl-Writer-append {𝓁} : given.encode_cabac-impl-Writer-append-given {𝓁, _}
-encode_cabac-impl-Writer-append = record {
+abbrev pub encode_cabac-impl-Writer-add {𝓁} : given.encode_cabac-impl-Writer-add-given {𝓁, _}
+encode_cabac-impl-Writer-add = record {
   loop-start = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
+}
+
+-- A failure of either writer is never forgotten.
+abbrev pub write-impl-BitWriter-append {𝓁} : given.write-impl-BitWriter-append-given {𝓁, _}
+write-impl-BitWriter-append = record {
+  loop-i = λ now. (now.self.old.used < 64)
+    × ((now.args.self.old.failed ≡ true) ⊎ (now.args.other.now.failed ≡ true) → now.self.old.failed ≡ true);
 }
 
 -- Scan positions bound TotalCoeff, including when the last levels are zero.

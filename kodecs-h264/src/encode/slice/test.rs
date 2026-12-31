@@ -60,7 +60,7 @@ fn rows_join_as_one_slice() {
 			row.append(&ctx, &mut skipped, &mut got).unwrap();
 		}
 		assert_eq!(skipped, run, "seed {seed}");
-		assert_eq!(got.trailing(), want.trailing(), "seed {seed}");
+		assert_eq!(got.trailing().unwrap(), want.trailing().unwrap(), "seed {seed}");
 	}
 	assert!(
 		offsets.iter().all(|&n| n > 0),

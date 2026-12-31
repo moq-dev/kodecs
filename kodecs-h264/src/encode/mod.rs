@@ -246,6 +246,7 @@ pub struct Encoder {
 	sps: Sps,
 	pps: Pps,
 	spend: Spend,
+	/// The picture coded next, unless [`encode_control`](Self::encode_control) has yet to allocate it.
 	pic: Option<Picture>,
 	/// The bounded reference pictures in list 0 order.
 	references: Vec<Reference>,
@@ -301,7 +302,8 @@ struct Worker {
 }
 
 impl Encoder {
-	/// An encoder for `config`, failing with the same [`Error`] as [`Config::level`].
+	/// An encoder for `config`, failing with the same [`Error`] as [`Config::level`], or with
+	/// [`Error::OutOfMemory`].
 	pub fn new(config: Config) -> Result<Self, Error> {
 		let level = config.level()?;
 		let (num, den) = config.fps;
@@ -374,19 +376,26 @@ impl Encoder {
 		let format = Format::new(&sps)?;
 		let width = 16 * width_mbs as usize;
 		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
-		let workers = std::iter::repeat_with(|| Worker {
-			planes: [(width, 16), (width / 2, 8), (width / 2, 8)].map(|(width, height)| Plane::new(width, height)),
-			row: Row::new(cabac),
-			mb: Mb::new(),
-		})
-		.take(threads)
-		.collect();
+		let worker = || {
+			Ok(Worker {
+				planes: [
+					Plane::allocate(width, 16)?,
+					Plane::allocate(width / 2, 8)?,
+					Plane::allocate(width / 2, 8)?,
+				],
+				row: Row::new(cabac),
+				mb: Mb::new(),
+			})
+		};
+		let workers = std::iter::repeat_with(worker)
+			.take(threads)
+			.collect::<Result<_, Error>>()?;
 		let mut dpb = Dpb::new(Late::Refuse);
 		dpb.configure(&DpbLimits::new(&sps)?);
 		Ok(Self {
 			config,
 			spend,
-			pic: Some(Picture::new(&format, 0)),
+			pic: Some(Picture::new(&format, 0)?),
 			references: Vec::new(),
 			long_term: [None; 16],
 			long_limit: None,
@@ -520,13 +529,12 @@ impl Encoder {
 			if self.references.len() >= usize::from(self.config.max_num_ref_frames)
 				&& self.long_term[usize::from(slot.0)].is_none()
 			{
-				let Some(oldest) = self.references.iter().rev().find(|reference| {
-					!self
-						.long_term
-						.iter()
-						.flatten()
-						.any(|it| it.tag == reference.picture.tag())
-				}) else {
+				let short = |reference: &&Reference| {
+					let tag = reference.picture.tag();
+					!self.long_term.iter().flatten().any(|it| it.tag == tag)
+				};
+				let oldest = self.references.iter().filter(short);
+				let Some(oldest) = oldest.min_by_key(|reference| reference.picture.tag()) else {
 					return Err(Error::Reference);
 				};
 				let max_frame_num = 1u32 << self.sps.log2_max_frame_num;
@@ -540,7 +548,8 @@ impl Encoder {
 		} else {
 			Marking::Sliding
 		};
-		if let Some(reference) = recover {
+		// Staged like everything a failed frame must leave alone.
+		let mut next_dpb = if let Some(reference) = recover {
 			let marked = self.long_term[usize::from(reference.slot.0)].ok_or(Error::Reference)?;
 			let (source_tag, source_frame_num) = self
 				.references
@@ -566,10 +575,10 @@ impl Encoder {
 				Some(source_tag),
 				&mut Vec::new(),
 			)?;
-			self.references.retain(|it| it.picture.tag() == source_tag);
-			self.dpb = fresh;
-		}
-		let mut next_dpb = self.dpb.clone();
+			fresh
+		} else {
+			self.dpb.clone()
+		};
 		if idr {
 			next_dpb.clear();
 			next_dpb.configure(&DpbLimits::new(&self.sps)?);
@@ -591,6 +600,9 @@ impl Encoder {
 		self.order_references(frame_num, active_refs, modification.as_deref(), &next_dpb)?;
 		if active_refs > self.references.len() {
 			return Err(Error::Reference);
+		}
+		if self.pic.is_none() {
+			self.pic = Some(Picture::new(&Format::new(&self.sps)?, self.frames)?);
 		}
 		let (mut qp, complexity) = match &self.spend {
 			Spend::Fixed(qp) => (*qp, Vec::new()),
@@ -621,7 +633,7 @@ impl Encoder {
 			let over = |rows: usize, bits: usize| {
 				bits as f64 > limit && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
 			};
-			let rows = self.picture(
+			let coded = self.picture(
 				&src,
 				idr,
 				frame_num,
@@ -631,7 +643,8 @@ impl Encoder {
 				&marking,
 				over,
 				out,
-			)?;
+			);
+			let rows = coded.inspect_err(|_| out.truncate(start))?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
 			};
@@ -690,14 +703,8 @@ impl Encoder {
 			}
 		}
 		self.prune_references();
-		if self.pic.is_none() {
-			let format = Format::new(&self.sps)?;
-			self.pic = Some(
-				self.spare_picture
-					.take()
-					.unwrap_or_else(|| Picture::new(&format, tag + 1)),
-			);
-		}
+		// Without a spare, the next frame allocates one, so that failing to costs that frame, not this one.
+		self.pic = self.spare_picture.take();
 		if idr {
 			self.idr_pic_id ^= 1;
 		}
@@ -868,10 +875,10 @@ impl Encoder {
 		let slice = slice.build(header)?;
 		let slice_header = slice_bits(&slice, header, &self.sps, &self.pps)?;
 
-		self.mbs.reset(width_mbs, height_mbs);
+		self.mbs.reset_picture(width_mbs, height_mbs)?;
 		let pic = self.pic.as_mut().expect("working picture");
 		pic.tag = self.frames;
-		pic.motion.reset(width_mbs * height_mbs);
+		pic.motion.reset_motion(width_mbs * height_mbs)?;
 		let params = [SliceParams {
 			disable: 0,
 			alpha_offset: 0,
@@ -895,7 +902,7 @@ impl Encoder {
 		};
 		// Bits against SATD, rather than the squared error `2^((QP - 12) / 3)` weighs.
 		let lambda = (lambda * ((f64::from(qp) - 12.0) / 6.0).exp2()).round().max(1.0) as u32;
-		let mut slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into());
+		let mut slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into())?;
 		let bits = slice
 			.states()
 			.map_or_else(Bits::cavlc, |states| Bits::cabac(ctx.p, &states));
@@ -988,9 +995,9 @@ impl Encoder {
 		self.references
 			.iter()
 			.max_by_key(|reference| reference.picture.tag())
-			.map_or(self.pic.as_ref().expect("working picture"), |reference| {
-				&reference.picture
-			})
+			.map(|reference| &reference.picture)
+			.or(self.pic.as_ref())
+			.expect("a reference after every frame, and a working picture before the first")
 	}
 }
 

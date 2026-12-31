@@ -3,7 +3,7 @@
 use crate::error::Error;
 
 /// What a level allows (Table A-1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// `MaxFS`: the most macroblocks in a frame.
     pub max_fs: u32,
@@ -15,7 +15,7 @@ pub struct Limits {
 
 /// `profile_idc` (Annex A, G, H, and I).
 #[non_exhaustive]
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Profile {
     /// Baseline, 66, which Constrained Baseline shares.
     Baseline,
@@ -55,7 +55,7 @@ pub enum Profile {
 
 /// `level_idc` (Table A-1).
 #[non_exhaustive]
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Level {
     /// Level 1b as the High profiles code it, 9. Baseline, Main, and Extended code 1b as
     /// [`Level::L1_1`] with `constraint_set3_flag` (A.3.1).

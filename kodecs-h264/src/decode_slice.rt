@@ -15,7 +15,7 @@ use crate::reader::Reader;
 use crate::slice::SliceType;
 
 /// How far a slice's data has decoded.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Progress {
     /// The next macroblock, or whether one follows, needs more of the slice's data.
     More,

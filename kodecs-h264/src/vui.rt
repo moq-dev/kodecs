@@ -2,10 +2,10 @@
 
 use rbsp::bits::BitReader;
 
-use crate::error::{ensure, Error};
+use crate::error::{copied, ensure, push, Error};
 
 /// One coded picture buffer's HRD parameters (E.1.2).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Cpb {
     /// `bit_rate_value_minus1`.
     pub bit_rate_value_minus1: u32,
@@ -16,7 +16,7 @@ pub struct Cpb {
 }
 
 /// Hypothetical reference decoder parameters (E.1.2).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Hrd {
     /// `bit_rate_scale`.
     pub bit_rate_scale: u8,
@@ -35,7 +35,7 @@ pub struct Hrd {
 }
 
 /// `video_signal_type` (E.1.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct VideoSignal {
     /// `video_format`.
     pub video_format: u8,
@@ -46,7 +46,7 @@ pub struct VideoSignal {
 }
 
 /// `colour_description` (E.1.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Colour {
     /// `colour_primaries`.
     pub primaries: u8,
@@ -57,7 +57,7 @@ pub struct Colour {
 }
 
 /// `aspect_ratio_info` (E.1.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct AspectRatio {
     /// `aspect_ratio_idc`.
     pub idc: u8,
@@ -68,7 +68,7 @@ pub struct AspectRatio {
 }
 
 /// `timing_info` (E.1.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Timing {
     /// `num_units_in_tick`, never zero.
     pub num_units_in_tick: u32,
@@ -79,7 +79,7 @@ pub struct Timing {
 }
 
 /// `bitstream_restriction` (E.1.1).
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Restriction {
     /// `motion_vectors_over_pic_boundaries_flag`.
     pub motion_vectors_over_pic_boundaries: bool,
@@ -99,7 +99,7 @@ pub struct Restriction {
 }
 
 /// Video usability information (E.1.1).
-#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Drop, PartialEq, Eq)]
 pub struct Vui {
     /// `aspect_ratio_info`, when present.
     pub aspect_ratio: Option<AspectRatio>,
@@ -125,6 +125,20 @@ pub struct Vui {
 
 
 impl Hrd {
+    fn copy(&self) -> Result<Hrd, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Hrd {
+            bit_rate_scale: self.bit_rate_scale,
+            cpb_size_scale: self.cpb_size_scale,
+            cpbs: copied(&self.cpbs)?,
+            initial_cpb_removal_delay_length_minus1: self.initial_cpb_removal_delay_length_minus1,
+            cpb_removal_delay_length_minus1: self.cpb_removal_delay_length_minus1,
+            dpb_output_delay_length_minus1: self.dpb_output_delay_length_minus1,
+            time_offset_length: self.time_offset_length,
+        })
+    }
+
     /// Whether both give the buffering period and picture timing SEI fields the same widths.
     fn same_lengths(&self, other: &Hrd) -> bool {
         self.initial_cpb_removal_delay_length_minus1 == other.initial_cpb_removal_delay_length_minus1
@@ -152,7 +166,7 @@ impl Hrd {
         let cpb_size_scale = r.bits8(4)?;
         let mut cpbs = Vec::new();
         'cpbs: for i in 0..count {
-            cpbs.push(Cpb { bit_rate_value_minus1: r.code()?, cpb_size_value_minus1: r.code()?, cbr: r.flag()? });
+            push(&mut cpbs, Cpb { bit_rate_value_minus1: r.code()?, cpb_size_value_minus1: r.code()?, cbr: r.flag()? })?;
         }
         Ok(Some(Hrd {
             bit_rate_scale,
@@ -217,6 +231,23 @@ impl Restriction {
 }
 
 impl Vui {
+    pub(crate) fn copy(&self) -> Result<Vui, Error>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Vui {
+            aspect_ratio: self.aspect_ratio,
+            overscan_appropriate: self.overscan_appropriate,
+            video_signal: self.video_signal,
+            chroma_loc: self.chroma_loc,
+            timing: self.timing,
+            nal_hrd: match &self.nal_hrd { Some(it) => Some(it.copy()?), None => None },
+            vcl_hrd: match &self.vcl_hrd { Some(it) => Some(it.copy()?), None => None },
+            low_delay_hrd: self.low_delay_hrd,
+            pic_struct_present: self.pic_struct_present,
+            restriction: self.restriction,
+        })
+    }
+
     /// `vui_parameters_present_flag`'s answer is `present`. Nothing follows them in an SPS.
     pub fn optional(r: &mut BitReader<'_>, present: bool) -> Result<Option<Vui>, Error>
         ensures within { (it : _) → result ≡ Ok (Some it) → specs.VuiWithin it }

@@ -17,6 +17,7 @@ pub enum Error {
 	/// A unit other than a picture's slice is damaged, such as a parameter set, or the bytes given
 	/// as an access unit aren't one.
 	/// The slices naming a damaged parameter set fail until the stream sends it again.
+	/// With [`OutOfMemory`](crate::Error::OutOfMemory) the unit may be intact, but is lost all the same.
 	Stream(crate::Error),
 	/// The stream is intact but outside what this decoder takes: its scope, the limits of the level
 	/// it declares, or [`max_level`](super::Config::max_level). Nothing decodes until the stream changes.
@@ -36,6 +37,7 @@ impl std::fmt::Display for Error {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			Self::PictureLoss { tag, .. } => write!(f, "picture {tag} is lost")?,
+			Self::Stream(crate::Error::OutOfMemory) => f.write_str("a unit of the stream is lost")?,
 			Self::Stream(_) => f.write_str("the stream is damaged")?,
 			Self::Unsupported(_) => f.write_str("the stream is outside the decoder's scope")?,
 		}

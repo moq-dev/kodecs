@@ -57,6 +57,10 @@ name = "order"
 required-features = ["decode"]
 
 [[test]]
+name = "out_of_memory"
+required-features = ["decode", "encode"]
+
+[[test]]
 name = "recovery"
 required-features = ["decode"]
 

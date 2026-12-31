@@ -469,7 +469,8 @@ impl Decoder {
 	///
 	/// A lost picture is no error, as the stream decodes on, and ends at the latest at its next IDR
 	/// picture or recovery point. An error is about more than that picture:
-	/// [`Stream`](decode::Error::Stream) when a parameter set before it is damaged, or the bytes
+	/// [`Stream`](decode::Error::Stream) when a parameter set before it is damaged, there is no memory
+	/// for a unit before it ([`Error::OutOfMemory`]), or the bytes
 	/// aren't one Annex B access unit ([`Error::NoStartCode`], [`Error::SecondPicture`]), and
 	/// [`Unsupported`](decode::Error::Unsupported) when the stream is outside the decoder's scope.
 	/// Either refuses the unit's slices from there on, so at most one picture decodes, and every
@@ -534,6 +535,8 @@ impl Decoder {
 				decode::Error::PictureLoss { .. } => Failure::Picture,
 				decode::Error::Unsupported(_) => Failure::Unsupported,
 				decode::Error::Stream(Error::SecondPicture) => Failure::Second,
+				// No unit without memory for it may pass as one that costs nothing.
+				decode::Error::Stream(Error::OutOfMemory) => Failure::Set,
 				// A PPS whose SPS is missing, as an extension's is, fails only the slices naming it.
 				decode::Error::Stream(error) => {
 					if malformed || type_ == NaluType::Sps || type_ == NaluType::Pps && error != Error::Missing {
@@ -1173,10 +1176,10 @@ impl Decoder {
 		}
 		let mut pic = match self.free.pop().and_then(|pic| pic.reuse(&format, tag)) {
 			Some(pic) => pic,
-			None => Picture::new(&format, tag),
+			None => Picture::new(&format, tag)?,
 		};
-		pic.motion.reset(format.width_mbs() * format.height_mbs());
-		self.mbs.reset(format.width_mbs(), format.height_mbs());
+		pic.motion.reset_motion(format.width_mbs() * format.height_mbs())?;
+		self.mbs.reset_picture(format.width_mbs(), format.height_mbs())?;
 		self.id += 1;
 		self.building = Some(Building {
 			pic,

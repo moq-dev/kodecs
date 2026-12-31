@@ -73,6 +73,7 @@ mod __non_exhaustive_doctests {
 	///         Error::MaxLevel => {},
 	///         Error::NoStartCode => {},
 	///         Error::SecondPicture => {},
+	///         Error::OutOfMemory => {},
 	///     }
 	/// }
 	/// ```

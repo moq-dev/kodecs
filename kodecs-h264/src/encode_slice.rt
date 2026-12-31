@@ -1,7 +1,7 @@
 //! Joining independently coded CAVLC rows (7.3.4 and 7.3.5).
 use crate::encode_cabac::{CabacKind, CabacMb, MAX_MB_BITS};
 use crate::encode_cavlc::{CavlcContext, CavlcTables, pcm, write};
-use crate::error::Error;
+use crate::error::{push, Error};
 use crate::write::BitWriter;
 
 #[derive(Drop)]
@@ -42,7 +42,7 @@ impl RowBits {
         self.skipped = 0;
         if mb.kind == CabacKind::Pcm {
             let before = std::mem::replace(&mut self.bits, BitWriter::new());
-            self.raw.push((before, *mb.pcm));
+            push(&mut self.raw, (before, *mb.pcm))?;
         } else {
             self.bits.append(&self.scratch);
         }
@@ -65,5 +65,5 @@ impl RowBits {
 
 pub fn finish_cavlc(mut w: BitWriter, skipped: u32) -> Result<Vec<u8>, Error> {
     if skipped != 0 { w.ue(skipped)?; }
-    Ok(w.trailing())
+    w.trailing()
 }

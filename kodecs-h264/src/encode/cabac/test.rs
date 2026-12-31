@@ -160,7 +160,7 @@ fn bins_round_trip() {
 			header.bit(rng.below(2) == 1);
 		}
 		let start = header.len().div_ceil(8) * 8;
-		let mut w = Writer::new(header, p, qp);
+		let mut w = Writer::new(header, p, qp).unwrap();
 		// A few contexts whose bins rarely vary drift to the limits of their states.
 		let (contexts, bias) = (1 + rng.below(TERMINATE as u64 - 1), 1 + rng.below(200));
 		let mut rows = Vec::new();
@@ -179,7 +179,7 @@ fn bins_round_trip() {
 			}
 			let (mut states, before) = (w.states(), w.bits());
 			let more = usize::from(w.0.started()) * 8;
-			w.append(&row.row()).unwrap();
+			w.append(&row.row()).unwrap().unwrap();
 			if row.pcm.is_empty() {
 				let bits = states.0.count(&row.ops);
 				assert!((bits..=bits + more).contains(&(w.bits() - before)), "seed {seed}");
@@ -188,7 +188,7 @@ fn bins_round_trip() {
 			}
 			rows.push(row);
 		}
-		let (data, bins) = w.finish();
+		let (data, bins) = w.finish().unwrap();
 
 		let mut spec = Spec::new(&data, start, p, qp);
 		let mut read = 0;
@@ -275,14 +275,14 @@ fn overflow_is_caught() {
 			}
 		}
 		let slice = || {
-			let mut w = Writer::new(BitWriter::default(), false, 26);
-			w.append(&before.row()).unwrap();
+			let mut w = Writer::new(BitWriter::default(), false, 26).unwrap();
+			w.append(&before.row()).unwrap().unwrap();
 			w
 		};
 
 		row.clear(states);
 		let mut w = slice();
-		let overflowed = row.push(false, [None; 2], &mb).is_ok() && w.append(&row).is_err();
+		let overflowed = row.push(false, [None; 2], &mb).is_ok() && w.append(&row).unwrap().is_err();
 		caught += usize::from(overflowed);
 
 		let mut w = slice();
@@ -290,7 +290,7 @@ fn overflow_is_caught() {
 		let fits = row.push(false, [None; 2], &mb).is_ok();
 		assert!(!(overflowed && fits), "levels up to {most}, seed {seed}");
 		if fits {
-			w.append(&row).unwrap();
+			w.append(&row).unwrap().unwrap();
 		} else {
 			assert!(row.0.ops().is_empty(), "a refused macroblock adds nothing");
 		}

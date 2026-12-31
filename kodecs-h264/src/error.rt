@@ -1,6 +1,6 @@
 /// Why a NAL unit failed to parse, as `kodecs-h264` names it. It has more names, which only its decoder gives.
 #[non_exhaustive]
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Error {
     /// The RBSP ended before a syntax element it requires.
     Eof,
@@ -31,11 +31,33 @@ pub enum Error {
     NoStartCode,
     /// An access unit contains more than one coded picture.
     SecondPicture,
+    /// The allocator has no room.
+    OutOfMemory,
 }
 
-/// Aborts as `Vec` does. `Error` has no name for it.
-pub(crate) fn out_of_memory() -> ! {
-    std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>())
+/// A copy of these.
+pub(crate) fn copied<T: Copy + Drop>(items: &[T]) -> Result<Vec<T>, Error>
+    ensures { (it : _) → result ≡ Ok it → it ≡ items.now }
+{
+    let mut all = Vec::new();
+    extend(&mut all, items)?;
+    Ok(all)
+}
+
+/// Appends a copy of these, or nothing.
+pub(crate) fn extend<T: Copy + Drop>(all: &mut Vec<T>, items: &[T]) -> Result<(), Error>
+    ensures adds { result ≡ Ok tt → all.new ≡ all.old ++ items.now }
+    ensures keeps { (error : _) → result ≡ Err error → all.new ≡ all.old }
+{
+    if all.try_extend_from_copies(items).is_err() { Err(Error::OutOfMemory) } else { Ok(()) }
+}
+
+/// Appends it, or drops it.
+pub(crate) fn push<T: Drop>(all: &mut Vec<T>, item: T) -> Result<(), Error>
+    ensures adds { result ≡ Ok tt → all.new ≡ all.old ++ [ item ] }
+    ensures keeps { (error : _) → result ≡ Err error → all.new ≡ all.old }
+{
+    if all.try_push(item).is_err() { Err(Error::OutOfMemory) } else { Ok(()) }
 }
 
 impl From<rbsp::Error> for Error {
@@ -46,9 +68,7 @@ impl From<rbsp::Error> for Error {
             rbsp::Error::Range(_, _, _) | rbsp::Error::Trailing => Error::Range,
             rbsp::Error::NoStopBit => Error::NoStopBit,
             rbsp::Error::Budget => Error::Budget,
-            // Only escaping gives it, and `nal` aborts there. Every read converts its errors here, so an abort here
-            // would keep slice decoding from being `no_more`.
-            rbsp::Error::OutOfMemory => Error::Budget,
+            rbsp::Error::OutOfMemory => Error::OutOfMemory,
         }
     }
 }

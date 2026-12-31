@@ -6,7 +6,7 @@ use crate::syntax::BitReader;
 
 /// What was written, with a stop bit so a reader sees where it ends.
 fn reader(w: BitWriter) -> Vec<u8> {
-	w.trailing()
+	w.trailing().unwrap()
 }
 
 /// A coefficient: mostly zero, often ±1, sometimes large, rarely past what CAVLC codes.
