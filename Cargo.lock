@@ -797,6 +797,7 @@ dependencies = [
 name = "kodecs-mediafoundation"
 version = "0.1.0"
 dependencies = [
+ "kodecs-h265",
  "thiserror 2.0.27",
  "windows",
 ]

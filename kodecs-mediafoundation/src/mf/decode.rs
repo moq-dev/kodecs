@@ -1,17 +1,19 @@
 use super::{Com, Mft, Step, Texture, d3d11, media_type, memory, sample, subtype, timestamp, win};
 use crate::{
 	Codec, Error,
-	policy::{Crop, Timestamps, crop},
+	policy::{Crop, Interlace, Timestamps, crop, refuse_fields},
 };
 use windows::Win32::{
 	Graphics::Direct3D11::ID3D11Device,
 	Media::MediaFoundation::{
-		IMFDXGIDeviceManager, IMFMediaType, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
-		MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
-		MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-		MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoArea, MFVideoFormat_NV12,
+		IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, MF_E_ATTRIBUTENOTFOUND, MF_E_NO_MORE_TYPES,
+		MF_E_NOTACCEPTING, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+		MF_MT_SUBTYPE, MFSampleExtension_Interlaced, MFSampleExtension_SingleField, MFT_CATEGORY_VIDEO_DECODER,
+		MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+		MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoArea, MFVideoFormat_NV12,
 	},
 };
+use windows::core::GUID;
 
 /// Spacing of the sample times fed to the MFT, which only have to increase.
 const TICK: i64 = 10_000_000 / 30;
@@ -28,6 +30,16 @@ pub struct DecodedFrame {
 	pub texture: Texture,
 	/// The timestamp its access unit was submitted with.
 	pub timestamp: i64,
+	/// Whether the MFT marked the picture as interlaced: two fields captured at
+	/// different times, woven line by line into one full-height picture. Nothing
+	/// is deinterlaced.
+	///
+	/// `false` does not prove a picture progressive, so also consult the stream's
+	/// own parameter sets. Microsoft's H.264 MFT marks every field-coded picture,
+	/// but marks a frame-coded one, such as MBAFF, only from picture timing SEI,
+	/// which it ignores on the first picture after each SPS. Its H.265 MFT marks
+	/// nothing, and [`Decoder::decode`] refuses streams that code separate fields.
+	pub interlaced: bool,
 }
 
 /// H.264 or H.265 decoder on the default GPU.
@@ -38,8 +50,10 @@ pub struct DecodedFrame {
 /// H.265 needs Microsoft's HEVC Video Extensions.
 pub struct Decoder {
 	mft: Mft,
+	codec: Codec,
 	device: ID3D11Device,
 	crop: Crop,
+	interlace: Interlace,
 	timestamps: Timestamps,
 	index: i64,
 	restarted: bool,
@@ -56,7 +70,7 @@ impl Decoder {
 	pub fn open(codec: Codec) -> Result<Self, Error> {
 		let com = Com::new()?;
 		let device = d3d11::device()?;
-		let (mft, (manager, crop)) = Mft::activate(
+		let (mft, (manager, (crop, interlace))) = Mft::activate(
 			MFT_CATEGORY_VIDEO_DECODER,
 			MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
 			subtype(codec),
@@ -80,8 +94,10 @@ impl Decoder {
 		let _ = mft.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM, "start decoding");
 		Ok(Self {
 			mft,
+			codec,
 			device,
 			crop,
+			interlace,
 			timestamps: Timestamps::default(),
 			index: 0,
 			restarted: false,
@@ -100,11 +116,18 @@ impl Decoder {
 	/// Decode one Annex B access unit, returning every picture now ready in
 	/// presentation order. The decoder may hold pictures back until later calls
 	/// or [`flush`](Self::flush). `timestamp` is returned unchanged.
+	///
+	/// Pictures that are single fields fail with [`Error::Unsupported`], which
+	/// includes any H.265 stream whose SPS sets `field_seq_flag`. An unreadable
+	/// H.265 SPS fails with [`Error::Invalid`]. Either ends the session.
 	pub fn decode(&mut self, access_unit: &[u8], timestamp: i64) -> Result<Vec<DecodedFrame>, Error> {
 		if access_unit.is_empty() {
 			return Err(Error::Invalid("empty access unit"));
 		}
 		self.run(|decoder| {
+			if decoder.codec == Codec::H265 {
+				refuse_fields(access_unit)?;
+			}
 			let buffer = memory(access_unit.len(), |out| out.copy_from_slice(access_unit))?;
 			let time = decoder.index * TICK;
 			let sample = sample(&buffer, time, TICK, decoder.restarted)?;
@@ -141,7 +164,7 @@ impl Decoder {
 	}
 
 	/// A failure partway leaves the MFT in an unknown state, so it ends the session.
-	fn run<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+	pub(super) fn run<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
 		if std::mem::replace(&mut self.ended, true) {
 			return Err(Error::Ended);
 		}
@@ -156,9 +179,13 @@ impl Decoder {
 		loop {
 			match self.mft.output()? {
 				Step::NeedInput => return Ok(progress),
-				Step::StreamChange => self.crop = negotiate(&self.mft)?,
+				Step::StreamChange => (self.crop, self.interlace) = negotiate(&self.mft)?,
 				Step::Output(None) => {}
 				Step::Output(Some(sample)) => frames.push(DecodedFrame {
+					interlaced: self.interlace.picture(
+						attribute(&sample, &MFSampleExtension_Interlaced)?,
+						attribute(&sample, &MFSampleExtension_SingleField)?,
+					)?,
 					timestamp: timestamp(&mut self.timestamps, &sample)?,
 					texture: Texture::copy_from(&self.device, &sample, self.crop)?,
 				}),
@@ -168,8 +195,9 @@ impl Decoder {
 	}
 }
 
-/// Accept the NV12 type the MFT offers, returning the picture's place in it.
-fn negotiate(mft: &Mft) -> Result<Crop, Error> {
+/// Accept the NV12 type the MFT offers, returning the picture's place in it and
+/// how its fields are laid out.
+fn negotiate(mft: &Mft) -> Result<(Crop, Interlace), Error> {
 	for index in 0.. {
 		// SAFETY: the MFT is live.
 		let media = match unsafe { mft.GetOutputAvailableType(0, index) } {
@@ -184,11 +212,22 @@ fn negotiate(mft: &Mft) -> Result<Crop, Error> {
 		// SAFETY: as above.
 		let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(win("read decoder frame size"))?;
 		let crop = crop(((size >> 32) as u32, size as u32), aperture(&media)?)?;
+		let interlace = Interlace::new(attribute(&media, &MF_MT_INTERLACE_MODE)?)?;
 		// SAFETY: the MFT is live and takes its own reference to the media type.
 		unsafe { mft.SetOutputType(0, &media, 0) }.map_err(win("set decoder output type"))?;
-		return Ok(crop);
+		return Ok((crop, interlace));
 	}
 	Err(Error::Unsupported("the decoder offers no 8-bit 4:2:0 output"))
+}
+
+/// An optional integer attribute.
+fn attribute(attributes: &IMFAttributes, key: &GUID) -> Result<Option<u32>, Error> {
+	// SAFETY: the attributes are live.
+	match unsafe { attributes.GetUINT32(key) } {
+		Ok(value) => Ok(Some(value)),
+		Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => Ok(None),
+		Err(error) => Err(win("read an interlace attribute")(error)),
+	}
 }
 
 /// The display aperture as `(x, y, width, height)`, if the stream has one. The

@@ -1,5 +1,6 @@
 //! Decisions that need no Windows API.
 use crate::{Codec, Error, FrameRate, Mode, Nv12Frame, RateControl, nv12_len};
+use kodecs_h265::{SpsMetadata, Units};
 use std::{collections::VecDeque, num::NonZeroU32};
 
 /// Frames of the bitrate the rate controller may buffer. A second of buffer
@@ -236,6 +237,67 @@ impl Crop {
 			.copied()
 			.collect())
 	}
+}
+
+/// How the negotiated output type lays out fields.
+///
+/// Microsoft's H.264 MFT negotiates `MixedInterlaceOrProgressive` for every stream
+/// and marks each sample. Its H.265 MFT names no mode and marks every sample
+/// progressive, even single fields, which [`refuse_fields`] catches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interlace {
+	/// Every picture is two woven fields.
+	Woven,
+	/// Each sample says, and is progressive if it does not.
+	PerSample,
+}
+
+impl Interlace {
+	/// Classify an `MF_MT_INTERLACE_MODE`, refusing single fields: they are half
+	/// the height of the picture.
+	pub fn new(mode: Option<u32>) -> Result<Self, Error> {
+		match mode {
+			// Absent, `Unknown`, `Progressive` and `MixedInterlaceOrProgressive`.
+			None | Some(0 | 2 | 7) => Ok(Self::PerSample),
+			// `FieldInterleavedUpperFirst` and `FieldInterleavedLowerFirst`.
+			Some(3 | 4) => Ok(Self::Woven),
+			// `FieldSingleUpper` and `FieldSingleLower`.
+			Some(5 | 6) => Err(SINGLE_FIELD),
+			Some(_) => Err(Error::Unsupported("the decoder outputs an unknown interlace mode")),
+		}
+	}
+
+	/// Whether a picture is interlaced, from its `MFSampleExtension_Interlaced` and
+	/// `MFSampleExtension_SingleField`. Either the type or the sample can mark it,
+	/// so a contradiction counts as interlaced.
+	pub fn picture(self, interlaced: Option<u32>, single_field: Option<u32>) -> Result<bool, Error> {
+		if single_field.is_some_and(|value| value != 0) {
+			return Err(SINGLE_FIELD);
+		}
+		Ok(self == Self::Woven || interlaced.is_some_and(|value| value != 0))
+	}
+}
+
+const SINGLE_FIELD: Error = Error::Unsupported("the decoder outputs single fields");
+
+/// Refuse an H.265 access unit whose SPS says each picture is one field. The MFT
+/// would return those as half-height pictures without a mark. An SPS that cannot
+/// be read could say so too.
+pub(crate) fn refuse_fields(access_unit: &[u8]) -> Result<(), Error> {
+	const SPS: u8 = 33;
+	const INVALID: Error = Error::Invalid("unreadable H.265 parameter sets");
+	let mut units = Units::new(access_unit);
+	while let Some(unit) = units.next(access_unit.len()).map_err(|_| INVALID)? {
+		// The MFT decodes only the base layer.
+		if unit.kind() != SPS || unit.layer() != 0 {
+			continue;
+		}
+		let sps = SpsMetadata::parse(&unit).map_err(|_| INVALID)?;
+		if sps.vui.map_err(|_| INVALID)?.is_some_and(|vui| vui.field_seq_flag) {
+			return Err(Error::Unsupported("H.265 stream codes single fields"));
+		}
+	}
+	Ok(())
 }
 
 /// Pairs the sample times an MFT echoes with the caller's timestamps.

@@ -1,7 +1,7 @@
 use super::*;
 use crate::policy::{
-	Crop, Knob, Modes, Refusal, Refused, Timestamps, Write, apply, buffer_bytes, check_qp, crop, holds_picture,
-	is_keyframe, pack_nv12, retune, select_mode,
+	Crop, Interlace, Knob, Modes, Refusal, Refused, Timestamps, Write, apply, buffer_bytes, check_qp, crop,
+	holds_picture, is_keyframe, pack_nv12, refuse_fields, retune, select_mode,
 };
 
 fn nz(value: u32) -> NonZeroU32 {
@@ -251,6 +251,65 @@ fn cropping_keeps_both_planes_aligned() {
 	let corner = crop((4, 4), Some((2, 2, 2, 2))).unwrap();
 	assert_eq!(corner.pack(&coded).unwrap(), [10, 11, 14, 15, 22, 23]);
 	assert!(corner.pack(&coded[1..]).is_err());
+}
+
+#[test]
+fn interlacing_comes_from_the_type_or_the_sample() {
+	for (mode, expected) in [
+		(None, Interlace::PerSample),
+		(Some(0), Interlace::PerSample),
+		(Some(2), Interlace::PerSample),
+		(Some(3), Interlace::Woven),
+		(Some(4), Interlace::Woven),
+		(Some(7), Interlace::PerSample),
+	] {
+		assert_eq!(Interlace::new(mode), Ok(expected), "{mode:?}");
+	}
+	for (interlaced, marked) in [(None, false), (Some(0), false), (Some(1), true)] {
+		for single_field in [None, Some(0)] {
+			assert_eq!(Interlace::PerSample.picture(interlaced, single_field), Ok(marked));
+			assert_eq!(Interlace::Woven.picture(interlaced, single_field), Ok(true));
+		}
+	}
+}
+
+#[test]
+fn single_fields_are_refused() {
+	for mode in [5, 6, 1, 8, u32::MAX] {
+		assert!(
+			matches!(Interlace::new(Some(mode)), Err(Error::Unsupported(_))),
+			"{mode}"
+		);
+	}
+	for interlace in [Interlace::PerSample, Interlace::Woven] {
+		for interlaced in [None, Some(0), Some(1)] {
+			assert!(matches!(
+				interlace.picture(interlaced, Some(1)),
+				Err(Error::Unsupported(_))
+			));
+		}
+	}
+}
+
+#[test]
+fn h265_field_streams_are_refused() {
+	const FIELDS: &[u8] = include_bytes!("../tests/data/fields_128x32.h265");
+	const PROGRESSIVE: &[u8] = &[
+		0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e,
+		0xa0, 0x10, 0x20, 0x85, 0x96, 0x56, 0x6b, 0x93, 0x2b, 0xc0, 0x5a, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00,
+		0x00, 0x03, 0x00, 0x3c, 0x10,
+	];
+	assert!(matches!(refuse_fields(FIELDS), Err(Error::Unsupported(_))));
+
+	let unit = |nal: &[u8]| [&[0, 0, 0, 1], nal].concat();
+	assert_eq!(refuse_fields(&unit(PROGRESSIVE)), Ok(()));
+	assert_eq!(refuse_fields(&unit(&[0x02, 1, 0xd0])), Ok(()), "no SPS");
+	for len in 2..PROGRESSIVE.len() - 1 {
+		let cut = refuse_fields(&unit(&PROGRESSIVE[..len]));
+		assert!(matches!(cut, Err(Error::Invalid(_))), "{len} bytes: {cut:?}");
+	}
+	// An enhancement layer's SPS says nothing about the base layer.
+	assert_eq!(refuse_fields(&unit(&[0x42, 0x09, 0xff])), Ok(()));
 }
 
 #[test]

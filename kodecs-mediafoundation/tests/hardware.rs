@@ -85,6 +85,7 @@ fn check(decoded: &[DecodedFrame], size: (u32, u32), indices: impl Iterator<Item
 	assert_eq!(stamps, indices.iter().map(|&index| stamp(index)).collect::<Vec<_>>());
 	for (frame, index) in decoded.iter().zip(indices) {
 		assert_eq!((frame.texture.width().get(), frame.texture.height().get()), size);
+		assert!(!frame.interlaced, "picture {index}");
 		let (source, output) = (picture(size, index), frame.texture.to_nv12().unwrap());
 		let split = (size.0 * size.1) as usize;
 		for (plane, range) in [("luma", 0..split), ("chroma", split..source.len())] {
@@ -308,6 +309,53 @@ fn garbage(codec: Codec) {
 	}
 }
 
+/// Two 1080i MBAFF pictures of a dark top field and a bright bottom field in
+/// their left half, from `moq-dev/moq`. The first carries the parameter sets.
+const INTERLACED: &[u8] = include_bytes!("data/1080i.h264");
+
+/// Marks follow each picture as one session switches between scan types. The MFT
+/// leaves the first picture after an SPS unmarked, which is not asserted.
+fn interlaced() {
+	const DELIMITER: [u8; 5] = [0, 0, 0, 1, 9];
+	let second = INTERLACED.windows(5).rposition(|bytes| bytes == DELIMITER).unwrap();
+	let (first, second) = INTERLACED.split_at(second);
+	assert!(first.starts_with(&DELIMITER));
+
+	let size = (1920, 1080);
+	let progressive = encode(&config(Profile::H264High, size), size, 3, &[]);
+	let mut units: Vec<&[u8]> = progressive.iter().map(|unit| &unit.data[..]).collect();
+	units.extend([first, second, first, second]);
+	units.extend(progressive.iter().map(|unit| &unit.data[..]));
+
+	let mut decoder = Decoder::open(Codec::H264).unwrap();
+	let mut decoded = Vec::new();
+	for (index, unit) in units.iter().enumerate() {
+		decoded.extend(decoder.decode(unit, stamp(index as u32)).unwrap());
+	}
+	decoded.extend(decoder.flush().unwrap());
+	assert_eq!(decoded.len(), 10);
+	check(&decoded[..3], size, 0..3);
+	assert!(decoded[4].interlaced && decoded[6].interlaced);
+	assert!(decoded[7..].iter().all(|frame| !frame.interlaced));
+	for (frame, index) in decoded[3..7].iter().zip(3..) {
+		assert_eq!(frame.timestamp, stamp(index));
+		assert_eq!((frame.texture.width().get(), frame.texture.height().get()), size);
+		let luma = frame.texture.to_nv12().unwrap();
+		for (y, row) in luma.chunks(1920).take(1080).enumerate() {
+			assert_eq!(row[0] > 128, y % 2 == 1, "picture {index} row {y}: {}", row[0]);
+		}
+	}
+}
+
+/// Two 128x32 H.265 fields, which the MFT would return as unmarked pictures.
+fn separate_fields() {
+	let fields = include_bytes!("data/fields_128x32.h265");
+	let mut decoder = Decoder::open(Codec::H265).unwrap();
+	assert!(matches!(decoder.decode(fields, 0), Err(Error::Unsupported(_))));
+	assert!(matches!(decoder.decode(fields, 1), Err(Error::Ended)));
+	assert!(matches!(decoder.flush(), Err(Error::Ended)));
+}
+
 macro_rules! hardware {
 	($($name:ident: $test:expr;)*) => {$(
 		#[test]
@@ -328,6 +376,8 @@ hardware! {
 	h265_restart: restart(Profile::H265Main);
 	h264_settings: settings(Profile::H264High);
 	h265_settings: settings(Profile::H265Main);
+	h264_interlaced: interlaced();
+	h265_separate_fields: separate_fields();
 	h264_retune_capped: retune(Profile::H264High, RateControl::Capped);
 	h264_retune_constant: retune(Profile::H264High, RateControl::Constant);
 	h265_retune_capped: retune(Profile::H265Main, RateControl::Capped);

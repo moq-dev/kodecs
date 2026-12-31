@@ -10,6 +10,8 @@ H.264 and H.265 hardware video through Windows Media Foundation, using the
 - `Decoder` decodes on the GPU into NV12 textures of its own, cropped to the
   visible picture. `Texture::to_nv12` copies one to memory. H.265 needs
   Microsoft's HEVC Video Extensions.
+  Interlaced H.264 stays woven, and `DecodedFrame::interlaced` reports the pictures
+  Media Foundation marks. H.265 coded as separate fields is refused.
 
 Access units are Annex B. Both sessions may hold pictures back, so each call
 returns every output that is ready and `flush` returns the rest. Timestamps come
