@@ -210,3 +210,115 @@ pub fn factor(lists: &ScalingLists, n: usize, matrix: usize, x: usize, y: usize)
 		.count();
 	list[place]
 }
+
+/// Scalar twin of the proven SIMD-facing deblocking kernel.
+pub fn deblock_edge(mut samples: [[u8; 4]; 8], beta: u8, tc: u8, chroma: bool) -> [[u8; 4]; 8] {
+	let clip = |value: i32, limit: i32| value.clamp(-limit, limit);
+	let curvature = |p2: u8, p1: u8, p0: u8| (i32::from(p2) - 2 * i32::from(p1) + i32::from(p0)).abs();
+	if chroma {
+		#[expect(
+			clippy::needless_range_loop,
+			reason = "four parallel sample rows are the scalar twin's lanes"
+		)]
+		for lane in 0..4 {
+			let (p1, p0, q0, q1) = (
+				i32::from(samples[2][lane]),
+				i32::from(samples[3][lane]),
+				i32::from(samples[4][lane]),
+				i32::from(samples[5][lane]),
+			);
+			let limit = i32::from(tc);
+			let delta = clip((4 * (q0 - p0) + p1 - q1 + 4) >> 3, limit);
+			samples[3][lane] = (p0 + delta).clamp(0, 255) as u8;
+			samples[4][lane] = (q0 - delta).clamp(0, 255) as u8;
+		}
+		return samples;
+	}
+	let dp =
+		curvature(samples[1][0], samples[2][0], samples[3][0]) + curvature(samples[1][3], samples[2][3], samples[3][3]);
+	let dq =
+		curvature(samples[6][0], samples[5][0], samples[4][0]) + curvature(samples[6][3], samples[5][3], samples[4][3]);
+	if dp + dq >= i32::from(beta) {
+		return samples;
+	}
+	let limit = i32::from(tc);
+	let strong = |lane: usize| {
+		2 * (curvature(samples[1][lane], samples[2][lane], samples[3][lane])
+			+ curvature(samples[6][lane], samples[5][lane], samples[4][lane]))
+			< (i32::from(beta) >> 2)
+			&& (i32::from(samples[0][lane]) - i32::from(samples[3][lane])).abs()
+				+ (i32::from(samples[7][lane]) - i32::from(samples[4][lane])).abs()
+				< (i32::from(beta) >> 3)
+			&& (i32::from(samples[3][lane]) - i32::from(samples[4][lane])).abs() < ((5 * limit + 1) >> 1)
+	};
+	let use_strong = strong(0) && strong(3);
+	#[expect(
+		clippy::needless_range_loop,
+		reason = "four parallel sample rows are the scalar twin's lanes"
+	)]
+	for lane in 0..4 {
+		let (p1, p0, q0, q1) = (
+			i32::from(samples[2][lane]),
+			i32::from(samples[3][lane]),
+			i32::from(samples[4][lane]),
+			i32::from(samples[5][lane]),
+		);
+		let limit = i32::from(tc);
+		let p2 = i32::from(samples[1][lane]);
+		let q2 = i32::from(samples[6][lane]);
+		if use_strong {
+			let p3 = i32::from(samples[0][lane]);
+			let q3 = i32::from(samples[7][lane]);
+			let middle = p1 + p0 + q0 + q1;
+			let a = p2 + p1 + p0 + q0;
+			let b = p0 + q0 + q1 + q2;
+			let change = |value: i32, target: i32| (value + clip(target - value, 2 * limit)).clamp(0, 255) as u8;
+			samples[1][lane] = change(p2, ((p3 + p2) * 2 + a + 4) >> 3);
+			samples[2][lane] = change(p1, (a + 2) >> 2);
+			samples[3][lane] = change(p0, (a + middle + 4) >> 3);
+			samples[4][lane] = change(q0, (b + middle + 4) >> 3);
+			samples[5][lane] = change(q1, (b + 2) >> 2);
+			samples[6][lane] = change(q2, ((q3 + q2) * 2 + b + 4) >> 3);
+		} else {
+			let raw = ((q0 - p0) * 9 - (q1 - p1) * 3 + 8) >> 4;
+			let on = raw.abs() < 10 * limit;
+			let delta = if on { clip(raw, limit) } else { 0 };
+			samples[3][lane] = (p0 + delta).clamp(0, 255) as u8;
+			samples[4][lane] = (q0 - delta).clamp(0, 255) as u8;
+			let side = (i32::from(beta) + (i32::from(beta) >> 1)) >> 3;
+			if dp < side {
+				let d = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-(limit >> 1), limit >> 1);
+				samples[2][lane] = (p1 + if on { d } else { 0 }).clamp(0, 255) as u8;
+			}
+			if dq < side {
+				let d = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-(limit >> 1), limit >> 1);
+				samples[5][lane] = (q1 + if on { d } else { 0 }).clamp(0, 255) as u8;
+			}
+		}
+	}
+	samples
+}
+
+/// Scalar twin of the SAO band and edge offset kernel.
+pub fn sao_samples(center: [u8; 16], a: [u8; 16], b: [u8; 16], band: Option<u8>, offsets: [i8; 4]) -> [u8; 16] {
+	std::array::from_fn(|lane| {
+		let value = i16::from(center[lane]);
+		let index = if let Some(start) = band {
+			((value >> 3) - i16::from(start)).rem_euclid(32)
+		} else {
+			(value - i16::from(a[lane])).clamp(-1, 1) + (value - i16::from(b[lane])).clamp(-1, 1) + 2
+		};
+		let at = if band.is_some() {
+			(index < 4).then_some(index as usize)
+		} else {
+			match index {
+				0 => Some(0),
+				1 => Some(1),
+				3 => Some(2),
+				4 => Some(3),
+				_ => None,
+			}
+		};
+		(value + at.map_or(0, |at| i16::from(offsets[at]))).clamp(0, 255) as u8
+	})
+}

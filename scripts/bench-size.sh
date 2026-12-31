@@ -323,6 +323,34 @@ RS
 wasm_probe h264-decode kodecs-h264 '"decode"' "$h264_wasm"
 wasm_probe h264-decode-simd128 kodecs-h264 '"decode"' "$h264_wasm"
 
+# Decode the first picture from the checked-in HEVC fixture. The slice type is only known at run time,
+# so the module holds inter prediction and the loop filters too.
+h265_wasm=$(cat <<RS
+use kodecs_h265::{Decoder, Units};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kodecs_size_probe() -> usize {
+    let bytes = include_bytes!("$root/kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+    let mut units = Units::new(bytes);
+    let mut first = Vec::new();
+    let mut picture = false;
+    while let Some(nalu) = units.next(1 << 26).unwrap() {
+        let starts = nalu.is_slice() && nalu.payload().first().is_some_and(|byte| byte & 0x80 != 0);
+        if starts && picture { break; }
+        first.extend_from_slice(&[0, 0, 0, 1]);
+        first.extend_from_slice(nalu.data());
+        picture |= starts;
+    }
+    let mut decoder = Decoder::new();
+    let result = decoder.decode_access_unit(&first, 0).ok();
+    let mut samples = 0;
+    while let Some(picture) = decoder.next_picture() { samples += picture.planes().y.data.len(); }
+    usize::from(result.is_some_and(|unit| unit.picture)) + samples
+}
+RS
+)
+wasm_probe h265-decode-simd128 kodecs-h265 '"decode"' "$h265_wasm"
+
 # Export a native probe's entry point so the cdylib keeps the same work alive.
 main_wasm() {
 	wasm_probe "$1-simd128" "$2" '' "$3

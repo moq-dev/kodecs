@@ -62,6 +62,10 @@ pub struct Params {
     /// `weighted_pred_flag` and `weighted_bipred_flag`.
     pub(crate) weighted: bool,
     pub(crate) weighted_bi: bool,
+    /// `pcm_loop_filter_disabled_flag`.
+    pub(crate) keeps_pcm: bool,
+    /// `loop_filter_across_tiles_enabled_flag`.
+    pub(crate) across_tiles: bool,
     ghost blocks: { (3 ≤ min_cb) × (min_cb ≤ 6) × (2 ≤ min_tb) × (min_tb < min_cb) × (min_tb ≤ max_tb) × (max_tb ≤ 5) },
     ghost depths: { (inter_depth ≤ 4) × (intra_depth ≤ 4) },
     ghost merged: { (2 ≤ merge_level) × (merge_level ≤ 6) },
@@ -184,6 +188,8 @@ impl Params {
             dependent: pps.dependent_slice_segments_enabled_flag,
             weighted: pps.weighted_pred_flag,
             weighted_bi: pps.weighted_bipred_flag,
+            keeps_pcm: match sps.pcm.as_ref() { Some(it) => it.loop_filter_disabled_flag, None => false },
+            across_tiles: match pps.tiles.as_ref() { Some(it) => it.loop_filter_across_tiles_enabled_flag, None => true },
         })
     }
 }

@@ -17,22 +17,27 @@ pub struct Ffmpeg {
 impl Ffmpeg {
 	/// Creates a decoder that conceals errors, as FFmpeg does by default.
 	pub fn new() -> Result<Self> {
-		Self::open(sys::AVCodecID_AV_CODEC_ID_H264, false, false)
+		Self::open(sys::AVCodecID_AV_CODEC_ID_H264, false)
 	}
 
 	/// Creates a decoder that fails on any error it detects instead of concealing it, as a
 	/// reference must to say a stream decoded cleanly.
 	pub fn strict() -> Result<Self> {
-		Self::open(sys::AVCodecID_AV_CODEC_ID_H264, true, false)
+		Self::open(sys::AVCodecID_AV_CODEC_ID_H264, true)
 	}
 
-	/// Creates a strict H.265 decoder that leaves out the in-loop filters and the cropping, so that
-	/// its pictures hold the samples intra prediction reads. Those of inter prediction drift.
-	pub fn h265_unfiltered() -> Result<Self> {
-		Self::open(sys::AVCodecID_AV_CODEC_ID_HEVC, true, true)
+	/// Creates an H.265 decoder like [`new`](Self::new).
+	pub fn h265() -> Result<Self> {
+		Self::open(sys::AVCodecID_AV_CODEC_ID_HEVC, false)
 	}
 
-	fn open(codec: sys::AVCodecID, strict: bool, unfiltered: bool) -> Result<Self> {
+	/// Creates an H.265 decoder that fails like [`strict`](Self::strict), also where a picture differs from
+	/// the hash that the stream has of it.
+	pub fn h265_strict() -> Result<Self> {
+		Self::open(sys::AVCodecID_AV_CODEC_ID_HEVC, true)
+	}
+
+	fn open(codec: sys::AVCodecID, strict: bool) -> Result<Self> {
 		// Keep stderr quiet without suppressing warnings the HEVC parser checks.
 		crate::h265::hook_log();
 		// SAFETY: the codec id is valid and FFmpeg owns the static descriptor.
@@ -52,20 +57,12 @@ impl Ffmpeg {
 			(*raw).strict_std_compliance = sys::FF_COMPLIANCE_STRICT as c_int;
 			// Crop exactly as the SPS says, where the default rounds a left crop to alignment.
 			(*raw).flags |= sys::AV_CODEC_FLAG_UNALIGNED as c_int;
-			if unfiltered {
-				(*raw).skip_loop_filter = sys::AVDiscard_AVDISCARD_ALL;
-				(*raw).apply_cropping = 0;
-			}
 			if strict {
 				(*raw).err_recognition = (sys::AV_EF_EXPLODE
 					| sys::AV_EF_BITSTREAM
 					| sys::AV_EF_BUFFER
 					| sys::AV_EF_CAREFUL
 					| sys::AV_EF_CRCCHECK) as c_int;
-			}
-			if unfiltered {
-				// The picture hashes in the stream are of filtered pictures.
-				(*raw).err_recognition &= !(sys::AV_EF_CRCCHECK as c_int);
 			}
 			check(sys::avcodec_open2(raw, codec, ptr::null_mut()))?;
 		}

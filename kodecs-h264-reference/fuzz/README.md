@@ -1,6 +1,6 @@
 # Fuzzing kodecs-h264 and kodecs-h265 against FFmpeg
 
-Two targets compare kodecs with FFmpeg on the same bytes. The nightly Fuzz workflow runs both in
+Three targets compare kodecs with FFmpeg on the same bytes. The nightly Fuzz workflow runs them in
 the `.#reference` shell, which binds libavcodec, and `just reference` replays their checked-in
 inputs, as `just test` leaves this crate out.
 
@@ -10,6 +10,10 @@ inputs, as `just test` leaves this crate out.
   decodes past. Its body is `kodecs_h264_reference::fuzz::differential`, which
   `tests/differential.rs` runs over `../tests/data` (kodecs-h264's test streams, by symlink),
   which seeds it, and `regressions/differential/`.
+- `h265_decode_differential` sends arbitrary streams through the public
+  `kodecs_h265::Decoder` and FFmpeg's HEVC decoder, which fails on any
+  error it detects, and fails where both output a picture and its samples differ. Either may
+  refuse or lose a picture alone. Its body is `kodecs_h264_reference::h265_decode::differential`.
 - `h265_differential` parses the stream's parameter sets and slice segment headers with
   kodecs-h265 and with FFmpeg's HEVC parser, and fails where both accept a segment and derive
   different picture sizes, formats, profiles, levels, frame rates, slice types, or picture order
@@ -20,6 +24,7 @@ inputs, as `just test` leaves this crate out.
 
 ```bash
 just fuzz differential -- -max_total_time=300
+just fuzz h265_decode_differential -- -max_total_time=300
 just fuzz h265_differential -- -max_total_time=300
 ```
 

@@ -810,3 +810,175 @@ fn scope() {
 	refused(&|sps| sps.profile_tier_level.general_level_idc = 0);
 	refused(&|sps| (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples) = (8192, 8192));
 }
+
+/// The limits are those of tables 8-12 and 8-13, at the ends of what a stream can say too.
+#[test]
+fn filter_limits() {
+	assert_eq!(deblock_limits(26, 0, 0, 1), (16, 1));
+	assert_eq!(deblock_limits(26, 0, 1, 1), (16, 2));
+	assert_eq!(deblock_limits(0, -6, -6, 1), (0, 0));
+	assert_eq!(deblock_limits(51, 6, 6, 2), (64, 24));
+}
+
+/// Each class of samples takes its own offset (8.7.3.2).
+#[test]
+fn sao_classes() {
+	let offsets = [1, 2, 3, 4];
+	let sao = |center: u8, a: u8, b: u8, band| sao_samples([center; 16], [a; 16], [b; 16], band, offsets)[0];
+	for (a, b, wanted) in [
+		(128, 128, 128),
+		(129, 129, 129),
+		(129, 128, 130),
+		(127, 128, 131),
+		(127, 127, 132),
+	] {
+		assert_eq!(sao(128, a, b, None), wanted);
+	}
+	assert_eq!(sao(135, 0, 0, Some(17)), 135);
+	assert_eq!(sao(136, 0, 0, Some(17)), 137);
+	assert_eq!(sao(167, 0, 0, Some(17)), 171);
+	assert_eq!(sao(168, 0, 0, Some(17)), 168);
+	// The bands wrap around.
+	assert_eq!(sao(0, 0, 0, Some(31)), 2);
+}
+
+/// The kernels of the loop filters agree with their scalar twins, on edges that are flat enough for each filter and on any others.
+#[test]
+fn filters_match_scalar() {
+	mc::each_vectors(|_| {
+		let mut random = Random(872);
+		for index in 0..200_000_u32 {
+			let (base, spread, step) = (random.below(256), 1 + random.below(1 << (index % 9)), random.below(24));
+			let mut data: Vec<u8> = (0..crate::fuzz::FILTER_BYTES).map(|_| random.next() as u8).collect();
+			for (at, sample) in data[..48].iter_mut().enumerate() {
+				let side = if at < 16 { 0 } else { step };
+				*sample = (base + side + random.below(spread)).min(255) as u8;
+			}
+			crate::fuzz::filter_kernels(&data);
+		}
+	});
+}
+
+#[test]
+fn decoder_api_rejects_missing_annex_b_start_code() {
+	let mut decoder = Decoder::new();
+	assert!(matches!(
+		decoder.decode_access_unit(&[], 0),
+		Err(DecodeError::Parse(ParseError::Invalid("annex_b_start_code")))
+	));
+	assert!(matches!(
+		decoder.decode_access_unit(&[1, 2, 3], 0),
+		Err(DecodeError::Parse(ParseError::Invalid("annex_b_start_code")))
+	));
+}
+
+/// The access units of a fixture, each a list of NAL units.
+fn access_units(name: &str) -> Vec<Vec<Vec<u8>>> {
+	let data = fixture(name);
+	let mut units = Units::new(&data);
+	let (mut all, mut has_slice) = (vec![Vec::new()], false);
+	while let Some(nalu) = units.next(MAX_BYTES).unwrap() {
+		let (starts, is_slice) = crate::au_boundary(nalu.data()).unwrap();
+		if starts && has_slice {
+			all.push(Vec::new());
+			has_slice = false;
+		}
+		has_slice |= is_slice;
+		all.last_mut().unwrap().push(nalu.data().to_vec());
+	}
+	all
+}
+
+fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
+	units.iter().flat_map(|unit| [&[0, 0, 1], &unit[..]].concat()).collect()
+}
+
+fn kind(unit: &[u8]) -> u8 {
+	unit[0] >> 1
+}
+
+/// The tags of the pictures that are ready.
+fn ready(decoder: &mut Decoder) -> Vec<u64> {
+	std::iter::from_fn(|| decoder.next_picture().map(DecodedPicture::tag)).collect()
+}
+
+/// A picture that starts a bitstream drops none of the one before it, though the same picture after an end of sequence may ask to
+/// (C.5.2.2).
+#[test]
+fn an_end_of_bitstream_drops_no_picture() {
+	let units = access_units("main_64x64_bframes_10f.h265");
+	for (end, kept) in [([37 << 1, 1], true), ([36 << 1, 1], false)] {
+		let mut decoder = Decoder::new();
+		let mut tags = Vec::new();
+		for (tag, unit) in units[..4].iter().enumerate() {
+			let mut unit = unit.clone();
+			if tag == 3 {
+				unit.push(end.to_vec());
+			}
+			assert_eq!(
+				decoder.decode_access_unit(&annex_b(&unit), tag as u64).unwrap().lost,
+				None
+			);
+			tags.extend(ready(&mut decoder));
+		}
+		assert!(tags.len() < 4, "the stream reorders its pictures");
+		let mut next = units[0].clone();
+		// `no_output_of_prior_pics_flag`, after `first_slice_segment_in_pic_flag`.
+		let slice = next.iter_mut().find(|unit| kind(unit) < 32).unwrap();
+		assert!([19, 20].contains(&kind(slice)));
+		slice[2] |= 0x40;
+		assert_eq!(decoder.decode_access_unit(&annex_b(&next), 4).unwrap().lost, None);
+		decoder.flush();
+		tags.extend(ready(&mut decoder));
+		assert_eq!(tags.pop(), Some(4));
+		tags.sort_unstable();
+		assert_eq!(tags == [0, 1, 2, 3], kept, "{tags:?}");
+	}
+}
+
+/// A damaged VPS doesn't matter, and other damaged parameter sets fail the access unit but not the sets after them.
+#[test]
+fn damaged_parameter_sets() {
+	let unit = access_units("main_64x64_bframes_10f.h265").swap_remove(0);
+	let position = |wanted| unit.iter().position(|unit| kind(unit) == wanted).unwrap();
+	let truncated = |at: usize| unit[at][..4].to_vec();
+
+	let mut damaged = unit.clone();
+	damaged[position(32)] = truncated(position(32));
+	let mut decoder = Decoder::new();
+	assert_eq!(decoder.decode_access_unit(&annex_b(&damaged), 0).unwrap().lost, None);
+
+	let mut damaged = unit.clone();
+	damaged.insert(position(33), truncated(position(33)));
+	let mut decoder = Decoder::new();
+	assert!(matches!(
+		decoder.decode_access_unit(&annex_b(&damaged), 0),
+		Err(DecodeError::Parse(_))
+	));
+	let slices: Vec<_> = unit.iter().filter(|unit| kind(unit) < 32).cloned().collect();
+	assert_eq!(decoder.decode_access_unit(&annex_b(&slices), 1).unwrap().lost, None);
+	decoder.flush();
+	assert_eq!(ready(&mut decoder), [1]);
+}
+
+#[test]
+fn decoder_api_decodes_picture_with_filters_and_inter() {
+	let mut decoder = Decoder::new();
+	let data = fixture("main_64x64_bframes_10f.h265");
+	let mut units = Units::new(&data);
+	let mut access_unit = Vec::new();
+	let mut seen_picture = false;
+	while let Some(nalu) = units.next(MAX_BYTES).unwrap() {
+		let first = nalu.is_slice() && nalu.payload().first().is_some_and(|byte| byte & 0x80 != 0);
+		if first && seen_picture {
+			break;
+		}
+		access_unit.extend([0, 0, 0, 1]);
+		access_unit.extend(nalu.data());
+		seen_picture |= first;
+	}
+	let result = decoder.decode_access_unit(&access_unit, 7).unwrap();
+	assert!(result.picture);
+	decoder.flush();
+	assert!(decoder.next_picture().is_some());
+}

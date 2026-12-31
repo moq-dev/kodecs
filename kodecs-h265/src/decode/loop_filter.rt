@@ -1,0 +1,130 @@
+//! H.265 8.7.2.5 and 8.7.3. Four lines share a boundary strength and the
+//! decisions from the two outside lines. Even the numerator of (8-395)
+//! fits in signed 16-bit lanes (12 * 255 + 8).
+
+use std::simd::{num::*, prelude::*};
+
+// Table 8-12.
+pub(crate) const BETA: [u8; 52] = [
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6,7,8,9,10,11,12,13,14,15,16,17,18,
+    20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,
+];
+pub(crate) const TC: [u8; 54] = [
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,2,2,2,2,
+    3,3,3,3,4,4,4,5,5,6,6,7,8,9,10,11,13,14,16,18,20,22,24,
+];
+
+type Samples = [[u8; 4]; 8];
+type V = Simd<i16, 4>;
+
+/// Returns the luma beta and tc limits from table 8-12 and table 8-13.
+/// The offsets are the signed `beta_offset_div2` and `tc_offset_div2` values
+/// carried by the PPS or slice. Chroma uses the same tc limit.
+pub fn deblock_limits(qp: u8, beta_offset: i8, tc_offset: i8, boundary_strength: u8) -> (u8, u8) {
+    let beta = (i16::from(qp) + 2 * i16::from(beta_offset)).clamp(0, 51) as usize;
+    let strength = i16::from(boundary_strength.min(2));
+    let tc = (i16::from(qp) + 2 * i16::from(tc_offset) + 2 * (strength - 1)).clamp(0, 53) as usize;
+    (BETA[beta], TC[tc])
+}
+
+#[inline(always)]
+fn clip(v: V, limit: V) -> V {
+    v.simd_min(limit).simd_max(-limit)
+}
+
+#[inline(always)]
+fn bytes(v: V) -> [u8; 4] {
+    v.simd_min(V::splat(255)).simd_max(V::splat(0)).cast::<u8>().to_array()
+}
+
+#[inline(always)]
+fn curvature(p2: u8, p1: u8, p0: u8) -> i32
+    ensures { specs.Within 0 510 result }
+{
+    (p2 as i32 - 2 * p1 as i32 + p0 as i32).abs()
+}
+
+#[inline(always)]
+fn strong(s: &Samples, at: usize, beta: u8, tc: u8) -> bool
+    requires { at < 4 }
+{
+    let d = curvature(s[1][at], s[2][at], s[3][at]) + curvature(s[6][at], s[5][at], s[4][at]);
+    let (p, q) = (s[3][at] as i32, s[4][at] as i32);
+    2 * d < (beta as i32 >> 2)
+        && (s[0][at] as i32 - p).abs() + (s[7][at] as i32 - q).abs() < (beta as i32 >> 3)
+        && (p - q).abs() < ((5 * tc as i32 + 1) >> 1)
+}
+
+/// Sample order p3 to q3, each with the four lines along the edge.
+pub fn deblock_edge(s: Samples, beta: u8, tc: u8, chroma: bool) -> Samples {
+    let mut out = s;
+    let (p1, p0) = (u8x4::from_array(s[2]).cast::<i16>(), u8x4::from_array(s[3]).cast::<i16>());
+    let (q0, q1) = (u8x4::from_array(s[4]).cast::<i16>(), u8x4::from_array(s[5]).cast::<i16>());
+    let limit = V::splat(tc as i16);
+    let (one, two, three, four) = (V::splat(1), V::splat(2), V::splat(3), V::splat(4));
+    if chroma {
+        let delta = clip(((q0 - p0) * four + p1 - q1 + four) >> three, limit);
+        out[3] = bytes(p0 + delta);
+        out[4] = bytes(q0 - delta);
+        return out;
+    }
+    let dp = curvature(s[1][0], s[2][0], s[3][0]) + curvature(s[1][3], s[2][3], s[3][3]);
+    let dq = curvature(s[6][0], s[5][0], s[4][0]) + curvature(s[6][3], s[5][3], s[4][3]);
+    if dp + dq >= beta as i32 {
+        return s;
+    }
+    let (p2, q2) = (u8x4::from_array(s[1]).cast::<i16>(), u8x4::from_array(s[6]).cast::<i16>());
+    if strong(&s, 0, beta, tc) && strong(&s, 3, beta, tc) {
+        let (p3, q3) = (u8x4::from_array(s[0]).cast::<i16>(), u8x4::from_array(s[7]).cast::<i16>());
+        let change = |v: V, target: V| bytes(v + clip(target - v, limit * two));
+        let middle = p1 + p0 + q0 + q1;
+        let a = p2 + p1 + p0 + q0;
+        let b = p0 + q0 + q1 + q2;
+        out[1] = change(p2, ((p3 + p2) * two + a + four) >> three);
+        out[2] = change(p1, (a + two) >> two);
+        out[3] = change(p0, (a + middle + four) >> three);
+        out[4] = change(q0, (b + middle + four) >> three);
+        out[5] = change(q1, (b + two) >> two);
+        out[6] = change(q2, ((q3 + q2) * two + b + four) >> three);
+    } else {
+        let raw = ((q0 - p0) * V::splat(9) - (q1 - p1) * three + V::splat(8)) >> four;
+        let on = raw.abs().simd_lt(limit * V::splat(10));
+        let delta = on.select(clip(raw, limit), V::splat(0));
+        out[3] = bytes(p0 + delta);
+        out[4] = bytes(q0 - delta);
+        let side = (beta as i32 + (beta as i32 >> 1)) >> 3;
+        if dp < side {
+            let d = clip((((p2 + p0 + one) >> one) - p1 + delta) >> one, limit >> one);
+            out[2] = bytes(p1 + on.select(d, V::splat(0)));
+        }
+        if dq < side {
+            let d = clip((((q2 + q0 + one) >> one) - q1 - delta) >> one, limit >> one);
+            out[5] = bytes(q1 + on.select(d, V::splat(0)));
+        }
+    }
+    out
+}
+
+/// Band position wraps at 32. Band offsets use four consecutive classes, while
+/// edge offsets use edge indices 0, 1, 3 and 4, leaving the flat class 2 alone.
+#[inline(always)]
+pub fn sao_samples(center: [u8; 16], a: [u8; 16], b: [u8; 16], band: Option<u8>, offsets: [i8; 4]) -> [u8; 16] {
+    let v: i16x16 = Simd::from_array(center).cast();
+    let index = if let Some(start) = band {
+        ((v >> Simd::splat(3)) - Simd::splat(start as i16)) & Simd::splat(31)
+    } else {
+        // `edgeIdx` is the sum of the signs of the center sample minus its two
+        // neighbours, shifted into 0..=4 (8.7.3). Class 2 is flat and has no
+        // coded offset. The four syntax offsets name classes -2, -1, +1, +2.
+        let (one, less) = (Simd::splat(1i16), Simd::splat(-1i16));
+        let x = (v - Simd::from_array(a).cast::<i16>()).simd_min(one).simd_max(less);
+        let y = (v - Simd::from_array(b).cast::<i16>()).simd_min(one).simd_max(less);
+        x + y + Simd::splat(2)
+    };
+    let mut delta: i16x16 = Simd::splat(0);
+    let classes = if band.is_some() { [0i16, 1, 2, 3] } else { [0i16, 1, 3, 4] };
+    'classes: for i in 0..4usize {
+        delta = index.simd_eq(Simd::splat(classes[i])).select(Simd::splat(offsets[i] as i16), delta);
+    }
+    (v + delta).simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast::<u8>().to_array()
+}

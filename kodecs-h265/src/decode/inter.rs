@@ -10,7 +10,7 @@ use crate::{ParseError, SliceHeader, api};
 const MAX_ACTIVE: usize = 16;
 
 /// The samples of a decoded picture, and the motion vectors that later pictures take from it.
-pub struct Frame(pub(super) api::InterFrame);
+pub(crate) struct Frame(pub(super) api::InterFrame);
 
 impl Frame {
 	/// Allocates the frame of `picture`, whose `PicOrderCntVal` is `poc`.
@@ -30,7 +30,8 @@ impl Frame {
 		self.0.component(component)
 	}
 
-	/// The same, to reconstruct.
+	/// The same, to write.
+	#[cfg(any(test, fuzzing))]
 	pub fn plane_mut(&mut self, component: u8) -> &mut [u8] {
 		self.0.component_mut(component)
 	}
@@ -42,8 +43,8 @@ impl Frame {
 }
 
 /// What a slice predicts from.
-pub struct References {
-	slice: api::InterSlice,
+pub(crate) struct References {
+	pub(super) slice: api::InterSlice,
 	lists: [Vec<Arc<Frame>>; 2],
 	/// The list and index of `ColPic`.
 	collocated: Option<(usize, usize)>,
@@ -98,7 +99,7 @@ impl References {
 }
 
 /// Predicts the inter coding units of a picture.
-pub struct Inter(pub(super) api::Inter);
+pub(crate) struct Inter(pub(super) api::Inter);
 
 impl Inter {
 	/// Allocates what `picture` needs, and no other.

@@ -218,7 +218,7 @@ jobs:
 
       # H.265 conformance archives are stable, hash-pinned inputs that the generic cache omits
       # because benchmark jobs never read them. Keep their small, independent cache so reference
-      # jobs do not reopen 121 ITU connections on every Nightly run.
+      # jobs do not reopen 147 ITU connections on every Nightly run.
       - &restore-h265
         name: Restore H.265 conformance inputs
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

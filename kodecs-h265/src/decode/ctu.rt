@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use crate::error::ParseError;
 
 /// The sample adaptive offset of a coding tree block (7.4.9.3), with what it merges from its neighbours.
-#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, Drop, PartialEq, Eq, Hash)]
 pub struct Sao {
     /// `SaoTypeIdx` of Y, Cb and Cr: none, band or edge.
     pub kind: [u8; 3],
@@ -200,6 +200,8 @@ pub struct Ctu {
     /// `SliceAddrRs`, and the number of its tile in the picture.
     pub(crate) slice: u32,
     pub(crate) tile: u16,
+    /// Whether it starts a slice.
+    pub(crate) is_first: bool,
     /// What the parameter set and the slice add to `QpY` for Cb and Cr.
     pub(crate) qp_offsets: [i8; 2],
     pub(crate) sao: Sao,
@@ -234,6 +236,7 @@ impl Ctu {
             row: 0,
             slice: 0,
             tile: 0,
+            is_first: false,
             qp_offsets: [0; 2],
             sao: Sao::NONE,
             around: Around::default(),

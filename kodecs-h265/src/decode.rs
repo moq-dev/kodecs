@@ -1,24 +1,28 @@
 //! The slice data of H.265 Main pictures: their coding tree units, parsed (7.3.8, 9.3).
 //!
-//! A [`Picture`] takes the slice segments of a coded picture in decoding order, without any missing, and each [`Segment`] reads
-//! its coding tree units into a [`CodingTreeUnit`]. A [`Reconstruction`] makes the samples of those units before the loop
-//! filters, for pictures with only intra units so far. [`predict`] and [`Residual`] are the kernels that it runs. [`Inter`]
-//! predicts the inter coding units of each from the [`Frame`]s that a [`Dpb`](crate::dpb::Dpb) gives for its [`References`].
+//! A `Picture` takes the slice segments of a coded picture in decoding order, without any missing, and each `Segment` reads
+//! its coding tree units into a `CodingTreeUnit`. `Inter` predicts the inter coding units of each into a `Frame`, from
+//! those that a `Dpb` gives for its `References`. A `Reconstruction` adds the residuals and the intra
+//! coding units, and a `Filter` deblocks the whole picture and adds its sample adaptive offsets.
 //! The Rattle core proves that no input makes it panic, overflow or recurse without end, and that no unit allocates.
 //!
-//! This is internal plumbing for that decoder, with no semver promise until it ships.
+//! [`Decoder`] is all of this that is public. What else can be reached is only for the crate's own examples and benchmarks.
 
 use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use crate::{Nalu, ParseError, Pps, ScalingLists, SliceHeader, Sps, api};
 
-pub use api::{
-	CodingUnit, Coefficient, Kind, ListMotion, Mode, Motion, Mvd, Partition, PredictionUnit, Sao, TransformUnit,
-	chroma_qp,
-};
-pub use inter::{Frame, Inter, References};
+pub(crate) use api::CodingUnit;
+pub use api::{Coefficient, Kind, chroma_qp, deblock_edge, deblock_limits, sao_samples};
+#[cfg(test)]
+pub(crate) use api::{ListMotion, Motion, Mvd, Partition};
+#[cfg(any(test, fuzzing))]
+pub(crate) use api::{Mode, PredictionUnit, Sao, TransformUnit};
+pub use decoder::{AccessUnit, DecodeError, DecodedPicture, Decoder, PlaneRef, Yuv420};
+pub(crate) use inter::{Frame, Inter, References};
 
+mod decoder;
 mod inter;
 pub mod mc;
 #[cfg(any(test, fuzzing))]
@@ -27,7 +31,7 @@ pub(crate) mod scalar;
 mod test;
 
 /// A slice segment's header, and its NAL unit without emulation prevention.
-pub struct SliceData(api::SliceData);
+pub(crate) struct SliceData(api::SliceData);
 
 impl SliceData {
 	/// `header` is what the parser read from `nalu`. A dependent segment's needs no
@@ -40,7 +44,7 @@ impl SliceData {
 /// A coding tree unit: its lists, in decoding order.
 ///
 /// Positions are in luma samples from the top left of its coding tree block.
-pub struct CodingTreeUnit(api::Ctu);
+pub(crate) struct CodingTreeUnit(api::Ctu);
 
 impl CodingTreeUnit {
 	/// Allocates room for any unit, for [`Segment::read`] to fill again and again.
@@ -49,16 +53,19 @@ impl CodingTreeUnit {
 	}
 
 	/// Its column in the picture, in coding tree blocks.
+	#[cfg(any(test, fuzzing))]
 	pub fn column(&self) -> u32 {
 		self.0.column()
 	}
 
 	/// Its row in the picture, in coding tree blocks.
+	#[cfg(any(test, fuzzing))]
 	pub fn row(&self) -> u32 {
 		self.0.row()
 	}
 
 	/// Its sample adaptive offset, merged from a neighbour's where the stream says so.
+	#[cfg(any(test, fuzzing))]
 	pub fn sao(&self) -> Sao {
 		self.0.sao()
 	}
@@ -69,28 +76,32 @@ impl CodingTreeUnit {
 	}
 
 	/// The prediction units of its inter coding units.
+	#[cfg(any(test, fuzzing))]
 	pub fn prediction_units(&self) -> impl Iterator<Item = PredictionUnit> + '_ {
 		(0..).map_while(|index| self.0.prediction_unit(index))
 	}
 
 	/// Its transform units, those without any level included.
+	#[cfg(any(test, fuzzing))]
 	pub fn transform_units(&self) -> impl Iterator<Item = TransformUnit> + '_ {
 		(0..).map_while(|index| self.0.transform_unit(index))
 	}
 
 	/// The levels of its transform units that aren't 0.
+	#[cfg(any(test, fuzzing))]
 	pub fn levels(&self) -> impl Iterator<Item = Coefficient> + '_ {
 		(0..).map_while(|index| self.0.level(index))
 	}
 
 	/// The samples of its PCM units, scaled to 8 bits.
+	#[cfg(any(test, fuzzing))]
 	pub fn samples(&self) -> &[u8] {
 		self.0.samples()
 	}
 }
 
 /// What the slice segments of a coded picture share.
-pub struct Picture(api::Picture);
+pub(crate) struct Picture(api::Picture);
 
 impl Picture {
 	/// Starts a picture. It is [`ParseError::Unsupported`] unless [`Sps::check_decoder_scope`]
@@ -115,7 +126,7 @@ impl Picture {
 }
 
 /// Reads a slice segment. A picture takes no more segments after one that fails or that isn't read to its end.
-pub struct Segment<'p, 'd> {
+pub(crate) struct Segment<'p, 'd> {
 	picture: &'p mut api::Picture,
 	segment: api::Segment<'d>,
 }
@@ -127,8 +138,8 @@ impl Segment<'_, '_> {
 	}
 }
 
-/// The samples of a picture whose coding tree units come in decoding order, before the loop filters.
-pub struct Reconstruction(api::Reconstruction);
+/// Completes the samples of a picture's coding tree units, before the loop filters.
+pub(crate) struct Reconstruction(api::Reconstruction);
 
 impl Reconstruction {
 	/// Starts a picture that [`Picture::new`] takes.
@@ -136,15 +147,31 @@ impl Reconstruction {
 		api::start_reconstruction(sps.clone(), pps.clone()).map(Self)
 	}
 
-	/// Adds the samples of the unit that a [`Segment`] of the same picture read last. It is [`ParseError::Unsupported`]
-	/// for one with inter prediction, and after an error the picture has only some samples of the unit.
-	pub fn unit(&mut self, ctu: &CodingTreeUnit) -> Result<(), ParseError> {
-		self.0.unit(&ctu.0)
+	/// Adds the samples of the unit that a [`Segment`] of the same picture read last to `frame`, where [`Inter::predict`] already
+	/// predicted its inter coding units. After an error it has only some of them.
+	pub fn unit(&mut self, unit: &CodingTreeUnit, frame: &mut Frame) -> Result<(), ParseError> {
+		self.0.unit(&unit.0, &mut frame.0)
+	}
+}
+
+/// The in-loop filters of a picture (8.7).
+pub(crate) struct Filter(api::Filter);
+
+impl Filter {
+	/// Starts a picture.
+	pub fn new(picture: &Picture) -> Result<Self, ParseError> {
+		api::filter(&picture.0).map(Self)
 	}
 
-	/// The samples of Y, Cb or Cr from the first one on, and how far apart their rows start.
-	pub fn plane(&self, component: u8) -> (&[u8], usize) {
-		(self.0.samples(component), self.0.stride(component))
+	/// Takes what the filters need of the unit that a [`Segment`] of the same picture read last, after `inter` predicted it from its
+	/// slice's `references`.
+	pub fn unit(&mut self, references: &References, inter: &Inter, unit: &CodingTreeUnit) -> Result<(), ParseError> {
+		self.0.unit(&references.slice, &inter.0, &unit.0)
+	}
+
+	/// Filters the picture, once it has all its units.
+	pub fn apply(&mut self, frame: &mut Frame) -> Result<(), ParseError> {
+		self.0.apply(&mut frame.0)
 	}
 }
 
@@ -249,6 +276,7 @@ unwind_safe!(
 	Picture,
 	Segment<'_, '_>,
 	Reconstruction,
+	Filter,
 	Factors,
 	Residual,
 	Frame,

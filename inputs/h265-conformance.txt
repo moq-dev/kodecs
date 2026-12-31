@@ -1,7 +1,7 @@
-# The ITU-T H.265.1 conformance streams kodecs-h264-reference compares kodecs-h265 with FFmpeg on: those
-# of the Main profile whose archive is below 2 MB. Of the smaller ones it leaves out RPS_C_ericsson_5,
-# whose first pictures refer to parameter sets that didn't come yet. See inputs/h264-conformance.txt for
-# the format.
+# The ITU-T H.265.1 conformance streams of version 1 (HEVC_v1), which kodecs-h264-reference decodes with
+# kodecs-h265. See inputs/h264-conformance.txt for the format.
+
+# Every one of the Main profile. Each decodes to the MD5 in its archive.
 h265-AMP_A_Samsung_7	3b8c7e4f77759351893470d87cd5c8252146ae19523786510914a9e8d5c7e340	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/AMP_A_Samsung_7.zip
 h265-AMP_B_Samsung_7	ff24fb7455b5b789a2cb7c738aadaba1406267349ac443d3127905b025f19414	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/AMP_B_Samsung_7.zip
 h265-AMP_D_Hisilicon_3	0ceb48fd2593f3d298adfb845c09a6aaee377f243583ad980921f48eea97dc92	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/AMP_D_Hisilicon_3.zip
@@ -13,8 +13,12 @@ h265-AMVP_C_Samsung_7	42d4f2f1bf13c3d6fa129608c8cbcac4c41f482ac55a337f0dfd8e6dc4
 h265-BUMPING_A_ericsson_1	3fef73e8e6263fd0f9f1bc6095e2a2cfba3451132e24f7ad08fa7c6510fafe5c	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/BUMPING_A_ericsson_1.zip
 h265-CAINIT_A_SHARP_4	58d66213064bac9444cf13cc2f62d6f044bdb4d8ec9488640fb86090de976b43	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_A_SHARP_4.zip
 h265-CAINIT_B_SHARP_4	5cd1c28961a30bdcae7c3b06b510d2673700474a7bfbaae125a4967bfcfef82d	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_B_SHARP_4.zip
+h265-CAINIT_C_SHARP_3	ca0306d6363ea8acc5eeb39cba8c498ed2331fe3abeba741b1a929323329fa10	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_C_SHARP_3.zip
 h265-CAINIT_D_SHARP_3	c9e125d79cc775207ea32d1c49eaf0485cfe56066812e1e7c3ad7c57ddef851e	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_D_SHARP_3.zip
+h265-CAINIT_E_SHARP_3	34e460bd10cfef2b7c1d42952f32f45dd117fbe562728efba0d2b64372cf85a6	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_E_SHARP_3.zip
 h265-CAINIT_F_SHARP_3	93e0a9daa7390cf4222ef5100e0998d6ec4558224839e19a19d5b8ff9075c833	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_F_SHARP_3.zip
+h265-CAINIT_G_SHARP_3	2ab24677a332124077e365068a76b029113dce438456e9fe9cdfc6d2381ae36d	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_G_SHARP_3.zip
+h265-CAINIT_H_SHARP_3	e667eb78ba7cf0a741f73f3d1dbb496c748c6d47ff3eb7990319c75be25e9d87	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CAINIT_H_SHARP_3.zip
 h265-CIP_A_Panasonic_3	5c55b3594e5c951c9f5312913961750283eb2dadd15844fe35f9beb94a9a548c	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CIP_A_Panasonic_3.zip
 h265-CIP_C_Panasonic_2	daae3f29cc687ee8181d03b89282dbe539c1f033c2298e2f2cabfeda7d3b9b33	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CIP_C_Panasonic_2.zip
 h265-CONFWIN_A_Sony_1	c3c823ffb9e526f5d9506ba2f1239b1f0323572850789230d762f4e4678fc298	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/CONFWIN_A_Sony_1.zip
@@ -25,10 +29,13 @@ h265-DBLK_D_VIXS_2	1b9c3dec3685760cac19fd8667510b34fdeaaccfb5b137803ea859233a2bd
 h265-DBLK_E_VIXS_2	5415d67db3d190bf363825ef2f259bbbc635551f94ced6f8cf965ff8d72b285b	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DBLK_E_VIXS_2.zip
 h265-DBLK_F_VIXS_2	8f62f346aaf0716162c5ca4c85b3e213a0104d666680f620f81d92be676ca5aa	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DBLK_F_VIXS_2.zip
 h265-DBLK_G_VIXS_2	f87570664f9e0b88a843ea545dd8909584dd1bb31ce121e00aba9ee609a12675	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DBLK_G_VIXS_2.zip
+h265-DELTAQP_A_BRCM_4	63abbbaf43d334d7952eab7bbc5b3e34b4ad0259eddcd63cdb164dbcf9a36ca6	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DELTAQP_A_BRCM_4.zip
+h265-DELTAQP_B_SONY_3	67ac96be5c1917b93e3736b790af62405b738357d8b307947dfe9a97263f3574	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DELTAQP_B_SONY_3.zip
 h265-DELTAQP_C_SONY_3	826387887ef919bb05934379ab057b859c746a62f692e575b5be931cfbf37ae7	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DELTAQP_C_SONY_3.zip
 h265-DSLICE_A_HHI_5	c41c1a1e1e700af201eaf4cb0d11d4361b41ba0828e80c78d1835d1de187f80c	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DSLICE_A_HHI_5.zip
 h265-DSLICE_B_HHI_5	993b933ac6801899b6f04ae5dd2c20fbc2498fd9710a924611e66de2f690716b	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DSLICE_B_HHI_5.zip
 h265-DSLICE_C_HHI_5	6836566f0a4465775b4757b84d7a89f453b635eba2b941ae07132f7c7268c116	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DSLICE_C_HHI_5.zip
+h265-ENTP_A_QUALCOMM_1	66abdf60455ece468acf160274316c51dca3858d93a8ffce93646cbb5568fe43	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/ENTP_A_QUALCOMM_1.zip
 h265-ENTP_B_Qualcomm_1	6d5a455d70e245c463b66945ce34cbeff26dc826665334def407a29b2c0db722	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/ENTP_B_Qualcomm_1.zip
 h265-ENTP_C_Qualcomm_1	6cfdfe2f6ba8e1a860909550e5a486e7bf712fed00674869f45c1d82d05833f5	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/ENTP_C_Qualcomm_1.zip
 h265-EXT_A_ericsson_4	a70af63f710753f4157bc5de33e29c1a6622e823f50549c83a62a605fb2d7f66	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/EXT_A_ericsson_4.zip
@@ -39,6 +46,7 @@ h265-IPRED_A_docomo_2	5ee6e90cbcbf0547e43e72536ab39af1d831363f95c368c175267d6e48
 h265-IPRED_B_Nokia_3	738e35af4ced173e8ccb558464dc6a1b8b791fb1bb957c073633aa6037288cd0	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/IPRED_B_Nokia_3.zip
 h265-IPRED_C_Mitsubishi_3	0121352acf8ee0a90c1a61de2c621368b6199e1344d13c5a8cca7d219c8a44ac	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/IPRED_C_Mitsubishi_3.zip
 h265-LS_A_Orange_2	4fe01633a4748338939713ea33d8cf82d64a1601255e71aef36f8d676e835d50	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/LS_A_Orange_2.zip
+h265-LS_B_Orange_4	8f6b9111ca7a1f968ff705c09157974f5f347aaeb6591925c07c29493d65cbfe	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/LS_B_Orange_4.zip
 h265-LTRPSPS_A_Qualcomm_1	ddab4ef4b919ada1185a1abe0ac843077073bcdd7dc5b9380f8a8f50aebde2b0	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/LTRPSPS_A_Qualcomm_1.zip
 h265-MAXBINS_A_TI_5	a6d1ed217b232aec8faff836c180a3368e5dd8ed3f8bf912c3527297ee89d498	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/MAXBINS_A_TI_5.zip
 h265-MAXBINS_B_TI_5	9963fb4ff680764c828b6255286a61e8af7578ca9e894e998799d34c6262643a	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/MAXBINS_B_TI_5.zip
@@ -57,6 +65,7 @@ h265-NUT_A_ericsson_5	caabf3005c37b5ad7497b110f30f04ffb603fc154250058edc23da95b7
 h265-NoOutPrior_A_Qualcomm_1	f1d17de98fc0d69bc28793f74d5b31c5c113ba2c72983bfad03413459b95a07f	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/NoOutPrior_A_Qualcomm_1.zip
 h265-NoOutPrior_B_Qualcomm_1	c1fc9cc8681f762a121db670dde6f75bf158139ed80c6d7895c38ba9a0ffbbd0	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/NoOutPrior_B_Qualcomm_1.zip
 h265-OPFLAG_A_Qualcomm_1	c48c1f9d0553a26d06d9c3090cc61e7e0f14c48c0d718d3b30eaab8872f6b8af	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/OPFLAG_A_Qualcomm_1.zip
+h265-OPFLAG_B_Qualcomm_1	7b20964afbe404b42d142fa9f3d3673c4a795a6424fc621a2eb3f4e67dd3517a	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/OPFLAG_B_Qualcomm_1.zip
 h265-OPFLAG_C_Qualcomm_1	032c38a4fd9f35838040e00cc60ef7786937362edce86c174a621e2d3d72d563	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/OPFLAG_C_Qualcomm_1.zip
 h265-PICSIZE_A_Bossen_1	ffdffecff6ba03ce0220eb89e83bc3043af5953ab6864ad6acefee382e49ee7c	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/PICSIZE_A_Bossen_1.zip
 h265-PICSIZE_B_Bossen_1	aa3d40fa418873793110bbff17890781586b391d69cd91a3973f0dbfd9144b3f	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/PICSIZE_B_Bossen_1.zip
@@ -76,6 +85,7 @@ h265-RPLM_A_qualcomm_4	d085cf26bc0e2f903071cdf2c2aae04c1ea6dc19628004c402ed19a1a
 h265-RPLM_B_qualcomm_4	00cc75255e2ec35010cb635daac2bfa0217feb9b14f353d01645a2528a2f57cf	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPLM_B_qualcomm_4.zip
 h265-RPS_A_docomo_5	45427f66400a033e7a47cc6ca9b21d456e9e06450db6ca8d8fa92c438125324b	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPS_A_docomo_5.zip
 h265-RPS_B_qualcomm_5	1925e1a9867b5380395af9b2b52a4b1f2c0ccfa5c62abb330c481fa26aca5307	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPS_B_qualcomm_5.zip
+h265-RPS_C_ericsson_5	72eaf0e85d1f5809a1b1ebe2051a171c4361ae39fa206e198b69eb9972795459	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPS_C_ericsson_5.zip
 h265-RPS_D_ericsson_6	ad3a34befc07b88538442859c2c7a4faa96ad8e48875f0189b93875bb7fef302	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPS_D_ericsson_6.zip
 h265-RPS_E_qualcomm_5	74f59448bb458875bc8081bd724de999902e7422fd77b74a7ca1c48381d9e96a	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPS_E_qualcomm_5.zip
 h265-RPS_F_docomo_2	db62853318f3a7bc5af8b3fb193fbc1f7e2384353dfe184c75dd678e7543b2f1	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RPS_F_docomo_2.zip
@@ -87,6 +97,7 @@ h265-RQT_E_HHI_4	025675b85ef5e10fa8ca7f995ed8cecf93ef9cc35e348d5d1b47a4d389b5d86
 h265-RQT_F_HHI_4	1c83c4de3818e827e106083c381aa4f8ed179a086f928e3f139605be74df9e03	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RQT_F_HHI_4.zip
 h265-RQT_G_HHI_4	43f05990af976fbd49ee454bc6fcc8c872cff1d9e424bef16a775b98e4133912	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/RQT_G_HHI_4.zip
 h265-SAODBLK_A_MainConcept_4	2ca335887ff3262f4a1a2653b5feaa34d2fd313e0f268966ce316549e654e1e0	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/SAODBLK_A_MainConcept_4.zip
+h265-SAODBLK_B_MainConcept_4	575165fe6d0a474abdbfb2a628e8c1c2399827fca9f9f47c11aaf71976b51441	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/SAODBLK_B_MainConcept_4.zip
 h265-SAO_A_MediaTek_4	e0b5c8f4ab4fb592971f06469db630d9e7ef72b4d37d729604e2fdaa9df706c9	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/SAO_A_MediaTek_4.zip
 h265-SAO_B_MediaTek_5	f8d4c91e443b02d13ee180c5ca02769048766a338993bb90d97fbe683cbb979f	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/SAO_B_MediaTek_5.zip
 h265-SAO_C_Samsung_5	6152998e7dfa1aa0933437201b5abbc319d949cf13411d60ae324f2f407ef243	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/SAO_C_Samsung_5.zip
@@ -109,9 +120,13 @@ h265-TILES_B_Cisco_1	75b3c9b2981cda59d497750322cde7ca23d6cef39fa9a8e11f36926758b
 h265-TMVP_A_MS_3	78fa4422f42adda3f8d7ef1f9b3b92d9428af3140bbfb52bafd9bf3dc129c4c2	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/TMVP_A_MS_3.zip
 h265-TSCL_A_VIDYO_5	987ff999aac9b3c9828763b9aeb67a393ef32dede683356f2702f2686c905313	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/TSCL_A_VIDYO_5.zip
 h265-TSCL_B_VIDYO_4	2a2bcebdc2ca70ad1124d9f95c95f3ea89cab05df194b88296e65b31131e16bf	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/TSCL_B_VIDYO_4.zip
+h265-TSKIP_A_MS_3	7f09bd323228975260b14c1b8e92cb15341771b29addd71cc0c2471d5e070a80	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/TSKIP_A_MS_3.zip
 h265-TUSIZE_A_Samsung_1	f4d82ace7374c115c17ae8759994393a9353cd4902520bea20f6d3f864c60b2c	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/TUSIZE_A_Samsung_1.zip
 h265-VPSID_A_VIDYO_2	c7fe4e7c81b22146930b3840cf11eef02d8da4328ea2428d9107d8dd53dd75aa	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/VPSID_A_VIDYO_2.zip
 h265-VPSSPSPPS_A_MainConcept_1	fcbe56da7f4fcf1d870736ddf4ce0a3d572f53f78d418e49b5adc376e1cb04df	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/VPSSPSPPS_A_MainConcept_1.zip
+h265-WPP_A_ericsson_MAIN_2	81c601e9301ba5f562ebf9918e73d1c7153e0a6fe8fa4509f61035a212188216	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_A_ericsson_MAIN_2.zip
+h265-WPP_B_ericsson_MAIN_2	57bfa7dc2417976825187b43829f1e107d87ebe661cfa4a02087efae3bd1148e	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_B_ericsson_MAIN_2.zip
+h265-WPP_C_ericsson_MAIN_2	4d1f3e7fc1b05e22f2c53fabc670a3db9a642bb511004c4d785b49582890bdf2	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_C_ericsson_MAIN_2.zip
 h265-WPP_D_ericsson_MAIN_2	04c166df6e6d68584910fce77055f6c16428fc5c907bb1befd10bbf40c16b939	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_D_ericsson_MAIN_2.zip
 h265-WPP_E_ericsson_MAIN_2	10f4a50870f763d7ccbd975adce20176022a1b9712664244a94c069322534faf	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_E_ericsson_MAIN_2.zip
 h265-WPP_F_ericsson_MAIN_2	39f5ffaa4c273c800b4e05715e2d4002e31b3bbe39505ea59b08c5fdabe6af21	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_F_ericsson_MAIN_2.zip
@@ -123,3 +138,16 @@ h265-ipcm_B_NEC_3	36486e9b9cf21ccdd2f1c49cfd6e2806915b732b84e94940553ef501fd197c
 h265-ipcm_C_NEC_3	12da972f8fcf2d75825535022b7a437d95b1c8272af0b738dc651f34e94c2175	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/ipcm_C_NEC_3.zip
 h265-ipcm_D_NEC_3	4ef6cdc8fd330d339e1e9e9e04487ba84a21e40a02d111b2ee10c28549bddc94	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/ipcm_D_NEC_3.zip
 h265-ipcm_E_NEC_2	1d6f8f5d1f08c9bc3f12179bcd6b28a56a7e18500f2c1dfd9799d8b407e78607	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/ipcm_E_NEC_2.zip
+
+# Every one of the Main 10 profile, which kodecs-h265 refuses.
+h265-DBLK_A_MAIN10_VIXS_4	d86ec87f98fccbcec3758954a7cf430e8af8cf021d347dfbbed2f1d5dbb00f25	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/DBLK_A_MAIN10_VIXS_4.zip
+h265-INITQP_B_Main10_Sony_1	c3f87037640953691dee02d4c9f28cd6a3b99de43e30bdcfdf583888191fa23e	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/INITQP_B_Main10_Sony_1.zip
+h265-TSUNEQBD_A_MAIN10_Technicolor_2	615696a911a824988da0d883ab573fb673fd72bf45275d75549abc763602f814	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/TSUNEQBD_A_MAIN10_Technicolor_2.zip
+h265-WPP_A_ericsson_MAIN10_2	1827b7111a9ce76f6c04332b61cd24d9daf818fd203aa1d0b7d1087b9b83a6aa	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_A_ericsson_MAIN10_2.zip
+h265-WPP_B_ericsson_MAIN10_2	ecc6e54eb2f37f2398d3eedafde156969e684ed343a73a70b143e557ad8d9f5f	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_B_ericsson_MAIN10_2.zip
+h265-WPP_C_ericsson_MAIN10_2	97e267a3593dab465c137a349188b2bde024b3c6339c1e49195944a79680b2cf	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_C_ericsson_MAIN10_2.zip
+h265-WPP_D_ericsson_MAIN10_2	0c365aa50f6bcdabb72e62349e45a02a5cdbcb93f52d02764a1cb04890f1eb1e	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_D_ericsson_MAIN10_2.zip
+h265-WPP_E_ericsson_MAIN10_2	79df12a77f9c2369c94bf68d3c550e0965adf364ae82bd67e7b612c624020e9c	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_E_ericsson_MAIN10_2.zip
+h265-WPP_F_ericsson_MAIN10_2	08ec305637fb1dd9731f1befd882f44e19f2bc54d1b6faca662d9c191c2c0b65	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WPP_F_ericsson_MAIN10_2.zip
+h265-WP_A_MAIN10_Toshiba_3	26b3bc442265222032c1960cc02fe2bd55121fe933e70e5039521785073d33b2	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WP_A_MAIN10_Toshiba_3.zip
+h265-WP_MAIN10_B_Toshiba_3	9e54d047e0e3ee79724d64d6fbc09c3ea25f01c45e34797d8640c64f31f97e01	https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/WP_MAIN10_B_Toshiba_3.zip

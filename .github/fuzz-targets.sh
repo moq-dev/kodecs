@@ -9,7 +9,7 @@ x64=(
 	aac_decode aac_encode aac_sbr
 	access_units differential encode stream
 	aec_cancel aec_limiter aec_ns_agc2 aec_resample
-	h265_decode h265_kernels
+	h265_decode h265_decode_differential h265_kernels
 	opus_decode opus_encode
 	yuv_convert yuv_scale
 )

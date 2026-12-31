@@ -47,11 +47,13 @@ pub(crate) use api::{
 #[doc(hidden)]
 pub use api::{dpb_cases, stream_cases};
 
-// Syntax plumbing for the software decoder in progress, not yet a stable API.
+// Its kernels are only there for examples and benchmarks. `Decoder` and what it gives are the API.
 #[cfg(feature = "decode")]
 #[doc(hidden)]
 #[forbid(unsafe_code)]
 pub mod decode;
+#[cfg(feature = "decode")]
+pub use decode::{AccessUnit, DecodeError, DecodedPicture, Decoder, PlaneRef, Yuv420};
 pub mod dpb;
 
 #[forbid(unsafe_code)]

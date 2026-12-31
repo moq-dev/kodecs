@@ -62,10 +62,11 @@ pub fn stream(data: &[u8]) {
 pub use crate::decode::mc::check::Memory;
 
 /// Compares the kernels with their scalar twins, with each of this CPU's vectors. The first byte of `data` picks between those of
-/// intra prediction and residuals, and those of inter prediction, whose buffers are placed in `memory`.
+/// intra prediction and residuals, of the loop filters, and of inter prediction, whose buffers are placed in `memory`.
 #[cfg(feature = "decode")]
 pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
 	match data {
+		[pick, rest @ ..] if pick & 3 == 2 => crate::decode::mc::each_vectors(|_| filter_kernels(rest)),
 		[pick, rest @ ..] if pick & 1 == 0 => crate::decode::mc::each_vectors(|_| intra_kernels(rest)),
 		[_, rest @ ..] => inter_kernels(rest, memory),
 		[] => {}
@@ -109,12 +110,14 @@ struct Predicted {
 	update: crate::PocUpdate,
 	sets: crate::dpb::RefPicSet,
 	inter: crate::decode::Inter,
+	reconstruction: crate::decode::Reconstruction,
+	filter: crate::decode::Filter,
 	frame: crate::decode::Frame,
 	/// Those of the last independent slice segment, if the buffer has its pictures.
 	references: Option<crate::decode::References>,
 }
 
-/// The pictures that others are predicted from, without intra blocks or residuals.
+/// The pictures that others are predicted from.
 #[cfg(feature = "decode")]
 #[derive(Default)]
 struct Predictor {
@@ -131,6 +134,7 @@ impl Predictor {
 		nalu: &crate::Nalu<'_>,
 		header: &crate::SliceHeader,
 		sps: &Sps,
+		pps: &crate::Pps,
 		picture: &crate::decode::Picture,
 	) {
 		self.finish();
@@ -168,6 +172,8 @@ impl Predictor {
 			update,
 			sets,
 			inter: crate::decode::Inter::new(picture).expect("memory for a picture"),
+			reconstruction: crate::decode::Reconstruction::new(sps, pps).expect("memory for a picture"),
+			filter: crate::decode::Filter::new(picture).expect("memory for a picture"),
 			frame,
 			references: None,
 		});
@@ -192,12 +198,24 @@ impl Predictor {
 			&& let Some(references) = &current.references
 			&& current.inter.predict(references, unit, &mut current.frame).is_ok()
 		{
+			// What parses is in its picture, so once it is predicted nothing else stops it.
+			let Predicted {
+				reconstruction,
+				filter,
+				inter,
+				frame,
+				..
+			} = current;
+			reconstruction.unit(unit, frame).expect("a unit of its picture");
+			filter.unit(references, inter, unit).expect("a unit of its picture");
 			self.units += unit.prediction_units().count();
 		}
 	}
 
 	fn finish(&mut self) {
 		if let Some(mut current) = self.current.take() {
+			// It may miss units.
+			current.filter.apply(&mut current.frame).expect("a picture of its own");
 			current.frame.extend();
 			if self
 				.dpb
@@ -214,14 +232,13 @@ impl Predictor {
 /// It returns how many of those it predicted.
 #[cfg(feature = "decode")]
 pub fn decode(data: &[u8]) -> usize {
-	use crate::decode::{CodingTreeUnit, Mode, Picture, Reconstruction, SliceData};
+	use crate::decode::{CodingTreeUnit, Mode, Picture, SliceData};
 
 	let mut parser = Parser::new(MAX_BYTES);
 	let mut units = Units::new(data);
 	let mut unit = CodingTreeUnit::new().expect("memory for a coding tree unit");
 	let mut picture = None;
 	let mut predictor = Predictor::default();
-	let mut samples = None;
 	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
 		let (nalu, header, sps, pps) = match parser.parse_unit(nalu, nalu.data().len()) {
 			Ok(crate::Unit::Slice { nalu, header, sps, pps }) => (nalu, header, sps, pps),
@@ -235,11 +252,9 @@ pub fn decode(data: &[u8]) -> usize {
 			picture = Picture::new(&sps, &pps).ok();
 			assert!(picture.is_none() || sps.check_decoder_scope().is_ok());
 			match &picture {
-				Some(picture) => predictor.start(&nalu, &header, &sps, picture),
+				Some(picture) => predictor.start(&nalu, &header, &sps, &pps, picture),
 				None => predictor.finish(),
 			}
-			samples = Reconstruction::new(&sps, &pps).ok();
-			assert_eq!(picture.is_some(), samples.is_some());
 		}
 		let Some(picture) = &mut picture else { continue };
 		if !header.dependent_slice_segment_flag {
@@ -253,13 +268,6 @@ pub fn decode(data: &[u8]) -> usize {
 		};
 		while let Ok(true) = segment.read(&mut unit) {
 			predictor.unit(&unit);
-			if let Some(samples) = &mut samples {
-				// What parses is in its picture, so nothing but inter prediction stops it.
-				let inter = unit
-					.coding_units()
-					.any(|it| matches!(it.mode, Mode::Inter | Mode::Skip));
-				assert_eq!(samples.unit(&unit).is_err(), inter);
-			}
 			let size = sps.ctb_size_y;
 			let (left, top) = (unit.column() * size, unit.row() * size);
 			let (width, height) = (
@@ -300,6 +308,78 @@ pub fn decode(data: &[u8]) -> usize {
 		}
 	}
 	predictor.units
+}
+
+/// Gives the access units of an Annex B stream to the public decoder, which must neither panic nor output a picture that differs from its
+/// size. The stream's tags come back at most once each.
+#[cfg(feature = "decode")]
+pub fn decode_api(data: &[u8]) {
+	let mut decoder = crate::Decoder::new();
+	let mut seen = std::collections::BTreeSet::new();
+	let mut receive = |decoder: &mut crate::Decoder| {
+		while let Some(picture) = decoder.next_picture() {
+			assert!(seen.insert(picture.tag()), "a picture came out twice");
+			let planes = picture.planes();
+			for (plane, shift) in [(planes.y, 0), (planes.cb, 1), (planes.cr, 1)] {
+				assert_eq!(plane.width, picture.width() >> shift);
+				assert_eq!(plane.rows().count(), picture.height() >> shift);
+			}
+		}
+	};
+	let mut units = Units::new(data);
+	let (mut access_unit, mut has_slice, mut tag) = (Vec::new(), false, 0);
+	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
+		let (starts, is_slice) = crate::au_boundary(nalu.data()).unwrap_or((false, false));
+		if starts && has_slice {
+			let _ = decoder.decode_access_unit(&access_unit, tag);
+			receive(&mut decoder);
+			access_unit.clear();
+			has_slice = false;
+			tag += 1;
+		}
+		has_slice |= is_slice;
+		access_unit.extend([0, 0, 1]);
+		access_unit.extend(nalu.data());
+	}
+	let _ = decoder.decode_access_unit(&access_unit, tag);
+	receive(&mut decoder);
+	decoder.flush();
+	receive(&mut decoder);
+}
+
+/// How many bytes [`filter_kernels`] takes.
+#[cfg(feature = "decode")]
+pub(crate) const FILTER_BYTES: usize = 48 + 7;
+
+/// Deblocks an edge and offsets some samples with the kernels, checking both against their scalar twins.
+///
+/// The first bytes are samples, and the others the limits and the offsets.
+#[cfg(feature = "decode")]
+pub(crate) fn filter_kernels(data: &[u8]) {
+	use crate::decode::{deblock_edge, sao_samples, scalar};
+
+	let Some((data, _)) = data.split_first_chunk::<FILTER_BYTES>() else {
+		return;
+	};
+	let edge: [[u8; 4]; 8] = std::array::from_fn(|row| std::array::from_fn(|lane| data[4 * row + lane]));
+	let [beta, tc, band, offsets @ ..] = std::array::from_fn::<_, 7, _>(|at| data[48 + at]);
+	let (beta, tc) = (beta % 65, tc % 25);
+	for chroma in [false, true] {
+		assert_eq!(
+			deblock_edge(edge, beta, tc, chroma),
+			scalar::deblock_edge(edge, beta, tc, chroma),
+			"{edge:?}, beta {beta}, tc {tc}, chroma {chroma}"
+		);
+	}
+	let [center, a, b] = std::array::from_fn(|row| std::array::from_fn(|lane| data[16 * row + lane]));
+	let offsets = offsets.map(|offset| offset as i8);
+	for band in [None, Some(band % 32)] {
+		assert_eq!(
+			sao_samples(center, a, b, band, offsets),
+			scalar::sao_samples(center, a, b, band, offsets),
+			"{center:?}, {a:?}, {b:?}, band {band:?}, offsets {offsets:?}"
+		);
+	}
 }
 
 /// Predicts a block and adds a residual to it with the kernels, checking both against their scalar twins.
@@ -402,6 +482,8 @@ mod tests {
 			super::stream(&crate::tests::fixture(name));
 			#[cfg(feature = "decode")]
 			super::decode(&crate::tests::fixture(name));
+			#[cfg(feature = "decode")]
+			super::decode_api(&crate::tests::fixture(name));
 		}
 	}
 
@@ -454,6 +536,8 @@ mod tests {
 			use crate::decode::mc::check::Exact;
 			super::kernels(data, &mut [Exact(Vec::new()), Exact(Vec::new())]);
 		});
+		#[cfg(feature = "decode")]
+		regression("h265_decode_api", super::decode_api);
 	}
 
 	fn regression(target: &str, run: fn(&[u8])) {

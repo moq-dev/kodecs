@@ -1,0 +1,480 @@
+//! [`Decoder`]: access units in, pictures out in output order.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+
+use super::{CodingTreeUnit, Filter, Frame, Inter, Picture, Reconstruction, References, SliceData};
+use crate::dpb::{self, Dpb, Entry, MAX_FRAMES, RefPicSet};
+use crate::{Nalu, ParseError, Parser, PocTracker, Pps, Rect, SliceHeader, Sps, Unit, Units};
+
+/// The largest NAL unit a [`Decoder`] takes: far more than any picture of level 6.2 needs.
+const MAX_NAL_BYTES: usize = 1 << 26;
+
+/// Why a [`Decoder`] refuses a stream, or lost a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodeError {
+	/// The syntax is malformed or over a budget.
+	Parse(ParseError),
+	/// The stream needs something outside of the decoder's scope.
+	Unsupported(&'static str),
+	/// The decoded picture buffer lacks a reference picture, or can't hold what the stream asks.
+	Dpb(dpb::Error),
+	/// The access unit ended before all of its picture came.
+	Incomplete,
+}
+
+impl fmt::Display for DecodeError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Parse(error) => error.fmt(f),
+			Self::Unsupported(what) => write!(f, "unsupported {what}"),
+			Self::Dpb(error) => error.fmt(f),
+			Self::Incomplete => f.write_str("incomplete H.265 picture"),
+		}
+	}
+}
+
+impl std::error::Error for DecodeError {}
+
+impl From<ParseError> for DecodeError {
+	fn from(error: ParseError) -> Self {
+		match error {
+			ParseError::Unsupported(what) => Self::Unsupported(what),
+			error => Self::Parse(error),
+		}
+	}
+}
+
+impl From<dpb::Error> for DecodeError {
+	fn from(error: dpb::Error) -> Self {
+		Self::Dpb(error)
+	}
+}
+
+/// What came of an access unit that [`Decoder::decode_access_unit`] took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "a lost picture is only reported here"]
+pub struct AccessUnit {
+	/// Whether the unit held slices, and so a picture, rather than only parameter sets or the
+	/// like.
+	pub picture: bool,
+	/// Why the unit's picture is lost, if it is: it never comes out.
+	pub lost: Option<DecodeError>,
+}
+
+/// A borrowed plane of 8-bit samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneRef<'a> {
+	/// The samples, from the first one shown to the last. Those between `width` and `stride` of a row mean nothing.
+	pub data: &'a [u8],
+	/// How far apart the rows start.
+	pub stride: usize,
+	/// How many samples each row shows.
+	pub width: usize,
+	/// How many rows there are.
+	pub height: usize,
+}
+
+impl<'a> PlaneRef<'a> {
+	/// Its rows, each of `width` samples.
+	pub fn rows(self) -> impl Iterator<Item = &'a [u8]> {
+		self.data.chunks(self.stride).map(move |row| &row[..self.width])
+	}
+}
+
+/// The three planes of a 4:2:0 picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Yuv420<'a> {
+	/// Luma.
+	pub y: PlaneRef<'a>,
+	/// Blue-difference chroma.
+	pub cb: PlaneRef<'a>,
+	/// Red-difference chroma.
+	pub cr: PlaneRef<'a>,
+}
+
+/// A decoded picture, whose samples the decoder shares while it predicts others from them. Cloning it copies none.
+#[derive(Clone)]
+pub struct DecodedPicture {
+	frame: Arc<Frame>,
+	/// The part of the frame that is shown (7.4.3.2.1).
+	shown: Rect,
+	tag: u64,
+}
+
+impl fmt::Debug for DecodedPicture {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("DecodedPicture")
+			.field("width", &self.width())
+			.field("height", &self.height())
+			.field("tag", &self.tag)
+			.finish_non_exhaustive()
+	}
+}
+
+impl DecodedPicture {
+	/// How many luma samples wide it is, inside the conformance window.
+	pub fn width(&self) -> usize {
+		(self.shown.max.x - self.shown.min.x) as usize
+	}
+
+	/// How many luma samples high it is, inside the conformance window.
+	pub fn height(&self) -> usize {
+		(self.shown.max.y - self.shown.min.y) as usize
+	}
+
+	/// The tag of its access unit.
+	pub fn tag(&self) -> u64 {
+		self.tag
+	}
+
+	/// Its samples, inside the conformance window.
+	pub fn planes(&self) -> Yuv420<'_> {
+		let plane = |component: u8| {
+			let shift = u32::from(component != 0);
+			let (width, height) = (self.width() >> shift, self.height() >> shift);
+			let (left, top) = (
+				(self.shown.min.x >> shift) as usize,
+				(self.shown.min.y >> shift) as usize,
+			);
+			let (origin, stride) = self.frame.layout(component != 0);
+			let start = origin + top * stride + left;
+			PlaneRef {
+				data: &self.frame.plane(component)[start..start + (height - 1) * stride + width],
+				stride,
+				width,
+				height,
+			}
+		};
+		Yuv420 {
+			y: plane(0),
+			cb: plane(1),
+			cr: plane(2),
+		}
+	}
+}
+
+/// The picture of the access unit that is being decoded.
+struct Current {
+	picture: Picture,
+	described: dpb::Picture,
+	sets: RefPicSet,
+	inter: Inter,
+	reconstruction: Reconstruction,
+	filter: Filter,
+	frame: Frame,
+	/// What the current slice predicts from, once there is one.
+	references: Option<References>,
+	shown: Rect,
+	tag: u64,
+}
+
+/// An H.265 decoder for progressive 8-bit 4:2:0 streams of the Main profile, up to level 6.2.
+///
+/// Feed it a stream in decoding order, one access unit at a time. After each, take the pictures ready for output with
+/// [`next_picture`](Self::next_picture) until it returns `None`. [`flush`](Self::flush) releases the rest at the end of the
+/// stream.
+///
+/// ```
+/// use kodecs_h265::{Decoder, Units, au_boundary};
+///
+/// let bytes = std::fs::read("tests/data/main_64x64_bframes_10f.h265")?;
+/// let mut decoder = Decoder::new();
+/// let (mut access_unit, mut has_slice, mut pictures) = (Vec::new(), false, 0);
+/// let mut decode = |access_unit: &[u8]| {
+///     let unit = decoder.decode_access_unit(access_unit, 0)?;
+///     assert_eq!(unit.lost, None);
+///     while let Some(picture) = decoder.next_picture() {
+///         assert_eq!(picture.planes().y.rows().count(), 64);
+///         pictures += 1;
+///     }
+///     Ok::<_, kodecs_h265::DecodeError>(())
+/// };
+/// let mut units = Units::new(&bytes);
+/// while let Some(nalu) = units.next(bytes.len())? {
+///     let (starts, is_slice) = au_boundary(nalu.data())?;
+///     if starts && has_slice {
+///         decode(&access_unit)?;
+///         access_unit.clear();
+///         has_slice = false;
+///     }
+///     has_slice |= is_slice;
+///     access_unit.extend([0, 0, 1]);
+///     access_unit.extend(nalu.data());
+/// }
+/// decode(&access_unit)?;
+/// decoder.flush();
+/// while decoder.next_picture().is_some() {
+///     pictures += 1;
+/// }
+/// assert_eq!(pictures, 10);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// Nothing is concealed. A picture that is damaged, or that predicts from one that isn't there, is lost, and so are those
+/// predicted from it. The leading pictures that can't be decoded after joining a stream at a CRA picture are left out without
+/// being lost, as 8.1.3 says.
+pub struct Decoder {
+	parser: Parser,
+	tracker: PocTracker,
+	dpb: Dpb<DecodedPicture>,
+	unit: Option<CodingTreeUnit>,
+	/// Pictures ready for output, in order.
+	out: VecDeque<DecodedPicture>,
+	/// The picture that [`next_picture`](Self::next_picture) last returned.
+	shown: Option<DecodedPicture>,
+}
+
+impl fmt::Debug for Decoder {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Decoder").finish_non_exhaustive()
+	}
+}
+
+impl Decoder {
+	/// Starts without any parameter sets or pictures.
+	pub fn new() -> Self {
+		Self {
+			parser: Parser::new(MAX_NAL_BYTES),
+			tracker: PocTracker::new(),
+			dpb: Dpb::new(),
+			unit: None,
+			out: VecDeque::new(),
+			shown: None,
+		}
+	}
+
+	/// Decodes one access unit: the Annex B NAL units of a single picture, whose [`DecodedPicture::tag`] is `tag`, with the
+	/// parameter sets before it and an end of sequence after it.
+	///
+	/// The picture comes out, now or once the stream's reordering allows, or is reported [lost](AccessUnit::lost).
+	///
+	/// # Errors
+	///
+	/// An error is about more than the picture: a parameter set is damaged, the bytes aren't one Annex B access unit, or the
+	/// stream is outside of the decoder's scope, which is [`DecodeError::Unsupported`]. The picture never comes out then, but
+	/// for one that was already complete. The unit's other parameter sets still count, so repeating them is enough to recover.
+	pub fn decode_access_unit(&mut self, annex_b: &[u8], tag: u64) -> Result<AccessUnit, DecodeError> {
+		// A start code opens the unit, with any zero bytes before it (B.1.1).
+		if !matches!(annex_b.iter().position(|&byte| byte != 0), Some(at @ 2..) if annex_b[at] == 1) {
+			return Err(ParseError::Invalid("annex_b_start_code").into());
+		}
+		let mut current = None;
+		let mut result = AccessUnit {
+			picture: false,
+			lost: None,
+		};
+		let mut skipped = false;
+		let mut failed = None;
+		let mut units = Units::new(annex_b);
+		while let Some(nalu) = units.next(MAX_NAL_BYTES)? {
+			// Higher layers are of extensions (F.8.1.1).
+			if nalu.layer() != 0 {
+				continue;
+			}
+			let kind = nalu.kind();
+			// Nothing here depends on a VPS, so one that is damaged doesn't matter.
+			if kind == 32 {
+				continue;
+			}
+			if !nalu.is_slice() {
+				let raw_bytes = nalu.data().len();
+				match self.parser.parse_unit(nalu, raw_bytes) {
+					Ok(Unit::EndOfSequence { .. } | Unit::EndOfBitstream { .. }) => {
+						self.finish(current.take(), &mut result, skipped);
+						skipped = true;
+						if kind == 37 {
+							self.tracker.end_of_bitstream();
+						} else {
+							self.tracker.end_of_sequence();
+						}
+					}
+					Ok(_) => {}
+					Err(error) => {
+						failed.get_or_insert(DecodeError::from(error));
+					}
+				}
+				continue;
+			}
+			result.picture = true;
+			if self.dpb.should_skip_rasl(kind) {
+				skipped = true;
+				continue;
+			}
+			// The slices may be of a parameter set that is damaged, rather than the one before it.
+			if result.lost.is_some() || failed.is_some() {
+				continue;
+			}
+			match self.slice(nalu, &mut current, tag) {
+				Ok(()) => {}
+				Err(error @ DecodeError::Unsupported(_)) => {
+					failed = Some(error);
+					current = None;
+				}
+				Err(error) => {
+					result.lost = Some(error);
+					current = None;
+				}
+			}
+		}
+		self.finish(current, &mut result, skipped);
+		match failed {
+			Some(error) => Err(error),
+			None => Ok(result),
+		}
+	}
+
+	/// Decodes a slice segment.
+	fn slice(&mut self, nalu: Nalu<'_>, current: &mut Option<Current>, tag: u64) -> Result<(), DecodeError> {
+		let raw_bytes = nalu.data().len();
+		let Unit::Slice { nalu, header, sps, pps } = self.parser.parse_unit(nalu, raw_bytes)? else {
+			return Err(ParseError::Invalid("nal_unit_type").into());
+		};
+		if header.first_slice_segment_in_pic_flag {
+			if current.is_some() {
+				return Err(ParseError::Invalid("first_slice_segment_in_pic_flag").into());
+			}
+			*current = Some(self.start(&nalu, &header, &sps, &pps, tag)?);
+		}
+		let current = current.as_mut().ok_or(DecodeError::Incomplete)?;
+		let Current {
+			picture,
+			described,
+			sets,
+			inter,
+			reconstruction,
+			filter,
+			frame,
+			references,
+			..
+		} = current;
+		if !header.dependent_slice_segment_flag {
+			let lists = self.dpb.lists(sets, &header)?.map(|list| {
+				let shared = |entry: Entry<DecodedPicture>| Entry {
+					slot: entry.slot,
+					poc: entry.poc,
+					reference: entry.reference,
+					handle: entry.handle.frame,
+				};
+				list.into_iter().map(|entry| entry.map(shared)).collect()
+			});
+			*references = Some(References::new(picture, &header, described.pic_order_cnt_val, lists)?);
+		}
+		let references = references.as_ref().ok_or(DecodeError::Incomplete)?;
+		let unit = match &mut self.unit {
+			Some(unit) => unit,
+			none => none.insert(CodingTreeUnit::new()?),
+		};
+		let data = SliceData::new(&nalu, &header)?;
+		let mut segment = picture.segment(&data)?;
+		while segment.read(unit)? {
+			inter.predict(references, unit, frame)?;
+			reconstruction.unit(unit, frame)?;
+			filter.unit(references, inter, unit)?;
+		}
+		Ok(())
+	}
+
+	/// Starts the picture of its first slice segment, which updates the picture buffer (C.5.2.2).
+	fn start(
+		&mut self,
+		nalu: &Nalu<'_>,
+		header: &SliceHeader,
+		sps: &Sps,
+		pps: &Pps,
+		tag: u64,
+	) -> Result<Current, DecodeError> {
+		let picture = Picture::new(sps, pps)?;
+		let (poc, update) = self
+			.tracker
+			.derive(nalu, header, sps.log2_max_pic_order_cnt_lsb_minus4)?;
+		if nalu.is_irap() {
+			self.dpb.configure(MAX_FRAMES, sps)?;
+		}
+		let count = i32::try_from(poc.pic_order_cnt).map_err(|_| ParseError::Invalid("PicOrderCntVal"))?;
+		let described = dpb::Picture {
+			nalu_type: nalu.kind(),
+			no_rasl_output_flag: poc.no_rasl_output_flag,
+			pic_order_cnt_val: count,
+			no_output_of_prior_pics_flag: poc.no_output_of_prior_pics_flag,
+			pic_output_flag: header.pic_output_flag,
+			short_term_ref_pic_set_size_bits: 0,
+		};
+		let (sets, prior) = self.dpb.prepare_picture(described, poc, header, sps)?;
+		self.out.extend(prior.into_iter().map(|entry| entry.handle));
+		// The counts of later pictures follow this one's even if it is lost.
+		self.tracker.commit(update);
+		Ok(Current {
+			described,
+			sets,
+			inter: Inter::new(&picture)?,
+			reconstruction: Reconstruction::new(sps, pps)?,
+			filter: Filter::new(&picture)?,
+			frame: Frame::new(&picture, count)?,
+			references: None,
+			shown: sps.visible_rectangle(),
+			picture,
+			tag,
+		})
+	}
+
+	/// Ends the unit's picture, unless there is none, or it is lost or skipped.
+	fn finish(&mut self, current: Option<Current>, result: &mut AccessUnit, skipped: bool) {
+		if !result.picture || result.lost.is_some() {
+			return;
+		}
+		result.lost = match current {
+			Some(current) => self.store(current).err(),
+			None if skipped => None,
+			None => Some(DecodeError::Incomplete),
+		};
+	}
+
+	/// Filters a picture that is complete, and gives it to the picture buffer (C.5.2.3).
+	fn store(&mut self, current: Current) -> Result<(), DecodeError> {
+		let Current {
+			picture,
+			described,
+			mut filter,
+			mut frame,
+			shown,
+			tag,
+			..
+		} = current;
+		if !picture.is_complete() {
+			return Err(DecodeError::Incomplete);
+		}
+		filter.apply(&mut frame)?;
+		frame.extend();
+		let picture = DecodedPicture {
+			frame: Arc::new(frame),
+			shown,
+			tag,
+		};
+		let output = self.dpb.store_picture(described, picture)?;
+		self.out.extend(output.into_iter().map(|entry| entry.handle));
+		Ok(())
+	}
+
+	/// The next picture in output order, if one is ready, borrowed until the next call.
+	pub fn next_picture(&mut self) -> Option<&DecodedPicture> {
+		self.shown = Some(self.out.pop_front()?);
+		self.shown.as_ref()
+	}
+
+	/// Ends the stream, releasing every picture held for output to [`next_picture`](Self::next_picture). Another may follow, and
+	/// has to start with an IRAP picture.
+	pub fn flush(&mut self) {
+		self.out.extend(self.dpb.drain().into_iter().map(|entry| entry.handle));
+		self.tracker.reset();
+	}
+}
+
+impl Default for Decoder {
+	fn default() -> Self {
+		Self::new()
+	}
+}

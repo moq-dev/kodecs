@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use rawzip::CompressionMethod;
@@ -158,11 +159,39 @@ impl Archive {
 pub fn h265_bitstream(sha256: &str) -> Result<Vec<u8>> {
 	let path = inputs::file(inputs::cached(sha256)?.join("archive.zip"))?;
 	let mut bytes = Vec::new();
-	let matches = |name: &[u8]| (name.ends_with(b".bit") || name.ends_with(b".bin")) && !name.starts_with(b"__MACOSX/");
-	entry(&path, "of a bitstream", matches, |entry| {
+	entry(&path, "of a bitstream", is_h265_bitstream, |entry| {
 		entry.read_to_end(&mut bytes).map(drop)
 	})?;
 	Ok(bytes)
+}
+
+/// The MD5s of an H.265 conformance archive, lowercase, in its text files: of the reference output, as I420 in output
+/// order, and often of the bitstream too. The files have no common name or format.
+pub fn h265_md5s(sha256: &str) -> Result<Vec<String>> {
+	/// The longest text file read. Encoder logs are longer, and hash each picture instead.
+	const MAX_TEXT: u64 = 20_000;
+	let path = inputs::file(inputs::cached(sha256)?.join("archive.zip"))?;
+	let mut md5s = Vec::new();
+	entries::<()>(
+		&path,
+		|name, size| size < MAX_TEXT && !is_h265_bitstream(name),
+		|entry| {
+			let mut bytes = Vec::new();
+			entry.read_to_end(&mut bytes)?;
+			md5s.extend(
+				bytes
+					.split(|byte| !byte.is_ascii_alphanumeric())
+					.filter(|word| word.len() == 32 && word.iter().all(u8::is_ascii_hexdigit))
+					.map(|word| String::from_utf8_lossy(word).to_ascii_lowercase()),
+			);
+			Ok(ControlFlow::Continue(()))
+		},
+	)?;
+	Ok(md5s)
+}
+
+fn is_h265_bitstream(name: &[u8]) -> bool {
+	(name.ends_with(b".bit") || name.ends_with(b".bin")) && !name.starts_with(b"__MACOSX/")
 }
 
 /// Reads the first entry of an archive whose path matches, named `name` in errors.
@@ -172,6 +201,24 @@ fn entry<T>(
 	matches: impl Fn(&[u8]) -> bool,
 	read: impl FnOnce(&mut dyn Read) -> std::io::Result<T>,
 ) -> Result<T> {
+	let mut read = Some(read);
+	entries(
+		archive_path,
+		|path, _| matches(path),
+		|entry| {
+			let read = read.take().expect("the first entry ends it");
+			read(entry).map(ControlFlow::Break)
+		},
+	)?
+	.ok_or_else(|| Error::Missing(format!("{} has no entry {name}", archive_path.display())))
+}
+
+/// Reads the entries of an archive whose path and size match, until `read` breaks.
+fn entries<T>(
+	archive_path: &Path,
+	matches: impl Fn(&[u8], u64) -> bool,
+	mut read: impl FnMut(&mut dyn Read) -> std::io::Result<ControlFlow<T>>,
+) -> Result<Option<T>> {
 	let zip = |source| Error::Zip {
 		path: archive_path.to_path_buf(),
 		source,
@@ -181,29 +228,29 @@ fn entry<T>(
 	let archive = rawzip::ZipArchive::from_file(file, &mut buffer).map_err(zip)?;
 	let mut entries = archive.entries(&mut buffer);
 	while let Some(header) = entries.next_entry().map_err(zip)? {
-		if !matches(header.file_path().as_bytes()) {
+		let name = header.file_path();
+		if !matches(name.as_bytes(), header.uncompressed_size_hint()) {
 			continue;
 		}
-		let path = archive_path.join(name);
+		let path = archive_path.join(String::from_utf8_lossy(name.as_bytes()).as_ref());
 		if header.flags().is_encrypted() {
 			return Err(io(&path, std::io::Error::other("encrypted ZIP entry")));
 		}
 		let entry = archive.get_entry(header.wayfinder()).map_err(zip)?;
-		// Both callers read to EOF on success, so rawzip verifies the size and CRC.
-		return match header.compression_method() {
+		// Every caller reads to EOF on success, so rawzip verifies the size and CRC.
+		let read = match header.compression_method() {
 			CompressionMethod::STORE => read(&mut entry.verifying_reader(entry.reader())),
 			CompressionMethod::DEFLATE => {
 				let decoder = flate2::read::DeflateDecoder::new(entry.reader());
 				read(&mut entry.verifying_reader(decoder))
 			}
 			method => Err(std::io::Error::other(format!("unsupported ZIP compression {method:?}"))),
+		};
+		if let ControlFlow::Break(value) = read.map_err(|source| io(&path, source))? {
+			return Ok(Some(value));
 		}
-		.map_err(|source| io(&path, source));
 	}
-	Err(Error::Missing(format!(
-		"{} has no entry {name}",
-		archive_path.display()
-	)))
+	Ok(None)
 }
 
 /// Decodes every access unit and compares each picture, in output order, with the next one the

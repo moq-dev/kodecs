@@ -4,10 +4,11 @@ Rust codecs, media protocols and device APIs. Each crate works independently of 
 See them run at [kodecs.kixel.me](https://kodecs.kixel.me).
 
 - **H.264** — clean-room Rust under MIT or Apache-2.0, with the included `rbsp` implementation under BSD-3-Clause. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Its cores, from the bits to the reconstructed samples, are native Rattle, which proves that no input panics, loops forever, or reads out of bounds. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
+- **H.265** — a clean-room software decoder for progressive 8-bit 4:2:0 Main-profile streams, with `kodecs-h265`'s opt-in `decode` feature. Its cores are native Rattle too. It decodes [every Main-profile ITU-T H.265.1 version 1 stream](kodecs-h264-reference/tests/h265_decode.rs), 136 of them, to the ITU's MD5. FFmpeg differs from it on 2. Other profiles are refused with a typed error.
 - **Opus** — a port of scalar libopus 1.6.1, all of it in Rattle, which proves that no input panics or reads out of bounds. Only the [private translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 
-There is no software decoder here for AV1 (including dav1d), H.265 or VP9.
+There is no software decoder here for AV1 (including dav1d) or VP9.
 See [llms.txt](llms.txt) for API conventions and tested entry points.
 
 ## Try the codecs
@@ -86,7 +87,7 @@ The tables describe the workspace. Releases on crates.io are versioned independe
 | [kodecs-aac](kodecs-aac) [↗](https://crates.io/crates/kodecs-aac "crates.io") | Separate raw and ADTS decoders for AAC-LC and HE-AAC v1/v2, AAC-LC encoding, WAVE order for numbered layouts | Rust, WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
 | [kodecs-aec](kodecs-aec) [↗](https://crates.io/crates/kodecs-aec "crates.io") | Cancel echo, suppress noise, level speech and limit peaks in 10 ms frames, 16 to 48 kHz | Rust, WebAssembly | Rattle MIR proofs, synthetic room tests, fuzz replay | BSD-3-Clause |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust, WebAssembly | Rattle MIR proofs, conformance, SIMD vs scalar tests | (MIT or Apache-2.0) and BSD-3-Clause |
-| [kodecs-h265](kodecs-h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers, and manage a generic proven DPB | Rust, WebAssembly | Rattle MIR proofs, differential fuzzing against FFmpeg | BSD-3-Clause and MIT |
+| [kodecs-h265](kodecs-h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers, manage a generic proven DPB, and decode Main-profile video | Rust, WebAssembly | Rattle MIR proofs, ITU-T H.265.1 conformance, differential fuzzing against FFmpeg | BSD-3-Clause and MIT |
 | [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rust, WebAssembly | Rattle MIR proofs, bit-exact libopus 1.6.1 comparisons | BSD-3-Clause |
 | [kodecs-yuv](kodecs-yuv) [↗](https://crates.io/crates/kodecs-yuv "crates.io") | Convert 8-bit I420, NV12 and YUYV to and from RGB, and scale on the CPU | Rust, WebAssembly | Rattle MIR proofs, `f64` reference comparisons | MIT or Apache-2.0 |
 
@@ -161,7 +162,7 @@ Six unpublished workspace members are for testing and benchmarking only:
 - [`kodecs-aac-harness`](kodecs-aac-harness) — checks AAC-LC and HE-AAC decoding against reference PCM, direct `f64` transforms and FFmpeg, and AAC-LC encoding against FFmpeg and quality bounds.
 - [`kodecs-aec-harness`](kodecs-aec-harness) — checks echo cancellation, noise suppression and gain control in synthetic rooms, and measures native speed and WebAssembly size.
 - [`kodecs-h264-harness`](kodecs-h264-harness) — checks H.264 conformance and encoder reconstructions, and benchmarks `kodecs-h264`'s decoder kernels.
-- [`kodecs-h264-reference`](kodecs-h264-reference) — compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.
+- [`kodecs-h264-reference`](kodecs-h264-reference) — compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing and decoding against FFmpeg.
 - [`kodecs-opus-harness`](kodecs-opus-harness) — checks `kodecs-opus` bit for bit against C libopus 1.6.1.
 - [`kodecs-rbsp-harness`](kodecs-rbsp-harness) — checks SIMD start code search against the Rattle interpreter and a scalar scan.
 

@@ -136,6 +136,13 @@ impl Field {
         })
     }
 
+    /// What the 4 by 4 samples at a place in blocks of those are predicted from.
+    pub(crate) fn at(&self, x: usize, y: usize) -> Prediction
+        requires { (x ≤ 65536) × (y ≤ 65536) }
+    {
+        self.items.get(y * self.columns as usize + x).copied().unwrap_or_default()
+    }
+
     pub(crate) fn store(&mut self, block: Block, prediction: Prediction) {
         let first = block.x as usize / 4;
         let count = block.width as usize / 4;

@@ -31,6 +31,10 @@
 			"opt": 291000,
 			"brotli": 105000
 		},
+		"h265-decode-simd128": {
+			"opt": 368000,
+			"brotli": 138000
+		},
 		"opus-decode-simd128": {
 			"opt": 164000,
 			"brotli": 69000

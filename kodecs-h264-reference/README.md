@@ -5,7 +5,7 @@ libavcodec as reference H.264 decoders for kodecs-h264, behind
 [`kodecs-h264-harness`](../kodecs-h264-harness)'s `Decoder` trait, and x264 and OpenH264 as
 reference encoders behind its `Encoder` trait, with libvmaf to score them. x264 and libvmaf are
 nixpkgs' builds, bound with bindgen and linked from the `.#reference` shell.
-FFmpeg also supplies the reference HEVC parser for kodecs-h265.
+FFmpeg is also the reference HEVC parser and decoder for kodecs-h265.
 
 This unpublished crate sits outside the workspace's default members. `just reference`
 lints and tests it. On Linux, `just ci` and so the merge queue run that when a codec it compares
@@ -23,14 +23,14 @@ shell, which leaves out OpenH264.
 - `h265_differential` compares selected picture properties that kodecs-h265 and FFmpeg
   derive from parameter sets and independent slice segment headers.
   `tests/h265_differential.rs` replays its corpus.
-- `tests/h265_intra.rs` parses the H.265 conformance streams in
-  [`inputs/h265-conformance.txt`](../inputs/h265-conformance.txt) with kodecs-h265's `decode` module, predicts
-  each intra block and its residual with that module's kernels from FFmpeg's samples around it, and compares
-  the block with FFmpeg's, which leaves out the in-loop filters. It also decodes each picture that has only
-  intra units with kodecs-h265 alone, and compares it whole. Its body is `h265_intra::compare`.
-- `tests/h265_inter.rs` decodes the same streams, but with kodecs-h265's inter prediction from
-  its own earlier pictures in its `Dpb`, so an error spreads. It takes only intra blocks from
-  FFmpeg. Its body is `h265_inter::compare`.
+- `tests/h265_decode.rs` decodes every version 1 stream of ITU-T H.265.1 in
+  [`inputs/h265-conformance.txt`](../inputs/h265-conformance.txt) with kodecs-h265. Those of the Main
+  profile must decode to the MD5 in their archive, and output the same pictures in the same order as FFmpeg,
+  but for the exact list of streams that FFmpeg decodes to another MD5. Those of Main 10 must be refused.
+  `h265_decode_differential` fuzzes the comparison with FFmpeg, `h265_decode::compare`.
+- `benches/h265_decode.rs` times kodecs-h265's decoder and FFmpeg's over a few of those:
+  `just fetch inputs/h265-conformance.txt`, then
+  `just bench -- -p kodecs-h264-reference --features h265-bench --bench h265_decode`.
 - `tests/clips.rs` checks that every benchmark capture is in kodecs-h264's scope and that
   kodecs-h264 produces the same pictures in the same order as FFmpeg. It also compares
   OpenH264 with FFmpeg and checks the exact list of captures OpenH264 decodes incorrectly.

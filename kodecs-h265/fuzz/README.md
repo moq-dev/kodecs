@@ -6,22 +6,26 @@ headers and checks what the parses must agree on. Its body is
 
 `h265_decode` reads the slice data of each picture into coding tree units, and
 checks that each unit covers its block and that its levels fit their transform
-blocks, and that nothing but inter prediction stops their reconstruction. It also
+blocks, and that nothing but inter prediction stops their reconstruction and loop filters. It also
 orders the pictures, keeps them in the decoded picture buffer, and predicts their
 inter blocks from each other. Its body is `kodecs_h265::fuzz::decode`, and the
 crate's tests run it over `tests/data` too, damaged and whole.
 
 `h265_kernels` compares the kernels with their scalar twins. The first byte picks
-between an intra block with a residual added to it, and the interpolation and
-weighting of an inter block, with guard pages around each of its buffers. Its body
+between an intra block with a residual added to it, a deblocked edge with some sample
+adaptive offsets, and the interpolation and weighting of an inter block, with guard pages around each of its buffers. Its body
 is `kodecs_h265::fuzz::kernels`, and the crate's tests run it for every intra mode
-and size, and every inter block size and fraction.
+and size, random edges, and every inter block size and fraction.
 
 ```bash
 just fuzz h265 -- -max_total_time=300
 just fuzz h265_decode -- -max_total_time=300
+just fuzz h265_decode_api -- -max_total_time=300
 just fuzz h265_kernels -- -max_total_time=300
 ```
+
+`h265_decode_api` gives whole streams to the public `Decoder`, and checks that each
+picture has its size and comes out once. Its body is `kodecs_h265::fuzz::decode_api`.
 
 `tests/data` seeds the corpus with libx265 streams and a camera's; libFuzzer
 writes what it discovers to `corpus/<target>/`, which `.gitignore` keeps out of git.

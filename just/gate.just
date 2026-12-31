@@ -340,7 +340,7 @@ clippy-reference:
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
 # libvmaf: it checks both decoders against the conformance streams, cross-checks them on the
-# benchmark clips, compares kodecs-h265's coding tree units and inter prediction with FFmpeg's samples, replays the
+# benchmark clips, decodes the H.265 conformance streams, replays the
 # differential and h265_differential fuzz targets' corpora, and checks every reference encoder's
 # streams on the raw sources against its reconstruction, in the flake's .#reference shell, which
 # alone builds OpenH264. The Linux merge queue runs it when a codec it compares changes, and the
@@ -818,7 +818,7 @@ miri-crates *crates:
 				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-h265 --features decode --lib -- tests::dependent_segments \
 					tests::parameter_sets tests::max_dpb_size tests::the_poc_tracker tests::fixtures_read
 				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-h265 --features decode --lib -- dpb::test
-				rattle kodecs-h265 --features decode --lib -- one_block_ one_inter_unit chroma_qps kernels_refuse \
+				rattle kodecs-h265 --features decode --lib -- one_block_ one_inter_unit chroma_qps filter_limits sao_classes kernels_refuse \
 					twin_matches extremes_do_not
 				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-h265 --features decode --lib -- one_key_picture
 				;;

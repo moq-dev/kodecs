@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(kodecs-h265)* opt-in software decoder for progressive 8-bit 4:2:0 Main-profile streams, bit-exact on every such ITU-T H.265.1 version 1 stream.
+
 ## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.5.0...kodecs-h265-v0.6.0) - 2026-12-29
 
 ### Added

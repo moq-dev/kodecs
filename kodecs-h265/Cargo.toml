@@ -1,7 +1,7 @@
 [package]
 name = "kodecs-h265"
 version = "0.6.0"
-description = "H.265 bitstream parsing: NAL units, VPS, SPS with VUI and HRD, PPS, and slice headers"
+description = "H.265 bitstream parsing: NAL units, VPS, SPS with VUI and HRD, PPS, and slice headers, and an opt-in Main-profile decoder"
 authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
 # The parser retains cros-codecs' license and the bundled rbsp code includes MIT portions.
 license = "BSD-3-Clause AND MIT"
@@ -25,10 +25,13 @@ edition.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[package.metadata.docs.rs]
+features = ["decode"]
+
 [features]
 default = []
-# Internal CABAC and coding tree syntax for the software decoder in progress. It is hidden from the docs and
-# not yet a stable public API. Without it the crate is the syntax of headers and the decoded picture buffer.
+# The software decoder of Main-profile streams. Without it
+# the crate is the syntax of headers and the decoded picture buffer.
 decode = []
 
 [dev-dependencies]

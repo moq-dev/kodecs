@@ -3,6 +3,11 @@
 H.265 bitstream syntax for Rust: NAL units, video, sequence, and picture
 parameter sets with their VUI and HRD, and slice segment headers, parsed.
 
+With `features = ["decode"]`, `Decoder` decodes progressive 8-bit 4:2:0 streams of
+the Main profile, up to level 6.2, and outputs their pictures in order.
+`DecodedPicture::planes` returns cropped I420 views. Any other profile, bit depth or
+chroma format is `DecodeError::Unsupported`.
+
 The [`dpb`] module adds the generic H.265 decoded picture buffer. Its Rattle
 core proves bounded slot state, reference-picture-set marking, reference-list
 construction, and C.5.2 output bumping. The `no_more` entries in
@@ -22,14 +27,17 @@ code while preserving `UnwindSafe` and `RefUnwindSafe` for the handle container.
   even an identical one. `SliceHeader::header_bit_size` locates the slice data.
 - `Sps::three_d_extension` is an `Option<()>` marker for the skipped SPS 3D
   extension syntax.
-- The opt-in `decode` feature builds internal plumbing for a software decoder in
-  progress: a proven CABAC engine that reads the slice data of progressive 8-bit
-  4:2:0 Main pictures into coding tree units, proven SIMD kernels for intra
-  prediction and residuals that reconstruct pictures with only intra units, before
-  the loop filters, and proven motion vector and weighted sample prediction of inter
-  blocks from the pictures of a `Dpb`. The proofs cover termination, panics, bounds
-  and allocation. That the samples are right is tested, against scalar twins and
-  FFmpeg. Its module is hidden from the docs because it is not yet a stable public API.
+- `Decoder::decode_access_unit` takes a picture's NAL units, from a peer you don't
+  trust. It never panics, and conceals nothing: `AccessUnit::lost` says why a
+  picture that is damaged, or that refers to one that is missing, won't come out.
+  A picture shares its samples with the decoder through `Arc`, so cloning one is cheap.
+- CABAC, the coding tree, prediction, residuals, deblocking and sample adaptive offsets
+  are native Rattle, whose proofs cover termination, panics, bounds, and allocation.
+  They don't show that the samples are right. For that, the reference harness decodes
+  every Main-profile stream of ITU-T H.265.1 version 1 to the MD5 that it comes with,
+  tests and fuzzing compare the kernels with scalar twins, and fuzzing compares whole
+  streams with FFmpeg.
+- The decoder runs on the calling thread.
 - `PocTracker` derives each picture's order count and output flags, and changes
   only when you `commit` the update of a picture you kept. `au_boundary` says
   whether a NAL unit can open a picture and whether it is a slice. A new access

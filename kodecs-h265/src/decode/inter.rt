@@ -44,6 +44,12 @@ impl InterFrame {
         self.planes.layout(chroma)
     }
 
+    /// All of them, to write.
+    pub(crate) fn planes_mut(&mut self) -> &mut Planes {
+        self.extended = false;
+        &mut self.planes
+    }
+
     /// Fills the padding, once all samples are there.
     pub fn extend(&mut self) {
         self.planes.extend();
@@ -54,7 +60,19 @@ impl InterFrame {
 /// The weights of one picture: those of Y, Cb and Cr.
 type Weights = [Weight; 3];
 
-/// What a slice says for its inter prediction.
+/// What a slice says for deblocking, and for both filters over its boundaries.
+#[derive(Clone, Copy, Drop)]
+pub struct Deblocking {
+    /// `slice_deblocking_filter_disabled_flag`.
+    pub(crate) disabled: bool,
+    /// `slice_beta_offset_div2` and `slice_tc_offset_div2`.
+    pub(crate) beta: i8,
+    pub(crate) tc: i8,
+    /// `slice_loop_filter_across_slices_enabled_flag`.
+    pub(crate) across: bool,
+}
+
+/// What a slice says for its inter prediction and for the filters.
 #[derive(Clone, Copy, Drop)]
 pub struct InterSlice {
     rules: Rules,
@@ -65,6 +83,7 @@ pub struct InterSlice {
     weights: [[Weights; 16]; 2],
     /// `luma_log2_weight_denom` and `ChromaLog2WeightDenom`.
     denominators: [u32; 2],
+    deblocking: Deblocking,
     ghost deep: { specs.Below 8 denominators },
 }
 
@@ -138,7 +157,25 @@ impl InterSlice {
             weighted: if bi { params.weighted_bi } else { params.weighted },
             weights: all,
             denominators,
+            deblocking: Deblocking {
+                disabled: header.deblocking_filter_disabled_flag,
+                beta: header.beta_offset_div2,
+                tc: header.tc_offset_div2,
+                across: header.loop_filter_across_slices_enabled_flag,
+            },
         })
+    }
+
+    pub(crate) fn deblocking(&self) -> Deblocking { self.deblocking }
+
+    /// `PicOrderCntVal` of a picture of a list.
+    pub(crate) fn order(&self, list: usize, index: u8) -> Option<i32>
+        requires { list < 2 }
+    {
+        match self.rules.lists.get(list, index) {
+            Some(it) => Some(it.order),
+            None => None,
+        }
     }
 }
 
@@ -178,6 +215,13 @@ impl Inter {
             rows: zeros(mc::TALL_AREA)?,
             log2_size: grid.log2_size(),
         })
+    }
+
+    /// What the 4 by 4 samples at a place in blocks of those are predicted from.
+    pub(crate) fn prediction(&self, x: usize, y: usize) -> Prediction
+        requires { (x ≤ 65536) × (y ≤ 65536) }
+    {
+        self.field.at(x, y)
     }
 
     /// Finds what a coding unit's prediction unit is predicted from, both by their numbers, and keeps it in `frame` for other pictures.

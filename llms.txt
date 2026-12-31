@@ -1,6 +1,6 @@
 # kodecs
 
-> Independent Rust media crates. See the [workspace matrix](README.md) for platforms, verification and licenses. No software AV1/dav1d, H.265 or VP9 decoder.
+> Independent Rust media crates. See the [workspace matrix](README.md) for platforms, verification and licenses. No software AV1/dav1d or VP9 decoder. H.265 has an opt-in progressive 8-bit 4:2:0 Main-profile decoder.
 
 ## Software codecs
 
@@ -12,7 +12,7 @@
   - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `Decoder::decode_access_unit(&au, tag)` for whole Annex B access units (checking `AccessUnit::{lost, abandoned}` on `Ok`), or `Decoder::unit(tag)` with one raw NAL without its start code to push pieces and finish it.
   - Drain `next_picture()` as you go (including after a decode error, for pictures already completed) and after `flush()`, which returns `Option<u64>` for a last picture still missing slices. If the VUI omits reorder depth, use `decode::Config::reorder = Some(0)` only for known output-order streams.
   - Decoded `PlaneRef.data` spans `(height - 1) * stride + width` bytes. Copy only the visible width per row.
-- [kodecs-h265](kodecs-h265/README.md) — HEVC syntax. Create `Units` from an Annex-B byte slice and call `Parser::next`, or call `Parser::parse` for one NAL. Match the returned typed `Unit` and use `SpsMetadata::parse` for catalog fields when a VUI may be damaged.
+- [kodecs-h265](kodecs-h265/README.md) — HEVC syntax and an opt-in Main-profile decoder. Create `Decoder` with `Decoder::new`, call `decode_access_unit(&annex_b, tag)` with one access unit (split a stream with `Units` and `au_boundary`), check `AccessUnit::lost`, drain `next_picture()` in output order, and call `flush()` at the end. `DecodedPicture::planes()` returns cropped I420. Nothing is concealed: a damaged picture, and any predicted from it, is lost. Other profiles and formats return `DecodeError::Unsupported`. For syntax-only use `Parser::next` or `Parser::parse` and match `Unit`.
 - [kodecs-opus](kodecs-opus/README.md) — [Stereo example with packet loss](kodecs-opus/examples/roundtrip.rs). Use `SampleRate` for both directions, `Channels` to encode and `Mapping::mono()`, `Mapping::stereo()` or `Mapping::new(...)?` to decode.
   - Empty packets are invalid. For PLC call `conceal` or `conceal_float`. For FEC pass the next packet to `decode_fec` or `decode_fec_float`. Both require exactly the missing interval in 2.5 ms steps up to 120 ms.
   - Slice interleaved PCM to `samples * decoder.channels()`. A single-stream packet covers `samples_per_frame * frame_sizes.len()` samples per channel. Received audio is soft-clipped for `decode` (i16), unclipped for `decode_float` (f32).

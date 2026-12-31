@@ -299,6 +299,7 @@ impl Picture {
         ctu.column = place.column;
         ctu.row = place.row;
         ctu.slice = syntax.slice.address;
+        ctu.is_first = address == first;
         ctu.tile = (place.tile_row % 24 * 24 + place.tile_column % 24) as u16;
         ctu.qp_offsets = syntax.slice.qp_offsets;
         syntax.unit(ctu, if has_left { Some(self.left_sao) } else { None }, if has_above { Some(above.sao) } else { None })?;

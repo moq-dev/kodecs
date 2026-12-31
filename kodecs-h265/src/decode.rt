@@ -3,8 +3,10 @@
 pub mod cabac;
 pub mod contexts;
 pub mod ctu;
+pub mod filter;
 pub mod inter;
 pub mod intra;
+pub mod loop_filter;
 mod lanes;
 pub mod layout;
 pub mod mc;
