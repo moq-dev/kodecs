@@ -37,6 +37,29 @@ fn rejects_bad_arguments() {
 	assert_eq!(encoder.bitrate(), 64_000);
 }
 
+/// Integer input rejects exactly the lengths float input does, and leaves the encoder alone.
+#[test]
+#[cfg_attr(miri, ignore = "encodes every frame duration")]
+fn input_types_take_the_same_lengths() {
+	let mut packet = [0; 1276];
+	for channels in [Channels::Mono, Channels::Stereo] {
+		let mut encoder = Encoder::new(SampleRate::Hz8000, channels, Application::Voip).unwrap();
+		let mut accepted = 0;
+		for len in 0..2 * 2 * 960 + 2 {
+			let range = encoder.final_range();
+			let integers = encoder.encode(&vec![0; len], &mut packet);
+			if integers.is_err() {
+				assert_eq!(encoder.final_range(), range, "{len}");
+			}
+			let floats = encoder.encode_float(&vec![0.0; len], &mut packet);
+			assert_eq!(integers.err(), floats.err(), "{len}");
+			assert!(matches!(floats, Ok(_) | Err(Error::BadArg)), "{len}");
+			accepted += usize::from(floats.is_ok());
+		}
+		assert_eq!(accepted, DURATIONS.len());
+	}
+}
+
 /// Encodes one packet and decodes it, small enough for Miri.
 fn round_trips(rate: SampleRate, application: Application, bitrate: u32, samples: usize) {
 	let mut encoder = Encoder::new(rate, Channels::Mono, application).unwrap();

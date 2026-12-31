@@ -50,8 +50,8 @@ pub enum InbandFec {
 
 /// The input's resolution: the float API's `MAX_ENCODING_DEPTH`.
 const LSB_DEPTH: u32 = 24;
-/// The most samples that a packet codes: 120 ms of both channels at 48 kHz.
-const MAX_INPUT: usize = 2 * 5760;
+/// The 2.5 ms units in each frame duration Opus codes.
+const DURATIONS: [usize; 9] = [1, 2, 4, 8, 16, 24, 32, 40, 48];
 
 /// A mono or stereo Opus encoder.
 ///
@@ -66,7 +66,9 @@ const MAX_INPUT: usize = 2 * 5760;
 /// ```
 pub struct Encoder {
 	state: OpusEncoder,
-	/// Conversion storage allocated only for signed 16-bit input.
+	/// Samples in 2.5 ms of every channel.
+	unit: usize,
+	/// Signed 16-bit input as floats, with capacity for the longest frame, so no encode allocates.
 	input: Vec<f32>,
 }
 
@@ -77,9 +79,15 @@ impl Encoder {
 			Application::Voip => OpusApplication::Voip,
 			Application::Audio => OpusApplication::Audio,
 		};
+		let unit = rate.hz() as usize / 400 * if channels == Channels::Stereo { 2 } else { 1 };
+		let mut input = Vec::new();
+		input
+			.try_reserve_exact(unit * DURATIONS[DURATIONS.len() - 1])
+			.map_err(|_| Error::AllocFail)?;
 		Ok(Self {
 			state: api::opus_encoder(rate, channels == Channels::Stereo, application).ok_or(Error::AllocFail)?,
-			input: Vec::new(),
+			unit,
+			input,
 		})
 	}
 
@@ -167,15 +175,13 @@ impl Encoder {
 
 	/// Encode one interleaved signed 16-bit PCM frame, returning the packet length.
 	///
-	/// Frame durations follow [`Self::encode_float`]. The first call and longer
-	/// frames may grow the conversion buffer, which is reused across resets.
+	/// Frame durations follow [`Self::encode_float`].
 	pub fn encode(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
-		// Never convert more than the encoder would take.
-		if pcm.len() > MAX_INPUT {
+		// Convert only what the encoder takes, which also always fits the buffer.
+		if !pcm.len().is_multiple_of(self.unit) || !DURATIONS.contains(&(pcm.len() / self.unit)) {
 			return Err(Error::BadArg);
 		}
 		self.input.clear();
-		self.input.try_reserve_exact(pcm.len()).map_err(|_| Error::AllocFail)?;
 		self.input
 			.extend(pcm.iter().map(|&sample| f32::from(sample) * (1.0 / 32768.0)));
 		self.state.encode(&self.input, packet, 16).map_err(error)

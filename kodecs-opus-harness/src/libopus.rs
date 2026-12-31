@@ -9,6 +9,8 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
+use kodecs_opus::SampleRate;
+
 use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, InbandFec, Mapping, Signal, Version};
 
 const OPUS_APPLICATION_VOIP: c_int = 2048;
@@ -70,6 +72,9 @@ pub struct Library {
 	surround_encode_float: EncodeFloat,
 	surround_ctl: Ctl,
 	surround_destroy: Destroy,
+	packet_parse: unsafe extern "C" fn(*const u8, i32, *mut u8, *mut *const u8, *mut i16, *mut c_int) -> c_int,
+	packet_has_lbrr: unsafe extern "C" fn(*const u8, i32) -> c_int,
+	packet_samples_per_frame: unsafe extern "C" fn(*const u8, i32) -> c_int,
 }
 
 impl Library {
@@ -140,9 +145,52 @@ impl Library {
 				surround_encode_float: symbol(&library, "opus_multistream_encode_float"),
 				surround_ctl: symbol(&library, "opus_multistream_encoder_ctl"),
 				surround_destroy: symbol(&library, "opus_multistream_encoder_destroy"),
+				packet_parse: symbol(&library, "opus_packet_parse"),
+				packet_has_lbrr: symbol(&library, "opus_packet_has_lbrr"),
+				packet_samples_per_frame: symbol(&library, "opus_packet_get_samples_per_frame"),
 				_library: library,
 			}
 		}
+	}
+
+	/// The size of each frame in `packet`, as [`kodecs_opus::packet::frame_sizes`] gives them.
+	pub fn frame_sizes(&self, packet: &[u8]) -> Result<Vec<usize>, Error> {
+		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
+		// The most frames a packet holds, and libopus writes no more.
+		let mut sizes = [0i16; 48];
+		// SAFETY: libopus reads `len` bytes of `packet` and writes at most 48 sizes. The other
+		// out-pointers are optional.
+		let count = unsafe {
+			(self.packet_parse)(
+				packet.as_ptr(),
+				len,
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				sizes.as_mut_ptr(),
+				std::ptr::null_mut(),
+			)
+		};
+		let count = check(count)? as usize;
+		Ok(sizes[..count].iter().map(|&size| size as usize).collect())
+	}
+
+	/// Whether `packet`'s first frame has in-band FEC, as [`kodecs_opus::packet::has_lbrr`] tells.
+	///
+	/// libopus itself reads the TOC before checking for one, and skips framing checks for CELT, so
+	/// this parses the packet first.
+	pub fn has_lbrr(&self, packet: &[u8]) -> Result<bool, Error> {
+		self.frame_sizes(packet)?;
+		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
+		// SAFETY: a packet that parsed has a TOC, and libopus reads at most `len` bytes.
+		Ok(check(unsafe { (self.packet_has_lbrr)(packet.as_ptr(), len) })? != 0)
+	}
+
+	/// Samples per channel in each of `packet`'s frames, or `None` for an empty packet.
+	pub fn samples_per_frame(&self, packet: &[u8], sample_rate: SampleRate) -> Option<usize> {
+		let toc = packet.first()?;
+		// SAFETY: libopus reads only the TOC byte.
+		let samples = unsafe { (self.packet_samples_per_frame)(toc, sample_rate.hz() as i32) };
+		Some(samples as usize)
 	}
 
 	/// A multistream decoder, which decodes family 0 too, as moq-audio's does.

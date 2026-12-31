@@ -90,8 +90,8 @@ uses the [workspace Rattle toolchain](https://github.com/moq-dev/kodecs/blob/mai
 
 Codec state is initialized in fallible heap storage. `specs/Allows.antt` keeps allocation
 allowances at those constructors and their drops, while the Rattle encode, decode, concealment,
-reset, and DSP paths are certified `no_more`. The Rust `i16` encode wrapper may grow its reused
-conversion buffer when a larger frame is first supplied.
+reset, and DSP paths are certified `no_more`. The Rust wrappers allocate their conversion buffers
+at construction too, so no encode or decode allocates.
 
 The pitch correlations, CELT pulse search, tonality network and SILK delayed-decision
 quantizer use explicit SIMD lanes. The generated code uses each target's baseline

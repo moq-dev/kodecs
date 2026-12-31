@@ -1,27 +1,33 @@
-//! Encode and decode every mode on native Rust and bare WebAssembly, and check that each codes
-//! the same bits.
+//! Encode and decode every mode, a multistream packet, and in-band FEC on native Rust and bare
+//! WebAssembly, and check that each codes the same bits.
 //!
 //! The digests are C libopus 1.6.1's, which the test below codes again. The input takes only
 //! integer and exact float arithmetic, since each target's `sin` rounds its own way.
 #![forbid(unsafe_code)]
 
-use kodecs_opus_harness::stream::{Mode, SPECS, Spec};
-use kodecs_opus_harness::{Error, Implementation, MAX_FRAME, Pattern, decode};
+use kodecs_opus::Gain;
+use kodecs_opus_harness::stream::{Mode, SPECS, Spec, self_delimited};
+use kodecs_opus_harness::{DecoderConfig, Error, Implementation, InbandFec, MAX_FRAME, Mapping, Pattern, decode};
 
-/// Each stream of [`SPECS`] and the digest of all it codes.
-const DIGESTS: [(&str, u64); 6] = [
+/// Each case, a stream of [`SPECS`] unless [`check`] names it, and the digest of all it codes.
+const DIGESTS: [(&str, u64); 9] = [
 	("silk-wb", 4_889_405_094_668_694_827),
 	("silk-wb-stereo", 3_201_780_582_377_073_003),
 	("silk-dtx", 13_064_429_956_537_385_350),
 	("hybrid-fb", 5_076_367_304_986_710_081),
 	("celt-fb-stereo", 2_568_288_316_706_128_339),
 	("celt-10ms", 14_194_073_414_598_227_717),
+	("multistream", 4_256_750_268_646_048_788),
+	("fec-silk", 3_260_439_773_050_548_387),
+	("fec-hybrid", 4_957_175_360_253_649_098),
 ];
 
 /// FNV-1a.
 struct Digest(u64);
 
 impl Digest {
+	const NEW: Self = Self(0xcbf2_9ce4_8422_2325);
+
 	fn add(&mut self, bytes: &[u8]) {
 		for &byte in bytes {
 			self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
@@ -61,7 +67,7 @@ fn signal(spec: &Spec) -> Vec<f32> {
 /// Digest every packet, range, and sample of `spec` coded from and to `f32` and `i16`, with
 /// packets lost and concealed.
 fn digest(implementation: Implementation, spec: &Spec) -> Result<u64, Error> {
-	let mut digest = Digest(0xcbf2_9ce4_8422_2325);
+	let mut digest = Digest::NEW;
 	let pcm = signal(spec);
 	let stream = spec.encode_pcm(implementation, &pcm)?;
 	let coded = stream
@@ -114,15 +120,149 @@ fn digest(implementation: Implementation, spec: &Spec) -> Result<u64, Error> {
 	Ok(digest.0)
 }
 
+/// Digest a coupled CELT stream, a SILK one, and a hybrid one in each packet, routed out of order
+/// around a silent channel, with packets lost, into `f32` and `i16`.
+fn multistream(implementation: Implementation) -> Result<u64, Error> {
+	let mut streams = Vec::new();
+	for name in ["celt-fb-stereo", "silk-wb", "hybrid-fb"] {
+		let spec = spec(name);
+		streams.push(spec.encode_pcm(implementation, &signal(spec))?.packets);
+	}
+	let packets: Vec<Vec<u8>> = (0..streams[0].len())
+		.map(|index| {
+			[
+				self_delimited(&streams[0][index]),
+				self_delimited(&streams[1][index]),
+				streams[2][index].clone(),
+			]
+			.concat()
+		})
+		.collect();
+	let config = DecoderConfig {
+		sample_rate: 48_000,
+		mapping: Mapping {
+			streams: 3,
+			coupled: 1,
+			table: vec![3, 1, 255, 0, 2, 1],
+		},
+		gain: Gain::from_db(-3.3)?.q7_8(),
+	};
+	let channels = config.mapping.table.len();
+	let mut digest = Digest::NEW;
+	let mut decoder = implementation.decoder(&config)?;
+	for sample in decode(&mut *decoder, &config, &packets, Pattern::Single)? {
+		digest.add(&sample.to_bits().to_le_bytes());
+	}
+	decoder.reset()?;
+	let mut out = vec![0i16; MAX_FRAME * channels];
+	for packet in &packets {
+		let samples = decoder.decode_i16(packet, &mut out)?;
+		for sample in &out[..samples * channels] {
+			digest.add(&sample.to_le_bytes());
+		}
+		digest.add(&decoder.final_range()?.to_le_bytes());
+	}
+	Ok(digest.0)
+}
+
+/// Digest `spec` coded with in-band FEC, every other packet lost and recovered from the next, into
+/// `f32` and `i16`.
+fn fec(implementation: Implementation, spec: &Spec) -> Result<u64, Error> {
+	let channels = usize::from(spec.encoder.channels);
+	let mut digest = Digest::NEW;
+	let mut encoder = implementation.encoder(&spec.encoder)?;
+	encoder.set_inband_fec(InbandFec::On)?;
+	encoder.set_packet_loss_perc(20)?;
+	let mut buffer = vec![0; 1275 * 6];
+	let mut packets = Vec::new();
+	for frame in signal(spec).chunks_exact(spec.frame * channels) {
+		let len = encoder.encode(frame, &mut buffer)?;
+		digest.add(&(len as u32).to_le_bytes());
+		digest.add(&buffer[..len]);
+		packets.push(buffer[..len].to_vec());
+	}
+	let carriers = || packets.iter().skip(1).step_by(2);
+	assert!(
+		carriers().any(|packet| kodecs_opus::packet::has_lbrr(packet) == Ok(true)),
+		"{spec} carries no redundancy"
+	);
+
+	let config = DecoderConfig {
+		sample_rate: 48_000,
+		mapping: Mapping::family0(spec.encoder.channels)?,
+		gain: Gain::from_db(6.0)?.q7_8(),
+	};
+	let gap = spec.frame * 48_000 / spec.encoder.sample_rate as usize;
+	let mut decoder = implementation.decoder(&config)?;
+	let mut floats = vec![0.0; gap * channels];
+	let mut integers = vec![0; gap * channels];
+	for packet in carriers() {
+		for fec in [true, false] {
+			let samples = if fec {
+				decoder.decode_fec(packet, &mut floats)?
+			} else {
+				decoder.decode(packet, &mut floats)?
+			};
+			assert_eq!(samples, gap);
+			for sample in &floats {
+				digest.add(&sample.to_bits().to_le_bytes());
+			}
+			digest.add(&decoder.final_range()?.to_le_bytes());
+		}
+	}
+	decoder.reset()?;
+	for packet in carriers() {
+		for fec in [true, false] {
+			let samples = if fec {
+				decoder.decode_fec_i16(packet, &mut integers)?
+			} else {
+				decoder.decode_i16(packet, &mut integers)?
+			};
+			assert_eq!(samples, gap);
+			for sample in &integers {
+				digest.add(&sample.to_le_bytes());
+			}
+			digest.add(&decoder.final_range()?.to_le_bytes());
+		}
+	}
+	Ok(digest.0)
+}
+
+/// [`Gain::from_db`] rounds to the nearest step, ties away from zero, and rejects what no step is
+/// near, however the target rounds floats.
+fn check_gains() {
+	for raw in i16::MIN..=i16::MAX {
+		let db = |steps: f32| (f32::from(raw) + steps) / 256.0;
+		let away = 0.5 * if raw < 0 { -1.0 } else { 1.0 };
+		assert_eq!(Gain::from_db(db(0.0)), Ok(Gain::from_q7_8(raw)));
+		assert_eq!(Gain::from_db(db(-away / 2.0)), Ok(Gain::from_q7_8(raw)));
+		let next = raw.checked_add(if raw < 0 { -1 } else { 1 });
+		assert_eq!(Gain::from_db(db(away)), next.map(Gain::from_q7_8).ok_or(Error::BadArg));
+	}
+	for db in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, 128.0, -128.01] {
+		assert_eq!(Gain::from_db(db), Err(Error::BadArg));
+	}
+}
+
+fn spec(name: &str) -> &'static Spec {
+	SPECS.iter().find(|spec| spec.name == name).unwrap()
+}
+
 fn check(implementation: Implementation) {
 	let actual = DIGESTS.map(|(name, _)| {
-		let spec = SPECS.iter().find(|spec| spec.name == name).unwrap();
-		(name, digest(implementation, spec).unwrap())
+		let digest = match name {
+			"multistream" => multistream(implementation),
+			"fec-silk" => fec(implementation, spec("silk-wb-stereo")),
+			"fec-hybrid" => fec(implementation, spec("hybrid-fb")),
+			_ => digest(implementation, spec(name)),
+		};
+		(name, digest.unwrap())
 	});
 	assert_eq!(actual, DIGESTS, "{implementation}");
 }
 
 fn main() {
+	check_gains();
 	check(Implementation::KodecsOpus);
 }
 
@@ -133,6 +273,11 @@ mod test {
 	#[test]
 	fn kodecs() {
 		super::check(Implementation::KodecsOpus);
+	}
+
+	#[test]
+	fn gains() {
+		super::check_gains();
 	}
 
 	#[test]

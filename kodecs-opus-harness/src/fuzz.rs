@@ -9,6 +9,8 @@
 use std::fmt::Debug;
 use std::sync::OnceLock;
 
+use kodecs_opus::{SampleRate, packet};
+
 use crate::stream::{Mode, SPECS, Source, Spec, self_delimited};
 use crate::{
 	Application, Decode, DecoderConfig, Diff, Encode, EncoderConfig, Error, Implementation, InbandFec, MAX_FRAME,
@@ -117,8 +119,8 @@ fn room_byte(samples: usize, sample_rate: u32) -> u8 {
 /// Decode what `data` asks through kodecs-opus and C libopus 1.6.1, and panic if they
 /// disagree on a result, a final range, or a sample's bits.
 ///
-/// The first byte picks the layout and the second the output rate (low 3 bits) and starting
-/// gain (high 4). Each record after them starts with an op byte, by its value mod 8 (with bit 3
+/// The first byte picks the layout and the second the output rate (low 3 bits), whether C decodes
+/// mono or stereo with its single-stream decoder (bit 3), and the starting gain (high 4). Each record after them starts with an op byte, by its value mod 8 (with bit 3
 /// selecting signed 16-bit PCM instead of float on loss and packet ops):
 ///
 /// - 0: reset.
@@ -127,7 +129,12 @@ fn room_byte(samples: usize, sample_rate: u32) -> u8 {
 ///   packet's duration for 0 (20 ms before any packet).
 /// - 3 to 7: a packet, decoded into as many samples as the next byte's `room` gives, or 120 ms
 ///   for 0, then a little-endian 16-bit length and that many bytes. Bit 4 requests
-///   FEC with a gap of 1 to 48 units of 2.5 ms, at least as long as the carrier.
+///   FEC with a gap of 1 to 48 units of 2.5 ms, at least as long as the carrier unless C runs its
+///   single-stream decoder.
+///
+/// Bit 5 of a loss or packet op adds a sample to the output of more than one channel, which
+/// kodecs-opus must refuse, and C cannot be asked for. The [`packet`] module
+/// must read every packet as C does, too.
 pub fn decode(data: &[u8]) {
 	let mut input = Input(data);
 	let (Some(layout), Some(setup)) = (input.byte(), input.byte()) else {
@@ -141,11 +148,18 @@ pub fn decode(data: &[u8]) {
 	let rate = config.sample_rate;
 	let channels = config.mapping.table.len();
 	let mut ours = Implementation::KodecsOpus.decoder(&config).unwrap();
-	let mut theirs = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
+	let library = Implementation::Libopus(Version::V1_6_1).libopus().unwrap();
+	let single = setup & 8 != 0 && Mapping::family0(channels as u8).is_ok_and(|family0| family0 == config.mapping);
+	let mut theirs = if single {
+		library.single_decoder(rate, channels as u8, config.gain)
+	} else {
+		library.decoder(&config)
+	}
+	.unwrap();
 	// Room for 240 ms, so a decode can ask for more than the 120 ms either writes.
-	let mut ours_pcm = vec![0.0; 2 * MAX_FRAME * channels];
+	let mut ours_pcm = vec![0.0; 2 * MAX_FRAME * channels + 1];
 	let mut theirs_pcm = ours_pcm.clone();
-	let mut ours_i16 = vec![0i16; 2 * MAX_FRAME * channels];
+	let mut ours_i16 = vec![0i16; 2 * MAX_FRAME * channels + 1];
 	let mut theirs_i16 = ours_i16.clone();
 	let mut last = None;
 	let mut index = 0;
@@ -169,22 +183,24 @@ pub fn decode(data: &[u8]) {
 					let Some(len) = input.bytes(2).try_into().ok().map(u16::from_le_bytes) else {
 						break;
 					};
-					(input.bytes(len.into()), room(room_byte, rate, MAX_FRAME))
+					let packet = input.bytes(len.into());
+					inspect(library, packet, SampleRate::try_from(rate).unwrap());
+					(packet, room(room_byte, rate, MAX_FRAME))
 				};
 				let integer = op & 8 != 0;
 				let fec = kind != 2 && op & 16 != 0;
-				// The C harness uses the multistream entry point even for family 0.
-				// It checks the entire carrier fits before attempting recovery.
+				// C's multistream decoder checks the entire carrier fits before attempting recovery,
+				// even of one stream.
 				let room = if fec {
 					let unit = rate as usize / 400;
-					let duration = crate::duration(packet, rate).unwrap_or(unit);
-					room.next_multiple_of(unit).max(duration).min(48 * unit)
+					let least = if single { None } else { crate::duration(packet, rate) };
+					room.next_multiple_of(unit).max(least.unwrap_or(unit)).min(48 * unit)
 				} else {
 					room
 				};
-				let run = |decoder: &mut dyn Decode, float: &mut [f32], int: &mut [i16]| {
-					let pcm = &mut float[..room * channels];
-					let pcm_i16 = &mut int[..room * channels];
+				let run = |decoder: &mut dyn Decode, float: &mut [f32], int: &mut [i16], len: usize| {
+					let pcm = &mut float[..len];
+					let pcm_i16 = &mut int[..len];
 					match (kind == 2, fec, integer) {
 						(true, _, true) => decoder.conceal_i16(pcm_i16),
 						(true, _, false) => decoder.conceal(pcm),
@@ -194,7 +210,13 @@ pub fn decode(data: &[u8]) {
 						(_, _, false) => decoder.decode(packet, pcm),
 					}
 				};
-				let ours_result = run(ours.as_mut(), &mut ours_pcm, &mut ours_i16);
+				let len = room * channels;
+				if op & 32 != 0 && channels > 1 && (kind == 2 || !packet.is_empty()) {
+					let result = run(ours.as_mut(), &mut ours_pcm, &mut ours_i16, len + 1);
+					assert_eq!(result, Err(Error::BadArg), "packet {index} filled part of a sample");
+					continue;
+				}
+				let ours_result = run(ours.as_mut(), &mut ours_pcm, &mut ours_i16, len);
 				// Empty packets and oversized losses advance C but must leave Rust untouched.
 				if kind != 2 && packet.is_empty() {
 					assert_eq!(ours_result, Err(Error::InvalidPacket));
@@ -204,7 +226,7 @@ pub fn decode(data: &[u8]) {
 					assert_eq!(ours_result, Err(Error::BadArg));
 					continue;
 				}
-				let theirs_result = run(theirs.as_mut(), &mut theirs_pcm, &mut theirs_i16);
+				let theirs_result = run(&mut theirs, &mut theirs_pcm, &mut theirs_i16, len);
 				assert_eq!(ours_result, theirs_result, "packet {index} decoded differently");
 				if let Ok(samples) = ours_result {
 					assert_eq!(
@@ -231,6 +253,25 @@ pub fn decode(data: &[u8]) {
 			}
 		}
 	}
+}
+
+/// Panic if kodecs-opus reads `packet`'s framing, in-band FEC, or frame duration unlike C.
+fn inspect(library: &libopus::Library, packet: &[u8], rate: SampleRate) {
+	assert_eq!(
+		packet::frame_sizes(packet),
+		library.frame_sizes(packet),
+		"frame sizes differ"
+	);
+	assert_eq!(
+		packet::has_lbrr(packet),
+		library.has_lbrr(packet),
+		"in-band FEC differs"
+	);
+	assert_eq!(
+		packet::samples_per_frame(packet, rate),
+		library.samples_per_frame(packet, rate),
+		"frame durations differ"
+	);
 }
 
 /// Bitrates a byte picks: an edge for the first 12 values, then that many kbit/s.
@@ -295,8 +336,8 @@ fn synthetic(config: &EncoderConfig, rate: usize, source: usize) -> &'static [f3
 /// Fill `pcm` with `frame` samples per channel of the input a source byte picks, from sample
 /// `at` of synthetic sources. Its low 4 bits pick a `SOURCES` entry, or for 8 on, a count `n`
 /// from the next byte and then up to `2 * (n + 1)` bytes of little-endian `i16` samples,
-/// repeated. Its high 4 bits scale or overwrite it, finite but for one NaN, so no frame's energy
-/// overflows, which 1.6.1 alone latches on (`tests/encode_energy_latch.rs`).
+/// repeated. Its high 4 bits scale or overwrite it: 4 to 7 with infinities, NaNs, or both, and 15
+/// with one NaN.
 fn fill(pcm: &mut Vec<f32>, input: &mut Input, config: &EncoderConfig, rate: usize, at: usize, frame: usize) -> bool {
 	let Some(source) = input.byte() else {
 		return false;
@@ -325,6 +366,17 @@ fn fill(pcm: &mut Vec<f32>, input: &mut Input, config: &EncoderConfig, rate: usi
 		}
 	}
 	match source >> 4 {
+		4 => pcm.iter_mut().take(1).for_each(|x| *x = f32::INFINITY),
+		5 => pcm.iter_mut().rev().step_by(7).for_each(|x| *x = f32::NEG_INFINITY),
+		6 => pcm.iter_mut().step_by(7).for_each(|x| *x = f32::NAN),
+		7 => pcm
+			.iter_mut()
+			.zip(
+				[f32::INFINITY, 0.5, f32::NEG_INFINITY, f32::NAN, -0.0]
+					.into_iter()
+					.cycle(),
+			)
+			.for_each(|(x, edge)| *x = edge),
 		8 => pcm.iter_mut().for_each(|x| *x *= 1e-3),
 		9 => pcm.iter_mut().for_each(|x| *x *= 1e-6),
 		10 => pcm.iter_mut().for_each(|x| *x *= 8.0),
@@ -390,6 +442,24 @@ fn fill_i16(
 	true
 }
 
+/// An encoder of each codec, or `None` when both refuse `config` alike.
+fn encoders(config: &EncoderConfig, policy: InbandFec, loss: u8) -> Option<(Box<dyn Encode>, libopus::Encoder)> {
+	let library = Implementation::Libopus(Version::V1_6_1).libopus().unwrap();
+	match (Implementation::KodecsOpus.encoder(config), library.encoder(config)) {
+		(Ok(mut ours), Ok(mut theirs)) => {
+			for encoder in [ours.as_mut(), &mut theirs] {
+				encoder.set_inband_fec(policy).unwrap();
+				encoder.set_packet_loss_perc(loss).unwrap();
+			}
+			Some((ours, theirs))
+		}
+		(ours, theirs) => {
+			assert_eq!(ours.err(), theirs.err(), "creating {config:?} differs");
+			None
+		}
+	}
+}
+
 /// Call `f` on both encoders, and panic if they return different results.
 fn both<T: PartialEq + Debug>(
 	ours: &mut dyn Encode,
@@ -397,9 +467,10 @@ fn both<T: PartialEq + Debug>(
 	what: &str,
 	op: usize,
 	mut f: impl FnMut(&mut dyn Encode) -> T,
-) {
+) -> T {
 	let expected = f(theirs);
 	assert_eq!(f(ours), expected, "op {op}: {what} differs");
+	expected
 }
 
 /// Encode what `data` asks through kodecs-opus and C libopus 1.6.1, and panic if they
@@ -418,18 +489,21 @@ fn both<T: PartialEq + Debug>(
 /// - 3: reset.
 /// - 4, 5, 7: encode a float frame whose duration bits 3 on pick from `FRAMES`, from the input a
 ///   source byte picks (`fill`), into as many bytes as the next byte gives: by its low 2 bits,
-///   1 to 4 for 0, 5 to 68 for 1, else 7656.
+///   1 to 4 for 0, 5 to 68 for 1, else 7656. For 3, the next 2 bits may take the frame's last
+///   sample away (1) or add one (2), which leaves part of a frame.
 /// - 6: encode a signed 16-bit PCM frame the same way (`fill_i16`) and decode it through `decode_i16`.
 ///
 /// libopus 1.6.1 forces mono for good after a delayed stereo to mono switch, a divergence
-/// kodecs-opus keeps (`tests/encode_mono_latch.rs`), so it is undone before each encode.
+/// kodecs-opus keeps (`tests/encode_mono_latch.rs`), so it is undone before each encode. It also
+/// latches on a frame of infinite energy (`tests/encode_energy_latch.rs`), so only kodecs-opus's
+/// packet for one is checked, by decoding it, and both encoders then start over.
 pub fn encode(data: &[u8]) {
 	let mut input = Input(data);
 	let (Some(setup), Some(bitrate_byte), Some(start)) = (input.byte(), input.byte(), input.byte()) else {
 		return;
 	};
 	let rate = usize::from(setup & 7) % RATES.len();
-	let config = EncoderConfig {
+	let mut config = EncoderConfig {
 		sample_rate: RATES[rate],
 		channels: 1 + (setup >> 3 & 1),
 		application: [Application::Voip, Application::Audio][usize::from(setup >> 4 & 1)],
@@ -437,15 +511,10 @@ pub fn encode(data: &[u8]) {
 		dtx: setup >> 5 & 1 == 1,
 		bitrate: bitrate(bitrate_byte),
 	};
-	let library = Implementation::Libopus(Version::V1_6_1).libopus().unwrap();
-	let (mut ours, mut theirs): (Box<dyn Encode>, libopus::Encoder) =
-		match (Implementation::KodecsOpus.encoder(&config), library.encoder(&config)) {
-			(Ok(ours), Ok(theirs)) => (ours, theirs),
-			(ours, theirs) => {
-				assert_eq!(ours.err(), theirs.err(), "creating {config:?} differs");
-				return;
-			}
-		};
+	let (mut policy, mut loss) = (InbandFec::Off, 0);
+	let Some((mut ours_encoder, mut theirs_encoder)) = encoders(&config, policy, loss) else {
+		return;
+	};
 	let decoder = DecoderConfig {
 		sample_rate: config.sample_rate,
 		mapping: Mapping::family0(config.channels).unwrap(),
@@ -470,40 +539,50 @@ pub fn encode(data: &[u8]) {
 	let end = at + 4 * config.sample_rate as usize;
 	let mut op = 0;
 	while let Some(byte) = input.byte() {
-		let (ours, theirs) = (ours.as_mut(), &mut theirs);
+		let (ours, theirs) = (ours_encoder.as_mut(), &mut theirs_encoder);
+		let mut diverged = false;
 		match byte % 8 {
 			0 => {
 				let Some(choice) = input.byte() else {
 					return;
 				};
 				let bitrate = bitrate(choice);
-				both(ours, theirs, "set_bitrate", op, |encoder| encoder.set_bitrate(bitrate));
+				if both(ours, theirs, "set_bitrate", op, |encoder| encoder.set_bitrate(bitrate)).is_ok() {
+					config.bitrate = bitrate;
+				}
 			}
 			1 => {
 				let Some(choice) = input.byte() else {
 					return;
 				};
-				let signal = [Signal::Auto, Signal::Voice, Signal::Music][usize::from(choice) % 3];
-				both(ours, theirs, "set_signal", op, |encoder| encoder.set_signal(signal));
+				config.signal = [Signal::Auto, Signal::Voice, Signal::Music][usize::from(choice) % 3];
+				both(ours, theirs, "set_signal", op, |encoder| {
+					encoder.set_signal(config.signal)
+				})
+				.unwrap();
 			}
 			2 if byte & 16 != 0 => {
-				let Some(loss) = input.byte() else {
+				let Some(percent) = input.byte() else {
 					return;
 				};
-				let policy = [InbandFec::Off, InbandFec::On, InbandFec::ExceptMusic][usize::from(byte >> 5) % 3];
+				policy = [InbandFec::Off, InbandFec::On, InbandFec::ExceptMusic][usize::from(byte >> 5) % 3];
 				both(ours, theirs, "set_inband_fec", op, |encoder| {
 					encoder.set_inband_fec(policy)
+				})
+				.unwrap();
+				let set = both(ours, theirs, "set_packet_loss_perc", op, |encoder| {
+					encoder.set_packet_loss_perc(percent)
 				});
-				both(ours, theirs, "set_packet_loss_perc", op, |encoder| {
-					encoder.set_packet_loss_perc(loss)
-				});
+				if set.is_ok() {
+					loss = percent;
+				}
 			}
 			2 => {
-				let dtx = byte >> 3 & 1 == 1;
-				both(ours, theirs, "set_dtx", op, |encoder| encoder.set_dtx(dtx));
+				config.dtx = byte >> 3 & 1 == 1;
+				both(ours, theirs, "set_dtx", op, |encoder| encoder.set_dtx(config.dtx)).unwrap();
 			}
 			3 => {
-				both(ours, theirs, "reset", op, |encoder| encoder.reset());
+				both(ours, theirs, "reset", op, |encoder| encoder.reset()).unwrap();
 			}
 			kind => {
 				let integer = kind == 6;
@@ -522,6 +601,17 @@ pub fn encode(data: &[u8]) {
 				let Some(room) = input.byte() else {
 					return;
 				};
+				match room & 15 {
+					0b01_11 => {
+						pcm.pop();
+						pcm_i16.pop();
+					}
+					0b10_11 => {
+						pcm.push(0.0);
+						pcm_i16.push(0);
+					}
+					_ => {}
+				}
 				let room = match room & 3 {
 					0 => 1 + usize::from(room >> 2) % 4,
 					1 => 5 + usize::from(room >> 2),
@@ -540,14 +630,19 @@ pub fn encode(data: &[u8]) {
 						ours.encode(&pcm, &mut ours_packet[..room]),
 					)
 				};
-				assert_eq!(
-					actual, expected,
-					"op {op}: encoding {frame} samples into {room} bytes differs"
-				);
-				if let Ok(len) = expected {
-					let packet = &theirs_packet[..len];
-					assert_eq!(&ours_packet[..len], packet, "op {op}: packets differ");
-					both(ours, theirs, "final_range", op, |encoder| encoder.final_range());
+				diverged = !integer && pcm.iter().map(|x| x * x).sum::<f32>() == f32::INFINITY;
+				if !diverged {
+					assert_eq!(
+						actual, expected,
+						"op {op}: encoding {frame} samples into {room} bytes differs"
+					);
+				}
+				if let Ok(len) = actual {
+					let packet = &ours_packet[..len];
+					if !diverged {
+						assert_eq!(packet, &theirs_packet[..len], "op {op}: packets differ");
+						both(ours, theirs, "final_range", op, |encoder| encoder.final_range()).unwrap();
+					}
 
 					if integer {
 						let decoded = theirs_decoder.decode_i16(packet, &mut theirs_i16);
@@ -578,25 +673,32 @@ pub fn encode(data: &[u8]) {
 					}
 					assert_eq!(
 						ours_decoder.final_range(),
-						theirs.final_range(),
+						ours.final_range(),
 						"op {op}: the decoder's final range differs from the encoder's"
 					);
 				}
 			}
 		}
-		both(ours, theirs, "getters", op, |encoder| {
+		if diverged {
+			(ours_encoder, theirs_encoder) =
+				encoders(&config, policy, loss).expect("these settings were accepted before");
+		}
+		let (ours, theirs) = (ours_encoder.as_mut(), &mut theirs_encoder);
+		let getters = both(ours, theirs, "getters", op, |encoder| {
 			(encoder.bitrate(), encoder.in_dtx(), encoder.lookahead())
 		});
+		assert!(matches!(getters, (Ok(_), Ok(_), Ok(_))), "op {op}: {getters:?}");
 		op += 1;
 	}
 }
 
 /// An `opus_decode` seed decoding `packets`, each `duration` samples at 48 kHz, on layout
 /// `selector`: the first packet lost before any decodes, isolated losses, one packet given too
-/// little room, a reset, and gains up to `i16::MAX`.
-fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+/// little room, one given part of a sample, a reset, and gains up to `i16::MAX`. For C's `single`
+/// stream decoder, FEC recovers only the last half of each gap.
+fn decode_seed<'a>(selector: u8, single: bool, duration: usize, packets: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
 	// 48 kHz, no gain.
-	let mut data = vec![selector, 0];
+	let mut data = vec![selector, u8::from(single) << 3];
 	for (index, packet) in packets.enumerate() {
 		// Interleave signed 16-bit and float decodes, including around the gain change and reset.
 		let integer = u8::from(index % 3 == 1 || (32..40).contains(&index)) << 3;
@@ -615,11 +717,13 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 				// Room for 2.5 ms, too little for all but the shortest packets.
 				let room = if index == 16 { 1 } else { 0 };
 				if index % 9 == 2 {
-					data.extend_from_slice(&[3 | 16 | ((index as u8 & 1) << 3), room_byte(duration, 48_000)]);
+					let gap = if single { duration / 2 } else { duration };
+					data.extend_from_slice(&[3 | 16 | ((index as u8 & 1) << 3), room_byte(gap, 48_000)]);
 					data.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_le_bytes());
 					data.extend_from_slice(packet);
 				}
-				data.extend_from_slice(&[3 | integer, room]);
+				let part = u8::from(index == 21) << 5;
+				data.extend_from_slice(&[3 | integer | part, room]);
 				data.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_le_bytes());
 				data.extend_from_slice(packet);
 			}
@@ -637,7 +741,7 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 ///
 /// `opus_encode` gets 48 frames of every mono and stereo reference stream's settings and input
 /// from 1.6 s on, which reach the speech's silence at 2 s for frames of 20 ms or more, with a
-/// bitrate, signal, and DTX change, a quiet frame, and a reset.
+/// bitrate, signal, and DTX change, a quiet frame, non-finite frames, partial ones, and a reset.
 pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 	let mut seeds = Vec::new();
 	let window = |spec: &Spec| {
@@ -651,7 +755,7 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 		let selector = (0..LAYOUTS)
 			.find(|&selector| mapping(selector) == stream.mapping)
 			.unwrap_or_else(|| panic!("no fuzz layout decodes {spec}"));
-		let data = decode_seed(selector, duration, packets.map(Vec::as_slice));
+		let data = decode_seed(selector, false, duration, packets.map(Vec::as_slice));
 		seeds.push(("opus_decode", spec.name.to_string(), data));
 		if spec.name == "silk-wb-stereo" || spec.name == "hybrid-fb" {
 			let mut encoder = Implementation::Libopus(Version::V1_6_1).encoder(&spec.encoder).unwrap();
@@ -667,8 +771,10 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 					packet[..len].to_vec()
 				})
 				.collect();
-			let data = decode_seed(selector, duration, protected.iter().map(Vec::as_slice));
-			seeds.push(("opus_decode", format!("{}-fec", spec.name), data));
+			for (single, name) in [(false, "fec"), (true, "fec-single")] {
+				let data = decode_seed(selector, single, duration, protected.iter().map(Vec::as_slice));
+				seeds.push(("opus_decode", format!("{}-{name}", spec.name), data));
+			}
 		}
 	}
 	let celt = SPECS.iter().find(|spec| spec.name == "celt-fb").unwrap();
@@ -683,7 +789,7 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 				.concat()
 			})
 			.collect();
-		let data = decode_seed(selector, duration, packets.iter().map(Vec::as_slice));
+		let data = decode_seed(selector, false, duration, packets.iter().map(Vec::as_slice));
 		seeds.push(("opus_decode", name.to_string(), data));
 	}
 
@@ -718,9 +824,23 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 				_ => {}
 			}
 			// Frame 20 at a thousandth of the level; interleave signed 16-bit and float encodes.
-			let edit = if index == 20 { 8 << 4 } else { 0 };
+			let edit = match index {
+				20 => 8 << 4,
+				// Multiple NaNs, infinities, and both.
+				22 | 38 => 6 << 4,
+				26 => 4 << 4,
+				30 => 5 << 4,
+				34 => 7 << 4,
+				_ => 0,
+			};
 			let kind = if index % 4 == 1 || index == 20 { 6 } else { 4 };
-			data.extend_from_slice(&[kind | frame << 3, source | edit, 2]);
+			// A sample short, and one over, of each type.
+			let room = match index {
+				40 | 41 => 0b01_11,
+				43 | 45 => 0b10_11,
+				_ => 2,
+			};
+			data.extend_from_slice(&[kind | frame << 3, source | edit, room]);
 		}
 		seeds.push(("opus_encode", spec.name.to_string(), data));
 	}

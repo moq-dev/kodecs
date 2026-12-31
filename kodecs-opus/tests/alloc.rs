@@ -1,4 +1,5 @@
 //! Encoder and decoder state must fit a 512 KiB worker stack and reuse its buffers.
+//! Encoding allocates nothing after the encoder is built, whatever the input's type or length.
 //! Decoding allocates nothing after the decoder is built: not on the first packet, not on a
 //! longer packet after a shorter one, and not when concealing a loss.
 
@@ -7,7 +8,7 @@ use std::cell::Cell;
 
 use std::num::NonZeroU32;
 
-use kodecs_opus::{Application, Channels, Decoder, Encoder, Mapping, SampleRate, Signal, packet};
+use kodecs_opus::{Application, Channels, Decoder, Encoder, Error, Mapping, SampleRate, Signal, packet};
 
 /// Counts this thread's allocations, so tests on other threads don't disturb the count.
 struct Counting;
@@ -48,16 +49,22 @@ fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
 const RATE: SampleRate = SampleRate::Hz48000;
 
 #[test]
-fn integer_input_reuses_its_buffer() {
-	let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio).unwrap();
-	let pcm = vec![1; 5760 * 2];
-	let mut packet = [0; 1275 * 6];
-	encoder.encode(&pcm, &mut packet).unwrap();
-	encoder.reset();
-	for frame in [&pcm[..960 * 2], &pcm[..]] {
-		let (result, count) = allocations(|| encoder.encode(frame, &mut packet));
-		result.unwrap();
-		assert_eq!(count, 0);
+fn integer_input_allocates_nothing() {
+	for rate in [8_000, 12_000, 16_000, 24_000, 48_000] {
+		for (channels, count) in [(Channels::Mono, 1), (Channels::Stereo, 2)] {
+			let mut encoder = Encoder::new(rate.try_into().unwrap(), channels, Application::Audio).unwrap();
+			let longest = rate as usize / 1000 * 120 * count;
+			let pcm = vec![1; longest + 1];
+			let mut packet = [0; 1275 * 6];
+			// The first frame included, and each longer than the last.
+			for len in [longest / 48, longest / 6, longest] {
+				let (result, allocated) = allocations(|| encoder.encode(&pcm[..len], &mut packet));
+				result.unwrap();
+				assert_eq!(allocated, 0, "{len} samples at {rate} Hz");
+			}
+			let (result, allocated) = allocations(|| encoder.encode(&pcm, &mut packet));
+			assert_eq!((result, allocated), (Err(Error::BadArg), 0));
+		}
 	}
 }
 

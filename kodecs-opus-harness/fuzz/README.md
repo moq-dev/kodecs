@@ -3,13 +3,14 @@
 Coverage-guided differential fuzzing of kodecs-opus against C libopus 1.6.1, the release it
 ports. Two targets:
 
-- `opus_decode`: hostile packets, losses, in-band FEC recovery, resets, and gain changes decode through both
+- `opus_decode`: hostile packets, losses, in-band FEC recovery (of gaps shorter than the packet too,
+  against C's single-stream decoder), resets, and gain changes decode through both
   (interleaving float and signed 16-bit PCM); any difference in a result, a sample's bits,
-  or a final range is a finding. Packets come from the network, so the decoder is the side
+  a final range, or what the `packet` module reads is a finding. Packets come from the network, so the decoder is the side
   that faces hostile input. Oversized losses and empty packets would advance
   libopus, so the harness checks only the Rust rejection for those requests.
 - `opus_encode`: synthetic or raw PCM (both float and signed 16-bit) at every rate, mono
-  and stereo, at every frame duration and invalid ones, into buffers large and tiny, with
+  and stereo, finite or not, at every frame duration and invalid ones, into buffers large and tiny, with
   bitrate, signal, DTX, in-band FEC, loss estimates, and resets mid-stream, encodes through both; any difference in
   a result, a packet byte, a final range, or a getter is a finding, as is a packet the
   decoders fail on or decode differently.
@@ -34,9 +35,9 @@ settings (encode), then op records. `just fuzz` regenerates `seeds/` from `fuzz:
 before each run: the harness's reference streams and their settings, framed as each target
 reads them.
 
-The encoder never feeds infinite frame energy, nor lets 1.6.1 latch mono, the two
-divergences from 1.6.1 kodecs-opus keeps on purpose (`tests/encode_energy_latch.rs` and
-`tests/encode_mono_latch.rs`).
+`opus_encode` steps around the two divergences from 1.6.1 kodecs-opus keeps on purpose. It never
+lets 1.6.1 latch mono (`tests/encode_mono_latch.rs`), and after a frame of infinite energy, whose
+packet it only decodes, it starts both encoders over (`tests/encode_energy_latch.rs`).
 
 ## When something fails
 

@@ -125,10 +125,15 @@ impl Decoder {
 		let scratch_len = rate.hz() as usize * 3 / 25 * if mapping.coupled > 0 { 2 } else { 1 };
 		scratch.try_reserve_exact(scratch_len).map_err(|_| Error::AllocFail)?;
 		scratch.resize(scratch_len, 0.0);
+		let mut table = Vec::new();
+		table
+			.try_reserve_exact(mapping.table.len())
+			.map_err(|_| Error::AllocFail)?;
+		table.extend_from_slice(&mapping.table);
 		Ok(Self {
 			rate,
 			streams,
-			table: mapping.table.clone(),
+			table,
 			scratch,
 		})
 	}
