@@ -110,6 +110,16 @@ impl Canceller {
         (self.found, self.tried, self.levels) = (false, 0, UNHEARD);
     }
 
+    /// Start over with nothing that was learned from blocks that overflowed. Only when capture clipped still holds.
+    fn reset(&mut self, paths: &mut [Path])
+        ensures { length paths.new ≡ length paths.old }
+    {
+        for i in 0..paths.len() { paths[i].reset(true); }
+        let unclipped = self.unclipped;
+        *self = Canceller::new();
+        self.unclipped = unclipped;
+    }
+
     /// Cancel ten milliseconds in place, contiguous bands of 160 samples, low first. The output is 80 samples
     /// of each band late. It fails, and changes nothing, if a slice has another length.
     pub fn cancel(&mut self, paths: &mut [Path], renders: &[Render], bands: &mut [f32], clipped: bool) -> bool {
@@ -153,10 +163,7 @@ impl Canceller {
         let (heard, left, other) = (energy(&capture), energy(&by_main), energy(&by_shadow));
         // A sum that overflowed anywhere ends up here, also as a NaN.
         if !(left < 1e15 && other < 1e15) {
-            self.restart(paths);
-            self.noise = [0.0; 88];
-            (self.main, self.shadow, self.capture) = (0.0, 0.0, 0.0);
-            self.suppressor = Suppressor::new();
+            self.reset(paths);
             *block = capture;
             return false;
         }

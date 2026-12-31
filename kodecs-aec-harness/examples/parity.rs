@@ -1,7 +1,11 @@
-//! Replay every generated MIR case on native Rust and bare WebAssembly.
+//! Replay every generated MIR case, and two whole calls, on native Rust and bare WebAssembly.
 #![forbid(unsafe_code)]
 
-use kodecs_aec::replay_mir_case;
+use kodecs_aec::{AudioProcessor, BandSplitter, Channels, Config, FrameRate, Stream, replay_mir_case};
+
+/// The same calls that `kodecs-aec` tests in each of its native dispatch modes.
+#[path = "../../kodecs-aec/src/test/calls.rs"]
+mod calls;
 
 fn replay() {
 	for line in include_str!("../../kodecs-aec/mir/cases.txt").lines() {
@@ -20,9 +24,15 @@ fn replay() {
 
 fn main() {
 	replay();
+	calls::check();
 }
 
 #[test]
 fn mir_cases() {
 	replay();
+}
+
+#[test]
+fn whole_calls() {
+	calls::check();
 }

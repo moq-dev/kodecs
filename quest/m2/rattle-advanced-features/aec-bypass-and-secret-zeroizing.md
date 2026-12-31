@@ -9,7 +9,7 @@ allocations in `kodecs-aec` when stages are disabled (plus add `reset()` and
 drop and redacted in `Debug`.
 
 Non-goals: fixing `kodecs-aec`'s NaN/overflow state latch (owned by
-[aec-nan-recovery-and-fuzz-coverage](/quest/m1/aec-nan-recovery-and-fuzz-coverage.md))
+https://github.com/moq-dev/kodecs/pull/973)
 or breaking public semver on published crates.
 
 ## Plan
@@ -52,7 +52,3 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 ## Hosts
 
 - linux - run `just ci`, `just semver`, and `just rattle-package`.
-
-## Related
-
-- [aec-nan-recovery-and-fuzz-coverage](/quest/m1/aec-nan-recovery-and-fuzz-coverage.md) - `m1` NaN recovery bug and fuzz coverage

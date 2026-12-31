@@ -84,3 +84,74 @@ fn filters_move_and_restart() {
 	// It has yet to learn an echo.
 	assert!(!dsp.cancellers[0].healthy());
 }
+
+fn silent_path() -> Vec<Path> {
+	let mut paths = bytemuck::zeroed_vec::<Path>(1);
+	paths[0].init();
+	paths
+}
+
+/// After a block that overflows, the canceller goes on bit for bit as a new one does, whatever it had learned.
+#[test]
+fn canceller_starts_over_after_an_overflow() {
+	// Three blocks after the filters' end was last measured, which is every 24 blocks.
+	const OVERFLOW: u32 = 97;
+	for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e10, f32::MAX] {
+		let mut seed = 1_u32;
+		let mut random = || {
+			seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			seed as i32 as f32 / 2_147_483_648.0
+		};
+		let mut renders = bytemuck::zeroed_vec::<Render>(1);
+		let (mut paths, mut canceller) = (silent_path(), Canceller::new());
+		let mut past = [0.0; 2080];
+		let (mut fresh, mut found) = (None, false);
+		for frame in 0..200 {
+			// First an echo far louder than render that outlasts the filters, and then one as in a room.
+			let (size, gain, tail) = if frame <= OVERFLOW {
+				(0.01, 1e7, 0.7e7)
+			} else {
+				(0.25, 0.5, 0.0)
+			};
+			let low: [f32; 160] = std::array::from_fn(|_| size * random());
+			past.copy_within(160.., 0);
+			past[1920..].copy_from_slice(&low);
+			assert!(renders[0].push(&low));
+			let written = if frame <= OVERFLOW { frame + 1 } else { frame - OVERFLOW };
+			renders[0].view(160 * written);
+			// Once the echo is found, someone talks, whom an estimate that is too high would mute.
+			let near = if frame > OVERFLOW + 5 { 0.1 } else { 0.001 };
+			let mut bands: [f32; 160] =
+				std::array::from_fn(|i| gain * past[i + 1840] + tail * past[i + 160] + near * random());
+			if frame == OVERFLOW {
+				// The second of the frame's two blocks, so that a new canceller starts on a frame.
+				bands[100] = bad;
+				assert!(canceller.cancel(&mut paths, &renders, &mut bands, false));
+				assert_eq!(bands[100].to_bits(), bad.to_bits(), "a recovery passes {bad} on");
+				fresh = Some((silent_path(), Canceller::new()));
+				renders = bytemuck::zeroed_vec(1);
+				past.fill(0.0);
+				continue;
+			}
+			let mut expected = bands;
+			assert!(canceller.cancel(&mut paths, &renders, &mut bands, false));
+			if let Some((paths, fresh)) = &mut fresh {
+				assert!(fresh.cancel(paths, &renders, &mut expected, false));
+				let state = |x: &Canceller, bands: &[f32; 160]| {
+					let levels = x.levels();
+					let levels = [levels.capture, levels.residual, levels.echo, levels.render];
+					(x.healthy(), levels.map(f32::to_bits), bands.map(f32::to_bits))
+				};
+				assert!(bands.iter().all(|x| x.is_finite()));
+				assert!(
+					state(&canceller, &bands) == state(fresh, &expected),
+					"{bad} frame {frame}: {} went out for {}",
+					bands.iter().map(|x| x * x).sum::<f32>(),
+					expected.iter().map(|x| x * x).sum::<f32>()
+				);
+				found |= canceller.healthy();
+			}
+		}
+		assert!(found, "{bad}: the echo was not found again");
+	}
+}
