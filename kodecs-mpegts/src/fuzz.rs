@@ -6,6 +6,8 @@
 //! - `mpegts_release_clock`: [`release_clock::Clock`](crate::release_clock::Clock) timing it.
 //! - `mpegts_psi`: PAT, PMT and SI sections, and the descriptors they carry.
 //! - `mpegts_pes`: one PES or SCTE-35 section, parsed, rebased and packetized.
+//! - `mpegts_sections`: packets of any verdict at any offset through
+//!   [`Sections`](crate::pes::Sections), and the SCTE-35 splice times read off them.
 //! - `mpegts_mux_rate`: [`mux_rate::Meter`](crate::mux_rate::Meter) over PCRs.
 //! - `mpegts_video`: [`video::Assembly`](crate::video::Assembly) and its clock over Annex B.
 //! - `mpegts_schedule`: [`schedule::Schedule`](crate::schedule::Schedule) laying out units and
@@ -37,6 +39,7 @@ mod pes;
 mod psi;
 mod release_clock;
 mod schedule;
+mod sections;
 mod step;
 pub(crate) mod usage;
 mod video;
@@ -50,6 +53,7 @@ pub use pes::pes;
 pub use psi::psi;
 pub use release_clock::release_clock;
 pub use schedule::schedule;
+pub use sections::sections;
 pub use step::step;
 pub use usage::{allocated, freed};
 pub use video::video;
@@ -65,6 +69,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("mpegts_psi", psi),
 	("mpegts_release_clock", release_clock),
 	("mpegts_schedule", schedule),
+	("mpegts_sections", sections),
 	("mpegts_step", step),
 	("mpegts_video", video),
 ];
@@ -87,6 +92,7 @@ pub fn seeds() -> Vec<Seed> {
 		("mpegts_psi", psi::seeds()),
 		("mpegts_release_clock", release_clock::seeds()),
 		("mpegts_schedule", schedule::seeds()),
+		("mpegts_sections", sections::seeds()),
 		("mpegts_step", step::seeds()),
 		("mpegts_video", video::seeds()),
 	] {

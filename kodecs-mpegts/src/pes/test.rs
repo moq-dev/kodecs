@@ -96,3 +96,54 @@ fn split_fragments_report_the_length_their_pes_declared() {
 	let mut unbounded = start(0, &[1]);
 	assert_eq!(unbounded.split().unwrap().split_from(), None);
 }
+
+/// A caller's offsets only place sections. None it passes, however early, late or out of order, may
+/// panic or change a section's bytes.
+#[test]
+fn section_offsets_only_place_sections() {
+	use crate::clock::{Pcr, ProgramClock};
+	use crate::health::Continuation;
+	use crate::packet::{PACKET_SIZE, SectionReassembler};
+	let mut clock = ProgramClock::default();
+	clock.pcr(Pcr::new(0, 0, 0, std::time::Instant::now()));
+	// Sections of every size about a packet's, back to back, so every packet but the first completes
+	// one section and leaves another partial.
+	let step = if cfg!(miri) { 145 } else { 1 };
+	for (carried, next) in (0..=400)
+		.step_by(step)
+		.flat_map(|carried| [0, 180, 181, 400].map(|next| (carried, next)))
+	{
+		let section = |len: usize| {
+			let mut section = vec![0x80, (len >> 8) as u8, len as u8];
+			section.resize(3 + len, 0x55);
+			section
+		};
+		let stream = [section(carried), section(next), section(carried)].concat();
+		let mut packets = Vec::new();
+		// Only the first packet starts a section, which the rest carry on with no pointer_field.
+		crate::write::whole_pes_packets(&mut packets, Pid(17), &[&[0][..], &stream].concat(), false).unwrap();
+		let packets = packets.as_chunks::<PACKET_SIZE>().0;
+		let mut plain = Vec::new();
+		let mut reader = SectionReassembler::default();
+		for packet in packets {
+			reader.push(packet, Continuation::Contiguous, &mut plain);
+		}
+		// One opening a packet of its own, with no pointer_field to find it by, is not read.
+		assert!(
+			!plain.is_empty() && stream.starts_with(&plain.concat()),
+			"{carried} {next}"
+		);
+		for offsets in [[0, 0], [u64::MAX, 0], [1, u64::MAX], [188, 187]] {
+			let mut sections = super::Sections::new(std::sync::Arc::default());
+			let mut placed = Vec::new();
+			for (packet, &at) in packets.iter().zip(offsets.iter().cycle()) {
+				placed.extend(
+					sections
+						.push(packet, Continuation::Contiguous, at, Some(&clock))
+						.unwrap(),
+				);
+			}
+			assert!(placed.iter().map(super::Section::data).eq(plain.iter()));
+		}
+	}
+}

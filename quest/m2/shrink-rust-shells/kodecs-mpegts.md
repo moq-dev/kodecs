@@ -14,10 +14,9 @@ Non-goals: breaking `kodecs-mpegts` public semver or weakening any existing
 
 ## Plan
 
-1. **Wait for `m1` parser/packetizer regression tests**
-   ([mpegts-scte35-sections-and-pat-bugs](/quest/m1/mpegts-scte35-sections-and-pat-bugs.md))
-   so the rewrite inherits SCTE-35 `splice_lead`, `Sections::push`, PAT, and
-   AVC timing tests and fuzzing.
+1. **Keep the parser/packetizer regression tests passing**: the SCTE-35
+   `splice_lead`, `Sections::push`, PAT, and AVC timing tests, and the
+   `mpegts_*` fuzz targets.
 2. **Port protocol modules into `kodecs-mpegts/src/*.rt`**:
    - Port TS packetizer, PES/section writer, PES `rebase`, and SCTE-35
      `splice_lead`/`adjust_splice` (`write.rs`, 374 LOC).
@@ -41,5 +40,4 @@ Non-goals: breaking `kodecs-mpegts` public semver or weakening any existing
 
 ## Related
 
-- [mpegts-scte35-sections-and-pat-bugs](/quest/m1/mpegts-scte35-sections-and-pat-bugs.md) - `m1` parser/SCTE-35 fixes to inherit
 - [mpegts-oom-error-and-allows-tightening](/quest/m2/rattle-advanced-features/mpegts-oom-error-and-allows-tightening.md) - `Error::OutOfMemory` propagation

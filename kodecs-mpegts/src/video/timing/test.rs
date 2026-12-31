@@ -74,7 +74,8 @@ fn avc_skips_a_damaged_sei() {
 	clock
 		.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR]), std::iter::empty())
 		.unwrap();
-	assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
+	clock.commit();
+	assert!(clock.avc_sets.committed.is_some(), "the damaged SEI dropped the parser");
 }
 
 #[test]
@@ -90,7 +91,11 @@ fn avc_missing_parameter_sets_are_typed_video_timing_errors() {
 			..
 		}
 	));
-	assert!(clock.avc_ctx.is_some(), "a missing PPS keeps intact parser state");
+	clock.commit();
+	assert!(
+		clock.avc_sets.committed.is_some(),
+		"a missing PPS keeps intact parser state"
+	);
 }
 
 /// A retained set the parser refuses, here a PPS the splitter kept after reading only its id,
@@ -108,21 +113,138 @@ fn avc_bootstrap_parses_each_retained_snapshot_once() {
 	clock
 		.avc(&unit(&[&SPS, &PPS, &TRUNCATED, &IDR]), std::iter::empty())
 		.unwrap();
-	assert!(clock.avc_ctx.is_none(), "the truncated PPS is refused");
+	clock.commit();
+	assert!(clock.avc_sets.committed.is_none(), "the truncated PPS is refused");
 	let mut offered = 0;
 	for _ in 0..4 {
 		if clock.bootstrap(1) {
 			offered += 1;
 			clock.avc(&unit(&[&IDR]), bad.iter()).unwrap();
+			clock.commit();
 		}
 	}
 	assert_eq!(offered, 1);
-	assert!(clock.avc_ctx.is_none());
+	assert!(clock.avc_sets.committed.is_none());
 
 	assert!(clock.bootstrap(2));
 	clock.avc(&unit(&[&IDR]), bad[..2].iter()).unwrap();
-	assert!(clock.avc_ctx.is_some());
+	clock.commit();
+	assert!(clock.avc_sets.committed.is_some());
 	assert!(!clock.bootstrap(2 + 1), "a primed clock needs no sets");
+}
+
+/// Sets from an access unit the caller refuses leave the clock with those it had, whether that unit
+/// replaced, broke or dropped them.
+#[test]
+fn avc_parameter_sets_wait_for_commit() {
+	let ids = |clock: &Clock| {
+		let ctx = clock.avc_sets.committed.as_ref()?;
+		Some((ctx.sps(0).is_some(), ctx.pps(0).is_some()))
+	};
+	let mut clock = Clock::default();
+	clock.avc(&unit(&[&SPS, &PPS, &IDR]), std::iter::empty()).unwrap();
+	assert_eq!(ids(&clock), None, "nothing is stored before the commit");
+	// The next access unit replaces what the refused one staged.
+	clock.avc(&unit(&[&SPS, &IDR]), std::iter::empty()).unwrap();
+	clock.commit();
+	assert_eq!(ids(&clock), Some((true, false)));
+	clock.avc(&unit(&[&PPS, &IDR]), std::iter::empty()).unwrap();
+	clock.commit();
+	assert_eq!(ids(&clock), Some((true, true)));
+
+	// A PPS cut short, which evicts the stored one of its id and drops the parser.
+	clock.avc(&unit(&[&PPS[..2], &IDR]), std::iter::empty()).unwrap();
+	assert_eq!(ids(&clock), Some((true, true)));
+	// A unit without parameter sets stages nothing over them.
+	clock.avc(&unit(&[&IDR]), std::iter::empty()).unwrap();
+	clock.commit();
+	assert_eq!(ids(&clock), Some((true, true)));
+	clock.avc(&unit(&[&PPS[..2], &IDR]), std::iter::empty()).unwrap();
+	clock.commit();
+	assert_eq!(ids(&clock), None);
+}
+
+/// Whatever is committed and refused in between, both parsers end up with the sets of one that
+/// parsed only the committed access units.
+#[test]
+fn avc_sets_match_a_parser_of_the_committed_units() {
+	// The PPS again with another init QP, under the same id.
+	let mut other = PPS;
+	other[2] ^= 0x08;
+	let units: [&[&[u8]]; 5] = [&[&SPS], &[&PPS], &[&other], &[&SPS, &other, &PPS], &[]];
+	let held = |parser: &kodecs_h264::Parser| (parser.sps(0).cloned(), parser.pps(0).cloned());
+	for plan in (0..10u32.pow(4)).step_by(if cfg!(miri) { 1237 } else { 1 }) {
+		let mut clock = Clock::default();
+		let mut expected = kodecs_h264::Parser::new(STAGING_BYTES_MAX);
+		for step in 0..4 {
+			let pick = plan / 10u32.pow(step) % 10;
+			let sets = units[pick as usize / 2];
+			clock.avc(&unit(&[sets, &[&IDR]].concat()), std::iter::empty()).unwrap();
+			if pick % 2 == 0 {
+				// A refused set drops every one, and a PPS ahead of its SPS is refused.
+				let mut refused = false;
+				for set in sets {
+					refused |= expected.parse(set).is_err();
+				}
+				if refused {
+					expected = kodecs_h264::Parser::new(STAGING_BYTES_MAX);
+				}
+				clock.commit();
+			}
+			let empty = kodecs_h264::Parser::new(0);
+			let committed = clock.avc_sets.committed.as_ref().unwrap_or(&empty);
+			assert_eq!(held(committed), held(&expected), "plan {plan} step {step}");
+			if let Some(next) = clock
+				.avc_sets
+				.next
+				.as_ref()
+				.filter(|_| clock.avc_sets.staged.is_empty())
+			{
+				assert!(clock.avc_sets.committed.is_none() || held(next) == held(&expected));
+			}
+		}
+	}
+}
+
+/// Retained sets a refused access unit took are offered again, or no later picture could be timed.
+#[test]
+fn a_refused_bootstrap_is_offered_again() {
+	let retained = [Bytes::from_static(&SPS), Bytes::from_static(&PPS)];
+	let mut untimed = unit(&[&IDR]);
+	untimed.pts = None;
+	for reset in [false, true] {
+		let mut clock = Clock::default();
+		assert!(clock.bootstrap(1));
+		assert!(matches!(
+			clock.avc(&untimed, retained.iter()),
+			Err(Error::MissingTimestampAnchor)
+		));
+		if reset {
+			clock.reset();
+		}
+		assert!(clock.bootstrap(1));
+		clock.avc(&unit(&[&IDR]), retained.iter()).unwrap();
+		clock.commit();
+		assert!(!clock.bootstrap(1));
+		assert!(clock.avc_sets.committed.is_some_and(|ctx| ctx.pps(0).is_some()));
+	}
+}
+
+/// The parser's budget is the staging budget an access unit already came out of.
+#[test]
+fn avc_bounds_a_nal_by_the_staging_budget() {
+	let mut clock = Clock::default();
+	clock.avc(&unit(&[&IDR]), std::iter::empty()).unwrap();
+	clock.commit();
+	assert_eq!(clock.avc_sets.committed.unwrap().max_nal_bytes(), STAGING_BYTES_MAX);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "it interprets every byte of the staging budget")]
+fn annex_b_splits_a_nal_up_to_the_staging_budget() {
+	let data = |len: usize| [&[0, 0, 1][..], &vec![0x65; len]].concat();
+	assert_eq!(nals(&data(STAGING_BYTES_MAX)).unwrap().len(), 1);
+	assert!(nals(&data(STAGING_BYTES_MAX + 1)).is_err());
 }
 
 #[test]

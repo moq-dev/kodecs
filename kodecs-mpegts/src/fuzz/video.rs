@@ -29,14 +29,12 @@ const CAP: Cap = Cap {
 /// Time `unit` as an import does, with no parameter sets retained from before it.
 pub(super) fn time(clock: &mut Clock, codec: Codec, unit: &Unit) -> Result<Timestamp> {
 	let none = std::iter::empty::<&Bytes>();
-	match codec {
+	let time = match codec {
 		Codec::Avc => clock.avc(unit, none),
-		Codec::Hevc => {
-			let time = clock.hevc(unit, none);
-			clock.commit();
-			time
-		}
-	}
+		Codec::Hevc => clock.hevc(unit, none),
+	};
+	clock.commit();
+	time
 }
 
 /// Take every access unit `assembly` can complete, or its first error.
@@ -158,6 +156,33 @@ fn records(stream: &[u8]) -> Vec<u8> {
 		.collect()
 }
 
+/// Small access units that each repeat a parameter set, after one storing every PPS id.
+fn repeated_sets() -> Vec<u8> {
+	// A Constrained Baseline 64x64 stream's SPS, the start of its IDR slice, and its PPS past the id.
+	const SPS: [u8; 26] = [
+		0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+		0x00, 0xf0, 0x3c, 0x48, 0x99, 0x20,
+	];
+	const IDR: [u8; 11] = [0, 0, 1, 0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8];
+	const PPS: &str = "10010111000001111001011001";
+	let pps = |id: u32| {
+		let bits = format!("{:0width$b}{PPS}", id + 1, width = 2 * (id + 1).ilog2() as usize + 1);
+		let bytes = bits
+			.as_bytes()
+			.chunks(8)
+			.map(|byte| byte.iter().fold(0, |byte, bit| byte << 1 | (bit - b'0')) << (8 - byte.len()));
+		[0, 0, 1, 0x68].into_iter().chain(bytes).collect::<Vec<u8>>()
+	};
+	let every = (0..256).flat_map(pps).collect::<Vec<_>>();
+	let small = record(1, 1, &[&pps(0)[..], &IDR].concat());
+	[
+		&[0, 0][..],
+		&record(1, 0, &[&SPS[..], &every, &IDR].concat()),
+		&small.repeat(400),
+	]
+	.concat()
+}
+
 pub(super) fn seeds() -> Vec<Vec<u8>> {
 	let mut out = Vec::new();
 	for (codec, capture) in [(0, CAPTURES[5]), (HEVC, CAPTURES[6]), (0, CAPTURES[0])] {
@@ -178,6 +203,7 @@ pub(super) fn seeds() -> Vec<Vec<u8>> {
 	// One NAL across many small PES.
 	let tiny = record(1, 1, &[0xab; 3]).repeat(400);
 	out.push([&[0, 2][..], &record(1, 0, &picture), &tiny].concat());
+	out.push(repeated_sets());
 	out.push([&[HEVC, 2][..], &record(1, 0, &[0, 0, 1, 0x26, 1, 0x80, 1]), &tiny].concat());
 	out
 }

@@ -398,7 +398,7 @@ impl SectionReassembler {
 				// and start the section it points to.
 				self.acc.clear();
 				self.acc.extend_from_slice(&pkt[start..]);
-				self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
+				self.span = self.place(clock, end);
 				self.drain(out, clock, end);
 			}
 			// A packet that starts no section and follows on none is unaligned, so it is ignored until
@@ -428,8 +428,14 @@ impl SectionReassembler {
 			};
 			work(self.acc.len());
 			out.push((self.span.take(), self.acc.drain(..full).collect()));
-			self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
+			self.span = self.place(clock, end);
 		}
+	}
+
+	/// Where the section opening `acc`, which ends at input offset `end`, starts. All of it came in
+	/// the packet `end` is in, so it starts no earlier than the input whatever offset that packet has.
+	fn place(&self, clock: Option<&ProgramClock>, end: u64) -> Option<Span> {
+		clock?.span(end.checked_sub(self.acc.len() as u64)?)
 	}
 }
 /// Whether a packet's adaptation field sets `random_access_indicator`.

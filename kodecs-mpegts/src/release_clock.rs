@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use crate::Pid;
 use std::time::Instant;
 
-use super::error::unsupported;
+use super::error::{malformed, unsupported};
 use super::health::Multiplex;
 #[cfg(test)]
 use super::mux_rate::PCR_WRAP;
-use super::psi;
+use super::psi::{self, Association};
 use crate::Error;
 use crate::clock::PCR_OFFSET;
 use crate::engine::{BadInterval, Follow, Recovery};
@@ -61,7 +61,7 @@ pub struct Clock<T = ()> {
 	continuity: Multiplex,
 	pat: PatReader,
 	pmt: PmtReader,
-	association: Option<psi::Association>,
+	association: Option<Association>,
 	pmt_pcr_pid: Option<Pid>,
 	// A read may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
@@ -171,7 +171,8 @@ impl<T> Clock<T> {
 		ready.chain(pending).chain(input)
 	}
 
-	/// Select a PCR PID explicitly, or follow the specified program in the tables.
+	/// Select a PCR PID explicitly, or follow `program` in the tables, or the PAT's first without one.
+	/// A `program` the PAT does not list is awaited.
 	pub fn declare(&mut self, pid: Option<Pid>, program: Option<u16>) -> crate::Result<()> {
 		if pid.is_some_and(|pid| pid == Pid::PAT || pid == Pid::NULL) {
 			return Err(unsupported!("invalid MPEG-TS PCR PID"));
@@ -193,6 +194,8 @@ impl<T> Clock<T> {
 	}
 
 	/// Queue an aligned read. Drain available runs with [`Self::next`] before the next read.
+	///
+	/// Without a declared PCR PID, both refuse a PAT giving the program followed an invalid PMT PID.
 	pub fn push(&mut self, frame: Input<T>) -> crate::Result<()> {
 		let (packets, rest) = frame.payload.as_chunks::<{ crate::packet::PACKET_SIZE }>();
 		work(packets.len());
@@ -200,6 +203,7 @@ impl<T> Clock<T> {
 			return Err(Error::InvalidObject);
 		}
 		if !self.recovery.started() && self.pid().is_none() {
+			let probed = self.probed;
 			for packet in packets {
 				// All inputs contain at least one packet. Limit the byte span so read
 				// granularity cannot change whether an otherwise valid stream fits.
@@ -209,7 +213,11 @@ impl<T> Clock<T> {
 						when: "the MPEG-TS probe budget was exhausted",
 					});
 				}
-				self.tables(Pid::of(packet), packet);
+				if let Err(error) = self.tables(Pid::of(packet), packet) {
+					// A refused read is not queued, so none of it was probed.
+					self.probed = probed;
+					return Err(error);
+				}
 				if self.pid().is_some() {
 					break;
 				}
@@ -272,8 +280,12 @@ impl<T> Clock<T> {
 					.ok_or(Error::InvalidObject)?;
 				let pid = Pid::of(packet);
 				let at = self.offset;
-				if at >= self.probed {
-					self.tables(pid, packet);
+				if at >= self.probed
+					&& let Err(error) = self.tables(pid, packet)
+				{
+					// The packets stay on hand.
+					self.input.push_front(input);
+					return Err(error);
 				}
 				self.offset += crate::packet::PACKET_SIZE as u64;
 				if self.pid() == Some(pid) && packet[1] & 0x80 == 0 && adaptation_valid(packet) {
@@ -432,9 +444,10 @@ impl<T> Clock<T> {
 		Ok(())
 	}
 
-	fn tables(&mut self, pid: Pid, packet: &[u8; crate::packet::PACKET_SIZE]) {
+	/// Follow the tables to the program's PCR PID.
+	fn tables(&mut self, pid: Pid, packet: &[u8; crate::packet::PACKET_SIZE]) -> crate::Result<()> {
 		if self.declared.is_some() {
-			return;
+			return Ok(());
 		}
 		if pid == Pid::PAT {
 			let continuation = self.continuity.packet(packet);
@@ -442,6 +455,13 @@ impl<T> Clock<T> {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});
+				if let Some(Association { pmt_pid, .. }) = association
+					&& (pmt_pid == Pid::PAT || pmt_pid == Pid::NULL)
+				{
+					// Its next repeat is refused too, rather than read as already followed.
+					self.pat.forget();
+					return Err(malformed!("invalid PMT PID {pmt_pid}"));
+				}
 				if association != self.association {
 					self.association = association;
 					self.pmt = PmtReader::default();
@@ -458,6 +478,7 @@ impl<T> Clock<T> {
 				}
 			}
 		}
+		Ok(())
 	}
 }
 

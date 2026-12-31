@@ -42,11 +42,11 @@ pub struct Clock {
 	avc: kodecs_h264::PocTracker,
 	hevc: Option<kodecs_h265::PocTracker>,
 	timeline: Timeline,
-	/// Updated in place as each access unit parses, since kodecs-h264's parser has no `Clone` to
-	/// stage an update with, and dropped when a parameter set fails.
-	avc_ctx: Option<kodecs_h264::Parser>,
+	avc_sets: AvcSets,
 	hevc_ctx: Option<kodecs_h265::Parser>,
 	hevc_update: Option<Option<kodecs_h265::Parser>>,
+	/// Whether staged sets went uncommitted, so a revision already offered may be needed again.
+	discarded: bool,
 }
 
 // Both the timeline and the graduated HEVC parser use UnsafeCell for
@@ -65,20 +65,30 @@ impl Clock {
 		self.avc.reset();
 		self.hevc = None;
 		self.timeline.reset();
-		self.hevc_update = None;
+		self.discard();
+	}
+
+	/// Drop what an access unit staged but its caller never committed.
+	fn discard(&mut self) {
+		self.discarded |= self.avc_sets.discard();
+		self.discarded |= matches!(self.hevc_update.take(), Some(Some(_)));
 	}
 
 	/// Whether to parse the splitter's retained parameter sets, at `revision`, ahead of the next
 	/// access unit. Only a clock without a parser context needs them, and each revision is offered
 	/// once: sets the parser refuses would otherwise be re-parsed for every picture until new ones
-	/// arrive. Sets carried inline in an access unit are always parsed.
+	/// arrive. Sets it took are offered again if their access unit was never [committed](Self::commit).
+	/// Sets carried inline in an access unit are always parsed.
 	pub fn bootstrap(&mut self, revision: u64) -> bool {
-		let primed = self.avc_ctx.is_some() || self.hevc_ctx.is_some();
-		self.timeline.bootstrap(primed, revision)
+		self.discard();
+		let discarded = std::mem::take(&mut self.discarded);
+		let primed = self.avc_sets.committed.is_some() || self.hevc_ctx.is_some();
+		self.timeline.bootstrap(primed, revision) || (discarded && !primed)
 	}
 
-	/// Commit staged HEVC parameter sets after the caller accepts this access unit.
+	/// Commit staged parameter sets after the caller accepts this access unit.
 	pub fn commit(&mut self) {
+		self.avc_sets.commit();
 		if let Some(ctx) = self.hevc_update.take() {
 			self.hevc_ctx = ctx;
 		}
@@ -103,17 +113,15 @@ impl Clock {
 		}
 	}
 
-	/// Time one AVC access unit, supplying retained parameter sets when bootstrap requests them.
+	/// Time one AVC access unit and stage parameter sets until [`Self::commit`]. `params` supplies
+	/// retained ones when [`Self::bootstrap`] asks for them.
 	pub fn avc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
-		let bootstrap: Vec<_> = match self.avc_ctx {
+		self.discard();
+		let bootstrap: Vec<_> = match self.avc_sets.committed {
 			None => params.cloned().collect(),
 			Some(_) => Vec::new(),
 		};
-		// The assembly already bounds an access unit, so the parser needs no budget of its own.
-		let mut ctx = self
-			.avc_ctx
-			.take()
-			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
+		self.avc_sets.open();
 		let parsed = (|| {
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
 				let kind = engine::timing_nal(false, &bytes);
@@ -123,12 +131,13 @@ impl Clock {
 					TimingNal::Picture => Failure::Picture,
 				};
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
-				let kodecs_h264::Unit::Slice { nal, header, sps, .. } = ctx.parse(&bytes).map_err(|err| match err {
-					kodecs_h264::Error::Missing if matches!(kind, TimingNal::Picture) => {
-						Failure::MissingSets(err.to_string())
-					}
-					_ => failure(err.to_string()),
-				})?
+				let kodecs_h264::Unit::Slice { nal, header, sps, .. } =
+					self.avc_sets.parse(&bytes, kind).map_err(|err| match err {
+						kodecs_h264::Error::Missing if matches!(kind, TimingNal::Picture) => {
+							Failure::MissingSets(err.to_string())
+						}
+						_ => failure(err.to_string()),
+					})?
 				else {
 					continue;
 				};
@@ -155,14 +164,13 @@ impl Clock {
 			Err(Failure::MissingPicture)
 		})();
 		let (poc, rate, reset, mmco5, update) = match parsed {
-			Ok(parsed) => {
-				self.avc_ctx = Some(ctx);
-				parsed
-			}
+			Ok(parsed) => parsed,
 			Err(failure) => {
-				self.reset();
-				if !matches!(failure, Failure::Sets(_)) {
-					self.avc_ctx = Some(ctx);
+				self.avc.reset();
+				self.hevc = None;
+				self.timeline.reset();
+				if matches!(failure, Failure::Sets(_)) {
+					self.avc_sets.refused = true;
 				}
 				return unit.pts.ok_or_else(|| failure.into_error());
 			}
@@ -174,6 +182,7 @@ impl Clock {
 
 	/// Time one HEVC access unit and stage parameter sets until [`Self::commit`].
 	pub fn hevc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
+		self.discard();
 		// The assembly bounds an access unit, but a PPS that waits for its SPS outlives its unit.
 		let mut ctx = self
 			.hevc_ctx
@@ -268,6 +277,77 @@ impl Clock {
 	}
 }
 
+/// An AVC parser whose access units' parameter sets wait for a commit.
+///
+/// Cloning one copies every set stored, up to 256 PPSs, which a small access unit must not cost. So
+/// two are kept, and each parses every set: one ahead of the commit and the other after it.
+#[derive(Default)]
+struct AvcSets {
+	committed: Option<kodecs_h264::Parser>,
+	/// `committed` and what is in `staged`, once needed.
+	next: Option<kodecs_h264::Parser>,
+	/// The open access unit's parameter sets.
+	staged: Vec<Bytes>,
+	/// Whether a set was refused, which could leave a stale one in use, so a commit drops them all.
+	refused: bool,
+}
+
+impl AvcSets {
+	/// Begin an access unit, with the last committed or discarded.
+	fn open(&mut self) {
+		if self.committed.is_none() {
+			self.next = Some(kodecs_h264::Parser::new(STAGING_BYTES_MAX));
+		}
+	}
+
+	fn parse<'a>(
+		&mut self,
+		nal: &'a Bytes,
+		kind: TimingNal,
+	) -> std::result::Result<kodecs_h264::Unit<'a>, kodecs_h264::Error> {
+		if matches!(kind, TimingNal::Sets) {
+			self.staged.push(nal.clone());
+			if self.next.is_none() {
+				self.next = self.committed.clone();
+			}
+		}
+		// A slice changes no set, so without any staged it reads the committed ones.
+		let parser = match &mut self.committed {
+			Some(committed) if self.staged.is_empty() => committed,
+			_ => self.next.as_mut().ok_or(kodecs_h264::Error::Missing)?,
+		};
+		parser.parse(nal)
+	}
+
+	fn commit(&mut self) {
+		if self.refused {
+			*self = Self::default();
+		} else if self.committed.is_none() {
+			self.committed = self.next.take();
+			self.staged.clear();
+		} else if !self.staged.is_empty() {
+			std::mem::swap(&mut self.committed, &mut self.next);
+			for nal in self.staged.drain(..) {
+				// It parsed before, from the same state. Short of memory now, clone when next needed.
+				if self.next.as_mut().is_some_and(|parser| parser.parse(&nal).is_err()) {
+					self.next = None;
+				}
+			}
+		}
+	}
+
+	/// Drop what no commit accepted, returning whether that leaves none of the sets it parsed.
+	fn discard(&mut self) -> bool {
+		let lost = self.committed.is_none() && self.next.is_some() && !self.refused;
+		if self.committed.is_none() || !self.staged.is_empty() {
+			self.next = None;
+		}
+		self.staged.clear();
+		self.refused = false;
+		lost
+	}
+}
+
 /// Why an access unit's timing failed to parse, which decides whether the parser survives it.
 #[derive(Debug)]
 enum Failure {
@@ -338,7 +418,7 @@ fn hevc_picture(
 
 fn nals(mut data: &[u8]) -> Result<Vec<Bytes>, String> {
 	let mut nals = Vec::new();
-	while let Some(nal) = kodecs_h264::split_annex_b(&mut data, usize::MAX).map_err(|err| err.to_string())? {
+	while let Some(nal) = kodecs_h264::split_annex_b(&mut data, STAGING_BYTES_MAX).map_err(|err| err.to_string())? {
 		nals.push(Bytes::copy_from_slice(nal));
 	}
 	Ok(nals)

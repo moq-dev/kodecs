@@ -17,6 +17,7 @@ nix develop --command just fuzz mpegts_demux
 | `mpegts_psi` | PAT, PMT and SI sections, and their descriptors |
 | `mpegts_release_clock` | when each packet of a stream is released |
 | `mpegts_schedule` | units and tables laid out as slots and packets |
+| `mpegts_sections` | sections off packets at any offset, and their SCTE-35 splice times |
 | `mpegts_step` | clock steps and identity changes of a stream |
 | `mpegts_video` | access units and picture times from Annex B |
 
@@ -54,6 +55,8 @@ Nothing panics, and:
   PID holds it up.
 - Sections, PES and descriptors written read back the same, and a time shifted there and back
   is unchanged.
+- Where the caller places packets changes no section's bytes, and a splice's lead is what a
+  field-by-field reading of ANSI/SCTE 35 gives.
 - A constant-rate multiplex is measured at its rate.
 
 ## When something fails

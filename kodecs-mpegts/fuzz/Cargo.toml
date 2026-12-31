@@ -57,6 +57,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "mpegts_sections"
+path = "fuzz_targets/mpegts_sections.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "mpegts_step"
 path = "fuzz_targets/mpegts_step.rs"
 test = false

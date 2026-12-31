@@ -250,22 +250,34 @@ pub fn unwrap_pts(pts: u64, at: u64) -> u128 {
 }
 
 /// Lead from transport placement (`place` in 90 kHz ticks) to the earliest explicit SCTE-35 splice time.
-/// Encrypted, cancelled and immediate commands don't establish a later deadline.
+/// Encrypted, cancelled and immediate commands don't establish a later deadline, and neither does a
+/// section failing its CRC or of a `protocol_version` other than 0.
 #[expect(
 	clippy::arithmetic_side_effects,
 	clippy::indexing_slicing,
 	reason = "clock fields have 33 bits, command lengths have 12 and component offsets are checked against the command"
 )]
 pub fn splice_lead(section: &[u8], place: u64) -> Option<Duration> {
-	fn specified(time: &[u8]) -> Option<u64> {
-		let (&flags, pts) = time.split_first()?;
+	/// The `pts_time` of the `splice_time()` opening `bytes`, if it specifies one, and what follows
+	/// it. One that doesn't is a single byte (ANSI/SCTE 35 `splice_time()`).
+	fn splice_time(bytes: &[u8]) -> Option<(Option<u64>, &[u8])> {
+		let (&flags, rest) = bytes.split_first()?;
 		if flags & 0x80 == 0 {
-			return None;
+			return Some((None, rest));
 		}
-		Some((u64::from(flags & 1) << 32) | u64::from(u32::from_be_bytes(pts.get(..4)?.try_into().ok()?)))
+		let (pts, rest) = rest.split_first_chunk()?;
+		Some((
+			Some((u64::from(flags & 1) << 32) | u64::from(u32::from_be_bytes(*pts))),
+			rest,
+		))
 	}
 
-	if !crate::si::is_complete_section(section) || section.first() != Some(&0xfc) || *section.get(4)? & 0x80 != 0 {
+	if !crate::si::is_complete_section(section)
+		|| section[0] != 0xfc
+		|| *section.get(3)? != 0
+		|| *section.get(4)? & 0x80 != 0
+		|| !psi::crc_ok(section)
+	{
 		return None;
 	}
 	let adjustment =
@@ -273,24 +285,31 @@ pub fn splice_lead(section: &[u8], place: u64) -> Option<Duration> {
 	let len = (usize::from(*section.get(11)? & 0x0f) << 8) | usize::from(*section.get(12)?);
 	// The CRC_32 is no part of the command, however far it declares it runs.
 	let body = section.get(..section.len().checked_sub(4)?)?;
-	let command = body.get(14..14 + len)?;
+	let command = match len {
+		// Older splicers leave the length unspecified, which ANSI/SCTE 35 reserves this value for.
+		0xfff => body.get(14..)?,
+		_ => body.get(14..14 + len)?,
+	};
 	let unwrap = |pts| unwrap_pts((pts + adjustment) & TS_TIMESTAMP_MASK, place);
 	let ticks = match *section.get(13)? {
-		0x06 => unwrap(specified(command)?), // time_signal
+		0x06 => unwrap(splice_time(command)?.0?), // time_signal
 		0x05 => {
 			// splice_insert: event id, cancel indicator, then splice flags.
 			if *command.get(4)? & 0x80 != 0 || *command.get(5)? & 0x10 != 0 {
 				return None;
 			}
 			if command[5] & 0x40 != 0 {
-				unwrap(specified(command.get(6..)?)?)
+				unwrap(splice_time(command.get(6..)?)?.0?)
 			} else {
 				let (&count, mut components) = command.get(6..)?.split_first()?;
 				let mut earliest = None;
 				for _ in 0..count {
-					let ticks = unwrap(specified(components.get(1..)?)?);
-					earliest = Some(earliest.map_or(ticks, |first: u128| first.min(ticks)));
-					components = components.get(6..)?;
+					// Each is a component_tag and its splice_time.
+					let (time, rest) = splice_time(components.get(1..)?)?;
+					if let Some(ticks) = time.map(unwrap) {
+						earliest = Some(earliest.map_or(ticks, |first: u128| first.min(ticks)));
+					}
+					components = rest;
 				}
 				earliest?
 			}

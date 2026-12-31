@@ -1,5 +1,5 @@
 //! `mpegts_release_clock`: `flags split packets...`. Flag bit 0 declares a PCR PID, bit 1 releases
-//! runs immediately and bit 2 loses packets between reads. `split` cuts the packets into reads.
+//! runs immediately, bit 2 loses packets between reads and bit 3 selects program 1. `split` cuts the packets into reads.
 
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ use crate::release_clock::{Clock, Input, Timed};
 const DECLARED: u8 = 1;
 const IMMEDIATE: u8 = 2;
 const LOSSY: u8 = 4;
+const SELECTED: u8 = 8;
 
 const CAP: Cap = Cap {
 	peak: (1 << 16, 64),
@@ -54,9 +55,12 @@ impl Released<'_> {
 
 fn release(flags: u8, split: u8, data: &[u8]) -> bool {
 	let mut clock = Clock::<u32>::default();
-	if flags & DECLARED != 0 {
-		clock.declare(Some(build::VIDEO), None).expect("a media PID");
-	}
+	clock
+		.declare(
+			(flags & DECLARED != 0).then_some(build::VIDEO),
+			(flags & SELECTED != 0).then_some(1),
+		)
+		.expect("a media PID");
 	let now = Instant::now();
 	let mut rng = Rng::new(split);
 	let mut released = Released {
@@ -136,8 +140,14 @@ pub(super) fn seeds() -> Vec<Vec<u8>> {
 		.enumerate()
 	{
 		let split = 1 + index as u8;
-		out.push([&[IMMEDIATE * (index as u8 % 2), split][..], &stream].concat());
-		out.push([&[LOSSY, split][..], &stream].concat());
+		// The last one written carries several programs.
+		let selected = if index + 1 == CAPTURES.len() + build::streams().len() {
+			SELECTED
+		} else {
+			0
+		};
+		out.push([&[selected | (IMMEDIATE * (index as u8 % 2)), split][..], &stream].concat());
+		out.push([&[selected | LOSSY, split][..], &stream].concat());
 	}
 	out.push([&[DECLARED, 0][..], &build::streams()[2]].concat());
 	assert_eq!(build::VIDEO, Pid(0x100));

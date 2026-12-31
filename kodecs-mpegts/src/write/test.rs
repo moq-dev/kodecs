@@ -188,3 +188,86 @@ fn an_adaptation_packet_without_a_pcr_sets_no_flag() {
 	assert_eq!(pcr(&bare), None);
 	assert_eq!(pcr(&adaptation_packet(Pid(0x1234), Some(0))), Some(0));
 }
+
+/// A sealed splice_info_section of `command_type` around `command`.
+fn splice(command_type: u8, command: &[u8]) -> Vec<u8> {
+	let mut section = vec![0xfc, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xf0];
+	section.extend([command.len() as u8, command_type]);
+	section.extend_from_slice(command);
+	section.extend([0, 0]);
+	section[2] = (section.len() + 4 - 3) as u8;
+	section.extend(psi::checksum(&section).to_be_bytes());
+	section
+}
+
+/// A `splice_insert` for `components`, each a `component_tag` and its time, if specified.
+fn component_splice(components: &[(u8, Option<u32>)]) -> Vec<u8> {
+	// Out of network, not program_splice, with a duration, not immediate.
+	let mut command = vec![0, 0, 0, 1, 0x7f, 0xaf, components.len() as u8];
+	for &(tag, time) in components {
+		command.push(tag);
+		match time {
+			Some(time) => {
+				command.push(0xfe);
+				command.extend(time.to_be_bytes());
+			}
+			None => command.push(0x7f),
+		}
+	}
+	command.extend([0xfe, 0, 0, 0, 0, 0, 1, 0, 0]);
+	splice(5, &command)
+}
+
+#[test]
+fn a_component_splice_leads_by_its_earliest_specified_time() {
+	let lead = |components: &[_]| splice_lead(&component_splice(components), 90_000);
+	let second = |n| Some(Duration::from_secs(n));
+	assert_eq!(lead(&[(1, Some(270_000)), (2, Some(180_000))]), second(1));
+	// ANSI/SCTE 35 table 14: a splice_time without a time is one byte.
+	assert_eq!(lead(&[(1, None), (2, Some(270_000))]), second(2));
+	assert_eq!(lead(&[(1, Some(270_000)), (2, None)]), second(2));
+	assert_eq!(
+		lead(&[(1, None), (2, Some(360_000)), (3, None), (4, Some(270_000))]),
+		second(2)
+	);
+	assert_eq!(lead(&[(1, None), (2, None)]), None);
+	assert_eq!(lead(&[]), None);
+}
+
+#[test]
+fn a_component_splice_running_past_its_command_has_no_lead() {
+	// Two components declared, and the second cut short.
+	for second in [&[][..], &[2], &[2, 0xfe], &[2, 0xfe, 0, 4, 0]] {
+		let command = [&[0, 0, 0, 1, 0x7f, 0xaf, 2, 1, 0xfe, 0, 2, 0xbf, 0x20][..], second].concat();
+		assert_eq!(splice_lead(&splice(5, &command), 0), None, "{second:?}");
+	}
+}
+
+#[test]
+fn a_splice_command_may_leave_its_length_unspecified() {
+	let mut section = splice(6, &[0xfe, 0, 2, 0xbf, 0x20]);
+	section[11] |= 0x0f;
+	section[12] = 0xff;
+	let body = section.len() - 4;
+	let crc = psi::checksum(&section[..body]);
+	section[body..].copy_from_slice(&crc.to_be_bytes());
+	assert_eq!(splice_lead(&section, 90_000), Some(Duration::from_secs(1)));
+}
+
+#[test]
+fn a_corrupt_or_unknown_splice_section_has_no_lead() {
+	let good = splice(6, &[0xfe, 0, 2, 0xbf, 0x20]);
+	assert_eq!(splice_lead(&good, 90_000), Some(Duration::from_secs(1)));
+	for at in 0..good.len() {
+		let mut damaged = good.clone();
+		damaged[at] ^= 1;
+		assert_eq!(splice_lead(&damaged, 90_000), None, "byte {at}");
+	}
+	let mut newer = good;
+	newer[3] = 1;
+	let body = newer.len() - 4;
+	let crc = psi::checksum(&newer[..body]);
+	newer[body..].copy_from_slice(&crc.to_be_bytes());
+	assert!(psi::crc_ok(&newer));
+	assert_eq!(splice_lead(&newer, 90_000), None);
+}
