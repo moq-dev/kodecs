@@ -850,6 +850,33 @@ fn klaw_checks_mux_against_owners() {
 		.unwrap();
 }
 
+/// A session is found by its fragment, a check's transaction, and an address it learned.
+#[test]
+fn mux_routes_one_session() {
+	let mut mux = IceMux::new(NonZeroU32::new(2).unwrap());
+	let (session, local) = mux.insert([1; 23]).unwrap();
+	let mut config = IceConfig::new(IceMode::Lite, vec![SERVER], local.clone(), credentials(1), [1; 32]);
+	config.session = Some(session);
+	let mut agent = IceAgent::new(ms(0), config).unwrap();
+	let username = format!("{}:{}", local.username_fragment(), credentials(1).username_fragment());
+	let binding = Binding {
+		priority: Some(1),
+		..Binding::new(Class::Request, [0; 12])
+	};
+	let data = sign(binding, username.as_bytes(), local.password());
+	assert_eq!(mux.route(client(1), &data), Some(session));
+	handle(&mut agent, ms(0), client(1), &data).unwrap();
+	let (_, check) = poll(&mut agent, ms(0)).unwrap();
+	let answer = answer(1, &check, None);
+	assert_eq!(mux.route(client(1), &answer), Some(session));
+	handle(&mut agent, ms(0), client(1), &answer).unwrap();
+	assert_eq!(mux.route(client(1), &[20]), None);
+	assert_eq!(mux.learn(ms(0), &agent, SERVER, client(1)), Ok(true));
+	assert_eq!(mux.route(client(1), &[20]), Some(session));
+	assert!(mux.remove(session) && mux.is_empty());
+	assert_eq!(mux.route(client(1), &[20]), None);
+}
+
 /// One session keeps its proven address through any number of others, and frees all it held.
 #[test]
 fn mux_bounds_addresses() {

@@ -336,7 +336,7 @@ jobs:
         run: exec nix develop .#demo --command just demo-test site-test
 
   # Catch missing task inputs and interactions between crates the queue checked separately.
-  # The full gate includes all five FFI crates under Miri.
+  # The full gate includes every FFI and Rattle crate under Miri.
   # snek needs no bwrap, so hosted Ubuntu needs no AppArmor
   # user-namespace override before this gate runs.
   gate:

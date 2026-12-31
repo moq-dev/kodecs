@@ -1057,3 +1057,36 @@ fn min_cr_caps() {
 		}
 	}
 }
+
+/// A key picture and a predicted one of a single macroblock, small enough for Miri.
+fn one_macroblock(profile: Profile) {
+	let mut config = Config::new(16, 16, (30, 1));
+	config.rate = Rate::Quantizer(24);
+	config.profile = profile;
+	config.threads = NonZeroUsize::MIN;
+	let mut encoder = Encoder::new(config).unwrap();
+	let mut decoder = Decoder::new();
+	let mut rng = Rng::new(7);
+	for n in 0..2 {
+		let mut stream = Vec::new();
+		encoder
+			.encode(Frame::new(16, 16, 9 * n, &mut rng).planes(), n == 0, &mut stream)
+			.unwrap();
+		let mut rest = &stream[..];
+		while let Some(nal) = crate::split_annex_b(&mut rest, stream.len()).unwrap() {
+			decoder.unit(0).finish_with(nal).unwrap();
+		}
+		let picture = decoder.next_picture().unwrap();
+		assert_eq!(samples(picture.planes()), samples(encoder.reconstruction().planes()));
+	}
+}
+
+#[test]
+fn one_cavlc_macroblock_round_trips() {
+	one_macroblock(Profile::ConstrainedBaseline);
+}
+
+#[test]
+fn one_cabac_macroblock_round_trips() {
+	one_macroblock(Profile::Main);
+}

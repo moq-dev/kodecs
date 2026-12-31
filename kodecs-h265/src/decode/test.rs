@@ -1,7 +1,9 @@
 use super::*;
+use crate::dpb::{Entry, Reference};
 use crate::tests::{FIXTURES, MAX_BYTES, fixture};
 use crate::{Parser, PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools, Unit, Units, VpsBuilder};
 use encoder::{Context, Encoder};
+use std::sync::Arc;
 
 mod encoder;
 
@@ -386,110 +388,150 @@ fn escape(header: &[u8], data: &[u8]) -> Vec<u8> {
 
 /// The offsets, merges, references and vector differences that a random slice was written with come back. A wrong sign or order
 /// of these leaves the arithmetic decoder in step, so a stream that parses says little of them.
+fn inter_units(seed: u64, width: u32, height: u32) -> usize {
+	let mut vectors = 0;
+	let mut random = Random(seed);
+	let bi = random.flag();
+	let log2_min_cb = 3 + random.below(2);
+	let tools = Tools {
+		log2_min_cb,
+		log2_ctb: 4 + random.below(3).max(log2_min_cb - 3),
+		log2_min_tb: 2,
+		log2_max_tb: 4,
+		depth_inter: random.below(3),
+		depth_intra: random.below(3),
+		sao: true,
+		amp: true,
+		temporal_mvp: false,
+		transform_skip: false,
+		cu_qp_delta: true,
+	};
+	let mut parser = Parser::new(MAX_BYTES);
+	let sets = [
+		VpsBuilder::new(93).build(),
+		SpsBuilder::new(93, tools)
+			.resolution(width, height, width, height)
+			.build(),
+		PpsBuilder::new(tools).build(),
+	];
+	for set in sets {
+		parser.parse(&set.unwrap().bytes()[4..]).unwrap();
+	}
+	let type_ = if bi { SliceType::B } else { SliceType::P };
+	let written = SliceHeaderBuilder::new(1, type_, tools).count(1).build().unwrap();
+	// The parser wants data after the header.
+	let with_data = [&written.bytes()[4..], &[0xff, 0x80]].concat();
+	let Unit::Slice {
+		mut header, sps, pps, ..
+	} = parser.parse(&with_data).unwrap()
+	else {
+		panic!("not a slice");
+	};
+	assert_eq!(header.type_, type_);
+	// The decoder takes these from the header alone.
+	// Its most is 15 (7.4.7.1).
+	let references = [1 + random.below(15), 1 + random.below(15)];
+	header.num_ref_idx_l0_active_minus1 = references[0] as u8 - 1;
+	header.num_ref_idx_l1_active_minus1 = references[1] as u8 - 1;
+	header.five_minus_max_num_merge_cand = random.below(5) as u8;
+	header.mvd_l1_zero_flag = random.flag();
+	header.cabac_init_flag = random.flag();
+	let qp = 26 + pps.init_qp_minus26 + header.qp_delta;
+	let init_type = if bi != header.cabac_init_flag { 2 } else { 1 };
+
+	let mut writer = Writer {
+		encoder: Encoder::new(),
+		contexts: Contexts::new(init_type, qp.into()),
+		tools,
+		bi,
+		mvd_l1_zero: header.mvd_l1_zero_flag,
+		merge_candidates: 5 - u32::from(header.five_minus_max_num_merge_cand),
+		references,
+		qp,
+		width,
+		height,
+		blocks: vec![None; (width.div_ceil(8) * height.div_ceil(8)) as usize],
+		unit: Expected::default(),
+		random,
+	};
+	let size = 1 << tools.log2_ctb;
+	let (columns, rows) = (width.div_ceil(size), height.div_ceil(size));
+	let mut expected: Vec<Expected> = Vec::new();
+	for index in 0..columns * rows {
+		let (column, row) = (index % columns, index / columns);
+		let before = |back: u32| expected[(index - back) as usize].sao;
+		let left = if column > 0 { before(1) } else { None };
+		let above = if row > 0 { before(columns) } else { None };
+		writer.unit.sao = Some(writer.sao(left, above));
+		let at = (column * size, row * size);
+		writer.quadtree(at, at.0, at.1, tools.log2_ctb, 0);
+		writer.encoder.terminate(index + 1 == columns * rows);
+		expected.push(std::mem::take(&mut writer.unit));
+	}
+	let nal = escape(&written.bytes()[4..], &writer.encoder.finish());
+
+	let nalu = Nalu::new(&nal, MAX_BYTES).unwrap();
+	let data = SliceData::new(&nalu, &header).unwrap();
+	let mut picture = Picture::new(&sps, &pps).unwrap();
+	// Whatever is predicted from a flat picture is as flat.
+	let mut reference = Frame::new(&picture, 0).unwrap();
+	for component in 0..3 {
+		reference.plane_mut(component).fill(77);
+	}
+	reference.extend();
+	let entry = Entry {
+		slot: 0,
+		handle: Arc::new(reference),
+		poc: 0,
+		reference: Reference::ShortTerm,
+	};
+	header.temporal_mvp_enabled_flag = true;
+	header.collocated_ref_idx = 0;
+	let lists = [references[0], if bi { references[1] } else { 0 }];
+	let lists = lists.map(|count| vec![Some(entry.clone()); count as usize]);
+	let references = References::new(&picture, &header, 1, lists).unwrap();
+	let mut inter = Inter::new(&picture).unwrap();
+	let mut frame = Frame::new(&picture, 1).unwrap();
+	let mut segment = picture.segment(&data).unwrap();
+	let mut unit = CodingTreeUnit::new().unwrap();
+	for (index, expected) in expected.iter().enumerate() {
+		assert!(segment.read(&mut unit).unwrap(), "seed {seed}, unit {index}");
+		let actual = Expected {
+			sao: Some(unit.sao()),
+			coding_units: unit.coding_units().collect(),
+			prediction_units: unit.prediction_units().collect(),
+		};
+		assert_eq!(&actual, expected, "seed {seed}, unit {index}");
+		assert_eq!(unit.transform_units().count(), 0);
+		vectors += actual.prediction_units.len();
+		inter.predict(&references, &unit, &mut frame).unwrap();
+	}
+	for component in 0..3 {
+		let (at, stride) = frame.layout(component > 0);
+		let (width, height) = if component > 0 {
+			(width / 2, height / 2)
+		} else {
+			(width, height)
+		};
+		for row in frame.plane(component)[at..].chunks(stride).take(height as usize) {
+			assert!(row[..width as usize].iter().all(|&it| it == 77), "seed {seed}");
+		}
+	}
+	assert!(!segment.read(&mut unit).unwrap());
+	assert!(picture.is_complete());
+	vectors
+}
+
 #[test]
 fn inter_units_read_back() {
-	let mut vectors = 0;
-	for seed in 0..300 {
-		let mut random = Random(seed);
-		let bi = random.flag();
-		let log2_min_cb = 3 + random.below(2);
-		let tools = Tools {
-			log2_min_cb,
-			log2_ctb: 4 + random.below(3).max(log2_min_cb - 3),
-			log2_min_tb: 2,
-			log2_max_tb: 4,
-			depth_inter: random.below(3),
-			depth_intra: random.below(3),
-			sao: true,
-			amp: true,
-			temporal_mvp: false,
-			transform_skip: false,
-			cu_qp_delta: true,
-		};
-		let (width, height) = (208, 176);
-		let mut parser = Parser::new(MAX_BYTES);
-		let sets = [
-			VpsBuilder::new(93).build(),
-			SpsBuilder::new(93, tools)
-				.resolution(width, height, width, height)
-				.build(),
-			PpsBuilder::new(tools).build(),
-		];
-		for set in sets {
-			parser.parse(&set.unwrap().bytes()[4..]).unwrap();
-		}
-		let type_ = if bi { SliceType::B } else { SliceType::P };
-		let written = SliceHeaderBuilder::new(1, type_, tools).count(1).build().unwrap();
-		// The parser wants data after the header.
-		let with_data = [&written.bytes()[4..], &[0xff, 0x80]].concat();
-		let Unit::Slice {
-			mut header, sps, pps, ..
-		} = parser.parse(&with_data).unwrap()
-		else {
-			panic!("not a slice");
-		};
-		assert_eq!(header.type_, type_);
-		// The decoder takes these from the header alone.
-		let references = [1 + random.below(16), 1 + random.below(16)];
-		header.num_ref_idx_l0_active_minus1 = references[0] as u8 - 1;
-		header.num_ref_idx_l1_active_minus1 = references[1] as u8 - 1;
-		header.five_minus_max_num_merge_cand = random.below(5) as u8;
-		header.mvd_l1_zero_flag = random.flag();
-		header.cabac_init_flag = random.flag();
-		let qp = 26 + pps.init_qp_minus26 + header.qp_delta;
-		let init_type = if bi != header.cabac_init_flag { 2 } else { 1 };
-
-		let mut writer = Writer {
-			encoder: Encoder::new(),
-			contexts: Contexts::new(init_type, qp.into()),
-			tools,
-			bi,
-			mvd_l1_zero: header.mvd_l1_zero_flag,
-			merge_candidates: 5 - u32::from(header.five_minus_max_num_merge_cand),
-			references,
-			qp,
-			width,
-			height,
-			blocks: vec![None; (width.div_ceil(8) * height.div_ceil(8)) as usize],
-			unit: Expected::default(),
-			random,
-		};
-		let size = 1 << tools.log2_ctb;
-		let (columns, rows) = (width.div_ceil(size), height.div_ceil(size));
-		let mut expected: Vec<Expected> = Vec::new();
-		for index in 0..columns * rows {
-			let (column, row) = (index % columns, index / columns);
-			let before = |back: u32| expected[(index - back) as usize].sao;
-			let left = if column > 0 { before(1) } else { None };
-			let above = if row > 0 { before(columns) } else { None };
-			writer.unit.sao = Some(writer.sao(left, above));
-			let at = (column * size, row * size);
-			writer.quadtree(at, at.0, at.1, tools.log2_ctb, 0);
-			writer.encoder.terminate(index + 1 == columns * rows);
-			expected.push(std::mem::take(&mut writer.unit));
-		}
-		let nal = escape(&written.bytes()[4..], &writer.encoder.finish());
-
-		let nalu = Nalu::new(&nal, MAX_BYTES).unwrap();
-		let data = SliceData::new(&nalu, &header).unwrap();
-		let mut picture = Picture::new(&sps, &pps).unwrap();
-		let mut segment = picture.segment(&data).unwrap();
-		let mut unit = CodingTreeUnit::new().unwrap();
-		for (index, expected) in expected.iter().enumerate() {
-			assert!(segment.read(&mut unit).unwrap(), "seed {seed}, unit {index}");
-			let actual = Expected {
-				sao: Some(unit.sao()),
-				coding_units: unit.coding_units().collect(),
-				prediction_units: unit.prediction_units().collect(),
-			};
-			assert_eq!(&actual, expected, "seed {seed}, unit {index}");
-			assert_eq!(unit.transform_units().count(), 0);
-			vectors += actual.prediction_units.len();
-		}
-		assert!(!segment.read(&mut unit).unwrap());
-		assert!(picture.is_complete());
-	}
+	let vectors: usize = (0..300).map(|seed| inter_units(seed, 208, 176)).sum();
 	assert!(vectors > 10_000, "{vectors}");
+}
+
+/// A single unit, small enough for Miri.
+#[test]
+fn one_inter_unit_reads_back() {
+	assert!(inter_units(1, 16, 16) > 0);
 }
 
 /// Every Main fixture parses to its end, and each other one is refused.
@@ -655,6 +697,17 @@ fn kernels_match_scalar() {
 			crate::fuzz::intra_kernels(&data);
 		}
 	});
+}
+
+/// A block of each kind of residual, few enough for Miri.
+#[test]
+fn one_block_of_each_kind_matches_scalar() {
+	for (size, mode, flags) in [(0, 26, 0b01101), (1, 0, 0b10111), (0, 1, 0b11001), (1, 34, 0b00110)] {
+		let mut data = vec![size, mode, flags, 30, 0xff, 0xff, 0xff, 0xff, 0xff];
+		data.extend((0..LINE).map(|at| at as u8 ^ 0x5a));
+		data.extend([0, 0, 200, 0, 1, 2, 0xf0, 0xff]);
+		crate::fuzz::intra_kernels(&data);
+	}
 }
 
 /// A block leaves nothing for those after it, whichever sizes and kinds they have.

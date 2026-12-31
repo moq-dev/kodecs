@@ -672,12 +672,13 @@ semver *crates:
 		exit 1
 	fi
 
-# Interpret the FFI crates' offline tests under Miri, at once, in the flake's .#nightly shell, to
-# catch the undefined behavior in their unsafe code that a native run misses: `just miri
-# kodecs-alsa` takes just that crate. Tests that dlopen a library or spawn a process are
-# `cfg_attr(miri, ignore)`. `just ci` runs a changed crate's, and the Nightly all of them.
+# Interpret the FFI crates' offline tests, and quick tests of each Rattle crate's scalar translation,
+# under Miri, at once, in the flake's .#nightly shell, to catch the undefined behavior in their
+# unsafe code that a native run misses: `just miri kodecs-alsa` takes just that crate. Tests that
+# dlopen a library or spawn a process are `cfg_attr(miri, ignore)`. `just ci` runs a changed
+# crate's, and the Nightly all of them.
 [positional-arguments]
-[doc("Check offline FFI tests under Miri on Linux.")]
+[doc("Check offline FFI tests and Rattle's Rust translations under Miri on Linux.")]
 miri *crates:
 	#!/usr/bin/env bash
 	set -euo pipefail
@@ -696,12 +697,21 @@ miri-crates *crates:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [[ $# -eq 0 ]]; then
-		set -- kodecs-alsa kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc
+		set -- kodecs-alsa kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc \
+			kodecs-aac kodecs-aec kodecs-flv kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-mpegts \
+			kodecs-opus kodecs-rbsp kodecs-rtmp kodecs-rtsp kodecs-srt kodecs-webrtc kodecs-yuv
 	fi
+	# Rattle proves 64-bit MIR, so its Rust runs for that width and for 32 bits. mir2rs supports only
+	# little-endian 64-bit targets, wasm32, and Arm, and Miri interprets either of these on any host.
+	widths=(x86_64-unknown-linux-gnu armv7-unknown-linux-gnueabihf)
+	targets=()
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc) ;;
-			*) echo "just miri: $crate is not an FFI crate it runs" >&2; exit 2 ;;
+			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mp4 | kodecs-mpegts | \
+				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-webrtc | kodecs-yuv)
+				targets=("${widths[@]}") ;;
+			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
 	done
 	# Nix nightlies otherwise overwrite each other's miri/non-rustup while tests run.
@@ -731,6 +741,7 @@ miri-crates *crates:
 		' setup_miri "$target"
 	}
 	setup_miri "$(sed -n 's/^host: //p' <<< "$compiler")"
+	for target in "${targets[@]}"; do setup_miri "$target"; done
 	# These crates' tests decode with Rattle crates, whose NEON shifts Miri can't interpret on Arm:
 	# there it takes the translation's scalar loops, as the unsafe code under test is the FFI.
 	if [[ $(uname -m) == aarch64 ]]; then
@@ -744,8 +755,138 @@ miri-crates *crates:
 		crates+=("$1")
 		pids+=("$!")
 	}
+	# Interprets a Rattle crate's tests as `miri` does, with mir2rs's portable loops in place of vector
+	# intrinsics, at each width: rattle PACKAGE CARGO_ARGUMENT... -- FILTER... [--skip FILTER]...
+	# Each call is a shard of about a minute at most, and every filter must match a test that passes.
+	rattle() {
+		local crate=$1 target
+		for target in "${widths[@]}"; do
+			(RUSTFLAGS="--cfg mir2rs_scalar" cargo miri test --locked --target "$target" -p "$@" 2>&1 |
+				awk -v name="$crate ${target%%-*}" -v arguments="$*" '
+					BEGIN {
+						count = split(arguments, words, " ")
+						for (i = 1; i <= count && words[i] != "--"; i++) ;
+						for (i++; i <= count; i++) if (words[i] == "--skip") i++; else wanted[words[i]]
+					}
+					{ print "[" name "] " $0; fflush() }
+					/^test .* \.\.\. ok$/ { passed = 1; for (it in wanted) if (index($2, it)) delete wanted[it] }
+					END {
+						for (it in wanted) { print "just miri: no " name " test passed for " it; failed = 1 }
+						if (!passed) { print "just miri: no " name " test passed"; failed = 1 }
+						exit failed
+					}') &
+			crates+=("$crate $target")
+			pids+=("$!")
+		done
+	}
 	for crate in "$@"; do
 		case $crate in
+			kodecs-aac)
+				rattle kodecs-aac --test decode -- numbered_layouts program_pairs wrong_framing dse_fill
+				# The only shard past a minute, as nothing shorter than a frame reaches SBR and stereo.
+				rattle kodecs-aac --test decode -- one_he_aac_v2_frame
+				rattle kodecs-aac --test encode -- one_frame the_config
+				rattle kodecs-aac-harness --example parity -- quick::
+				;;
+			kodecs-aec)
+				rattle kodecs-aec --lib -- one_resampled_frame one_voice_frame limiter_gain filters_move
+				rattle kodecs-aec --lib -- one_echo_frame
+				rattle kodecs-aec --lib -- one_frame_splits
+				;;
+			kodecs-flv) rattle kodecs-flv --lib -- tests:: --skip generated_tags ;;
+			kodecs-h264)
+				rattle kodecs-h264 --lib -- decode::sei decode::tables decode::macroblock decode::cabac::test::level \
+					decode::transform::test::out decode::mc::tests::extend decode::mc::tests::interpolate_refuses \
+					decode::deblock::test::transposes
+				rattle kodecs-h264 --lib -- syntax::parser syntax::poc encode::rows::test::breaks encode::transform \
+					encode::macroblock encode::kernels::test::gathers encode::cabac::test::tables \
+					encode::cabac::test::rejected encode::cavlc::test::refuses decode::intra::test::rejects \
+					decode::cabac::test::check syntax::write::test::exp_golomb \
+					--skip matches_the_equations --skip chroma_repeats_the_edges
+				rattle kodecs-h264 --lib -- one_script_of_each_function
+				rattle kodecs-h264 --lib -- one_cavlc_macroblock
+				rattle kodecs-h264 --lib -- one_cabac_macroblock
+				rattle kodecs-h264 --lib -- decode::decoder::test::wrapping dpb::test --skip dpb::test::model \
+					--skip gaps_skip_the_middle
+				rattle kodecs-h264 --test recovery -- built::swapped built::long_term_limit access_unit::units_report
+				;;
+			kodecs-h265)
+				rattle kodecs-h265 --features decode --lib -- write::tests::headers tests::au_boundaries tests::annex_b tests::constraint \
+					tests::framing tests::metadata tests::out_of_range tests::scaling_list tests::sub_layers \
+					tests::synthetic tests::translation_matches_dpb tests::typed_units tests::vectors
+				# These read fixtures from disk, which isolation refuses.
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-h265 --features decode --lib -- tests::dependent_segments \
+					tests::parameter_sets tests::max_dpb_size tests::the_poc_tracker tests::fixtures_read
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-h265 --features decode --lib -- dpb::test
+				rattle kodecs-h265 --features decode --lib -- one_block_ one_inter_unit chroma_qps kernels_refuse \
+					twin_matches extremes_do_not
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-h265 --features decode --lib -- one_key_picture
+				;;
+			kodecs-mp4)
+				rattle kodecs-mp4 --lib -- test:: --skip recording --skip seeded_sample
+				rattle kodecs-mp4 --lib -- recording::test::recording recording::test::repair recording::test::sparse
+				rattle kodecs-mp4 --test fmp4 -- --skip cmaf_packager --skip seeded_fragment --skip disjoint_runs
+				rattle kodecs-mp4 --test index -- a_stale b_frames boxes_end chunks_place composition edits_delay
+				rattle kodecs-mp4 --test index -- fragments_continue matches_moq offsets_past only_metadata \
+					opus_counts other_tracks repeated samples_lie sync_samples unsupported
+				rattle kodecs-mp4 --test index -- a_skipped_fragment
+				;;
+			kodecs-mpegts)
+				rattle kodecs-mpegts --lib -- clock::test descriptor::test health::test mux_rate::test packet::test \
+					pes::test psi::test si::test step::test timing::test \
+					--skip one_packet_reads --skip pat_reports --skip picture_time --skip hevc_bounds_waiting \
+					--skip the_starting_pcr --skip every_phase --skip no_longer_than --skip without_a_gap --skip from_every_pcr
+				rattle kodecs-mpegts --lib -- video::test demux::test write::test \
+					--skip tiny_pes --skip junk_keeps --skip reading_ahead --skip packetize_and_parse
+				rattle kodecs-mpegts --lib -- schedule::test::a_unit schedule::test::a_pcr schedule::test::tables_lead \
+					schedule::test::tables_that schedule::test::tables_in schedule::test::tables_begun \
+					programs::test::every_pcr programs::test::a_shared_pid schedule::test::a_copy_led
+				rattle kodecs-mpegts --lib -- a_rate_fits_a_sparse_track a_full_slot_keeps_video the_tables_say_how_long \
+					si_follows_the_opening_without
+				;;
+			kodecs-opus)
+				rattle kodecs-opus --lib -- one_silk_packet
+				rattle kodecs-opus --lib -- comb_matches
+				rattle kodecs-opus --lib -- one_celt_packet packet::test range:: decoder::test::empty silk::roots_and_logs \
+					encoder::test::bitrate
+				;;
+			kodecs-rbsp) rattle kodecs-rbsp-harness --lib -- start_codes ;;
+			kodecs-rtmp)
+				rattle kodecs-rtmp --lib -- amf0::deserialization::tests amf0::serialization chunk_io::serializer \
+					error::test handshake::split io::flow messages:: time::tests --skip commands_borrow
+				rattle kodecs-rtmp --lib -- chunk_io::deserializer client::test::connect server::test::accepting \
+					server::test::connect_and server::test::control server::test::finishing \
+					server::test::a_rejection client::test::finishing io::test::one_write \
+					--skip completed_ids --skip chunk_stream_limit --skip keyframes_reuse --skip input_budget
+				;;
+			kodecs-rtsp)
+				rattle kodecs-rtsp --lib -- test::digest test::h265 test::keepalive test::malformed test::rtp_info \
+					test::session test::setup test::starts test::teardown test::finish_rejects
+				rattle kodecs-rtsp --test media -- --skip extends_arbitrary --skip aac_join --skip invalid_units \
+					--skip reports_before
+				;;
+			kodecs-srt)
+				rattle kodecs-srt --lib -- packet::control packet::time packet::numbers pending_connection \
+					receiver::arq receiver::buffer sender::buffer \
+					sender::test --skip parsed_packets --skip enforces_the_listener \
+					--skip key_material --skip key_size --skip runs_match --skip reordered_fragments --skip queued_plaintext
+				rattle kodecs-srt --lib --test driver -- a_connection_sends connection::engine::test::a_ \
+					connection::test::joined connection::test::malformed connection::test::replies \
+					listener::test::a_session listener::test::connect listener::test::reject \
+					listener::test::a_connection_answers connection::test::an_unanswered connection::test::a_config \
+					encryption::test::formatting engine::test::shutdown_waits
+				rattle kodecs-srt --lib -- listener::test::refusals_are_forgotten
+				;;
+			kodecs-webrtc)
+				rattle kodecs-webrtc --test roundtrip --test stun --test model -- viewers opus av1 vp9 rtx_ twcc rtcp fir \
+					large_units csrc \
+					aggregates one_byte attribute_rules rfc5769
+				rattle kodecs-webrtc --test ice -- controlled_agent rejected_datagrams requests_hurry revoked unanswered \
+					username mux_routes
+				rattle kodecs-webrtc --lib --test srtp -- rfc_3711 rfc_7714 indices_run bounds_the demux_ranges never_repeats
+				rattle kodecs-webrtc --test sdp -- a_minimal_answer debug_hides sections_and
+				;;
+			kodecs-yuv) rattle kodecs-yuv --test conversion ;;
 			kodecs-alsa) miri kodecs-alsa ;;
 			# The fuzz regression replay reads its inputs from disk, which isolation refuses.
 			kodecs-pipewire) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-pipewire ;;

@@ -17,6 +17,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 }
 
 fn main() {
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).to_owned();
 	let generated = if Path::new("Cargo.toml.orig").is_file() {
 		env::current_dir().unwrap().join("src/generated")

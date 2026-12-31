@@ -68,6 +68,10 @@ fn comb_matches_interpreter() {
 	let cases = include_str!("comb.txt").lines();
 	assert_eq!(cases.clone().count(), 43);
 	for line in cases {
+		// snek tags the cases that are quick enough for Miri.
+		if cfg!(miri) && !line.ends_with(" miri") {
+			continue;
+		}
 		let mut fields = line.split_whitespace();
 		assert_eq!(fields.next(), Some("comb_cases"));
 		let hex = fields.next().unwrap();

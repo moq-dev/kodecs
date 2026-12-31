@@ -16,6 +16,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 }
 
 fn main() {
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
 	println!("cargo::rustc-check-cfg=cfg(rattle_packaged)");
 	println!("cargo::rerun-if-changed=snek.toml");
 	println!("cargo::rerun-if-changed=mir/rpkg.sha256");
@@ -83,7 +84,7 @@ fn write_generated_shim(generated: &Path) {
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("generated_shim.rs");
 	let path = |name: &str| generated.join(name).canonicalize().unwrap();
 	let source = format!(
-		"#[path = {mir:?}]\nmod mir;\n#[allow(dead_code, improper_ctypes_definitions, unexpected_cfgs, unused_imports, unused_macros, reason = \"no crate needs all of it, and none declares `mir2rs_scalar`\")]\n#[path = {rt:?}]\nmod rt;\n#[allow(dead_code, unexpected_cfgs, unused_unsafe, reason = \"no crate needs all of it, and none declares `mir2rs_scalar`\")]\n#[path = {simd:?}]\nmod simd;\n#[path = {api:?}]\nmod api;\n",
+		"#[path = {mir:?}]\nmod mir;\n#[allow(dead_code, improper_ctypes_definitions, unused_imports, unused_macros, reason = \"no crate needs all of it\")]\n#[path = {rt:?}]\nmod rt;\n#[allow(dead_code, unused_unsafe, reason = \"no crate needs all of it\")]\n#[path = {simd:?}]\nmod simd;\n#[path = {api:?}]\nmod api;\n",
 		mir = path("mir.rs").display().to_string(),
 		rt = path("rt.rs").display().to_string(),
 		simd = path("simd.rs").display().to_string(),

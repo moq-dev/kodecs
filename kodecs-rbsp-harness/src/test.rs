@@ -30,6 +30,10 @@ fn interpreter_cases() {
 	let cases = include_str!("../../rattle/rbsp/mir/cases.txt");
 	let mut compared = 0;
 	for (index, line) in cases.lines().enumerate() {
+		// snek tags the cases that are quick enough for Miri.
+		if cfg!(miri) && !line.ends_with(" miri") {
+			continue;
+		}
 		// The empty buffer has an empty hex field between two spaces.
 		let fields: Vec<_> = line.split(' ').collect();
 		let (hex, expected) = match fields.as_slice() {
@@ -48,7 +52,7 @@ fn interpreter_cases() {
 		);
 		compared += 1;
 	}
-	assert_eq!(compared, 85);
+	assert_eq!(compared, if cfg!(miri) { 6 } else { 85 });
 }
 
 /// SplitMix64.
@@ -70,7 +74,7 @@ impl Random {
 
 fn random_buffers() {
 	let mut random = Random(1);
-	for round in 0..100_000 {
+	for round in 0..if cfg!(miri) { 100 } else { 100_000 } {
 		// From only 0 and 1, where codes are common, to bytes where they are rare.
 		let kinds = [2, 3, 8, 256][round % 4];
 		// In a block of its own, so that a sanitizer sees a read past the end.

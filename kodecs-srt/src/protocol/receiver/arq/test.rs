@@ -82,6 +82,7 @@ fn handle_data_packet_with_loss() {
 	);
 
 	assert!(!arq.store().is_drained());
+	assert_eq!(arq.clone(), arq);
 
 	assert_eq!(
 		arq.pop_next_message(start.saturating_add(Duration::from_secs(10))),

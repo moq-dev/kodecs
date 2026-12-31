@@ -190,6 +190,7 @@ fn eviction_removes_retransmissions_and_bytes() {
 	buffer.take(Instant::ZERO).unwrap();
 	assert!(buffer.push_data(next.clone()).is_some());
 	assert_eq!(buffer.len_bytes(), next.wire_size() as u64);
+	assert_eq!(buffer.clone(), buffer);
 	buffer.take(Instant::ZERO).unwrap();
 	assert_eq!(buffer.take(at(TSBPD)).unwrap().seq_number, next.seq_number);
 	assert!(buffer.drop_too_late_packets(at(2 * TSBPD)).is_some());

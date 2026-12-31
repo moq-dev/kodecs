@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use kodecs_aac::{
-	ChannelLayout, ChannelLayoutError, EncodeError, Encoder, SampleRate, SampleRateError, Signal, parse_config,
+	ChannelLayout, ChannelLayoutError, Decoder, EncodeError, Encoder, SampleRate, SampleRateError, Signal, parse_config,
 };
 
 const FRAME: usize = Encoder::FRAME_LEN;
@@ -141,4 +141,15 @@ fn a_reset_starts_over() {
 	assert_ne!(run(&mut encoder), first);
 	encoder.reset();
 	assert_eq!(run(&mut encoder), first);
+}
+
+/// One mono frame, small enough for Miri to run both ways.
+#[test]
+fn one_frame_round_trips() {
+	let mut encoder = Encoder::new(SampleRate::Hz16000, ChannelLayout::Mono, 32_000).unwrap();
+	let mut decoder = Decoder::new(&encoder.config()).unwrap();
+	let unit = encode(&mut encoder, &frame(0, 1));
+	let mut out = [0.0; FRAME];
+	assert_eq!(decoder.decode_interleaved(&unit, &mut out), Ok(FRAME));
+	assert!(out.iter().any(|&x| x != 0.0));
 }

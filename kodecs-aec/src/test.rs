@@ -13,24 +13,47 @@ fn auto_traits() {
 	check::<Resampler>();
 }
 
+fn check_case(line: &str) {
+	let mut words = line.split_whitespace();
+	let run = match words.next() {
+		Some("quantum") => api::quantum,
+		Some("echo") => api::echo,
+		Some("voice") => api::voice,
+		other => panic!("no such case {other:?}"),
+	};
+	let hex = words.next().unwrap();
+	let input: Vec<_> = (0..hex.len())
+		.step_by(2)
+		.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+		.collect();
+	let expected: u64 = words.next().unwrap().parse().unwrap();
+	assert_ne!(expected, 0);
+	assert_eq!(run(&input), expected, "{line}");
+}
+
+/// Check the case of `input` alone, where Miri has no time for the others.
+fn check_frame(input: &str) {
+	let mut cases = include_str!("../mir/cases.txt").lines();
+	check_case(cases.find(|line| line.starts_with(input)).unwrap());
+}
+
+#[test]
+fn one_resampled_frame() {
+	check_frame("quantum 00 ");
+}
+
+#[test]
+fn one_echo_frame() {
+	check_frame("echo 00 ");
+}
+
+#[test]
+fn one_voice_frame() {
+	check_frame("voice 00 ");
+}
+
 fn check_cases() {
-	for line in include_str!("../mir/cases.txt").lines() {
-		let mut words = line.split_whitespace();
-		let run = match words.next() {
-			Some("quantum") => api::quantum,
-			Some("echo") => api::echo,
-			Some("voice") => api::voice,
-			other => panic!("no such case {other:?}"),
-		};
-		let hex = words.next().unwrap();
-		let input: Vec<_> = (0..hex.len())
-			.step_by(2)
-			.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-			.collect();
-		let expected: u64 = words.next().unwrap().parse().unwrap();
-		assert_ne!(expected, 0);
-		assert_eq!(run(&input), expected, "{line}");
-	}
+	include_str!("../mir/cases.txt").lines().for_each(check_case);
 	assert_eq!(
 		(whole_call(), long_capture()),
 		(4_248_428_738_856_341_446, 9_816_795_458_754_322_507)

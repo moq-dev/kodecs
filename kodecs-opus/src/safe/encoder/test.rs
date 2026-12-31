@@ -1,4 +1,5 @@
 use super::*;
+use crate::{Decoder, Gain, Mapping};
 
 #[test]
 fn bitrate_defaults_from_the_rate_and_clamps() {
@@ -34,4 +35,45 @@ fn rejects_bad_arguments() {
 		Err(Error::BadArg)
 	);
 	assert_eq!(encoder.bitrate(), 64_000);
+}
+
+/// Encodes one packet and decodes it, small enough for Miri.
+fn round_trips(rate: SampleRate, application: Application, bitrate: u32, samples: usize) {
+	let mut encoder = Encoder::new(rate, Channels::Mono, application).unwrap();
+	encoder.set_bitrate(NonZeroU32::new(bitrate).unwrap()).unwrap();
+	encoder.set_signal(Signal::Auto);
+	encoder.set_dtx(true);
+	encoder.set_inband_fec(InbandFec::On);
+	encoder.set_packet_loss_perc(10).unwrap();
+	let pcm: Vec<_> = (0..samples)
+		.map(|i| if i / 20 % 2 == 0 { 0.25 } else { -0.25 })
+		.collect();
+	let mut packet = [0; 400];
+	let len = encoder.encode_float(&pcm, &mut packet).unwrap();
+	assert!(!encoder.in_dtx());
+	// Redundancy describes an earlier packet, and this is the first.
+	assert_eq!(crate::packet::has_lbrr(&packet[..len]), Ok(false));
+	let mut decoder = Decoder::new(rate, &Mapping::new(1, 0, vec![0]).unwrap()).unwrap();
+	decoder.set_gain(Gain::from_db(1.0).unwrap());
+	let mut out = vec![0.0; samples];
+	assert_eq!(decoder.decode_float(&packet[..len], &mut out), Ok(samples));
+	assert_eq!(decoder.final_range(), encoder.final_range());
+	assert!(out.iter().any(|&x| x != 0.0));
+	encoder.reset();
+	decoder.reset();
+	// Below full scale, 16-bit output only rounds.
+	let mut rounded = vec![0; samples];
+	assert_eq!(decoder.decode(&packet[..len], &mut rounded), Ok(samples));
+	let expected: Vec<_> = out.iter().map(|x| (x * 32768.0).round_ties_even() as i16).collect();
+	assert_eq!(rounded, expected);
+}
+
+#[test]
+fn one_silk_packet_round_trips() {
+	round_trips(SampleRate::Hz8000, Application::Voip, 12_000, 80);
+}
+
+#[test]
+fn one_celt_packet_round_trips() {
+	round_trips(SampleRate::Hz48000, Application::Audio, 64_000, 120);
 }

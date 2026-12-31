@@ -1,6 +1,7 @@
 deps = ["rbsp"]
 
 [rs]
+test-32bit = true
 avx2 = true
 exports = [
   "kodecs_h264::decode_cabac::impl-CabacEngine-a::new",

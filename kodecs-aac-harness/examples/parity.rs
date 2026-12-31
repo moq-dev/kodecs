@@ -71,30 +71,47 @@ fn packet_hash() -> u64 {
 
 fn replay() {
 	assert_eq!(packet_hash(), 16_544_061_687_387_780_677);
-	let mut seen = [false; 7];
+	for function in [
+		"config_cases",
+		"adts_cases",
+		"spectral_cases",
+		"filterbank_cases",
+		"qmf_cases",
+		"block_cases",
+		"encode_cases",
+	] {
+		check(function);
+	}
+}
+
+/// Compare one function with the interpreter. Miri runs only the cases that snek tagged as quick.
+fn check(function: &str) {
+	let run = match function {
+		"config_cases" => bit_cases::config_cases,
+		"adts_cases" => bit_cases::adts_cases,
+		"spectral_cases" => bit_cases::spectral_cases,
+		"filterbank_cases" => cases::filterbank_cases,
+		"qmf_cases" => cases::qmf_cases,
+		"block_cases" => bit_cases::block_cases,
+		"encode_cases" => encode_cases::encode_cases,
+		_ => panic!("unknown parity function {function}"),
+	};
+	let mut compared = 0;
 	for line in include_str!("../../kodecs-aac/mir/cases.txt").lines() {
 		let mut parts = line.split(' ');
-		let name = parts.next().unwrap();
+		if parts.next() != Some(function) || cfg!(miri) && !line.ends_with(" miri") {
+			continue;
+		}
 		let hex = parts.next().unwrap();
 		let bytes: Vec<_> = (0..hex.len())
 			.step_by(2)
 			.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
 			.collect();
 		let expected: u64 = parts.next().unwrap().parse().unwrap();
-		let (index, actual) = match name {
-			"config_cases" => (0, bit_cases::config_cases(&bytes)),
-			"adts_cases" => (1, bit_cases::adts_cases(&bytes)),
-			"spectral_cases" => (2, bit_cases::spectral_cases(&bytes)),
-			"filterbank_cases" => (3, cases::filterbank_cases(&bytes)),
-			"qmf_cases" => (4, cases::qmf_cases(&bytes)),
-			"block_cases" => (5, bit_cases::block_cases(&bytes)),
-			"encode_cases" => (6, encode_cases::encode_cases(&bytes)),
-			_ => panic!("unknown parity case {name}"),
-		};
-		assert_eq!(actual, expected, "{name} {hex}");
-		seen[index] = true;
+		assert_eq!(run(&bytes), expected, "{function} {hex}");
+		compared += 1;
 	}
-	assert!(seen.into_iter().all(|v| v));
+	assert_ne!(compared, 0, "no {function}");
 }
 
 fn main() {
@@ -106,6 +123,38 @@ fn main() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "it takes minutes, so the tests below take its quick cases")]
 fn interpreter() {
 	main();
+}
+
+/// Apart from each other, so `just miri` can run them at once.
+#[cfg(miri)]
+mod quick {
+	use super::check;
+
+	#[test]
+	fn config() {
+		check("config_cases");
+	}
+
+	#[test]
+	fn adts() {
+		check("adts_cases");
+	}
+
+	#[test]
+	fn spectral() {
+		check("spectral_cases");
+	}
+
+	#[test]
+	fn filterbank() {
+		check("filterbank_cases");
+	}
+
+	#[test]
+	fn qmf() {
+		check("qmf_cases");
+	}
 }

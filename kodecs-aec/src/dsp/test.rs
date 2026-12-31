@@ -60,3 +60,27 @@ fn limiter_gain_is_positive_and_finite_through_the_knee_and_at_full_range() {
 		assert!(left.iter().chain(&right).all(|x| x.is_finite()));
 	}
 }
+
+/// Two bands of one frame, small enough for Miri.
+#[test]
+fn one_frame_splits_into_bands() {
+	let input: [f32; 320] = std::array::from_fn(|i| if i / 8 % 2 == 0 { 0.5 } else { -0.5 });
+	let mut bank = BandSplitter::new(FrameRate::Khz32);
+	let mut storage = [0.0; 320];
+	let bands = bank.split(&input, &mut storage).unwrap();
+	let mut output = [0.0; 320];
+	bank.synthesize(&bands, &mut output).unwrap();
+	assert!(output.iter().any(|&x| x != 0.0));
+}
+
+/// The state a processor allocates zeroed takes a frame, moves, and starts over.
+#[test]
+fn filters_move_and_restart() {
+	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
+	let mut dsp = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
+	dsp.process_render(&[&[0.25; 160]]).unwrap();
+	dsp.paths[0].shift(2);
+	dsp.cancellers[0].restart(&mut dsp.paths);
+	// It has yet to learn an echo.
+	assert!(!dsp.cancellers[0].healthy());
+}

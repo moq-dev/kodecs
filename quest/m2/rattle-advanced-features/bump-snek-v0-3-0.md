@@ -102,18 +102,9 @@ Decided 2026-12-30 (afk, `/quest-afk`):
    - Update `AGENTS.md` / `just/rattle.py` proving-host notes if `aarch64-darwin`
      proving ships in `snek-v0.3.0`.
 3. **Keep SIMD test overrides private (`kixel-ai/snek#675`)**:
-   - Declare both `cargo::rustc-check-cfg=cfg(mir2rs_scalar)` and
-     `cargo::rustc-check-cfg=cfg(mir2rs_test_sets)` across all 14 Rattle crate
-     `build.rs` files (13 published Cargo crates plus `rattle/rbsp` via
-     `kodecs-rbsp-harness/build.rs`; currently only 3 — `kodecs-aac/build.rs:19`,
-     `kodecs-aec/build.rs:19`, `kodecs-rbsp-harness/build.rs:7` — declare
-     `mir2rs_scalar`, and 0 declare `mir2rs_test_sets`; the other 11 are
-     `kodecs-flv/build.rs`, `kodecs-h264/build.rs`, `kodecs-mp4/build.rs`,
-     `kodecs-mpegts/build.rs`, `kodecs-opus/build.rs`, `kodecs-rtmp/build.rs`,
-     `kodecs-rtsp/build.rs`, `kodecs-srt/build.rs`, `kodecs-webrtc/build.rs`,
-     `kodecs-h265/build.rs:86`, `kodecs-yuv/build.rs`; note PR #889 adds
-     `mir2rs_scalar` across the remaining crates),
-     dropping stale `unexpected_cfgs` suppressions where no longer needed. Keep per-crate
+   - Declare `cargo::rustc-check-cfg=cfg(mir2rs_test_sets)` in every Rattle
+     crate's `build.rs`, beside the `mir2rs_scalar` each declares, dropping
+     stale `unexpected_cfgs` suppressions where no longer needed. Keep per-crate
      `build.rs` declarations so standalone crates.io tarballs build
      warning-free, and add them to `Cargo.toml:70` if workspace harnesses
      inspect the cfgs directly.

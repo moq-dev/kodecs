@@ -1,5 +1,6 @@
 # Proven Opus codec, and what its tests and benchmarks run alone.
 [rs]
+test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 exports = [
   "kodecs_opus::encoder::impl-Checkpoint::new",

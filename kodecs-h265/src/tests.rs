@@ -1195,7 +1195,10 @@ fn out_of_range_fields_are_refused() {
 
 /// The stream's parameter sets and slices, in order.
 fn units(name: &str) -> Vec<Nalu<'static>> {
+	// Reachable from a static, so Miri still reports any other leak.
+	static KEPT: std::sync::Mutex<Vec<&[u8]>> = std::sync::Mutex::new(Vec::new());
 	let data: &'static [u8] = fixture(name).leak();
+	KEPT.lock().unwrap().push(data);
 	let mut stream = Units::new(data);
 	std::iter::from_fn(|| stream.next(MAX_BYTES).unwrap()).collect()
 }

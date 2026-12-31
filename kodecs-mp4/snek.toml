@@ -1,4 +1,5 @@
 [rs]
+test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7"]
 exports = [
     "kodecs_mp4::table::table",

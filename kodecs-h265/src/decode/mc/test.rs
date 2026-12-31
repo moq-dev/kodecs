@@ -8,6 +8,23 @@ fn vectors_match_the_equations() {
 	});
 }
 
+/// The smallest block, small enough for Miri.
+#[test]
+fn one_block_matches_its_twin() {
+	let case = check::Case {
+		width: 8,
+		height: 8,
+		across: 3,
+		down: 2,
+		src_pad: 1,
+		dst_pad: 1,
+		weights: [Weight { weight: 70, offset: 3 }, Weight { weight: -9, offset: -5 }],
+		denominator: 7,
+	};
+	let mut memory = [check::Exact(Vec::new()), check::Exact(Vec::new())];
+	check::block(case, &[0, 255, 17, 90, 3, 200, 141], &mut memory);
+}
+
 /// The twin itself, against the sums of (8-228) and the like written out for one position, and a flat block, which no filter changes.
 #[test]
 fn twin_matches_worked_samples() {

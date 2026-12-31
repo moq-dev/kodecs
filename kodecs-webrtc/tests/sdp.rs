@@ -505,3 +505,12 @@ proptest! {
 		}
 	}
 }
+
+/// The smallest offer and its answer survive being written.
+#[test]
+fn a_minimal_answer_round_trips() {
+	let offer = parse_offer(MINIMAL).unwrap();
+	let answer = answer(&offer);
+	let written = write_answer(&offer, &answer).unwrap();
+	assert_eq!(parse_answer(&written).unwrap(), answer);
+}

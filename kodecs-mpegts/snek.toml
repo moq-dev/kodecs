@@ -1,6 +1,7 @@
 deps = ["rbsp"]
 
 [rs]
+test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7"]
 exports = [
   "kodecs_mpegts::packet::indicator",

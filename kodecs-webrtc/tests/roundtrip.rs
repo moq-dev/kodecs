@@ -28,6 +28,109 @@ fn media(codec: Codec, units: &[&[u8]], mtu: u16) {
 	}
 }
 
+fn compound(deltas: Vec<Option<i16>>, lost: i32, ntp: u64) {
+	let r = Report {
+		source: 123,
+		fraction_lost: 7,
+		lost,
+		highest_sequence: 1,
+		jitter: 2,
+		last_sr: 3,
+		delay: 4,
+	};
+	let feedback = TransportCc {
+		timing: Timing {
+			base: 65535,
+			reference: 0xffffff,
+			feedback: 23,
+		},
+		deltas,
+	};
+	let members = [
+		RtcpPacket::SenderReport {
+			sender: 1,
+			info: SenderInfo {
+				ntp,
+				timestamp: 1,
+				packets: 2,
+				octets: 3,
+			},
+			reports: vec![r],
+		},
+		RtcpPacket::ReceiverReport {
+			sender: 2,
+			reports: vec![r, r],
+		},
+		RtcpPacket::GenericNack {
+			sender: 3,
+			media: 4,
+			lost: vec![Nack {
+				pid: 65535,
+				blp: 0x8001,
+			}],
+		},
+		RtcpPacket::Pli { sender: 4, media: 5 },
+		RtcpPacket::Fir {
+			sender: 6,
+			requests: vec![Fir {
+				source: 42,
+				sequence: 3,
+			}],
+		},
+		RtcpPacket::TransportCc {
+			sender: 5,
+			media: 6,
+			feedback,
+		},
+	];
+	let mut data = [0; 1024];
+	let n = write_rtcp_compound(&members, &mut data).unwrap();
+	assert_eq!(parse_rtcp(&data[..n], 100).unwrap(), members);
+	assert!(parse_rtcp(&data[..n - 1], 100).is_err());
+}
+
+#[test]
+fn every_rtcp_kind_in_one_compound() {
+	compound(vec![Some(1), None, Some(-300), None], -5, 1 << 40);
+}
+
+/// Each payload format splits one unit over several packets.
+#[test]
+fn large_units_fragment() {
+	for (codec, header) in [
+		(Codec::Vp8, &[][..]),
+		(Codec::Vp9, &[]),
+		(Codec::H264, &[0x65]),
+		(Codec::H265, &[0x26, 1]),
+		(Codec::Av1, &[0x30]),
+	] {
+		media(codec, &[&[header, &[7; 40]].concat()], 16);
+	}
+}
+
+#[test]
+fn csrc_and_send_time_round_trip() {
+	let time = write_abs_send_time(0x12_3456).unwrap();
+	let mut packet = RtpPacket::new(
+		Header {
+			sequence: 1,
+			timestamp: 2,
+			ssrc: 3,
+			marker: true,
+			payload_type: 97,
+		},
+		b"media",
+	);
+	packet.csrc = vec![4, 5];
+	packet.profile = 0xbede;
+	packet.extensions = vec![Extension { id: 3, value: &time }];
+	let mut data = [0; 64];
+	let len = packet.write(&mut data).unwrap();
+	let parsed = RtpPacket::parse(&data[..len]).unwrap();
+	assert_eq!(parsed.extensions[0].abs_send_time(), Ok(0x12_3456));
+	assert_eq!(parsed, packet);
+}
+
 proptest! {
 	#[test]
 	fn rtp_roundtrip(sequence in any::<u16>(),timestamp in any::<u32>(),ssrc in any::<u32>(), marker in any::<bool>(), padding in any::<u8>(), csrc in prop::collection::vec(any::<u32>(),0..16),data in prop::collection::vec(any::<u8>(),0..300),two in any::<bool>()){
@@ -56,20 +159,7 @@ proptest! {
 
 	#[test]
 	fn compound_roundtrip(deltas in prop::collection::vec(prop::option::of(any::<i16>()),0..100), lost in -8388608i32..8388608,ntp in any::<u64>()){
-		let r=Report{source:123,fraction_lost:7,lost,highest_sequence:1,jitter:2,last_sr:3,delay:4};
-		let feedback=TransportCc{timing:Timing{base:65535,reference:0xffffff,feedback:23},deltas};
-		let members=[
-			RtcpPacket::SenderReport{sender:1,info:SenderInfo{ntp,timestamp:1,packets:2,octets:3},reports:vec![r]},
-			RtcpPacket::ReceiverReport{sender:2,reports:vec![r,r]},
-			RtcpPacket::GenericNack{sender:3,media:4,lost:vec![Nack{pid:65535,blp:0x8001}]},
-			RtcpPacket::Pli{sender:4,media:5},
-			RtcpPacket::Fir{sender:6,requests:vec![Fir{source:42,sequence:3}]},
-			RtcpPacket::TransportCc{sender:5,media:6,feedback},
-		];
-		let mut data=[0;1024];
-		let n=write_rtcp_compound(&members,&mut data).unwrap();
-		prop_assert_eq!(parse_rtcp(&data[..n],100).unwrap(),members.to_vec());
-		prop_assert!(parse_rtcp(&data[..n-1],100).is_err());
+		compound(deltas, lost, ntp);
 	}
 }
 

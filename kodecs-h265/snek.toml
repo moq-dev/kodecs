@@ -3,6 +3,7 @@ deps = ["rbsp"]
 # The Rust that `snek rs` makes of its MIR, for bootstrapping.
 [rs]
 avx2 = true
+test-32bit = true
 # What safe Rust can call.
 exports = [
   "kodecs_h265::nal::impl-Units-a::new",

@@ -688,6 +688,15 @@ fn he_aac_channel_pair_and_parametric_stereo() {
 	}
 }
 
+/// One frame through SBR and parametric stereo, small enough for Miri.
+#[test]
+fn one_he_aac_v2_frame() {
+	let mut decoder = Decoder::new(&[0xeb, 0x09, 0x88]).unwrap();
+	let mut pcm = [0.0; 4096];
+	assert_eq!(decoder.decode_interleaved(&he::access_unit(34), &mut pcm), Ok(2048));
+	assert!(pcm.iter().any(|&x| x != 0.0));
+}
+
 #[test]
 fn he_aac_extension_bounds_and_atomic_adts() {
 	let frame = |mode| {

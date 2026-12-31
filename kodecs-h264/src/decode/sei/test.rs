@@ -31,6 +31,7 @@ fn ignores_damage() {
 }
 
 #[cfg(target_pointer_width = "32")]
+#[cfg_attr(miri, ignore = "it walks 16 MiB")]
 #[test]
 fn number_overflow_is_ignored() {
 	let mut bytes = vec![0xff; usize::MAX / 255 + 1];

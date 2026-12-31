@@ -186,7 +186,7 @@ nix develop --command just fuzz <target>   # run libFuzzer on a target (--minimi
 nix develop --command just semver          # check released crates (all, or those named) against crates.io
 
 # Hardware, sanitizers and interop (Linux)
-nix develop --command just miri            # offline FFI tests under Miri
+nix develop --command just miri            # offline FFI tests and translated Rattle under Miri
 nix develop --command just sanitize        # live FFI tests under ASan and LSan
 nix develop --command just nvidia          # kodecs-nvenc NVENC/NVDEC tests on NVIDIA GPUs
 nix develop --command just vaapi           # kodecs-vaapi tests on each Intel and AMD GPU

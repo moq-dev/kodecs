@@ -418,6 +418,28 @@ mod tests {
 		}
 	}
 
+	/// A key picture alone, small enough for Miri.
+	#[cfg(feature = "decode")]
+	#[test]
+	fn one_key_picture() {
+		let data = crate::tests::fixture("main_64x64_weightp_8f.h265");
+		let mut units = crate::Units::new(&data);
+		let mut stream = Vec::new();
+		loop {
+			let nalu = units.next(super::MAX_BYTES).unwrap().unwrap();
+			// The encoder's long SEI says nothing of the picture.
+			if nalu.kind() == 39 {
+				continue;
+			}
+			stream.extend([0, 0, 1]);
+			stream.extend(nalu.data());
+			if nalu.is_slice() {
+				break;
+			}
+		}
+		super::decode(&stream);
+	}
+
 	/// Replays the inputs committed under `fuzz/regressions/`, so a crash the fuzzer
 	/// found stays fixed on the stable toolchain.
 	#[test]

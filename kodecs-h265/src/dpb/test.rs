@@ -510,3 +510,20 @@ fn handles_are_unwind_safe() {
 fn reference_enum_is_used() {
 	assert_eq!(Reference::Unused, Reference::Unused);
 }
+
+/// Losing an IRAP outputs what waits, and leaves an earlier copy of the buffer as it was.
+#[test]
+fn a_lost_irap_flushes_only_its_own_buffer() {
+	let mut sps = test_sps();
+	sps.max_dec_pic_buffering_minus1[0] = 3;
+	sps.max_num_reorder_pics[0] = 2;
+	let mut dpb = Dpb::new();
+	dpb.configure(4, &sps).unwrap();
+	for poc in [4, 2] {
+		assert!(store(&mut dpb, poc, true).is_empty());
+	}
+	let mut before = dpb.clone();
+	let handles = |entries: Vec<super::Entry<i32>>| entries.into_iter().map(|entry| entry.handle).collect::<Vec<_>>();
+	assert_eq!(handles(dpb.lose_irap()), [2, 4]);
+	assert_eq!(handles(before.drain()), [2, 4]);
+}

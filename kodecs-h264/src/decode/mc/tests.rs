@@ -87,9 +87,18 @@ fn interpolate_refuses_blocks_outside_its_planes() {
 	short.data.truncate(plane.stride * 40);
 	assert!(refuses(&short, 256, 16, block), "a short plane");
 	let mut tall = plane.clone();
-	tall.height = 1 << 40;
+	// Far past the plane, on 32 bits too.
+	tall.height = 1 << (usize::BITS - 24);
 	assert!(
-		refuses(&tall, 256, 16, Block { y: 1 << 39, ..block }),
+		refuses(
+			&tall,
+			256,
+			16,
+			Block {
+				y: 1 << (usize::BITS - 25),
+				..block
+			}
+		),
 		"a plane shorter than its height"
 	);
 }
