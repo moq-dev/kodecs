@@ -27,7 +27,7 @@ fn judge(ts: &[u8], timed: &[u16]) -> Option<Step> {
 		match steps.judge(&demux, &routes) {
 			Verdict::Restart(step) => return Some(step),
 			Verdict::Hold => return None,
-			Verdict::Route => demux.next()?,
+			Verdict::Route => demux.next().unwrap()?,
 		};
 	}
 }

@@ -145,7 +145,7 @@ impl History for Multiplex {
 				})
 			});
 			let (mut update, mut pmts) = (None, Vec::new());
-			while let Some(packet) = run.demux.next() {
+			while let Some(packet) = run.demux.next().unwrap() {
 				update = update.or(packet.pat);
 				pmts.extend(packet.pmts.iter().map(|pmt| pmt.program_number));
 			}

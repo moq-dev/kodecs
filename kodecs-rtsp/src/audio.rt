@@ -98,7 +98,7 @@ impl Audio {
 }
 
 // RFC 6716 sections 3.1 and 3.2. Validate framing without interpreting the coded audio.
-pub fn opus(payload: &[u8], at: i64, limit: usize) -> Result<Unit, Error> {
+fn opus_samples(payload: &[u8], limit: usize) -> Result<u32, Error> {
     if payload.len() > limit { return Err(Error::Limit); }
     let (&toc, mut data) = payload.split_first().ok_or(Error::Payload)?;
     let config = toc >> 3;
@@ -146,5 +146,10 @@ pub fn opus(payload: &[u8], at: i64, limit: usize) -> Result<Unit, Error> {
     } else if data.len() % (count as usize) != 0 || data.len() / (count as usize) > 1275 {
         return Err(Error::Payload);
     }
+    Ok(samples)
+}
+
+pub fn opus(payload: &[u8], at: i64, limit: usize) -> Result<Unit, Error> {
+    let samples = opus_samples(payload, limit)?;
     Ok(unit(copy_bytes(payload)?, at, samples))
 }

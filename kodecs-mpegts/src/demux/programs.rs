@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use crate::Pid;
 use crate::clock::{Pcr, ProgramClock};
 use crate::engine::{self, Change, OutOfMemory, Routes};
-use crate::error::exhausted;
+use crate::error::{Error, Result};
 use crate::health::{At, Continuation, Errors, Intervals};
 use crate::mux_rate::Verdict;
 use crate::packet::{PatReader, PmtReader, TsPacket};
@@ -41,6 +41,8 @@ pub(super) struct Programs {
 	clocks: FxHashMap<Pid, ProgramClock>,
 	/// What was known of the multiplex rate before, which each clock starts from.
 	pub verdict: Verdict,
+	/// A table was only partly followed for want of memory, so nothing more can be read.
+	failed: bool,
 }
 
 impl Default for Routes {
@@ -135,13 +137,18 @@ impl Programs {
 		pat
 	}
 
-	/// Follow the PAT last read, which nobody refused.
+	/// Follow the PAT last read, which nobody refused. Fails for good once any table could not be
+	/// followed.
 	#[inline]
-	pub fn accept(&mut self, errors: &mut Errors) {
+	pub fn accept(&mut self, errors: &mut Errors) -> Result<()> {
+		if self.failed {
+			return Err(Error::OutOfMemory);
+		}
 		if let Some(entries) = self.pending.take() {
 			let changes = self.routes.follow(&entries);
-			self.apply(changes, errors);
+			self.apply(changes, errors)?;
 		}
+		Ok(())
 	}
 
 	/// Keep the programs in force before the PAT last read.
@@ -156,10 +163,10 @@ impl Programs {
 
 	/// The PMTs a packet on a [`table`](Self::table)'s PID completed.
 	#[inline(never)]
-	pub fn pmts(&mut self, pkt: &TsPacket, continuation: Continuation, errors: &mut Errors) -> Vec<Pmt> {
+	pub fn pmts(&mut self, pkt: &TsPacket, continuation: Continuation, errors: &mut Errors) -> Result<Vec<Pmt>> {
 		let pid = Pid::of(pkt);
 		let Some(table) = self.tables.get_mut(&pid) else {
-			return Vec::new();
+			return Ok(Vec::new());
 		};
 		let mut corrupt = 0;
 		let pmts = table.push(pkt, continuation, &mut corrupt);
@@ -174,9 +181,9 @@ impl Programs {
 				pmt.pcr_pid.map(Pid::as_u16),
 				&self.streams,
 			);
-			self.apply(changes, errors);
+			self.apply(changes, errors)?;
 		}
-		pmts
+		Ok(pmts)
 	}
 
 	/// The PMT reader on `pid`, with the section it has begun.
@@ -245,8 +252,12 @@ impl Programs {
 	}
 
 	/// Apply in order, including the clock transfer before its old PID is retired.
-	fn apply(&mut self, changes: Result<Vec<Change>, OutOfMemory>, errors: &mut Errors) {
-		for change in changes.unwrap_or_else(|_| exhausted()) {
+	fn apply(&mut self, changes: Result<Vec<Change>, OutOfMemory>, errors: &mut Errors) -> Result<()> {
+		let changes = changes.map_err(|_| {
+			self.failed = true;
+			Error::OutOfMemory
+		})?;
+		for change in changes {
 			match change {
 				Change::NameTable(pid) => {
 					self.intervals.name_table(Pid(pid));
@@ -267,6 +278,7 @@ impl Programs {
 				Change::NameClock(pid) => self.intervals.name_clock(Pid(pid), errors),
 			}
 		}
+		Ok(())
 	}
 
 	fn transfer(&mut self, old: Option<Pid>, pid: Pid) {

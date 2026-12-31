@@ -4792,6 +4792,67 @@ proptest! {
 	}
 }
 
+/// An unpadded slot's order by the definition of smooth weighted round-robin: each turn credits every
+/// PID its weight, and the one with the most, or the first of those, pays for the turn. The clock's
+/// packet took the first turn. A table goes ahead of the first packet behind it.
+fn round_robin(pids: &[u16], clock: u16, system: &[u16], nulls: usize) -> Vec<usize> {
+	let none = pids.len();
+	let mut tables = VecDeque::new();
+	let mut lanes: Vec<(u16, VecDeque<usize>)> = vec![(clock, VecDeque::new())];
+	for (at, &pid) in pids.iter().enumerate() {
+		if system.contains(&pid) {
+			tables.push_back(at);
+		} else if let Some((_, lane)) = lanes.iter_mut().find(|(of, _)| *of == pid) {
+			lane.push_back(at);
+		} else {
+			lanes.push((pid, [at].into()));
+		}
+	}
+	lanes.push((0x1fff, vec![none; nulls].into()));
+	let mut weights: Vec<i64> = lanes.iter().map(|(_, lane)| lane.len() as i64).collect();
+	weights[0] += 1;
+	let total: i64 = weights.iter().sum();
+	let mut credits = weights.clone();
+	credits[0] -= total;
+	let mut order = Vec::new();
+	for _ in 1..total {
+		for (credit, weight) in credits.iter_mut().zip(&weights) {
+			*credit += weight;
+		}
+		let most = *credits.iter().max().unwrap();
+		let pick = credits.iter().position(|&credit| credit == most).unwrap();
+		credits[pick] -= total;
+		let next = lanes[pick].1.pop_front().unwrap();
+		while next != none && tables.front().is_some_and(|&table| table < next) {
+			order.extend(tables.pop_front());
+		}
+		order.push(next);
+	}
+	order.extend(tables);
+	order
+}
+
+proptest! {
+	/// The order of an unpadded slot, whatever its scratch space held before.
+	#[test]
+	fn an_unpadded_slot_takes_turns(
+		pids in proptest::collection::vec(1..7_u16, 0..40),
+		clock in 1..8_u16,
+		system in proptest::collection::vec(1..7_u16, 0..3),
+		nulls in 0..40_usize,
+		junk in 0..50_usize,
+	) {
+		let packets: Vec<u8> = pids.iter().flat_map(|&pid| unit(pid as u8, 1)).collect();
+		let mut links = vec![junk; pids.len()];
+		let mut lanes = vec![engine::Turns::new(); pids.len() + 2];
+		let mut order = vec![junk; pids.len() + nulls];
+		for _ in 0..2 {
+			engine::arrange(&packets, clock, &system, &mut links, &mut lanes, &mut order);
+			prop_assert_eq!(&order, &round_robin(&pids, clock, &system, nulls));
+		}
+	}
+}
+
 /// A PES with no whole slot to go out in cannot be promised one, though a PID that sends none asks
 /// for nothing.
 #[test]

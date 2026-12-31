@@ -16,6 +16,12 @@ descriptor layout, and the schedule: its slot lattice, transport buffers and Bsy
 waits on each PID, and which packets each slot takes. `specs/Allows.antt` holds the
 header, clock and slot arithmetic to no allocation and the rest to fallible allocation.
 
+When the allocator refuses the core, the call returns `Error::OutOfMemory` or
+`schedule::Error::OutOfMemory`. A `demux::Demux` that ran out keeps failing, so replace it. A
+`schedule::Schedule` fails until `schedule::Schedule::clear`. This does not make the crate safe
+against running out of memory: the Rust shells still grow ordinary `Vec`s, maps and `Bytes`
+buffers, which abort the process.
+
 The Rust shells forbid `unsafe`. They retain the `bytes::Bytes` buffers, the
 data attached to units, `std::time::Instant` arrivals and public APIs, search for Annex B start codes,
 and call `kodecs-h264` and `kodecs-h265` for NAL classification, parameter
@@ -47,13 +53,14 @@ let clock = Pid::new(0x100).unwrap();
 let bytes = [adaptation_packet(clock, Some(27_000_000)), NULL_PACKET].concat();
 for chunk in bytes.chunks(100) {
     demux.push(chunk, Instant::now().into());
-    while let Some(packet) = demux.next() {
+    while let Some(packet) = demux.next()? {
         assert!([clock, Pid::NULL].contains(&packet.pid));
     }
     demux.drain();
 }
 assert_eq!(demux.clock(clock).and_then(|clock| clock.last()).map(|pcr| pcr.raw), Some(27_000_000));
 demux.finish();
+# Ok::<(), kodecs_mpegts::Error>(())
 ```
 
 The demultiplexer keeps each PID's continuity counter, and nothing else does. Give a

@@ -31,7 +31,7 @@ fn junk_keeps_no_arrival_history() {
 	let mut demux = super::Demux::default();
 	for _ in 0..100 {
 		demux.push(&[0; 1_000], std::time::Instant::now().into());
-		while demux.next().is_some() {}
+		while demux.next().unwrap().is_some() {}
 		demux.drain();
 	}
 	assert!(demux.held() < 188, "held {} bytes", demux.held());
@@ -54,7 +54,7 @@ fn restart_preserves_completion_times_and_cached_pcr() {
 	demux.push(&pcr[..70], start.into());
 	demux.push(&pcr[70..], t);
 	demux.push(&NULL_PACKET, (start + Duration::from_millis(10)).into());
-	assert_eq!(demux.next().unwrap().pid, Pid(0x1fff));
+	assert_eq!(demux.next().unwrap().unwrap().pid, Pid(0x1fff));
 	let remainder = demux.remainder();
 	let bytes: Vec<u8> = remainder.iter().flat_map(|(bytes, _)| bytes.to_vec()).collect();
 	assert_eq!(bytes, [pcr, NULL_PACKET].concat());
@@ -62,9 +62,9 @@ fn restart_preserves_completion_times_and_cached_pcr() {
 	for (bytes, stamp) in remainder {
 		replay.push(&bytes, stamp)
 	}
-	let packet = replay.next().unwrap();
+	let packet = replay.next().unwrap().unwrap();
 	assert_eq!((packet.arrival, packet.sent), (t.arrival, t.sent));
-	assert_eq!(replay.next().unwrap().sent, None);
+	assert_eq!(replay.next().unwrap().unwrap().sent, None);
 	let cached = replay.clock(Pid(42)).unwrap().last().unwrap();
 	assert_eq!(
 		(cached.arrival, cached.sent, cached.raw),
@@ -105,7 +105,7 @@ fn a_refused_pat_reads_as_a_change_again() {
 			cc = (cc + 1) & 0x0f;
 		}
 		demux.push(&ts, std::time::Instant::now().into());
-		std::iter::from_fn(|| demux.next().map(|packet| packet.pat)).collect::<Vec<_>>()
+		std::iter::from_fn(|| demux.next().unwrap().map(|packet| packet.pat)).collect::<Vec<_>>()
 	};
 	let first = cycle(&mut demux);
 	assert!(
@@ -182,7 +182,7 @@ proptest::proptest! {
 					assert_eq!(front, verdicts[at]);
 					return (verdicts, demux.errors());
 				}
-				verdicts.push(demux.next().unwrap().continuation);
+				verdicts.push(demux.next().unwrap().unwrap().continuation);
 			}
 			(verdicts, demux.errors())
 		};
@@ -223,11 +223,11 @@ fn a_restart_drops_the_section_begun() {
 				&[&first[..188], &second[188..]].concat(),
 				std::time::Instant::now().into(),
 			);
-			demux.next().unwrap();
+			demux.next().unwrap().unwrap();
 			if restart {
 				demux.restart(pid);
 			}
-			let sections = demux.next().unwrap().sections.len();
+			let sections = demux.next().unwrap().unwrap().sections.len();
 			(sections, demux.crc_errors().values().sum::<u64>())
 		};
 		let spliced = if pid == Pid::PAT { (0, 1) } else { (1, 0) };
@@ -247,7 +247,7 @@ fn a_drain_preserves_each_unread_chunk_and_the_next_complete_packet_offset() {
 		demux.push(&[0; 5], times[0]);
 		demux.push(&NULL_PACKET, times[0]);
 		demux.push(&NULL_PACKET[..cut], times[1]);
-		let first = demux.next().unwrap();
+		let first = demux.next().unwrap().unwrap();
 		assert_eq!((first.offset, first.count, first.arrival), (5, 1, times[0].arrival));
 		demux.drain();
 		demux.push(&NULL_PACKET[cut..], times[2]);
@@ -255,7 +255,7 @@ fn a_drain_preserves_each_unread_chunk_and_the_next_complete_packet_offset() {
 		assert_eq!(chunks.len(), 2);
 		assert_eq!((chunks[0].0.as_ref(), chunks[0].1), (&NULL_PACKET[..cut], times[1]));
 		assert_eq!((chunks[1].0.as_ref(), chunks[1].1), (&NULL_PACKET[cut..], times[2]));
-		let next = demux.next().unwrap();
+		let next = demux.next().unwrap().unwrap();
 		assert_eq!((next.offset, next.count, next.arrival), (193, 2, times[2].arrival));
 		assert!(demux.remainder().is_empty());
 	}

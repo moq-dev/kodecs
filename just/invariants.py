@@ -36,6 +36,7 @@ UNSAFE = {
     "kodecs-h265/tests/out_of_memory.rs",
     "kodecs-mp4/tests/fmp4_alloc.rs",
     "kodecs-mpegts/tests/counting/mod.rs",
+    "kodecs-mpegts/tests/out_of_memory.rs",
     "kodecs-mpegts/tests/pat_alloc.rs",
     "kodecs-opus/tests/alloc.rs",
     "kodecs-rtmp/src/amf0/allocation.rs",

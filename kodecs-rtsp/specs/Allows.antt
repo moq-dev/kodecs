@@ -1,8 +1,37 @@
--- What this crate may do while reporting allocation failures.
+-- Field, packet, and parameter checks allocate nothing. The rest reports a failed allocation.
 mod Allows {𝓁} where
 from Prim.Native.String use String
-from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
 from std.List use List, [], ◌∷◌
 
 abbrev pub allowances : List (String × Allowance)
-allowances = [ ("", fallible_allocations) ]
+allowances = [
+  ("", fallible_allocations),
+  ("wire::Error::impl-Drop", no_more),
+  ("wire::clean", no_more),
+  ("wire::token", no_more),
+  ("wire::decimal", no_more),
+  ("sdp::authority", no_more),
+  ("sdp::pt", no_more),
+  ("sdp::param", no_more),
+  ("sdp::aac_format", no_more),
+  ("sdp::static_map", no_more),
+  ("session::session", no_more),
+  ("session::transport", no_more),
+  ("session::impl-Driver::deadline", no_more),
+  ("session::impl-Driver::stream", no_more),
+  ("session::impl-Driver::splices", no_more),
+  ("session::impl-Driver::available", no_more),
+  ("session::impl-Driver::incomplete", no_more),
+  ("rtp::unpad", no_more),
+  ("rtp::impl-Clock::extend", no_more),
+  ("rtp::impl-Receiver::new", no_more),
+  ("rtp::impl-Receiver::ignored", no_more),
+  ("video::header", no_more),
+  ("video::recovery", no_more),
+  ("video::start_code", no_more),
+  ("video::impl-Video::new", no_more),
+  ("audio::opus_samples", no_more),
+  ("audio::unit", no_more),
+  ("audio::impl-Audio::new", no_more),
+]

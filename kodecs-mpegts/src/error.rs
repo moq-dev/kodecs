@@ -46,6 +46,9 @@ pub enum Error {
 
 	/// A bounded MPEG-TS staging resource was exhausted.
 	Limit(LimitKind),
+
+	/// The allocator refused memory to the crate's core.
+	OutOfMemory,
 }
 
 impl std::fmt::Display for Error {
@@ -69,6 +72,7 @@ impl std::fmt::Display for Error {
 			Self::VideoTiming { kind, detail } => write!(f, "video timing {kind}: {detail}"),
 			Self::MissingTimestampAnchor => f.write_str("TS video access unit has no timestamp anchor"),
 			Self::Limit(kind) => write!(f, "MPEG-TS limit exceeded: {kind}"),
+			Self::OutOfMemory => f.write_str("out of memory"),
 		}
 	}
 }
@@ -132,11 +136,6 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 fn list(programs: &[u16]) -> String {
 	programs.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
-}
-/// The allocator refused a core, which ends the process as it does for the standard collections.
-#[cold]
-pub(crate) fn exhausted() -> ! {
-	std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>())
 }
 
 /// [`Error::Malformed`], formatted.

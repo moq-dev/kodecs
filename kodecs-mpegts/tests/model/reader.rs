@@ -573,7 +573,7 @@ impl Reader {
 	/// Route one packet. Returns whether there was one.
 	fn next(&mut self) -> bool {
 		let program = &mut self.program;
-		let Some(packet) = program.demux.next() else {
+		let Some(packet) = program.demux.next().unwrap() else {
 			return false;
 		};
 		let (at, on, continuation) = (packet.offset, packet.pid, packet.continuation);

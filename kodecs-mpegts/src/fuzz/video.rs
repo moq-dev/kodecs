@@ -135,7 +135,7 @@ fn records(stream: &[u8]) -> Vec<u8> {
 	let mut demux = Demux::default();
 	demux.push(stream, std::time::Instant::now().into());
 	let mut units: Vec<Vec<u8>> = Vec::new();
-	while let Some(packet) = demux.next() {
+	while let Some(packet) = demux.next().unwrap() {
 		let Payload::Bytes(bytes) = payload(packet.pkt) else {
 			continue;
 		};

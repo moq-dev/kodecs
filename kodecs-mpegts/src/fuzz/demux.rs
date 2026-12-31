@@ -327,7 +327,7 @@ fn import(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 	for chunk in chunks(split, data) {
 		demux.push(chunk, now.into());
 		pushed += chunk.len();
-		while let Some(packet) = demux.next() {
+		while let Some(packet) = demux.next().unwrap() {
 			let at = packet.offset as usize;
 			assert!(at >= end, "packets overlap");
 			assert_eq!(packet.pkt[..], data[at..at + PACKET_SIZE], "a packet out of place");

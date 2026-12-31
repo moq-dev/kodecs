@@ -61,7 +61,7 @@ fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 				}
 				Verdict::Route => {}
 			}
-			let Some(packet) = demux.next() else {
+			let Some(packet) = demux.next().unwrap() else {
 				break;
 			};
 			packets += 1;

@@ -9,7 +9,6 @@ use rustc_hash::FxHashMap;
 
 use crate::Pid;
 use crate::engine::{self, Refused};
-use crate::error::exhausted;
 use crate::health::Continuation;
 use crate::packet::PmtReader;
 use crate::psi::HOLD;
@@ -88,6 +87,10 @@ pub enum Error {
 	Blocked(Pid),
 	/// A PID would carry both media and tables, whose packets would interrupt one another.
 	Shared(Pid),
+	/// The allocator refused memory to the schedule's core, part-way through what was asked. The
+	/// timeline has ended, and every later call that queues or lays packets returns this too, until
+	/// [`Schedule::clear`].
+	OutOfMemory,
 }
 
 impl std::fmt::Display for Error {
@@ -133,6 +136,7 @@ impl std::fmt::Display for Error {
 				"MPEG-TS unit on PID {pid} is held up by those ahead of it on the PID for too long to go out in time"
 			),
 			Self::Shared(pid) => write!(f, "PID {pid} already carries media or other tables"),
+			Self::OutOfMemory => f.write_str("out of memory"),
 		}
 	}
 }
@@ -142,7 +146,7 @@ impl std::error::Error for Error {}
 impl Error {
 	fn of(refused: Refused) -> Self {
 		match refused {
-			Refused::Full => exhausted(),
+			Refused::Full => Self::OutOfMemory,
 			Refused::Skip => Self::Skip,
 			Refused::Packets => Self::Packets,
 			Refused::MuxRate(rate) => Self::MuxRate(rate),
@@ -751,9 +755,18 @@ impl<T> Slot<T> {
 			return (out, finish(positions, std::mem::take(&mut self.completions)));
 		}
 		// The packets and nulls after the clock.
-		let mut order = Vec::new();
-		engine::arrange(&self.packets, pid(clock).as_u16(), &self.system, self.nulls, &mut order)
-			.unwrap_or_else(|_| exhausted());
+		let mut order = vec![0; packets.len() + self.nulls];
+		// Each packet may be on a PID of its own, beside the clock's and the nulls'.
+		let mut lanes = vec![engine::Turns::new(); packets.len() + 2];
+		let mut links = vec![0; packets.len()];
+		engine::arrange(
+			&self.packets,
+			pid(clock).as_u16(),
+			&self.system,
+			&mut links,
+			&mut lanes,
+			&mut order,
+		);
 		let mut out = Vec::with_capacity((1 + order.len()) * crate::packet::PACKET_SIZE);
 		// Only completions need to know where each packet went.
 		let mut positions = vec![0; if self.completions.is_empty() { 0 } else { packets.len() }];
@@ -804,7 +817,8 @@ pub struct Schedule<T = ()> {
 	units: FxHashMap<u64, Payload<T>>,
 	/// The tables that the core still names, in the order of their names.
 	versions: Vec<(u64, Version)>,
-	/// The error laying out a slot returned, which left that slot part-way.
+	/// The error that ended the timeline: one from laying out a slot, which left that slot part-way, or a
+	/// lack of memory anywhere.
 	failed: Option<Error>,
 	/// The frames the next unit pushed carries ([`Self::complete`]).
 	completions: Vec<T>,
@@ -895,8 +909,24 @@ impl<T> Schedule<T> {
 		}
 	}
 
+	/// Fail if the core ran out of memory, which may have left it part-way through a change.
+	fn intact(&self) -> Result<()> {
+		match &self.failed {
+			Some(Error::OutOfMemory) => Err(Error::OutOfMemory),
+			_ => Ok(()),
+		}
+	}
+
+	/// What the core made of a change, ending the timeline if it ran out of memory.
+	fn settle<R>(&mut self, result: std::result::Result<R, Refused>) -> Result<R> {
+		if matches!(result, Err(Refused::Full)) {
+			self.failed = Some(Error::OutOfMemory);
+		}
+		result.map_err(Error::of)
+	}
+
 	/// The core's name for `psi`: one for each [`Arc`], as another of the same tables flags its own break.
-	fn name(&mut self, psi: &Arc<Psi>) -> u64 {
+	fn name(&mut self, psi: &Arc<Psi>) -> Result<u64> {
 		let known = || {
 			self.versions.iter().rev().filter_map(|(id, version)| match version {
 				Version::Psi(psi) => Some((*id, psi)),
@@ -904,15 +934,14 @@ impl<T> Schedule<T> {
 			})
 		};
 		if let Some((id, _)) = known().find(|(_, known)| Arc::ptr_eq(known, psi)) {
-			return id;
+			return Ok(id);
 		}
 		let same = known().find(|(_, known)| *known == psi).map(|(id, _)| id);
 		let flagged = psi.flagged.as_deref().unwrap_or_default();
-		let id = (self.core)
-			.name(same, psi.clock.as_u16(), &psi.packets, flagged, &psi.holds)
-			.unwrap_or_else(|_| exhausted());
+		let id = (self.core).name(same, psi.clock.as_u16(), &psi.packets, flagged, &psi.holds);
+		let id = self.settle(id)?;
 		self.store(id, Version::Psi(psi.clone()));
-		id
+		Ok(id)
 	}
 
 	/// Set the SI table `key` (its PID and table ID) to `si` from `at` on the schedule's timeline,
@@ -921,14 +950,13 @@ impl<T> Schedule<T> {
 	/// the grid, versions are taken to come in step with the media: one superseded further before the
 	/// newest than the window and the second a gap is backfilled by is dropped, never to go out.
 	pub fn set_si(&mut self, key: SiKey, si: Si, at: Duration) -> Result<()> {
+		self.intact()?;
 		let (pid, table) = (key.0.as_u16(), key.1);
 		let latest = self.core.si_latest(pid, table).and_then(|id| self.version(id));
 		let fresh = !matches!(latest, Some(Version::Si(latest)) if *latest == si.packets);
 		let every = si.period.map(period);
-		if let Some(id) = (self.core)
-			.set_si(pid, table, &si.packets, fresh, every, at.as_nanos())
-			.map_err(Error::of)?
-		{
+		let id = (self.core).set_si(pid, table, &si.packets, fresh, every, at.as_nanos());
+		if let Some(id) = self.settle(id)? {
 			self.store(id, Version::Si(si.packets.into()));
 		}
 		Ok(())
@@ -957,20 +985,32 @@ impl<T> Schedule<T> {
 	/// has gone out. The grid repeats the version in force, so lead a copy only for a new version or
 	/// rate, or where a receiver tunes in. They replace tables no unit has followed yet, as one
 	/// refused leaves them, and take over the streams those add.
+	///
+	/// Without memory for them the timeline ends: the push they lead and every [`Self::advance`]
+	/// return [`Error::OutOfMemory`], so no unit goes out without its tables.
 	pub fn lead(&mut self, tables: Tables) {
-		let id = self.name(&tables.psi);
+		// The next push or slot reports the failure.
+		if let Err(err) = self.try_lead(&tables) {
+			self.failed.get_or_insert(err);
+		}
+	}
+
+	fn try_lead(&mut self, tables: &Tables) -> Result<()> {
+		self.intact()?;
+		let id = self.name(&tables.psi)?;
 		let added: Vec<_> = tables.added.iter().map(|pid| pid.as_u16()).collect();
-		(self.core)
-			.lead(id, tables.rate, &added)
-			.unwrap_or_else(|_| exhausted());
+		let led = self.core.lead(id, tables.rate, &added);
+		self.settle(led.map_err(|_| Refused::Full))
 	}
 
 	/// Announce `psi`, a program with no streams left, on the running clock. There is no media
 	/// deadline for this copy, so even a low-rate output can take several slots to send it.
 	/// Before the first slot there is no clock to carry it, and nothing is queued.
 	pub fn clock_only(&mut self, psi: Arc<Psi>) -> Result<()> {
-		let id = self.name(&psi);
-		self.core.clock_only(id).map_err(Error::of)
+		self.intact()?;
+		let id = self.name(&psi)?;
+		let queued = self.core.clock_only(id);
+		self.settle(queued)
 	}
 
 	/// Queue `unit`, behind any [`Self::lead`] tables.
@@ -980,8 +1020,10 @@ impl<T> Schedule<T> {
 	/// [`Error::Frame`], [`Error::FrameRange`], [`Error::Packets`] and [`Error::Blocked`] are about this
 	/// unit and its PID alone, so the export goes on without it: drop a remote sender's rather than
 	/// fail everyone else's. A unit placed far ahead still keeps its PID silent until then.
+	/// [`Error::OutOfMemory`] ends the timeline instead.
 	pub fn push(&mut self, unit: Unit) -> Result<()> {
 		let completions = std::mem::take(&mut self.completions);
+		self.intact()?;
 		let (by, decode, place) = match unit.due {
 			Due::By(Timing { by, decode }) => (by, decode, None),
 			Due::At { at, decode } => (decode.max(at), decode, Some(at.as_nanos())),
@@ -1001,7 +1043,8 @@ impl<T> Schedule<T> {
 				nanos: frame.decode.subsec_nanos(),
 			})
 			.collect();
-		if let Some(seq) = self.core.push(arrival, &unit.packets, &frames).map_err(Error::of)? {
+		let pushed = self.core.push(arrival, &unit.packets, &frames);
+		if let Some(seq) = self.settle(pushed)? {
 			let payload = Payload {
 				packets: unit.packets.into(),
 				gone: 0,
@@ -1025,9 +1068,12 @@ impl<T> Schedule<T> {
 
 	/// PIDs whose next packet continues a PES or section already on the wire.
 	pub fn interrupted(&self) -> impl Iterator<Item = Pid> {
-		let mut pids = Vec::new();
-		self.core.interrupted(&mut pids).unwrap_or_else(|_| exhausted());
-		pids.into_iter().map(Pid)
+		let mut from = (0, 0);
+		std::iter::from_fn(move || {
+			let (pid, next) = self.core.interrupted(from)?;
+			from = next;
+			Some(Pid(pid))
+		})
 	}
 
 	/// Drop everything queued and start the grid afresh, past any error [`Self::advance`] returned.
@@ -1181,7 +1227,7 @@ impl<T> Schedule<T> {
 				.get((run.from - payload.gone) * SIZE..)
 				.ok_or(Error::Packets)?;
 			let mut moved = Vec::new();
-			if !engine::with_pcr(rest, ticks, &mut moved).unwrap_or_else(|_| exhausted()) {
+			if !engine::with_pcr(rest, ticks, &mut moved).map_err(|_| Error::OutOfMemory)? {
 				return Err(Error::Packets);
 			}
 			payload.packets = moved.into();

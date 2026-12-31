@@ -48,7 +48,7 @@ fn demux((stream, now): &mut (Vec<u8>, Instant)) -> usize {
 	let mut sections = 0;
 	for datagram in stream.chunks(DATAGRAM) {
 		demux.push(datagram, (*now).into());
-		while let Some(packet) = demux.next() {
+		while let Some(packet) = demux.next().unwrap() {
 			sections += packet.sections.len();
 		}
 		demux.drain();
@@ -143,7 +143,7 @@ fn read<const TIMED: bool>(stream: &[u8], now: Instant) -> usize {
 				}
 				_ => {}
 			}
-			let Some(packet) = demux.next() else { break };
+			let Some(packet) = demux.next().unwrap() else { break };
 			if let Some(PatUpdate::Changed(pat)) = &packet.pat
 				&& let Some(entry) = pat.programs.iter().find(|entry| entry.program_number != 0)
 			{

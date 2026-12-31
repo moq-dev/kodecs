@@ -32,7 +32,7 @@ impl Feed {
 		let mut demux = Demux::new(false);
 		// The framer locks onto a packet that another follows.
 		demux.push(&[NULL_PACKET; 2].concat(), start.into());
-		while demux.next().is_some() {}
+		while demux.next().unwrap().is_some() {}
 		demux.drain();
 		Self {
 			demux,
@@ -51,7 +51,7 @@ impl Feed {
 		}
 		let arrival = self.start + Duration::from_millis(self.now);
 		self.demux.push(&pkt, arrival.into());
-		assert!(self.demux.next().is_some());
+		assert!(self.demux.next().unwrap().is_some());
 		self.demux.drain();
 	}
 

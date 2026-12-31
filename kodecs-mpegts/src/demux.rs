@@ -167,17 +167,25 @@ impl Demux {
 
 	/// The next whole packet pushed, or `None` once only a partial packet remains, at which
 	/// point the caller [`drain`](Self::drain)s.
+	///
+	/// [`Error::OutOfMemory`](crate::Error::OutOfMemory) if the programs a table lists could not be
+	/// followed. That loses the packet and part of the table, so every later call fails too.
 	#[expect(
 		clippy::should_implement_trait,
 		reason = "the packet borrows the demux scratch buffer"
 	)]
-	pub fn next(&mut self) -> Option<Packet<'_>> {
-		self.programs.accept(self.health.errors_mut());
+	pub fn next(&mut self) -> crate::Result<Option<Packet<'_>>> {
+		self.programs.accept(self.health.errors_mut())?;
 		let (scan, count) = self.input.route(&self.scratch);
 		work(scan.work);
-		let engine::Position { index: at, offset } = scan.packet?;
+		let Some(engine::Position { index: at, offset }) = scan.packet else {
+			return Ok(None);
+		};
 		self.health.routed(&self.scratch, at);
-		let pkt: &[u8; crate::packet::PACKET_SIZE] = self.scratch.get(at..)?.first_chunk()?;
+		let pkt: &[u8; crate::packet::PACKET_SIZE] = match self.scratch.get(at..).and_then(|rest| rest.first_chunk()) {
+			Some(pkt) => pkt,
+			None => return Ok(None),
+		};
 		let pid = Pid::of(pkt);
 		let continuation = self.health.packet(pkt);
 
@@ -189,7 +197,9 @@ impl Demux {
 		{
 			self.arrivals.pop_front();
 		}
-		let &(_, Arrival { arrival, sent }) = self.arrivals.front()?;
+		let Some(&(_, Arrival { arrival, sent })) = self.arrivals.front() else {
+			return Ok(None);
+		};
 
 		let errors = self.health.errors_mut();
 		self.programs.advance(At { count, arrival });
@@ -212,20 +222,18 @@ impl Demux {
 			self.si.is_some() && SI_PIDS.contains(&pid),
 		) {
 			Reader::Pat => pat = self.programs.pat(&mut self.pat, pkt, continuation, errors),
-			Reader::Pmt => self.pmts = self.programs.pmts(pkt, continuation, errors),
+			Reader::Pmt => self.pmts = self.programs.pmts(pkt, continuation, errors)?,
 			Reader::Si => {
 				let mut sections = Vec::new();
-				self.si
-					.as_mut()?
-					.entry(pid)
-					.or_default()
-					.push(pkt, continuation, &mut sections);
+				if let Some(si) = &mut self.si {
+					si.entry(pid).or_default().push(pkt, continuation, &mut sections);
+				}
 				self.sections.extend(sections.into_iter().map(Bytes::from));
 			}
 			Reader::None => {}
 		}
 
-		Some(Packet {
+		Ok(Some(Packet {
 			pkt,
 			arrival,
 			sent,
@@ -238,7 +246,7 @@ impl Demux {
 			pmts: &self.pmts,
 			sections: &self.sections,
 			clocks: self.programs.clocks(),
-		})
+		}))
 	}
 
 	/// The clock of `pid`, once it has carried a PCR or a PMT has named it, as of the last packet

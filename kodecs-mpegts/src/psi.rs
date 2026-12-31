@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::Pid;
 
-use super::error::{Context, Result, exhausted, malformed, unsupported};
+use super::error::{Context, Result, malformed, unsupported};
 use crate::descriptor::Descriptor;
 use crate::engine::{self, Collection, Fold, SectionError, Stills};
 use crate::work::work;
@@ -32,7 +32,7 @@ fn section_error(error: SectionError) -> crate::Error {
 		SectionError::Descriptor => unsupported!("PSI descriptor exceeds 255 bytes"),
 		SectionError::Loop => unsupported!("PSI descriptor loop exceeds 4095 bytes"),
 		SectionError::Length => unsupported!("PAT/PMT section exceeds 1021 bytes"),
-		SectionError::OutOfMemory => exhausted(),
+		SectionError::OutOfMemory => crate::Error::OutOfMemory,
 	}
 }
 

@@ -47,7 +47,7 @@ fn assemble(packets: &mut [u8], whole: bool) -> Vec<Pes> {
 	let mut clock = ProgramClock::default();
 	clock.pcr(Pcr::new(0, 0, 0, std::time::Instant::now()));
 	let mut out = Vec::new();
-	while let Some(packet) = demux.next() {
+	while let Some(packet) = demux.next().unwrap() {
 		if packet.pid == Pid::NULL {
 			continue;
 		}

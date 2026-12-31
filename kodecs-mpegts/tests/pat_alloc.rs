@@ -95,7 +95,7 @@ fn import(demux: &mut Demux, steps: &mut Steps, ts: &[u8]) {
 	loop {
 		match steps.judge(demux, &routes) {
 			Verdict::Route => {
-				if demux.next().is_none() {
+				if demux.next().unwrap().is_none() {
 					break;
 				}
 			}

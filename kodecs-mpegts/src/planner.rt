@@ -575,6 +575,8 @@ impl Planner {
             self.si.try_insert(place.min(self.si.len()), si).map_err(|_| Refused::Full)?;
         }
         let Some(si) = self.si.get_mut(place) else { return Ok(version) };
+        // Before it changes, so that the versions set stand if there is no memory.
+        if version.is_some() { si.next.try_reserve(1).map_err(|_| Refused::Full)?; }
         si.period = period;
         if let Some(version) = version {
             let from = at.div_ceil(SLOT).saturating_add(1);
@@ -934,16 +936,22 @@ impl Planner {
         least.map(|from| from.max(self.clocked))
     }
 
-    /// The PIDs whose next packet goes on with a PES or section that is already on the wire.
-    pub fn interrupted(&self, pids: &mut Vec<u16>) -> Result<(), Full> {
-        'lanes: for lane in self.lanes.as_slice() {
-            'units: for unit in lane.queue.live() {
+    /// The next PID whose next packet goes on with a PES or section that is already on the wire, looking
+    /// `from` a lane and a unit in it on, and where to look for the one after.
+    pub fn interrupted(&self, from: (usize, usize)) -> Option<(u16, (usize, usize))> {
+        let mut first = from.1;
+        'lanes: for at in from.0..self.lanes.len() {
+            let Some(lane) = self.lanes.get(at) else { break };
+            let units = lane.queue.live();
+            'units: for i in first..units.len() {
+                let Some(unit) = units.get(i) else { break };
                 if unit.sent == 0 { continue; }
                 let Some(packet) = unit.packets.get(unit.sent) else { continue };
-                if !packet.start { pids.try_push(packet.pid).map_err(|_| Full {})?; }
+                if !packet.start { return Some((packet.pid, (at, i.saturating_add(1)))); }
             }
+            first = 0;
         }
-        Ok(())
+        None
     }
 
     /// Drops all that is queued and starts the grid afresh. The program tables have to be led again, and

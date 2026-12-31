@@ -586,12 +586,20 @@ pub fn elementary(p: &[u8]) -> usize
 #[derive(Clone, Copy, Drop)]
 pub struct Full {}
 
+/// A PID's packets in an unpadded slot, as a chain, and how its turns stand.
 #[derive(Clone, Copy, Drop)]
-struct Lane { pid: u16, first: usize, last: usize, weight: i64, credit: i64 }
+pub struct Turns { pid: u16, first: usize, last: usize, weight: i64, credit: i64 }
 
-fn ahead(lane: Lane) -> i64 { lane.credit.saturating_add(lane.weight) }
+impl Turns {
+    pub fn new() -> Self { Self::none(0, 0) }
 
-fn link(chain: &mut Lane, links: &mut [usize], i: usize) {
+    // No packet has the index `none`.
+    fn none(pid: u16, none: usize) -> Self { Self { pid, first: none, last: none, weight: 0, credit: 0 } }
+}
+
+fn ahead(lane: Turns) -> i64 { lane.credit.saturating_add(lane.weight) }
+
+fn link(chain: &mut Turns, links: &mut [usize], i: usize) {
     if let Some(before) = links.get_mut(chain.last) { *before = i; } else { chain.first = i; }
     chain.last = i;
     chain.weight = chain.weight.saturating_add(1);
@@ -599,49 +607,54 @@ fn link(chain: &mut Lane, links: &mut [usize], i: usize) {
 
 /// Orders an unpadded slot after its clock packet by smooth weighted round-robin: each PID, and the
 /// nulls, take positions as evenly as they can. The tables on the PIDs in `system` go just ahead of
-/// the first packet that was muxed after them. A null's position has the packet count, which is one
-/// past the last index.
-pub fn arrange(packets: &[u8], clock: u16, system: &[u16], nulls: usize, order: &mut Vec<usize>) -> Result<(), Full> {
+/// the first packet that was muxed after them. `order` has a position for each packet and each null.
+/// A null's gets the packet count, which is one past the last index. `links` needs room for each packet,
+/// and `lanes` for two more than that. What they hold is ignored.
+pub fn arrange(packets: &[u8], clock: u16, system: &[u16], links: &mut [usize], lanes: &mut [Turns], order: &mut [usize]) {
     let count = packets.len() / 188;
     // No packet has this index. A `usize::MAX` would not translate for 32-bit targets.
     let none = count;
-    let mut links: Vec<usize> = Vec::new();
-    links.try_resize(count, none).map_err(|_| Full {})?;
-    let empty = Lane { pid: clock, first: none, last: none, weight: 0, credit: 0 };
-    let mut tables = empty;
-    let mut lanes: Vec<Lane> = Vec::new();
-    lanes.try_push(empty).map_err(|_| Full {})?;
+    'links: for i in 0..links.len() { if let Some(link) = links.get_mut(i) { *link = none; } }
+    let mut tables = Turns::none(clock, none);
+    if let Some(lane) = lanes.first_mut() { *lane = tables; }
+    let mut used: usize = 1;
     'packets: for i in 0..count {
         let Some(pid) = pid_of(packets, i) else { break };
         if system.contains(&pid) {
-            link(&mut tables, links.as_mut_slice(), i);
+            link(&mut tables, links, i);
             continue;
         }
-        let mut found = lanes.len();
-        'lanes: for k in 0..lanes.len() {
-            if lanes[k].pid == pid { found = k; break; }
+        let mut found = used;
+        'lanes: for k in 0..used {
+            if lanes.get(k).is_some_and(|lane| lane.pid == pid) { found = k; break; }
         }
-        if found == lanes.len() {
-            lanes.try_push(Lane { pid, first: none, last: none, weight: 0, credit: 0 }).map_err(|_| Full {})?;
+        let Some(lane) = lanes.get_mut(found) else { break };
+        if found == used {
+            *lane = Turns::none(pid, none);
+            used = used.saturating_add(1);
         }
-        if let Some(lane) = lanes.get_mut(found) { link(lane, links.as_mut_slice(), i); }
+        link(lane, links, i);
     }
-    let weight = nulls.min(0xffff_ffff) as i64;
-    lanes.try_push(Lane { pid: 0x1fff, first: none, last: none, weight, credit: 0 }).map_err(|_| Full {})?;
+    let weight = order.len().saturating_sub(count).min(0xffff_ffff) as i64;
+    if let Some(lane) = lanes.get_mut(used) {
+        *lane = Turns { pid: 0x1fff, first: none, last: none, weight, credit: 0 };
+        used = used.saturating_add(1);
+    }
+    let Some(lanes) = lanes.get_mut(..used) else { return };
     // The clock took the first position.
     if let Some(lane) = lanes.first_mut() { lane.weight = lane.weight.saturating_add(1); }
     let mut total: i64 = 0;
-    for lane in lanes.as_slice() { total = total.saturating_add(lane.weight); }
+    'total: for k in 0..lanes.len() { if let Some(lane) = lanes.get(k) { total = total.saturating_add(lane.weight); } }
     'credits: for k in 0..lanes.len() {
         if let Some(lane) = lanes.get_mut(k) { lane.credit = if k == 0 { lane.weight.saturating_sub(total) } else { lane.weight }; }
     }
     let mut left = total.saturating_sub(1);
-    order.try_reserve(count.saturating_add(nulls)).map_err(|_| Full {})?;
-    'positions: for _ in 0..count.saturating_add(nulls) {
+    'positions: for at in 0..order.len() {
+        let Some(position) = order.get_mut(at) else { break };
         let mut pick: usize = 0;
         let mut most = match lanes.first() { Some(lane) => ahead(*lane), None => 0 };
         'furthest: for k in 1..lanes.len() {
-            let furthest = ahead(lanes[k]);
+            let furthest = match lanes.get(k) { Some(lane) => ahead(*lane), None => break };
             if furthest > most {
                 pick = k;
                 most = furthest;
@@ -650,7 +663,7 @@ pub fn arrange(packets: &[u8], clock: u16, system: &[u16], nulls: usize, order: 
         let next = match lanes.get(pick) { Some(lane) => lane.first, None => none };
         if tables.first != none && (left <= 0 || (next != none && tables.first < next)) {
             let table = tables.first;
-            order.try_push(table).map_err(|_| Full {})?;
+            *position = table;
             tables.first = links.get(table).copied().unwrap_or(none);
             continue;
         }
@@ -664,9 +677,8 @@ pub fn arrange(packets: &[u8], clock: u16, system: &[u16], nulls: usize, order: 
             }
         }
         left = left.saturating_sub(1);
-        order.try_push(next).map_err(|_| Full {})?;
+        *position = next;
     }
-    Ok(())
 }
 
 /// A PCR as the adaptation field has it. Its six reserved bits are ones.

@@ -37,7 +37,3 @@ Non-goals: breaking `kodecs-mpegts` public semver or weakening any existing
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just semver`, and `just rattle-package`.
-
-## Related
-
-- [mpegts-oom-error-and-allows-tightening](/quest/m2/rattle-advanced-features/mpegts-oom-error-and-allows-tightening.md) - `Error::OutOfMemory` propagation

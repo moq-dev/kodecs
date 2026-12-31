@@ -136,6 +136,7 @@ exports = [
   "kodecs_mpegts::schedule::demanded",
   "kodecs_mpegts::schedule::body",
   "kodecs_mpegts::schedule::elementary",
+  "kodecs_mpegts::schedule::impl-Turns::new",
   "kodecs_mpegts::schedule::arrange",
   "kodecs_mpegts::schedule::pcr_field",
   "kodecs_mpegts::schedule::with_pcr",
