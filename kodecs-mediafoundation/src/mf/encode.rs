@@ -37,6 +37,8 @@ pub struct Encoder {
 	codec_api: ICodecAPI,
 	config: Config,
 	applied: Applied,
+	/// The least rate buffer this MFT may get.
+	buffer_floor: NonZeroU32,
 	/// The device textures must belong to, if opened for textures.
 	device: Option<ID3D11Device>,
 	timestamps: Timestamps,
@@ -71,7 +73,7 @@ impl Encoder {
 	fn start(config: &Config, device: Option<&ID3D11Device>) -> Result<Self, Error> {
 		config.validate()?;
 		let com = Com::new()?;
-		let (mft, (codec_api, applied, manager)) = Mft::activate(
+		let (mft, (codec_api, applied, buffer_floor, manager)) = Mft::activate(
 			MFT_CATEGORY_VIDEO_ENCODER,
 			MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
 			MFVideoFormat_NV12,
@@ -87,12 +89,15 @@ impl Encoder {
 				// Binding a device can reset the settings, so it comes first. The MFT reads
 				// the settings when its output type is set, so those come next.
 				let manager = device.map(|device| mft.bind(device)).transpose()?;
-				let applied = configure(&codec_api, config)?;
+				let vendor = mft.vendor();
+				let codec = config.profile.codec();
+				let buffer_floor = policy::buffer_floor(vendor.as_deref(), codec, config.width, config.height);
+				let applied = configure(&codec_api, config, buffer_floor)?;
 				set_output_type(mft, config)?;
 				let input = picture_type(&MFVideoFormat_NV12, config)?;
 				// SAFETY: the MFT is live and takes its own reference to the media type.
 				unsafe { mft.SetInputType(0, &input, 0) }.map_err(win("set encoder input type"))?;
-				Ok((codec_api, applied, manager))
+				Ok((codec_api, applied, buffer_floor, manager))
 			},
 		)?;
 		let events = mft
@@ -106,6 +111,7 @@ impl Encoder {
 			codec_api,
 			config: *config,
 			applied,
+			buffer_floor,
 			device: device.cloned(),
 			timestamps: Timestamps::default(),
 			index: 0,
@@ -179,6 +185,7 @@ impl Encoder {
 			bitrate,
 			buffer,
 			self.config.frame_rate,
+			self.buffer_floor,
 		);
 		policy::apply(&writes, |knob, value| {
 			let (key, vouched, operation) = match knob {
@@ -391,7 +398,7 @@ impl Encoder {
 }
 
 /// Set the codec properties, returning the rate control that took effect.
-fn configure(api: &ICodecAPI, config: &Config) -> Result<Applied, Error> {
+fn configure(api: &ICodecAPI, config: &Config, buffer_floor: NonZeroU32) -> Result<Applied, Error> {
 	let (RateControl::Capped(bitrate) | RateControl::Constant(bitrate)) = config.rate_control;
 	let qp = |bound: Option<u8>, key| match bound {
 		Some(qp) if supports(api, key) => policy::check_qp(qp, range(api, key)).map(|()| Some(qp)),
@@ -401,7 +408,7 @@ fn configure(api: &ICodecAPI, config: &Config) -> Result<Applied, Error> {
 		mode: policy::select_mode(config.rate_control, modes(api))?,
 		bitrate,
 		buffer: supports(api, &CODECAPI_AVEncCommonBufferSize)
-			.then(|| policy::buffer_bytes(bitrate, config.frame_rate)),
+			.then(|| policy::buffer_bytes(bitrate, config.frame_rate, buffer_floor)),
 		min_qp: qp(config.min_qp, &CODECAPI_AVEncVideoMinQP)?,
 		max_qp: qp(config.max_qp, &CODECAPI_AVEncVideoMaxQP)?,
 	};

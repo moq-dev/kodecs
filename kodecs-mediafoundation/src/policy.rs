@@ -63,11 +63,33 @@ pub(crate) fn select_mode(request: RateControl, listed: Option<Modes>) -> Result
 	}
 }
 
-/// [`BUFFER_FRAMES`] of `bitrate` in bytes.
-pub(crate) fn buffer_bytes(bitrate: NonZeroU32, rate: FrameRate) -> NonZeroU32 {
+/// The least rate buffer, in bytes, to give `vendor`'s MFT. `vendor` is its
+/// `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`.
+///
+/// Intel's MFTs end the session where others overshoot, as measured on driver
+/// 32.0.101.9033:
+///
+/// - H.265 fails on a picture larger than the buffer. Noise can overrun one of
+///   half a byte per pixel, while more than three quarters rescues nothing else.
+///   That is half of raw 4:2:0, the least compression any H.265 level allows.
+/// - H.264 fits pictures to the buffer, but needs 2,000 bytes at low bitrates.
+///
+/// Other vendors get no floor. NVIDIA's MFTs need none, and one this large would
+/// let them run at twice the bitrate for a second.
+pub(crate) fn buffer_floor(vendor: Option<&str>, codec: Codec, width: NonZeroU32, height: NonZeroU32) -> NonZeroU32 {
+	let bytes = match (vendor, codec) {
+		(Some("VEN_8086"), Codec::H264) => 2_000,
+		(Some("VEN_8086"), Codec::H265) => (width.get() / 2).saturating_mul(height.get() / 2).saturating_mul(3),
+		_ => 1,
+	};
+	NonZeroU32::new(bytes).unwrap_or(NonZeroU32::MIN)
+}
+
+/// [`BUFFER_FRAMES`] of `bitrate` in bytes, but at least `floor`.
+pub(crate) fn buffer_bytes(bitrate: NonZeroU32, rate: FrameRate, floor: NonZeroU32) -> NonZeroU32 {
 	let bits = u128::from(bitrate.get()) * u128::from(BUFFER_FRAMES) * u128::from(rate.denominator.get());
 	let bytes = bits / (8 * u128::from(rate.numerator.get()));
-	NonZeroU32::new(u32::try_from(bytes).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
+	NonZeroU32::new(u32::try_from(bytes).unwrap_or(u32::MAX)).map_or(floor, |bytes| bytes.max(floor))
 }
 
 /// A rate-control property that a new bitrate changes.
@@ -87,7 +109,7 @@ pub(crate) struct Write {
 }
 
 /// The writes that move the MFT from `current` to `target`. `buffer` is the rate
-/// buffer in effect if the MFT lets it change now.
+/// buffer in effect if the MFT lets it change now, and never goes below `floor`.
 ///
 /// In between, the mean never passes the peak, and the buffer never holds fewer
 /// frames than at either end. Intel's H.265 MFT refuses pictures otherwise.
@@ -97,6 +119,7 @@ pub(crate) fn retune(
 	target: NonZeroU32,
 	buffer: Option<NonZeroU32>,
 	rate: FrameRate,
+	floor: NonZeroU32,
 ) -> Vec<Write> {
 	if target == current {
 		return Vec::new();
@@ -107,9 +130,10 @@ pub(crate) fn retune(
 		previous: current,
 	};
 	let peak = (mode == Mode::PeakConstrainedVbr).then(|| bitrate(Knob::Peak));
-	let buffer = buffer.map(|previous| Write {
+	let value = buffer_bytes(target, rate, floor);
+	let buffer = buffer.filter(|&previous| previous != value).map(|previous| Write {
 		knob: Knob::Buffer,
-		value: buffer_bytes(target, rate),
+		value,
 		previous,
 	});
 	let mut writes: Vec<Write> = [Some(bitrate(Knob::Mean)), peak, buffer]

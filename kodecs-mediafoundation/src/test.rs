@@ -1,7 +1,7 @@
 use super::*;
 use crate::policy::{
-	Crop, Interlace, Knob, Modes, Refusal, Refused, Timestamps, Write, apply, buffer_bytes, check_qp, crop,
-	holds_picture, is_keyframe, pack_nv12, refuse_fields, retune, select_mode,
+	Crop, Interlace, Knob, Modes, Refusal, Refused, Timestamps, Write, apply, buffer_bytes, buffer_floor, check_qp,
+	crop, holds_picture, is_keyframe, pack_nv12, refuse_fields, retune, select_mode,
 };
 
 fn nz(value: u32) -> NonZeroU32 {
@@ -67,14 +67,49 @@ fn mode_follows_what_the_mft_lists() {
 
 #[test]
 fn rate_buffer_holds_three_frames() {
-	assert_eq!(buffer_bytes(nz(2_400_000), fps(30, 1)), nz(30_000));
-	assert_eq!(buffer_bytes(nz(1), fps(30, 1)), nz(1));
-	assert_eq!(buffer_bytes(NonZeroU32::MAX, fps(1, u32::MAX)), NonZeroU32::MAX);
+	assert_eq!(buffer_bytes(nz(2_400_000), fps(30, 1), nz(1)), nz(30_000));
+	assert_eq!(buffer_bytes(nz(1), fps(30, 1), nz(1)), nz(1));
+	assert_eq!(buffer_bytes(NonZeroU32::MAX, fps(1, u32::MAX), nz(1)), NonZeroU32::MAX);
+}
+
+#[test]
+fn only_intel_needs_a_rate_buffer_floor() {
+	let floor = |vendor, codec| buffer_floor(vendor, codec, nz(640), nz(480));
+	let intel = Some("VEN_8086");
+	assert_eq!(floor(intel, Codec::H265), nz(230_400));
+	assert_eq!(floor(intel, Codec::H264), nz(2_000));
+	for vendor in [None, Some("VEN_10DE"), Some("VEN_1002")] {
+		for codec in [Codec::H264, Codec::H265] {
+			assert_eq!(floor(vendor, codec), nz(1));
+		}
+	}
+	assert_eq!(buffer_floor(intel, Codec::H265, nz(2), nz(2)), nz(3));
+	let most = buffer_floor(intel, Codec::H265, NonZeroU32::MAX, NonZeroU32::MAX);
+	assert_eq!(most, NonZeroU32::MAX);
+}
+
+#[test]
+fn a_low_bitrate_keeps_the_rate_buffer_floor() {
+	let (rate, floor) = (fps(30, 1), nz(230_400));
+	assert_eq!(buffer_bytes(nz(200_000), rate, floor), floor);
+	assert_eq!(buffer_bytes(nz(18_432_000), rate, floor), floor);
+	assert_eq!(buffer_bytes(nz(18_440_000), rate, floor), nz(230_500));
+
+	let buffer = |current, target| {
+		let previous = buffer_bytes(nz(current), rate, floor);
+		retune(Mode::Cbr, nz(current), nz(target), Some(previous), rate, floor)
+			.into_iter()
+			.find(|write| write.knob == Knob::Buffer)
+			.map(|write| (write.previous.get(), write.value.get()))
+	};
+	assert_eq!(buffer(24_000_000, 200_000), Some((300_000, 230_400)));
+	assert_eq!(buffer(200_000, 24_000_000), Some((230_400, 300_000)));
+	assert_eq!(buffer(200_000, 4_000_000), None, "the buffer stays at the floor");
 }
 
 /// The knobs a change from 2.4 Mbps writes, checking each value and its undo.
 fn retuned(mode: Mode, target: u32, buffer: Option<NonZeroU32>) -> Vec<Knob> {
-	let writes = retune(mode, nz(2_400_000), nz(target), buffer, fps(30, 1));
+	let writes = retune(mode, nz(2_400_000), nz(target), buffer, fps(30, 1), nz(1));
 	for write in &writes {
 		let expected = match write.knob {
 			Knob::Mean | Knob::Peak => (nz(target), nz(2_400_000)),
@@ -106,7 +141,7 @@ fn retuning_keeps_the_mean_under_the_peak_and_the_buffer_ample() {
 
 #[test]
 fn a_fixed_buffer_limits_the_bitrate() {
-	let bytes = buffer_bytes(nz(400_000), fps(30, 1));
+	let bytes = buffer_bytes(nz(400_000), fps(30, 1), nz(1));
 	assert!(holds_picture(bytes, nz(1_200_000), fps(30, 1)));
 	assert!(!holds_picture(bytes, nz(1_200_001), fps(30, 1)));
 	assert!(!holds_picture(bytes, nz(1_200_000), fps(30_000, 1001)));
@@ -138,7 +173,7 @@ fn a_refused_retune_is_undone_newest_first() {
 		(Mode::PeakConstrainedVbr, 800_000),
 		(Mode::Cbr, 800_000),
 	] {
-		let writes = retune(mode, nz(2_400_000), nz(target), Some(nz(30_000)), fps(30, 1));
+		let writes = retune(mode, nz(2_400_000), nz(target), Some(nz(30_000)), fps(30, 1), nz(1));
 		let made: Vec<_> = writes.iter().map(|write| (write.knob, write.value)).collect();
 		assert_eq!(play(&writes, &[], Refusal::Unchanged), (Ok(()), made.clone()));
 		for error in 0..writes.len() {

@@ -9,9 +9,9 @@ use windows::{
 			MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
 			MF_MT_SUBTYPE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
 			MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFSampleExtension_Discontinuity, MFShutdown, MFStartup,
-			MFT_ENUM_FLAG, MFT_MESSAGE_SET_D3D_MANAGER, MFT_MESSAGE_TYPE, MFT_OUTPUT_DATA_BUFFER,
-			MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
-			MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+			MFT_ENUM_FLAG, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_MESSAGE_SET_D3D_MANAGER, MFT_MESSAGE_TYPE,
+			MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+			MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
 		},
 		System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
 	},
@@ -246,6 +246,20 @@ impl Mft {
 			}
 		}
 		Err(failure.unwrap_or(Error::Unsupported("no Media Foundation MFT for this codec")))
+	}
+
+	/// The PCI vendor of a hardware MFT, such as `VEN_8086`.
+	fn vendor(&self) -> Option<String> {
+		let (mut text, mut len) = ([0; 16], 0);
+		// SAFETY: the MFT is live, and the out buffers live through the calls.
+		unsafe {
+			self.GetAttributes()
+				.and_then(|attributes| {
+					attributes.GetString(&MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &mut text, Some(&mut len))
+				})
+				.ok()?;
+		}
+		String::from_utf16(text.get(..len as usize)?).ok()
 	}
 
 	fn message(&self, message: MFT_MESSAGE_TYPE, operation: &'static str) -> Result<(), Error> {

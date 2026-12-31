@@ -2,9 +2,23 @@
 
 use kodecs_mediafoundation::{
 	Codec, Config, DecodedFrame, Decoder, EncodedFrame, Encoder, Error, FrameRate, Mode, Nv12Frame, Profile,
-	RateControl,
+	RateControl, Texture,
 };
 use std::num::NonZeroU32;
+use windows::Win32::{
+	Foundation::HMODULE,
+	Graphics::{
+		Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+		Direct3D11::{
+			D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+			D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+		},
+		Dxgi::{
+			Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+			CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+		},
+	},
+};
 
 /// Coded as 368 rows, so decoding has to crop.
 const SIZE: (u32, u32) = (640, 360);
@@ -288,6 +302,107 @@ fn raise(profile: Profile) {
 	assert!(encoder.applied().bitrate >= nz(1_000_000));
 }
 
+/// A device on each GPU, so that the preferred one does not hide the others.
+fn devices() -> Vec<(String, ID3D11Device)> {
+	// SAFETY: takes no pointers.
+	let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+	let mut devices = Vec::new();
+	for index in 0.. {
+		// SAFETY: the factory is live.
+		let adapter = match unsafe { factory.EnumAdapters1(index) } {
+			Ok(adapter) => adapter,
+			Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+			Err(error) => panic!("{error}"),
+		};
+		// SAFETY: the adapter is live.
+		let desc = unsafe { adapter.GetDesc1() }.unwrap();
+		if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+			continue;
+		}
+		let mut device = None;
+		// SAFETY: the adapter and out pointer live through the call.
+		unsafe {
+			D3D11CreateDevice(
+				&adapter,
+				D3D_DRIVER_TYPE_UNKNOWN,
+				HMODULE::default(),
+				D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+				None,
+				D3D11_SDK_VERSION,
+				Some(&mut device),
+				None,
+				None,
+			)
+		}
+		.unwrap();
+		let name = String::from_utf16_lossy(&desc.Description);
+		devices.push((name.trim_end_matches('\0').to_owned(), device.unwrap()));
+	}
+	assert!(!devices.is_empty(), "no GPU");
+	devices
+}
+
+fn upload(device: &ID3D11Device, (width, height): (u32, u32), nv12: &[u8]) -> Texture {
+	assert_eq!(nv12.len(), (width * height * 3 / 2) as usize);
+	let desc = D3D11_TEXTURE2D_DESC {
+		Width: width,
+		Height: height,
+		MipLevels: 1,
+		ArraySize: 1,
+		Format: DXGI_FORMAT_NV12,
+		SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+		Usage: D3D11_USAGE_DEFAULT,
+		BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+		..Default::default()
+	};
+	let data = D3D11_SUBRESOURCE_DATA {
+		pSysMem: nv12.as_ptr().cast(),
+		SysMemPitch: width,
+		SysMemSlicePitch: 0,
+	};
+	let mut texture = None;
+	// SAFETY: `data` covers both planes at this pitch, and all pointers live through the call.
+	unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
+	Texture::new(texture.unwrap()).unwrap()
+}
+
+/// Every GPU survives pictures far larger than the bitrate, whether it opened at
+/// that bitrate or was cut to it.
+fn noisy(profile: Profile, bitrate: u32) {
+	const COUNT: u32 = 30;
+	let size = (640, 480);
+	for (name, device) in devices() {
+		for opened in [bitrate, 4_000_000] {
+			let mut config = config(profile, size);
+			config.rate_control = RateControl::Capped(nz(opened));
+			let mut encoder = Encoder::open_d3d11(&config, &device).unwrap_or_else(|error| panic!("{name}: {error}"));
+			match encoder.set_bitrate(nz(bitrate)) {
+				Ok(()) => assert_eq!(encoder.applied().bitrate, nz(bitrate)),
+				// Intel's H.264 MFT cannot, and has to go on as it was.
+				Err(error) => assert!(matches!(error, Error::Unsupported(_)), "{name}: {error}"),
+			}
+			eprintln!("{name}: {:?}", encoder.applied());
+			let mut encoded = Vec::new();
+			for index in 0..COUNT {
+				let texture = upload(&device, size, &busy(size, index));
+				let units = encoder.encode_texture(&texture, stamp(index), false);
+				encoded.extend(units.unwrap_or_else(|error| panic!("{name} from {opened}, picture {index}: {error}")));
+			}
+			encoded.extend(encoder.flush().unwrap());
+			let decoded = decode(&mut Decoder::open(profile.codec()).unwrap(), &encoded);
+			assert_eq!(
+				decoded.iter().map(|frame| frame.timestamp).collect::<Vec<_>>(),
+				(0..COUNT).map(stamp).collect::<Vec<_>>()
+			);
+			for (frame, index) in decoded.iter().zip(0..) {
+				assert_eq!((frame.texture.width().get(), frame.texture.height().get()), size);
+				let psnr = psnr(&busy(size, index), &frame.texture.to_nv12().unwrap());
+				assert!(psnr > 12.0, "{name} from {opened}, picture {index}: {psnr:.1} dB");
+			}
+		}
+	}
+}
+
 /// Hostile input yields an error or no picture, and never hangs or runs away.
 fn garbage(codec: Codec) {
 	let mut decoder = Decoder::open(codec).unwrap();
@@ -384,6 +499,8 @@ hardware! {
 	h265_retune_constant: retune(Profile::H265Main, RateControl::Constant);
 	h264_raise: raise(Profile::H264High);
 	h265_raise: raise(Profile::H265Main);
+	h264_noisy_low_bitrate: noisy(Profile::H264High, 100_000);
+	h265_noisy_low_bitrate: noisy(Profile::H265Main, 200_000);
 	h264_garbage: garbage(Codec::H264);
 	h265_garbage: garbage(Codec::H265);
 }
