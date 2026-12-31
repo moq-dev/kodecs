@@ -116,4 +116,3 @@ Pre-publish blocker: finish before removing `release = false` for
 ## Related
 
 - [#852](https://github.com/moq-dev/kodecs/pull/852) - PR that created `kodecs-mediafoundation`
-- [kodecs-mediafoundation-set-bitrate](/quest/m2/platform-hw-backends/kodecs-mediafoundation-set-bitrate.md) - sibling `kodecs-mediafoundation` follow-up for `moq-video` parity

@@ -69,6 +69,103 @@ pub(crate) fn buffer_bytes(bitrate: NonZeroU32, rate: FrameRate) -> NonZeroU32 {
 	NonZeroU32::new(u32::try_from(bytes).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
 }
 
+/// A rate-control property that a new bitrate changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Knob {
+	Mean,
+	Peak,
+	Buffer,
+}
+
+/// One property change, with the value that undoes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Write {
+	pub knob: Knob,
+	pub value: NonZeroU32,
+	pub previous: NonZeroU32,
+}
+
+/// The writes that move the MFT from `current` to `target`. `buffer` is the rate
+/// buffer in effect if the MFT lets it change now.
+///
+/// In between, the mean never passes the peak, and the buffer never holds fewer
+/// frames than at either end. Intel's H.265 MFT refuses pictures otherwise.
+pub(crate) fn retune(
+	mode: Mode,
+	current: NonZeroU32,
+	target: NonZeroU32,
+	buffer: Option<NonZeroU32>,
+	rate: FrameRate,
+) -> Vec<Write> {
+	if target == current {
+		return Vec::new();
+	}
+	let bitrate = |knob| Write {
+		knob,
+		value: target,
+		previous: current,
+	};
+	let peak = (mode == Mode::PeakConstrainedVbr).then(|| bitrate(Knob::Peak));
+	let buffer = buffer.map(|previous| Write {
+		knob: Knob::Buffer,
+		value: buffer_bytes(target, rate),
+		previous,
+	});
+	let mut writes: Vec<Write> = [Some(bitrate(Knob::Mean)), peak, buffer]
+		.into_iter()
+		.flatten()
+		.collect();
+	if target > current {
+		writes.reverse();
+	}
+	writes
+}
+
+/// Whether a buffer of `bytes` holds an average picture. One that does not caps
+/// the stream below `bitrate`.
+pub(crate) fn holds_picture(bytes: NonZeroU32, bitrate: NonZeroU32, rate: FrameRate) -> bool {
+	let bits = |value: NonZeroU32, scale: NonZeroU32| u128::from(value.get()) * u128::from(scale.get());
+	bits(bitrate, rate.denominator) <= 8 * bits(bytes, rate.numerator)
+}
+
+/// Why a write failed, and what it left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal<E> {
+	/// The property keeps its value.
+	Unchanged(E),
+	/// The property may hold any value, so it needs undoing too.
+	Unknown(E),
+}
+
+/// The error of the write the MFT refused, and whether going back worked.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refused<E> {
+	pub error: E,
+	pub restored: bool,
+}
+
+/// Make every write, or once one is refused undo those that may have landed,
+/// newest first.
+pub(crate) fn apply<E>(
+	writes: &[Write],
+	mut set: impl FnMut(Knob, NonZeroU32) -> Result<(), Refusal<E>>,
+) -> Result<(), Refused<E>> {
+	for (index, write) in writes.iter().enumerate() {
+		if let Err(refusal) = set(write.knob, write.value) {
+			let (error, landed) = match refusal {
+				Refusal::Unchanged(error) => (error, index),
+				Refusal::Unknown(error) => (error, index + 1),
+			};
+			let restored = writes[..landed]
+				.iter()
+				.rev()
+				.all(|made| set(made.knob, made.previous).is_ok());
+			return Err(Refused { error, restored });
+		}
+	}
+	Ok(())
+}
+
 /// Refuse a requested QP bound outside the range the MFT advertises.
 pub(crate) fn check_qp(qp: u8, range: Option<(u32, u32)>) -> Result<(), Error> {
 	match range {

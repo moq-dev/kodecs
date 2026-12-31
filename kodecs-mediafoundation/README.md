@@ -5,7 +5,8 @@ H.264 and H.265 hardware video through Windows Media Foundation, using the
 
 - `Encoder` runs the GPU vendor's encoder on packed or strided NV12 from memory,
   or on Direct3D 11 textures without a copy. It reports the rate control the
-  driver accepted.
+  driver accepted, and `set_bitrate` changes the bitrate without
+  reopening or asking for a keyframe.
 - `Decoder` decodes on the GPU into NV12 textures of its own, cropped to the
   visible picture. `Texture::to_nv12` copies one to memory. H.265 needs
   Microsoft's HEVC Video Extensions.

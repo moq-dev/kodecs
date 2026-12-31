@@ -97,7 +97,8 @@ pub struct Applied {
 	pub mode: Mode,
 	/// Mean bitrate in bits per second.
 	pub bitrate: NonZeroU32,
-	/// Rate control buffer in bytes, three frames of the bitrate. `None` if the
+	/// Rate control buffer in bytes: three frames of the bitrate at open, or of the
+	/// last change of bitrate if the MFT can resize it while encoding. `None` if the
 	/// MFT keeps its own.
 	pub buffer: Option<NonZeroU32>,
 	/// The requested minimum QP. `None` if unset or the MFT has no such control.

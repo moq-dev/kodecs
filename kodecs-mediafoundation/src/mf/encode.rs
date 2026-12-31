@@ -1,12 +1,12 @@
 use super::{Com, Lock, Mft, Step, Texture, media_type, memory, pack, sample, subtype, timestamp, win};
 use crate::{
 	Applied, Color, Config, EncodedFrame, Error, Mode, Nv12Frame, Profile, RateControl, nv12_len,
-	policy::{self, Modes, Timestamps},
+	policy::{self, Knob, Modes, Refusal, Timestamps},
 };
 use std::{ffi::c_void, num::NonZeroU32, ptr};
 use windows::{
 	Win32::{
-		Foundation::S_OK,
+		Foundation::{E_NOTIMPL, S_OK},
 		Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
 		Media::MediaFoundation::{
 			CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
@@ -118,9 +118,96 @@ impl Encoder {
 		})
 	}
 
-	/// The rate control the MFT accepted.
+	/// The rate control the MFT accepted, at open or in the last
+	/// [`set_bitrate`](Self::set_bitrate).
 	pub fn applied(&self) -> Applied {
 		self.applied
+	}
+
+	/// Hold the stream to another bitrate, in bits per second, from about the next
+	/// picture. The mode stays the same.
+	///
+	/// Never asks for a keyframe or restarts the stream. A driver may still insert
+	/// a keyframe of its own: Intel's H.265 MFT does at every change in
+	/// [`Mode::PeakConstrainedVbr`], so there, change the bitrate sparingly.
+	/// [`EncodedFrame::keyframe`] tells.
+	///
+	/// The rate buffer keeps its size unless the MFT says it can change while
+	/// encoding, as [`applied`](Self::applied) reports. NVIDIA's cannot, which
+	/// limits a session to about three times the bitrate it opened with.
+	///
+	/// # Errors
+	///
+	/// [`Error::Unsupported`] if the MFT cannot change its bitrate while encoding,
+	/// ignores this one, or has a fixed rate buffer too small for it, and [`Error::Windows`] if it refuses it. Both keep the
+	/// previous bitrate, and the session goes on unless the MFT also refuses to go
+	/// back to it. Then, as after any failed operation, calls return
+	/// [`Error::Ended`].
+	pub fn set_bitrate(&mut self, bitrate: NonZeroU32) -> Result<(), Error> {
+		if self.ended {
+			return Err(Error::Ended);
+		}
+		if bitrate == self.applied.bitrate {
+			return Ok(());
+		}
+		let api = &self.codec_api;
+		let mean = modifiable(api, &CODECAPI_AVEncCommonMeanBitRate);
+		let peak = match self.applied.mode {
+			Mode::PeakConstrainedVbr => modifiable(api, &CODECAPI_AVEncCommonMaxBitRate),
+			Mode::Cbr => mean,
+		};
+		// An MFT that cannot say has to show each change, so it must be readable.
+		let fixed = |key, answer: Option<bool>| answer == Some(false) || (answer.is_none() && get(api, key).is_none());
+		if fixed(&CODECAPI_AVEncCommonMeanBitRate, mean)
+			|| (self.applied.mode == Mode::PeakConstrainedVbr && fixed(&CODECAPI_AVEncCommonMaxBitRate, peak))
+		{
+			return Err(Error::Unsupported("the MFT cannot change its bitrate while encoding"));
+		}
+		let resizable = modifiable(api, &CODECAPI_AVEncCommonBufferSize) == Some(true);
+		let buffer = self.applied.buffer.filter(|_| resizable);
+		if let Some(bytes) = self.applied.buffer
+			&& !resizable
+			&& !policy::holds_picture(bytes, bitrate, self.config.frame_rate)
+		{
+			return Err(Error::Unsupported(
+				"the rate buffer is too small for this bitrate and the MFT cannot grow it while encoding",
+			));
+		}
+		let writes = policy::retune(
+			self.applied.mode,
+			self.applied.bitrate,
+			bitrate,
+			buffer,
+			self.config.frame_rate,
+		);
+		policy::apply(&writes, |knob, value| {
+			let (key, vouched, operation) = match knob {
+				Knob::Mean => (&CODECAPI_AVEncCommonMeanBitRate, mean, "change mean bitrate"),
+				Knob::Peak => (&CODECAPI_AVEncCommonMaxBitRate, peak, "change peak bitrate"),
+				Knob::Buffer => (&CODECAPI_AVEncCommonBufferSize, Some(true), "change rate buffer"),
+			};
+			set(api, key, value.get(), operation).map_err(Refusal::Unchanged)?;
+			// An MFT may accept a value and ignore it, so one that did not vouch
+			// for the change has to show it.
+			if vouched.is_none() && get(api, key) != Some(value.get()) {
+				return Err(Refusal::Unknown(Error::Unsupported(
+					"the MFT did not take the new bitrate",
+				)));
+			}
+			Ok(())
+		})
+		.map_err(|refused| {
+			self.ended = !refused.restored;
+			refused.error
+		})?;
+		// A stream change sets the output type from the config again.
+		let (RateControl::Capped(configured) | RateControl::Constant(configured)) = &mut self.config.rate_control;
+		*configured = bitrate;
+		self.applied.bitrate = bitrate;
+		if let Some(write) = writes.iter().find(|write| write.knob == Knob::Buffer) {
+			self.applied.buffer = Some(write.value);
+		}
+		Ok(())
 	}
 
 	/// Encode a picture from memory, returning every access unit now ready.
@@ -359,6 +446,20 @@ fn set(api: &ICodecAPI, key: &GUID, value: impl Into<VARIANT>, operation: &'stat
 fn supports(api: &ICodecAPI, key: &GUID) -> bool {
 	// SAFETY: calls the live interface's own vtable entry with a live GUID.
 	unsafe { (Interface::vtable(api).IsSupported)(Interface::as_raw(api), key) == S_OK }
+}
+
+/// Whether `key` can change now, or `None` from an MFT that does not implement
+/// the question, as NVIDIA's do not. Like [`supports`], only `S_OK` means yes.
+fn modifiable(api: &ICodecAPI, key: &GUID) -> Option<bool> {
+	// SAFETY: calls the live interface's own vtable entry with a live GUID.
+	let answer = unsafe { (Interface::vtable(api).IsModifiable)(Interface::as_raw(api), key) };
+	(answer != E_NOTIMPL).then_some(answer == S_OK)
+}
+
+/// The value the MFT reports for `key`, if it does.
+fn get(api: &ICodecAPI, key: &GUID) -> Option<u32> {
+	// SAFETY: the interface and GUID are live, and the VARIANT clears itself on drop.
+	u32::try_from(&unsafe { api.GetValue(key) }.ok()?).ok()
 }
 
 /// The range the MFT advertises for `key`, if it does.

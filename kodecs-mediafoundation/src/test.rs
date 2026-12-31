@@ -1,5 +1,8 @@
 use super::*;
-use crate::policy::{Crop, Modes, Timestamps, buffer_bytes, check_qp, crop, is_keyframe, pack_nv12, select_mode};
+use crate::policy::{
+	Crop, Knob, Modes, Refusal, Refused, Timestamps, Write, apply, buffer_bytes, check_qp, crop, holds_picture,
+	is_keyframe, pack_nv12, retune, select_mode,
+};
 
 fn nz(value: u32) -> NonZeroU32 {
 	NonZeroU32::new(value).unwrap()
@@ -67,6 +70,95 @@ fn rate_buffer_holds_three_frames() {
 	assert_eq!(buffer_bytes(nz(2_400_000), fps(30, 1)), nz(30_000));
 	assert_eq!(buffer_bytes(nz(1), fps(30, 1)), nz(1));
 	assert_eq!(buffer_bytes(NonZeroU32::MAX, fps(1, u32::MAX)), NonZeroU32::MAX);
+}
+
+/// The knobs a change from 2.4 Mbps writes, checking each value and its undo.
+fn retuned(mode: Mode, target: u32, buffer: Option<NonZeroU32>) -> Vec<Knob> {
+	let writes = retune(mode, nz(2_400_000), nz(target), buffer, fps(30, 1));
+	for write in &writes {
+		let expected = match write.knob {
+			Knob::Mean | Knob::Peak => (nz(target), nz(2_400_000)),
+			Knob::Buffer => (nz(target / 80), buffer.unwrap()),
+		};
+		assert_eq!((write.value, write.previous), expected, "{write:?}");
+	}
+	writes.iter().map(|write| write.knob).collect()
+}
+
+#[test]
+fn retuning_keeps_the_mean_under_the_peak_and_the_buffer_ample() {
+	use Knob::{Buffer, Mean, Peak};
+	let buffer = Some(nz(30_000));
+	let vbr = Mode::PeakConstrainedVbr;
+	assert_eq!(retuned(vbr, 4_000_000, buffer), [Buffer, Peak, Mean]);
+	assert_eq!(retuned(vbr, 800_000, buffer), [Mean, Peak, Buffer]);
+	assert_eq!(retuned(vbr, 4_000_000, None), [Peak, Mean]);
+	assert_eq!(retuned(vbr, 800_000, None), [Mean, Peak]);
+	assert_eq!(retuned(Mode::Cbr, 4_000_000, buffer), [Buffer, Mean]);
+	assert_eq!(retuned(Mode::Cbr, 800_000, buffer), [Mean, Buffer]);
+	for target in [4_000_000, 800_000] {
+		assert_eq!(retuned(Mode::Cbr, target, None), [Mean]);
+	}
+	for mode in [vbr, Mode::Cbr] {
+		assert_eq!(retuned(mode, 2_400_000, buffer), []);
+	}
+}
+
+#[test]
+fn a_fixed_buffer_limits_the_bitrate() {
+	let bytes = buffer_bytes(nz(400_000), fps(30, 1));
+	assert!(holds_picture(bytes, nz(1_200_000), fps(30, 1)));
+	assert!(!holds_picture(bytes, nz(1_200_001), fps(30, 1)));
+	assert!(!holds_picture(bytes, nz(1_200_000), fps(30_000, 1001)));
+	assert!(!holds_picture(NonZeroU32::MAX, NonZeroU32::MAX, fps(1, u32::MAX)));
+}
+
+/// What came of a retune, and every call it made.
+type Played = (Result<(), Refused<usize>>, Vec<(Knob, NonZeroU32)>);
+
+/// Play `writes` against an MFT that refuses the calls numbered in `refuse`.
+fn play(writes: &[Write], refuse: &[usize], refusal: fn(usize) -> Refusal<usize>) -> Played {
+	let mut calls = Vec::new();
+	let outcome = apply(writes, |knob, value| {
+		let call = calls.len();
+		calls.push((knob, value));
+		if refuse.contains(&call) {
+			Err(refusal(call))
+		} else {
+			Ok(())
+		}
+	});
+	(outcome, calls)
+}
+
+#[test]
+fn a_refused_retune_is_undone_newest_first() {
+	for (mode, target) in [
+		(Mode::PeakConstrainedVbr, 4_000_000),
+		(Mode::PeakConstrainedVbr, 800_000),
+		(Mode::Cbr, 800_000),
+	] {
+		let writes = retune(mode, nz(2_400_000), nz(target), Some(nz(30_000)), fps(30, 1));
+		let made: Vec<_> = writes.iter().map(|write| (write.knob, write.value)).collect();
+		assert_eq!(play(&writes, &[], Refusal::Unchanged), (Ok(()), made.clone()));
+		for error in 0..writes.len() {
+			// A write that may have landed is undone along with those before it.
+			for (refusal, landed) in [
+				(Refusal::Unchanged as fn(usize) -> _, error),
+				(Refusal::Unknown, error + 1),
+			] {
+				let undone = writes[..landed].iter().rev().map(|write| (write.knob, write.previous));
+				let calls: Vec<_> = made[..=error].iter().copied().chain(undone).collect();
+				let restored = Err(Refused { error, restored: true });
+				assert_eq!(play(&writes, &[error], refusal), (restored, calls.clone()));
+				// An undo can be refused too, and the first error still wins.
+				for undo in error + 1..calls.len() {
+					let stuck = Err(Refused { error, restored: false });
+					assert_eq!(play(&writes, &[error, undo], refusal), (stuck, calls[..=undo].to_vec()));
+				}
+			}
+		}
+	}
 }
 
 #[test]

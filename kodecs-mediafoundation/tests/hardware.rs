@@ -194,6 +194,99 @@ fn settings(profile: Profile) {
 	);
 }
 
+/// Blocky noise that changes every picture, so up to about 2 Mbps the bitrate and
+/// not the content limits its size.
+fn busy((width, height): (u32, u32), index: u32) -> Vec<u8> {
+	let mut state = index.wrapping_mul(0x9e37_79b9) | 1;
+	let blocks: Vec<u8> = (0..(width / 8 + 1) * (height / 8 + 1))
+		.map(|_| {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			(48 + state % 160) as u8
+		})
+		.collect();
+	let luma = (0..height).flat_map(|y| {
+		let row = &blocks[(y / 8 * (width / 8 + 1)) as usize..];
+		(0..width).map(move |x| row[(x / 8) as usize])
+	});
+	luma.chain((0..width * height / 2).map(|_| 128)).collect()
+}
+
+/// Pictures per bitrate. The first second of each may still converge.
+const SPAN: u32 = 90;
+
+/// Encode `SPAN` busy pictures from `start` on, checking that they average the
+/// applied bitrate.
+fn hold(encoder: &mut Encoder, start: u32) -> Vec<EncodedFrame> {
+	let mut encoded = Vec::new();
+	for index in start..start + SPAN {
+		let data = busy(SIZE, index);
+		encoded.extend(encoder.encode(frame(SIZE, &data), stamp(index), false).unwrap());
+	}
+	let applied = encoder.applied();
+	let settled = &encoded[30..];
+	let bits = settled.iter().map(|unit| unit.data.len() * 8).sum::<usize>();
+	let measured = bits as f64 * 30.0 / settled.len() as f64;
+	eprintln!("{applied:?}: measured {measured:.0}");
+	let ratio = measured / f64::from(applied.bitrate.get());
+	assert!((0.7..1.3).contains(&ratio), "{applied:?}: measured {measured:.0}");
+	encoded
+}
+
+/// The bitrate follows each change without a keyframe. Only an H.265 driver told
+/// to move its peak may insert one, right at the change.
+fn retune(profile: Profile, rate_control: fn(NonZeroU32) -> RateControl) {
+	let mut config = config(profile, SIZE);
+	config.rate_control = rate_control(nz(1_600_000));
+	config.gop = Some(nz(10_000));
+	let mut encoder = Encoder::open(&config).unwrap();
+	let opened = encoder.applied();
+	let mut encoded = Vec::new();
+	for (span, rate) in (0..).zip([1_600_000, 800_000, 2_000_000, 1_000_000]) {
+		// Repeating a change is harmless.
+		for _ in 0..2 {
+			encoder.set_bitrate(nz(rate)).unwrap();
+		}
+		let applied = encoder.applied();
+		assert_eq!((applied.mode, applied.bitrate), (opened.mode, nz(rate)));
+		// Three frames at 30 per second, or as opened if the MFT cannot change it.
+		let scaled = opened.buffer.map(|_| nz(rate / 80));
+		assert!([opened.buffer, scaled].contains(&applied.buffer), "{applied:?}");
+		encoded.extend(hold(&mut encoder, span * SPAN));
+	}
+	encoded.extend(encoder.flush().unwrap());
+	assert_eq!(encoded.len(), 4 * SPAN as usize);
+	let may_insert = profile == Profile::H265Main && opened.mode == Mode::PeakConstrainedVbr;
+	for (index, unit) in encoded.iter().enumerate() {
+		let inserted = may_insert && index % SPAN as usize == 0;
+		assert!(unit.keyframe == (index == 0) || inserted, "picture {index}");
+	}
+}
+
+/// A raise the opening rate buffer cannot carry either grows the buffer or is
+/// refused, never reported and then missed.
+fn raise(profile: Profile) {
+	let mut config = config(profile, SIZE);
+	config.rate_control = RateControl::Capped(nz(500_000));
+	let mut encoder = Encoder::open(&config).unwrap();
+	let mut next = 0;
+	for rate in [1_000_000, 2_000_000] {
+		let before = encoder.applied();
+		match encoder.set_bitrate(nz(rate)) {
+			Ok(()) => assert_eq!(encoder.applied().bitrate, nz(rate)),
+			Err(error) => {
+				eprintln!("{rate}: {error}");
+				assert!(matches!(error, Error::Unsupported(_)), "{error}");
+				assert_eq!(encoder.applied(), before);
+			}
+		}
+		hold(&mut encoder, next);
+		next += SPAN;
+	}
+	assert!(encoder.applied().bitrate >= nz(1_000_000));
+}
+
 /// Hostile input yields an error or no picture, and never hangs or runs away.
 fn garbage(codec: Codec) {
 	let mut decoder = Decoder::open(codec).unwrap();
@@ -235,6 +328,12 @@ hardware! {
 	h265_restart: restart(Profile::H265Main);
 	h264_settings: settings(Profile::H264High);
 	h265_settings: settings(Profile::H265Main);
+	h264_retune_capped: retune(Profile::H264High, RateControl::Capped);
+	h264_retune_constant: retune(Profile::H264High, RateControl::Constant);
+	h265_retune_capped: retune(Profile::H265Main, RateControl::Capped);
+	h265_retune_constant: retune(Profile::H265Main, RateControl::Constant);
+	h264_raise: raise(Profile::H264High);
+	h265_raise: raise(Profile::H265Main);
 	h264_garbage: garbage(Codec::H264);
 	h265_garbage: garbage(Codec::H265);
 }
