@@ -740,6 +740,9 @@ dependencies = [
 [[package]]
 name = "kodecs-flv"
 version = "0.2.0"
+dependencies = [
+ "klaw",
+]
 
 [[package]]
 name = "kodecs-h264"

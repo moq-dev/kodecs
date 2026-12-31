@@ -89,10 +89,17 @@ general AMF0 decoder for RTMP data messages with several arguments, such as
 ## Verification
 
 Rattle proves termination and absence of panics for the native MIR of
-`src/file.rt`, `src/media.rt` and `src/script.rt`. The proof excludes the
-translation to Rust, generated runtime, safe slice and allocation adapters
-and wire compatibility. Tests and fuzz targets check those separately.
-Git builds emit Rust from the recorded MIR. The packaged crate includes the
-generated source and builds offline with plain Cargo.
+`src/file.rt`, `src/media.rt` and `src/script.rt`, which choose every packet
+type and layout and validate every record before the Rust adapters see one.
+It also proves that script nesting stays within its 16 containers, that no
+written message passes the 24-bit size limit, and that `read_track` and
+`write_track` agree with one description of a record's bytes
+(`specs/Lib.antt`), so a parsed record encodes to the bytes it came from.
+The proof excludes the translation to Rust, generated runtime, safe slice and
+allocation adapters and message headers' wire compatibility. Tests, bounded
+`klaw` models of tracks and script values and fuzz targets check those
+separately. Git builds emit Rust from the recorded MIR. The packaged crate
+includes the generated source and builds offline with plain Cargo.
 
-The native-Rattle framing and media modules are certified with `specs/Allows.antt` as `no_more` paths. Their MIR permits no heap allocation or system call. The thin Rust adapters remain covered by the crate tests.
+All of the core is certified with `specs/Allows.antt` as `no_more`. Its MIR
+permits no heap allocation or system call.

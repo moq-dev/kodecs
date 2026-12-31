@@ -1,6 +1,6 @@
 use crate::api::{
-	self, Layout, Media, MediaHeader, Packet, Record, check_argument, header, media_header, read_track, script_header,
-	tag, write_header, write_script_header, write_tag, write_track,
+	self, Layout, Record, header, read_track, tag, write_audio, write_header, write_script, write_tag, write_track,
+	write_video,
 };
 
 /// Why FLV bytes or fields were refused.
@@ -177,24 +177,10 @@ pub struct Script<'a> {
 	pub argument: &'a [u8],
 }
 
-fn validate_script_argument(name: &[u8], argument: &[u8]) -> Result<(), Error> {
-	if name == b"@setDataFrame" {
-		let n = script_header(argument).map_err(Error::from_core)?;
-		if &argument[3..n] != b"onMetaData" {
-			return Err(Error::Script);
-		}
-		check_argument(&argument[n..]).map_err(Error::from_core)?;
-	} else {
-		check_argument(argument).map_err(Error::from_core)?;
-	}
-	Ok(())
-}
-
 impl<'a> Script<'a> {
 	/// Parse and validate one ScriptData body without copying it.
 	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
-		let n = script_header(body).map_err(Error::from_core)?;
-		validate_script_argument(&body[3..n], &body[n..])?;
+		let n = api::script(body).map_err(Error::from_core)?;
 		Ok(Self {
 			name: &body[3..n],
 			argument: &body[n..],
@@ -203,8 +189,7 @@ impl<'a> Script<'a> {
 
 	/// Encode a validated ScriptData body.
 	pub fn encode(self) -> Result<Vec<u8>, Error> {
-		let prefix = write_script_header(self.name.len(), self.argument.len()).map_err(Error::from_core)?;
-		validate_script_argument(self.name, self.argument)?;
+		let prefix = write_script(self.name, self.argument).map_err(Error::from_core)?;
 		Ok([prefix.as_slice(), self.name, self.argument].concat())
 	}
 }
@@ -378,13 +363,7 @@ pub struct TrackList<'a, T>(Source<'a, T>);
 #[derive(Clone, Copy, Debug)]
 enum Source<'a, T> {
 	Slice(&'a [T]),
-	Wire { header: MediaHeader, bytes: &'a [u8] },
-}
-
-fn split(header: MediaHeader, bytes: &[u8]) -> Result<(Record, &[u8], &[u8]), Error> {
-	let record = read_track(header, bytes).map_err(Error::from_core)?;
-	let (data, tail) = bytes.split_at(record.end);
-	Ok((record, &data[record.start..], tail))
+	Wire { header: api::Tracks, bytes: &'a [u8] },
 }
 
 impl<'a, T: DecodeTrack<'a>> TrackList<'a, T> {
@@ -394,19 +373,6 @@ impl<'a, T: DecodeTrack<'a>> TrackList<'a, T> {
 			return Err(Error::Packet);
 		}
 		Ok(Self(Source::Slice(tracks)))
-	}
-
-	fn parse(header: MediaHeader, bytes: &'a [u8]) -> Result<Self, Error> {
-		// Require a first record and check the entire tail before exposing any
-		// track, without allocating storage proportional to a peer's input.
-		let mut cursor = bytes;
-		loop {
-			cursor = split(header, cursor)?.2;
-			if cursor.is_empty() {
-				break;
-			}
-		}
-		Ok(Self(Source::Wire { header, bytes }))
 	}
 
 	/// Read the records in wire order without copying payload bytes.
@@ -422,13 +388,14 @@ impl<'a, T: DecodeTrack<'a>> TrackList<'a, T> {
 				if bytes.is_empty() {
 					return None;
 				}
-				let (record, payload, tail) = split(*header, bytes).expect("validated immutable records");
+				let record = read_track(*header, bytes).expect("validated immutable records");
+				let (data, tail) = bytes.split_at(record.end);
 				*bytes = tail;
 				Some(T::decode_track(
 					record.id,
 					FourCC(record.codec),
 					record.composition_time,
-					payload,
+					&data[record.start..],
 				))
 			}
 		})
@@ -505,70 +472,66 @@ mod sealed {
 
 use sealed::{DecodeTrack, Payload};
 
-fn parse_tracks<'a, D: Payload<'a>>(header: MediaHeader, bytes: &'a [u8]) -> Result<Tracks<'a, D>, Error> {
+/// Borrow the records that the core validated.
+fn parse_tracks<'a, D: Payload<'a>>(header: api::Tracks, first: Record, bytes: &'a [u8]) -> Tracks<'a, D> {
 	let codec = FourCC(header.codec);
-	Ok(match header.layout {
-		Layout::Legacy(_) => return Err(Error::Packet),
-		Layout::Single | Layout::OneTrack => {
-			let (record, payload, _) = split(header, bytes)?;
-			let data = D::decode(record.composition_time, payload);
-			if header.layout == Layout::Single {
-				Tracks::Single { codec, data }
-			} else {
-				Tracks::OneTrack {
-					codec,
-					id: record.id,
-					data,
-				}
-			}
-		}
+	let data = D::decode(first.composition_time, &bytes[first.start..first.end]);
+	match header.layout {
+		Layout::Single => Tracks::Single { codec, data },
+		Layout::OneTrack => Tracks::OneTrack {
+			codec,
+			id: first.id,
+			data,
+		},
 		Layout::ManyTracks => Tracks::ManyTracks {
 			codec,
-			tracks: TrackList::parse(header, bytes)?,
+			tracks: TrackList(Source::Wire { header, bytes }),
 		},
 		Layout::ManyCodecs => Tracks::ManyCodecs {
-			tracks: TrackList::parse(header, bytes)?,
+			tracks: TrackList(Source::Wire { header, bytes }),
 		},
-	})
+	}
 }
 
-fn append(out: &mut Vec<u8>, header: MediaHeader, id: u8, (cts, payload): (i32, &[u8])) -> Result<(), Error> {
-	let (prefix, prefix_len) =
-		write_track(header, out.is_empty(), id, header.codec, cts, payload.len()).map_err(Error::from_core)?;
-	if prefix_len + payload.len() > 0xff_ffff - out.len() {
-		return Err(Error::TooLarge);
-	}
-	out.extend_from_slice(&prefix[..prefix_len]);
+/// What the core makes of a header: how to write its records, its bytes and their count.
+type Start = Result<(api::Tracks, [u8; 6], usize), api::Error>;
+
+fn append<'a>(out: &mut Vec<u8>, header: api::Tracks, id: u8, data: impl Payload<'a>) -> Result<(), Error> {
+	let (cts, payload) = data.parts();
+	let (prefix, size) = write_track(header, out.len(), id, cts, payload.len()).map_err(Error::from_core)?;
+	out.extend_from_slice(&prefix[..size]);
 	out.extend_from_slice(payload);
 	Ok(())
 }
 
-fn encode_tracks<'a, D: Payload<'a>>(media: Media, packet: Packet, tracks: Tracks<'a, D>) -> Result<Vec<u8>, Error> {
-	let mut out = Vec::new();
-	let mut write = |layout, codec: FourCC, id, data: D| {
-		append(
-			&mut out,
-			MediaHeader {
-				media,
-				layout,
-				packet,
-				codec: codec.0,
-			},
-			id,
-			data.parts(),
-		)
+fn encode_tracks<'a, D: Payload<'a>>(
+	start: impl FnOnce(Layout, [u8; 4]) -> Start,
+	tracks: Tracks<'a, D>,
+) -> Result<Vec<u8>, Error> {
+	let (layout, codec) = match tracks {
+		Tracks::Single { codec, .. } => (Layout::Single, codec),
+		Tracks::OneTrack { codec, .. } => (Layout::OneTrack, codec),
+		Tracks::ManyTracks { codec, .. } => (Layout::ManyTracks, codec),
+		// Each record names its own.
+		Tracks::ManyCodecs { .. } => (Layout::ManyCodecs, FourCC([0; 4])),
 	};
+	let (header, prefix, size) = start(layout, codec.0).map_err(Error::from_core)?;
+	let mut out = prefix[..size].to_vec();
 	match tracks {
-		Tracks::Single { codec, data } => write(Layout::Single, codec, 0, data)?,
-		Tracks::OneTrack { codec, id, data } => write(Layout::OneTrack, codec, id, data)?,
-		Tracks::ManyTracks { codec, tracks } => {
+		Tracks::Single { data, .. } => append(&mut out, header, 0, data)?,
+		Tracks::OneTrack { id, data, .. } => append(&mut out, header, id, data)?,
+		Tracks::ManyTracks { tracks, .. } => {
 			for track in tracks.iter() {
-				write(Layout::ManyTracks, codec, track.id, track.data)?;
+				append(&mut out, header, track.id, track.data)?;
 			}
 		}
 		Tracks::ManyCodecs { tracks } => {
 			for track in tracks.iter() {
-				write(Layout::ManyCodecs, track.codec, track.id, track.data)?;
+				let header = api::Tracks {
+					codec: track.codec.0,
+					..header
+				};
+				append(&mut out, header, track.id, track.data)?;
 			}
 		}
 	}
@@ -611,59 +574,54 @@ pub enum AudioPacket<'a> {
 impl<'a> AudioMessage<'a> {
 	/// Validate a complete bare audio body, borrowing all payloads.
 	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
-		let (header, start) = media_header(false, body).map_err(Error::from_core)?;
+		let (audio, header, start, first) = api::audio(body).map_err(Error::from_core)?;
 		let bytes = &body[start..];
-		if let Layout::Legacy(flags) = header.layout {
-			let (_, data, _) = split(header, bytes)?;
-			let packet = match (FourCC(header.codec), header.packet) {
-				(FourCC::MP4A, Packet::SequenceStart) => LegacyAudio::AacSequenceStart(data),
-				(FourCC::MP4A, Packet::CodedFrames) => LegacyAudio::AacCodedFrames(data),
-				(FourCC::MP3, Packet::CodedFrames) => LegacyAudio::Mp3(data),
-				_ => return Err(Error::Packet),
-			};
-			return Ok(Self::Legacy {
-				flags: flags.try_into()?,
-				packet,
-			});
-		}
-
-		let tracks = parse_tracks(header, bytes)?;
-		Ok(Self::Enhanced(match header.packet {
-			Packet::SequenceStart => AudioPacket::SequenceStart(tracks),
-			Packet::CodedFrames => AudioPacket::CodedFrames(tracks),
-			Packet::SequenceEnd => AudioPacket::SequenceEnd(tracks),
-			Packet::MultichannelConfig => AudioPacket::MultichannelConfig(tracks),
-			_ => return Err(Error::Packet),
-		}))
+		Ok(match audio {
+			api::Audio::Legacy(flags, packet) => {
+				let data = &bytes[first.start..first.end];
+				Self::Legacy {
+					flags: flags.try_into()?,
+					packet: match packet {
+						api::LegacyAudio::AacSequenceStart => LegacyAudio::AacSequenceStart(data),
+						api::LegacyAudio::AacCodedFrames => LegacyAudio::AacCodedFrames(data),
+						api::LegacyAudio::Mp3 => LegacyAudio::Mp3(data),
+					},
+				}
+			}
+			api::Audio::Enhanced(packet) => {
+				let tracks = parse_tracks(header, first, bytes);
+				Self::Enhanced(match packet {
+					api::AudioPacket::SequenceStart => AudioPacket::SequenceStart(tracks),
+					api::AudioPacket::CodedFrames => AudioPacket::CodedFrames(tracks),
+					api::AudioPacket::SequenceEnd => AudioPacket::SequenceEnd(tracks),
+					api::AudioPacket::MultichannelConfig => AudioPacket::MultichannelConfig(tracks),
+				})
+			}
+		})
 	}
 
 	/// Encode one bare audio body, including its track headers.
 	pub fn encode(self) -> Result<Vec<u8>, Error> {
-		let (packet, tracks) = match self {
+		let (audio, tracks) = match self {
 			Self::Legacy { flags, packet } => {
 				let (codec, packet, data) = match packet {
-					LegacyAudio::AacSequenceStart(data) => (FourCC::MP4A, Packet::SequenceStart, data),
-					LegacyAudio::AacCodedFrames(data) => (FourCC::MP4A, Packet::CodedFrames, data),
-					LegacyAudio::Mp3(data) => (FourCC::MP3, Packet::CodedFrames, data),
+					LegacyAudio::AacSequenceStart(data) => (FourCC::MP4A, api::LegacyAudio::AacSequenceStart, data),
+					LegacyAudio::AacCodedFrames(data) => (FourCC::MP4A, api::LegacyAudio::AacCodedFrames, data),
+					LegacyAudio::Mp3(data) => (FourCC::MP3, api::LegacyAudio::Mp3, data),
 				};
-				let header = MediaHeader {
-					media: Media::Audio,
-					layout: Layout::Legacy(flags.get()),
-					packet,
-					codec: codec.0,
-				};
-				let mut out = Vec::new();
-				append(&mut out, header, 0, data.parts())?;
-				return Ok(out);
+				(api::Audio::Legacy(flags.get(), packet), Tracks::Single { codec, data })
 			}
-			Self::Enhanced(packet) => match packet {
-				AudioPacket::SequenceStart(tracks) => (Packet::SequenceStart, tracks),
-				AudioPacket::CodedFrames(tracks) => (Packet::CodedFrames, tracks),
-				AudioPacket::SequenceEnd(tracks) => (Packet::SequenceEnd, tracks),
-				AudioPacket::MultichannelConfig(tracks) => (Packet::MultichannelConfig, tracks),
-			},
+			Self::Enhanced(packet) => {
+				let (packet, tracks) = match packet {
+					AudioPacket::SequenceStart(tracks) => (api::AudioPacket::SequenceStart, tracks),
+					AudioPacket::CodedFrames(tracks) => (api::AudioPacket::CodedFrames, tracks),
+					AudioPacket::SequenceEnd(tracks) => (api::AudioPacket::SequenceEnd, tracks),
+					AudioPacket::MultichannelConfig(tracks) => (api::AudioPacket::MultichannelConfig, tracks),
+				};
+				(api::Audio::Enhanced(packet), tracks)
+			}
 		};
-		encode_tracks(Media::Audio, packet, tracks)
+		encode_tracks(|layout, codec| write_audio(audio, layout, codec), tracks)
 	}
 }
 
@@ -738,43 +696,47 @@ pub enum VideoPacket<'a> {
 impl<'a> VideoMessage<'a> {
 	/// Validate a complete bare video body, borrowing all payloads.
 	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
-		let (header, start) = media_header(true, body).map_err(Error::from_core)?;
-		let Media::Video(frame) = header.media else {
-			return Err(Error::Packet);
-		};
+		let (video, header, start, first) = api::video(body).map_err(Error::from_core)?;
 		let bytes = &body[start..];
-		if header.packet == Packet::Metadata {
-			return Ok(Self::Enhanced(VideoPacket::Metadata {
+		let (frame, packet) = match video {
+			api::Video::Legacy(frame, packet) => {
+				let data = CodedFrame::decode(first.composition_time, &bytes[first.start..first.end]);
+				return Ok(Self::Legacy {
+					frame_type: frame.try_into()?,
+					packet: match packet {
+						api::LegacyAvc::SequenceStart => LegacyAvc::SequenceStart(data.payload),
+						api::LegacyAvc::CodedFrames => LegacyAvc::CodedFrames(data),
+						api::LegacyAvc::SequenceEnd => LegacyAvc::SequenceEnd(data.payload),
+					},
+				});
+			}
+			api::Video::Enhanced(frame, packet) => (frame, packet),
+		};
+		Ok(Self::Enhanced(match packet {
+			api::VideoPacket::SequenceStart => VideoPacket::SequenceStart {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, bytes)?,
-			}));
-		}
-		let frame_type = frame.try_into()?;
-		if let Layout::Legacy(_) = header.layout {
-			let (record, data, _) = split(header, bytes)?;
-			let packet = match header.packet {
-				Packet::SequenceStart => LegacyAvc::SequenceStart(data),
-				Packet::CodedFrames => LegacyAvc::CodedFrames(CodedFrame::decode(record.composition_time, data)),
-				Packet::SequenceEnd => LegacyAvc::SequenceEnd(data),
-				_ => return Err(Error::Packet),
-			};
-			return Ok(Self::Legacy { frame_type, packet });
-		}
-
-		if header.packet == Packet::CodedFrames {
-			return Ok(Self::Enhanced(VideoPacket::CodedFrames {
-				frame_type,
-				tracks: parse_tracks(header, bytes)?,
-			}));
-		}
-
-		let tracks = parse_tracks(header, bytes)?;
-		Ok(Self::Enhanced(match header.packet {
-			Packet::SequenceStart => VideoPacket::SequenceStart { frame_type, tracks },
-			Packet::SequenceEnd => VideoPacket::SequenceEnd { frame_type, tracks },
-			Packet::CodedFramesX => VideoPacket::CodedFramesX { frame_type, tracks },
-			Packet::Mpeg2TsSequenceStart => VideoPacket::Mpeg2TsSequenceStart { frame_type, tracks },
-			_ => return Err(Error::Packet),
+				tracks: parse_tracks(header, first, bytes),
+			},
+			api::VideoPacket::CodedFrames => VideoPacket::CodedFrames {
+				frame_type: frame.try_into()?,
+				tracks: parse_tracks(header, first, bytes),
+			},
+			api::VideoPacket::SequenceEnd => VideoPacket::SequenceEnd {
+				frame_type: frame.try_into()?,
+				tracks: parse_tracks(header, first, bytes),
+			},
+			api::VideoPacket::CodedFramesX => VideoPacket::CodedFramesX {
+				frame_type: frame.try_into()?,
+				tracks: parse_tracks(header, first, bytes),
+			},
+			api::VideoPacket::Metadata => VideoPacket::Metadata {
+				frame_type: frame.try_into()?,
+				tracks: parse_tracks(header, first, bytes),
+			},
+			api::VideoPacket::Mpeg2TsSequenceStart => VideoPacket::Mpeg2TsSequenceStart {
+				frame_type: frame.try_into()?,
+				tracks: parse_tracks(header, first, bytes),
+			},
 		}))
 	}
 
@@ -783,34 +745,44 @@ impl<'a> VideoMessage<'a> {
 	pub fn encode(self) -> Result<Vec<u8>, Error> {
 		let (frame, packet, tracks) = match self {
 			Self::Legacy { frame_type, packet } => {
-				let (packet, data) = match packet {
-					LegacyAvc::SequenceStart(data) => (Packet::SequenceStart, data.parts()),
-					LegacyAvc::CodedFrames(data) => (Packet::CodedFrames, data.parts()),
-					LegacyAvc::SequenceEnd(data) => (Packet::SequenceEnd, data.parts()),
+				let (packet, (composition_time, payload)) = match packet {
+					LegacyAvc::SequenceStart(data) => (api::LegacyAvc::SequenceStart, data.parts()),
+					LegacyAvc::CodedFrames(data) => (api::LegacyAvc::CodedFrames, data.parts()),
+					LegacyAvc::SequenceEnd(data) => (api::LegacyAvc::SequenceEnd, data.parts()),
 				};
-				let header = MediaHeader {
-					media: Media::Video(frame_type as u8),
-					layout: Layout::Legacy(0),
-					packet,
-					codec: FourCC::AVC1.0,
-				};
-				let mut out = Vec::new();
-				append(&mut out, header, 0, data)?;
-				return Ok(out);
+				let video = api::Video::Legacy(frame_type as u8, packet);
+				return encode_tracks(
+					|layout, codec| write_video(video, layout, codec),
+					Tracks::Single {
+						codec: FourCC::AVC1,
+						data: CodedFrame {
+							composition_time,
+							payload,
+						},
+					},
+				);
 			}
-			Self::Enhanced(packet) => match packet {
-				VideoPacket::SequenceStart { frame_type, tracks } => (frame_type as u8, Packet::SequenceStart, tracks),
-				VideoPacket::CodedFrames { frame_type, tracks } => {
-					return encode_tracks(Media::Video(frame_type as u8), Packet::CodedFrames, tracks);
-				}
-				VideoPacket::SequenceEnd { frame_type, tracks } => (frame_type as u8, Packet::SequenceEnd, tracks),
-				VideoPacket::CodedFramesX { frame_type, tracks } => (frame_type as u8, Packet::CodedFramesX, tracks),
-				VideoPacket::Metadata { frame_type, tracks } => (frame_type.get(), Packet::Metadata, tracks),
-				VideoPacket::Mpeg2TsSequenceStart { frame_type, tracks } => {
-					(frame_type as u8, Packet::Mpeg2TsSequenceStart, tracks)
-				}
-			},
+			Self::Enhanced(VideoPacket::CodedFrames { frame_type, tracks }) => {
+				let video = api::Video::Enhanced(frame_type as u8, api::VideoPacket::CodedFrames);
+				return encode_tracks(|layout, codec| write_video(video, layout, codec), tracks);
+			}
+			Self::Enhanced(VideoPacket::SequenceStart { frame_type, tracks }) => {
+				(frame_type as u8, api::VideoPacket::SequenceStart, tracks)
+			}
+			Self::Enhanced(VideoPacket::SequenceEnd { frame_type, tracks }) => {
+				(frame_type as u8, api::VideoPacket::SequenceEnd, tracks)
+			}
+			Self::Enhanced(VideoPacket::CodedFramesX { frame_type, tracks }) => {
+				(frame_type as u8, api::VideoPacket::CodedFramesX, tracks)
+			}
+			Self::Enhanced(VideoPacket::Metadata { frame_type, tracks }) => {
+				(frame_type.get(), api::VideoPacket::Metadata, tracks)
+			}
+			Self::Enhanced(VideoPacket::Mpeg2TsSequenceStart { frame_type, tracks }) => {
+				(frame_type as u8, api::VideoPacket::Mpeg2TsSequenceStart, tracks)
+			}
 		};
-		encode_tracks(Media::Video(frame), packet, tracks)
+		let video = api::Video::Enhanced(frame, packet);
+		encode_tracks(|layout, codec| write_video(video, layout, codec), tracks)
 	}
 }

@@ -1,8 +1,9 @@
 //! FLV ScriptData. Return the AMF0 event name separately from its encoded argument.
+use core::slice::are_bytes;
 use crate::file::Error;
 
 /// First byte of the encoded argument after the AMF0 String.
-pub fn script_header(data: &[u8]) -> Result<usize, Error>
+fn script_header(data: &[u8]) -> Result<usize, Error>
     ensures { (it : _) → result ≡ Ok it → (3 ≤ it) × (it < length data.now) }
 {
     if data.len() > 0xffffff { return Err(Error::TooLarge); }
@@ -14,7 +15,9 @@ pub fn script_header(data: &[u8]) -> Result<usize, Error>
 }
 
 /// Encode the AMF0 String marker and length before the event name and argument.
-pub fn write_script_header(name_size: usize, argument_size: usize) -> Result<[u8; 3], Error> {
+fn write_script_header(name_size: usize, argument_size: usize) -> Result<[u8; 3], Error>
+    ensures { (it : _) → result ≡ Ok it → 3 + name_size + argument_size ≤ 16777215 }
+{
     if name_size > 65535 || argument_size > 0xffffff - 3 - name_size { return Err(Error::TooLarge); }
     if argument_size == 0 { return Err(Error::Short); }
     let n = (name_size as u16).to_be_bytes();
@@ -31,7 +34,10 @@ fn short(data: &[u8]) -> Result<usize, Error> {
     Ok(2 + u16::from_be_bytes([data[0], data[1]]) as usize)
 }
 
-fn value(data: &[u8]) -> Result<(usize, u32), Error> {
+/// The size of a value up to its first child, and how many children follow.
+fn value(data: &[u8]) -> Result<(usize, u32), Error>
+    ensures { (it : _) → result ≡ Ok it → 1 ≤ it.0 }
+{
     if data.is_empty() { return Err(Error::Short); }
     let tail = data.split_at(1).1;
     match data[0] {
@@ -64,14 +70,13 @@ fn value(data: &[u8]) -> Result<(usize, u32), Error> {
 
 /// Check one AMF0 argument without recursion. Match the importer limit of
 /// sixteen nested containers. Each step consumes a marker or pops a level.
-pub fn check_argument(data: &[u8]) -> Result<(), Error> {
+fn check_argument(data: &[u8]) -> Result<(), Error> {
     if data.len() > 0xffffff { return Err(Error::TooLarge); }
     let mut stack = [0u32; 17];
     stack[0] = 1;
     let mut depth: usize = 0;
     let mut rest = data;
-    'tokens: for _ in 0..(2 * data.len() + 1) {
-        if depth > 16 { return Err(Error::Script); }
+    'tokens: loop {
         let left = stack[depth];
         if left == 0 {
             if depth == 0 {
@@ -85,7 +90,7 @@ pub fn check_argument(data: &[u8]) -> Result<(), Error> {
             let n = short(rest)?;
             if n >= rest.len() { return Err(Error::Short); }
             if n == 2 && rest[n] == 9 {
-                if depth == 0 || rest.len() < 3 { return Err(Error::Script); }
+                if depth == 0 { return Err(Error::Script); }
                 rest = rest.split_at(3).1;
                 depth -= 1;
                 continue;
@@ -103,5 +108,35 @@ pub fn check_argument(data: &[u8]) -> Result<(), Error> {
             stack[depth] = children;
         }
     }
-    Err(Error::Short)
+}
+
+/// The argument is one value, or for `@setDataFrame` the `onMetaData` event it wraps.
+fn check_event(name: &[u8], argument: &[u8]) -> Result<(), Error> {
+    are_bytes(name);
+    if name != b"@setDataFrame" { return check_argument(argument); }
+    let n = script_header(argument)?;
+    let (event, value) = argument.split_at(n);
+    let event = event.split_at(3).1;
+    are_bytes(event);
+    if event != b"onMetaData" { return Err(Error::Script); }
+    check_argument(value)
+}
+
+/// Validate one ScriptData body, returning where its argument starts.
+pub fn script(body: &[u8]) -> Result<usize, Error>
+    ensures { (it : _) → result ≡ Ok it → (3 ≤ it) × (it < length body.now) }
+{
+    let n = script_header(body)?;
+    let (event, argument) = body.split_at(n);
+    check_event(event.split_at(3).1, argument)?;
+    Ok(n)
+}
+
+/// Validate an event and encode what precedes its name.
+pub fn write_script(name: &[u8], argument: &[u8]) -> Result<[u8; 3], Error>
+    ensures { (it : _) → result ≡ Ok it → 3 + length name.now + length argument.now ≤ 16777215 }
+{
+    let prefix = write_script_header(name.len(), argument.len())?;
+    check_event(name, argument)?;
+    Ok(prefix)
 }

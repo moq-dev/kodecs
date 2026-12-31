@@ -1,0 +1,22 @@
+-- What each loop keeps true, and why it ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_flv.crate.given use media-check_tracks-given, script-check_argument-given
+from RattleGenerated.Prelude use length, ⊤, ◌*◌, ◌+◌, ◌≤◌
+
+-- Sixteen containers is the limit, so the stack of remaining counts never overflows.
+-- A token costs at least a byte and adds at most one level, and any other step pops one.
+abbrev pub script-check_argument {𝓁} : script-check_argument-given {𝓁, _}
+script-check_argument = record {
+  tokens = λ now. now.depth ≤ 16;
+  tokens-measure = λ now. 2 * length now.rest + now.depth;
+}
+
+-- Each record of a nonempty rest takes at least a byte.
+abbrev pub media-check_tracks {𝓁} : media-check_tracks-given {𝓁, _}
+media-check_tracks = record {
+  records = λ _. ⊤;
+  records-measure = λ now. length now.rest;
+}

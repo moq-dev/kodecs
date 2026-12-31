@@ -1,1 +1,37 @@
+-- What the contracts of the media core say about the wire.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], cond, length, ℕ, ℤ, ◌%◌, ◌+◌, ◌/◌, ◌&&◌, ◌||◌, ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.Int use Within, unsigned
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.kodecs_flv.types use media-Layout, media-Tracks
 pub mod Allows
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same = list_eq (λ x y. is_eq (nat_cmp x y))
+
+-- AVC, HEVC and VVC records of an offset packet start with a composition time.
+abbrev pub has_offset : media-Tracks → (codec : List ℕ) → Bool
+has_offset tracks codec = tracks.offsets && (same codec [ 97, 118, 99, 49 ]
+    || same codec [ 104, 118, 99, 49 ] || same codec [ 118, 118, 99, 49 ])
+
+abbrev pub triple : ℕ → List ℕ
+triple n = [ n / 65536 % 256, n / 256 % 256, n % 256 ]
+
+-- A signed 24-bit composition time, which its three bytes determine.
+abbrev pub Offset : ℤ → Type 0
+Offset = Within (pos 8388607)
+
+-- Everything before a payload of `size` bytes. The codec, id, offset and size can
+-- be told from it, so a reader and a writer that both hold to it invert each other.
+abbrev pub track : media-Tracks → (codec : List ℕ) → (id : ℕ) → (cts : ℤ) → (size : ℕ) → List ℕ
+track tracks codec id cts size =
+    let offset = cond (has_offset tracks codec) (triple (unsigned 32 cts)) [] in
+    let sized = triple (length offset + size) in
+    head tracks.layout sized ++ offset
+  where
+    head : media-Layout → List ℕ → List ℕ
+    head media-Layout.Single _ = []
+    head media-Layout.OneTrack _ = [ id ]
+    head media-Layout.ManyTracks sized = id ∷ sized
+    head media-Layout.ManyCodecs sized = codec ++ (id ∷ sized)

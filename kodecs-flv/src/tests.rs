@@ -602,6 +602,37 @@ fn enforce_body_limit_across_tracks() {
 	assert_eq!(audio.encode(), Err(Error::TooLarge));
 }
 
+/// The prefixes and the payload fill the 24-bit body size exactly, and not a byte more.
+#[test]
+fn records_fill_the_body_limit() {
+	const MOST: usize = 0xff_ffff;
+	for (layout, prefix) in [
+		(api::Layout::Single, 0),
+		(api::Layout::OneTrack, 1),
+		(api::Layout::ManyTracks, 4),
+		(api::Layout::ManyCodecs, 8),
+	] {
+		for (codec, extra) in [(FourCC::HVC1, 3), (FourCC::AV01, 0)] {
+			let tracks = api::Tracks {
+				layout,
+				codec: codec.0,
+				offsets: true,
+			};
+			for written in [0, 6, 1 << 23] {
+				let room = MOST - written - prefix - extra;
+				let (_, size) = api::write_track(tracks, written, 0, 0, room).unwrap();
+				assert_eq!(size, prefix + extra);
+				for size in [room + 1, MOST + 1, usize::MAX] {
+					assert_eq!(api::write_track(tracks, written, 0, 0, size), Err(api::Error::TooLarge));
+				}
+			}
+			for written in [MOST + 1, usize::MAX] {
+				assert_eq!(api::write_track(tracks, written, 0, 0, 0), Err(api::Error::TooLarge));
+			}
+		}
+	}
+}
+
 #[test]
 fn reject_invalid_media_before_exposing_tracks() {
 	for (bytes, error) in [

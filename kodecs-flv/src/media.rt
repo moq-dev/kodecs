@@ -1,44 +1,77 @@
 //! Enhanced RTMP v2 AudioTagHeader, VideoTagHeader and AvMultitrackType.
+//!
+//! A message is a shared header and then one or more track records. The bare
+//! payload of a legacy message reads as the record of a single track.
 use crate::file::{Error, triple, word};
 
-/// Video carries the three FrameType bits. Keyframes have value 1, inter frames 2.
-/// Receivers ignore them for `Packet::Metadata`, where FFmpeg writes 5. A
-/// multitrack sender must not use 5.
+ghost { from native.List use take };
+ghost { use Rattle.kodecs_flv.specs as specs };
+
+/// The low nibble of `Legacy` holds the nominal SoundRate, SoundSize and SoundType.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
-pub enum Media {
-    Audio,
-    Video(u8),
+pub enum Audio {
+    Legacy(u8, LegacyAudio),
+    Enhanced(AudioPacket),
 }
 
-/// Legacy audio preserves the nominal SoundRate, SoundSize and SoundType bits.
-/// Legacy AVC uses zero here. Single has no track id, OneTrack has an explicit id.
+/// Both carry the FrameType. Keyframes have value 1, inter frames 2.
+/// Receivers ignore it for `VideoPacket::Metadata`, where FFmpeg writes 5. A
+/// multitrack sender must not use 5.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Video {
+    Legacy(u8, LegacyAvc),
+    Enhanced(u8, VideoPacket),
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum LegacyAudio {
+    AacSequenceStart,
+    AacCodedFrames,
+    Mp3,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum AudioPacket {
+    SequenceStart,
+    CodedFrames,
+    SequenceEnd,
+    MultichannelConfig,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum LegacyAvc {
+    SequenceStart,
+    CodedFrames,
+    SequenceEnd,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum VideoPacket {
+    SequenceStart,
+    CodedFrames,
+    SequenceEnd,
+    CodedFramesX,
+    Metadata,
+    Mpeg2TsSequenceStart,
+}
+
+/// Single has no track id, OneTrack has an explicit id and no size.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Layout {
-    Legacy(u8),
     Single,
     OneTrack,
     ManyTracks,
     ManyCodecs,
 }
 
+/// How to read or write the records after a header.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
-pub enum Packet {
-    SequenceStart,
-    CodedFrames,
-    SequenceEnd,
-    CodedFramesX,
-    Metadata,
-    MultichannelConfig,
-    Mpeg2TsSequenceStart,
-}
-
-/// The common part of a tag. Even legacy codecs are named by their FourCC.
-#[derive(Clone, Copy, Drop, PartialEq, Eq)]
-pub struct MediaHeader {
-    pub media: Media,
+pub struct Tracks {
     pub layout: Layout,
-    pub packet: Packet,
+    /// Even legacy codecs are named by their FourCC. Each `ManyCodecs` record has its own.
     pub codec: [u8; 4],
+    /// Whether AVC, HEVC and VVC records start with a composition time.
+    pub offsets: bool,
 }
 
 const AVC: [u8; 4] = [97, 118, 99, 49];
@@ -47,103 +80,179 @@ const VVC: [u8; 4] = [118, 118, 99, 49];
 const AAC: [u8; 4] = [109, 112, 52, 97];
 const MP3: [u8; 4] = [46, 109, 112, 51];
 
-fn packet(video: bool, code: u8) -> Result<Packet, Error> {
-    match code {
-        0 => Ok(Packet::SequenceStart),
-        1 => Ok(Packet::CodedFrames),
-        2 => Ok(Packet::SequenceEnd),
-        3 if video => Ok(Packet::CodedFramesX),
-        4 => if video { Ok(Packet::Metadata) } else { Ok(Packet::MultichannelConfig) },
-        5 if video => Ok(Packet::Mpeg2TsSequenceStart),
-        _ => Err(Error::Packet),
-    }
-}
-
-fn number(p: Packet) -> u8 {
-    match p {
-        Packet::SequenceStart => 0,
-        Packet::CodedFrames => 1,
-        Packet::SequenceEnd => 2,
-        Packet::CodedFramesX => 3,
-        Packet::Metadata | Packet::MultichannelConfig => 4,
-        Packet::Mpeg2TsSequenceStart => 5,
-    }
-}
-
-fn outer(video: bool) -> u8 {
-    if video { 6 } else { 5 }
-}
-
-fn validate(h: MediaHeader) -> Result<(), Error> {
-    let video = match h.media {
-        Media::Audio => false,
-        Media::Video(frame) => {
-            // E-RTMP v2 ignores FrameType for Metadata. Otherwise 5 carries a
-            // command byte instead of coded media and 0, 6 and 7 are reserved.
-            if frame > 7 || (h.packet != Packet::Metadata && (frame == 0 || frame >= 5)) { return Err(Error::Packet); }
-            true
-        }
-    };
-    if packet(video, number(h.packet))? != h.packet { return Err(Error::Packet); }
-    if let Layout::Legacy(flags) = h.layout {
-        let code = number(h.packet);
-        let valid = if video {
-            flags == 0 && h.codec == AVC && code <= 2
-        } else {
-            flags <= 15 && ((h.codec == AAC && code <= 1) || (h.codec == MP3 && code == 1))
-        };
-        if !valid { return Err(Error::Packet); }
-    }
-    Ok(())
-}
-
-/// Parse a complete bare media tag's shared prefix, returning the first record offset.
-pub fn media_header(video: bool, data: &[u8]) -> Result<(MediaHeader, usize), Error>
-    ensures { (it : _) → result ≡ Ok it → it.1 ≤ length data.now }
+/// Parse an enhanced header, returning the packet type and where the records start.
+fn enhanced(data: &[u8], outer: u8) -> Result<(u8, Layout, [u8; 4], usize), Error>
+    ensures { (it : _) → result ≡ Ok it → it.3 ≤ length data.now }
 {
-    if data.len() > 0xffffff { return Err(Error::TooLarge); }
     if data.is_empty() { return Err(Error::Short); }
-    let first = data[0];
-    let media = if video { Media::Video(first / 16 % 8) } else { Media::Audio };
-    let (layout, code, codec, start) = if video && first < 128 {
-        if first % 16 != 7 { return Err(Error::UnsupportedCodec); }
-        if data.len() < 2 { return Err(Error::Short); }
-        (Layout::Legacy(0), data[1], AVC, 2)
-    } else if !video && first / 16 != 9 {
-        let layout = Layout::Legacy(first % 16);
-        match first / 16 {
-            2 => (layout, 1, MP3, 1),
-            10 => {
-                if data.len() < 2 { return Err(Error::Short); }
-                (layout, data[1], AAC, 2)
-            }
-            _ => return Err(Error::UnsupportedCodec),
+    if data[0] % 16 != outer {
+        if data.len() < 5 { return Err(Error::Short); }
+        return Ok((data[0] % 16, Layout::Single, [data[1], data[2], data[3], data[4]], 5));
+    }
+    if data.len() < 6 { return Err(Error::Short); }
+    let (layout, start) = match data[1] / 16 {
+        0 => (Layout::OneTrack, 6),
+        1 => (Layout::ManyTracks, 6),
+        2 => (Layout::ManyCodecs, 2),
+        _ => return Err(Error::Packet),
+    };
+    Ok((data[1] % 16, layout, [data[2], data[3], data[4], data[5]], start))
+}
+
+/// Validate a complete bare audio message. The records start at the returned
+/// offset, which the first record's own offsets are relative to.
+pub fn audio(body: &[u8]) -> Result<(Audio, Tracks, usize, Record), Error>
+    ensures { (it : _) → result ≡ Ok it → (it.3.start ≤ it.3.end) × (it.2 + it.3.end ≤ length body.now) }
+{
+    if body.len() > 0xffffff { return Err(Error::TooLarge); }
+    if body.is_empty() { return Err(Error::Short); }
+    let first = body[0];
+    let (audio, layout, codec, start) = match first / 16 {
+        2 => (Audio::Legacy(first % 16, LegacyAudio::Mp3), Layout::Single, MP3, 1),
+        9 => {
+            let (code, layout, codec, start) = enhanced(body, 5)?;
+            let packet = match code {
+                0 => AudioPacket::SequenceStart,
+                1 => AudioPacket::CodedFrames,
+                2 => AudioPacket::SequenceEnd,
+                4 => AudioPacket::MultichannelConfig,
+                _ => return Err(Error::Packet),
+            };
+            (Audio::Enhanced(packet), layout, codec, start)
         }
-    } else if first % 16 == outer(video) {
-        if data.len() < 6 { return Err(Error::Short); }
-        let layout = match data[1] / 16 {
-            0 => Layout::OneTrack,
-            1 => Layout::ManyTracks,
-            2 => Layout::ManyCodecs,
+        10 => {
+            if body.len() < 2 { return Err(Error::Short); }
+            let packet = match body[1] {
+                0 => LegacyAudio::AacSequenceStart,
+                1 => LegacyAudio::AacCodedFrames,
+                _ => return Err(Error::Packet),
+            };
+            (Audio::Legacy(first % 16, packet), Layout::Single, AAC, 2)
+        }
+        _ => return Err(Error::UnsupportedCodec),
+    };
+    let tracks = Tracks { layout, codec, offsets: false };
+    let record = check_tracks(tracks, body.split_at(start).1)?;
+    Ok((audio, tracks, start, record))
+}
+
+/// E-RTMP v2 ignores FrameType for Metadata. Otherwise 5 carries a command
+/// byte instead of coded media and 0, 6 and 7 are reserved.
+fn check_frame(video: Video) -> Result<(), Error> {
+    let valid = match video {
+        Video::Enhanced(frame, VideoPacket::Metadata) => frame <= 7,
+        Video::Enhanced(frame, _) | Video::Legacy(frame, _) => frame >= 1 && frame <= 4,
+    };
+    if valid { Ok(()) } else { Err(Error::Packet) }
+}
+
+/// Validate a complete bare video message, like `audio`.
+pub fn video(body: &[u8]) -> Result<(Video, Tracks, usize, Record), Error>
+    ensures { (it : _) → result ≡ Ok it → (it.3.start ≤ it.3.end) × (it.2 + it.3.end ≤ length body.now) }
+{
+    if body.len() > 0xffffff { return Err(Error::TooLarge); }
+    if body.is_empty() { return Err(Error::Short); }
+    let frame = body[0] / 16 % 8;
+    if body[0] < 128 {
+        if body[0] % 16 != 7 { return Err(Error::UnsupportedCodec); }
+        if body.len() < 2 { return Err(Error::Short); }
+        let packet = match body[1] {
+            0 => LegacyAvc::SequenceStart,
+            1 => LegacyAvc::CodedFrames,
+            2 => LegacyAvc::SequenceEnd,
             _ => return Err(Error::Packet),
         };
-        let start = if layout == Layout::ManyCodecs { 2 } else { 6 };
-        (layout, data[1] % 16, [data[2], data[3], data[4], data[5]], start)
-    } else {
-        if data.len() < 5 { return Err(Error::Short); }
-        (Layout::Single, first % 16, [data[1], data[2], data[3], data[4]], 5)
+        let video = Video::Legacy(frame, packet);
+        check_frame(video)?;
+        let tracks = Tracks { layout: Layout::Single, codec: AVC, offsets: true };
+        let record = check_tracks(tracks, body.split_at(2).1)?;
+        if packet != LegacyAvc::CodedFrames && record.composition_time != 0 { return Err(Error::CompositionTime); }
+        return Ok((video, tracks, 2, record));
+    }
+    let (code, layout, codec, start) = enhanced(body, 6)?;
+    let packet = match code {
+        0 => VideoPacket::SequenceStart,
+        1 => VideoPacket::CodedFrames,
+        2 => VideoPacket::SequenceEnd,
+        3 => VideoPacket::CodedFramesX,
+        4 => VideoPacket::Metadata,
+        5 => VideoPacket::Mpeg2TsSequenceStart,
+        _ => return Err(Error::Packet),
     };
-    let h = MediaHeader { media, layout, packet: packet(video, code)?, codec };
-    validate(h)?;
-    Ok((h, start))
+    let video = Video::Enhanced(frame, packet);
+    check_frame(video)?;
+    let tracks = Tracks { layout, codec, offsets: packet == VideoPacket::CodedFrames };
+    let record = check_tracks(tracks, body.split_at(start).1)?;
+    Ok((video, tracks, start, record))
 }
 
-fn has_cts(h: MediaHeader, codec: [u8; 4]) -> bool {
-    match h.media {
-        Media::Audio => false,
-        Media::Video(_) => match h.layout {
-            Layout::Legacy(_) => true,
-            _ => h.packet == Packet::CodedFrames && (codec == AVC || codec == HEVC || codec == VVC),
+fn write_enhanced(high: u8, outer: u8, code: u8, tracks: Tracks) -> ([u8; 6], usize)
+    ensures { result.1 ≤ 6 }
+{
+    let [a, b, c, d] = tracks.codec;
+    match tracks.layout {
+        Layout::Single => ([high | code, a, b, c, d, 0], 5),
+        Layout::OneTrack => ([high | outer, code, a, b, c, d], 6),
+        Layout::ManyTracks => ([high | outer, 16 | code, a, b, c, d], 6),
+        Layout::ManyCodecs => ([high | outer, 32 | code, 0, 0, 0, 0], 2),
+    }
+}
+
+/// Encode the header before the first record, and say how to write the records.
+/// Legacy messages have a fixed layout and codec.
+pub fn write_audio(audio: Audio, layout: Layout, codec: [u8; 4]) -> Result<(Tracks, [u8; 6], usize), Error>
+    ensures { (it : _) → result ≡ Ok it → it.2 ≤ 6 }
+{
+    match audio {
+        Audio::Legacy(flags, packet) => {
+            if flags > 15 { return Err(Error::Packet); }
+            let (codec, first, second, size) = match packet {
+                LegacyAudio::AacSequenceStart => (AAC, 160 | flags, 0, 2),
+                LegacyAudio::AacCodedFrames => (AAC, 160 | flags, 1, 2),
+                LegacyAudio::Mp3 => (MP3, 32 | flags, 0, 1),
+            };
+            Ok((Tracks { layout: Layout::Single, codec, offsets: false }, [first, second, 0, 0, 0, 0], size))
+        }
+        Audio::Enhanced(packet) => {
+            let code = match packet {
+                AudioPacket::SequenceStart => 0,
+                AudioPacket::CodedFrames => 1,
+                AudioPacket::SequenceEnd => 2,
+                AudioPacket::MultichannelConfig => 4,
+            };
+            let tracks = Tracks { layout, codec, offsets: false };
+            let (header, size) = write_enhanced(144, 5, code, tracks);
+            Ok((tracks, header, size))
+        }
+    }
+}
+
+/// The video counterpart of `write_audio`.
+pub fn write_video(video: Video, layout: Layout, codec: [u8; 4]) -> Result<(Tracks, [u8; 6], usize), Error>
+    ensures { (it : _) → result ≡ Ok it → it.2 ≤ 6 }
+{
+    check_frame(video)?;
+    match video {
+        Video::Legacy(frame, packet) => {
+            let code = match packet {
+                LegacyAvc::SequenceStart => 0,
+                LegacyAvc::CodedFrames => 1,
+                LegacyAvc::SequenceEnd => 2,
+            };
+            Ok((Tracks { layout: Layout::Single, codec: AVC, offsets: true }, [frame % 8 * 16 + 7, code, 0, 0, 0, 0], 2))
+        }
+        Video::Enhanced(frame, packet) => {
+            let code = match packet {
+                VideoPacket::SequenceStart => 0,
+                VideoPacket::CodedFrames => 1,
+                VideoPacket::SequenceEnd => 2,
+                VideoPacket::CodedFramesX => 3,
+                VideoPacket::Metadata => 4,
+                VideoPacket::Mpeg2TsSequenceStart => 5,
+            };
+            let tracks = Tracks { layout, codec, offsets: packet == VideoPacket::CodedFrames };
+            let (header, size) = write_enhanced(128 + frame % 8 * 16, 6, code, tracks);
+            Ok((tracks, header, size))
         }
     }
 }
@@ -158,90 +267,85 @@ pub struct Record {
     pub end: usize,
 }
 
-/// Split a record from the remaining bare tag bytes. The length includes any composition time.
-pub fn read_track(h: MediaHeader, data: &[u8]) -> Result<Record, Error>
-    ensures { (it : _) → result ≡ Ok it → (it.start ≤ it.end) × (it.end ≤ length data.now) }
+fn has_offset(tracks: Tracks, codec: [u8; 4]) -> bool
+    ensures { result ≡ specs.has_offset tracks codec }
+{
+    tracks.offsets && (codec == AVC || codec == HEVC || codec == VVC)
+}
+
+/// Split a record from the remaining bytes. Its size field includes any composition time.
+pub fn read_track(tracks: Tracks, data: &[u8]) -> Result<Record, Error>
+    ensures within { (it : _) → result ≡ Ok it → (it.start ≤ it.end) × (it.end ≤ length data.now) }
+    ensures advances { (it : _) → result ≡ Ok it → 1 ≤ length data.now → 1 ≤ it.end }
+    ensures exact {
+        (it : _) → result ≡ Ok it
+        → take it.start data.now ≡ specs.track tracks it.codec it.id it.composition_time (it.end - it.start)
+    }
+    ensures signed { (it : _) → result ≡ Ok it → specs.Offset it.composition_time }
 {
     if data.len() > 0xffffff { return Err(Error::TooLarge); }
-    let (codec, at) = if h.layout == Layout::ManyCodecs {
-        (word(data)?.to_be_bytes(), 4)
-    } else { (h.codec, 0) };
-    let (id, mut start, end) = match h.layout {
-        Layout::Single | Layout::Legacy(_) => (0, 0, data.len()),
+    let (codec, id, mut start, end) = match tracks.layout {
+        Layout::Single => (tracks.codec, 0, 0, data.len()),
         Layout::OneTrack => {
             if data.is_empty() { return Err(Error::Short); }
-            (data[0], 1, data.len())
+            (tracks.codec, data[0], 1, data.len())
         }
-        Layout::ManyTracks | Layout::ManyCodecs => {
-            if data.len() < at + 4 { return Err(Error::Short); }
-            let size = triple(data.split_at(at + 1).1)?;
-            if size > 0xffffff { return Err(Error::TooLarge); }
-            let end = at + 4 + size as usize;
-            if end > data.len() { return Err(Error::Short); }
-            (data[at], at + 4, end)
+        Layout::ManyTracks => {
+            if data.len() < 4 { return Err(Error::Short); }
+            (tracks.codec, data[0], 4, 4 + triple(data.split_at(1).1)? as usize)
+        }
+        Layout::ManyCodecs => {
+            let codec = word(data)?.to_be_bytes();
+            if data.len() < 8 { return Err(Error::Short); }
+            (codec, data[4], 8, 8 + triple(data.split_at(5).1)? as usize)
         }
     };
+    if end > data.len() { return Err(Error::Short); }
     let mut composition_time = 0;
-    if has_cts(h, codec) {
-        if start + 3 > end || end > data.len() { return Err(Error::Short); }
+    if has_offset(tracks, codec) {
+        if start + 3 > end { return Err(Error::Short); }
         let sign = if data[start] >= 128 { 255 } else { 0 };
         composition_time = i32::from_be_bytes([sign, data[start], data[start + 1], data[start + 2]]);
-        if h.packet != Packet::CodedFrames && composition_time != 0 { return Err(Error::CompositionTime); }
         start += 3;
     }
     Ok(Record { id, codec, composition_time, start, end })
 }
 
-/// Encode the prefix before a track payload, including the tag's shared prefix on the first call.
-pub fn write_track(h: MediaHeader, first: bool, id: u8, codec: [u8; 4], cts: i32, size: usize) -> Result<([u8; 13], usize), Error> {
-    validate(h)?;
+/// Validate every record before any is exposed, returning the first.
+fn check_tracks(tracks: Tracks, data: &[u8]) -> Result<Record, Error>
+    ensures { (it : _) → result ≡ Ok it → (it.start ≤ it.end) × (it.end ≤ length data.now) }
+{
+    let first = read_track(tracks, data)?;
+    let mut rest = data.split_at(first.end).1;
+    'records: while !rest.is_empty() {
+        rest = rest.split_at(read_track(tracks, rest)?.end).1;
+    }
+    Ok(first)
+}
+
+/// Encode what precedes a record's payload, given how much of the body is
+/// already written. `tracks.codec` is the record's own.
+pub fn write_track(tracks: Tracks, written: usize, id: u8, cts: i32, size: usize) -> Result<([u8; 11], usize), Error>
+    ensures within { (it : _) → result ≡ Ok it → (it.1 ≤ 11) × (written + it.1 + size ≤ 16777215) }
+    ensures exact {
+        (it : _) → result ≡ Ok it → take it.1 it.0 ≡ specs.track tracks tracks.codec id cts size
+    }
+    ensures signed { (it : _) → result ≡ Ok it → specs.Offset cts }
+{
     if size > 0xffffff { return Err(Error::TooLarge); }
-    if (first || h.layout != Layout::ManyCodecs) && codec != h.codec { return Err(Error::Packet); }
-    let with_cts = has_cts(h, codec);
-    if ((!with_cts || h.packet != Packet::CodedFrames) && cts != 0) || cts < -8388608 || cts > 8388607 { return Err(Error::CompositionTime); }
-    let mut out = [0u8; 13];
-    let mut out_len = 0usize;
-    let code = number(h.packet);
-    let video = h.media != Media::Audio;
-    let frame = match h.media { Media::Audio => 0, Media::Video(f) => f };
-    if frame > 7 { return Err(Error::Packet); }
-    let high = if video { 128 + frame * 16 } else { 144 };
-    let many = h.layout == Layout::ManyTracks || h.layout == Layout::ManyCodecs;
-    if !first && !many { return Err(Error::Packet); }
-    match h.layout {
-        Layout::Legacy(flags) => {
-            if id != 0 || flags > 15 { return Err(Error::Packet); }
-            if video {
-                out[out_len] = frame * 16 + 7; out_len += 1;
-                out[out_len] = code; out_len += 1;
-            } else if codec == MP3 { out[out_len] = 32 + flags; out_len += 1; }
-            else { out[out_len] = 160 + flags; out_len += 1; out[out_len] = code; out_len += 1; }
-        }
-        Layout::Single => {
-            if id != 0 { return Err(Error::Packet); }
-            out[out_len] = high | code; out_len += 1;
-            out[out_len..out_len + 4].copy_from_slice(&codec); out_len += 4;
-        }
-        _ => {
-            if first {
-                out[out_len] = high | outer(video); out_len += 1;
-                let mode = if h.layout == Layout::OneTrack { 0 } else if h.layout == Layout::ManyTracks { 16 } else { 32 };
-                out[out_len] = mode | code; out_len += 1;
-            }
-            if first || h.layout == Layout::ManyCodecs { out[out_len..out_len + 4].copy_from_slice(&codec); out_len += 4; }
-            out[out_len] = id; out_len += 1;
-            if many {
-                let n = size + if with_cts { 3 } else { 0 };
-                if n > 0xffffff { return Err(Error::TooLarge); }
-                let bytes = (n as u32).to_be_bytes();
-                out[out_len..out_len + 3].copy_from_slice(&[bytes[1], bytes[2], bytes[3]]); out_len += 3;
-            }
-        }
-    }
-    if with_cts {
-        let bytes = cts.to_be_bytes();
-        out[out_len..out_len + 3].copy_from_slice(&[bytes[1], bytes[2], bytes[3]]); out_len += 3;
-    }
-    if out_len > 0xffffff - size { return Err(Error::TooLarge); }
-    Ok((out, out_len))
+    let timed = has_offset(tracks, tracks.codec);
+    if (!timed && cts != 0) || cts < -8388608 || cts > 8388607 { return Err(Error::CompositionTime); }
+    let extra = if timed { 3 } else { 0 };
+    let [a, b, c, d] = tracks.codec;
+    let [_, x, y, z] = ((size + extra) as u32).to_be_bytes();
+    let [_, i, j, k] = cts.to_be_bytes();
+    let (out, len) = match tracks.layout {
+        Layout::Single => ([i, j, k, 0, 0, 0, 0, 0, 0, 0, 0], extra),
+        Layout::OneTrack => ([id, i, j, k, 0, 0, 0, 0, 0, 0, 0], 1 + extra),
+        Layout::ManyTracks => ([id, x, y, z, i, j, k, 0, 0, 0, 0], 4 + extra),
+        Layout::ManyCodecs => ([a, b, c, d, id, x, y, z, i, j, k], 8 + extra),
+    };
+    // This also keeps a sized record's length in its 24 bits.
+    if written > 0xffffff || len + size > 0xffffff - written { return Err(Error::TooLarge); }
+    Ok((out, len))
 }
