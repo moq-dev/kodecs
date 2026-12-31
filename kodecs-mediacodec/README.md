@@ -1,6 +1,7 @@
 # kodecs-mediacodec
 
-Typed Android NDK `AMediaCodec` H.264 and H.265 hardware video for API level 26 and later.
+Typed Android NDK `AMediaCodec` H.264 and H.265 hardware video. Building and decoding need API level
+28 or later. Encoding also needs a codec that reports its input layout; see [Encoding](#encoding).
 The crate needs no C headers and is independent of MoQ. Its sans-IO state machine and sample layouts
 are built and tested on every host. On targets other than Android, opening a codec returns
 `Error::Unsupported`.
@@ -29,11 +30,11 @@ fn encode(planes: [&[u8]; 3]) -> Result<(), Error> {
 }
 ```
 
-Pictures reach the codec as tightly packed NV12. Android reports a device's own input layout only
-from API level 28, so the crate cannot detect one that differs. On a device that pads rows, a width
-that is not a multiple of its alignment encodes sheared. On one that pads the luma plane's height, a
-height that is not a multiple of its alignment, such as 1080, encodes with displaced chroma. Widths
-that are a multiple of 64 and heights that are a multiple of 16 are the safest choice.
+Pictures reach the codec as NV12, padded to the row stride and plane height the device asks for. The
+codec must report both, as `stride` and `slice-height`, on its input format. Any even size can then
+be encoded if the device supports it. Without them `Encoder::new` returns `Error::Codec` rather than
+guessing the layout. Encoding is verified on Android 17 (API level 37). Stock Codec2 encoders on
+Android 10 and 11 (API levels 29 and 30) omit both and fail this way.
 
 ## Decoding
 
@@ -47,3 +48,19 @@ sets. Take pictures with either method:
 Call one until it returns `None` after every `decode`, and again after `finish`. The decoder has
 eight output slots, and each `HardwareFrame` keeps one until it is dropped. `Error::Full` means
 frames hold every slot: drop some, then retry the call.
+
+## Native executables
+
+Android delivers finished work on the process's binder threads. Every app has them, but a native
+executable, such as one run from `adb shell`, must call `ABinderProcess_startThreadPool` from
+`libbinder_ndk.so` itself. Without them a codec takes a few pictures and then fails with
+`Error::Stuck`.
+
+## Verified devices
+
+| Device | Android | Codecs | NDK |
+| --- | --- | --- | --- |
+| Pixel 8a (`akita`, Tensor G3) | 17 (API level 37) | H.264 and H.265, encode and decode | 27.3.13750724 |
+
+The device tests need Android hardware. Link them for `aarch64-linux-android` with the NDK's
+`aarch64-linux-android28-clang`, push the test binary with `adb`, and run it with `--ignored`.

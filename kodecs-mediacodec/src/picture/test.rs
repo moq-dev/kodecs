@@ -75,8 +75,9 @@ fn padded_planes_become_packed_nv12() {
 		stride_u: 3,
 		stride_v: 4,
 	};
+	let packed = Layout::new(Some(4), Some(4), 4, 4).unwrap();
 	let mut buffer = [MaybeUninit::new(0); 25];
-	assert_eq!(fill_nv12(&mut buffer, frame, 4, 4), Ok(24));
+	assert_eq!(fill_nv12(&mut buffer, frame, 4, 4, packed), Ok(24));
 	// SAFETY: the array was created initialized.
 	let bytes = buffer.map(|byte| unsafe { byte.assume_init() });
 	assert_eq!(
@@ -85,7 +86,90 @@ fn padded_planes_become_packed_nv12() {
 			1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 31, 22, 32, 23, 33, 24, 34, 0
 		]
 	);
-	assert!(fill_nv12(&mut buffer[..23], frame, 4, 4).is_err());
+	assert!(fill_nv12(&mut buffer[..23], frame, 4, 4, packed).is_err());
+}
+
+#[test]
+fn pictures_follow_the_padding_of_the_codec() {
+	let frame = I420 {
+		y: &[1, 2, 3, 4, 5, 6, 7, 8],
+		u: &[21, 22],
+		v: &[31, 32],
+		stride_y: 4,
+		stride_u: 2,
+		stride_v: 2,
+	};
+	let padded = Layout::new(Some(6), Some(3), 4, 2).unwrap();
+	let mut buffer = [MaybeUninit::new(0); 24];
+	assert_eq!(fill_nv12(&mut buffer, frame, 4, 2, padded), Ok(22));
+	// SAFETY: the array was created initialized.
+	let bytes = buffer.map(|byte| unsafe { byte.assume_init() });
+	assert_eq!(
+		bytes,
+		[
+			1, 2, 3, 4, 4, 4, 5, 6, 7, 8, 8, 8, 5, 6, 7, 8, 8, 8, 21, 31, 22, 32, 0, 0
+		]
+	);
+	assert!(fill_nv12(&mut buffer[..21], frame, 4, 2, padded).is_err());
+}
+
+/// Checks every byte against the sample nearest to it, in buffers full of stale bytes.
+#[test]
+fn padding_repeats_the_edge_and_never_keeps_stale_bytes() {
+	const STALE: u8 = 0xaa;
+	// Distinct samples, none of them the stale byte.
+	let y: Vec<u8> = (0..8 * 6).collect();
+	let u: Vec<u8> = (50..50 + 4 * 3).collect();
+	let v: Vec<u8> = (70..70 + 4 * 3).collect();
+	for (width, height) in [(2, 2), (4, 2), (2, 6), (8, 6)] {
+		let frame = I420 {
+			y: &y,
+			u: &u,
+			v: &v,
+			stride_y: 8,
+			stride_u: 4,
+			stride_v: 4,
+		};
+		for (right, below) in (0..6).flat_map(|right| (0..4).map(move |below| (right, below))) {
+			let (stride, rows) = (width + right, height + below);
+			let layout = Layout::new(Some(stride as i32), Some(rows as i32), width, height).unwrap();
+			let mut buffer = vec![MaybeUninit::new(STALE); stride * rows * 2];
+			let size = fill_nv12(&mut buffer, frame, width, height, layout).unwrap();
+			assert_eq!(size, stride * (rows + height / 2 - 1) + width);
+			for (at, byte) in buffer.iter().enumerate() {
+				// SAFETY: the buffer was created initialized.
+				let byte = unsafe { byte.assume_init() };
+				let (row, column) = (at / stride, at % stride);
+				let want = if at >= size {
+					STALE
+				} else if row < rows {
+					y[row.min(height - 1) * 8 + column.min(width - 1)]
+				} else {
+					let plane = if column % 2 == 0 { &u } else { &v };
+					plane[(row - rows) * 4 + (column / 2).min(width / 2 - 1)]
+				};
+				assert_eq!(
+					byte, want,
+					"{width}x{height} in {stride}x{rows}: row {row}, column {column}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn an_unknown_or_impossible_layout_is_refused() {
+	let layout = |stride, rows| Layout::new(stride, rows, 1920, 1080);
+	assert!(layout(Some(1920), Some(1088)).is_ok());
+	for (stride, rows) in [
+		(None, Some(1088)),
+		(Some(1920), None),
+		(Some(1919), Some(1088)),
+		(Some(1920), Some(0)),
+		(Some(-1), Some(1088)),
+	] {
+		assert!(layout(stride, rows).is_err());
+	}
 }
 
 #[test]

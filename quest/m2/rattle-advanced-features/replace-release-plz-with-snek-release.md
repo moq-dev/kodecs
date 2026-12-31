@@ -156,9 +156,7 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
        fetching, materialization (`kixel-ai/snek#783`), and fail-closed
        freshness (`adopt-fail-closed-mir-freshness.md`).
      - Update remaining active repo docs/quests pointing to `.release-plz.toml`
-       (such as `quest/m2/platform-hw-backends/README.md:65-67` and any
-       still-open crate quests) to point to root `snek.toml`'s `[release]`
-       section.
+       to point to root `snek.toml`'s `[release]` section.
      - Delete `.release-plz.toml`.
    - Run `nix develop --command just ci`,
      `nix develop --command just rattle-package`, and

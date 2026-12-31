@@ -13,10 +13,8 @@ mechanical `AGENTS.md` lints, merge-queue `semver` and `reference` gates,
 WASM/`+simd128` and binary-size gates, `mir2rs` Miri and 32-bit verification,
 x86-64 AVX2 and NVENC mock fuzzing, and trustworthy Nightly hardware CI.
 m2 holds adopting advanced Rattle and AnTT capabilities
-(`rattle-advanced-features/`), pruning compat crutches, owning
-the remaining platform hardware video backends
-(`platform-hw-backends/`), pushing the post-Rattle codec frontier
-(`opus-perf-parity/`),
+(`rattle-advanced-features/`), pruning compat crutches, pushing the
+post-Rattle codec frontier (`opus-perf-parity/`),
 and recurring upstream syncs.
 All pure-Rust crates run on native Rattle cores per `AGENTS.md`. Kodecs owns
 reusable crate changes and publishing; MoQ owns downstream adoption in its

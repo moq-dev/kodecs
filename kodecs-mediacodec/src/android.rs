@@ -23,18 +23,19 @@ use ndk::media_error::MediaError;
 
 use crate::decode::HardwareFrame;
 use crate::encode::I420;
-use crate::picture::{self, Plane, Window};
+use crate::picture::{self, Layout, Plane, Window};
 use crate::state::{Drained, EncoderState, STUCK, Stall};
 use crate::{Config, DecodedFrame, EncodedFrame, Error, Range, Timestamp, Transfer};
 
 /// One wait for an input buffer, between collections of the output that frees one.
 const INPUT_POLL: Duration = Duration::from_millis(10);
-/// One wait for the tail of a finished stream.
+/// One wait for the tail of a finished stream, or for a rendered picture's image.
 const DRAIN_POLL: Duration = Duration::from_millis(50);
-/// How long pictures the codec already finished may take to reach the reader.
+/// How long a picture released for rendering may take to reach the reader, counted
+/// in waits of `DRAIN_POLL` so that time the app spends frozen is not held against it.
 const IMAGE_LIMIT: Duration = Duration::from_secs(1);
 /// Pictures the decoder's reader holds at once: the slots of `HardwareFrame`.
-const OUTPUT_SLOTS: i32 = 8;
+const OUTPUT_SLOTS: usize = 8;
 
 // `AMEDIACODEC_BUFFER_FLAG_*`, which `ndk` does not export.
 const FLAG_KEYFRAME: u32 = 1;
@@ -45,6 +46,8 @@ const FLAG_END_OF_STREAM: u32 = 4;
 const KEY_MIME: &str = "mime";
 const KEY_WIDTH: &str = "width";
 const KEY_HEIGHT: &str = "height";
+const KEY_STRIDE: &str = "stride";
+const KEY_SLICE_HEIGHT: &str = "slice-height";
 const KEY_MAX_INPUT_SIZE: &str = "max-input-size";
 const KEY_BIT_RATE: &str = "bitrate";
 const KEY_BITRATE_MODE: &str = "bitrate-mode";
@@ -133,6 +136,7 @@ impl Codec {
 pub(crate) struct Encoder {
 	codec: Codec,
 	config: Config,
+	layout: Layout,
 	state: EncoderState,
 	index: u64,
 	ready: VecDeque<EncodedFrame>,
@@ -150,9 +154,18 @@ impl Encoder {
 			.configure(&format, None, MediaCodecDirection::Encoder)
 			.map_err(failed("configure the encoder"))?;
 		codec.start().map_err(failed("start the encoder"))?;
+		// Many encoders pad: a Pixel 8a takes 1920x1080 in 1088 rows.
+		let input = codec.input_format();
+		let layout = Layout::new(
+			input.i32(KEY_STRIDE),
+			input.i32(KEY_SLICE_HEIGHT),
+			config.width.get() as usize,
+			config.height.get() as usize,
+		)?;
 		Ok(Self {
 			codec: Codec(codec),
 			config,
+			layout,
 			state: EncoderState::new(config.codec),
 			index: 0,
 			ready: VecDeque::new(),
@@ -180,7 +193,7 @@ impl Encoder {
 				// Asked for only now, since a drain above may have satisfied it.
 				let request = self.state.keyframe.request(cut, time);
 				self.codec.submit(buffer, time as u64, |buffer| {
-					let size = picture::fill_nv12(buffer.buffer_mut(), frame, width, height)?;
+					let size = picture::fill_nv12(buffer.buffer_mut(), frame, width, height, self.layout)?;
 					if request.is_some() {
 						self.codec.set(KEY_REQUEST_SYNC_FRAME, 0)?;
 					}
@@ -339,7 +352,8 @@ unsafe impl Sync for Reader {}
 
 /// An acquired image, keeping its slot from being written until it is dropped.
 pub(crate) struct RetainedImage {
-	/// Declared first to be dropped first: deleting the reader invalidates it.
+	/// Declared first to be dropped first: deleting the reader invalidates it, and
+	/// `Decoder::held` counts readers, so its slot has to be free by then.
 	image: Image,
 	_reader: Arc<Reader>,
 	/// The image's own buffer, valid as long as `image`.
@@ -441,10 +455,6 @@ pub(crate) struct Decoder {
 	codec: Codec,
 	reader: Arc<Reader>,
 	arrivals: Arc<Arrivals>,
-	/// Output buffers released for rendering whose image is not acquired yet.
-	rendering: usize,
-	/// Whether frames held every reader slot at the last acquire.
-	full: bool,
 	/// Acquired pictures, at most one per slot.
 	ready: VecDeque<HardwareFrame>,
 	phase: Phase,
@@ -458,7 +468,7 @@ impl Decoder {
 			height,
 			ImageFormat::YUV_420_888,
 			HardwareBufferUsage::GPU_SAMPLED_IMAGE | HardwareBufferUsage::CPU_READ_OFTEN,
-			OUTPUT_SLOTS,
+			OUTPUT_SLOTS as i32,
 		)
 		.map_err(failed("create the ImageReader"))?;
 		let arrivals = Arc::new(Arrivals::default());
@@ -493,8 +503,6 @@ impl Decoder {
 			codec: Codec(codec),
 			reader: Arc::new(Reader(reader)),
 			arrivals,
-			rendering: 0,
-			full: false,
 			ready: VecDeque::new(),
 			phase: Phase::Open,
 		})
@@ -540,7 +548,7 @@ impl Decoder {
 			}
 			let found = self.drain(Duration::ZERO)?;
 			// Only the caller can make room, so waiting any longer is pointless.
-			if self.full {
+			if self.held() == OUTPUT_SLOTS {
 				return Err(Error::Full);
 			}
 			stall.waited(INPUT_POLL, found);
@@ -548,52 +556,76 @@ impl Decoder {
 		Err(Error::Stuck(STUCK))
 	}
 
-	/// Renders every picture the codec has ready, waiting `timeout` for each, and
-	/// acquires those that have reached the reader.
+	/// Reader slots taken by images, whether in `ready` or in the caller's frames.
+	fn held(&self) -> usize {
+		Arc::strong_count(&self.reader) - 1
+	}
+
+	/// Renders the pictures the codec has ready, waiting `timeout` for each, and
+	/// acquires their images.
+	///
+	/// Android silently discards a picture rendered while the reader has no slot for
+	/// it, even with `KEY_ALLOW_FRAME_DROP` off, and before API level 31 may replace
+	/// one not acquired yet. So each is acquired before the next is rendered, and
+	/// those without a slot stay in the codec.
 	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
 		let mut found = Drained::Nothing;
-		loop {
+		while self.held() < OUTPUT_SLOTS {
 			match self.codec.output(timeout)? {
 				DequeuedOutputBufferInfoResult::Buffer(buffer) => {
 					// `OutputBuffer::buffer` panics here: a surface codec has no bytes.
 					let info = *buffer.info();
 					let render = info.size() > 0 && info.flags() & FLAG_CODEC_CONFIG == 0;
+					// Read before rendering, so the image cannot arrive unnoticed.
+					let seen = self.arrivals.count();
 					self.codec.release(buffer, render)?;
-					self.rendering += usize::from(render);
 					if info.flags() & FLAG_END_OF_STREAM != 0 {
 						self.phase = Phase::Ended;
-						self.collect()?;
+					}
+					if render {
+						self.acquire(seen)?;
+					}
+					if self.phase == Phase::Ended {
 						return Ok(Drained::Ended);
 					}
 				}
-				DequeuedOutputBufferInfoResult::TryAgainLater => {
-					self.collect()?;
-					return Ok(found);
-				}
+				DequeuedOutputBufferInfoResult::TryAgainLater => break,
 				DequeuedOutputBufferInfoResult::OutputFormatChanged
 				| DequeuedOutputBufferInfoResult::OutputBuffersChanged => {}
 			}
-			self.collect()?;
 			found = Drained::Output;
 		}
+		Ok(found)
 	}
 
-	/// Acquires every image that has reached the reader, while there are free slots.
-	fn collect(&mut self) -> Result<(), Error> {
+	/// Acquires the image of the picture just rendered, given the arrivals before it.
+	fn acquire(&mut self, mut seen: u64) -> Result<(), Error> {
+		let mut stall = Stall::new(IMAGE_LIMIT);
 		loop {
 			match self.reader.0.acquire_next_image().map_err(failed("acquire an image"))? {
 				AcquireResult::Image(image) => {
-					self.rendering = self.rendering.saturating_sub(1);
 					let frame = self.retain(image)?;
 					self.ready.push_back(frame);
+					return Ok(());
 				}
 				AcquireResult::NoBufferAvailable => {
-					self.full = false;
-					return Ok(());
+					// Checked only after looking again, since the image may have come as
+					// the last wait ran out.
+					if stall.stuck() {
+						return Err(Error::Codec("a decoded picture never reached the ImageReader".into()));
+					}
+					let found = if self.arrivals.wait(seen, DRAIN_POLL) {
+						Drained::Output
+					} else {
+						Drained::Nothing
+					};
+					stall.waited(DRAIN_POLL, found);
+					seen = self.arrivals.count();
 				}
 				AcquireResult::MaxImagesAcquired => {
-					self.full = true;
-					return Ok(());
+					return Err(Error::Codec(
+						"the ImageReader has no slot for a rendered picture".into(),
+					));
 				}
 			}
 		}
@@ -634,51 +666,27 @@ impl Decoder {
 	}
 
 	pub(crate) fn receive(&mut self) -> Result<Option<HardwareFrame>, Error> {
-		if let Some(frame) = self.ready.pop_front() {
-			return Ok(Some(frame));
-		}
-		let mut codec = Stall::new(STUCK);
-		let mut images = Stall::new(IMAGE_LIMIT);
-		loop {
-			// Read before collecting, so an image arriving in between ends the wait.
-			let seen = self.arrivals.count();
-			let mut found = Drained::Nothing;
-			if self.phase == Phase::Ended {
-				self.collect()?;
-			} else {
-				// With a picture on its way to the reader, wait for that below instead.
-				let wait = self.phase == Phase::Finishing && self.rendering == 0;
-				found = self.drain(if wait { DRAIN_POLL } else { Duration::ZERO })?;
-			}
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
 			if let Some(frame) = self.ready.pop_front() {
 				return Ok(Some(frame));
 			}
-			if self.phase == Phase::Open || (self.phase == Phase::Ended && self.rendering == 0) {
-				return Ok(None);
-			}
-			if self.rendering > 0 {
-				if self.full {
+			let found = match self.phase {
+				Phase::Ended => return Ok(None),
+				Phase::Open => self.drain(Duration::ZERO)?,
+				Phase::Finishing => self.drain(DRAIN_POLL)?,
+			};
+			if self.ready.is_empty() {
+				if self.phase == Phase::Open {
+					return Ok(None);
+				}
+				if self.phase == Phase::Finishing && self.held() == OUTPUT_SLOTS {
 					return Err(Error::Full);
 				}
-				if self.arrivals.wait(seen, DRAIN_POLL) {
-					found = Drained::Output;
-				}
 			}
-			if self.phase != Phase::Ended {
-				codec.waited(DRAIN_POLL, found);
-				if codec.stuck() {
-					return Err(Error::Stuck(STUCK));
-				}
-				continue;
-			}
-			images.waited(DRAIN_POLL, found);
-			if images.stuck() {
-				let lost = std::mem::take(&mut self.rendering);
-				return Err(Error::Codec(format!(
-					"{lost} decoded pictures never reached the ImageReader"
-				)));
-			}
+			stall.waited(DRAIN_POLL, found);
 		}
+		Err(Error::Stuck(STUCK))
 	}
 
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {

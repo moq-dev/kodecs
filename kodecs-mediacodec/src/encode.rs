@@ -73,14 +73,6 @@ impl<'a> I420<'a> {
 /// After each [`encode`](Self::encode), call [`receive`](Self::receive) until it
 /// returns `None`. After the last picture, call [`finish`](Self::finish) and do
 /// the same.
-///
-/// Pictures are written to the codec as tightly packed NV12. Android reports a
-/// device's own input layout only from API level 28, so this cannot detect one that
-/// differs. On a device that pads rows, a width that is not a multiple of its
-/// alignment encodes sheared. On one that pads the luma plane's height, a height that
-/// is not a multiple of its alignment, such as 1080, encodes with displaced chroma.
-/// Widths that are a multiple of 64 and heights that are a multiple of 16 are the
-/// safest choice.
 pub struct Encoder {
 	inner: platform::Encoder,
 }

@@ -83,8 +83,8 @@ impl Decoder {
 	/// Receives the next picture without copying it.
 	///
 	/// `None` means none has completed yet or, after [`finish`](Self::finish),
-	/// that the stream is over. Once finished this waits for the next picture,
-	/// failing with [`Error::Full`] if held frames leave it no slot.
+	/// that the stream is over. Once finished this waits for the next picture or the
+	/// end, failing with [`Error::Full`] if held frames leave no slot for a picture.
 	pub fn receive_hardware(&mut self) -> Result<Option<HardwareFrame>, Error> {
 		self.inner.receive()
 	}

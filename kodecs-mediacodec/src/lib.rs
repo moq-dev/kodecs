@@ -5,9 +5,18 @@
 //! Annex-B parameter sets, and is tested on every host. On another target their
 //! constructors return [`Error::Unsupported`].
 //!
-//! MediaCodec support requires Android API level 26 or later. Encoded and
-//! decoded timestamps are integer microseconds, and encoded access units use
-//! Annex-B start codes.
+//! Building and decoding require Android API level 28 or later. Encoding also
+//! requires a codec that reports `stride` and `slice-height` on its input format.
+//! Stock Codec2 encoders on Android 10 and 11 (API levels 29 and 30) omit them, so
+//! [`encode::Encoder::new`] returns [`Error::Codec`] rather than guessing the layout.
+//!
+//! Encoded and decoded timestamps are integer microseconds, and encoded access
+//! units use Annex-B start codes.
+//!
+//! Android delivers finished work on the process's binder threads. Every app has
+//! them, but a native executable, such as one run from `adb shell`, must call
+//! `ABinderProcess_startThreadPool` from `libbinder_ndk.so` itself. Without them a
+//! codec takes a few pictures and then fails with [`Error::Stuck`].
 
 #![warn(missing_docs)]
 #![warn(unnameable_types)]

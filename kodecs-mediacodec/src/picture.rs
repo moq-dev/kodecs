@@ -96,32 +96,78 @@ pub(crate) fn copy(out: &mut [MaybeUninit<u8>], from: &[u8]) {
 	}
 }
 
-/// Writes `frame` into a codec input buffer as tightly packed NV12, returning its
-/// length.
+/// How a codec lays NV12 out in its input buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+	/// Bytes from one row to the next, in both planes.
+	stride: usize,
+	/// Rows from the start of the luma plane to the chroma plane.
+	rows: usize,
+}
+
+impl Layout {
+	/// Takes the `stride` and `slice-height` of a codec's input format, which an encoder
+	/// must report there. Stock Codec2 on Android 10 and 11 (API levels 29 and 30) only
+	/// attaches them to each buffer, so opening such an encoder fails rather than
+	/// guessing its layout.
+	pub(crate) fn new(stride: Option<i32>, rows: Option<i32>, width: usize, height: usize) -> Result<Self, Error> {
+		let at_least = |value: Option<i32>, least: usize| usize::try_from(value?).ok().filter(|value| *value >= least);
+		match (at_least(stride, width), at_least(rows, height)) {
+			(Some(stride), Some(rows)) => Ok(Self { stride, rows }),
+			_ => Err(Error::Codec(format!(
+				"MediaCodec takes {width}x{height} pictures with the stride {stride:?} and slice height {rows:?}"
+			))),
+		}
+	}
+}
+
+/// Writes `frame` into a codec input buffer as NV12 in the codec's `layout`,
+/// returning its length.
+///
+/// Every byte of that length is written. The encoder codes some of the padding around
+/// the picture, so it repeats the picture's edge rather than leaking whatever the
+/// buffer held before.
 pub(crate) fn fill_nv12(
 	buffer: &mut [MaybeUninit<u8>],
 	frame: I420<'_>,
 	width: usize,
 	height: usize,
+	Layout { stride, rows }: Layout,
 ) -> Result<usize, Error> {
 	frame.validate(width, height)?;
-	let needed =
-		nv12_len(width, height).ok_or_else(|| Error::InvalidConfig("the picture exceeds the address space".into()))?;
+	// Like the caller's planes, the buffer may end at the last sample of its last row.
+	let needed = (height / 2 - 1)
+		.checked_add(rows)
+		.and_then(|rows| rows.checked_mul(stride)?.checked_add(width))
+		.ok_or_else(|| Error::InvalidConfig("the picture exceeds the address space".into()))?;
 	let capacity = buffer.len();
 	let Some(buffer) = buffer.get_mut(..needed) else {
 		return Err(Error::Codec(format!(
 			"MediaCodec input buffer is {capacity} bytes, needs {needed}"
 		)));
 	};
-	let (luma, chroma) = buffer.split_at_mut(width * height);
-	for (out, row) in luma.chunks_exact_mut(width).zip(frame.y.chunks(frame.stride_y)) {
+	let (luma, chroma) = buffer.split_at_mut(stride * rows);
+	for (out, row) in luma
+		.chunks_exact_mut(stride)
+		.zip(frame.y.chunks(frame.stride_y).take(height))
+	{
+		let (out, padding) = out.split_at_mut(width);
 		copy(out, &row[..width]);
+		padding.fill(MaybeUninit::new(row[width - 1]));
+	}
+	for row in height..rows {
+		luma.copy_within((height - 1) * stride..height * stride, row * stride);
 	}
 	let rows = frame.u.chunks(frame.stride_u).zip(frame.v.chunks(frame.stride_v));
-	for (out, (u, v)) in chroma.chunks_exact_mut(width).zip(rows) {
+	for (out, (u, v)) in chroma.chunks_mut(stride).zip(rows) {
+		let (out, padding) = out.split_at_mut(width);
 		for (pair, (u, v)) in out.as_chunks_mut::<2>().0.iter_mut().zip(u.iter().zip(v)) {
 			pair[0].write(*u);
 			pair[1].write(*v);
+		}
+		let edge = [u[width / 2 - 1], v[width / 2 - 1]];
+		for (out, sample) in padding.iter_mut().zip(edge.into_iter().cycle()) {
+			out.write(sample);
 		}
 	}
 	Ok(needed)
