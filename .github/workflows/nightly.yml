@@ -10,6 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  mir-ready:
+    if: github.repository == 'moq-dev/kodecs'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/mir-ready.yml # zizmor: ignore[self-repository] actionlint rejects $/ for reusable workflows
+
   v4l2:
     name: V4L2
     runs-on: ubuntu-latest
@@ -98,6 +105,7 @@ jobs:
   # Breaking API changes since each crate's last release, failing on any no breaking commit
   # announces, which release-plz would otherwise ship in a release PR's version bump alone.
   semver:
+    needs: mir-ready
     name: Semver
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
@@ -131,6 +139,7 @@ jobs:
         run: exec nix develop .#release --command just semver
 
   interop:
+    needs: mir-ready
     name: RTMP, SRT and WebRTC interop
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
@@ -167,6 +176,7 @@ jobs:
         run: exec nix develop .#just --command just interop
 
   reference:
+    needs: mir-ready
     name: Reference decoders
     runs-on: &linux-runner ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
     if: github.repository == 'moq-dev/kodecs'
@@ -315,6 +325,7 @@ jobs:
   # site around it, comparing what it says with this repository. It builds
   # without mbx, so it needs no OIDC token.
   demo:
+    needs: mir-ready
     name: Browser lab and site
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
@@ -339,10 +350,12 @@ jobs:
   # The full gate includes every FFI and Rattle crate under Miri.
   # snek needs no bwrap, so hosted Ubuntu needs no AppArmor
   # user-namespace override before this gate runs.
+  # Wait out publication, but still exercise local proving if it fails.
   gate:
+    needs: mir-ready
     name: Full Linux gate
     runs-on: *linux-runner
-    if: github.repository == 'moq-dev/kodecs'
+    if: ${{ !cancelled() && github.repository == 'moq-dev/kodecs' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -377,6 +390,7 @@ jobs:
   # bench-plan lists the benchmarks, bench times a share of each on its own runner while pairing
   # both trees, and bench-report merges the shares and checks every planned benchmark was timed.
   bench-plan:
+    needs: mir-ready
     name: Plan Rust benchmarks
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
@@ -702,6 +716,7 @@ jobs:
   # Native Windows (MSVC, no Nix) as a breakage signal; the merge queue gates
   # on Linux only. Tool versions match the flake's.
   windows:
+    needs: mir-ready
     name: Windows
     runs-on: windows-latest
     if: github.repository == 'moq-dev/kodecs'

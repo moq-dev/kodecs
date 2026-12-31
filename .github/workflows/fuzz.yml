@@ -18,6 +18,13 @@ permissions:
   contents: read
 
 jobs:
+  mir-ready:
+    if: github.repository == 'moq-dev/kodecs'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/mir-ready.yml # zizmor: ignore[self-repository] actionlint rejects $/ for reusable workflows
+
   discover:
     if: github.repository == 'moq-dev/kodecs'
     runs-on: ubuntu-24.04-arm
@@ -33,7 +40,7 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   fuzz:
-    needs: discover
+    needs: [discover, mir-ready]
     permissions:
       contents: read
       id-token: write # setup-mbx on hosted runners

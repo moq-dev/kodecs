@@ -1,0 +1,28 @@
+name: MIR readiness
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  mir-ready:
+    name: Check public MIR
+    runs-on: ubuntu-latest
+    # Allow setup and the final probe outside Release's 5 + 30 minute job limits.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+      - name: Wait for Release only if MIR is missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: exec nix develop .#release --command python -B .github/mir_ready.py

@@ -9,8 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  mir-ready:
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && github.event_name == 'schedule'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/mir-ready.yml # zizmor: ignore[self-repository] actionlint rejects $/ for reusable workflows
+
   vaapi:
-    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main'
+    needs: mir-ready
+    if: ${{ always() && !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || needs.mir-ready.result == 'success') }}
     runs-on: [self-hosted, public-vaapi, desktop]
     # Match the NVIDIA job's limit on holding a GPU runner.
     timeout-minutes: 60

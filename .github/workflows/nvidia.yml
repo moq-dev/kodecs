@@ -10,7 +10,15 @@ permissions:
   contents: read
 
 jobs:
+  mir-ready:
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/mir-ready.yml # zizmor: ignore[self-repository] actionlint rejects $/ for reusable workflows
+
   nvidia:
+    needs: mir-ready
     if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, public-nvidia, nixos]
     # Match moq's queue-nvidia.yml on this single GPU slot.
