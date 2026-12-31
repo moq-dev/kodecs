@@ -110,6 +110,9 @@ impl Stream {
 
 /// Per-box and per-fragment budgets used in both directions.
 /// These bound encoded bytes, excluding box headers. Media bytes stream directly.
+///
+/// [`mp4::Indexer::with_limits`](crate::mp4::Indexer::with_limits) counts `metadata` and `samples`
+/// over a whole file instead, so a recording's limits per fragment are too small for its index.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
 	/// Largest metadata box body in bytes.

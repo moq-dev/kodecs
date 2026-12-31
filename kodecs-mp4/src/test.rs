@@ -708,7 +708,7 @@ fn tkhd_layout_reads_volume_after_alternate_group() {
 	let mut tkhd = vec![0; 76];
 	tkhd[34..36].copy_from_slice(&1u16.to_be_bytes());
 	tkhd[36..38].copy_from_slice(&0x0100u16.to_be_bytes());
-	assert_eq!(crate::inspect::tkhd_layout(&tkhd).unwrap().0, 0x0100);
+	assert_eq!(api::tkhd_layout(&tkhd).unwrap().0, 0x0100);
 }
 
 const ISOM: fmp4::Brands<'static> = fmp4::Brands {

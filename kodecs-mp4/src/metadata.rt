@@ -76,6 +76,21 @@ pub fn any_timing(kind: u32, data: &[u8]) -> Result<Timing, Fault> {
     Ok(Timing { value, duration, language })
 }
 
+/// The volume and transformation matrix of a `tkhd`, which [`timing`] skips.
+pub fn tkhd_layout(data: &[u8]) -> Result<(u16, [i32; 9]), Fault> {
+    let mut r = Reader { rest: data };
+    let (version, _) = r.full(TKHD, 1, 15)?;
+    // The creation and modification times, track ID, a reserved word and the duration.
+    r.take(if version == 1 { 32 } else { 20 })?;
+    // Two reserved words, the layer and the alternate group.
+    r.take(12)?;
+    let volume = r.short()?;
+    r.short()?;
+    let mut matrix = [0i32; 9];
+    for i in 0..9 { matrix[i] = i32::from_be_bytes(r.word()?.to_be_bytes()); }
+    Ok((volume, matrix))
+}
+
 /// Construct version 1 headers so even 0xffffffff remains a known duration.
 /// ISO/IEC 14496-12 §§8.2–8.4: unity rate, volume and transformation matrix.
 #[derive(Clone, Copy, Drop)]

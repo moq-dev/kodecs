@@ -157,3 +157,123 @@ fn boxes_in_any_order() {
 		.stats;
 	println!("index: {stats:?} in {:?}", started.elapsed());
 }
+
+/// Read a sparse file that repeats these bytes, returning
+/// how many boxes are taken before the error that ends the index.
+fn flood(mut indexer: Indexer, header: &[u8]) -> (usize, Error) {
+	for count in 0.. {
+		let range = indexer.next_range().unwrap();
+		let data: Vec<_> = header
+			.iter()
+			.copied()
+			.cycle()
+			.take((range.end - range.start) as usize)
+			.collect();
+		if let Err(error) = indexer.push(&data) {
+			assert!(indexer.next_range().is_none());
+			return (count, error);
+		}
+	}
+	unreachable!()
+}
+
+#[test]
+fn a_flood_of_boxes_is_refused() {
+	let limits = Limits {
+		metadata: 4096,
+		samples: u64::MAX,
+		media: u64::MAX,
+	};
+	// Each place takes 16 bytes, so there is room for 256.
+	for (kind, header) in [(b"moof", &b"\0\0\0\x08moof"[..]), (b"mdat", b"\0\0\0\x09mdat\0")] {
+		let (count, error) = flood(Indexer::with_limits(1 << 40, limits), header);
+		assert_eq!(count, 256);
+		assert_eq!(
+			error,
+			Error::MetadataTooLarge {
+				kind: FourCC::new(*kind),
+				size: 4096 + 16,
+			}
+		);
+	}
+}
+
+/// The default limits end one too, at 128 MiB.
+#[test]
+#[cfg_attr(miri, ignore = "millions of boxes")]
+fn a_flood_of_boxes_is_refused_by_default() {
+	let (count, error) = flood(Indexer::new(1 << 40), b"\0\0\0\x08moof");
+	assert_eq!(count, 8 << 20);
+	assert!(matches!(error, Error::MetadataTooLarge { .. }));
+}
+
+fn index_with(file: &[u8], limits: Limits) -> Result<Index, Error> {
+	let mut indexer = Indexer::with_limits(file.len() as u64, limits);
+	while let Some(data) = slice(file, &indexer) {
+		indexer.push(&data)?;
+	}
+	indexer.finish()
+}
+
+#[test]
+fn tracks_and_bodies_count_towards_the_limits() {
+	let whole = init(1);
+	let moov = &whole[16..];
+	let body = moov.len() - 8;
+	let trak_at = moov.windows(4).position(|it| it == b"trak").unwrap() - 4;
+	let trak_len = u32::from_be_bytes(moov[trak_at..trak_at + 4].try_into().unwrap()) as usize;
+	let trak = &moov[trak_at..trak_at + trak_len];
+	let limits = Limits {
+		metadata: body,
+		samples: u64::MAX,
+		media: u64::MAX,
+	};
+	let too_large = |kind: &[u8; 4], size: usize| Error::MetadataTooLarge {
+		kind: FourCC::new(*kind),
+		size: size as u64,
+	};
+
+	// A body over the limit is refused by its header.
+	let smaller = Limits {
+		metadata: body - 1,
+		..limits
+	};
+	assert_eq!(index_with(moov, smaller).unwrap_err(), too_large(b"moov", body));
+
+	// Tracks with distinct IDs, of which each is kept, against a limit that the moov alone meets.
+	let mut tracks = moov[8..].to_vec();
+	let tkhd = trak.windows(4).position(|it| it == b"tkhd").unwrap();
+	// The ID follows the version, flags and two times.
+	let id_at = tkhd + 4 + if trak[tkhd + 4] == 1 { 20 } else { 12 };
+	for id in 2..200u32 {
+		let mut trak = trak.to_vec();
+		trak[id_at..id_at + 4].copy_from_slice(&id.to_be_bytes());
+		tracks.extend(trak);
+	}
+	let many = boxed(b"moov", &tracks);
+	let roomy = Limits {
+		metadata: 1 << 20,
+		..limits
+	};
+	assert_eq!(index_with(&many, roomy).unwrap().tracks.len(), 199);
+	// With places for fragments taking up nearly all of the limit, the tracks no longer fit.
+	let limits = Limits {
+		metadata: many.len(),
+		..limits
+	};
+	let mut crowded = boxed(b"mdat", b"x").repeat(many.len() / 16);
+	crowded.extend(&many);
+	assert!(matches!(
+		index_with(&crowded, limits).unwrap_err(),
+		Error::MetadataTooLarge { .. }
+	));
+
+	// Samples and media have limits of their own.
+	let mut file = moov.to_vec();
+	file.extend(fragment(1, 0, &[b"ab", b"cde"], Some(TICKS)).0);
+	assert_eq!(index_with(&file, LIMITS).unwrap().tracks[0].samples.len(), 2);
+	let error = index_with(&file, Limits { samples: 1, ..LIMITS }).unwrap_err();
+	assert_eq!(error, Error::TooManyFileSamples(2));
+	let error = index_with(&file, Limits { media: 4, ..LIMITS }).unwrap_err();
+	assert_eq!(error, Error::TooLarge(FourCC::new(*b"mdat")));
+}

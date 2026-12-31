@@ -74,6 +74,7 @@ impl Writer {
 	/// Runs need explicit moof-relative offsets and a base decode time. For late
 	/// or updated tracks, pass their fragmented `moov` boxes in `updates`, otherwise
 	/// pass `&[]`. The latest description applies to the track's entire recording.
+	/// The updates of one fragment share the metadata limit.
 	#[must_use = "append the returned prefix before the original fragment"]
 	pub fn fragment(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>> {
 		let mut recording = self.0.take().ok_or(Error::State)?;

@@ -48,6 +48,8 @@ pub struct Recovery {
     eof: u64,
     slot: Vec<u8>,
     pending: Vec<Vec<u8>>,
+    // Total body bytes in `pending`, which one metadata limit covers.
+    held: u64,
     step: Step,
     start: u64,
     end: u64,
@@ -58,7 +60,7 @@ pub struct Recovery {
 impl Recovery {
     pub fn new(eof: u64, limits: Limits) -> Self {
         Self {
-            file: Recording::empty(limits), eof, slot: Vec::new(), pending: Vec::new(),
+            file: Recording::empty(limits), eof, slot: Vec::new(), pending: Vec::new(), held: 0,
             step: Step::Type, start: 0, end: eof.min(16), trailer: Vec::new(), initial: true,
         }
     }
@@ -158,7 +160,12 @@ impl Recovery {
                     WIND if self.initial && a.end == end && a.end.saturating_sub(a.body) == 32 => {
                         self.request(Step::Window, a.body, a.end)
                     }
-                    MOOV if a.end == end => self.body(Step::Description, a),
+                    MOOV if a.end == end => {
+                        let held = self.held.saturating_add(a.end.saturating_sub(a.body));
+                        bounded(MOOV, held, self.file.limits)?;
+                        self.held = held;
+                        self.body(Step::Description, a)
+                    }
                     MOOF => self.fragment(a, Some(end)),
                     _ => Err(Fault::Invalid(FREE)),
                 }
@@ -192,6 +199,7 @@ impl Recovery {
             Step::Fragment(moof, mdat) => {
                 for movie in self.pending.iter() { self.file.describe(movie.as_slice(), false)?; }
                 self.pending.clear();
+                self.held = 0;
                 self.initial = false;
                 self.file.record(data, moof.start, mdat.body, mdat.end.saturating_sub(mdat.body))?;
                 self.next(mdat.end)

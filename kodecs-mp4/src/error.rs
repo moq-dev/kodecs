@@ -26,11 +26,11 @@ pub enum Error {
 	Missing(FourCC),
 	/// A box that must be unique occurred twice.
 	Duplicate(FourCC),
-	/// The declared metadata body exceeds the configured limit.
+	/// A declared metadata body, or all that is kept of a file's boxes, exceeds the configured limit.
 	MetadataTooLarge {
 		/// Metadata box type.
 		kind: FourCC,
-		/// Declared body length, excluding the box header.
+		/// Declared body length, excluding the box header, or the total that would have been kept.
 		size: u64,
 	},
 	/// Declared sample count through the track fragment that exceeded the limit.
@@ -60,7 +60,8 @@ pub enum Error {
 	Unsupported(FourCC),
 	/// The sample tables of a track disagree.
 	InvalidSampleTable(&'static str),
-	/// The tracks declare more samples than the file has bytes. This is the count that exceeded them.
+	/// The tracks declare more samples than the file has bytes, or than the configured limit. This is the count that
+	/// exceeded them.
 	TooManyFileSamples(u64),
 	/// A sample does not lie within one `mdat`.
 	SampleOutsideMedia {
@@ -145,7 +146,9 @@ impl core::fmt::Display for Error {
 			Self::Invalid(k) => write!(f, "invalid MP4 box {k}"),
 			Self::Missing(k) => write!(f, "missing MP4 box {k}"),
 			Self::Duplicate(k) => write!(f, "duplicate MP4 box {k}"),
-			Self::MetadataTooLarge { kind, size } => write!(f, "MP4 box {kind} declares {size} bytes of metadata"),
+			Self::MetadataTooLarge { kind, size } => {
+				write!(f, "MP4 box {kind} brings metadata to {size} bytes, over the limit")
+			}
 			Self::TooManyFragmentSamples(n) => write!(f, "too many samples in MP4 fragment ({n})"),
 			Self::AbsoluteBaseDataOffset => f.write_str("absolute base offset in standalone MP4 fragment"),
 			Self::EmptySample => f.write_str("empty MP4 sample"),
@@ -161,7 +164,7 @@ impl core::fmt::Display for Error {
 			Self::OutputOverflow => f.write_str("MP4 output length overflow"),
 			Self::Unsupported(k) => write!(f, "unsupported MP4 box {k}"),
 			Self::InvalidSampleTable(reason) => write!(f, "invalid MP4 sample table: {reason}"),
-			Self::TooManyFileSamples(n) => write!(f, "a track declares {n} samples, more than the MP4 file holds"),
+			Self::TooManyFileSamples(n) => write!(f, "a track declares {n} samples, more than the MP4 file may hold"),
 			Self::SampleOutsideMedia { offset, size } => {
 				write!(
 					f,

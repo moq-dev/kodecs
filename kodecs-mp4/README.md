@@ -142,8 +142,11 @@ To recover a recording, start `mp4::Repair` with its length and the same
 limits. Supply each `next_range()` to `push`, then call `finish(&[])` to keep
 verified chapters. Apply the returned operations as above. `None` means the
 file already matches. Use `mp4::Indexer` the same way to index large files
-without reading the media. Check requested metadata lengths against your
-memory budget before allocating. Both operations need a stable snapshot.
+without reading the media. `Indexer::new` accepts up to 128 MiB of metadata.
+Set tighter `Limits` for untrusted files with `Indexer::with_limits`, which
+counts metadata and samples over the whole file, not per fragment. The
+updates before one fragment share the recording's metadata limit. Both
+operations need a stable snapshot.
 
 ## Inspect codec records
 

@@ -378,3 +378,50 @@ fn recordings_survive_any_interruption() {
 		.stats;
 	println!("recordings: {stats:?} in {:?}", started.elapsed());
 }
+
+/// Updates before a fragment share one metadata limit, however many boxes hold them.
+#[test]
+fn pending_updates_share_the_metadata_limit() {
+	let update = init(2)[16..].to_vec();
+	let wrapped = boxed(b"free", &update);
+	let body = update.len() - 8;
+	let limits = Limits {
+		metadata: 3 * body,
+		..LIMITS
+	};
+	let refused = Err(Error::TooLarge(FourCC::new(*b"moov")));
+	let (bytes, _) = fragment(2, 0, &SAMPLES, Some(TICKS));
+	let start = || Writer::new(&init(1), limits, None).unwrap();
+
+	// At the limit, a second group of updates starts afresh after the fragment.
+	let (mut writer, mut file) = start();
+	for at in [0, 20] {
+		let (bytes, _) = fragment(2, at, &SAMPLES, Some(TICKS));
+		file.extend(writer.fragment(&bytes, &update.repeat(3)).unwrap());
+		file.extend(bytes);
+	}
+	let mut repair = Repair::new(file.len() as u64, limits);
+	while let Some(range) = repair.next_range() {
+		repair.push(&file[range.start as usize..range.end as usize]).unwrap();
+	}
+	let plan = repair.finish(&[]).unwrap().unwrap();
+	assert!(plan.operations().eq(writer.finish(&[]).unwrap().operations()));
+
+	// The writer refuses what a repair would.
+	let (mut writer, _) = start();
+	assert_eq!(writer.fragment(&bytes, &update.repeat(4)).map(|_| ()), refused);
+
+	// Thousands of updates are refused at the fourth one's header, before its body is read.
+	let (_, mut file) = start();
+	let first = file.len();
+	file.extend(wrapped.repeat(5000));
+	let mut repair = Repair::new(file.len() as u64, limits);
+	let error = loop {
+		let range = repair.next_range().unwrap();
+		assert!(range.end as usize <= first + 3 * wrapped.len() + 24);
+		if let Err(error) = repair.push(&file[range.start as usize..range.end as usize]) {
+			break error;
+		}
+	};
+	assert_eq!(Err(error), refused);
+}

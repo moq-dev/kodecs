@@ -9,6 +9,7 @@
 //! its isolated generated runtime (the only unsafe code), and the Rust adapters.
 //! Tests, fuzzing and differential comparisons exercise those separately. The
 //! proofs do not establish format conformance or the durability of caller I/O.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![expect(
 	clippy::allow_attributes,

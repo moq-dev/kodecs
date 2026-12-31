@@ -13,9 +13,10 @@
 use crate::{
 	Error, FourCC, Fragment, Result, SampleEntry, api,
 	boxes::{id, required, siblings},
+	fmp4::Limits,
 	inspect::entries,
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::HashMap, ops::Range};
 
 /// The samples of an MP4 file, plain or fragmented.
 ///
@@ -37,7 +38,15 @@ impl Index {
 	/// Index a whole file in memory.
 	pub fn parse(file: &[u8]) -> Result<Self> {
 		let len = u64::try_from(file.len()).map_err(|_| Error::TimeOverflow)?;
-		let mut indexer = Indexer::new(len);
+		// What is kept grows linearly with the file, which the caller already holds.
+		let mut indexer = Indexer::with_limits(
+			len,
+			Limits {
+				metadata: usize::MAX,
+				samples: u64::MAX,
+				media: u64::MAX,
+			},
+		);
 		while let Some(range) = indexer.next_range() {
 			let bytes = |at| usize::try_from(at).map_err(|_| Error::Eof);
 			let data = file.get(bytes(range.start)?..bytes(range.end)?).ok_or(Error::Eof)?;
@@ -186,8 +195,8 @@ impl core::fmt::Display for UnsupportedEdit {
 /// Builds an [`Index`] without I/O, by asking for one byte range of the file at a time.
 ///
 /// It reads the headers of the file's boxes, then the whole `moov`, then each `moof`, and never the
-/// media. A `moov` after the media costs a seek. The caller holds each range, so check its length
-/// first to limit how much metadata to accept. After a failed [Self::push], [Self::next_range]
+/// media. A `moov` after the media costs a seek. The caller holds each range, and [`Limits`] bound
+/// both its length and what is kept of the file. After a failed [Self::push], [Self::next_range]
 /// returns `None` and further pushes and [Self::finish] return [Error::State].
 ///
 /// ```
@@ -197,11 +206,7 @@ impl core::fmt::Display for UnsupportedEdit {
 /// fn index(file: &mut (impl Read + Seek)) -> Result<Index, Box<dyn std::error::Error>> {
 ///     let mut indexer = Indexer::new(file.seek(SeekFrom::End(0))?);
 ///     while let Some(range) = indexer.next_range() {
-///         let size = range.end - range.start;
-///         if size > 128 << 20 {
-///             return Err("too much metadata".into());
-///         }
-///         let mut data = vec![0; usize::try_from(size)?];
+///         let mut data = vec![0; usize::try_from(range.end - range.start)?];
 ///         file.seek(SeekFrom::Start(range.start))?;
 ///         file.read_exact(&mut data)?;
 ///         indexer.push(&data)?;
@@ -211,6 +216,9 @@ impl core::fmt::Display for UnsupportedEdit {
 /// ```
 pub struct Indexer {
 	len: u64,
+	limits: api::Limits,
+	/// The bytes kept of the file's boxes, which `limits.metadata` bounds.
+	kept: u64,
 	step: Step,
 	movie: Option<Range<u64>>,
 	fragments: Vec<Range<u64>>,
@@ -218,7 +226,7 @@ pub struct Indexer {
 	/// How many more samples the tracks may list.
 	budget: api::Budget,
 	tracks: Vec<(Track, api::Timeline)>,
-	by_id: BTreeMap<u32, Known>,
+	by_id: HashMap<u32, Known>,
 	skipped: Vec<Skipped>,
 }
 
@@ -259,18 +267,61 @@ struct Known {
 	index: Option<usize>,
 }
 
+/// Take one more value, whose size and `extra` heap bytes count towards the `limit` on what is kept.
+fn keep<T>(list: &mut Vec<T>, value: T, kind: u32, extra: usize, kept: &mut u64, limit: u64) -> Result<()> {
+	charge(kind, size_of::<T>().saturating_add(extra), kept, limit)?;
+	list.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+	list.push(value);
+	Ok(())
+}
+
+fn charge(kind: u32, size: usize, kept: &mut u64, limit: u64) -> Result<()> {
+	let total = u64::try_from(size).unwrap_or(u64::MAX).saturating_add(*kept);
+	if total > limit {
+		return Err(Error::MetadataTooLarge {
+			kind: kind.into(),
+			size: total,
+		});
+	}
+	*kept = total;
+	Ok(())
+}
+
 impl Indexer {
-	/// Start on a file of `len` bytes.
+	/// Start on a file of `len` bytes, with up to 128 MiB of metadata and one sample for each byte.
+	///
+	/// That is room for the places of 4 million fragments and their media. Use
+	/// [`with_limits`](Self::with_limits) to accept more, or less from an untrusted file.
 	pub fn new(len: u64) -> Self {
+		Self::with_limits(
+			len,
+			Limits {
+				metadata: 128 << 20,
+				samples: u64::MAX,
+				media: u64::MAX,
+			},
+		)
+	}
+
+	/// Start on a file of `len` bytes with explicit limits.
+	///
+	/// `metadata` bounds the body of the `moov` and of each `moof`, and separately the bytes kept of
+	/// all the file's fragments, `mdat` boxes and tracks, other than samples. `samples` bounds those
+	/// of all tracks together, which are never more than the file has bytes. `media` bounds the body
+	/// of each `mdat`.
+	pub fn with_limits(len: u64, limits: Limits) -> Self {
+		let limits = api::Limits::from(limits);
 		Self {
 			len,
+			limits,
+			kept: 0,
 			step: Step::after(0, len),
 			movie: None,
 			fragments: Vec::new(),
 			media: Vec::new(),
-			budget: api::Budget::new(len),
+			budget: api::Budget::new(len.min(limits.samples)),
 			tracks: Vec::new(),
-			by_id: BTreeMap::new(),
+			by_id: HashMap::new(),
 			skipped: Vec::new(),
 		}
 	}
@@ -316,8 +367,15 @@ impl Indexer {
 		if self.movie.is_none() {
 			return Err(Error::Missing(FourCC::new(*b"moov")));
 		}
-		let tracks = self.tracks.into_iter().map(|(track, timeline)| Track {
-			samples: timeline
+		let mut tracks = Vec::new();
+		tracks
+			.try_reserve_exact(self.tracks.len())
+			.map_err(|_| Error::OutOfMemory)?;
+		for (mut track, timeline) in self.tracks {
+			// Both types have one layout, so this reuses the list's memory rather than allocate a second.
+			const { assert!(size_of::<api::Shown>() == size_of::<Sample>()) };
+			const { assert!(align_of::<api::Shown>() == align_of::<Sample>()) };
+			track.samples = timeline
 				.finish()
 				.into_iter()
 				.map(|sample| Sample {
@@ -328,11 +386,11 @@ impl Indexer {
 					duration: sample.duration,
 					keyframe: sample.sync,
 				})
-				.collect(),
-			..track
-		});
+				.collect();
+			tracks.push(track);
+		}
 		Ok(Index {
-			tracks: tracks.collect(),
+			tracks,
 			skipped: self.skipped,
 		})
 	}
@@ -341,18 +399,30 @@ impl Indexer {
 		let Some(top) = api::top(data, at, self.len).map_err(Error::fault)? else {
 			return Ok(Step::Movie);
 		};
+		let size = top.end.saturating_sub(top.payload);
+		let (kept, limit) = (&mut self.kept, self.limits.metadata);
 		match &top.kind.to_be_bytes() {
+			b"moov" | b"moof" if size > limit => {
+				return Err(Error::MetadataTooLarge {
+					kind: top.kind.into(),
+					size,
+				});
+			}
+			b"mdat" if size > self.limits.media => return Err(Error::TooLarge(top.kind.into())),
 			b"moov" => {
 				if self.movie.replace(at..top.end).is_some() {
 					return Err(Error::Duplicate(top.kind.into()));
 				}
 			}
 			// Read after the moov, which says what tracks they are for.
-			b"moof" => self.fragments.push(at..top.end),
-			b"mdat" if top.payload < top.end => self.media.push(api::Span {
-				start: top.payload,
-				end: top.end,
-			}),
+			b"moof" => keep(&mut self.fragments, at..top.end, top.kind, 0, kept, limit)?,
+			b"mdat" if size > 0 => {
+				let span = api::Span {
+					start: top.payload,
+					end: top.end,
+				};
+				keep(&mut self.media, span, top.kind, 0, kept, limit)?;
+			}
 			_ => {}
 		}
 		Ok(Step::after(top.end, self.len))
@@ -366,7 +436,7 @@ impl Indexer {
 		let mvex = api::unique(moov, Some(parent), id(b"mvex")).map_err(Error::fault)?;
 		for child in siblings(mvex.unwrap_or_default(), id(b"mvex"), Some(id(b"trex"))) {
 			let defaults = api::defaults(id(b"trex"), child?.body).map_err(Error::fault)?;
-			let known = self.by_id.entry(defaults.id).or_default();
+			let known = self.known(defaults.id, id(b"trex"))?;
 			if known.defaults.replace(defaults).is_some() {
 				return Err(Error::Invalid(FourCC::new(*b"trex")));
 			}
@@ -377,16 +447,27 @@ impl Indexer {
 		Ok(())
 	}
 
+	/// What is known of a track ID, which `kind` may be the first to name.
+	fn known(&mut self, track: u32, kind: u32) -> Result<&mut Known> {
+		if !self.by_id.contains_key(&track) {
+			charge(kind, size_of::<(u32, Known)>(), &mut self.kept, self.limits.metadata)?;
+			self.by_id.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+		}
+		Ok(self.by_id.entry(track).or_default())
+	}
+
 	fn track(&mut self, data: &[u8], movie_timescale: u32) -> Result<()> {
 		let track = api::declare(data, movie_timescale).map_err(Error::fault)?;
-		let known = self.by_id.entry(track.id).or_default();
+		let trak = id(b"trak");
+		let index = self.tracks.len();
+		let known = self.known(track.id, trak)?;
 		if core::mem::replace(&mut known.is_declared, true) {
 			return Err(Error::Invalid(FourCC::new(*b"tkhd")));
 		}
 		let edit = match track.edit {
 			Ok(edit) => edit,
 			Err(reason) => {
-				self.skipped.push(Skipped {
+				let skipped = Skipped {
 					id: track.id,
 					handler: track.handler.into(),
 					kind: track.kind.map(FourCC::from),
@@ -398,11 +479,12 @@ impl Indexer {
 						api::Skip::External => Skip::ExternalData,
 						api::Skip::EditList => Skip::EditList,
 					},
-				});
-				return Ok(());
+				};
+				let limit = self.limits.metadata;
+				return keep(&mut self.skipped, skipped, trak, 0, &mut self.kept, limit);
 			}
 		};
-		known.index = Some(self.tracks.len());
+		known.index = Some(index);
 		let mut timeline = api::Timeline::new(edit, track.handler);
 		let media = api::Media {
 			len: self.len,
@@ -411,6 +493,11 @@ impl Indexer {
 		timeline
 			.list(track.stbl, media, &mut self.budget)
 			.map_err(Error::fault)?;
+		let mut entry = Vec::new();
+		entry
+			.try_reserve_exact(track.entry.len())
+			.map_err(|_| Error::OutOfMemory)?;
+		entry.extend_from_slice(track.entry);
 		let track = Track {
 			id: track.id,
 			timescale: track.timescale,
@@ -422,11 +509,12 @@ impl Indexer {
 				api::Partial::MovieTimescale => UnsupportedEdit::MovieTimescale,
 			}),
 			samples: Vec::new(),
-			entry: track.entry.to_vec(),
+			entry,
 			version: track.version,
 		};
-		self.tracks.push((track, timeline));
-		Ok(())
+		let extra = track.entry.len();
+		let limit = self.limits.metadata;
+		keep(&mut self.tracks, (track, timeline), trak, extra, &mut self.kept, limit)
 	}
 
 	fn fragment(&mut self, start: u64, data: &[u8]) -> Result<()> {

@@ -55,4 +55,3 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 ## Related
 
 - [kodecs-mpegts](/quest/m2/shrink-rust-shells/kodecs-mpegts.md) - shrinks `kodecs-mpegts`'s Rust shell into Rattle
-- [mp4-repair-and-indexer-memory-bounds](/quest/m1/mp4-repair-and-indexer-memory-bounds.md) - `m1` peer/file-triggered `kodecs-mp4` bounds

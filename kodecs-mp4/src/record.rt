@@ -258,11 +258,15 @@ impl Recording {
     pub fn append(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>, Fault> {
         let mut prefix = Vec::new();
         let mut rest = updates;
+        // One limit covers all of a fragment's updates, as repair holds them together.
+        let mut held = 0u64;
         for _ in updates {
             if rest.is_empty() { break; }
             let child = next_box(rest, Some(FREE))?.ok_or(Fault::Invalid(FREE))?;
             rest = child.rest;
             if child.kind != MOOV { return Err(Fault::Invalid(MOOV)); }
+            held = held.saturating_add(child.body.len() as u64);
+            bounded(MOOV, held, self.limits)?;
             self.describe(child.body, false)?;
             add(&mut prefix, FREE, child.encoded)?;
         }

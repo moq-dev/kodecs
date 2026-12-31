@@ -15,38 +15,6 @@ use crate::{
 	tables::*,
 };
 
-pub(crate) fn tkhd_layout(data: &[u8]) -> Result<(u16, [i32; 9])> {
-	let version = data.first().copied().ok_or(Error::Eof)?;
-	let times = match version {
-		0 => 20,
-		1 => 32,
-		_ => return Err(Error::Invalid(FourCC::new(*b"tkhd"))),
-	};
-	let matrix = 4usize
-		.checked_add(times)
-		.and_then(|n| n.checked_add(16))
-		.ok_or(Error::Eof)?;
-	let volume_at = matrix.checked_sub(4).ok_or(Error::Eof)?;
-	let volume_end = volume_at.checked_add(2).ok_or(Error::Eof)?;
-	let volume = u16::from_be_bytes(
-		data.get(volume_at..volume_end)
-			.ok_or(Error::Eof)?
-			.try_into()
-			.map_err(|_| Error::Eof)?,
-	);
-	let matrix_end = matrix.checked_add(36).ok_or(Error::Eof)?;
-	let bytes = data.get(matrix..matrix_end).ok_or(Error::Eof)?;
-	let mut values = [0i32; 9];
-	let (words, rest) = bytes.as_chunks::<4>();
-	if !rest.is_empty() {
-		return Err(Error::Eof);
-	}
-	for (value, word) in values.iter_mut().zip(words) {
-		*value = i32::from_be_bytes(*word);
-	}
-	Ok((volume, values))
-}
-
 /// Movie header and borrowed track descriptions.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -93,7 +61,7 @@ impl<'a> Init<'a> {
 			let child = child?;
 			let track = api::track(child.body).map_err(Error::fault)?;
 			let tkhd = required(child.body, Some(id(b"trak")), b"tkhd")?;
-			let (volume, matrix) = tkhd_layout(tkhd)?;
+			let (volume, matrix) = api::tkhd_layout(tkhd).map_err(Error::fault)?;
 			if let Some(edits) = track.edits {
 				ElstView::new(edits)?;
 			}

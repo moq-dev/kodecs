@@ -7,5 +7,10 @@
 - Fragment rows must have uniform field presence. Supply durations and
   composition offsets consistently when those columns are used.
 
-The recording repair API still recognizes legacy recordings. This change only
-removes the legacy fragment-writing mode and does not alter the repair path.
+- The `moov` updates before one fragment share `Limits::metadata`, in both
+  `mp4::Writer::fragment` and `mp4::Repair`. Raise the limit if several updates
+  only fit one by one.
+- `mp4::Indexer::new` refuses more than 128 MiB of metadata. Use
+  `Indexer::with_limits` to accept more. `Index::parse` has no such limit.
+
+The recording repair API still recognizes legacy recordings.

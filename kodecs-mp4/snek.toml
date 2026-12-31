@@ -14,6 +14,7 @@ exports = [
     "kodecs_mp4::wire::unique",
     "kodecs_mp4::metadata::timing",
     "kodecs_mp4::metadata::any_timing",
+    "kodecs_mp4::metadata::tkhd_layout",
     "kodecs_mp4::metadata::write_timing",
     "kodecs_mp4::metadata::check_text",
     "kodecs_mp4::metadata::track",
