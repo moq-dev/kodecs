@@ -40,3 +40,7 @@ release = false
 name = "kodecs-webrtc"
 release = false
 semver_check_features = [["default"], ["session"]]
+
+[[package]]
+name = "kodecs-vkvideo"
+release = false

@@ -25,6 +25,24 @@ interop:
 	# Not `--locked`, as a version bump of kodecs-webrtc changes this lockfile and no gate builds it.
 	nix develop .#interop --command cargo test --manifest-path kodecs-webrtc/interop/Cargo.toml --target-dir target/webrtc-interop
 
+# Run the ignored kodecs-vkvideo tests on the first GPU with a Vulkan Video encoder, or the render
+# node KODECS_VKVIDEO_DEVICE names, in the .#vkvideo shell with its Vulkan loader, Mesa drivers, and
+# FFmpeg. The validation layer checks each call and barrier, and any message it prints fails.
+[doc("Test Vulkan Video encoding on a Mesa GPU.")]
+vkvideo:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	[[ "$(uname -s)" == Linux ]] || { echo "just vkvideo needs Linux" >&2; exit 1; }
+	log=$(mktemp)
+	trap 'rm -f -- "$log"' EXIT
+	VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_VALIDATE_SYNC=1 \
+		nix develop .#vkvideo --command \
+		cargo test -p kodecs-vkvideo --locked -- --ignored --nocapture 2>&1 | tee "$log"
+	if grep -qE 'VUID-|SYNC-HAZARD' "$log"; then
+		echo "just vkvideo: the validation layer objected" >&2
+		exit 1
+	fi
+
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
 # decode of every ITU H.264 stream in scope.
 [doc("Test NVENC and NVDEC on NVIDIA hardware.")]

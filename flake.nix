@@ -276,6 +276,29 @@
               '';
             };
 
+        # `just vkvideo`'s Vulkan loader, Mesa drivers, and FFmpeg, for the same reasons.
+        devShells.vkvideo =
+          if pkgs.stdenv.hostPlatform.isLinux then
+            (dev-shell [
+              pkgs.ffmpeg-full
+              pkgs.vulkan-tools
+            ]).overrideAttrs (old: {
+              env = old.env // {
+                # kodecs-vkvideo dlopens the loader by soname, as it does on a user's machine.
+                LD_LIBRARY_PATH = "${pkgs.lib.getLib pkgs.vulkan-loader}/lib";
+                VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d";
+                # What the shader and barriers get wrong, a driver may forgive.
+                VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
+              };
+            })
+          else
+            pkgs.mkShell {
+              shellHook = ''
+                echo "the .#vkvideo shell needs Linux: its drivers are Mesa's" >&2
+                exit 1
+              '';
+            };
+
         # kodecs-h264-harness/clips/'s x264, FFmpeg with every hardware encoder its platform has,
         # and on Linux the virtual display the screen captures are recorded on. Pinned, so the x264
         # clips re-encode byte for byte.

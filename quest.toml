@@ -51,6 +51,7 @@ paths = [
     "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
     "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
     "kodecs-mediafoundation/", "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
+    "kodecs-vkvideo/",
     "kodecs-*-harness/", "kodecs-h264-reference/",
     # A changed manifest runs the harness tests, which build the codecs.
     "inputs/",

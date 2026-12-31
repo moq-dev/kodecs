@@ -25,6 +25,7 @@ members = [
     "kodecs-v4l",
     "kodecs-vaapi",
     "kodecs-videotoolbox",
+    "kodecs-vkvideo",
     "kodecs-webrtc",
     "kodecs-yuv",
 ]
@@ -55,6 +56,7 @@ default-members = [
     "kodecs-v4l",
     "kodecs-vaapi",
     "kodecs-videotoolbox",
+    "kodecs-vkvideo",
     "kodecs-webrtc",
     "kodecs-yuv",
 ]

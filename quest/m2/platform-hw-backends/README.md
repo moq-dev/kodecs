@@ -70,5 +70,4 @@ Shared rules for every child crate:
 
 ## Related
 
-- [kodecs-vkvideo](/quest/m2/platform-hw-backends/kodecs-vkvideo.md)
 - [verify-kodecs-mediacodec-android](/quest/m2/platform-hw-backends/verify-kodecs-mediacodec-android.md) - link and verify `kodecs-mediacodec` on real Android NDK and hardware before publishing
