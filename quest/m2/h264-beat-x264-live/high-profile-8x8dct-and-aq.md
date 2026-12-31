@@ -51,4 +51,3 @@ scaling matrices in v1; breaking `Profile::ConstrainedBaseline` or
 ## Related
 
 - [h264-beat-x264-live](/quest/m2/h264-beat-x264-live/README.md)
-- [multi-ref-and-ltr](/quest/m2/h264-beat-x264-live/multi-ref-and-ltr.md) - parallel sibling quest

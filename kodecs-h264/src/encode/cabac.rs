@@ -43,6 +43,10 @@ impl States {
 }
 
 pub(super) fn view(mb: &Mb) -> api::CabacMb<'_> {
+	view_with_refs(mb, 1)
+}
+
+pub(super) fn view_with_refs(mb: &Mb, refs: u8) -> api::CabacMb<'_> {
 	let kind = match mb.kind {
 		Kind::Skip => CabacKind::Skip,
 		Kind::Pcm => CabacKind::Pcm,
@@ -60,6 +64,8 @@ pub(super) fn view(mb: &Mb) -> api::CabacMb<'_> {
 		&mb.rem_modes,
 		mb.chroma_mode,
 		&mb.mvd[0],
+		refs,
+		&mb.ref_idx,
 		mb.cbp,
 		mb.qp_delta,
 		&mb.dc,
@@ -123,9 +129,14 @@ impl RowBins {
 		self.0.clear(states.0);
 	}
 
+	#[cfg(test)]
 	pub fn push(&mut self, p: bool, near: [Option<&Neighbour>; 2], mb: &Mb) -> Result<(), Error> {
+		self.push_with_refs(p, near, 1, mb)
+	}
+
+	pub fn push_with_refs(&mut self, p: bool, near: [Option<&Neighbour>; 2], refs: u8, mb: &Mb) -> Result<(), Error> {
 		let [a, b] = near.map(Neighbour::beside);
-		self.0.push(p, a, b, view(mb)).map_err(|e| match e {
+		self.0.push(p, a, b, view_with_refs(mb, refs)).map_err(|e| match e {
 			CabacError::Range => Error::Range,
 			CabacError::Unsupported => Error::Unsupported,
 		})

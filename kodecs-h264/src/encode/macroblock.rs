@@ -19,7 +19,6 @@ use crate::{PlaneRef, Yuv420};
 
 use super::bits::{Bits, SCALE};
 use super::cabac::Neighbour;
-use super::halves::Halves;
 use super::intra::Predictions;
 use super::kernels::{self, Block, Levels, Quant};
 use super::rows::{self, Around};
@@ -340,6 +339,10 @@ impl Prediction {
 pub struct Coded {
 	/// Each quadrant's vector, unless it is intra predicted.
 	mv: Option<[[i16; 2]; 4]>,
+	/// List 0 reference index by partition quadrant.
+	ref_idx: [u8; 4],
+	/// The source picture tag by quadrant.
+	ref_tags: [u64; 4],
 	/// The Intra 4x4 mode of each block in raster order, DC where it has none.
 	modes: [u8; 16],
 	/// `TotalCoeff` of its right blocks and its bottom ones, as [`Context`]'s `left` and `top`
@@ -364,16 +367,16 @@ impl Coded {
 
 	/// Records macroblock `addr` of the picture `tag` for the deblocking filter and the next
 	/// picture's motion search.
-	pub fn store(&self, addr: usize, tag: u64, motion: &mut Motion, mbs: &mut Mbs) {
+	pub fn store(&self, addr: usize, _tag: u64, motion: &mut Motion, mbs: &mut Mbs) {
 		motion.intra[addr] = self.mv.is_none();
 		if let Some(mv) = self.mv {
 			for (at, out) in motion.mv[addr][0].iter_mut().enumerate() {
 				*out = mv[at % 4 / 2 + at / 8 * 2];
 			}
-			motion.ref_idx[addr][0].fill(0);
+			motion.ref_idx[addr][0] = self.ref_idx.map(|v| v as i8);
 			// All inter blocks share the previous picture, whose id only has to differ from none's 0,
 			// as a P picture's tag does.
-			motion.refs[addr][0].fill(tag);
+			motion.refs[addr][0] = self.ref_tags;
 		}
 		mbs.uniform[addr] = self.mv.is_some_and(|mv| mv == [mv[0]; 4]);
 		mbs.qp[addr] = self.qp;
@@ -386,11 +389,8 @@ pub struct Coder<'a> {
 	/// The frame being coded.
 	pub src: &'a Source<'a>,
 	/// The picture a P picture predicts from.
-	pub reference: Option<&'a Picture>,
+	pub references: &'a [super::Reference],
 	/// Its half samples.
-	pub halves: &'a Halves,
-	/// What finds macroblocks scrolled from `reference`, in a [rendered](Source::rendered) frame.
-	pub scroll: Option<&'a Scroll>,
 	/// The row's index.
 	pub y: usize,
 	/// The row's reconstruction, before the deblocking filter, with the last samples of the row
@@ -495,13 +495,31 @@ impl Coder<'_> {
 	/// instead.
 	fn code(&mut self, mx: usize, around: &Around<'_, Coded>, mb: &mut Mb) -> Result<Prediction, Error> {
 		let x0 = 16 * mx;
-		let mut inter = if let Some(reference) = self.reference {
-			let motion = inter::Predictors::new(around);
-			if self.probe_skip(x0, reference, motion.skip) {
+		let mut inter = if !self.references.is_empty() {
+			let legacy = self.references.len() == 1;
+			let motion = inter::Predictors::new(around, 0, legacy);
+			if self.probe_skip(x0, &self.references[0].picture, &self.references[0].halves, motion.skip) {
 				start(mb, Kind::Skip);
 				return Ok(Prediction::Inter([motion.skip; 4]));
 			}
-			Some(self.search(x0, reference, motion))
+			let mut best = None;
+			for (index, reference) in self.references.iter().enumerate() {
+				let motion = inter::Predictors::new(around, index as u8, legacy);
+				let candidate = self.search(x0, &reference.picture, &reference.halves, index as u8, motion);
+				if best
+					.as_ref()
+					.is_none_or(|old: &inter::Candidate<'_>| candidate.cost < old.cost)
+				{
+					best = Some(candidate);
+				}
+				if best
+					.as_ref()
+					.is_some_and(|old: &inter::Candidate<'_>| old.cost <= inter::SCROLL_FLOOR * self.lambda)
+				{
+					break;
+				}
+			}
+			best
 		} else {
 			None
 		};
@@ -763,11 +781,24 @@ impl Coder<'_> {
 			Prediction::Inter(mvs) => (Some(mvs.map(|mv| mv.map(|v| v as i16))), [2; 16]),
 			Prediction::Intra(modes) => (None, modes),
 		};
+		let ref_idx = match mb.kind {
+			Kind::Inter16x16 => [mb.ref_idx[0][0]; 4],
+			Kind::Inter16x8 => [mb.ref_idx[0][0], mb.ref_idx[0][0], mb.ref_idx[0][1], mb.ref_idx[0][1]],
+			Kind::Inter8x16 => [mb.ref_idx[0][0], mb.ref_idx[0][1], mb.ref_idx[0][0], mb.ref_idx[0][1]],
+			Kind::Inter8x8 { .. } => mb.ref_idx[0],
+			_ => [0; 4],
+		};
 		debug_assert_eq!(mv.is_none(), mb.kind.intra());
 		let [luma, cb, cr] = &*self.planes;
 		let total = |at: usize| mb.total[at] as i8;
 		Coded {
 			mv,
+			ref_idx,
+			ref_tags: ref_idx.map(|index| {
+				self.references
+					.get(index as usize)
+					.map_or(0, |reference| reference.picture.tag().saturating_add(1))
+			}),
 			modes,
 			right: [3, 7, 11, 15, 17, 19, 21, 23].map(total),
 			bottom: [12, 13, 14, 15, 18, 19, 22, 23].map(total),

@@ -1,7 +1,10 @@
 //! Public builders for the generated Annex B syntax writer.
 #![forbid(unsafe_code)]
 
-use super::{Error, Level, Limits, NaluHeader, PicOrderCnt, Pps, Profile, SliceHeader, SliceType, Sps, Vui};
+use super::{
+	Error, Level, Limits, Marking, Modification, NaluHeader, PicOrderCnt, Pps, Profile, SliceHeader, SliceType, Sps,
+	Vui,
+};
 use crate::api;
 
 #[cfg(any(test, feature = "encode"))]
@@ -306,6 +309,24 @@ impl<'a> SliceHeaderBuilder<'a> {
 	/// `idr_pic_id`, which IDR pictures require and others refuse.
 	pub fn idr_pic_id(mut self, id: u32) -> Self {
 		self.header.idr_pic_id = Some(id);
+		self
+	}
+
+	/// `num_ref_idx_l0_active_minus1 + 1` for a P slice.
+	pub fn num_ref_idx_l0_active(mut self, count: u8) -> Self {
+		self.header.num_ref_idx_l0_active = count;
+		self
+	}
+
+	/// Explicit list 0 modification operations.
+	pub fn modification_l0(mut self, operations: Option<Vec<Modification>>) -> Self {
+		self.header.modification_l0 = operations;
+		self
+	}
+
+	/// Reference marking for this picture.
+	pub fn marking(mut self, marking: Marking) -> Self {
+		self.header.marking = Some(marking);
 		self
 	}
 

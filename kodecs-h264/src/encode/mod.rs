@@ -1,4 +1,4 @@
-//! Constrained Baseline or Main at a fixed QP or a target bitrate, with one reference picture.
+//! Constrained Baseline or Main at a fixed QP or a target bitrate, with bounded reference pictures.
 #![forbid(unsafe_code)]
 
 mod bits;
@@ -18,6 +18,7 @@ mod transform;
 pub use colour::{ColourDescription, ColourPrimaries, MatrixCoefficients, Signal, TransferCharacteristics};
 pub use rate::Rate;
 
+use std::cmp::Reverse;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
@@ -29,10 +30,11 @@ use crate::decode::mc::{PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
 use crate::decode::tables::chroma_qp;
+use crate::dpb::{Dpb, Late, Limits as DpbLimits, Picture as DpbPicture};
 use crate::syntax::write::{nal, slice_bits};
 use crate::syntax::{
-	self, Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Restriction, SliceHeaderBuilder,
-	SliceType, Sps, SpsBuilder, Timing, Vui,
+	self, Error, Level, Limits, Marking, Mmco, Modification, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder,
+	Restriction, SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Timing, Vui,
 };
 
 use bits::Bits;
@@ -121,6 +123,61 @@ pub struct Config {
 	/// config.profile = Profile::Main;
 	/// ```
 	pub profile: Profile,
+	/// The maximum number of reference pictures, from 1 through 16.
+	///
+	/// The default is one, which keeps the single-reference fast path.
+	pub max_num_ref_frames: u8,
+}
+
+/// A bounded long-term reference slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LongTermSlot(u8);
+
+impl LongTermSlot {
+	/// Creates a slot in the H.264 long-term reference range.
+	pub const fn new(index: u8) -> Option<Self> {
+		if index < 16 { Some(Self(index)) } else { None }
+	}
+
+	/// The `long_term_frame_idx` carried in MMCO and list modification syntax.
+	pub const fn index(self) -> u8 {
+		self.0
+	}
+}
+
+/// A long-term reference returned after its marking frame was encoded.
+///
+/// Pass this token to [`FrameControl::Recover`]. A token becomes invalid when its slot is marked
+/// again, or when a recovery or keyframe clears all long-term slots. This prevents recovery from
+/// silently using a picture the receiver did not acknowledge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LongTermReference {
+	slot: LongTermSlot,
+	tag: u64,
+}
+
+impl LongTermReference {
+	/// The slot this reference occupies.
+	pub const fn slot(self) -> LongTermSlot {
+		self.slot
+	}
+}
+
+/// How the next frame controls the reference picture buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FrameControl {
+	/// Encode a normal P frame, or an IDR for the first frame.
+	Normal,
+	/// Request an IDR picture.
+	Keyframe,
+	/// Mark the coded picture in `slot` as a long-term reference.
+	MarkLongTerm(LongTermSlot),
+	/// Use the acknowledged long-term picture as the sole prediction reference. The recovery picture
+	/// clears the receiver's DPB with MMCO 5, then becomes the new short-term prediction anchor. It
+	/// invalidates every long-term token, so mark a new slot afterward and request a keyframe if this
+	/// recovery picture is lost.
+	Recover(LongTermReference),
 }
 
 impl Config {
@@ -134,6 +191,7 @@ impl Config {
 			video_signal: None,
 			threads: NonZeroUsize::MIN,
 			profile: Profile::default(),
+			max_num_ref_frames: 1,
 		}
 	}
 
@@ -152,6 +210,7 @@ impl Config {
 			|| self.height == 0
 			|| !self.width.is_multiple_of(2)
 			|| !self.height.is_multiple_of(2)
+			|| !(1..=16).contains(&self.max_num_ref_frames)
 		{
 			return Err(Error::Range);
 		}
@@ -160,7 +219,13 @@ impl Config {
 			Rate::Quantizer(_) => return Err(Error::Range),
 			Rate::Variable { bitrate } | Rate::Constant { bitrate } => Some(bitrate),
 		};
-		level(self.width.div_ceil(16), self.height.div_ceil(16), self.fps, bitrate)
+		level(
+			self.width.div_ceil(16),
+			self.height.div_ceil(16),
+			self.fps,
+			bitrate,
+			self.max_num_ref_frames,
+		)
 	}
 }
 
@@ -181,15 +246,20 @@ pub struct Encoder {
 	sps: Sps,
 	pps: Pps,
 	spend: Spend,
-	pic: Picture,
-	/// The last successfully coded picture, deblocked and extended for motion compensation.
-	reference: Picture,
-	/// The half samples of `reference`'s luma.
-	halves: Halves,
+	pic: Option<Picture>,
+	/// The bounded reference pictures in list 0 order.
+	references: Vec<Reference>,
+	/// Long-term slots hold the stable frame tag they acknowledge.
+	long_term: [Option<LongTermReference>; 16],
+	/// The long-term index limit last signalled to the decoder.
+	long_limit: Option<u8>,
+	/// The proven reference marking and list builder, kept in lockstep with `references`.
+	dpb: Dpb<u64>,
+	/// Reusable storage from a reference that left the DPB.
+	spare_picture: Option<Picture>,
+	spare_halves: Option<Halves>,
 	/// How many macroblocks of each row of `pic` are [`fractional`](macroblock::Coded::fractional).
 	fractional: Vec<usize>,
-	/// What finds macroblocks scrolled from `reference`, of a rendered P picture.
-	scroll: Scroll,
 	max_vmv: i32,
 	frame_num: u32,
 	idr_pic_id: u32,
@@ -197,6 +267,13 @@ pub struct Encoder {
 	frames: u64,
 	/// What each thread codes a row with.
 	workers: Vec<Worker>,
+}
+
+struct Reference {
+	picture: Picture,
+	halves: Halves,
+	scroll: Scroll,
+	frame_num: u32,
 }
 
 /// Why a picture stopped.
@@ -247,11 +324,17 @@ impl Encoder {
 			Profile::Main => (syntax::Profile::Main, 0x40),
 		};
 		let cabac = config.profile == Profile::Main;
-		let sps = SpsBuilder::new(profile, level)
+		let log2_max_frame_num = if config.max_num_ref_frames == 16 {
+			LOG2_MAX_FRAME_NUM + 1
+		} else {
+			LOG2_MAX_FRAME_NUM
+		};
+		let mut sps = SpsBuilder::new(profile, level)
 			.constraint_flags(constraints)
 			.resolution(config.width, config.height)
-			.log2_max_frame_num(LOG2_MAX_FRAME_NUM)
+			.log2_max_frame_num(log2_max_frame_num)
 			.pic_order_cnt(PicOrderCnt::Decode)
+			.max_num_ref_frames(config.max_num_ref_frames)
 			.vui(Vui {
 				aspect_ratio: None,
 				overscan_appropriate: None,
@@ -274,10 +357,11 @@ impl Encoder {
 					log2_max_mv_length_horizontal: 16,
 					log2_max_mv_length_vertical: 16,
 					max_num_reorder_frames: 0,
-					max_dec_frame_buffering: 1,
+					max_dec_frame_buffering: config.max_num_ref_frames,
 				}),
 			})
 			.build()?;
+		sps.gaps_in_frame_num_allowed = config.max_num_ref_frames > 1;
 		// Start at the configured QP or the midpoint. Retunes code deltas from this same PPS.
 		let init_qp = match spend {
 			Spend::Fixed(qp) => qp,
@@ -288,7 +372,6 @@ impl Encoder {
 			.entropy_coding_mode(cabac)
 			.build()?;
 		let format = Format::new(&sps)?;
-		let reference = Picture::new(&format, 0);
 		let width = 16 * width_mbs as usize;
 		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
 		let workers = std::iter::repeat_with(|| Worker {
@@ -298,14 +381,19 @@ impl Encoder {
 		})
 		.take(threads)
 		.collect();
+		let mut dpb = Dpb::new(Late::Refuse);
+		dpb.configure(&DpbLimits::new(&sps)?);
 		Ok(Self {
 			config,
 			spend,
-			pic: Picture::new(&format, 0),
-			halves: Halves::new(&reference.planes[0]),
-			reference,
+			pic: Some(Picture::new(&format, 0)),
+			references: Vec::new(),
+			long_term: [None; 16],
+			long_limit: None,
+			dpb,
+			spare_picture: None,
+			spare_halves: None,
 			fractional: vec![0; height_mbs as usize],
-			scroll: Scroll::default(),
 			// MaxVmvR in quarter samples (Table A-1).
 			max_vmv: 4 * match level {
 				Level::L1 | Level::L1B => 64,
@@ -370,17 +458,150 @@ impl Encoder {
 	/// For an NV12 frame, lend its luma as `y` and split only its chroma, which is far cheaper
 	/// than the encoding.
 	pub fn encode(&mut self, frame: Yuv420<'_>, key: bool, out: &mut Vec<u8>) -> Result<Encoded, Error> {
+		self.encode_control(
+			frame,
+			if key {
+				FrameControl::Keyframe
+			} else {
+				FrameControl::Normal
+			},
+			out,
+		)
+	}
+
+	/// Encodes `frame` with explicit reference-buffer control.
+	///
+	/// `Recover` validates the returned long-term token and makes that acknowledged picture the
+	/// only active list-0 reference for the frame.
+	///
+	/// Call [`long_term`](Self::long_term) after a successful `MarkLongTerm` frame and retain the
+	/// returned token until the receiver acknowledges that access unit.
+	pub fn encode_control(
+		&mut self,
+		frame: Yuv420<'_>,
+		control: FrameControl,
+		out: &mut Vec<u8>,
+	) -> Result<Encoded, Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
 		let mut src = Source::new(frame, (self.config.width as usize, self.config.height as usize))?;
-		let idr = self.frames == 0 || key;
+		let idr = self.frames == 0 || matches!(control, FrameControl::Keyframe);
+		let mark_long = match control {
+			FrameControl::MarkLongTerm(slot) => Some(slot),
+			_ => None,
+		};
+		let recover = match control {
+			FrameControl::Recover(reference) => Some(reference),
+			_ => None,
+		};
+		if let Some(reference) = recover {
+			let Some(current) = self.long_term[usize::from(reference.slot.0)] else {
+				return Err(Error::Reference);
+			};
+			if current != reference || !self.references.iter().any(|it| it.picture.tag() == reference.tag) {
+				return Err(Error::Reference);
+			}
+		}
+		if let Some(slot) = mark_long
+			&& usize::from(slot.0) >= usize::from(self.config.max_num_ref_frames)
+		{
+			return Err(Error::Range);
+		}
+		if idr && mark_long.is_some_and(|slot| slot.0 != 0) {
+			return Err(Error::Range);
+		}
 		let frame_num = if idr { 0 } else { self.frame_num };
-		if src.rendered && !idr {
-			self.scroll.reset();
+		let marking = if idr {
+			Marking::Idr(false, mark_long.is_some())
+		} else if let Some(slot) = mark_long {
+			let mut ops = Vec::new();
+			if self.long_limit != Some(self.config.max_num_ref_frames) {
+				ops.push(Mmco::MaxLong(u32::from(self.config.max_num_ref_frames)));
+			}
+			if self.references.len() >= usize::from(self.config.max_num_ref_frames)
+				&& self.long_term[usize::from(slot.0)].is_none()
+			{
+				let Some(oldest) = self.references.iter().rev().find(|reference| {
+					!self
+						.long_term
+						.iter()
+						.flatten()
+						.any(|it| it.tag == reference.picture.tag())
+				}) else {
+					return Err(Error::Reference);
+				};
+				let max_frame_num = 1u32 << self.sps.log2_max_frame_num;
+				let difference = (frame_num + max_frame_num - oldest.frame_num - 1) % max_frame_num;
+				ops.push(Mmco::ForgetShort(difference));
+			}
+			ops.push(Mmco::CurrentToLong(u32::from(slot.0)));
+			Marking::Adaptive(ops)
+		} else if recover.is_some() {
+			Marking::Adaptive(vec![Mmco::ForgetAll])
+		} else {
+			Marking::Sliding
+		};
+		if let Some(reference) = recover {
+			let marked = self.long_term[usize::from(reference.slot.0)].ok_or(Error::Reference)?;
+			let (source_tag, source_frame_num) = self
+				.references
+				.iter()
+				.find(|it| it.picture.tag() == marked.tag)
+				.map(|it| (it.picture.tag(), it.frame_num))
+				.ok_or(Error::Reference)?;
+			let mut fresh = Dpb::new(Late::Refuse);
+			fresh.configure(&DpbLimits::new(&self.sps)?);
+			let source_mark = fresh.mark(
+				source_frame_num,
+				&Marking::Adaptive(vec![
+					Mmco::MaxLong(u32::from(self.config.max_num_ref_frames)),
+					Mmco::CurrentToLong(u32::from(reference.slot.0)),
+				]),
+			)?;
+			fresh.store(
+				DpbPicture {
+					frame_num: source_frame_num,
+					poc: i32::try_from(source_tag).unwrap_or(i32::MAX),
+					mark: source_mark,
+				},
+				Some(source_tag),
+				&mut Vec::new(),
+			)?;
+			self.references.retain(|it| it.picture.tag() == source_tag);
+			self.dpb = fresh;
+		}
+		let mut next_dpb = self.dpb.clone();
+		if idr {
+			next_dpb.clear();
+			next_dpb.configure(&DpbLimits::new(&self.sps)?);
+		}
+		let mark = next_dpb.mark(frame_num, &marking)?;
+		let active_refs = if idr {
+			0
+		} else if recover.is_some() {
+			1
+		} else {
+			self.references.len()
+		};
+		let modification = recover.map(|reference| {
+			vec![Modification {
+				idc: 2,
+				value: u32::from(reference.slot.0),
+			}]
+		});
+		self.order_references(frame_num, active_refs, modification.as_deref(), &next_dpb)?;
+		if active_refs > self.references.len() {
+			return Err(Error::Reference);
 		}
 		let (mut qp, complexity) = match &self.spend {
 			Spend::Fixed(qp) => (*qp, Vec::new()),
 			Spend::Rate(control) => {
-				let reference = (!idr).then_some((&self.reference, src.rendered.then_some(&self.scroll)));
+				let reference = (!idr)
+					.then(|| {
+						self.references
+							.first()
+							.map(|reference| (&reference.picture, src.rendered.then_some(&reference.scroll)))
+					})
+					.flatten();
 				let complexity =
 					macroblock::complexity(&mut src, reference, (width_mbs, height_mbs), self.workers.len());
 				let total = *complexity.last().expect("a row of macroblocks");
@@ -400,7 +621,17 @@ impl Encoder {
 			let over = |rows: usize, bits: usize| {
 				bits as f64 > limit && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
 			};
-			let rows = self.picture(&src, idr, frame_num, qp, over, out)?;
+			let rows = self.picture(
+				&src,
+				idr,
+				frame_num,
+				qp,
+				active_refs,
+				modification.as_deref(),
+				&marking,
+				over,
+				out,
+			)?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
 			};
@@ -416,30 +647,175 @@ impl Encoder {
 			qp = control.retry(idr, qp, bits, std::mem::take(&mut first));
 			out.truncate(start);
 		}
-		self.pic.extend();
-		std::mem::swap(&mut self.pic, &mut self.reference);
-		self.halves.reset(&self.fractional, width_mbs);
+		self.pic.as_mut().expect("working picture").extend();
+		let tag = self.frames;
+		let stored_frame_num = if recover.is_some() { 0 } else { frame_num };
+		let mut halves = self
+			.spare_halves
+			.take()
+			.unwrap_or_else(|| Halves::new(&self.pic.as_ref().expect("working picture").planes[0]));
+		halves.reset(&self.fractional, width_mbs);
+		next_dpb.store(
+			DpbPicture {
+				frame_num: stored_frame_num,
+				poc: i32::try_from(self.frames).unwrap_or(i32::MAX),
+				mark,
+			},
+			Some(tag),
+			&mut Vec::new(),
+		)?;
+		self.references.insert(
+			0,
+			Reference {
+				picture: self.pic.take().expect("working picture"),
+				halves,
+				scroll: Scroll::default(),
+				frame_num: stored_frame_num,
+			},
+		);
+		self.dpb = next_dpb;
+		if idr {
+			self.references.retain(|reference| reference.picture.tag() == tag);
+			self.long_term = [None; 16];
+			self.long_limit = mark_long.map(|_| 1);
+		}
+		if recover.is_some() {
+			self.long_term = [None; 16];
+			self.long_limit = None;
+		}
+		if let Some(slot) = mark_long {
+			self.long_term[usize::from(slot.0)] = Some(LongTermReference { slot, tag });
+			if !idr {
+				self.long_limit = Some(self.config.max_num_ref_frames);
+			}
+		}
+		self.prune_references();
+		if self.pic.is_none() {
+			let format = Format::new(&self.sps)?;
+			self.pic = Some(
+				self.spare_picture
+					.take()
+					.unwrap_or_else(|| Picture::new(&format, tag + 1)),
+			);
+		}
 		if idr {
 			self.idr_pic_id ^= 1;
 		}
-		self.frame_num = (frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
+		self.frame_num = if recover.is_some() {
+			1
+		} else {
+			(frame_num + 1) % (1 << self.sps.log2_max_frame_num)
+		};
 		self.frames += 1;
 		Ok(Encoded { keyframe: idr })
+	}
+
+	/// Returns the current token for `slot`, if a marked frame exists there.
+	pub fn long_term(&self, slot: LongTermSlot) -> Option<LongTermReference> {
+		self.long_term[usize::from(slot.0)]
+	}
+
+	/// Orders the encoder's handles by the list that its staged DPB will expose to the decoder.
+	fn order_references(
+		&mut self,
+		_frame_num: u32,
+		active_refs: usize,
+		modification: Option<&[Modification]>,
+		_dpb: &Dpb<u64>,
+	) -> Result<(), Error> {
+		if active_refs == 0 {
+			return Ok(());
+		}
+		self.references.sort_by_key(|reference| {
+			self.long_term
+				.iter()
+				.flatten()
+				.find(|long| long.tag == reference.picture.tag())
+				.map_or((0u8, 0u8, Reverse(reference.picture.tag())), |long| {
+					(1, long.slot.0, Reverse(0))
+				})
+		});
+		if let Some(operation) = modification.and_then(|ops| ops.first())
+			&& operation.idc == 2
+		{
+			let Some(reference) = self
+				.long_term
+				.get(usize::try_from(operation.value).map_err(|_| Error::Range)?)
+				.and_then(|reference| *reference)
+			else {
+				return Err(Error::Reference);
+			};
+			let Some(index) = self.references.iter().position(|it| it.picture.tag() == reference.tag) else {
+				return Err(Error::Reference);
+			};
+			self.references.swap(0, index);
+		}
+		if self.references.len() < active_refs {
+			return Err(Error::Reference);
+		}
+		Ok(())
+	}
+
+	/// Drops handles the staged DPB released.
+	fn prune_references(&mut self) {
+		let tags: Vec<_> = self.dpb.frames().filter_map(|frame| frame.handle.copied()).collect();
+		let mut references = std::mem::take(&mut self.references);
+		let mut kept = Vec::with_capacity(references.len());
+		for reference in references.drain(..) {
+			if tags.contains(&reference.picture.tag()) {
+				kept.push(reference);
+			} else if self.spare_picture.is_none() {
+				self.spare_picture = Some(reference.picture);
+				self.spare_halves = Some(reference.halves);
+			}
+		}
+		self.references = kept;
+		for slot in &mut self.long_term {
+			if slot.is_some_and(|reference| !tags.contains(&reference.tag)) {
+				*slot = None;
+			}
+		}
+		self.references.sort_by_key(|reference| {
+			self.long_term
+				.iter()
+				.flatten()
+				.find(|long| long.tag == reference.picture.tag())
+				.map_or((0u8, 0u8, Reverse(reference.picture.tag())), |long| {
+					(1, long.slot.0, Reverse(0))
+				})
+		});
 	}
 
 	/// Codes `src` at `qp` into the picture, appending its access unit to `out`. Stops after the first
 	/// row of macroblocks where `over`, given the rows coded and their bits, is true, writing nothing
 	/// and returning both.
+	#[expect(clippy::too_many_arguments, reason = "a picture's parameters and row budget")]
 	fn picture(
 		&mut self,
 		src: &Source<'_>,
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
+		active_refs: usize,
+		modification: Option<&[Modification]>,
+		marking: &Marking,
 		over: impl Fn(usize, usize) -> bool + Sync,
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
-		let mut attempt = |exact| self.attempt(src, idr, frame_num, qp, exact, &over, out);
+		let mut attempt = |exact| {
+			self.attempt(
+				src,
+				idr,
+				frame_num,
+				qp,
+				active_refs,
+				modification,
+				marking,
+				exact,
+				&over,
+				out,
+			)
+		};
 		let coded = match attempt(false) {
 			// Rare: a macroblock near the most bits it may take, after rows that taught CABAC to expect another.
 			Err(Stop::Overflow) => attempt(true),
@@ -465,6 +841,9 @@ impl Encoder {
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
+		active_refs: usize,
+		modification: Option<&[Modification]>,
+		marking: &Marking,
 		exact: bool,
 		over: &(impl Fn(usize, usize) -> bool + Sync),
 		out: &mut Vec<u8>,
@@ -480,13 +859,19 @@ impl Encoder {
 			.slice_qp(qp.into());
 		if idr {
 			slice = slice.idr_pic_id(self.idr_pic_id);
+		} else {
+			slice = slice
+				.num_ref_idx_l0_active(u8::try_from(active_refs.max(1)).map_err(|_| Error::Range)?)
+				.modification_l0(modification.map(|ops| ops.to_vec()));
 		}
+		slice = slice.marking(marking.clone());
 		let slice = slice.build(header)?;
 		let slice_header = slice_bits(&slice, header, &self.sps, &self.pps)?;
 
 		self.mbs.reset(width_mbs, height_mbs);
-		self.pic.tag = self.frames;
-		self.pic.motion.reset(width_mbs * height_mbs);
+		let pic = self.pic.as_mut().expect("working picture");
+		pic.tag = self.frames;
+		pic.motion.reset(width_mbs * height_mbs);
 		let params = [SliceParams {
 			disable: 0,
 			alpha_offset: 0,
@@ -523,13 +908,17 @@ impl Encoder {
 			|worker, row| {
 				// One thread does better to interpolate each band just before it reads it.
 				if !idr && threads > 1 {
-					self.halves.fill(&self.reference.planes[0]);
+					for reference in self.references.iter().take(active_refs) {
+						reference.halves.fill(&reference.picture.planes[0]);
+					}
 				}
 				let mut coder = Coder {
 					src,
-					reference: (!idr).then_some(&self.reference),
-					halves: &self.halves,
-					scroll: src.rendered.then_some(&self.scroll),
+					references: if idr {
+						&[]
+					} else {
+						&self.references[..active_refs.min(self.references.len())]
+					},
 					y: row.y,
 					planes: &mut worker.planes,
 					qp: qp.into(),
@@ -569,15 +958,15 @@ impl Encoder {
 				}
 				self.fractional[row.y] = row.done().filter(|coded| coded.fractional()).count();
 				for (addr, coded) in (row.y * width_mbs..).zip(row.done()) {
-					coded.store(addr, self.pic.tag, &mut self.pic.motion, &mut self.mbs);
+					coded.store(addr, pic.tag, &mut pic.motion, &mut self.mbs);
 				}
-				for (plane, coded) in self.pic.planes.iter_mut().zip(&worker.planes) {
+				for (plane, coded) in pic.planes.iter_mut().zip(&worker.planes) {
 					let samples = coded.height * coded.stride;
 					plane.data[(PAD + row.y * coded.height) * plane.stride..][..samples]
 						.copy_from_slice(&coded.data[PAD * coded.stride..][..samples]);
 				}
 				// The row below predicts from its own copy of this one's unfiltered samples.
-				deblock::row(&mut self.pic.planes, &self.pic.motion, &self.mbs, &params, row.y);
+				deblock::row(&mut pic.planes, &pic.motion, &self.mbs, &params, row.y);
 				ControlFlow::Continue(())
 			},
 		);
@@ -596,7 +985,12 @@ impl Encoder {
 	/// The picture a decoder outputs for the last frame [`encode`](Self::encode) coded, deblocked
 	/// and cropped, tagged with that frame's index from 0.
 	pub fn reconstruction(&self) -> &Picture {
-		&self.reference
+		self.references
+			.iter()
+			.max_by_key(|reference| reference.picture.tag())
+			.map_or(self.pic.as_ref().expect("working picture"), |reference| {
+				&reference.picture
+			})
 	}
 }
 
@@ -633,7 +1027,13 @@ const LEVELS: [(Level, u64, u64, u64, u64); 19] = [
 /// A fixed QP bounds no bitrate or picture size, so without a `bitrate`, `MaxBR` and each access
 /// unit's `MinCR` bound are left unchecked, as x264 leaves them in CQP without a VBV; with one,
 /// rate control holds each access unit to [`au_bits`].
-fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZeroU32>) -> Result<Level, Error> {
+fn level(
+	width_mbs: u32,
+	height_mbs: u32,
+	fps: (u32, u32),
+	bitrate: Option<NonZeroU32>,
+	max_num_ref_frames: u8,
+) -> Result<Level, Error> {
 	let (w, h) = (u64::from(width_mbs), u64::from(height_mbs));
 	let frame = w * h;
 	// Past every level, and bounding the products below.
@@ -652,6 +1052,7 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZe
 		debug_assert!(8 * limits.max_nal_bytes as u64 >= 1200 * max_br);
 		let max_fs = u64::from(limits.max_fs);
 		if frame <= max_fs
+			&& frame * u64::from(max_num_ref_frames) <= u64::from(limits.max_dpb_mbs)
 			&& w * w <= 8 * max_fs
 			&& h * h <= 8 * max_fs
 			&& rate <= max_mbps

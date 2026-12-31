@@ -22,6 +22,7 @@ pub struct Scroll(OnceLock<Runs>);
 
 impl Scroll {
 	/// Forgets the picture, for searches from another.
+	#[cfg(test)]
 	pub fn reset(&mut self) {
 		self.0.take();
 	}

@@ -181,7 +181,7 @@ pub fn pcm(w: &mut BitWriter, p: bool, b: bool, samples: &[u8; 384]) -> Result<(
     Ok(())
 }
 
-/// Intra macroblocks in any slice, or P partitions with a single active reference.
+/// Intra macroblocks in any slice, or P partitions with list 0 references.
 pub fn write(w: &mut BitWriter, tables: CavlcTables<'_>, ctx: &CavlcContext, mb: CabacMb<'_>) -> Result<(), Error> {
     match mb.kind {
         CabacKind::NxN => {
@@ -205,7 +205,7 @@ pub fn write(w: &mut BitWriter, tables: CavlcTables<'_>, ctx: &CavlcContext, mb:
         }
         CabacKind::Pcm => return pcm(w, ctx.p, ctx.b, mb.pcm),
         _ => {
-            if !ctx.p || ctx.b || ctx.refs != 1 { return Err(Error::Unsupported); }
+            if !ctx.p || ctx.b || ctx.refs == 0 { return Err(Error::Unsupported); }
             let (kind, parts) = match mb.kind {
                 CabacKind::Inter16 => (0, 1usize),
                 CabacKind::Wide => (1, 2),
@@ -217,6 +217,16 @@ pub fn write(w: &mut BitWriter, tables: CavlcTables<'_>, ctx: &CavlcContext, mb:
             if parts == 4 {
                 if *mb.sub != [0; 4] { return Err(Error::Unsupported); }
                 for _ in 0..4 { w.ue(0)?; }
+            }
+            if ctx.refs > 1 {
+                for i in 0..parts {
+                    if mb.ref_idx[0][i] >= ctx.refs { return Err(Error::Range); }
+                    if ctx.refs == 2 {
+                        w.bit(mb.ref_idx[0][i] == 0);
+                    } else {
+                        w.ue(mb.ref_idx[0][i] as u32)?;
+                    }
+                }
             }
             for i in 0..parts {
                 w.se(mb.mvd[i][0][0])?;

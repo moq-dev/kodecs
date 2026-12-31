@@ -189,8 +189,10 @@ fn refuses_smaller_partitions() {
 	assert_eq!(write(&mut BitWriter::default(), &ctx, &mb), Err(Error::Unsupported));
 	mb.sub[2] = 0;
 	let refs = [2, 1];
-	assert_eq!(
-		write(&mut BitWriter::default(), &Context { refs, ..ctx }, &mb),
-		Err(Error::Unsupported)
-	);
+	let ctx = Context { refs, ..ctx };
+	assert_eq!(write(&mut BitWriter::default(), &ctx, &mb), Ok(()));
+	mb.ref_idx[0][2] = 1;
+	assert_eq!(write(&mut BitWriter::default(), &ctx, &mb), Ok(()));
+	mb.ref_idx[0][2] = 2;
+	assert_eq!(write(&mut BitWriter::default(), &ctx, &mb), Err(Error::Range));
 }

@@ -52,11 +52,20 @@ pub fn residual_block(w: &mut BitWriter, nc: i32, kind: Block, coeff: &[i32; 16]
 
 #[cfg(test)]
 pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
-	api::write(w, tables(), &context(ctx), crate::encode::cabac::view(mb))
+	api::write(
+		w,
+		tables(),
+		&context(ctx),
+		crate::encode::cabac::view_with_refs(mb, ctx.refs[0]),
+	)
 }
 
 pub(super) fn push_row(row: &mut api::RowBits, ctx: &Context, mb: &Mb) -> Result<(), Error> {
-	row.push(tables(), &context(ctx), crate::encode::cabac::view(mb))
+	row.push(
+		tables(),
+		&context(ctx),
+		crate::encode::cabac::view_with_refs(mb, ctx.refs[0]),
+	)
 }
 
 #[cfg(test)]

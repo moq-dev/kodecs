@@ -109,6 +109,9 @@ pub struct CabacMb<'a> {
     pub(crate) rem: &'a [i8; 16],
     pub(crate) chroma_mode: u8,
     pub(crate) mvd: &'a [[[i32; 2]; 4]; 4],
+    /// Active list-0 reference count and indices.
+    pub(crate) refs: u8,
+    pub(crate) ref_idx: &'a [[u8; 4]; 2],
     pub(crate) cbp: u8,
     pub(crate) qp_delta: i32,
     pub(crate) dc: &'a [i32; 16],
@@ -126,6 +129,8 @@ pub fn macroblock<'a>(
     rem: &'a [i8],
     chroma_mode: u8,
     mvd: &'a [[[i32; 2]; 4]],
+    refs: u8,
+    ref_idx: &'a [[u8; 4]],
     cbp: u8,
     qp_delta: i32,
     dc: &'a [i32],
@@ -141,6 +146,8 @@ pub fn macroblock<'a>(
         rem: rem.try_into().ok()?,
         chroma_mode,
         mvd: mvd.try_into().ok()?,
+        refs,
+        ref_idx: ref_idx.try_into().ok()?,
         cbp,
         qp_delta,
         dc: dc.try_into().ok()?,
@@ -185,6 +192,24 @@ fn inc(a: u8, b: u8) -> usize
     (sum > 2) as usize + (sum > 32) as usize
 }
 
+fn ref_inc(own: u8, a: Neighbour, b: Neighbour, q: usize) -> usize {
+    let q = q.min(3);
+    let bit = |ctx: [u8; 2], at: usize| ctx[at / 2] >> (at % 2);
+    let left = if q % 2 == 1 { own >> (q - 1) } else { bit(a.ref_ctx, (q + 1) % 4) };
+    let above = if q >= 2 { own >> (q - 2) } else { bit(b.ref_ctx, (q + 2) % 4) };
+    usize::from((left & 1 != 0) as u8 + 2 * (above & 1 != 0) as u8)
+}
+
+fn ref_mask(kind: CabacKind, q: usize) -> u8 {
+    let q = q.min(3);
+    match kind {
+        CabacKind::Wide => 1 << q | 1 << (q + 1),
+        CabacKind::Tall => 1 << q | 1 << (q + 2),
+        CabacKind::Inter8 => 1 << q,
+        _ => 0b1111,
+    }
+}
+
 /// What context derivation reads to the left and above (9.3.3.1.1).
 #[derive(Clone, Copy, Drop)]
 pub struct Neighbour {
@@ -197,13 +222,14 @@ pub struct Neighbour {
     // Luma in raster order, then the two planes of chroma AC.
     flags: u32,
     mvd: [[u8; 2]; 4],
+    ref_ctx: [u8; 2],
 }
 
 impl Neighbour {
     pub fn empty(present: bool) -> Neighbour {
         Neighbour {
             present, coded: false, nxn: false, chroma_mode: false,
-            cbp: 0, dc: 0, flags: 0, mvd: [[0; 2]; 4],
+            cbp: 0, dc: 0, flags: 0, mvd: [[0; 2]; 4], ref_ctx: [0; 2],
         }
     }
 
@@ -234,6 +260,7 @@ impl Neighbour {
             chroma_mode: !pcm && intra(mb.kind) && mb.chroma_mode != 0,
             cbp: if pcm { 47 } else { mb.cbp }, dc: if pcm { 7 } else { dc }, flags,
             mvd: if intra(mb.kind) { [[0; 2]; 4] } else { motion(mb) },
+            ref_ctx: if intra(mb.kind) { [0; 2] } else { ref_context(mb) },
         }
     }
 
@@ -243,6 +270,26 @@ impl Neighbour {
     {
         if self.present { (self.flags >> i & 1) as usize } else { missing as usize }
     }
+}
+
+fn ref_context(mb: CabacMb<'_>) -> [u8; 2] {
+    let parts = if matches!(mb.kind, CabacKind::Wide | CabacKind::Tall) { 2 }
+        else if mb.kind == CabacKind::Inter8 { 4 } else { 1 };
+    let mut out = [0; 2];
+    for i in 0..parts {
+        if mb.ref_idx[0][i] == 0 { continue; }
+        let q = if mb.kind == CabacKind::Wide { i * 2 }
+            else if mb.kind == CabacKind::Tall || mb.kind == CabacKind::Inter8 { i } else { 0 };
+        let mask = match mb.kind {
+            CabacKind::Wide => 1 << q | 1 << (q + 1),
+            CabacKind::Tall => 1 << q | 1 << (q + 2),
+            CabacKind::Inter8 => 1 << q,
+            _ => 0b1111,
+        };
+        out[0] |= mask & 0b11;
+        out[1] |= (mask >> 2) & 0b11;
+    }
+    out
 }
 
 fn weight(a: bool, b: bool) -> usize
@@ -354,6 +401,16 @@ impl RowBins {
         }
     }
 
+    fn ref_idx(&mut self, inc: usize, value: u8, active: u8) -> Result<(), CabacError> {
+        if inc > 3 || value >= active.max(1) { return Err(CabacError::Range); }
+        self.decision(54 + inc, value > 0);
+        if value == 0 { return Ok(()); }
+        for n in 1..=value {
+            self.decision(if n == 1 { 58 } else { 59 }, n < value);
+        }
+        Ok(())
+    }
+
     /// P partitions with one reference, only P_L0_8x8 subpartitions.
     fn inter(&mut self, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
         let split = matches!(mb.kind, CabacKind::Wide | CabacKind::Tall);
@@ -369,8 +426,17 @@ impl RowBins {
         }
         let own = motion(mb);
         let parts = if split { 2usize } else if mb.kind == CabacKind::Inter8 { 4 } else { 1 };
+        let mut refs = 0u8;
         for i in 0..parts {
             // Top left quadrant of this partition in raster order.
+            let q = if mb.kind == CabacKind::Wide { i * 2 } else { i };
+            if mb.refs > 1 {
+                let value = mb.ref_idx[0][i];
+                self.ref_idx(ref_inc(refs, a, b, q), value, mb.refs)?;
+                if value > 0 { refs |= ref_mask(mb.kind, q); }
+            }
+        }
+        for i in 0..parts {
             let q = if mb.kind == CabacKind::Wide { i * 2 } else { i };
             let left = if q % 2 == 1 { own[q - 1] } else { a.mvd[q + 1] };
             let above = if q >= 2 { own[q - 2] } else { b.mvd[q + 2] };
@@ -778,7 +844,7 @@ pub fn encode_cases(script: &[u8]) -> u64 {
             _ => CabacKind::Inter16,
         };
         let mb = CabacMb {
-            kind, sub: &[0; 4], rem: &[-1; 16], chroma_mode: step % 4, mvd: &mvd, cbp: 15, qp_delta: 0,
+            kind, sub: &[0; 4], rem: &[-1; 16], chroma_mode: step % 4, mvd: &mvd, refs: 1, ref_idx: &[[0; 4]; 2], cbp: 15, qp_delta: 0,
             dc: &[0; 16], luma: &luma, chroma_dc: &[[0; 4]; 2], chroma_ac: &[[[0; 16]; 4]; 2],
             total: &total, pcm: &[step; 384],
         };

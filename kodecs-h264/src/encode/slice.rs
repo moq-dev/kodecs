@@ -43,7 +43,7 @@ impl Row {
 	pub fn push(&mut self, ctx: &Context, near: [Option<&Neighbour>; 2], mb: &Mb) -> Result<(), Error> {
 		match self {
 			Self::Cavlc(row) => row.write(ctx, mb),
-			Self::Cabac(row) => row.push(ctx.p, near, mb),
+			Self::Cabac(row) => row.push_with_refs(ctx.p, near, ctx.refs[0], mb),
 		}
 	}
 }

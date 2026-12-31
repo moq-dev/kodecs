@@ -256,11 +256,24 @@ fn exact_pass_decodes() {
 			let frame = Frame::new(width, height, n, &mut rng);
 			let src = Source::new(frame.planes(), (width, height)).unwrap();
 			let mut au = Vec::new();
-			let coded = encoder.attempt(&src, n == 0, n as u32, qp, true, &|_, _| false, &mut au);
+			let coded = encoder.attempt(
+				&src,
+				n == 0,
+				n as u32,
+				qp,
+				0,
+				None,
+				if n == 0 {
+					&Marking::Idr(false, false)
+				} else {
+					&Marking::Sliding
+				},
+				true,
+				&|_, _| false,
+				&mut au,
+			);
 			assert!(coded.is_ok());
-			encoder.pic.extend();
-			std::mem::swap(&mut encoder.pic, &mut encoder.reference);
-			encoder.halves.reset(&encoder.fractional, width / 16);
+			encoder.pic.as_mut().unwrap().extend();
 			encoder.frames += 1;
 			let mut rest = au.as_slice();
 			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
@@ -510,8 +523,8 @@ fn requested_keys_and_predictions() {
 			config.rate = Rate::Quantizer(rng.below(52) as u8);
 			config.profile = profile;
 			let mut encoder = Encoders::new(config).unwrap();
-			let mut parser = Parser::new(usize::MAX);
 			let mut decoder = Decoder::new();
+			let mut parser = Parser::new(usize::MAX);
 			let mut frame = Frame::new(width, height, 0, &mut rng);
 			let mut last_key = 0;
 			let mut id = 0;
@@ -579,6 +592,214 @@ fn requested_keys_and_predictions() {
 			}
 		}
 	}
+}
+
+#[test]
+fn multi_reference_round_trip() {
+	use crate::{Parser, Unit};
+	for profile in [Profile::ConstrainedBaseline, Profile::Main] {
+		let (width, height) = (64, 48);
+		let mut config = Config::new(width, height, (30, 1));
+		config.profile = profile;
+		config.max_num_ref_frames = 16;
+		let mut encoder = Encoder::new(config).unwrap();
+		let mut decoder = Decoder::new();
+		let mut parser = Parser::new(usize::MAX);
+		let mut rng = Rng::new(17);
+		let mut frame = Frame::new(width as usize, height as usize, 0, &mut rng);
+		for n in 0u64..34 {
+			if n > 0 {
+				for row in frame.planes[0].chunks_exact_mut(width as usize) {
+					row.rotate_left((n % 3) as usize);
+				}
+			}
+			let mut au = Vec::new();
+			encoder.encode(frame.planes(), false, &mut au).unwrap();
+			let mut rest = au.as_slice();
+			while let Some(unit) = parser.next(&mut rest).unwrap() {
+				if let Unit::Slice { header, .. } = unit
+					&& n > 1
+				{
+					assert!(header.num_ref_idx_l0_active >= 2);
+				}
+			}
+			assert!(rest.is_empty());
+			let unit = decoder.decode_access_unit(&au, n).unwrap();
+			assert_eq!(
+				(unit.picture, unit.lost),
+				(true, None),
+				"profile {profile:?}, frame {n}"
+			);
+			let got_picture = decoder
+				.next_picture()
+				.unwrap_or_else(|| panic!("missing profile {profile:?}, frame {n}"));
+			let got = samples(got_picture.planes());
+			let want = samples(encoder.reconstruction().planes());
+			assert_eq!(got, want, "profile {profile:?}, frame {n}");
+		}
+	}
+}
+
+#[test]
+fn long_term_recovery_after_dropped_frames() {
+	use crate::{Marking, Mmco, Modification, Parser, Unit};
+	let (width, height) = (64, 48);
+	let mut config = Config::new(width, height, (30, 1));
+	config.max_num_ref_frames = 3;
+	let mut encoder = Encoder::new(config).unwrap();
+	let mut rng = Rng::new(29);
+	let mut frame = Frame::new(width as usize, height as usize, 0, &mut rng);
+	let slot = LongTermSlot::new(0).unwrap();
+	let next_slot = LongTermSlot::new(1).unwrap();
+	let mut token = None;
+	let mut access_units = Vec::new();
+	let mut expected = Vec::new();
+	for n in 0..=8u64 {
+		if n > 0 {
+			for row in frame.planes[0].chunks_exact_mut(width as usize) {
+				row.rotate_left(1);
+			}
+		}
+		let control = match n {
+			1 => FrameControl::MarkLongTerm(slot),
+			4 => FrameControl::Recover(token.expect("marked token")),
+			5 => FrameControl::MarkLongTerm(next_slot),
+			_ => FrameControl::Normal,
+		};
+		let mut au = Vec::new();
+		encoder.encode_control(frame.planes(), control, &mut au).unwrap();
+		if n == 1 {
+			token = encoder.long_term(slot);
+		}
+		expected.push(samples(encoder.reconstruction().planes()));
+		access_units.push(au);
+	}
+
+	let mut parser = Parser::new(usize::MAX);
+	let mut header = |au: &[u8]| {
+		let mut rest = au;
+		loop {
+			match parser.next(&mut rest).unwrap() {
+				Some(Unit::Slice { header, .. }) => return header.clone(),
+				Some(_) => {}
+				None => panic!("missing slice"),
+			}
+		}
+	};
+	let _ = header(&access_units[0]);
+	let marked = header(&access_units[1]);
+	assert_eq!(
+		marked.marking,
+		Some(Marking::Adaptive(vec![Mmco::MaxLong(3), Mmco::CurrentToLong(0)]))
+	);
+	let recovered = header(&access_units[4]);
+	assert_eq!(recovered.modification_l0, Some(vec![Modification { idc: 2, value: 0 }]));
+	assert_eq!(recovered.num_ref_idx_l0_active, 1);
+	assert_eq!(recovered.marking, Some(Marking::Adaptive(vec![Mmco::ForgetAll])));
+	let marked_again = header(&access_units[5]);
+	assert_eq!(marked_again.frame_num, 1);
+	assert_eq!(
+		marked_again.marking,
+		Some(Marking::Adaptive(vec![Mmco::MaxLong(3), Mmco::CurrentToLong(1)]))
+	);
+	assert!(header(&access_units[8]).num_ref_idx_l0_active >= 2);
+
+	// A receiver that got every frame must still decode every picture after the long-term mark.
+	let mut complete = Decoder::new();
+	for (n, au) in access_units.iter().enumerate() {
+		let unit = complete.decode_access_unit(au, n as u64).unwrap();
+		assert_eq!((unit.picture, unit.lost), (true, None), "complete frame {n}");
+		let got = complete.next_picture().expect("complete decoded frame");
+		assert_eq!(samples(got.planes()), expected[n], "complete frame {n}");
+	}
+
+	let mut decoder = Decoder::new();
+	for n in [0usize, 1, 4, 5, 6, 7, 8] {
+		let unit = decoder.decode_access_unit(&access_units[n], n as u64).unwrap();
+		assert_eq!((unit.picture, unit.lost), (true, None), "frame {n}");
+		let got = decoder.next_picture().expect("decoded frame");
+		assert_eq!(samples(got.planes()), expected[n], "recovered frame {n}");
+	}
+}
+
+#[test]
+fn long_term_idr_signals_slot_zero() {
+	use crate::{Marking, Parser, Unit};
+	let mut config = Config::new(32, 16, (30, 1));
+	config.max_num_ref_frames = 3;
+	let mut encoder = Encoder::new(config).unwrap();
+	let frame = Frame::new(32, 16, 0, &mut Rng::new(31));
+	let slot = LongTermSlot::new(0).unwrap();
+	let mut au = Vec::new();
+	encoder
+		.encode_control(frame.planes(), FrameControl::MarkLongTerm(slot), &mut au)
+		.unwrap();
+	let mut parser = Parser::new(usize::MAX);
+	let mut rest = au.as_slice();
+	while let Some(unit) = parser.next(&mut rest).unwrap() {
+		if let Unit::Slice { header, .. } = unit {
+			assert_eq!(header.marking, Some(Marking::Idr(false, true)));
+			return;
+		}
+	}
+	panic!("missing IDR slice");
+}
+
+#[test]
+fn full_long_term_buffer_refuses_a_normal_frame() {
+	let mut config = Config::new(32, 16, (30, 1));
+	config.max_num_ref_frames = 1;
+	let mut encoder = Encoder::new(config).unwrap();
+	let frame = Frame::new(32, 16, 0, &mut Rng::new(32));
+	let slot = LongTermSlot::new(0).unwrap();
+	let mut au = Vec::new();
+	encoder
+		.encode_control(frame.planes(), FrameControl::MarkLongTerm(slot), &mut au)
+		.unwrap();
+	let next = Frame::new(32, 16, 1, &mut Rng::new(33));
+	let before = encoder.reconstruction().tag();
+	assert_eq!(encoder.encode(next.planes(), false, &mut au), Err(Error::Reference));
+	assert_eq!(encoder.reconstruction().tag(), before);
+}
+
+#[test]
+fn marks_after_an_idr_long_term_frame_raise_the_limit() {
+	use crate::{Marking, Mmco, Parser, Unit};
+	let mut config = Config::new(32, 16, (30, 1));
+	config.max_num_ref_frames = 3;
+	let mut encoder = Encoder::new(config).unwrap();
+	let mut frame = Frame::new(32, 16, 0, &mut Rng::new(34));
+	let slot0 = LongTermSlot::new(0).unwrap();
+	let slot1 = LongTermSlot::new(1).unwrap();
+	let mut units = Vec::new();
+	for control in [
+		FrameControl::MarkLongTerm(slot0),
+		FrameControl::Normal,
+		FrameControl::MarkLongTerm(slot1),
+	] {
+		let mut au = Vec::new();
+		encoder.encode_control(frame.planes(), control, &mut au).unwrap();
+		units.push(au);
+		for row in frame.planes[0].as_chunks_mut::<32>().0 {
+			row.rotate_left(1);
+		}
+	}
+	let mut parser = Parser::new(usize::MAX);
+	for (index, au) in units.iter().enumerate() {
+		let mut rest = au.as_slice();
+		while let Some(unit) = parser.next(&mut rest).unwrap() {
+			if index == 2
+				&& let Unit::Slice { header, .. } = unit
+			{
+				assert_eq!(
+					header.marking,
+					Some(Marking::Adaptive(vec![Mmco::MaxLong(3), Mmco::CurrentToLong(1)]))
+				);
+				return;
+			}
+		}
+	}
+	panic!("missing mark slice");
 }
 
 /// Read the actual skip run and first motion difference. Reconstruction alone
@@ -949,12 +1170,11 @@ fn motion(profile: Profile, frames: &[Frame], qp: u8) -> (Vec<usize>, Vec<Vector
 		while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
 			decoder.unit(n as u64).finish_with(nal).unwrap();
 		}
-		let got = decoder.next_picture().unwrap();
+		let got_picture = decoder.next_picture().unwrap();
 		let want = encoder.reconstruction();
-		assert!(
-			samples(got.planes()) == samples(want.planes()),
-			"frame {n} differs from the reconstruction"
-		);
+		let got = samples(got_picture.planes());
+		let want = samples(want.planes());
+		assert!(got == want, "frame {n} differs from the reconstruction");
 	}
 	let motion = &encoder.reconstruction().motion;
 	let vectors = motion.mv.iter().zip(&motion.intra);
