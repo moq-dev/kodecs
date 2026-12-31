@@ -10,6 +10,7 @@ include = [
     "/mir/**",
     "/proofs/**",
     "/snek.toml",
+    "/specs/**",
     "/src/**",
     "/tests/**",
 ]

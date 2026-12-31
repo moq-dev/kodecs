@@ -10,6 +10,31 @@ import unittest
 import invariants
 
 ENTRY = "#![total]\n#![never_panics]\n"
+UNWIND = "fn check<T: Send + std::panic::RefUnwindSafe>() {}\n"
+LOCKED = invariants.ZERO_ALLOC | invariants.ROOT_NO_MORE
+RATTLE = sorted(LOCKED | invariants.UNCERTIFIED | {"kodecs-new"})
+RATTLE_PATHS = [f"{crate}/" for crate in RATTLE if crate.startswith("kodecs-")]
+
+
+def allows(*entries, imports="fallible_allocations, no_more"):
+    """A specs/Allows.antt of (item, allowance) entries."""
+    lines = "".join(f'  ("{item}", {name}), -- why\n' for item, name in entries)
+    return (
+        "-- Bare allocations would abort.\nmod Allows {𝓁} where\nfrom Prim.Native.String use String\n"
+        f"from RattleDescriptions.Mode {{𝓁}} use Allowance, {imports}\nfrom std.List use List, [], ◌∷◌\n\n"
+        f"abbrev pub allowances : List (String × Allowance)\nallowances = [\n{lines}]\n"
+    )
+
+
+def miri(crate):
+    """A crate's Miri gate in quest.toml."""
+    short = crate.removeprefix("kodecs-").removeprefix("rattle/")
+    name = short if invariants.FFI.fullmatch(crate) else f"rattle-{short}"
+    return f'[tests.miri-{name}]\ntier = "gate"\npaths = ["{crate}/"]\nrun = "just miri kodecs-{short}"\n'
+
+
+MIRI = "".join(map(miri, RATTLE))
+RATTLE_GATES = f"[tests.rattle]\npaths = {RATTLE_PATHS}\n[tests.rattle-package]\n"
 
 
 class Invariants(unittest.TestCase):
@@ -18,10 +43,14 @@ class Invariants(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = pathlib.Path(scratch.name)
         subprocess.check_call(["git", "init", "-q", self.root])
-        for crate in invariants.UNCERTIFIED | {"kodecs-new"}:
+        for crate in RATTLE:
             self.write(f"{crate}/snek.toml", "")
             self.write(f"{crate}/src/main.rt", ENTRY)
-        self.write("kodecs-new/specs/Allows.antt", "")
+            self.write(f"{crate}/src/test.rs", UNWIND)
+            if crate not in invariants.UNCERTIFIED:
+                self.write(f"{crate}/specs/Allows.antt", allows(("", "no_more"), imports="no_more"))
+        for crate in invariants.UNMIRI:
+            self.write(f"{crate}/Cargo.toml", "")
         for path in invariants.UNSAFE:
             self.write(path, "unsafe fn f() {}\n")
         self.assertEqual(invariants.check(self.root), [])
@@ -55,8 +84,131 @@ class Invariants(unittest.TestCase):
         self.fails("kodecs-new: add specs/Allows.antt")
 
     def test_allows_is_stale(self):
-        self.write("kodecs-srt/specs/Allows.antt", "")
+        self.write("kodecs-srt/specs/Allows.antt", allows(("", "no_more")))
         self.fails("kodecs-srt: has specs/Allows.antt")
+
+    def test_allows_only_reported_failures(self):
+        path = "kodecs-new/specs/Allows.antt"
+        self.write(path, allows(("", "fallible_allocations"), ("a::b", "no_more")))
+        self.fails()
+        self.write(path, allows(("", "no_more"), ("a", "allocations")))
+        self.fails("not allocations")
+        self.write(path, allows(("", "no_more"), imports="no_more, syscalls"))
+        self.fails("not syscalls")
+
+    def test_allows_is_literal(self):
+        good = allows(("", "no_more"))
+        for bad in (
+            "",
+            good.replace("allowances = [", "allowances = more ++ ["),
+            good.replace("use Allowance,", "use Allowance, allocations as"),
+            good + "no_more = allocations\n",
+            good.replace("\n]", "\n  other\n]"),
+            allows(),
+        ):
+            self.write("kodecs-new/specs/Allows.antt", bad)
+            self.fails("one literal allowances list")
+
+    def test_allows_locks(self):
+        self.write("kodecs-aac/specs/Allows.antt", allows(("", "no_more"), ("a", "fallible_allocations")))
+        self.write("kodecs-opus/specs/Allows.antt", allows(("", "no_more"), ("a", "fallible_allocations")))
+        self.fails("kodecs-aac/specs/Allows.antt: never allocates")
+        self.write("kodecs-aac/specs/Allows.antt", allows(("", "no_more")).replace("fallible_allocations, ", ""))
+        for entries in ([("", "fallible_allocations")], [("a", "no_more")],
+                        [("", "no_more"), ("", "fallible_allocations")]):
+            self.write("kodecs-opus/specs/Allows.antt", allows(*entries))
+            self.fails("kodecs-opus/specs/Allows.antt: keep the root entry")
+
+    def test_allows_locks_are_stale(self):
+        for name in ("snek.toml", "specs/Allows.antt"):
+            (self.root / "rattle/rbsp" / name).unlink()
+        self.fails("rattle/rbsp: is no Rattle crate")
+
+    def test_specs_are_packaged(self):
+        manifest = '[package]\nname = "kodecs-new"\n'
+        for include in ("", 'include = ["/src/**", "/specs/**"]\n'):
+            self.write("kodecs-new/Cargo.toml", manifest + include)
+            self.fails()
+        for include in ('include = ["/src/**"]\n', "include = []\n"):
+            self.write("kodecs-new/Cargo.toml", manifest + include)
+            self.fails("kodecs-new/Cargo.toml: add /specs/**")
+
+    def test_discarded_allocation(self):
+        self.write(
+            "kodecs-new/src/a.rt",
+            "// let _ = v.try_push(1);\n/* let _ = v.try_push(1); */\n"
+            "let _ = v.try_from(1); v.try_push(1)?;\n"
+            "let failed = v.try_push(1);\n"
+            "match v { _ => v.try_push(1)?, }\n"
+            'let _ = "try_push(";\n',
+        )
+        self.fails()
+        discards = (
+            "let _ = v.try_push(1);",
+            "let _=v.try_extend_from_slice(s);",
+            "let _ = v\n\t.try_reserve_exact(1);",
+            "let _: Result<(), E> = v.try_clone();",
+            "_ = v.try_append(w);",
+            "let _ = Vec::try_with_capacity(1);",
+            "let _ = s.try_push_str(t);",
+        )
+        for code in discards:
+            self.write("kodecs-new/src/a.rt", f"\n{code}\n")
+            self.fails("a.rt:2: report a failed allocation")
+            self.write("kodecs-new/src/a.rt", "")
+            self.write("kodecs-new/src/cases.rt", code)
+            self.fails()
+
+    def test_miri_gates(self):
+        for crate in ("kodecs-alsa", "kodecs-new-harness", "kodecs-new-reference"):
+            self.write(f"{crate}/Cargo.toml", "")
+        self.write("quest.toml", RATTLE_GATES + MIRI + miri("kodecs-alsa"))
+        self.fails()
+        self.write("quest.toml", RATTLE_GATES)
+        self.fails(*(f"{crate}: add a [tests.miri-" for crate in sorted([*RATTLE, "kodecs-alsa"])))
+        good = miri("kodecs-alsa")
+        for bad in (
+            good.replace('"gate"', '"nightly"'),
+            good.replace("kodecs-alsa/", "kodecs-v4l/"),
+            good.replace("just miri kodecs-alsa", "just miri kodecs-v4l"),
+        ):
+            self.assertNotEqual(bad, good)
+            self.write("quest.toml", RATTLE_GATES + MIRI + bad)
+            self.fails("kodecs-alsa: add a [tests.miri-alsa]")
+
+    def test_miri_gates_are_stale(self):
+        first, *rest = sorted(invariants.UNMIRI)
+        self.write("quest.toml", RATTLE_GATES + MIRI + miri(first))
+        self.fails(f"{first}: has [tests.miri-")
+        self.write("quest.toml", RATTLE_GATES + MIRI)
+        (self.root / first / "Cargo.toml").unlink()
+        self.fails(f"{first}: is no FFI crate")
+
+    def test_ref_unwind_safe(self):
+        (self.root / "kodecs-new/src/test.rs").unlink()
+        self.fails("kodecs-new: assert in a test")
+        for code in (
+            f"#[cfg(test)]\n#[test]\nfn a() {{\n{UNWIND}}}\n",
+            f"#[cfg(test)]\nmod test {{\nfn b() {{}}\n{UNWIND}}}\n",
+        ):
+            self.write("kodecs-new/src/lib.rs", code)
+            self.fails()
+        for code in (
+            UNWIND,
+            f"// #[cfg(test)]\n{UNWIND}",
+            f"#[cfg(test)]\nmod test;\n{UNWIND}",
+            f"#[cfg(test)]\nmod test {{\nfn b() {{}}\n}}\n{UNWIND}",
+            f"#[cfg(test)]\nmod test {{\n// {UNWIND}}}\n",
+            "#[cfg(test)]\nmod test {\nuse std::panic::RefUnwindSafe;\nimpl RefUnwindSafe for A {}\n}\n",
+        ):
+            self.write("kodecs-new/src/lib.rs", code)
+            self.fails("kodecs-new: assert in a test")
+
+    def test_mir_conflicts(self):
+        self.write("kodecs-new/mir/sources.sha256", "a <<<<<<< b\n========\n")
+        self.fails()
+        self.write("rattle/rbsp/mir/rpkg.sha256", "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n")
+        self.fails("rpkg.sha256:1:", "rpkg.sha256:3:", "rpkg.sha256:5:")
 
     def test_unsafe(self):
         self.write("kodecs-new/src/a.rs", "// unsafe\nfn f<'a>() { unsafe {} }\n")
@@ -99,19 +251,16 @@ class Invariants(unittest.TestCase):
     def test_rattle_gate_scoping(self):
         self.write(
             "quest.toml",
-            '[tests.rattle]\npaths = ["kodecs-new/", "kodecs-srt/"]\n'
-            '[tests.rattle-package.unit_inputs]\n kodecs-new = ["rattle/rbsp/"]\n',
+            f'{RATTLE_GATES}[tests.rattle-package.unit_inputs]\nkodecs-new = ["rattle/rbsp/"]\n{MIRI}',
         )
         self.write("kodecs-new/snek.toml", 'deps = ["rbsp"]\n')
         self.assertEqual(invariants.check(self.root), [])
         self.write(
             "quest.toml",
-            '[tests.rattle]\npaths = []\n'
-            '[tests.rattle-package]\n'
-            '[tests.rattle-package.unit_inputs]\n',
+            f"[tests.rattle]\npaths = {[path for path in RATTLE_PATHS if path != 'kodecs-new/']}\n"
+            f"[tests.rattle-package.unit_inputs]\n{MIRI}",
         )
-        self.fails("kodecs-new: add kodecs-new/", "kodecs-new: add rattle/rbsp/",
-                   "kodecs-srt: add kodecs-srt/")
+        self.fails("kodecs-new: add kodecs-new/", "kodecs-new: add rattle/rbsp/")
 
     def test_rattle_gate_covers_cargo_dependents(self):
         manifests = {
@@ -130,8 +279,8 @@ class Invariants(unittest.TestCase):
             f"[workspace]\nmembers = {[f'kodecs-{name}' for name in manifests]}\n"
             '[workspace.dependencies]\nalias = { package = "kodecs-new", path = "kodecs-new" }\n',
         )
-        gate = "[tests.rattle]\npaths = {}\n[tests.rattle-package]\n"
-        covered = ["kodecs-new/", "kodecs-srt/", "kodecs-*-harness/"]
+        gate = "[tests.rattle]\npaths = {}\n[tests.rattle-package]\n" + MIRI
+        covered = [*RATTLE_PATHS, "kodecs-*-harness/"]
         self.write("quest.toml", gate.format(covered))
         dependents = ["kodecs-build", "kodecs-dev", "kodecs-inherited", "kodecs-transitive"]
         self.fails(*(f"{crate}: add {crate}/ to [tests.rattle].paths" for crate in dependents))

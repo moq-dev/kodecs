@@ -14,6 +14,7 @@ include = [
     "/fuzz/regressions/**",
     "/mir/**",
     "/snek.toml",
+    "/specs/**",
     "/README.md",
     "/MIGRATE.md",
     "/LICENSE*",

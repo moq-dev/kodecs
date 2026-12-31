@@ -17,6 +17,15 @@ UNCERTIFIED = {
     "kodecs-srt",
 }
 
+# Rattle crates that never allocate, so their specs/Allows.antt may only say no_more.
+ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-flv", "kodecs-yuv"}
+
+# Rattle crates that allocate only in the items they name, so their root entry stays no_more.
+ROOT_NO_MORE = {"kodecs-opus", "rattle/rbsp"}
+
+# FFI crates that have yet to get a Miri gate in quest.toml.
+UNMIRI = {"kodecs-mediafoundation", "kodecs-videotoolbox"}
+
 # Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
 # `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.
 UNSAFE = {
@@ -40,6 +49,33 @@ FFI = re.compile(
     r"kodecs-(alsa|mediacodec|mediafoundation|nvenc|pipewire|v4l|vaapi|videotoolbox|vkvideo"
     r"|.*-harness|.*-reference)"
 )
+
+# All of a specs/Allows.antt but its comments, so nothing in one can rename or redefine an allowance.
+ALLOWS = re.compile(
+    r"""\s*mod\ Allows\ \{𝓁\}\ where
+    \s+from\ Prim\.Native\.String\ use\ String
+    \s+from\ RattleDescriptions\.Mode\ \{𝓁\}\ use\ Allowance(?P<imports>(?:,\ \w+)+)
+    \s+from\ std\.List\ use\ List,\ \[\],\ ◌∷◌
+    \s+abbrev\ pub\ allowances\ :\ List\ \(String\ ×\ Allowance\)
+    \s+allowances\ =\ \[(?P<entries>(?:\s*\("[^"\n]*",\ \w+\),?)+)\s*\]\s*""",
+    re.VERBOSE,
+)
+
+# A fallible allocation whose failure `_` discards, in masked source.
+SWALLOW = re.compile(
+    r"(?:\blet\s+_\s*(?::[^=;]*)?|\b_\s*)=(?![=>])[^;]*?\btry_"
+    r"(?:push|push_str|reserve|reserve_exact|extend|extend_from_slice|extend_from_copies|append|insert"
+    r"|resize|clone|with_capacity)\b"
+)
+
+# A Rust test file, and the attribute on test code elsewhere.
+TEST_FILE = re.compile(r"(?:.*/)?tests?(?:\.rs|/.*)")
+CFG_TEST = re.compile(r"\#\[cfg\(test\)\]")
+
+# A generic bound that asserts unwind safety, not an import or an impl's trait.
+UNWIND = re.compile(r"(?<!:)[:+]\s*(?:\w+::)*RefUnwindSafe\b")
+
+CONFLICT = re.compile(rb"^(?:<<<<<<< |=======\r?$|>>>>>>> )", re.MULTILINE)
 
 # A `cfg_attr` condition that holds only under Miri.
 MIRI = re.compile(r"\s*(miri|all\s*\([^()]*\bmiri\b[^()]*\))\s*")
@@ -87,6 +123,64 @@ def mask(source):
             out.append(source[at : match.end()])
             at = match.end()
     return "".join(out) + source[at:]
+
+
+def allows_errors(crate, source):
+    """What a crate's specs/Allows.antt allows beyond reported allocation failures, or its own lock."""
+    match = ALLOWS.fullmatch(re.sub(r"--[^\n]*", "", source))
+    if not match:
+        yield "write only the standard header and one literal allowances list"
+        return
+    entries = re.findall(r'"([^"]*)", (\w+)', match["entries"])
+    names = set(re.findall(r"\w+", match["imports"])) | {name for _, name in entries}
+    for name in sorted(names - {"no_more", "fallible_allocations"}):
+        yield f"allow only no_more and fallible_allocations, not {name}"
+    if crate in ZERO_ALLOC and "fallible_allocations" in names:
+        yield "never allocates, so allow only no_more"
+    if crate in ZERO_ALLOC | ROOT_NO_MORE and [name for item, name in entries if not item] != ["no_more"]:
+        yield 'keep the root entry ("", no_more)'
+
+
+def test_code(path, code):
+    """The parts of a masked Rust source that only a test build compiles."""
+    if TEST_FILE.fullmatch(path):
+        yield code
+        return
+    for match in CFG_TEST.finditer(code):
+        # The item ends at its `;`, or where its first brace closes.
+        depth = 0
+        for edge in re.compile(r"[{};]").finditer(code, match.end()):
+            depth += {"{": 1, "}": -1, ";": 0}[edge[0]]
+            if depth <= 0:
+                yield code[match.end() : edge.end()]
+                break
+
+
+def miri_errors(files, tests):
+    """The Rattle and FFI crates whose Miri gate is missing from quest.toml's tests, or newly there."""
+    gates = {}
+    for path in files:
+        crate, _, name = path.rpartition("/")
+        short = crate.rpartition("/")[2].removeprefix("kodecs-")
+        if name == "snek.toml" and crate:
+            gates[crate] = f"miri-rattle-{short}"
+        elif name == "Cargo.toml" and FFI.fullmatch(crate) and not crate.endswith(("-harness", "-reference")):
+            gates[crate] = f"miri-{short}"
+    for crate, gate in sorted(gates.items()):
+        task = tests.get(gate, {})
+        run = f"just miri kodecs-{crate.rpartition('/')[2].removeprefix('kodecs-')}"
+        gated = (
+            task.get("tier") == "gate"
+            and f"{crate}/" in task.get("paths", [])
+            and task.get("run") == run
+        )
+        if crate in UNMIRI:
+            if gate in tests:
+                yield f"{crate}: has [tests.{gate}], so drop it from UNMIRI"
+        elif not gated:
+            yield f'{crate}: add a [tests.{gate}] gate on {crate}/ that runs "{run}"'
+    for crate in sorted(UNMIRI - set(gates)):
+        yield f"{crate}: is no FFI crate, so drop it from UNMIRI"
 
 
 def dependency_specs(table):
@@ -164,6 +258,7 @@ def check(root):
             manifest = tomllib.loads(read(f"{crate}/snek.toml"))
             if "rbsp" in manifest.get("deps", []) and "rattle/rbsp/" not in unit_inputs.get(crate, []):
                 errors.append(f"{crate}: add rattle/rbsp/ to [tests.rattle-package.unit_inputs]")
+        errors += miri_errors(files, config["tests"])
 
     crates = [path.removesuffix("/snek.toml") for path in files if path.endswith("/snek.toml")]
     for crate in crates:
@@ -178,18 +273,43 @@ def check(root):
         if f"{crate}/specs/Allows.antt" in files:
             if crate in UNCERTIFIED:
                 errors.append(f"{crate}: has specs/Allows.antt, so drop it from UNCERTIFIED")
+            allows = f"{crate}/specs/Allows.antt"
+            errors += [f"{allows}: {error}" for error in allows_errors(crate, read(allows))]
+            if f"{crate}/Cargo.toml" in files:
+                include = tomllib.loads(read(f"{crate}/Cargo.toml")).get("package", {}).get("include")
+                if include is not None and "/specs/**" not in include:
+                    errors.append(f"{crate}/Cargo.toml: add /specs/** to package.include")
         elif crate not in UNCERTIFIED:
             errors.append(f"{crate}: add specs/Allows.antt")
     for crate in sorted(UNCERTIFIED - set(crates)):
         errors.append(f"{crate}: is no Rattle crate, so drop it from UNCERTIFIED")
+    for crate in sorted((ZERO_ALLOC | ROOT_NO_MORE) - set(crates)):
+        errors.append(f"{crate}: is no Rattle crate, so drop it from ZERO_ALLOC or ROOT_NO_MORE")
 
     allowed = set()
+    unwind = set()
     for path in files:
+        if "/mir/" in path:
+            source = (root / path).read_bytes()
+            for match in CONFLICT.finditer(source):
+                number = source.count(b"\n", 0, match.start()) + 1
+                errors.append(f"{path}:{number}: has a conflict marker, so rerun just rattle-prove")
         if path.endswith(".rt"):
             # Comments too, which keeps this free of a Rattle lexer.
             for number, line in enumerate(read(path).splitlines(), 1):
                 if re.search(r"\bunsafe\b", line):
                     errors.append(f"{path}:{number}: Rattle sources take no unsafe")
+            # Interpreter cases report what they can, and ship in no crate's entry points.
+            if path.endswith("/cases.rt"):
+                continue
+            try:
+                code = mask(read(path))
+            except ValueError as error:
+                errors.append(f"{path}: {error}")
+                continue
+            for match in SWALLOW.finditer(code):
+                number = code.count("\n", 0, match.start()) + 1
+                errors.append(f"{path}:{number}: report a failed allocation, never discard it")
         elif path.endswith(".rs"):
             source = read(path)
             try:
@@ -197,6 +317,8 @@ def check(root):
             except ValueError as error:
                 errors.append(f"{path}: {error}")
                 continue
+            if any(UNWIND.search(part) for part in test_code(path, code)):
+                unwind.add(path.partition("/")[0])
             number = lambda offset: code.count("\n", 0, offset) + 1
             for match in IGNORE.finditer(code):
                 # Miri runs what it can of a suite that otherwise runs in full.
@@ -218,6 +340,10 @@ def check(root):
                     errors.append(f"{path}: depends on {name}, but no crate here takes a MoQ crate")
     for path in sorted(UNSAFE - allowed):
         errors.append(f"{path}: has no unsafe, so drop it from UNSAFE")
+    # Until mir2rs asserts it: https://github.com/kixel-ai/snek/issues/699
+    for crate in crates:
+        if crate.startswith("kodecs-") and crate not in unwind:
+            errors.append(f"{crate}: assert in a test that its public types are RefUnwindSafe")
     return errors
 
 
