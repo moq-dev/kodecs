@@ -1,7 +1,8 @@
 # Regressions
 
 Failing inputs the fuzzer found, one file per input, in a directory named after its
-target (`srt_packet/`, `srt_connection/`, `srt_listener/`, `srt_caller/`).
+target (`srt_packet/`, `srt_connection/`, `srt_listener/`, `srt_caller/`, `srt_access/`,
+`srt_key_refresh/`).
 `fuzz::test::regressions` replays them on the stable toolchain as part of `just test`,
 every check included, so a bug found by fuzzing stays fixed without anyone running the
 fuzzer again.

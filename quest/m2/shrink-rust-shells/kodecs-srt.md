@@ -18,9 +18,8 @@ public semver.
 
 1. **Wait for `srt-fallible-alloc.md` (`rattle#109`)** so `kodecs-srt` already
    has `specs/Allows.antt` (`fallible_allocations`) certified before porting
-   more stateful modules into `.rt`, and inherit the `m1` global caller cap and
-   ACL/HaiCrypt fuzz tests from
-   [srt-listener-global-session-cap](/quest/m1/srt-listener-global-session-cap.md).
+   more stateful modules into `.rt`, and keep the listener's waiting and accepted
+   caller limits and the `srt_access` and `srt_key_refresh` fuzz targets passing.
 2. **Port protocol logic into `kodecs-srt/src/*.rt`**:
    - Port `#!::` `AccessControlList` parsing/formatting (`access/mod.rs`,
      231 LOC).
@@ -48,7 +47,3 @@ public semver.
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just semver`, `just interop`, and `just rattle-package`.
-
-## Related
-
-- [srt-listener-global-session-cap](/quest/m1/srt-listener-global-session-cap.md) - `m1` global caller cap and ACL/HaiCrypt fuzz targets

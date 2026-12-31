@@ -1,7 +1,7 @@
 //! Test support, enabled by the `fuzz` feature: the fuzz target bodies and their seeds, and
 //! [`with_key_refresh`] for the interop tests.
 //!
-//! Each target takes a peer's datagrams, which `records` frames with the gap before each and
+//! The targets below take a peer's datagrams, which `records` frames with the gap before each and
 //! the address it came from, and fails on a panic, on a buffer that escapes its own capacity or
 //! ordering, or on anything sent back that does not parse.
 //!
@@ -10,6 +10,11 @@
 //! - `srt_listener`: a [`Listener`] whose driver answers each caller as the input says, with the
 //!   connections it opens.
 //! - `srt_caller`: a [`Connection`] dialing a listener.
+//!
+//! Two more take one part of a datagram, deeper than a mutated handshake or a wrapped key gets:
+//!
+//! - `srt_access`: a stream ID, read as an access control list.
+//! - `srt_key_refresh`: key material from a peer that knows the passphrase.
 //!
 //! The bodies live here rather than in `fuzz/fuzz_targets/` so the tests below replay them on
 //! stable, and so they can reach crate-private state.
@@ -23,15 +28,18 @@ use bytes::Bytes;
 
 use crate::{
 	AcceptError, Config, Connection, ConnectionId, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent,
-	MediaDirection, Passphrase, Reason, Received,
-	access::ServerRejectReason,
+	MediaDirection, Passphrase, Reason, Received, StreamId,
+	access::{
+		AccessControlEntry, AccessControlList, ParseAccessControlEntryError, ServerRejectReason,
+		StandardAccessControlEntry,
+	},
 	connection::{ConnectionSettings, Opened},
 	options::{MAX_LATENCY, PacketCount, PacketSize},
 	packet::{
 		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket,
 		HandshakeControlInfo, MsgNumber, Packet, PacketLocation, SeqNumber, ShakeType, SocketId, TimeStamp,
 	},
-	protocol::time::TimeBase,
+	protocol::{encryption::stream, time::TimeBase},
 	rng::Rng,
 	settings::CipherSettings,
 };
@@ -54,6 +62,8 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("srt_connection", connection),
 	("srt_listener", listener),
 	("srt_caller", caller),
+	("srt_access", access),
+	("srt_key_refresh", key_refresh),
 ];
 
 /// Bit 0 of a target's flags byte: encrypt the connection, or give the listener or caller a
@@ -66,6 +76,9 @@ pub const ADAPT: u8 = 2;
 /// Bit 2 of a connection's or caller's flags byte: with [`ENCRYPTED`], it receives the media
 /// while its peer sends it and rotates the keys, where otherwise it does both itself.
 pub const RECEIVE: u8 = 4;
+/// Bit 2 of a listener's flags byte: hold it to one waiting caller and two accepted ones, so a few
+/// callers reach both limits.
+pub const LIMITED: u8 = 4;
 /// Bit 3 varies the repair and segmentation limits on every record, including zero.
 pub const BUDGET: u8 = 8;
 /// The top bit of a caller's record port: the datagram arrives only once the caller's next handshake
@@ -240,7 +253,8 @@ impl ConnectionRun {
 /// A peer's datagrams to a listener, from one of [`PEERS`] addresses, whose driver hands what it is
 /// given to the connections it accepts.
 ///
-/// A flags byte ([`ENCRYPTED`] accepts callers under a passphrase, [`ADAPT`]), then `records`. A
+/// A flags byte ([`ENCRYPTED`] accepts callers under a passphrase, [`ADAPT`], [`LIMITED`]), then
+/// `records`. A
 /// record's port byte, past its address, picks how the driver answers a caller it asks for: accept,
 /// reject, ignore, or drop. Returns whether it opened a connection.
 pub fn listener(data: &[u8]) -> bool {
@@ -248,6 +262,10 @@ pub fn listener(data: &[u8]) -> bool {
 		return false;
 	};
 	let mut server = Server::new(encryption(flags & ENCRYPTED));
+	if flags & LIMITED != 0 {
+		server.listener.set_max_waiting(1);
+		server.listener.set_max_accepted(2);
+	}
 	let mut now = start();
 	for record in records(input) {
 		now = now.saturating_add(record.gap);
@@ -381,6 +399,65 @@ pub fn caller(data: &[u8]) -> bool {
 		caller.step(&record);
 	}
 	caller.concluded
+}
+
+/// A stream ID, as the bytes a caller sends. Returns whether it is an access control list.
+///
+/// A list prints back exactly as it came, each entry survives its standard form, and `Debug` shows
+/// none of the values.
+pub fn access(data: &[u8]) -> bool {
+	let Ok(stream_id) = StreamId::try_from(data.to_vec()) else {
+		assert!(data.len() > 512 || std::str::from_utf8(data).is_err());
+		return false;
+	};
+	assert_eq!(format!("{stream_id:?}"), "StreamId([redacted])");
+	let entries = stream_id.strip_prefix("#!::");
+	let list = match stream_id.parse::<AccessControlList>() {
+		Ok(list) => list,
+		Err(ParseAccessControlEntryError::WrongStart) => {
+			assert_eq!(entries, None);
+			return false;
+		}
+		Err(ParseAccessControlEntryError::NoValue) => {
+			let mut entries = entries.expect("a list").split(',');
+			assert!(entries.any(|entry| !entry.contains('=')), "every entry has a value");
+			return false;
+		}
+	};
+	assert_eq!(list.to_string(), *stream_id);
+
+	let blank = |entry: &AccessControlEntry| AccessControlEntry {
+		key: entry.key.clone(),
+		value: String::new(),
+	};
+	let blanked = AccessControlList(list.0.iter().map(blank).collect());
+	assert_eq!(format!("{list:?}"), format!("{blanked:?}"), "a value shows");
+	for entry in list.0 {
+		let text = entry.to_string();
+		assert!(
+			!entry.key.contains('='),
+			"{} split past the first equals sign",
+			entry.key
+		);
+		if let Ok(standard) = StandardAccessControlEntry::try_from(entry) {
+			assert_eq!(standard.to_string(), text);
+			assert_eq!(AccessControlEntry::from(standard).to_string(), text);
+		}
+	}
+	true
+}
+
+/// A peer that knows the passphrase refreshing a receiver's keys.
+///
+/// A byte picks the key size, then each announcement is a control byte and two operands, `a` and `b`.
+/// The control byte's low two bits pick the keys sent, the even one repeating `a` and the odd one
+/// `b`, and the next three what is wrong with them: a corrupted wrap (4), another salt (5), another
+/// key size (6), or, for 7, `a` bytes that follow are the key material as it arrives. Anything else
+/// is genuine. Returns whether the receiver took any.
+///
+/// Its keys match a model that remembers every replaced key outright, and a refusal changes nothing.
+pub fn key_refresh(data: &[u8]) -> bool {
+	stream::fuzz::refresh(data)
 }
 
 /// Where a call stands.
@@ -839,6 +916,28 @@ pub fn seeds() -> Vec<Seed> {
 		}
 	}
 
+	for (flags, _) in CAPTURES {
+		seeds.push(Seed {
+			target: "srt_listener",
+			data: crowd(flags | ADAPT | LIMITED),
+		});
+	}
+	for stream_id in [
+		"#!::u=admin,r=bluesbrothers1_hi",
+		"#!::h=example.com,s=a=b,t=stream,m=publish",
+		"#!::t=file,m=bidirectional,token=",
+	] {
+		seeds.push(Seed {
+			target: "srt_access",
+			data: stream_id.into(),
+		});
+	}
+	for data in stream::fuzz::seeds() {
+		seeds.push(Seed {
+			target: "srt_key_refresh",
+			data,
+		});
+	}
 	for (flags, burst) in CONNECTION_SESSIONS {
 		seeds.push(Seed {
 			target: "srt_connection",
@@ -980,6 +1079,19 @@ fn caller_session(flags: u8, encrypted: Option<MediaDirection>) -> Vec<u8> {
 		}
 		sent.extend(server.drive(now));
 		to_server = exchange(&mut data, &sent, |record| caller.step(record));
+	}
+	data
+}
+
+/// A `srt_listener` input in which a captured caller's handshake arrives from each address in turn, the
+/// first left waiting and the rest accepted.
+fn crowd(flags: u8) -> Vec<u8> {
+	let (_, capture) = CAPTURES[usize::from(flags & ENCRYPTED)];
+	let mut data = vec![flags];
+	for (port, answer) in [(0, 0), (1, 0), (2, 0), (3, 3)] {
+		for record in records(capture).filter(|record| record.port == 0).take(2) {
+			encode(&mut data, port + PEERS as u8 * answer, TICK, record.bytes);
+		}
 	}
 	data
 }

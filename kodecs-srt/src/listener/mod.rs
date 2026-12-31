@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::{
 	Instant,
-	access::RejectReason,
+	access::{CoreRejectReason, RejectReason},
 	api,
 	connection::{Config, Connection, Received, Transmit},
 	options::{Encryption, KeySize, StreamId},
@@ -29,7 +29,7 @@ use crate::{
 	settings::ConnInitSettings,
 };
 
-use session::{Address, Caller, Held};
+use session::{Address, Caller, Held, Tally};
 
 /// How long a SYN cookie stays valid: the bucket it was minted in and the next one.
 #[cfg(any(test, feature = "fuzz"))]
@@ -44,6 +44,14 @@ const CALLERS_PER_ADDRESS: usize = 2;
 /// The refused callers a listener remembers: as many as one IPv4 address can hold at once, at
 /// every port it can send from.
 const REFUSALS: usize = u16::MAX as usize * CALLERS_PER_ADDRESS;
+
+/// The callers a listener holds for the application's answer unless told otherwise: Linux's default
+/// `somaxconn`, the most connections a TCP listener queues for `accept`.
+const MAX_WAITING: usize = 4_096;
+
+/// The accepted callers a listener remembers unless told otherwise: as many as one IPv4 address can
+/// open, one from each port.
+const MAX_ACCEPTED: usize = u16::MAX as usize;
 
 /// The answers a [`Listener`] holds for [`Listener::poll_transmit`]: one for each datagram a single
 /// `recvmmsg` returns, at most Linux's `UIO_MAXIOV`. A driver that takes them after each batch never
@@ -126,6 +134,10 @@ const REPLIES: usize = 1_024;
 /// An address holds at most two callers, so one that restarts gets a second connection, and the
 /// first closes on its idle timeout.
 ///
+/// However many addresses call, the listener holds at most [`set_max_waiting`](Self::set_max_waiting)
+/// callers without an answer and [`set_max_accepted`](Self::set_max_accepted) accepted ones. It
+/// refuses callers past either limit, so a flood of handshakes takes no place from a live connection.
+///
 /// Each call takes the time since the fixed origin of an [`Instant`], one origin for the listener and
 /// its connections. A clock that steps back stands still instead.
 #[derive(Debug)]
@@ -147,6 +159,10 @@ pub struct Listener {
 	refused: VecDeque<ConnectionId>,
 	/// The most `refused` holds: [`REFUSALS`], but in tests.
 	max_refused: usize,
+	/// The callers in `callers` that count toward `max_waiting` and `max_accepted`.
+	tally: Tally,
+	max_waiting: usize,
+	max_accepted: usize,
 	next_generation: u64,
 	stats: ListenerStatistics,
 	replies: VecDeque<Reply>,
@@ -227,7 +243,8 @@ pub enum AcceptError {
 	#[error("the caller waited too long to be accepted")]
 	Expired,
 	/// The caller asked for what the listener can't give it, and was refused: usually encryption
-	/// that does not match.
+	/// that does not match, or [`Resource`](CoreRejectReason::Resource) if the listener already
+	/// remembers as many as [`Listener::set_max_accepted`] allows.
 	#[error("the caller was refused: {0}")]
 	Refused(RejectReason),
 }
@@ -251,11 +268,33 @@ impl Listener {
 			deadlines: Default::default(),
 			refused: Default::default(),
 			max_refused: REFUSALS,
+			tally: Tally::default(),
+			max_waiting: MAX_WAITING,
+			max_accepted: MAX_ACCEPTED,
 			next_generation: 0,
 			stats: Default::default(),
 			replies: Default::default(),
 			now,
 		}
+	}
+
+	/// Hold at most `max` callers waiting for [`accept`](Self::accept), [`reject`](Self::reject), or
+	/// [`ignore`](Self::ignore), and refuse any past them with [`CoreRejectReason::Backlog`]. Those
+	/// already waiting stay. Defaults to 4,096.
+	///
+	/// A caller that is dropped without an answer keeps its place until its idle timeout.
+	pub fn set_max_waiting(&mut self, max: usize) {
+		self.max_waiting = max;
+	}
+
+	/// Remember at most `max` accepted callers, and refuse any past them with
+	/// [`CoreRejectReason::Resource`]. Those already accepted stay. Defaults to 65,535.
+	///
+	/// A caller counts while its connection is open, and after it ends until its cookie expires,
+	/// within two minutes of its handshake: forgetting it sooner would let a copy of that handshake
+	/// open the connection again under the same keys. Allow for both.
+	pub fn set_max_accepted(&mut self, max: usize) {
+		self.max_accepted = max;
 	}
 
 	/// Take a datagram from the socket, and return who it is for. `None` means the listener
@@ -340,16 +379,24 @@ impl Listener {
 	) -> Result<(ConnectionId, Connection), AcceptError> {
 		let now = self.advance(now);
 		let Incoming { id, local, .. } = incoming;
-		let (address, listen, seen) = self.waiting(id, now).ok_or(AcceptError::Expired)?;
-		match listen.accept(encryption) {
+		let (listen, seen) = self.waiting(id, now).ok_or(AcceptError::Expired)?;
+		let answer = if self.tally.accepted < self.max_accepted {
+			listen.accept(encryption)
+		} else {
+			let reason = CoreRejectReason::Resource.into();
+			Err((Box::new(listen.reject(reason)), reason))
+		};
+		match answer {
 			Ok(mut opened) => {
-				address.answer(id.generation, None);
+				self.change(id.remote, |address| address.answer(id.generation, None));
 				opened.settings.peer_last_seen = seen;
 				self.stats.cx_opened += 1;
 				Ok((id, Connection::opened(now, local, opened)))
 			}
 			Err((refusal, reason)) => {
-				address.answer(id.generation, Some((*refusal).clone()));
+				self.change(id.remote, |address| {
+					address.answer(id.generation, Some((*refusal).clone()))
+				});
 				self.remember_refusal(id, now);
 				self.refuse(*refusal, id.remote, local);
 				Err(AcceptError::Refused(reason))
@@ -360,11 +407,13 @@ impl Listener {
 	/// Refuse `incoming` for `reason`, which the caller is told, again if it repeats its handshake.
 	pub fn reject(&mut self, incoming: Incoming, reason: RejectReason) {
 		let Incoming { id, local, .. } = incoming;
-		let Some((address, listen, _)) = self.waiting(id, self.now) else {
+		let Some((listen, _)) = self.waiting(id, self.now) else {
 			return;
 		};
 		let refusal = listen.reject(reason);
-		address.answer(id.generation, Some(refusal.clone()));
+		self.change(id.remote, |address| {
+			address.answer(id.generation, Some(refusal.clone()))
+		});
 		self.remember_refusal(id, self.now);
 		self.refuse(refusal, id.remote, local);
 	}
@@ -408,6 +457,7 @@ impl Listener {
 			self.callers.clear();
 			self.deadlines.clear();
 			self.refused.clear();
+			self.tally = Tally::default();
 			return;
 		}
 		while let Some(&(wake, from)) = self.deadlines.first()
@@ -504,6 +554,12 @@ impl Listener {
 		// Every session is one the application is asked about, or a caller already refused.
 		let (held, answer) = match listen.handle_packet(now, conclusion) {
 			ListenPacketOutcome::RequestAccess(listen, stream_id) => {
+				// Nothing is kept of a caller there is no room for, so one that concludes again is
+				// only considered again.
+				if let Some(reason) = self.full() {
+					self.refuse(listen.reject(reason.into()), from, local);
+					return None;
+				}
 				let key_size = listen.key_size();
 				let incoming = Incoming {
 					id,
@@ -532,12 +588,14 @@ impl Listener {
 				Held::Waiting(_) => api::Stage::Waiting,
 				Held::Refused(_) => api::Stage::Refused,
 			},
+			accepted: false,
 			arrived: now.nanos(),
 			seen: now.nanos(),
 			until: cookie_expiry.nanos(),
 		};
 		let address = self.callers.entry(from).or_insert_with(|| Address::new(idle));
 		self.deadlines.remove(&(address.wake(), from));
+		self.tally.waiting += usize::from(matches!(held, Held::Waiting(_)));
 		address.add(now, caller, held);
 		self.deadlines.insert((address.wake(), from));
 
@@ -554,17 +612,22 @@ impl Listener {
 		}
 	}
 
+	/// Why the listener has no room to ask about another caller, if it has none.
+	fn full(&self) -> Option<CoreRejectReason> {
+		if self.tally.accepted >= self.max_accepted {
+			Some(CoreRejectReason::Resource)
+		} else if self.tally.waiting >= self.max_waiting {
+			Some(CoreRejectReason::Backlog)
+		} else {
+			None
+		}
+	}
+
 	/// The handshake of session `id`, if it still waits for an answer, which the caller gives its
 	/// address, and when its peer was last heard.
-	fn waiting(
-		&mut self,
-		id: ConnectionId,
-		now: Instant,
-	) -> Option<(&mut Address, Listen<AccessControlWait>, Instant)> {
+	fn waiting(&mut self, id: ConnectionId, now: Instant) -> Option<(Listen<AccessControlWait>, Instant)> {
 		self.expire(id.remote, now);
-		let address = self.callers.get_mut(&id.remote)?;
-		let (listen, seen) = address.waiting(id.generation)?;
-		Some((address, listen, seen))
+		self.callers.get_mut(&id.remote)?.waiting(id.generation)
 	}
 
 	/// When the listener next checks on a caller it remembers.
@@ -632,13 +695,17 @@ impl Listener {
 		}
 	}
 
-	/// Change `from`'s callers, and bring its deadline in line, removing both with the last caller.
+	/// Change `from`'s callers, and bring the tally and its deadline in line, removing the address with
+	/// its last caller.
 	fn change(&mut self, from: SocketAddr, change: impl FnOnce(&mut Address)) {
 		let Some(address) = self.callers.get_mut(&from) else {
 			return;
 		};
-		let before = address.wake();
+		let (before, counted) = (address.wake(), address.tally());
 		change(address);
+		let counts = address.tally();
+		self.tally.waiting = self.tally.waiting - counted.waiting + counts.waiting;
+		self.tally.accepted = self.tally.accepted - counted.accepted + counts.accepted;
 		if address.is_empty() {
 			self.deadlines.remove(&(before, from));
 			self.callers.remove(&from);
@@ -652,13 +719,24 @@ impl Listener {
 	/// its idle timeout, or remembers an ended caller whose cookies have expired, or one past the
 	/// expiry of any cookie it could replay, or a caller twice, or more callers at an address
 	/// than [`CALLERS_PER_ADDRESS`], or a refused caller that isn't one of the last
-	/// `max_refused`. Those bound this memory by the callers the driver accepts or leaves
-	/// waiting, however many conclude.
+	/// `max_refused`, or more waiting or accepted callers than their limits, unless those were
+	/// lowered since. Those bound this memory however many conclude, from however many addresses.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self) {
 		let now = self.now;
 		self.assert_armed();
 		assert!(self.refused.len() <= self.max_refused, "remembers too many refusals");
+		let everyone = || self.callers.values().flat_map(|address| address.all());
+		let tally = Tally {
+			waiting: everyone().filter(|c| c.stage == api::Stage::Waiting).count(),
+			accepted: everyone().filter(|c| c.accepted).count(),
+		};
+		assert_eq!(self.tally, tally, "miscounts its callers");
+		assert!(tally.waiting <= self.max_waiting, "holds too many waiting callers");
+		assert!(
+			tally.accepted <= self.max_accepted,
+			"remembers too many accepted callers"
+		);
 		let refused: std::collections::HashSet<_> = self.refused.iter().collect();
 		for (from, address) in &self.callers {
 			address.assert_held();
@@ -683,6 +761,14 @@ impl Listener {
 					"{from}'s refusal is never forgotten"
 				);
 				let until = Instant::from_nanos(caller.until);
+				assert!(
+					match caller.stage {
+						api::Stage::Waiting | api::Stage::Refused => !caller.accepted,
+						api::Stage::Open => caller.accepted,
+						api::Stage::Retired => caller.accepted || refused.contains(&id),
+					},
+					"{from} remembers {caller:?} toward no limit"
+				);
 				if let Some(since) = session::since(caller) {
 					assert!(
 						Instant::from_nanos(caller.seen) <= now

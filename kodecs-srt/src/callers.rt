@@ -28,6 +28,8 @@ pub struct Caller {
     /// The socket id that the listener gave its session.
     pub local: u32,
     pub stage: Stage,
+    /// Whether the application accepted it, which it stays once it retires.
+    pub accepted: bool,
     pub arrived: u128,
     /// When it last sent a packet.
     pub seen: u128,
@@ -215,12 +217,12 @@ impl Callers {
         if is(self.one, generation) {
             let Some(caller) = self.one else { return false };
             let Stage::Waiting = caller.stage else { return false };
-            self.one = Some(Caller { stage, ..caller });
+            self.one = Some(Caller { stage, accepted, ..caller });
             true
         } else if is(self.two, generation) {
             let Some(caller) = self.two else { return false };
             let Stage::Waiting = caller.stage else { return false };
-            self.two = Some(Caller { stage, ..caller });
+            self.two = Some(Caller { stage, accepted, ..caller });
             true
         } else {
             false

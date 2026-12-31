@@ -541,3 +541,278 @@ fn handshakes() {
 		.unwrap();
 	assert!(coverage.stats.distinct > 30_000, "{:?}", coverage.stats);
 }
+
+/// The most callers [`Flood`] leaves waiting.
+const WAITING: usize = 2;
+/// The most callers [`Flood`]'s listener remembers accepting.
+const ACCEPTED: usize = 2;
+/// The longest witness, a caller let in after a retired one's cookies expire, takes nine events.
+const FLOOD_DEPTH: usize = 9;
+
+/// Callers that each dial once, from an address of their own, against a listener with room for
+/// [`WAITING`] and [`ACCEPTED`].
+struct Flood;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flooded {
+	/// A caller shakes hands from the next address.
+	Dial,
+	/// The driver answers the caller that has waited longest.
+	Answer(Verdict),
+	/// The driver's oldest connection is over.
+	Remove,
+	/// Half a cookie bucket passes, and the listener's timer fires.
+	Tick,
+}
+
+/// What the model expects of a caller the listener keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+	Waiting,
+	Open,
+	/// Its connection ended, or it was refused and went silent.
+	Retired,
+	Refused,
+}
+
+struct FloodRun {
+	listener: Listener,
+	now: Instant,
+	ticks: u32,
+	dialed: u16,
+	unanswered: VecDeque<Incoming>,
+	/// By address: what is kept, whether it was accepted, and the tick it dialed in.
+	kept: HashMap<SocketAddr, (ConnectionId, Kept, bool, u32)>,
+	backlogged: bool,
+	exhausted: bool,
+	refused_accept: bool,
+	/// Whether a caller was let in after that.
+	reopened: bool,
+	/// Whether an accepted caller was forgotten while they filled their limit.
+	made_room: bool,
+}
+
+impl FloodRun {
+	fn new() -> Self {
+		let mut listener = Listener::new(Instant::ZERO, &Config::default(), seed_from_u64(1));
+		listener.set_max_waiting(WAITING);
+		listener.set_max_accepted(ACCEPTED);
+		Self {
+			listener,
+			now: Instant::ZERO,
+			ticks: 0,
+			dialed: 0,
+			unanswered: VecDeque::new(),
+			kept: HashMap::new(),
+			backlogged: false,
+			exhausted: false,
+			refused_accept: false,
+			reopened: false,
+			made_room: false,
+		}
+	}
+
+	fn count(&self, counts: impl Fn(Kept, bool) -> bool) -> usize {
+		self.kept
+			.values()
+			.filter(|(_, kept, accepted, _)| counts(*kept, *accepted))
+			.count()
+	}
+
+	/// The reason the listener's one queued datagram refuses its caller for.
+	fn refusal(&mut self) -> Option<RejectReason> {
+		let mut bytes = Vec::new();
+		let _transmit = self.listener.poll_transmit(&mut bytes)?;
+		match handshake(&parse(&bytes)).shake_type {
+			ShakeType::Rejection(code) => code.try_into().ok(),
+			_ => None,
+		}
+	}
+
+	fn dial(&mut self, cx: &mut ReplayCx) {
+		self.dialed += 1;
+		let from = SocketAddr::new(CALLER.ip(), 1000 + self.dialed);
+		let seed = seed_from_u64(10 + u64::from(self.dialed));
+		let (connect, induction) = Connect::new(LISTENER, from.ip(), ConnInitSettings::default(), None, seed).start();
+		let mut bytes = Vec::new();
+		induction.serialize(&mut bytes);
+		assert!(
+			self.listener
+				.handle(self.now, Received::new(from, None, &bytes[..]))
+				.is_none()
+		);
+		assert!(
+			self.listener.poll_transmit(&mut bytes).is_some(),
+			"an induction is answered"
+		);
+		let InductionStep::Concluding(_, conclusion) = connect.handle_packet(parse(&bytes), LISTENER, self.now) else {
+			panic!("the caller concludes");
+		};
+		bytes.clear();
+		conclusion.serialize(&mut bytes);
+		let accepted = self.count(|_, accepted| accepted);
+		let waiting = self.count(|kept, _| kept == Kept::Waiting);
+		let expected = if accepted == ACCEPTED {
+			self.exhausted = true;
+			Some(CoreRejectReason::Resource.into())
+		} else if waiting == WAITING {
+			self.backlogged = true;
+			Some(CoreRejectReason::Backlog.into())
+		} else {
+			None
+		};
+		match self.listener.handle(self.now, Received::new(from, None, &bytes[..])) {
+			Some(ListenerEvent::Incoming(incoming)) => {
+				cx.require(expected.is_none(), "NoRoomPastALimit");
+				self.reopened |= self.made_room;
+				self.kept.insert(from, (incoming.id, Kept::Waiting, false, self.ticks));
+				self.unanswered.push_back(incoming);
+			}
+			_ => {
+				let refusal = self.refusal();
+				cx.require(expected.is_some() && refusal == expected, "RefusedOnlyAtALimit");
+			}
+		}
+	}
+
+	fn step(&mut self, event: Flooded, cx: &mut ReplayCx) -> Result<(), Disabled> {
+		match event {
+			Flooded::Dial => self.dial(cx),
+			Flooded::Answer(verdict) => {
+				let incoming = self.unanswered.pop_front().ok_or(Disabled)?;
+				let from = incoming.remote();
+				let room = self.count(|_, accepted| accepted) < ACCEPTED;
+				let entry = self.kept.get_mut(&from).ok_or(Disabled)?;
+				match verdict {
+					Verdict::Accept => match self.listener.accept(self.now, incoming, None) {
+						Ok(_) => {
+							cx.require(room, "NoRoomPastALimit");
+							(entry.1, entry.2) = (Kept::Open, true);
+						}
+						Err(error) => {
+							let full = AcceptError::Refused(CoreRejectReason::Resource.into());
+							cx.require(!room && error == full, "RefusedOnlyAtALimit");
+							entry.1 = Kept::Refused;
+							self.refused_accept = true;
+						}
+					},
+					Verdict::Reject => {
+						self.listener.reject(incoming, RejectReason::User(4000));
+						entry.1 = Kept::Refused;
+					}
+					Verdict::Ignore => {
+						self.listener.ignore(incoming);
+						self.kept.remove(&from);
+					}
+					Verdict::Drop => return Err(Disabled),
+				}
+				self.refusal();
+			}
+			Flooded::Remove => {
+				let open = self.kept.values_mut().filter(|(_, kept, ..)| *kept == Kept::Open);
+				let entry = open.min_by_key(|(id, ..)| id.generation).ok_or(Disabled)?;
+				entry.1 = Kept::Retired;
+				self.listener.remove(entry.0);
+			}
+			Flooded::Tick => {
+				self.now = self.now.saturating_add(TICK);
+				self.ticks += 1;
+				let ticks = self.ticks;
+				self.listener.handle_timeout(self.now);
+				self.unanswered.clear();
+				// Every tick outlasts the idle timeout, and a cookie minted in a bucket's second tick
+				// expires a tick sooner than one from its first.
+				let full = self.count(|_, accepted| accepted) == ACCEPTED;
+				let mut forgotten = false;
+				self.kept.retain(|_, (_, kept, accepted, dialed)| {
+					if *kept == Kept::Waiting {
+						return false;
+					}
+					*kept = Kept::Retired;
+					let stays = ticks < (*dialed / 2 + 2) * 2;
+					forgotten |= !stays && *accepted;
+					stays
+				});
+				self.made_room |= full && forgotten;
+			}
+		}
+		// The listener keeps exactly the callers it should: no live or retired one is evicted for
+		// another address.
+		let kept = self.listener.callers.iter().flat_map(|(from, address)| {
+			address.all().map(|caller| {
+				let kept = match caller.stage {
+					api::Stage::Waiting => Kept::Waiting,
+					api::Stage::Open => Kept::Open,
+					api::Stage::Retired => Kept::Retired,
+					api::Stage::Refused => Kept::Refused,
+				};
+				(*from, (kept, caller.accepted))
+			})
+		});
+		let expected = self
+			.kept
+			.iter()
+			.map(|(from, (_, kept, accepted, _))| (*from, (*kept, *accepted)));
+		cx.require(
+			kept.collect::<HashMap<_, _>>() == expected.collect::<HashMap<_, _>>(),
+			"KeepsExactlyItsCallers",
+		);
+		let bounded = catch_unwind(AssertUnwindSafe(|| self.listener.assert_bounded()));
+		cx.require(bounded.is_ok(), "Bounded");
+		Ok(())
+	}
+}
+
+impl History for Flood {
+	type Event = Flooded;
+	type Observation = FloodRun;
+
+	fn events(&self, _: &[Flooded], _: &FloodRun, out: &mut Vec<Flooded>) {
+		out.push(Flooded::Dial);
+		out.extend([Verdict::Accept, Verdict::Reject, Verdict::Ignore].map(Flooded::Answer));
+		out.extend([Flooded::Remove, Flooded::Tick]);
+	}
+
+	fn replay(&self, history: &[Flooded], cx: &mut ReplayCx) -> Result<FloodRun, Disabled> {
+		let mut run = FloodRun::new();
+		for event in history {
+			if cx.broken().is_some() {
+				break;
+			}
+			match catch_unwind(AssertUnwindSafe(|| run.step(*event, cx))) {
+				Ok(stepped) => stepped?,
+				Err(_) => cx.rule(Err("NoPanic")),
+			}
+		}
+		Ok(run)
+	}
+
+	fn invariant(&self, _: &FloodRun) -> Result<(), &'static str> {
+		Ok(())
+	}
+
+	fn quiet(&self, _: &FloodRun) -> Result<(), &'static str> {
+		// Time can always pass.
+		Err("TickAlwaysEnabled")
+	}
+}
+
+/// However many addresses call, unanswered callers fill only their own limit, the listener refuses
+/// one only at a limit, and every live or retired caller stays until its own deadline.
+#[test]
+fn floods() {
+	klaw::history(Flood)
+		.up_to(FLOOD_DEPTH)
+		.cover("waiting limit", |_, run| run.backlogged)
+		.cover("waiting limit beside a connection", |_, run| {
+			run.backlogged && run.count(|kept, _| kept == Kept::Open) == 1
+		})
+		.cover("accepted limit", |_, run| run.exhausted)
+		.cover("accepted limit held by retired callers", |_, run| {
+			run.exhausted && run.count(|kept, accepted| kept == Kept::Retired && accepted) == ACCEPTED
+		})
+		.cover("accepting past the limit", |_, run| run.refused_accept)
+		.cover("room once cookies expire", |_, run| run.reopened)
+		.check()
+		.unwrap();
+}

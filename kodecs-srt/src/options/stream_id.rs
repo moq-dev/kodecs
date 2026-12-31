@@ -12,8 +12,16 @@ use std::{
 /// Caller-supplied UTF-8 stream name, limited to 512 bytes. The listener receives it
 /// from [`crate::Incoming::stream_id`] and may parse it as a
 /// [`crate::access::AccessControlList`].
-#[derive(Debug, Clone, Eq, PartialEq)]
+///
+/// It can carry credentials, so `Debug` hides it. `Display` shows it.
+#[derive(Clone, Eq, PartialEq)]
 pub struct StreamId(String);
+
+impl Debug for StreamId {
+	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+		f.write_str("StreamId([redacted])")
+	}
+}
 
 impl Deref for StreamId {
 	type Target = String;
@@ -24,13 +32,25 @@ impl Deref for StreamId {
 }
 
 /// Why a caller's stream identifier could not be constructed.
-#[derive(Debug, Clone, Eq, PartialEq)]
+///
+/// `Debug` hides the bytes it was given.
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum StreamIdError {
 	/// The supplied bytes are invalid UTF-8.
 	FromUtf8(FromUtf8Error),
 	/// The supplied byte count exceeds 512.
 	Length(usize),
+}
+
+impl Debug for StreamIdError {
+	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+		match self {
+			// Its own `Debug` prints the bytes.
+			Self::FromUtf8(error) => f.debug_tuple("FromUtf8").field(&error.utf8_error()).finish(),
+			Self::Length(len) => f.debug_tuple("Length").field(len).finish(),
+		}
+	}
 }
 
 impl Display for StreamIdError {

@@ -270,5 +270,7 @@ impl StreamEncryptionKeys {
 	}
 }
 
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) mod fuzz;
 #[cfg(test)]
 mod test;

@@ -5,15 +5,20 @@ use std::{
 	str::FromStr,
 };
 
+/// What `Debug` shows for a value that can carry credentials.
+const REDACTED: fmt::Arguments<'static> = format_args!("[redacted]");
+
 pub use crate::packet::control::{CoreRejectReason, RejectReason, ServerRejectReason};
 
 // See https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#appendix-B
 /// Ordered stream ID entries. Parsing requires a `#!::` prefix and comma-separated `key=value` pairs.
+///
+/// Values can carry credentials, so `Debug` hides them. `Display` shows the whole list.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccessControlList(pub Vec<AccessControlEntry>);
 
-/// One stream ID entry, split at the first equals sign.
-#[derive(Debug, PartialEq, Eq)]
+/// One stream ID entry, split at the first equals sign. `Debug` hides its value.
+#[derive(PartialEq, Eq)]
 pub struct AccessControlEntry {
 	/// Field name, including any application-defined key.
 	pub key: String,
@@ -46,7 +51,8 @@ pub enum ConnectionMode {
 }
 
 /// A recognized stream ID entry. Conversion fails for unknown keys or type and mode values.
-#[derive(Debug, Clone)]
+/// `Debug` shows only which entry it is, and a type or mode.
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum StandardAccessControlEntry {
 	/// Caller identity (`u`).
@@ -71,6 +77,29 @@ pub enum ParseAccessControlEntryError {
 	NoValue,
 	/// The stream ID lacks the `#!::` prefix.
 	WrongStart,
+}
+
+impl fmt::Debug for AccessControlEntry {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("AccessControlEntry")
+			.field("key", &self.key)
+			.field("value", &REDACTED)
+			.finish()
+	}
+}
+
+impl fmt::Debug for StandardAccessControlEntry {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let (name, value): (_, &dyn fmt::Debug) = match self {
+			Self::UserName(_) => ("UserName", &REDACTED),
+			Self::ResourceName(_) => ("ResourceName", &REDACTED),
+			Self::HostName(_) => ("HostName", &REDACTED),
+			Self::SessionId(_) => ("SessionId", &REDACTED),
+			Self::Type(ty) => ("Type", ty),
+			Self::Mode(mode) => ("Mode", mode),
+		};
+		f.debug_tuple(name).field(value).finish()
+	}
 }
 
 impl Display for AccessControlList {
@@ -227,5 +256,24 @@ mod tests {
 		);
 
 		assert_eq!(ace_str, format!("{ace}"))
+	}
+
+	#[test]
+	fn debug_hides_values() {
+		let list = "#!::u=hunter2,t=stream,m=publish".parse::<AccessControlList>().unwrap();
+		assert_eq!(
+			format!("{:?}", list.0[0]),
+			r#"AccessControlEntry { key: "u", value: [redacted] }"#
+		);
+		assert!(!format!("{list:?}").contains("hunter2"));
+		let standard: Vec<_> = list
+			.0
+			.into_iter()
+			.map(|e| StandardAccessControlEntry::try_from(e).unwrap())
+			.collect();
+		assert_eq!(
+			format!("{standard:?}"),
+			"[UserName([redacted]), Type(Stream), Mode(Publish)]"
+		);
 	}
 }

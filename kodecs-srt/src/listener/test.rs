@@ -778,6 +778,117 @@ fn refusals_are_forgotten_oldest_first() {
 	assert_eq!(hands.listener.stats().cx_opened, 4);
 }
 
+/// Callers left waiting, from however many addresses, fill only their own limit: the next is refused
+/// and costs nothing, connections stay, and the application's answers make room again.
+#[test]
+fn a_flood_of_waiting_callers_takes_no_live_place() {
+	let mut hands = Hands::new();
+	hands.listener.set_max_waiting(3);
+	hands.listener.set_max_accepted(2);
+	let (open, conclusion) = hands.dial(START, HAND, port(1));
+	hands.accept(START, open.unwrap()).unwrap();
+	let waiting: Vec<_> = (2..5).map(|n| hands.dial(START, HAND, port(n)).0.unwrap()).collect();
+
+	let held = remembered(&hands.listener);
+	for from in (1000..1100).map(port) {
+		let shake = conclusion_info(HAND, hands.induce_from(START, HAND, from));
+		let did = hands.packet_from(START, handshake_packet(shake), from);
+		assert_eq!(did, Did::Refuse(CoreRejectReason::Backlog.into()));
+	}
+	assert_eq!(remembered(&hands.listener), held, "a refused caller is remembered");
+	assert_eq!(hands.listener.stats().cx_rejected, 100);
+	assert_matches!(hands.packet_from(START, conclusion, port(1)), Did::Pass(_));
+
+	// Each kind of answer, and then silence, frees a place.
+	hands.accept(START, waiting[0]).unwrap();
+	hands.listener.set_max_accepted(3);
+	assert!(hands.dial(START, HAND, port(5)).0.is_some());
+	assert_matches!(hands.reject(waiting[1]), Did::Refuse(_));
+	assert!(hands.dial(START, HAND, port(6)).0.is_some());
+	hands.listener.ignore(hands.waiting.remove(&waiting[2]).unwrap());
+	assert!(hands.dial(START, HAND, port(7)).0.is_some());
+	assert!(hands.dial(START, HAND, port(8)).0.is_none());
+	hands.listener.assert_bounded();
+	let later = START.saturating_add(idle_timeout());
+	hands.listener.handle_timeout(later);
+	hands.listener.assert_bounded();
+	assert!(hands.dial(later, HAND, port(8)).0.is_some());
+}
+
+/// Connections that ended count toward the accepted limit until their cookies expire, so churning
+/// through them can't forget one early, and no conclusion opens one again.
+#[test]
+fn retired_callers_hold_their_place_until_their_cookies_expire() {
+	let mut hands = Hands::new();
+	hands.listener.set_max_accepted(2);
+	let mut conclusions = Vec::new();
+	for n in 1..3 {
+		let (id, conclusion) = hands.dial(START, HAND, port(n));
+		hands.accept(START, id.unwrap()).unwrap();
+		hands.listener.remove(id.unwrap());
+		conclusions.push((conclusion, port(n)));
+	}
+	let until = retired(&hands.listener)[0];
+	let last = until.saturating_sub(Duration::from_nanos(1));
+	for now in [START, last] {
+		hands.listener.handle_timeout(now);
+		let shake = conclusion_info(HAND, hands.induce_from(now, HAND, port(3)));
+		let did = hands.packet_from(now, handshake_packet(shake), port(3));
+		assert_eq!(did, Did::Refuse(CoreRejectReason::Resource.into()));
+		for (conclusion, from) in &conclusions {
+			assert_eq!(hands.packet_from(now, conclusion.clone(), *from), Did::Nothing);
+		}
+		assert_eq!(retired(&hands.listener).len(), 2);
+		hands.listener.assert_bounded();
+	}
+	hands.listener.handle_timeout(until);
+	assert!(hands.dial(until, HAND, port(3)).0.is_some());
+}
+
+/// Callers that were asked about while there was room are refused once there is none.
+#[test]
+fn accepting_past_the_limit_refuses_the_caller() {
+	let mut hands = Hands::new();
+	hands.listener.set_max_accepted(1);
+	let [first, second] = [1, 2].map(|n| hands.dial(START, HAND, port(n)).0.unwrap());
+	hands.accept(START, first).unwrap();
+	let full = RejectReason::from(CoreRejectReason::Resource);
+	assert_eq!(hands.accept(START, second).unwrap_err(), AcceptError::Refused(full));
+	assert_eq!(hands.answer(), Did::Refuse(full));
+	hands.listener.assert_bounded();
+}
+
+/// Refused callers count toward neither limit, not even once they idle out and only their cookies
+/// keep them, so refusing a flood never turns a caller away.
+#[test]
+fn refused_callers_take_no_accepted_place() {
+	let mut hands = Hands::new();
+	hands.listener.set_max_waiting(1);
+	hands.listener.set_max_accepted(1);
+	for from in (1000..1100).map(port) {
+		let id = hands.dial(START, HAND, from).0.unwrap();
+		hands.reject(id);
+	}
+	let now = START.saturating_add(idle_timeout());
+	hands.listener.handle_timeout(now);
+	assert_eq!(retired(&hands.listener).len(), 100);
+	hands.listener.assert_bounded();
+	let id = hands.dial(now, HAND, port(1)).0.unwrap();
+	hands.accept(now, id).unwrap();
+}
+
+/// A stream ID can carry a token, which nothing the driver holds logs.
+#[test]
+fn an_incoming_callers_stream_id_stays_out_of_logs() {
+	let mut listener = listener();
+	let incoming = Call::dial(None).call(&mut listener, START).unwrap();
+	assert_eq!(incoming.stream_id(), Some("live"));
+	let event = ListenerEvent::Incoming(incoming);
+	for shown in [format!("{event:?}"), format!("{listener:?}")] {
+		assert!(!shown.contains("live"), "{shown}");
+	}
+}
+
 /// A conclusion from before version 5 echoing a valid cookie opens no session: the driver would
 /// never be asked about one, so nothing could refuse it.
 #[test]
@@ -1075,11 +1186,15 @@ proptest! {
 		idle in prop_oneof![Just(5), Just(90), Just(300)].prop_map(Duration::from_secs),
 		// Rarely, sometimes, and never past it.
 		max_refused in prop_oneof![Just(0), Just(1), Just(4), Just(REFUSALS)],
+		max_waiting in prop_oneof![Just(1), Just(3), Just(MAX_WAITING)],
+		max_accepted in prop_oneof![Just(1), Just(3), Just(MAX_ACCEPTED)],
 		ops in proptest::collection::vec(op(), 1..60),
 	) {
 		let mut hands = Hands::new();
 		hands.listener.settings.peer_idle_timeout = idle;
 		hands.listener.max_refused = max_refused;
+		hands.listener.set_max_waiting(max_waiting);
+		hands.listener.set_max_accepted(max_accepted);
 		let mut now = START;
 		let mut sessions = Vec::new();
 		let mut refusals = Vec::new();
@@ -1114,7 +1229,11 @@ proptest! {
 					touched = Some(from);
 				}
 				Op::Accept(index) => if let Some(id) = asked(&hands, index) {
-					let _ = hands.accept(now, id);
+					// The listener had no room.
+					if let Err(AcceptError::Refused(_)) = hands.accept(now, id) {
+						assert_matches!(hands.answer(), Did::Refuse(_));
+						refusals.push(id);
+					}
 					touched = Some(id.remote);
 				},
 				Op::Refuse(index) => if let Some(id) = asked(&hands, index) {

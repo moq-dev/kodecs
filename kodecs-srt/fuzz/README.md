@@ -2,8 +2,9 @@
 
 Coverage-guided fuzzing of what a remote peer reaches: the datagram parser
 (`srt_packet`), an open connection that sends or receives media (`srt_connection`), the
-listener with the connections it opens (`srt_listener`), and a caller dialing a listener
-with the connection it opens (`srt_caller`).
+listener with the connections it opens (`srt_listener`), a caller dialing a listener
+with the connection it opens (`srt_caller`), a stream ID read as an access control list
+(`srt_access`), and key material from a peer that knows the passphrase (`srt_key_refresh`).
 
 Run from the workspace root.
 
@@ -12,6 +13,8 @@ nix develop --command just fuzz srt_packet
 nix develop --command just fuzz srt_connection
 nix develop --command just fuzz srt_listener
 nix develop --command just fuzz srt_caller
+nix develop --command just fuzz srt_access
+nix develop --command just fuzz srt_key_refresh
 ```
 
 Extra arguments pass through to libFuzzer, so `just fuzz srt_packet -- -max_total_time=300`
@@ -28,7 +31,10 @@ The target bodies are not in `fuzz_targets/`; they are in kodecs-srt's `fuzz` mo
 passes `corpus/<target>/` first (libFuzzer writes what it discovers to the first
 directory) and `seeds/<target>/` second, so the generated seeds stay read-only.
 
-`srt_packet` takes a flags byte (bit 0 parses as IPv6) and one datagram. The others take
+`srt_packet` takes a flags byte (bit 0 parses as IPv6) and one datagram. `srt_access` takes a
+stream ID's bytes. `srt_key_refresh` takes a key size and then announcements, each a control
+byte and two operands that `fuzz::key_refresh` describes; the target wraps the keys itself,
+since the fuzzer can't guess a wrap that passes its integrity check. The others take
 a short header and then records, each a port byte, the gap since the previous record in
 units of 100µs (u16, big-endian), a length (u16, big-endian), and the datagram:
 
@@ -36,7 +42,8 @@ units of 100µs (u16, big-endian), a length (u16, big-endian), and the datagram:
   varies transmission limits), the initial sequence number (u32, big-endian), and
   how many payloads the connection submits before each record. A port other than 0 sends
   from a stranger's address.
-- `srt_listener`: flags (bit 0 gives the listener a passphrase, bit 1 adapts). The port's low two
+- `srt_listener`: flags (bit 0 gives the listener a passphrase, bit 1 adapts, bit 2
+  holds it to one waiting caller and two accepted ones). The port's low two
   bits pick one of four peer addresses, and the next two how the driver answers a new caller:
   accept, reject, ignore, or drop.
 - `srt_caller`: flags (bit 0 gives the caller a passphrase, bit 1 adapts, bit 2 receives
@@ -69,13 +76,17 @@ Nothing panics, and nothing due is still due once done. After each record, a con
 their capacity, hold consecutive sequence numbers, and acknowledge and retransmit only
 packets they hold, and it sends media only under the keys of its direction. Once a timer
 fires, the listener keeps no session whose peer has gone idle, and remembers no ended caller
-whose cookies have expired nor more than two callers at an address. The listener answers only
+whose cookies have expired, nor more than two callers at an address, nor more waiting or
+accepted callers than its limits. The listener answers only
 the address a datagram came from, and hands out packets only for connections not yet removed. A
 caller moves on only
 for the listener it dials and, whatever else arrives, retransmits its induction unchanged
 and its conclusion with only the timestamp advanced by the time since it was first sent. It
 echoes the induction response's cookie, and either fails cleanly or connects with the keys it
 asked for and sizes and latencies within its own settings.
+An access control list prints back exactly as it came, and `Debug` shows none of its values. A
+receiver takes only genuine keys of its own salt and size, a refusal changes nothing, and none of
+the last 16 keys it replaced comes back.
 Every packet the listener or a connection sends parses back unchanged, and serializing
 a parsed packet reaches a fixed point.
 

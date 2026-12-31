@@ -21,6 +21,16 @@ pub(super) enum Held {
 	Refused(Box<Packet>),
 }
 
+/// How many callers count toward each of the listener's limits. Refused callers count toward neither,
+/// before or after they retire, since `max_refused` bounds them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Tally {
+	/// Waiting for the application's answer.
+	pub(super) waiting: usize,
+	/// Accepted, and either open or retired.
+	pub(super) accepted: usize,
+}
+
 /// The callers at one address. [`api::Callers`] decides who they are and how long they stay.
 pub(super) struct Address {
 	callers: api::Callers,
@@ -39,6 +49,17 @@ impl Address {
 	pub(super) fn all(&self) -> impl Iterator<Item = api::Caller> {
 		let (one, two) = self.callers.all();
 		one.into_iter().chain(two)
+	}
+
+	pub(super) fn tally(&self) -> Tally {
+		let mut tally = Tally::default();
+		for caller in self.all() {
+			match caller.stage {
+				api::Stage::Waiting => tally.waiting += 1,
+				_ => tally.accepted += usize::from(caller.accepted),
+			}
+		}
+		tally
 	}
 
 	pub(super) fn is_empty(&self) -> bool {
