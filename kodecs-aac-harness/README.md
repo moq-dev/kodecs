@@ -89,6 +89,20 @@ ffmpeg -f lavfi -i 'aevalsrc=0.1*sin(2*PI*723*t)|0.2*sin(2*PI*1904*t):s=44100:d=
     -c:a aac -aac_pns 0 -f adts kodecs-aac/tests/data/tones.aac
 ```
 
+## Streams with ADTS checksums
+
+`kodecs-aac/tests/data/crc.aac`, `crc-grouped.aac` and `crc-he-v2.aac` are the
+first 4, 2 and 4 frames that FDK AAC 2.0.3 writes with `AACENC_TRANSMUX` 2 and
+`AACENC_PROTECTION` 1. The library serves as a binary oracle for what ISO/IEC
+14496-3 has the checksums cover. The input is a tone of 400 Hz on the left and
+one of 700 Hz on the right with bursts of white noise.
+
+| File | Object type | Rate | Bitrate | `AACENC_TPSUBFRAMES` |
+| --- | --- | --- | --- | --- |
+| `crc.aac` | 2 | 44.1 kHz | 128 kbit/s | 1 |
+| `crc-grouped.aac` | 2 | 44.1 kHz | 128 kbit/s | 4 |
+| `crc-he-v2.aac` | 29 | 48 kHz | 32 kbit/s | 2 |
+
 ## Streams from moq-audio
 
 Both come from [moq-audio](https://github.com/moq-dev/moq/tree/main/rs/moq-audio/src/decode/test_data),

@@ -20,6 +20,49 @@ pub struct Header {
     pub blocks: u8,
 }
 
+/// Four bits at a time through the polynomial.
+const NIBBLES: [u16; 16] = [
+    0x0000, 0x8005, 0x800f, 0x000a, 0x801b, 0x001e, 0x0014, 0x8011, 0x8033, 0x0036, 0x003c, 0x8039, 0x0028, 0x802d, 0x8027, 0x0022,
+];
+
+/// The CRC of ISO/IEC 11172-3, 2.4.3.1: x^16 + x^15 + x^2 + 1, from all ones.
+#[derive(Clone, Copy, Drop)]
+pub struct Checksum {
+    value: u16,
+}
+
+impl Checksum {
+    pub const fn new() -> Checksum { Checksum { value: 0xffff } }
+
+    /// Covers the next `count` bits, of which those after the first `there` count as zeros.
+    pub fn cover(&mut self, bits: BitReader<'_>, there: u32, count: u32) -> Result<(), Error> {
+        let mut bits = bits;
+        let mut there = there.min(count);
+        for _i in 0..count / 4 {
+            let take = there.min(4);
+            there -= take;
+            let nibble = bits.bits8(take)? << (4 - take);
+            self.value = (self.value << 4) ^ NIBBLES[(((self.value >> 12) as u8 ^ nibble) & 15) as usize];
+        }
+        for _i in 0..count % 4 {
+            let mut one = self.value & 0x8000 != 0;
+            if there > 0 {
+                there -= 1;
+                one = one != bits.flag()?;
+            }
+            self.value = (self.value << 1) ^ if one { 0x8005 } else { 0 };
+        }
+        Ok(())
+    }
+
+    /// Fails unless the two bytes at `at` have it.
+    pub fn verify(self, data: &[u8], at: usize) -> Result<(), Error> {
+        if at >= data.len() || data.len() - at < 2 { return Err(Error::Truncated); }
+        if u16::from_be_bytes([data[at], data[at + 1]]) != self.value { return Err(Error::Invalid); }
+        Ok(())
+    }
+}
+
 /// Reads the header of a frame of AAC-LC, at the start of `data`.
 pub fn parse_adts(data: &[u8]) -> Result<Header, Error>
     ensures inside {

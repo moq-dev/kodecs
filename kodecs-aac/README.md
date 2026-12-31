@@ -74,8 +74,11 @@ fn play_adts(frames: &[&[u8]]) -> Result<(), Error> {
 `Header::channel_config` distinguishes a numbered `AdtsChannelConfig::Standard`
 from `AdtsChannelConfig::Program`, which requires a leading program
 configuration element (PCE) in the first frame. The decoder checks block
-positions, skips ADTS CRC fields and verifies the 10-bit checksum when
-present on an SBR payload.
+positions and verifies every checksum that a frame has: the 16-bit ones of
+ADTS, over its header and parts of each block, and the 10-bit one of an SBR
+payload. `AdtsConfig::parse` and `parse_adts` don't verify any. Damage can
+also fail a frame before its checksum is compared, with whichever error it
+causes first.
 
 ### Speaker order
 
@@ -111,6 +114,8 @@ For planar output, pass one mutable slice per channel to `decode_planar`.
 Both decode methods return samples per channel and allocate nothing during
 decode. A rejected packet leaves the output and decoder history untouched.
 After lost packets, pass the next intact one. Nothing needs a reset.
+To seek, `reset` forgets the audio so far without allocating, so that none of
+it overlaps with what comes next.
 
 ## Encoding
 
@@ -207,7 +212,7 @@ the first packet.
   headers. When they can't be read for that reason, as after lost packets, the
   block plays without its high band or its stereo image, until one arrives that
   stands alone. Data that has its header and is still wrong by itself is
-  `Error::Invalid`, as is a bad SBR checksum. A gap whose values stay in range
+  `Error::Invalid`, as is a bad ADTS or SBR checksum. A gap whose values stay in range
   can't be told from an intact stream, and may sound wrong until then.
 
 ## Verification

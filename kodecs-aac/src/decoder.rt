@@ -1,0 +1,284 @@
+//! Whole packets to samples, over buffers that a caller allocates once. A packet that fails changes no history.
+
+use crate::config::{Config, Signal, place};
+use crate::error::Error;
+use crate::filterbank::{self, Scratch};
+use crate::frame;
+use crate::hf::{High, Matrix, reconstruct, synthesize_bands};
+use crate::hybrid::{Stereo, stereo_bands};
+use crate::qmf::QmfScratch;
+use crate::sbr::{SbrFrame, side_info};
+
+/// Arbitrary, as 4.6.13.3 leaves the noise sequence open.
+const SEED: u32 = 0x5a3c9e17;
+/// The `number_of_raw_data_blocks_in_frame` is two bits.
+const BLOCKS: usize = 4;
+
+/// How many of each buffer's elements a decoder needs.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub cores: usize,
+    pub replicas: usize,
+    pub images: usize,
+    pub rooms: usize,
+    pub spectra: usize,
+    pub samples: usize,
+}
+
+fn cores(config: Config) -> usize
+    ensures { result ≤ 1020 }
+{
+    let layout = config.layout;
+    layout.front as usize + layout.side as usize + layout.back as usize + layout.lfe as usize
+}
+
+/// Samples per channel in a block.
+pub fn block_len(config: Config) -> usize
+    ensures { (1024 ≤ result) × (result ≤ 2048) }
+{
+    if config.rate != config.core_rate { 2048 } else { 1024 }
+}
+
+pub fn sizes(config: Config, adts: bool) -> Sizes {
+    let n = cores(config);
+    let blocks = if adts { BLOCKS } else { 1 };
+    let extended = if let Signal::Absent = config.sbr { false } else { true };
+    let banks = if extended { 2 } else { 1 };
+    let wide = n == 1 && config.channels == 2;
+    Sizes {
+        cores: banks * n,
+        replicas: if extended { 2 * n } else { 0 },
+        images: if extended && wide { 2 } else { 0 },
+        rooms: extended as usize,
+        spectra: blocks * n * 1024,
+        samples: blocks * config.channels as usize * block_len(config),
+    }
+}
+
+/// What a decoder keeps for the whole stream, and its room for the work on a packet.
+#[derive(Clone, Copy, Drop)]
+pub struct Session {
+    seed: u32,
+    /// Whether the second half of each history is the one that counts.
+    turned: bool,
+    windows: [u8; 32],
+    fills: [u32; 32],
+    scratch: Scratch,
+}
+
+impl Session {
+    pub const fn new() -> Session {
+        Session { seed: SEED, turned: false, windows: [0; 32], fills: [0; 32], scratch: Scratch::new() }
+    }
+}
+
+/// The history of a channel of the core.
+#[derive(Clone, Copy, Drop)]
+pub struct Core {
+    window: u8,
+    overlap: [f32; 1024],
+}
+
+impl Core {
+    pub const fn new() -> Core {
+        Core { window: 0, overlap: [0.0; 1024] }
+    }
+}
+
+/// That of its spectral band replication.
+#[derive(Clone, Copy, Drop)]
+pub struct Replica {
+    frame: SbrFrame,
+    high: High,
+    joined: [f32; 1152],
+}
+
+impl Replica {
+    pub const fn new() -> Replica {
+        Replica { frame: SbrFrame::new(), high: High::new(), joined: [0.0; 1152] }
+    }
+}
+
+/// That of parametric stereo, and of the synthesis of the right channel, which no core has.
+#[derive(Clone, Copy, Drop)]
+pub struct Image {
+    stereo: Stereo,
+    joined: [f32; 1152],
+}
+
+impl Image {
+    pub const fn new() -> Image {
+        Image { stereo: Stereo::new(), joined: [0.0; 1152] }
+    }
+}
+
+/// Room for the work on a channel with spectral band replication.
+#[derive(Clone, Copy, Drop)]
+pub struct Room {
+    scratch: QmfScratch,
+    bands: Matrix,
+    right: Matrix,
+}
+
+impl Room {
+    pub const fn new() -> Room {
+        Room { scratch: QmfScratch::new(), bands: Matrix::new(), right: Matrix::new() }
+    }
+}
+
+/// Starts a new stream, in buffers that had another one or are zero.
+pub fn reset(session: &mut Session, cores: &mut [Core], replicas: &mut [Replica], images: &mut [Image]) {
+    session.seed = SEED;
+    session.turned = false;
+    for core in cores.iter_mut() {
+        core.window = 0;
+        core.overlap.fill(0.0);
+    }
+    for replica in replicas.iter_mut() {
+        replica.frame.clear();
+        replica.high.clear();
+        replica.joined.fill(0.0);
+    }
+    for image in images.iter_mut() {
+        image.stereo.reset();
+        image.joined.fill(0.0);
+    }
+}
+
+/// The half that counts, and the other one to work in.
+fn halves<T>(all: &mut [T], turned: bool) -> (&mut [T], &mut [T]) {
+    let (first, second) = all.split_at_mut(all.len() / 2);
+    if turned { (second, first) } else { (first, second) }
+}
+
+/// Decodes a raw block, or an ADTS frame. Gives how many samples there are of each channel, which are one channel after the
+/// other from the start of `samples` on, in the order of the output.
+pub fn decode(
+    packet: &[u8],
+    adts: bool,
+    config: Config,
+    session: &mut Session,
+    cores: &mut [Core],
+    replicas: &mut [Replica],
+    images: &mut [Image],
+    rooms: &mut [Room],
+    spectra: &mut [f32],
+    samples: &mut [f32],
+) -> Result<usize, Error> {
+    let need = sizes(config, adts);
+    if cores.len() != need.cores || replicas.len() != need.replicas || images.len() != need.images
+        || rooms.len() != need.rooms || spectra.len() != need.spectra || samples.len() != need.samples {
+        return Err(Error::Invalid);
+    }
+    let blocks = if adts { crate::adts::parse_adts(packet)?.blocks as usize } else { 1 };
+    let n = self::cores(config);
+    let slots = blocks * n;
+    if n == 0 || n > 8 || blocks > 4 || slots * 1024 > spectra.len() { return Err(Error::Invalid); }
+    let spectra = &mut spectra[..slots * 1024];
+    let seed = frame::packet(
+        packet, &mut session.fills[..slots], adts, config, session.seed, &mut session.windows[..slots], spectra,
+    )?;
+    let step = block_len(config);
+    let total = blocks * step;
+    let number = config.layout.number;
+    if rooms.len() == 0 {
+        for slot in 0..slots {
+            let core = slot % n;
+            let at = place(number, core).saturating_mul(total).saturating_add((slot / n).saturating_mul(step));
+            if core >= cores.len() || at >= samples.len() || samples.len() - at < 1024 { return Err(Error::Invalid); }
+            overlap(session, slot, spectra, &mut cores[core], &mut samples[at..at + 1024])?;
+        }
+        session.seed = seed;
+        return Ok(total);
+    }
+
+    // Replication changes its history as it goes, and can find a fault in a later block. So it works on a copy, which counts
+    // from the last block on.
+    let room = &mut rooms[0];
+    let turned = session.turned;
+    let (saved, cores) = halves(cores, turned);
+    copy(saved, cores);
+    let (saved, replicas) = halves(replicas, turned);
+    copy(saved, replicas);
+    let (saved, images) = halves(images, turned);
+    copy(saved, images);
+    for slot in 0..slots {
+        let core = slot % n;
+        let start = (slot / n).saturating_mul(step);
+        let at = place(number, core).saturating_mul(total).saturating_add(start);
+        if core >= cores.len() || core >= replicas.len() || at >= samples.len() || samples.len() - at < step {
+            return Err(Error::Invalid);
+        }
+        let to = &mut samples[at..at + step];
+        overlap(session, slot, spectra, &mut cores[core], &mut to[..1024])?;
+        let span = session.fills[slot];
+        replicate(packet, span, config, core, replicas, room, &to[..1024])?;
+        if images.len() == 0 {
+            synthesize_bands(&room.bands, &mut replicas[core].joined, to, &mut room.scratch)?;
+            continue;
+        }
+        // There is one core, so its samples are the left channel.
+        let replica = &mut replicas[core];
+        let image = &mut images[0];
+        let split = stereo_bands(&replica.frame, &mut image.stereo, &mut room.bands, &mut room.right)?;
+        synthesize_bands(&room.bands, &mut replica.joined, to, &mut room.scratch)?;
+        if start >= total || total - start < step || samples.len() / 2 < total { return Err(Error::Invalid); }
+        let (left, right) = samples.split_at_mut(total);
+        let to = &mut right[start..start + step];
+        if split {
+            synthesize_bands(&room.right, &mut image.joined, to, &mut room.scratch)?;
+        } else {
+            to.copy_from_slice(&left[start..start + step]);
+            image.joined = replica.joined;
+        }
+    }
+    session.turned = !turned;
+    session.seed = seed;
+    Ok(total)
+}
+
+fn copy<T: Copy>(from: &[T], to: &mut [T])
+    ensures { length to.new ≡ length to.old }
+{
+    if from.len() == to.len() { to.copy_from_slice(from); }
+}
+
+/// The core's samples of a channel and block.
+fn overlap(session: &mut Session, slot: usize, spectra: &[f32], core: &mut Core, to: &mut [f32]) -> Result<(), Error>
+    requires { slot < 32 }
+    ensures { length to.new ≡ length to.old }
+{
+    let at = slot * 1024;
+    if at + 1024 > spectra.len() { return Err(Error::Invalid); }
+    let window = session.windows[slot];
+    let lines = &spectra[at..at + 1024];
+    if filterbank::render(lines, core.window, window, &mut core.overlap, to, &mut session.scratch).is_err() {
+        return Err(Error::Invalid);
+    }
+    core.window = window;
+    Ok(())
+}
+
+/// The bands of a channel, with the high ones. The second channel of a pair has no payload of its own, only the mark that
+/// `frame::packet` leaves for it.
+fn replicate(
+    packet: &[u8],
+    span: u32,
+    config: Config,
+    core: usize,
+    replicas: &mut [Replica],
+    room: &mut Room,
+    samples: &[f32],
+) -> Result<(), Error>
+    ensures { length replicas.new ≡ length replicas.old }
+{
+    if core >= replicas.len() { return Err(Error::Invalid); }
+    if span != 1 {
+        let replica = &mut replicas[core];
+        side_info(packet, span, config, &mut replica.frame)?;
+        return reconstruct(&replica.frame, false, samples, &mut replica.high, &mut room.bands, &mut room.scratch);
+    }
+    if core == 0 { return Err(Error::Invalid); }
+    let (first, second) = replicas.split_at_mut(core);
+    reconstruct(&first[core - 1].frame, true, samples, &mut second[0].high, &mut room.bands, &mut room.scratch)
+}

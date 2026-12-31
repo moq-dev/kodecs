@@ -79,6 +79,18 @@ pub fn aac_adts(bytes: &[u8]) {
 		);
 		stream = rest;
 	}
+	// Whatever that left, a reset starts over.
+	a.reset();
+	let mut fresh = AdtsDecoder::new(config);
+	if let Ok(n) = a.packet_len(bytes) {
+		let frame = &bytes[..usize::from(parse_adts(bytes).unwrap().frame_bytes).min(bytes.len())];
+		both(
+			channels,
+			n,
+			|pcm| a.decode_interleaved(frame, pcm),
+			|planes| fresh.decode_planar(frame, planes),
+		);
+	}
 }
 
 /// Decode raw access units: the size of an AudioSpecificConfig in one byte, the config, and then units that each
@@ -312,6 +324,13 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
 				seeds.push(("aac_decode", raw[..n].to_vec()));
 			}
 		}
+	}
+	for file in [
+		&include_bytes!("../tests/data/crc.aac")[..],
+		include_bytes!("../tests/data/crc-grouped.aac"),
+		include_bytes!("../tests/data/crc-he-v2.aac"),
+	] {
+		seeds.push(("aac_adts", file.to_vec()));
 	}
 	seeds
 }

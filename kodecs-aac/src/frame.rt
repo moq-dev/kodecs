@@ -1,5 +1,6 @@
 //! One raw_data_block. Nothing reaches the overlap buffers until all
 //! elements, including any program change and the end marker, have passed.
+use crate::adts::Checksum;
 use crate::bits::BitReader;
 use crate::config::{Config, Layout, Signal, program};
 use crate::error::Error;
@@ -81,21 +82,45 @@ fn store(ch: &mut Channel, index: usize, windows: &mut [u8], spectra: &mut [f32]
     Ok(())
 }
 
-fn pair(bits: &mut BitReader<'_>, data: &[u8], rate: u32, seed: &mut u32, l: &mut Channel, r: &mut Channel) -> Result<(), Error> {
+/// Gives where the second channel starts.
+fn pair(bits: &mut BitReader<'_>, data: &[u8], rate: u32, seed: &mut u32, l: &mut Channel, r: &mut Channel) -> Result<u32, Error> {
     if bits.flag()? {
         let info = ics::info(bits, rate)?;
         let mask = stereo::read(bits, info)?;
         ics::read(bits, data, rate, Some(info), false, seed, l)?;
+        let second = bits.position();
         ics::read(bits, data, rate, Some(info), true, seed, r)?;
-        stereo::apply(rate, &mask, l, r)
+        stereo::apply(rate, &mask, l, r)?;
+        Ok(second)
     } else {
         ics::read(bits, data, rate, None, false, seed, l)?;
-        ics::read(bits, data, rate, None, false, seed, r)
+        let second = bits.position();
+        ics::read(bits, data, rate, None, false, seed, r)?;
+        Ok(second)
+    }
+}
+
+/// What a checksum covers of an element, whose first bit after its identifier `from` is at. That is all of a program or of
+/// other data, and nothing of a fill element. Of the others it is 192 bits, and then the first 128 of the second channel of a
+/// pair, even if those were among the 192. Zeros stand for the bits that an element lacks.
+fn cover(sum: &mut Checksum, kind: u8, from: BitReader<'_>, end: u32, second: u32) -> Result<(), Error> {
+    let start = from.position();
+    let length = end.saturating_sub(start);
+    match kind {
+        4 | 5 => sum.cover(from, length, length),
+        6 | 7 => Ok(()),
+        _ => {
+            sum.cover(from, length, 192)?;
+            if kind != 1 { return Ok(()); }
+            let mut next = from;
+            next.skip(second.saturating_sub(start))?;
+            sum.cover(next, end.saturating_sub(second), 128)
+        }
     }
 }
 
 /// Decode through ID_END and its padding, leaving subsequent ADTS blocks alone.
-fn block(data: &[u8], base: usize, fills: &mut [u32], config: Config, seed: u32, windows: &mut [u8], spectra: &mut [f32]) -> Result<(u32, usize), Error>
+fn block(data: &[u8], base: usize, sum: &mut Option<Checksum>, fills: &mut [u32], config: Config, seed: u32, windows: &mut [u8], spectra: &mut [f32]) -> Result<(u32, usize), Error>
     ensures { length fills.new ≡ length fills.old }
     ensures { (length spectra.new ≡ length spectra.old) × (length windows.new ≡ length windows.old) }
 {
@@ -116,6 +141,8 @@ fn block(data: &[u8], base: usize, fills: &mut [u32], config: Config, seed: u32,
     for _i in 0..data.len() * 8 / 3 {
         let kind = bits.bits8(3)?;
         if kind != 6 { previous = 8; }
+        let from = bits;
+        let mut second = 0u32;
         match kind {
             0 | 1 | 3 => {
                 let tag = bits.bits8(4)?;
@@ -127,7 +154,7 @@ fn block(data: &[u8], base: usize, fills: &mut [u32], config: Config, seed: u32,
                 paired = kind == 1;
                 if kind == 1 {
                     let (mut l, mut r) = (ics::EMPTY, ics::EMPTY);
-                    pair(&mut bits, data, config.core_rate, &mut seed, &mut l, &mut r)?;
+                    second = pair(&mut bits, data, config.core_rate, &mut seed, &mut l, &mut r)?;
                     store(&mut l, index, windows, spectra)?;
                     store(&mut r, index.saturating_add(1), windows, spectra)?;
                     decoded = decoded.saturating_add(2);
@@ -164,6 +191,7 @@ fn block(data: &[u8], base: usize, fills: &mut [u32], config: Config, seed: u32,
                 return Ok((seed, bytes));
             }
         }
+        if let Some(sum) = sum { cover(sum, kind, from, bits.position(), second)?; }
     }
     Err(Error::Truncated)
 }
@@ -174,17 +202,25 @@ pub fn packet(data: &[u8], fills: &mut [u32], adts: bool, config: Config, seed: 
     ensures { length fills.new ≡ length fills.old }
     ensures { (length spectra.new ≡ length spectra.old) × (length windows.new ≡ length windows.old) }
 {
-    let (start, blocks, checksums) = if adts {
+    let (start, blocks, checked) = if adts {
         let h = crate::adts::parse_adts(data)?;
         if h.core_rate != config.core_rate || h.channels != config.layout.number { return Err(Error::Changed); }
         if h.frame_bytes as usize > data.len() { return Err(Error::Truncated); }
         if h.frame_bytes as usize != data.len() { return Err(Error::Invalid); }
-        (h.header_bytes as usize, h.blocks as usize, h.blocks > 1 && h.header_bytes > 7)
+        (h.header_bytes as usize, h.blocks as usize, h.header_bytes > 7)
     } else { (0, 1, false) };
     let l = config.layout;
     let n = l.front as usize + l.side as usize + l.back as usize + l.lfe as usize;
     if n == 0 || n > 8 || fills.len() != blocks * n || windows.len() != blocks * n || spectra.len() != blocks * n * 1024 {
         return Err(Error::Invalid);
+    }
+    // One block shares the checksum of the header. Otherwise each block has its own after it, and that of the header is over where
+    // they start too.
+    let mut sum = Checksum::new();
+    if checked {
+        let count = 8 * (start as u32).saturating_sub(2);
+        sum.cover(BitReader::new(data)?, count, count)?;
+        if blocks > 1 { sum.verify(data, start.saturating_sub(2))?; }
     }
     let mut seed = seed;
     let mut pos = start;
@@ -192,17 +228,23 @@ pub fn packet(data: &[u8], fills: &mut [u32], adts: bool, config: Config, seed: 
         if pos > data.len() { return Err(Error::Truncated); }
         let from = i * n;
         let to = from + n;
-        let (next, used) = block(&data[pos..], pos, &mut fills[from..to], config, seed, &mut windows[from..to], &mut spectra[1024 * from..1024 * to])?;
+        if checked && blocks > 1 { sum = Checksum::new(); }
+        let mut own = if checked { Some(sum) } else { None };
+        let (next, used) = block(&data[pos..], pos, &mut own, &mut fills[from..to], config, seed, &mut windows[from..to], &mut spectra[1024 * from..1024 * to])?;
         seed = next;
         pos = pos.saturating_add(used);
-        if checksums {
-            pos = pos.saturating_add(2);
-            if i + 1 < blocks {
-                let at = 7 + 2 * i;
-                if at + 1 >= data.len() { return Err(Error::Truncated); }
-                let offset = u16::from_be_bytes([data[at], data[at + 1]]);
-                if pos != start + offset as usize { return Err(Error::Invalid); }
-            }
+        let Some(own) = own else { continue; };
+        if blocks == 1 {
+            own.verify(data, start.saturating_sub(2))?;
+            continue;
+        }
+        own.verify(data, pos)?;
+        pos = pos.saturating_add(2);
+        if i + 1 < blocks {
+            let at = 7 + 2 * i;
+            if at + 1 >= data.len() { return Err(Error::Truncated); }
+            let offset = u16::from_be_bytes([data[at], data[at + 1]]);
+            if pos != start + offset as usize { return Err(Error::Invalid); }
         }
     }
     if pos != data.len() { return Err(Error::Invalid); }

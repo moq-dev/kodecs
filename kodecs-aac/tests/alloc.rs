@@ -65,6 +65,7 @@ fn run() {
 		decoder.decode_interleaved(&unit[..length], &mut samples).unwrap();
 	}
 	encoder.reset();
+	decoder.reset();
 	assert_eq!(ALLOCATIONS.with(Cell::get), before);
 }
 

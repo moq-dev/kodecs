@@ -50,7 +50,16 @@ pub enum SpeakerLayout {
 impl SpeakerLayout {
 	/// Number of core channels, including LFE, before any parametric stereo expansion.
 	pub const fn channels(self) -> usize {
-		self.wave_from_mpeg().len()
+		match self {
+			Self::Mono => 1,
+			Self::Stereo => 2,
+			Self::Surround30 => 3,
+			Self::Surround40 => 4,
+			Self::Surround50 => 5,
+			Self::Surround51 => 6,
+			Self::Surround61 => 7,
+			Self::Surround71Front | Self::Surround71 => 8,
+		}
 	}
 
 	fn from_configuration(number: u8) -> Self {
@@ -65,22 +74,6 @@ impl SpeakerLayout {
 			11 => Self::Surround61,
 			12 => Self::Surround71,
 			_ => unreachable!("numbered layouts validated by the AAC core"),
-		}
-	}
-
-	// Each WAVE speaker's index in ISO/IEC 14496-3 table 1.19 element order.
-	pub(crate) const fn wave_from_mpeg(self) -> &'static [usize] {
-		match self {
-			Self::Mono => &[0],
-			Self::Stereo => &[0, 1],
-			Self::Surround30 => &[1, 2, 0],
-			Self::Surround40 => &[1, 2, 0, 3],
-			Self::Surround50 => &[1, 2, 0, 3, 4],
-			Self::Surround51 => &[1, 2, 0, 5, 3, 4],
-			// The left/right center pair precedes the main front pair in the stream.
-			Self::Surround71Front => &[3, 4, 0, 7, 5, 6, 1, 2],
-			Self::Surround61 => &[1, 2, 0, 6, 3, 4, 5],
-			Self::Surround71 => &[1, 2, 0, 7, 5, 6, 3, 4],
 		}
 	}
 }

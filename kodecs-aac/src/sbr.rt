@@ -222,9 +222,12 @@ pub struct SbrFrame {
 }
 
 impl SbrFrame {
-    pub fn new() -> SbrFrame {
+    pub const fn new() -> SbrFrame {
         SbrFrame { bands: frequency::EMPTY, reset: true, muted: true, coupled: false, left: SILENT, right: SILENT, stereo: ps::EMPTY }
     }
+
+    /// As `new`, in place.
+    pub fn clear(&mut self) { *self = SbrFrame::new(); }
 
     /// Without the references that time deltas need, play the core alone, and
     /// count from silence until an envelope arrives without them. The header

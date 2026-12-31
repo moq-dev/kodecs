@@ -73,6 +73,17 @@ fn main() {
 		"Stereo",
 		"Power",
 		"Mix",
+		"SbrFrame",
+		"Bands",
+		"Side",
+		"Parameters",
+		"Indices",
+		"Session",
+		"Trace",
+		"Core",
+		"Replica",
+		"Image",
+		"Room",
 	];
 	for file in ["api.rs", "mir.rs"] {
 		let path = out.join(file);

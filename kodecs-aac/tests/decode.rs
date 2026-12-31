@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use kodecs_aac::{
-	AdtsChannelConfig, AdtsConfig, AdtsDecoder, Channel, Decoder, Error, Layout, Position, Signal, SpeakerLayout,
-	parse_adts, parse_config,
+	AdtsChannelConfig, AdtsConfig, AdtsDecoder, Channel, ChannelLayout, Decoder, Encoder, Error, Layout, Position,
+	SampleRate, Signal, SpeakerLayout, parse_adts, parse_config,
 };
 
 // Two independent tones at 723 and 1904 Hz, 44.1 kHz stereo, encoded
@@ -90,9 +90,12 @@ fn wrong_framing_is_rejected_before_writing() {
 	assert_eq!(pcm, [1.0; 2048]);
 }
 
-fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
+/// Blocks of one ADTS frame each as one frame. For checksums, each has to begin with a single channel, of `crc` bits
+/// after its identifier, and to have no other element that they cover.
+fn grouped(frames: &[&[u8]], crc: Option<usize>) -> Vec<u8> {
 	let mut bytes = frames[0][..7].to_vec();
-	if crc {
+	let positions = 7..7 + 2 * (frames.len() - 1);
+	if crc.is_some() {
 		bytes[1] &= !1;
 		let mut offset = 0u16;
 		for frame in &frames[..frames.len() - 1] {
@@ -103,8 +106,10 @@ fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
 	}
 	for frame in frames {
 		bytes.extend(&frame[7..]);
-		if crc && frames.len() > 1 {
-			bytes.extend([0, 0]);
+		if let Some(length) = crc
+			&& frames.len() > 1
+		{
+			bytes.extend(checksum(&single(&frame[7..], length)));
 		}
 	}
 	let n = bytes.len();
@@ -112,26 +117,250 @@ fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
 	bytes[4] = (n >> 3) as u8;
 	bytes[5] = (bytes[5] & 0x1f) | (n << 5) as u8;
 	bytes[6] = (bytes[6] & !3) | (frames.len() - 1) as u8;
+	if let Some(length) = crc {
+		let mut covered = bits(&bytes[..positions.end]);
+		if frames.len() == 1 {
+			covered.extend(single(&frames[0][7..], length));
+		}
+		bytes[positions.end..][..2].copy_from_slice(&checksum(&covered));
+	}
 	bytes
+}
+
+fn bits(bytes: &[u8]) -> Vec<bool> {
+	bytes
+		.iter()
+		.flat_map(|byte| (0..8).rev().map(move |i| byte >> i & 1 == 1))
+		.collect()
+}
+
+/// The first 192 bits after the identifier of a block's first element, a single channel, with zeros for those that it lacks.
+fn single(block: &[u8], length: usize) -> Vec<bool> {
+	let mut covered = bits(block);
+	assert_eq!(covered[..3], [false; 3]);
+	covered.drain(..3);
+	covered.truncate(length);
+	covered.resize(192, false);
+	covered
+}
+
+/// The remainder of ISO/IEC 11172-3, 2.4.3.1, one bit at a time.
+fn checksum(covered: &[bool]) -> [u8; 2] {
+	let mut crc = 0xffffu16;
+	for &bit in covered {
+		let carry = (crc >> 15 == 1) != bit;
+		crc <<= 1;
+		if carry {
+			crc ^= 0x8005;
+		}
+	}
+	crc.to_be_bytes()
+}
+
+/// ADTS frames of one block each, of noise in one channel.
+fn mono_frames() -> Vec<Vec<u8>> {
+	let mut encoder = Encoder::new(SampleRate::Hz44100, ChannelLayout::Mono, 64_000).unwrap();
+	let mut unit = vec![0; encoder.max_packet_len()];
+	let mut noise = 1u32;
+	(0..4)
+		.map(|_| {
+			let samples: Vec<_> = (0..1024)
+				.map(|_| {
+					noise = noise.wrapping_mul(0x915f_77f5).wrapping_add(1);
+					(noise as i32) as f32 / 2.0f32.powi(33)
+				})
+				.collect();
+			let n = encoder.encode_interleaved(&samples, &mut unit).unwrap();
+			let mut frame = vec![0xff, 0xf1, 0x50, 0x40, 0, 0x1f, 0xfc];
+			frame.extend(&unit[..n]);
+			grouped(&[&frame], None)
+		})
+		.collect()
 }
 
 #[test]
 fn adts_one_through_four_blocks() {
-	let frames = frames();
-	let mut single = AdtsDecoder::new(AdtsConfig::parse(TONES).unwrap());
-	let mut expected = [0.0; 8192];
-	for n in 1..=4 {
-		single
-			.decode_interleaved(frames[n - 1], &mut expected[(n - 1) * 2048..])
-			.unwrap();
-		for crc in [true, false] {
-			let packet = grouped(&frames[..n], crc);
-			let mut decoder = AdtsDecoder::new(AdtsConfig::parse(&packet).unwrap());
-			let mut out = [0.0; 8192];
-			assert_eq!(decoder.packet_len(&packet), Ok(n * 1024));
-			assert_eq!(decoder.decode_interleaved(&packet, &mut out), Ok(n * 1024));
+	let mono = mono_frames();
+	let mono: Vec<_> = mono.iter().map(Vec::as_slice).collect();
+	for (frames, channels, checked) in [(frames(), 2, None), (mono, 1, Some(192))] {
+		let mut single = AdtsDecoder::new(AdtsConfig::parse(frames[0]).unwrap());
+		let size = 1024 * channels;
+		let mut expected = vec![0.0; 4 * size];
+		for n in 1..=4 {
+			single
+				.decode_interleaved(frames[n - 1], &mut expected[(n - 1) * size..])
+				.unwrap();
+			for crc in [checked, None] {
+				let packet = grouped(&frames[..n], crc);
+				let mut decoder = AdtsDecoder::new(AdtsConfig::parse(&packet).unwrap());
+				let mut out = vec![0.0; 4 * size];
+				assert_eq!(decoder.packet_len(&packet), Ok(n * 1024));
+				assert_eq!(decoder.decode_interleaved(&packet, &mut out), Ok(n * 1024));
+				assert_eq!(out, expected);
+			}
+		}
+	}
+}
+
+/// The ADTS frames of a stream.
+fn split(mut stream: &[u8]) -> Vec<&[u8]> {
+	let mut frames = Vec::new();
+	while !stream.is_empty() {
+		let (frame, rest) = stream.split_at(usize::from(parse_adts(stream).unwrap().frame_bytes));
+		frames.push(frame);
+		stream = rest;
+	}
+	frames
+}
+
+// CRC-protected ADTS by FDK AAC 2.0.3: channel pairs with one and four blocks a frame, and HE-AAC v2 with
+// two. Recipe in the harness README.
+const CHECKED: [(&[u8], u8); 3] = [
+	(include_bytes!("data/crc.aac"), 1),
+	(include_bytes!("data/crc-grouped.aac"), 4),
+	(include_bytes!("data/crc-he-v2.aac"), 2),
+];
+
+#[test]
+fn checksums_of_another_encoder_match() {
+	for (stream, blocks) in CHECKED {
+		let mut decoder = AdtsDecoder::new(AdtsConfig::parse(stream).unwrap());
+		let mut heard = false;
+		for frame in split(stream) {
+			let header = parse_adts(frame).unwrap();
+			assert_eq!((header.blocks, header.header_bytes), (blocks, 7 + 2 * blocks));
+			let n = decoder.packet_len(frame).unwrap();
+			let mut out = vec![0.0; 2 * n];
+			assert_eq!(decoder.decode_interleaved(frame, &mut out), Ok(n));
+			heard |= out.iter().any(|x| x.abs() > 0.01);
+		}
+		assert!(heard);
+	}
+}
+
+/// Any change of what a checksum covers, or of the checksum, fails and leaves no trace.
+#[test]
+fn checksums_reject_damage() {
+	for (stream, _) in CHECKED {
+		let frames = split(stream);
+		let config = AdtsConfig::parse(stream).unwrap();
+		let (mut a, mut b) = (AdtsDecoder::new(config), AdtsDecoder::new(config));
+		let n = a.packet_len(frames[0]).unwrap();
+		let (mut out, mut expected) = (vec![0.0; 2 * n], vec![0.0; 2 * n]);
+		a.decode_interleaved(frames[0], &mut out).unwrap();
+		b.decode_interleaved(frames[0], &mut expected).unwrap();
+		let start = usize::from(parse_adts(frames[1]).unwrap().header_bytes);
+		// The header with its checksum, and the first 192 bits of the first element.
+		for at in (0..8 * start + 3 + 192).filter(|at| !(8 * start..8 * start + 3).contains(at)) {
+			let mut bad = frames[1].to_vec();
+			bad[at / 8] ^= 0x80 >> (at % 8);
+			assert!(a.decode_interleaved(&bad, &mut out).is_err(), "bit {at}");
 			assert_eq!(out, expected);
 		}
+		a.decode_interleaved(frames[1], &mut out).unwrap();
+		b.decode_interleaved(frames[1], &mut expected).unwrap();
+		assert_eq!(out, expected);
+	}
+}
+
+/// All of the header is covered, even the bits that change nothing, and a bad checksum alone is a fault.
+#[test]
+fn a_bad_checksum_is_invalid() {
+	let mono = mono_frames();
+	for n in 1..=4 {
+		let blocks: Vec<_> = mono[..n].iter().map(Vec::as_slice).collect();
+		let good = grouped(&blocks, Some(192));
+		let mut decoder = AdtsDecoder::new(AdtsConfig::parse(&good).unwrap());
+		let mut out = vec![1.0; n * 1024];
+		let header = 7 + 2 * n;
+		// A private bit, the checksum of the header, and that of the last block.
+		let last = if n > 1 { good.len() - 1 } else { header - 1 };
+		for (at, bit) in [(2, 2), (header - 1, 1), (header - 2, 0x80), (last, 1)] {
+			let mut bad = good.clone();
+			bad[at] ^= bit;
+			assert_eq!(decoder.decode_interleaved(&bad, &mut out), Err(Error::Invalid));
+		}
+		assert!(out.iter().all(|&x| x == 1.0));
+		assert_eq!(decoder.decode_interleaved(&good, &mut out), Ok(n * 1024));
+	}
+}
+
+/// A program and other data are covered whole, a fill element and the end not at all.
+#[test]
+fn checksums_cover_programs_and_data() {
+	type Covered = dyn Fn(&[bool]) -> Vec<bool>;
+	let decode = |program: &Covered, data: &Covered| {
+		// A program of one channel in front at 44.1 kHz, zeros up to a byte, and no comment.
+		let mut fields = vec![(5, 3), (0, 4), (1, 2), (4, 4), (1, 4), (0, 20), (0, 5), (0, 6), (0, 8)];
+		// It ends at a byte, so the data needs no bits to align.
+		fields.extend([(4, 3), (0, 4), (1, 1), (3, 8)]);
+		fields.extend([(0xa5, 8), (0x5a, 8), (0xff, 8), (6, 3), (1, 4), (0x0f, 8)]);
+		fields.extend([(0, 3), (0, 4), (0, 22), (7, 3)]);
+		let block = packed(&fields);
+		let (middle, end) = (56, 56 + 16 + 24);
+		let mut bytes = vec![0xff, 0xf0, 0x50, 0x40, 0, 0x1f, 0xfc, 0, 0];
+		bytes.extend(&block);
+		bytes[4] = (bytes.len() >> 3) as u8;
+		bytes[5] |= (bytes.len() << 5) as u8;
+		let mut sum = bits(&bytes[..7]);
+		let block = bits(&block);
+		sum.extend(program(&block[3..middle]));
+		sum.extend(data(&block[middle + 3..end]));
+		let mut channel = block[end + 15 + 3..][..26].to_vec();
+		channel.resize(192, false);
+		sum.extend(channel);
+		bytes[7..9].copy_from_slice(&checksum(&sum));
+		let mut decoder = AdtsDecoder::new(AdtsConfig::parse(&bytes).unwrap());
+		decoder.decode_interleaved(&bytes, &mut [0.0; 1024])
+	};
+	let whole = <[bool]>::to_vec;
+	assert_eq!(decode(&whole, &whole), Ok(1024));
+	for wrong in [&|bits: &[bool]| bits[..bits.len() - 1].to_vec(), &|_: &[bool]| vec![]] as [&Covered; 2] {
+		assert_eq!(decode(wrong, &whole), Err(Error::Invalid));
+		assert_eq!(decode(&whole, wrong), Err(Error::Invalid));
+	}
+}
+
+/// Whatever came before, a reset gives the samples of a new decoder.
+#[test]
+fn a_reset_starts_over() {
+	fn check<D>(open: impl Fn() -> D, reset: impl Fn(&mut D), decode: impl Fn(&mut D, usize, &mut [f32])) {
+		let mut used = open();
+		let mut heard = false;
+		// Odd and even counts, as HE-AAC takes turns between two copies of its history.
+		for before in [1, 2, 3] {
+			for i in 0..before {
+				decode(&mut used, i, &mut [0.0; 16384]);
+			}
+			reset(&mut used);
+			let mut fresh = open();
+			for i in 1..4 {
+				let (mut out, mut expected) = ([0.0; 16384], [0.0; 16384]);
+				decode(&mut used, i, &mut out);
+				decode(&mut fresh, i, &mut expected);
+				heard |= expected.iter().any(|&x| x != 0.0);
+				assert_eq!(out, expected);
+			}
+		}
+		assert!(heard);
+	}
+	let raw = |asc: &'static [u8], units: Vec<Vec<u8>>| {
+		check(
+			|| Decoder::new(asc).unwrap(),
+			Decoder::reset,
+			|decoder, i, out| assert!(decoder.decode_interleaved(&units[i], out).is_ok()),
+		);
+	};
+	raw(STEREO, frames().iter().map(|it| it[7..].to_vec()).collect());
+	raw(&[0x13, 0x10], vec![he::access_unit(0); 4]);
+	raw(&[0xeb, 0x09, 0x88], he_v2().iter().map(|it| it.to_vec()).collect());
+	for (stream, _) in CHECKED {
+		let frames = split(stream);
+		check(
+			|| AdtsDecoder::new(AdtsConfig::parse(stream).unwrap()),
+			AdtsDecoder::reset,
+			|decoder, i, out| assert!(decoder.decode_interleaved(frames[i % frames.len()], out).is_ok()),
+		);
 	}
 }
 
@@ -148,7 +377,7 @@ fn errors_leave_history_and_output_untouched() {
 	changed[2] ^= 4;
 	assert_eq!(a.decode_interleaved(&changed, &mut out), Err(Error::Changed));
 	assert!(a.decode_interleaved(frames[1], &mut out[..2047]).is_err());
-	let mut broken = grouped(&frames[1..3], false);
+	let mut broken = grouped(&frames[1..3], None);
 	// Replace the second CPE with a coupling-channel element.
 	broken[frames[1].len()] = 2 << 5;
 	assert_eq!(a.decode_interleaved(&broken, &mut out), Err(Error::Unsupported));
@@ -292,7 +521,7 @@ fn program_tags_route_independent_of_element_order() {
 	adts.extend(packed(&pce));
 	adts.push(0);
 	adts.extend_from_slice(&frame);
-	let adts = grouped(&[&adts], false);
+	let adts = grouped(&[&adts], None);
 	let header = parse_adts(&adts).unwrap();
 	assert_eq!(header.channel_config, AdtsChannelConfig::Program);
 	assert_eq!(header.config(), Err(Error::Unsupported));
@@ -702,7 +931,7 @@ fn he_aac_extension_bounds_and_atomic_adts() {
 	let frame = |mode| {
 		let mut bytes = vec![0xff, 0xf1, 0x58, 0x40, 0, 0x1f, 0xfc];
 		bytes.extend(he::access_unit(mode));
-		grouped(&[&bytes], false)
+		grouped(&[&bytes], None)
 	};
 	let first = frame(20);
 	let second = frame(34);
@@ -718,13 +947,11 @@ fn he_aac_extension_bounds_and_atomic_adts() {
 	let mut expected = [0.0; 8192];
 	a.decode_interleaved(&first, &mut out).unwrap();
 	b.decode_interleaved(&first, &mut expected).unwrap();
-	assert!(
-		a.decode_interleaved(&grouped(&[&first, &bad], false), &mut out)
-			.is_err()
-	);
+	assert!(a.decode_interleaved(&grouped(&[&first, &bad], None), &mut out).is_err());
 	assert_eq!(out, expected);
 	for packet in [&second, &first] {
-		let pair = grouped(&[packet, &second], true);
+		// The core of each is one channel of 54 bits.
+		let pair = grouped(&[packet, &second], Some(54));
 		a.decode_interleaved(&pair, &mut out).unwrap();
 		b.decode_interleaved(packet, &mut expected[..4096]).unwrap();
 		b.decode_interleaved(&second, &mut expected[4096..]).unwrap();

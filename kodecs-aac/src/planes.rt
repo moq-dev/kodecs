@@ -3,6 +3,35 @@
 use crate::lanes::{load, store, woven};
 use std::simd::prelude::*;
 
+/// Writes the samples of each channel in turn, from those of one channel after the other. It fails, and changes nothing, if a
+/// slice has another length.
+pub fn weave(samples: &[f32], channels: usize, to: &mut [f32]) -> Result<(), ()>
+    ensures { length to.new ≡ length to.old }
+{
+    if channels == 0 || to.len() != samples.len() { return Err(()); }
+    if samples.len() % channels != 0 { return Err(()); }
+    let count = samples.len() / channels;
+    if channels == 1 {
+        to.copy_from_slice(samples);
+        return Ok(());
+    }
+    if channels == 2 && count % 1024 == 0 {
+        let (left, right) = samples.split_at(samples.len() / 2);
+        for ((left, right), to) in left.chunks_exact(1024).zip(right.chunks_exact(1024)).zip(to.chunks_exact_mut(2048)) {
+            interleave(left, right, to)?;
+        }
+        return Ok(());
+    }
+    for channel in 0..channels {
+        for i in 0..count {
+            let from = channel.saturating_mul(count).saturating_add(i);
+            let at = i.saturating_mul(channels).saturating_add(channel);
+            if from < samples.len() && at < to.len() { to[at] = samples[from]; }
+        }
+    }
+    Ok(())
+}
+
 /// Writes the 1024 samples of each of two channels as pairs. It fails, and changes nothing, if a slice has another length.
 pub fn interleave(left: &[f32], right: &[f32], to: &mut [f32]) -> Result<(), ()>
     ensures { length to.new ≡ length to.old }

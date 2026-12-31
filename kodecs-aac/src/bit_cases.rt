@@ -4,7 +4,9 @@
 use crate::error::Error;
 use crate::adts::parse_adts;
 use crate::config::{Config, Signal, parse_config};
+use crate::decoder::{Core, Image, Replica, Room, Session, decode, reset, sizes};
 use crate::huffman::spectral;
+use crate::planes::weave;
 
 fn mixed(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(0x100000001b3).rotate_left(5)
@@ -69,6 +71,52 @@ pub fn spectral_cases(bytes: &[u8]) -> u64 {
     };
     for it in lines {
         hash = mixed(hash, it.cast_unsigned() as u64);
+    }
+    hash
+}
+
+/// The size of an ASC, the ASC, and an access unit. Without an ASC it is an ADTS frame. It comes twice, and once more after a
+/// reset, for a decoder that has one or two channels in the end.
+pub fn packet_cases(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() { return 0; }
+    let size = bytes[0] as usize;
+    let adts = size == 0;
+    let bytes = &bytes[1..];
+    if size > bytes.len() { return 0; }
+    let (asc, packet) = bytes.split_at(size);
+    let config = match if adts { crate::adts::adts_config(packet) } else { parse_config(asc) } {
+        Ok(it) => it,
+        Err(e) => return failed(29, e),
+    };
+    let mut session = Session::new();
+    let mut cores = [Core::new(); 4];
+    let mut replicas = [Replica::new(); 4];
+    let mut images = [Image::new(); 2];
+    let mut rooms = [Room::new(); 1];
+    let mut spectra = [0.0f32; 8192];
+    let mut samples = [0.0f32; 16384];
+    let mut woven = [0.0f32; 16384];
+    let need = sizes(config, adts);
+    if need.cores > 4 || need.replicas > 4 || need.images > 2 || need.rooms > 1 || need.spectra > 8192 || need.samples > 16384 {
+        return failed(29, Error::Unsupported);
+    }
+    let (cores, replicas) = (&mut cores[..need.cores], &mut replicas[..need.replicas]);
+    let (images, rooms) = (&mut images[..need.images], &mut rooms[..need.rooms]);
+    let channels = config.channels as usize;
+    let mut hash = 29;
+    for round in 0..3 {
+        if round == 2 { reset(&mut session, cores, replicas, images); }
+        match decode(
+            packet, adts, config, &mut session, cores, replicas, images, rooms, &mut spectra[..need.spectra],
+            &mut samples[..need.samples],
+        ) {
+            Err(e) => hash = failed(hash, e),
+            Ok(count) => {
+                let total = count.saturating_mul(channels).min(16384);
+                if weave(&samples[..total], channels, &mut woven[..total]).is_err() { return 0; }
+                for it in &woven[..total] { hash = mixed(hash, it.to_bits() as u64); }
+            }
+        }
     }
     hash
 }

@@ -5,10 +5,13 @@ use kodecs_aac::internals::allow_avx2;
 use kodecs_aac::{ChannelLayout, Encoder, SampleRate};
 
 mod adts {
-	pub use kodecs_aac::internals::parse_adts;
+	pub use kodecs_aac::internals::{adts_config, parse_adts};
 }
 mod config {
 	pub use kodecs_aac::internals::{Config, Signal, parse_config};
+}
+mod decoder {
+	pub use kodecs_aac::internals::{Core, Image, Replica, Room, Session, decode, reset, sizes};
 }
 mod encode {
 	pub use kodecs_aac::internals::{EncodeError, State, encode, load, plan};
@@ -32,7 +35,7 @@ mod filterbank {
 	pub use kodecs_aac::internals::{Scratch, Sequence, Shape, analyze, render, synthesize};
 }
 mod planes {
-	pub use kodecs_aac::internals::interleave;
+	pub use kodecs_aac::internals::{interleave, weave};
 }
 mod qmf {
 	pub use kodecs_aac::internals::{QmfScratch, join, split};
@@ -90,6 +93,7 @@ fn replay() {
 		"filterbank_cases",
 		"qmf_cases",
 		"block_cases",
+		"packet_cases",
 		"encode_cases",
 		"sbr_cases",
 		"ps_cases",
@@ -106,6 +110,7 @@ fn check(function: &str) {
 		"spectral_cases" => bit_cases::spectral_cases,
 		"filterbank_cases" => cases::filterbank_cases,
 		"qmf_cases" => cases::qmf_cases,
+		"packet_cases" => bit_cases::packet_cases,
 		"block_cases" => bit_cases::block_cases,
 		"encode_cases" => encode_cases::encode_cases,
 		"sbr_cases" => he_cases::sbr_cases,

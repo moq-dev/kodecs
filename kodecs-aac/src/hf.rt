@@ -74,6 +74,20 @@ impl High {
             bw: [0.0; 5], levels: [[OFF; 64]; 4], sine: [false; 64], attack: false, index: 0, phase: 0,
         }
     }
+
+    /// As `new`, in place.
+    pub fn clear(&mut self) {
+        self.past.fill(0.0);
+        self.low.fill([ZERO; 32]);
+        self.tail.fill([ZERO; 64]);
+        self.previous = [0; 5];
+        self.bw = [0.0; 5];
+        self.levels.fill([OFF; 64]);
+        self.sine = [false; 64];
+        self.attack = false;
+        self.index = 0;
+        self.phase = 0;
+    }
 }
 
 fn chirp(state: &mut High, side: &Side) {

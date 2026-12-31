@@ -132,7 +132,7 @@ fn compare(dir: &Path, name: &str) {
 	let mut spectrum = vec![0.0; pcm.len()];
 	let mut fills = vec![0; map.len()];
 	let mut codes = vec![0u8; map.len()];
-	let mut seed = 0x5a3c9e17; // The same as `CoreDecoder::open`.
+	let mut seed = 0x5a3c9e17; // The same as `SEED` in `kodecs-aac/src/decoder.rt`.
 	// Noise makes up every line of the first, and some of the second. None of the others has any.
 	let noise = ["al18_44", "speech"].contains(&name);
 	let mut frames = Vec::new();
