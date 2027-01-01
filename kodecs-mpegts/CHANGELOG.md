@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.6.0...kodecs-mpegts-v0.7.0) - 2027-01-01
+
+### Added
+
+- *(kodecs-mpegts)* [**breaking**] report the core's OOM instead of aborting, and lock mp4/rtsp parsers to no_more ([#986](https://github.com/moq-dev/kodecs/pull/986))
+- *(kodecs-h265)* [**breaking**] let a PPS come before its SPS, over a shared CABAC engine ([#904](https://github.com/moq-dev/kodecs/pull/904))
+
+### Fixed
+
+- *(kodecs-h264)* refuse forbidden zeros in a slice's padding, and bound the RBSP reader at its stop bit ([#995](https://github.com/moq-dev/kodecs/pull/995))
+- *(kodecs-mpegts)* [**breaking**] read component splices, refuse an invalid PMT PID, and stage AVC parameter sets ([#971](https://github.com/moq-dev/kodecs/pull/971))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- *(kodecs-mpegts)* move writers, sections, tables, steps and PES into Rattle ([#989](https://github.com/moq-dev/kodecs/pull/989))
+- Enforce Allows.antt, OOM-swallow, Miri, RefUnwindSafe, and /specs/** guards in just/invariants.py ([#985](https://github.com/moq-dev/kodecs/pull/985))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Bound escaped H.264 slice header parsing at the RBSP stop bit ([#925](https://github.com/moq-dev/kodecs/pull/925))
+- Fix MPEG-TS start-code SIMD regression, RBSP escaped finish_extension, and scanning benchmarks ([#851](https://github.com/moq-dev/kodecs/pull/851))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Unify dual Rattle workspace layouts to top-level kodecs-* crates ([#894](https://github.com/moq-dev/kodecs/pull/894))
+- Make kodecs-mpegts mux_rate::Meter phase-independent and stop bad PCR-only CCs from breaking open PES ([#903](https://github.com/moq-dev/kodecs/pull/903))
+- Move kodecs-mpegts's scheduler queues and slot admission into its Rattle core ([#901](https://github.com/moq-dev/kodecs/pull/901))
+- Move kodecs-mpegts's clock, table, health, and slot arithmetic to Rattle, with klaw models ([#888](https://github.com/moq-dev/kodecs/pull/888))
+
 ## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.5.1...kodecs-mpegts-v0.6.0) - 2026-12-29
 
 ### Added

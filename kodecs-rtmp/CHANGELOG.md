@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.8.2...kodecs-rtmp-v0.9.0) - 2027-01-01
+
+### Added
+
+- *(kodecs-aec)* bypass disabled stages, and zeroize RTSP and WebRTC secrets ([#982](https://github.com/moq-dev/kodecs/pull/982))
+
+### Fixed
+
+- *(kodecs-webrtc)* [**breaking**] keep the ICE secret in a private wiping field, and redact the RTMP client config ([#991](https://github.com/moq-dev/kodecs/pull/991))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- *(kodecs-rtmp)* move assembly, output queue and AMF0 writing into Rattle ([#987](https://github.com/moq-dev/kodecs/pull/987))
+- Add Android/Apple CI cross-checks, MediaFoundation rattle-package, and lint hardening ([#978](https://github.com/moq-dev/kodecs/pull/978))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Port the rest of kodecs-rtmp's connection logic to Rattle ([#871](https://github.com/moq-dev/kodecs/pull/871))
+- Scope Rattle proof rules and prove codec table and cursor bounds ([#824](https://github.com/moq-dev/kodecs/pull/824))
+- Prove OOM-free container and protocol cores with specs/Allows.antt (fallible_allocations) ([#820](https://github.com/moq-dev/kodecs/pull/820))
+
 ## [0.8.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.8.1...kodecs-rtmp-v0.8.2) - 2026-12-29
 
 ### Other

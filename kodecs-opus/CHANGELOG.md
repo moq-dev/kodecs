@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.5.0...kodecs-opus-v0.5.1) - 2027-01-01
+
+### Fixed
+
+- *(kodecs-opus)* allocate encoder input up front and close harness gaps ([#975](https://github.com/moq-dev/kodecs/pull/975))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Speed up kodecs-opus CELT rotation, FFT/MDCT, and PVQ search ([#885](https://github.com/moq-dev/kodecs/pull/885))
+- Optimize native-Rattle SILK encode DSP (warped autocorr, LPC, Burg) and NSQ layout ([#884](https://github.com/moq-dev/kodecs/pull/884))
+- Optimize native-Rattle Opus decode, stereo deemphasis, and i16 output paths ([#883](https://github.com/moq-dev/kodecs/pull/883))
+- Revert crate-wide Opus AVX2 bloat, fix test dispatch race, and tighten Allows.antt ([#848](https://github.com/moq-dev/kodecs/pull/848))
+- Scope Rattle proof rules and prove codec table and cursor bounds ([#824](https://github.com/moq-dev/kodecs/pull/824))
+
 ## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.4.0...kodecs-opus-v0.5.0) - 2026-12-29
 
 ### Added

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-mp4-v0.2.0...kodecs-mp4-v0.3.0) - 2027-01-01
+
+### Added
+
+- *(kodecs-mpegts)* [**breaking**] report the core's OOM instead of aborting, and lock mp4/rtsp parsers to no_more ([#986](https://github.com/moq-dev/kodecs/pull/986))
+- [**breaking**] remove legacy compatibility modes ([#926](https://github.com/moq-dev/kodecs/pull/926))
+
+### Fixed
+
+- *(kodecs-mp4)* bound repair's pending updates and the indexer's metadata ([#969](https://github.com/moq-dev/kodecs/pull/969))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- Enforce Allows.antt, OOM-swallow, Miri, RefUnwindSafe, and /specs/** guards in just/invariants.py ([#985](https://github.com/moq-dev/kodecs/pull/985))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Fix kodecs-h265 writer validation and kodecs-mp4 poisoned-reader error (non-breaking) ([#847](https://github.com/moq-dev/kodecs/pull/847))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Model-check kodecs-rtsp, kodecs-mp4, and kodecs-nvenc with klaw ([#876](https://github.com/moq-dev/kodecs/pull/876))
+- Prove OOM-free container and protocol cores with specs/Allows.antt (fallible_allocations) ([#820](https://github.com/moq-dev/kodecs/pull/820))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-mp4-v0.1.0...kodecs-mp4-v0.2.0) - 2026-12-29
 
 ### Other

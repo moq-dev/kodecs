@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-rtsp"
-version = "0.2.0"
+version = "0.3.0"
 description = "A bounded sans-I/O RTSP client with RTP and RTCP for H.264, H.265, AAC and Opus"
 readme = "README.md"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"

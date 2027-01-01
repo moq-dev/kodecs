@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-aec-v0.2.0...kodecs-aec-v0.2.1) - 2027-01-01
+
+### Added
+
+- *(kodecs-aec)* bypass disabled stages, and zeroize RTSP and WebRTC secrets ([#982](https://github.com/moq-dev/kodecs/pull/982))
+
+### Fixed
+
+- *(kodecs-aec)* forget all canceller state after an overflow, and widen fuzz and wasm parity ([#973](https://github.com/moq-dev/kodecs/pull/973))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Certify zero-alloc Rattle cores with specs/Allows.antt (no_more) and remove hot-path Vec churn ([#821](https://github.com/moq-dev/kodecs/pull/821))
+- Replace AAC and AEC static initializer blobs with in-place heap initialization ([#846](https://github.com/moq-dev/kodecs/pull/846))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-aec-v0.1.1...kodecs-aec-v0.2.0) - 2026-12-29
 
 ### Added

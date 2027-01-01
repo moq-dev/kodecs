@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-flv-v0.2.0...kodecs-flv-v0.2.1) - 2027-01-01
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- *(kodecs-flv)* route messages in the proven core and prove track round trips ([#983](https://github.com/moq-dev/kodecs/pull/983))
+- Enforce Allows.antt, OOM-swallow, Miri, RefUnwindSafe, and /specs/** guards in just/invariants.py ([#985](https://github.com/moq-dev/kodecs/pull/985))
+- Add Android/Apple CI cross-checks, MediaFoundation rattle-package, and lint hardening ([#978](https://github.com/moq-dev/kodecs/pull/978))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Certify zero-alloc Rattle cores with specs/Allows.antt (no_more) and remove hot-path Vec churn ([#821](https://github.com/moq-dev/kodecs/pull/821))
+- Scope Rattle proof rules and prove codec table and cursor bounds ([#824](https://github.com/moq-dev/kodecs/pull/824))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-flv-v0.1.0...kodecs-flv-v0.2.0) - 2026-12-29
 
 ### Added

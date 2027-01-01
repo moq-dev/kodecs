@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.11.0...kodecs-vaapi-v0.12.0) - 2027-01-01
+
+### Added
+
+- [**breaking**] remove legacy compatibility modes ([#926](https://github.com/moq-dev/kodecs/pull/926))
+- *(kodecs-h265)* [**breaking**] let a PPS come before its SPS, over a shared CABAC engine ([#904](https://github.com/moq-dev/kodecs/pull/904))
+
+### Fixed
+
+- *(kodecs-vaapi)* refuse overflowing H.265 sizes, gate the packed PPS, and clamp an unknown framerate ([#979](https://github.com/moq-dev/kodecs/pull/979))
+
+### Other
+
+- Certify kodecs-h264 core with fallible_allocations in specs/Allows.antt ([#950](https://github.com/moq-dev/kodecs/pull/950))
+- Fix kodecs-h265 writer validation and kodecs-mp4 poisoned-reader error (non-breaking) ([#847](https://github.com/moq-dev/kodecs/pull/847))
+- Unify dual Rattle workspace layouts to top-level kodecs-* crates ([#894](https://github.com/moq-dev/kodecs/pull/894))
+
 ## [0.11.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.10.1...kodecs-vaapi-v0.11.0) - 2026-12-29
 
 ### Added

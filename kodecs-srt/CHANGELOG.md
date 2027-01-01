@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.4...kodecs-srt-v0.8.5) - 2027-01-01
+
+### Added
+
+- *(kodecs-srt)* bound a listener's callers across addresses, redact stream IDs, and fuzz ACLs and key refreshes ([#972](https://github.com/moq-dev/kodecs/pull/972))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Shrink kodecs-srt's Rust shell into its Rattle core ([#873](https://github.com/moq-dev/kodecs/pull/873))
+- Fix SRT interop hang when a refusal beats srt-live-transmit's epoll registration ([#856](https://github.com/moq-dev/kodecs/pull/856))
+- Scope Rattle proof rules and prove codec table and cursor bounds ([#824](https://github.com/moq-dev/kodecs/pull/824))
+
 ## [0.8.4](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.3...kodecs-srt-v0.8.4) - 2026-12-29
 
 ### Other

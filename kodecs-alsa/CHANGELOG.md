@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.4.0...kodecs-alsa-v0.4.1) - 2027-01-01
+
+### Fixed
+
+- *(kodecs-alsa)* refuse null objects and run the wrappers on a mock driver ([#968](https://github.com/moq-dev/kodecs/pull/968))
+
 ## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.3.0...kodecs-alsa-v0.4.0) - 2026-12-29
 
 ### Added

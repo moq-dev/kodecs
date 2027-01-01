@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.9.0...kodecs-h264-v0.10.0) - 2027-01-01
+
+### Added
+
+- *(kodecs-h265)* [**breaking**] let a PPS come before its SPS, over a shared CABAC engine ([#904](https://github.com/moq-dev/kodecs/pull/904))
+- *(h264)* port syntax and transforms to native Rattle ([#766](https://github.com/moq-dev/kodecs/pull/766))
+
+### Fixed
+
+- *(kodecs-h264)* refuse forbidden zeros in a slice's padding, and bound the RBSP reader at its stop bit ([#995](https://github.com/moq-dev/kodecs/pull/995))
+- *(kodecs-h264)* keep long-term reference streams valid across frame_num wraps ([#993](https://github.com/moq-dev/kodecs/pull/993))
+- *(kodecs-h264)* report trailing-unit OOM and stop recopying parameter sets on damaged NALs ([#990](https://github.com/moq-dev/kodecs/pull/990))
+- *(kodecs-videotoolbox)* [**breaking**] contain callback UB, make PixelBuffer::import unsafe, and stop dropping decoded frames ([#966](https://github.com/moq-dev/kodecs/pull/966))
+- *(kodecs-h264)* repair slides rate control ([#951](https://github.com/moq-dev/kodecs/pull/951))
+- *(h264)* restore non-exhaustive public types ([#923](https://github.com/moq-dev/kodecs/pull/923))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- Add High-profile 8x8 transform and zero-delay adaptive quantization to kodecs-h264 encoder ([#939](https://github.com/moq-dev/kodecs/pull/939))
+- Certify kodecs-h264 core with fallible_allocations in specs/Allows.antt ([#950](https://github.com/moq-dev/kodecs/pull/950))
+- Add zero-delay multi-reference P-frames and Long-Term Reference (LTR) control to kodecs-h264 encoder ([#938](https://github.com/moq-dev/kodecs/pull/938))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Bound escaped H.264 slice header parsing at the RBSP stop bit ([#925](https://github.com/moq-dev/kodecs/pull/925))
+- Retire Verus completely after kodecs-h264's last Verus proofs move to Rattle ([#906](https://github.com/moq-dev/kodecs/pull/906))
+- Fix MPEG-TS start-code SIMD regression, RBSP escaped finish_extension, and scanning benchmarks ([#851](https://github.com/moq-dev/kodecs/pull/851))
+- Port kodecs-h264 slice decoding and decoder coordination to native Rattle ([#899](https://github.com/moq-dev/kodecs/pull/899))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Port kodecs-h264 encoder reconstruction and remaining SIMD kernels to native Rattle ([#900](https://github.com/moq-dev/kodecs/pull/900))
+- Port kodecs-h264 decoder entropy, macroblock, picture, and state to native Rattle ([#837](https://github.com/moq-dev/kodecs/pull/837))
+- Gate WASM parity, binary size budgets, and the browser lab ([#882](https://github.com/moq-dev/kodecs/pull/882))
+- Certify H.264 and H.265 DPB fixed storage with Rattle no_more ([#880](https://github.com/moq-dev/kodecs/pull/880))
+- Certify zero-alloc Rattle cores with specs/Allows.antt (no_more) and remove hot-path Vec churn ([#821](https://github.com/moq-dev/kodecs/pull/821))
+- Port kodecs-h264 syntax writer, POC tracker, and CAVLC writer to native Rattle ([#838](https://github.com/moq-dev/kodecs/pull/838))
+- Scope Rattle proof rules and prove codec table and cursor bounds ([#824](https://github.com/moq-dev/kodecs/pull/824))
+
 ## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.8.1...kodecs-h264-v0.9.0) - 2026-12-29
 
 ### Added

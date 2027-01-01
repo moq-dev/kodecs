@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.9.0...kodecs-nvenc-v0.9.1) - 2027-01-01
+
+### Other
+
+- Model-check kodecs-rtsp, kodecs-mp4, and kodecs-nvenc with klaw ([#876](https://github.com/moq-dev/kodecs/pull/876))
+- Add x86-64 AVX2/SSE2 fuzzing shards and kodecs-nvenc mock-driver fuzz targets ([#865](https://github.com/moq-dev/kodecs/pull/865))
+
 ## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.8.0...kodecs-nvenc-v0.9.0) - 2026-12-29
 
 ### Other

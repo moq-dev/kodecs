@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-aac-v0.2.0...kodecs-aac-v0.3.0) - 2027-01-01
+
+### Added
+
+- *(kodecs-aac)* decode whole packets in Rattle, add resets, and verify ADTS CRCs ([#981](https://github.com/moq-dev/kodecs/pull/981))
+- *(kodecs-h265)* [**breaking**] let a PPS come before its SPS, over a shared CABAC engine ([#904](https://github.com/moq-dev/kodecs/pull/904))
+
+### Fixed
+
+- *(kodecs-h264)* refuse forbidden zeros in a slice's padding, and bound the RBSP reader at its stop bit ([#995](https://github.com/moq-dev/kodecs/pull/995))
+- *(kodecs-aac)* keep encoder scalefactors within reach, isolate the 7.1 LFE, and map SBR rates by range ([#965](https://github.com/moq-dev/kodecs/pull/965))
+
+### Other
+
+- Bump snek pin to snek-v0.3.0 and retire mir2rs workarounds ([#996](https://github.com/moq-dev/kodecs/pull/996))
+- Audit mir2rs unsafe runtimes under Miri and enable test-32bit across all Rattle crates ([#889](https://github.com/moq-dev/kodecs/pull/889))
+- Bound escaped H.264 slice header parsing at the RBSP stop bit ([#925](https://github.com/moq-dev/kodecs/pull/925))
+- Fix MPEG-TS start-code SIMD regression, RBSP escaped finish_extension, and scanning benchmarks ([#851](https://github.com/moq-dev/kodecs/pull/851))
+- Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
+- Certify zero-alloc Rattle cores with specs/Allows.antt (no_more) and remove hot-path Vec churn ([#821](https://github.com/moq-dev/kodecs/pull/821))
+- Replace AAC and AEC static initializer blobs with in-place heap initialization ([#846](https://github.com/moq-dev/kodecs/pull/846))
+- Scope Rattle proof rules and prove codec table and cursor bounds ([#824](https://github.com/moq-dev/kodecs/pull/824))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-aac-v0.1.1...kodecs-aac-v0.2.0) - 2026-12-29
 
 ### Added

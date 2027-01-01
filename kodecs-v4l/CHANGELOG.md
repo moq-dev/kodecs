@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.4.2...kodecs-v4l-v0.4.3) - 2027-01-01
+
+### Fixed
+
+- *(kodecs-v4l)* number only videoN nodes, and fuzz and Miri-check driver answers ([#977](https://github.com/moq-dev/kodecs/pull/977))
+
 ## [0.4.2](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.4.1...kodecs-v4l-v0.4.2) - 2026-12-28
 
 ### Other

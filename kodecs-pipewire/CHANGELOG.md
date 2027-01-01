@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.3...kodecs-pipewire-v0.3.4) - 2027-01-01
+
+### Fixed
+
+- *(kodecs-pipewire)* refuse stream changes during destruction and bound SPA slices ([#963](https://github.com/moq-dev/kodecs/pull/963))
+
 ## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.2...kodecs-pipewire-v0.3.3) - 2026-12-29
 
 ### Other
