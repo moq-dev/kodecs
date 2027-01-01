@@ -14,9 +14,16 @@ defensive table clamps (`PREFIX-default_tactic`, `native.Bool.eq_of_all_below`,
 `by_decoding`, stdlib rulesets), and adopt `snek-v0.3.0` once released.
 
 Non-goals: adopting Linux-only `std::os::linux` / `std::thread` / `async` /
-`core::algebra` / `KeyedMutex` / `extern "C"` Rattle features (all 13 Rattle
-crates here are sans-IO portable Rust/WASM translated via `mir2rs`, and Linux
-hardware drivers stay thin Rust FFI shells per `AGENTS.md` and `VISION.md`);
+`core::algebra` / `KeyedMutex` / `extern "C"` Rattle features inside this
+specific `m2` feature-adoption epic (those capabilities are now tracked
+separately for `kodecs-h264`'s threaded encoder and the 9 hardware/OS driver
+rewrites in [shrink-rust-shells](/quest/m2/shrink-rust-shells/README.md),
+[hw-portable-cores](/quest/m2/hw-portable-cores/README.md), and
+[hw-rattle-drivers](/quest/m3/hw-rattle-drivers/README.md), gated on
+[kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240),
+[kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241),
+[kixel-ai/snek#932](https://github.com/kixel-ai/snek/issues/932), and
+[kixel-ai/snek#933](https://github.com/kixel-ai/snek/issues/933));
 modifying `unsafe` in `.rt` (e.g. `Simd::unchecked_*`, which remain forbidden
 in `.rt`).
 
@@ -36,6 +43,13 @@ AnTT features):
   the `kodecs-h264` encoder port** (completed;
   rejected: porting `f64` rate control and ME search heuristics into `.rt`;
   deferring until PR #801 lands).
+  **Amended 2027-01-01 (maintainer, `/quest-plan` full Rattle/snek rewrite,
+  [#1011](https://github.com/moq-dev/kodecs/pull/1011))**: the initial
+  untrusted-heuristic split landed, and porting `encode/rate.rs`,
+  `encode/macroblock/*`, and `encode/rows.rs` into native Rattle is now
+  scheduled in
+  [shrink-rust-shells](/quest/m2/shrink-rust-shells/README.md) under the
+  repo-wide directive to retire hand-written Rust across `kodecs`.
 - ✅ **Vectorize `kodecs-opus` with bit-exact lane-parallel `std::simd` and
   replace its 4 host-libm escapes with `f64::*_nearest`**, keeping 100%
   bit-exact libopus 1.6.1 parity (`12/12` RFC 8251 and `moq-audio` streams)

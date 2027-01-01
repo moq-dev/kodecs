@@ -36,7 +36,9 @@ listed in `llms.txt:44`.
 2. **Dry-run and publish `0.1.0`**: Maintainer runs
    `cargo publish --dry-run --locked -p kodecs-mediafoundation` and
    `cargo publish --locked -p kodecs-mediafoundation` from the landed tree with
-   a short-lived crates.io token.
+   a short-lived crates.io token (using `python just/rattle.py release cargo publish --locked -p kodecs-mediafoundation`
+   if [kodecs-mediafoundation-core](/quest/m2/hw-portable-cores/kodecs-mediafoundation-core.md)
+   has already added `kodecs-mediafoundation/snek.toml`).
 3. **Tag and configure Trusted Publisher**: Maintainer pushes git tag
    `kodecs-mediafoundation-v0.1.0` on that exact commit and registers the
    crates.io Trusted Publisher (`moq-dev/kodecs`, workflow `release.yml`,

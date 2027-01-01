@@ -5,8 +5,12 @@
 Complete advanced Rattle and AnTT adoption (`rattle-advanced-features/` —
 `snek-v0.4.0` multi-root and staging retirement, `snek release` cutover,
 `kodecs-srt` `Allows.antt`, `State<T>` retirement, AMF0/FLV cursor replay
-proofs, and `kodecs-h265` method exports), shrink remaining fat Rust shells
-(`shrink-rust-shells/`), close near-term codec/WASM vision gaps
+proofs, and `kodecs-h265` method exports), move all remaining production Rust
+logic in the 13 pure crates into cohesive native Rattle cores
+(`shrink-rust-shells/`, including H.264 encoder heuristics/rate control/ME/rows,
+H.265, MPEG-TS, RTMP, SRT, WebRTC, MP4, RTSP, and AEC), extract all portable
+state/framing/codec/pod/layout cores out of the 9 hardware crates into native
+Rattle (`hw-portable-cores/`), close near-term codec/WASM vision gaps
 (`opus-perf-parity/`, `kodecs-yuv` Mitchell/Lanczos3 filters, `kodecs-h265`
 decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution and size
 budgets), recover H.264 encoder speed, pool H.265 decoder buffers, share

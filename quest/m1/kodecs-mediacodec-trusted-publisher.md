@@ -40,7 +40,10 @@ and is already listed in `llms.txt:43` and `just/invariants.py:28`.
 1. **Dry-run and publish `0.1.0`**: Maintainer runs
    `cargo publish --dry-run --locked -p kodecs-mediacodec` and then publishes
    `kodecs-mediacodec 0.1.0` from the landed tree with a short-lived crates.io
-   token (`cargo publish --locked -p kodecs-mediacodec`).
+   token (`cargo publish --locked -p kodecs-mediacodec`, or
+   `python just/rattle.py release cargo publish --locked -p kodecs-mediacodec`
+   if [kodecs-mediacodec-core](/quest/m2/hw-portable-cores/kodecs-mediacodec-core.md)
+   has already added `kodecs-mediacodec/snek.toml`).
 2. **Tag the published commit**: Maintainer creates and pushes git tag
    `kodecs-mediacodec-v0.1.0` on that exact commit (required so `just semver`
    has a tag baseline and `just release` includes the crate).

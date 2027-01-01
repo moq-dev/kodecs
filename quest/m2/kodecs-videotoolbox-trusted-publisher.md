@@ -37,7 +37,9 @@ published crates (`kodecs-h264 = "0.10.0"`, `kodecs-h265 = "0.7.0"`,
 2. **Dry-run and publish `0.1.0`**: Maintainer runs
    `cargo publish --dry-run --locked -p kodecs-videotoolbox` and then
    `cargo publish --locked -p kodecs-videotoolbox` from the landed tree with a
-   short-lived crates.io token.
+   short-lived crates.io token (using `python just/rattle.py release cargo publish --locked -p kodecs-videotoolbox`
+   if [kodecs-videotoolbox-core](/quest/m2/hw-portable-cores/kodecs-videotoolbox-core.md)
+   has already added `kodecs-videotoolbox/snek.toml`).
 3. **Tag and configure Trusted Publisher**: Maintainer pushes git tag
    `kodecs-videotoolbox-v0.1.0` on that exact commit and registers the
    crates.io Trusted Publisher (`moq-dev/kodecs`, workflow `release.yml`,

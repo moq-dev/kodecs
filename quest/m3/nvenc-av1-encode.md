@@ -27,9 +27,11 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
   `kodecs-nvenc/src/sys/linux_sys/nvEncodeAPI.rs:34-48,728-755`).
 
 1. **Extend `kodecs-nvenc::encode::Config` and driver setup for `Codec::Av1`**:
-   - Add `Codec::Av1` to `#[non_exhaustive] pub enum Codec` in
-     `kodecs-nvenc/src/encode/config.rs:25-56`, mapping `guid()` to
-     `NV_ENC_CODEC_AV1_GUID` and `profile()` to `NV_ENC_AV1_PROFILE_MAIN_GUID`.
+   - Add `Codec::Av1` to `#[non_exhaustive] pub enum Codec` (in `kodecs-nvenc`'s
+     native `.rt` config/session core ported by
+     [kodecs-nvenc-core](/quest/m2/hw-portable-cores/kodecs-nvenc-core.md),
+     mapping `guid()` to `NV_ENC_CODEC_AV1_GUID` and `profile()` to
+     `NV_ENC_AV1_PROFILE_MAIN_GUID`).
    - Populate `NV_ENC_CONFIG_AV1` using the vendored NVENC 12.1 bindings
      (zero-delay live settings: 8-bit 4:2:0 with
      `set_inputPixelBitDepthMinus8(0)` and `set_pixelBitDepthMinus8(0)`,
@@ -59,7 +61,11 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 ## Hosts
 
-- linux - run `just ci`, `just miri kodecs-nvenc`, `just semver kodecs-nvenc`, and `just nvidia` (Ada+ GPU for AV1 encode round-trip; pre-Ada GPU for clean refusal check).
+- linux - run `just rattle-prove`, `just ci`, `just miri kodecs-nvenc`, `just semver kodecs-nvenc`, `just rattle-package kodecs-nvenc`, and `just nvidia` (Ada+ GPU for AV1 encode round-trip; pre-Ada GPU for clean refusal check).
+
+## Required
+
+- [kodecs-nvenc-core](/quest/m2/hw-portable-cores/kodecs-nvenc-core.md) - moves `encode/config.rs` and `encode/session.rs` into `.rt` before AV1 extends them
 
 ## Related
 

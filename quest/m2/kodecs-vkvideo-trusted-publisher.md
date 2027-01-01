@@ -38,7 +38,9 @@ listed in `llms.txt:46` and `quest.toml` (`miri-vkvideo`).
 2. **Dry-run and publish `0.1.0`**: Maintainer runs
    `cargo publish --dry-run --locked -p kodecs-vkvideo` and
    `cargo publish --locked -p kodecs-vkvideo` from the landed tree with a
-   short-lived crates.io token.
+   short-lived crates.io token (using `python just/rattle.py release cargo publish --locked -p kodecs-vkvideo`
+   if [kodecs-vkvideo-core](/quest/m2/hw-portable-cores/kodecs-vkvideo-core.md)
+   has already added `kodecs-vkvideo/snek.toml`).
 3. **Tag and configure Trusted Publisher**: Maintainer pushes git tag
    `kodecs-vkvideo-v0.1.0` on that exact commit and registers the crates.io
    Trusted Publisher (`moq-dev/kodecs`, workflow `release.yml`, environment
