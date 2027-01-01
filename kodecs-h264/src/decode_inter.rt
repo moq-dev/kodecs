@@ -7,8 +7,8 @@ use crate::decode_frame::{
 use crate::decode_macroblock::{Mb, MbKind, sub_partitions};
 use crate::decode_picture::Motion;
 use crate::error::Error;
+use crate::motion::{self, Block, Weights, Write};
 use crate::slice::Weight;
-use crate::{Block, Weights, Write};
 use core::slice::{chunk_at_mut, copy_chunk_at};
 use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
 
@@ -558,9 +558,9 @@ fn predict_weighted(
     compensate(scalar, grid, Write::Put, &mut other, [16; 2], second, area, mv[1])?;
     let luma = Block { dst_stride: strides[0], src_stride: 16, at: 0, width: w, height: h };
     let chroma = Block { dst_stride: strides[1], src_stride: 16, at: 0, width: w / 2, height: h / 2 };
-    let done = crate::blend(dst.y, &y, luma, weights[0])
-        && crate::blend(dst.cb, &cb, chroma, weights[1])
-        && crate::blend(dst.cr, &cr, chroma, weights[2]);
+    let done = motion::blend(dst.y, &y, luma, weights[0])
+        && motion::blend(dst.cb, &cb, chroma, weights[1])
+        && motion::blend(dst.cr, &cr, chroma, weights[2]);
     if done { Ok(()) } else { Err(Error::Range) }
 }
 
@@ -671,7 +671,7 @@ pub fn weigh_block(dst: &mut [u8], stride: usize, size: (usize, usize), by: Weig
 
 #[inline(always)]
 fn put_luma(scalar: bool, dst: &mut [u8], src: &[u8], block: Block, fx: u8, fy: u8, write: Write) -> bool {
-    if scalar { crate::scalar_luma(dst, src, block, fx, fy, write) } else { crate::luma(dst, src, block, fx, fy, write) }
+    if scalar { motion::scalar_luma(dst, src, block, fx, fy, write) } else { motion::luma(dst, src, block, fx, fy, write) }
 }
 
 #[inline(always)]
@@ -679,10 +679,10 @@ fn put_chroma(
     scalar: bool, dst: &mut Planes<'_>, cb: &[u8], cr: &[u8], block: Block, fx: u8, fy: u8, write: Write,
 ) -> bool {
     if scalar {
-        return crate::scalar_chroma(dst.cb, cb, block, fx, fy, write)
-            && crate::scalar_chroma(dst.cr, cr, block, fx, fy, write);
+        return motion::scalar_chroma(dst.cb, cb, block, fx, fy, write)
+            && motion::scalar_chroma(dst.cr, cr, block, fx, fy, write);
     }
-    crate::chroma_pair(dst.cb, dst.cr, cb, cr, block, fx, fy, write)
+    motion::chroma_pair(dst.cb, dst.cr, cb, cr, block, fx, fy, write)
 }
 
 /// Copies a footprint that leaves a padded plane, whose edges repeat without end (8-228, 8-229), into `out`, with rows `side`

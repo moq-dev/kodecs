@@ -1,6 +1,6 @@
 //! The standard's equations, one sample at a time. The oracle of the others.
 
-use crate::{Block, Write};
+use crate::motion::{Block, Write};
 
 /// The six taps at `at`, and each `step` after it: (8-241) to (8-243), and `b1` and `h1` in (8-244) and (8-245).
 #[inline(always)]

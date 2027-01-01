@@ -1,0 +1,214 @@
+//! Motion compensation and weighted prediction (8.4.2).
+
+use crate::{blend, chroma, luma, scalar};
+
+/// Where a block's samples come from and go to. Its first goes to the start of `dst`.
+#[derive(Clone, Copy)]
+pub struct Block {
+    /// How far apart the rows of `dst` start.
+    pub dst_stride: usize,
+    /// How far apart those of `src` do.
+    pub src_stride: usize,
+    /// Where the first sample that the block may read is in `src`. For luma, that is two rows above its first integer
+    /// sample and two to the left, and it reads six rows and columns more than it writes. For chroma it is the first integer
+    /// sample itself, with one row and column more.
+    pub at: usize,
+    /// How many samples a row gets: 4, 8 or 16 for luma, and 2, 4 or 8 for chroma.
+    pub width: usize,
+    /// How many rows, up to 16.
+    pub height: usize,
+}
+
+/// What becomes of the samples.
+#[derive(Clone, Copy)]
+pub enum Write {
+    /// They replace those in `dst`.
+    Put,
+    /// Their means with those in `dst` do, rounded up.
+    Average,
+}
+
+/// How to weigh the samples of two predictions (8.4.2.3).
+#[derive(Clone, Copy)]
+pub struct Weights {
+    /// `logWD`, up to 7.
+    pub log_wd: u8,
+    /// The first prediction's weight, within -128 and 128, as is the sum of both.
+    pub w0: i16,
+    /// The second's.
+    pub w1: i16,
+    /// The first's offset, within -128 and 127.
+    pub o0: i16,
+    /// The second's.
+    pub o1: i16,
+}
+
+/// Whether the block's samples are all there, with this many more columns and rows of the source. No picture has rows
+/// 2^31 apart.
+#[inline(always)]
+fn block_fits(dst: &[u8], src: &[u8], block: &Block, more: u64) -> bool
+    requires { more ≤ 6 }
+    ensures { result ≡ true → (0 < block.now.height) × specs.Fits block.now.width more dst.now src.now block.now.dst_stride block.now.src_stride 0 block.now.at block.now.height }
+    ensures takes { (0 < block.now.height) × specs.Fits block.now.width more dst.now src.now block.now.dst_stride block.now.src_stride 0 block.now.at block.now.height → result ≡ true }
+{
+    let (width, height) = (block.width as u64, block.height as u64);
+    let (dst_stride, src_stride, at) = (block.dst_stride as u64, block.src_stride as u64, block.at as u64);
+    if height == 0 || height > 16 || dst_stride < width || dst_stride >> 31 != 0 || src_stride >> 31 != 0 {
+        return false;
+    }
+    (height - 1) * dst_stride + width <= dst.len() as u64
+        && at <= src.len() as u64
+        && (height + more - 1) * src_stride + width + more <= src.len() as u64 - at
+}
+
+/// Whether they keep to the limits of 8.4.2.3.
+#[inline(always)]
+fn weights_fit(weights: Weights) -> bool
+    ensures { result ≡ true ↔ specs.AreWeights weights }
+{
+    let Weights { log_wd, w0, w1, o0, o1 } = weights;
+    if log_wd > 7 || w0 < -128 || w0 > 128 || w1 < -128 || w1 > 128 {
+        return false;
+    }
+    let sum = w0 + w1;
+    sum >= -128 && sum <= 128 && o0 >= -128 && o0 <= 127 && o1 >= -128 && o1 <= 127
+}
+
+/// Writes a block of luma, displaced by quarters of a sample across and down. It is `false`, and writes nothing, unless both
+/// slices have the whole block, its size is one that luma has, and each fraction is below 4.
+#[inline]
+pub fn luma(dst: &mut [u8], src: &[u8], block: Block, across: u8, down: u8, write: Write) -> bool
+    ensures done {
+        result ≡ true
+        → dst.new ≡ specs.painted (specs.averages write) (specs.quarter across down src.now block.src_stride) block.width block.dst_stride block.src_stride block.height dst.old 0 block.at
+    }
+    ensures refused { result ≡ false → dst.new ≡ dst.old }
+    ensures takes { result ≡ true ↔ specs.TakesLuma dst.old src.now block across down }
+{
+    if across > 3 || down > 3 || !block_fits(dst, src, &block, 6) {
+        return false;
+    }
+    match block.width {
+        4 => luma::put::<4>(dst, src, block, across, down, write),
+        8 => luma::put::<8>(dst, src, block, across, down, write),
+        16 => luma::put::<16>(dst, src, block, across, down, write),
+        _ => return false,
+    }
+    true
+}
+
+/// Writes a block of one plane of chroma, displaced by eighths of a sample across and down. It is `false`, and writes
+/// nothing, unless both slices have the whole block, its size is one that chroma has, and each fraction is below 8.
+#[inline]
+pub fn chroma(dst: &mut [u8], src: &[u8], block: Block, across: u8, down: u8, write: Write) -> bool
+    ensures done {
+        result ≡ true
+        → dst.new ≡ specs.painted (specs.averages write) (specs.eighth across down src.now block.src_stride) block.width block.dst_stride block.src_stride block.height dst.old 0 block.at
+    }
+    ensures refused { result ≡ false → dst.new ≡ dst.old }
+    ensures takes { result ≡ true ↔ specs.TakesChroma dst.old src.now block across down }
+{
+    if across > 7 || down > 7 || !block_fits(dst, src, &block, 1) {
+        return false;
+    }
+    match block.width {
+        2 => chroma::put::<2>(dst, src, block, across, down, write),
+        4 => chroma::put::<4>(dst, src, block, across, down, write),
+        8 => chroma::put::<8>(dst, src, block, across, down, write),
+        _ => return false,
+    }
+    true
+}
+
+/// `chroma` for the same block of both planes at once, which is faster than one after the other. It is `false`, and writes
+/// nothing, unless `chroma` would take both.
+#[inline]
+pub fn chroma_pair(
+    cb_dst: &mut [u8],
+    cr_dst: &mut [u8],
+    cb: &[u8],
+    cr: &[u8],
+    block: Block,
+    across: u8,
+    down: u8,
+    write: Write,
+) -> bool
+    ensures done_cb {
+        result ≡ true
+        → cb_dst.new ≡ specs.painted (specs.averages write) (specs.eighth across down cb.now block.src_stride) block.width block.dst_stride block.src_stride block.height cb_dst.old 0 block.at
+    }
+    ensures done_cr {
+        result ≡ true
+        → cr_dst.new ≡ specs.painted (specs.averages write) (specs.eighth across down cr.now block.src_stride) block.width block.dst_stride block.src_stride block.height cr_dst.old 0 block.at
+    }
+    ensures refused { result ≡ false → (cb_dst.new ≡ cb_dst.old) × (cr_dst.new ≡ cr_dst.old) }
+    ensures takes { result ≡ true ↔ (specs.TakesChroma cb_dst.old cb.now block across down × specs.TakesChroma cr_dst.old cr.now block across down) }
+{
+    if across > 7 || down > 7 || !block_fits(cb_dst, cb, &block, 1) || !block_fits(cr_dst, cr, &block, 1) {
+        return false;
+    }
+    match block.width {
+        2 => chroma::put_both::<2, 4>(cb_dst, cr_dst, cb, cr, block, across, down, write),
+        4 => chroma::put_both::<4, 8>(cb_dst, cr_dst, cb, cr, block, across, down, write),
+        8 => chroma::put_both::<8, 16>(cb_dst, cr_dst, cb, cr, block, across, down, write),
+        _ => return false,
+    }
+    true
+}
+
+/// Writes the weighted samples of two predictions (8-220) over the first of them, which is in `dst`. The second is in
+/// `other`, where the block's `at` and `src_stride` say. It is `false`, and writes nothing, unless both slices have the
+/// whole block, its size is one that luma or chroma has, and the weights keep to their limits.
+#[inline]
+pub fn blend(dst: &mut [u8], other: &[u8], block: Block, weights: Weights) -> bool
+    ensures done {
+        result ≡ true
+        → dst.new ≡ specs.blended (specs.weigh weights) block.width block.dst_stride block.src_stride block.height dst.old other.now 0 block.at
+    }
+    ensures refused { result ≡ false → dst.new ≡ dst.old }
+    ensures takes { result ≡ true ↔ specs.TakesBlend dst.old other.now block weights }
+{
+    if !weights_fit(weights) || !block_fits(dst, other, &block, 0) {
+        return false;
+    }
+    match block.width {
+        2 => blend::put::<2>(dst, other, block, weights),
+        4 => blend::put::<4>(dst, other, block, weights),
+        8 => blend::put::<8>(dst, other, block, weights),
+        16 => blend::put::<16>(dst, other, block, weights),
+        _ => return false,
+    }
+    true
+}
+
+/// `luma`, one sample at a time.
+pub fn scalar_luma(dst: &mut [u8], src: &[u8], block: Block, across: u8, down: u8, write: Write) -> bool
+    ensures done {
+        result ≡ true
+        → dst.new ≡ specs.painted (specs.averages write) (specs.quarter across down src.now block.src_stride) block.width block.dst_stride block.src_stride block.height dst.old 0 block.at
+    }
+    ensures refused { result ≡ false → dst.new ≡ dst.old }
+    ensures takes { result ≡ true ↔ specs.TakesLuma dst.old src.now block across down }
+{
+    if across > 3 || down > 3 || !matches!(block.width, 4 | 8 | 16) || !block_fits(dst, src, &block, 6) {
+        return false;
+    }
+    scalar::luma(dst, src, block, across, down, write);
+    true
+}
+
+/// `chroma`, one sample at a time.
+pub fn scalar_chroma(dst: &mut [u8], src: &[u8], block: Block, across: u8, down: u8, write: Write) -> bool
+    ensures done {
+        result ≡ true
+        → dst.new ≡ specs.painted (specs.averages write) (specs.eighth across down src.now block.src_stride) block.width block.dst_stride block.src_stride block.height dst.old 0 block.at
+    }
+    ensures refused { result ≡ false → dst.new ≡ dst.old }
+    ensures takes { result ≡ true ↔ specs.TakesChroma dst.old src.now block across down }
+{
+    if across > 7 || down > 7 || !matches!(block.width, 2 | 4 | 8) || !block_fits(dst, src, &block, 1) {
+        return false;
+    }
+    scalar::chroma(dst, src, block, across, down, write);
+    true
+}

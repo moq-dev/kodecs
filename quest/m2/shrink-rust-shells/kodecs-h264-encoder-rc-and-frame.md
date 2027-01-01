@@ -71,4 +71,3 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
 
 - [kodecs-h264-encoder-macroblock-me](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-macroblock-me.md) - ports `encode/macroblock*.rs`
 - [kodecs-h264-encoder-rows-threads](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-rows-threads.md) - ports `encode/rows.rs` once `mir2rs` supports `std::thread`
-- [h264-library-entry](/quest/m1/h264-library-entry.md) - keeps `kodecs-h264/src/lib.rt` current

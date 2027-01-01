@@ -1,0 +1,69 @@
+//! H.264 syntax and codec kernels for Rattle consumers. The program in `main.rt` supplies MIR for Rust.
+
+#![total]
+#![never_panics]
+
+mod blend;
+mod chroma;
+pub mod deblock;
+pub mod deblock_strength;
+pub mod dpb;
+pub mod encode_cabac;
+pub mod encode_cavlc;
+pub mod encode_chroma;
+pub mod encode_cost;
+pub mod encode_halves;
+pub mod encode_intra;
+pub mod encode_slice;
+pub mod encode_transform;
+pub mod encode_transform8;
+pub mod engine_cases;
+pub mod intra;
+mod luma;
+pub mod motion;
+pub mod motion_cases;
+pub mod kernel_cases;
+pub mod pixel_cases;
+mod rows;
+pub mod reader;
+mod scalar;
+
+// H.264 syntax parsing, ported from the proven native Rattle program.
+pub mod error;
+pub mod level;
+pub mod nal;
+pub mod parser;
+pub mod poc;
+pub mod pps;
+pub mod scaling;
+pub mod slice;
+pub mod sps;
+pub mod vui;
+pub mod write;
+mod record;
+pub mod syntax_cases;
+pub mod write_cases;
+pub mod decode_tables;
+pub mod decode_cavlc;
+pub mod decode_cabac;
+pub mod decode_macroblock;
+pub mod decode_picture;
+pub mod decode_sei;
+pub mod decode_unescape;
+pub mod decode_state;
+pub mod decode_residual;
+pub mod decode_frame;
+pub mod decode_inter;
+pub mod decode_slice_cabac;
+pub mod decode_slice;
+pub mod decode_policy;
+pub mod decode_cases;
+
+// Transform and quantization kernels, including scalar differential twins.
+pub mod transform;
+mod transform_blocks;
+pub mod transform_inverse;
+pub mod transform_cases;
+mod transform_scalar;
+mod transform_strips;
+mod transform_vectors;

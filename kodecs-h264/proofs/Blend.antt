@@ -8,7 +8,7 @@ from Rattle.kodecs_h264.specs use AreWeights, clip, offsets, weigh
 from Rattle.kodecs_h264.crate.proofs.Lanes use maps, same, splats, taken, zips
 from Rattle.kodecs_h264.crate.proofs.Painted use sized
 from Rattle.kodecs_h264.crate.proofs.Rows use sample-small
-from Rattle.kodecs_h264.types use Weights
+from Rattle.kodecs_h264.types use motion-Weights as Weights
 from RattleIntegers.Integer use floor_div, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
 from native.List use drop, get_or, length, take
 from native.Nat use mul-le-mul_left

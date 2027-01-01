@@ -5,7 +5,7 @@ mod TransformMacroblock ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.core.specs.Numbers.Simd as Simd
 from Rattle.kodecs_h264.types use transform_blocks-Rows as Rows
-from Rattle.kodecs_h264.crate.needs use satd16x16-returns-goal, transform_strips-sum-returns-goal
+from Rattle.kodecs_h264.crate.needs use transform-satd16x16-returns-goal, transform_strips-sum-returns-goal
 use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
 from Rattle.kodecs_h264.crate.proofs.TransformStrips use Holds, plus, transform_strips-of
 from Rattle.kodecs_h264.specs use TransformWithin, blocks, has_macroblock, has_strip, macroblock, rows, satd, split_rows, sum, sums, total
@@ -129,9 +129,9 @@ mod _ (src : List ℕ) (src_stride : ℕ) (pred : List ℕ) (pred_stride : ℕ) 
 long : (samples : List ℕ) (stride : ℕ) → has_strip (drop (12 * stride) samples) stride ≡ true → has_macroblock samples stride ≡ true
 long samples stride is = grind only (is, length-drop)
 
-pub satd16x16-returns {𝓁} : satd16x16-returns-goal {𝓁}
+pub transform-satd16x16-returns {𝓁} : transform-satd16x16-returns-goal {𝓁}
 unfolding cost
-satd16x16-returns known =
+transform-satd16x16-returns known =
     let args = known.args in
     let src = args.src.now in
     let pred = args.pred.now in

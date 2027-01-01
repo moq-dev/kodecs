@@ -1,7 +1,8 @@
 //! The kernels on a strip, which is four blocks side by side. A vector holds a row of all four.
 
+use crate::transform::{Coefficients, Levels, Qp};
 use crate::transform_blocks::Rows;
-use crate::{transform_vectors as vectors, Coefficients, Levels, Qp};
+use crate::transform_vectors as vectors;
 use std::simd::{num::*, prelude::*};
 
 ghost { from std.List use map, zip_with };

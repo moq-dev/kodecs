@@ -1,0 +1,187 @@
+//! Forward transforms, distortion costs and quantization.
+
+use crate::{transform_blocks, transform_scalar, transform_strips, transform_vectors};
+
+ghost { from std.List use map, zip_with };
+
+/// How coarse the levels are, up to 51.
+#[derive(Clone, Copy)]
+pub struct Qp {
+    pub(crate) value: u8,
+    ghost below: { value < 52 },
+}
+
+impl Qp {
+    fn checked(value: u8) -> Result<Qp, ()>
+        ensures { (it : _) → result ≡ Ok it → it.value ≡ value }
+    {
+        if value < 52 { Ok(Qp { value }) } else { Err(()) }
+    }
+}
+
+impl TryFrom<u8> for Qp {
+    type Error = ();
+
+    fn try_from(value: u8) -> Result<Qp, ()> { Qp::checked(value) }
+}
+
+/// What the transform of a block gives.
+#[derive(Clone, Copy)]
+pub struct Coefficients {
+    pub(crate) raster: [i16; 16],
+    // Twice six times the most that two samples differ by.
+    ghost small: { specs.TransformWithin 9180 raster },
+}
+
+impl Coefficients {
+    /// All 16, row by row.
+    pub fn raster(&self) -> &[i16] {
+        &self.raster
+    }
+}
+
+/// What the decoder gets of a block.
+#[derive(Clone, Copy)]
+pub struct Levels {
+    pub(crate) scan: [i16; 16],
+    pub(crate) nonzero: u8,
+}
+
+impl Levels {
+    /// All 16, in scan order.
+    pub fn scan(&self) -> &[i16] {
+        &self.scan
+    }
+
+    /// How many aren't 0.
+    pub fn nonzero(&self) -> u8 {
+        self.nonzero
+    }
+}
+
+/// The sum of absolute differences of two 4x4 blocks of samples after a Hadamard transform, halved. Each block is a
+/// slice that starts at its first row, and how far apart its rows start. It is `None` if a slice ends before its block.
+pub fn satd4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<u32>
+    ensures { specs.Of_blocks (λ it src pred. it ≡ specs.satd src pred) src.now src_stride pred.now pred_stride result }
+{
+    let rows = transform_blocks::rows(src, src_stride, pred, pred_stride)?;
+    Some(transform_vectors::satd(rows))
+}
+
+/// The core transform of the differences between two 4x4 blocks, which are as in `satd4x4`.
+pub fn forward4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<Coefficients>
+    ensures { specs.Of_blocks (λ it src pred. it.raster ≡ specs.forward src pred) src.now src_stride pred.now pred_stride result }
+{
+    let rows = transform_blocks::rows(src, src_stride, pred, pred_stride)?;
+    Some(transform_vectors::forward(rows))
+}
+
+/// Quantizes coefficients, and puts them in scan order. Without the first of these, which another transform takes, the
+/// rest move up by one.
+pub fn quant4x4(coefficients: &Coefficients, qp: Qp, skip_dc: bool) -> Levels
+    ensures scan { result.scan ≡ specs.scan coefficients.now.raster qp.value skip_dc }
+    ensures nonzero { result.nonzero ≡ specs.nonzero result.scan }
+{
+    transform_vectors::quant(coefficients, qp, skip_dc)
+}
+
+/// `satd4x4` of four blocks side by side, from the left. Each slice starts at the first row of its first block, and is
+/// `None` if a slice ends before its last block.
+pub fn satd16x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<[u32; 4]>
+    ensures {
+        specs.Of_strips (λ it src pred. it ≡ zip_with specs.satd src pred) src.now src_stride pred.now pred_stride result
+    }
+{
+    let rows = transform_blocks::rows(src, src_stride, pred, pred_stride)?;
+    Some(transform_strips::satd(rows))
+}
+
+/// The sum of `satd4x4` of the 16 blocks of a macroblock. Each slice starts at its first row, and it is `None` if one ends
+/// before the last.
+#[inline]
+pub fn satd16x16(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<u32>
+    ensures {
+        elim result [
+            Some it ↦ (specs.has_macroblock src.now src_stride ≡ true) × (specs.has_macroblock pred.now pred_stride ≡ true)
+                × (it ≡ specs.total (zip_with specs.satd (specs.macroblock src.now src_stride) (specs.macroblock pred.now pred_stride)))
+            | None ↦ specs.has_macroblock src.now src_stride && specs.has_macroblock pred.now pred_stride ≡ false
+        ]
+    }
+{
+    let a = transform_strips::halves(transform_blocks::rows(src, src_stride, pred, pred_stride)?);
+    let (src_b, pred_b) = (src.get(4 * src_stride..)?, pred.get(4 * pred_stride..)?);
+    let b = transform_strips::halves(transform_blocks::rows(src_b, src_stride, pred_b, pred_stride)?);
+    let (src_c, pred_c) = (src.get(8 * src_stride..)?, pred.get(8 * pred_stride..)?);
+    let c = transform_strips::halves(transform_blocks::rows(src_c, src_stride, pred_c, pred_stride)?);
+    let (src_d, pred_d) = (src.get(12 * src_stride..)?, pred.get(12 * pred_stride..)?);
+    let d = transform_strips::halves(transform_blocks::rows(src_d, src_stride, pred_d, pred_stride)?);
+    Some(transform_strips::sum((a, b, c, d)).cast_unsigned())
+}
+
+/// `forward4x4` of four blocks, which are as in `satd16x4`.
+pub fn forward16x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<[Coefficients; 4]>
+    ensures {
+        specs.Of_strips (λ it src pred. map (λ it. it.raster) it ≡ zip_with specs.forward src pred)
+            src.now src_stride pred.now pred_stride result
+    }
+{
+    let rows = transform_blocks::rows(src, src_stride, pred, pred_stride)?;
+    Some(transform_strips::forward(rows))
+}
+
+/// `quant4x4` of each of four blocks.
+pub fn quant16x4(coefficients: [Coefficients; 4], qp: Qp, skip_dc: bool) -> [Levels; 4]
+    ensures scan { map (λ it. it.scan) result ≡ map (λ it. specs.scan it.raster qp.value skip_dc) coefficients }
+    ensures nonzero { map (λ it. it.nonzero) result ≡ map (λ it. specs.nonzero it.scan) result }
+{
+    transform_strips::quant(coefficients, qp, skip_dc)
+}
+
+/// `quant4x4` of each of four blocks, with the encoder's selectable rounding.
+pub fn quant16x4_round(
+    coefficients: [Coefficients; 4],
+    qp: u8,
+    skip_dc: bool,
+    rounding: u32,
+) -> Option<[Levels; 4]>
+    ensures {
+        elim result [
+            Some it ↦ map (λ it. it.scan) it ≡ map (λ it. specs.scan_round it.raster qp skip_dc ((2 ^ (15 + qp / 6)) / rounding)) coefficients
+            | None ↦ true ≡ true
+        ]
+    }
+    ensures {
+        elim result [
+            Some it ↦ map (λ it. it.nonzero) it ≡ map (λ it. specs.nonzero it.scan) it
+            | None ↦ true ≡ true
+        ]
+    }
+{
+    let Ok(qp) = Qp::checked(qp) else { return None };
+    if rounding == 0 { return None }
+    Some(transform_strips::quant_round(coefficients, qp, skip_dc, rounding))
+}
+
+/// `satd4x4`, one sample at a time.
+pub fn scalar_satd4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<u32>
+    ensures { specs.Of_blocks (λ it src pred. it ≡ specs.satd src pred) src.now src_stride pred.now pred_stride result }
+{
+    let rows = transform_blocks::rows(src, src_stride, pred, pred_stride)?;
+    Some(transform_scalar::satd(rows))
+}
+
+/// `forward4x4`, one sample at a time.
+pub fn scalar_forward4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> Option<Coefficients>
+    ensures { specs.Of_blocks (λ it src pred. it.raster ≡ specs.forward src pred) src.now src_stride pred.now pred_stride result }
+{
+    let rows = transform_blocks::rows(src, src_stride, pred, pred_stride)?;
+    Some(transform_scalar::forward(rows))
+}
+
+/// `quant4x4`, one coefficient at a time.
+pub fn scalar_quant4x4(coefficients: &Coefficients, qp: Qp, skip_dc: bool) -> Levels
+    ensures scan { result.scan ≡ specs.scan coefficients.now.raster qp.value skip_dc }
+    ensures nonzero { result.nonzero ≡ specs.nonzero result.scan }
+{
+    transform_scalar::quant(coefficients, qp, skip_dc)
+}

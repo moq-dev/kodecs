@@ -42,7 +42,6 @@ correctness.
 
 ## Required
 
-- [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by H.264 DPB/syntax packing in `.rt`
 - [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - removes duplicated level tables from `kodecs-vaapi/src/encode*.rs` first
 
 ## Related

@@ -5,7 +5,7 @@ pub from Dpb use *
 
 from Prim.Native.Nat use suc, zero, ◌%◌, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from RattleIntegers.Integer use floor_div, ltb_ℤ, magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
-from Rattle.kodecs_h264.types use Average, Block, Put, Weights, Write
+from Rattle.kodecs_h264.types use Average, Put, motion-Block as Block, motion-Weights as Weights, motion-Write as Write
 from native.Bool use eqb, ltb
 from native.List use drop, get_or, length, set, take
 from std.Bool use Bool, cond, false, not, true

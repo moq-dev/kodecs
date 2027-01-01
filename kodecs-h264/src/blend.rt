@@ -1,7 +1,7 @@
 //! The weighted samples of two predictions.
 
+use crate::motion::{Block, Weights};
 use crate::rows::{clipped, widened};
-use crate::{Block, Weights};
 use core::slice::chunk_at_mut;
 use std::simd::{LaneCount, SupportedLaneCount, prelude::*};
 

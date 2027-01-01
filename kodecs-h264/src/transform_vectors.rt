@@ -1,7 +1,7 @@
 //! The kernels on eight lanes at a time. A vector holds two rows.
 
+use crate::transform::{Coefficients, Levels, Qp};
 use crate::transform_blocks::Rows;
-use crate::{Coefficients, Levels, Qp};
 use std::simd::{Select, cmp::*, num::*, prelude::*};
 
 /// Two rows, and the two after them.

@@ -1,6 +1,6 @@
 //! Chroma prediction from anywhere, even past the edges of the reference (8.4.2.2.2).
 
-use crate::{Block, Write};
+use crate::motion::{self, Block, Write};
 
 ghost { from native.List use get_or };
 ghost { from RattleIntegers.Integer use magnitude };
@@ -64,9 +64,9 @@ pub fn chroma_clamped(
     if x >= 0 && y >= 0 && x as usize + wide < stride && y as usize + high < height {
         let at = y as usize * stride + x as usize;
         let block = Block { dst_stride, src_stride: stride, at, width: wide, height: high };
-        return crate::chroma(dst, src, block, across, down, Write::Put);
+        return motion::chroma(dst, src, block, across, down, Write::Put);
     }
     let patch = patch(src, stride, height, x, y);
     let block = Block { dst_stride, src_stride: 9, at: 0, width: wide, height: high };
-    crate::chroma(dst, &patch, block, across, down, Write::Put)
+    motion::chroma(dst, &patch, block, across, down, Write::Put)
 }

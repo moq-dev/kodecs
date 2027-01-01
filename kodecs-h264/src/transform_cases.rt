@@ -3,7 +3,7 @@
 //! in both languages.
 
 use crate::encode_transform8::{Coefficients8, forward8x8, quant8x8};
-use crate::{Coefficients, Levels, Qp};
+use crate::transform::{self, Coefficients, Levels, Qp};
 
 #[derive(Clone, Copy)]
 struct Hash(u64);
@@ -35,8 +35,8 @@ impl Hash {
         match coefficients {
             Some(it) => {
                 self.all(it.raster());
-                self.levels(&crate::quant4x4(&it, qp, skip_dc));
-                self.levels(&crate::scalar_quant4x4(&it, qp, skip_dc));
+                self.levels(&transform::quant4x4(&it, qp, skip_dc));
+                self.levels(&transform::scalar_quant4x4(&it, qp, skip_dc));
             }
             None => self.add(78),
         }
@@ -75,7 +75,7 @@ impl Hash {
                 for it in all.iter() {
                     self.all(it.raster());
                 }
-                for it in crate::quant16x4(all, qp, skip_dc).iter() {
+                for it in transform::quant16x4(all, qp, skip_dc).iter() {
                     self.levels(it);
                 }
             }
@@ -94,15 +94,15 @@ pub fn transform_cases(bytes: &[u8]) -> u64 {
     let (src_stride, pred_stride) = (bytes[0] as usize, bytes[1] as usize);
     let samples = &bytes[3..];
     let (src, pred) = samples.split_at(samples.len() / 2);
-    hash.sum(crate::satd4x4(src, src_stride, pred, pred_stride));
-    hash.sum(crate::scalar_satd4x4(src, src_stride, pred, pred_stride));
-    hash.costs(crate::satd16x4(src, src_stride, pred, pred_stride));
-    hash.sum(crate::satd16x16(src, src_stride, pred, pred_stride));
+    hash.sum(transform::satd4x4(src, src_stride, pred, pred_stride));
+    hash.sum(transform::scalar_satd4x4(src, src_stride, pred, pred_stride));
+    hash.costs(transform::satd16x4(src, src_stride, pred, pred_stride));
+    hash.sum(transform::satd16x16(src, src_stride, pred, pred_stride));
     if let Ok(qp) = Qp::try_from(bytes[2] & 63) {
         let skip_dc = bytes[2] >= 128;
-        hash.coefficients(crate::forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
-        hash.coefficients(crate::scalar_forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
-        hash.strip(crate::forward16x4(src, src_stride, pred, pred_stride), qp, skip_dc);
+        hash.coefficients(transform::forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
+        hash.coefficients(transform::scalar_forward4x4(src, src_stride, pred, pred_stride), qp, skip_dc);
+        hash.strip(transform::forward16x4(src, src_stride, pred, pred_stride), qp, skip_dc);
     }
     hash.eighths(forward8x8(src, src_stride, pred, pred_stride), bytes[2] & 63);
     hash.0

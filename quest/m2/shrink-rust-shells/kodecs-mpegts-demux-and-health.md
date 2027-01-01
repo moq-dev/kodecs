@@ -54,7 +54,6 @@ or breaking `kodecs-mpegts` public semver.
 ## Required
 
 - [mpegts-partial-revert-989](/quest/m1/mpegts-partial-revert-989.md) - restores OOM atomicity, removes `handle_alloc_error` aborts, and recovers pre-`#989` speed baseline first
-- [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by `video/timing.rs` (`kodecs_h264::PocTracker` / syntax) in `.rt`
 
 ## Related
 

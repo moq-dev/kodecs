@@ -1,7 +1,7 @@
 //! Run the same scripts in the interpreter and on the generated Rust.
 
 use crate::error::copied;
-use crate::{Block, Weights, Write, blend, chroma, chroma_pair, luma, scalar_chroma, scalar_luma};
+use crate::motion::{Block, Weights, Write, blend, chroma, chroma_pair, luma, scalar_chroma, scalar_luma};
 
 #[derive(Clone, Copy)]
 struct Hash(u64);

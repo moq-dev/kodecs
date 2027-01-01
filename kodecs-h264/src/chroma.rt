@@ -2,8 +2,8 @@
 
 ghost { from native.List use get_or };
 
+use crate::motion::{Block, Write};
 use crate::rows::write;
-use crate::{Block, Write};
 use core::slice::{chunk_at_mut, copy_chunk_at};
 use std::simd::{LaneCount, SupportedLaneCount, prelude::*};
 

@@ -8,7 +8,7 @@ from Rattle.core.specs.Numbers.Simd use select_lanes
 from Rattle.kodecs_h264.crate.needs use transform_vectors-quant-returns-clause-nonzero-goal, transform_vectors-quant-returns-clause-scan-goal,
     transform_vectors-quant_round-cast-result-goal, transform_vectors-quant_round-overflow_neg-result-goal,
     transform_vectors-quant_round-returns-clause-nonzero-goal, transform_vectors-quant_round-returns-clause-scan-goal,
-    quant16x4_round-returns-goal
+    transform-quant16x4_round-returns-goal
 use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
 from Rattle.kodecs_h264.specs use class, level, level_round, nonzero, quantize, quantized, quantized_round, scan, scan_round, weight, weights
 use Rattle.kodecs_h264.specs as specs
@@ -218,8 +218,8 @@ transform_vectors-quant-returns-clause-scan known = known.quant_round.ensures.sc
 pub transform_vectors-quant-returns-clause-nonzero {𝓁} : transform_vectors-quant-returns-clause-nonzero-goal {𝓁}
 transform_vectors-quant-returns-clause-nonzero known = known.quant_round.ensures.nonzero
 
-pub quant16x4_round-returns {𝓁} : quant16x4_round-returns-goal {𝓁}
-quant16x4_round-returns known =
+pub transform-quant16x4_round-returns {𝓁} : transform-quant16x4_round-returns-goal {𝓁}
+transform-quant16x4_round-returns known =
     let qp-is : known.args.qp ≡ known.in-Ok.field-0.value = grind only (known.checked-qp.ensures.value, known.in-Ok.is) in
     known.quant_round.ensures.scan ∙ ap (λ qp. map (λ it. specs.scan_round it.raster qp known.args.skip_dc ((2 ^ (15 + qp / 6)) / known.args.rounding)) known.args.coefficients)
       (sym qp-is)

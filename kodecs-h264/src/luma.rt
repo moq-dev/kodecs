@@ -1,7 +1,7 @@
 //! Blocks of luma.
 
+use crate::motion::{Block, Write};
 use crate::rows::{Across, Center, Down, Rows, Whole, means, write};
-use crate::{Block, Write};
 use std::simd::{LaneCount, SupportedLaneCount};
 
 /// The rows of one filter.

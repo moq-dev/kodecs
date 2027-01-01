@@ -37,10 +37,6 @@ mediafoundation-uninit-ub.
 - linux - run `just rattle-prove`, `just ci` (including `x86_64-pc-windows-gnu` clippy), `just miri kodecs-mediafoundation`, and `just rattle-package kodecs-mediafoundation`.
 - windows - run `just ci` and live Media Foundation hardware tests.
 
-## Required
-
-- [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by `policy.rs` in `.rt`
-
 ## Related
 
 - [mediafoundation-driver](/quest/m3/hw-rattle-drivers/mediafoundation-driver.md) - Phase 2 rewrite of `mf/*` into Rattle + COM shim

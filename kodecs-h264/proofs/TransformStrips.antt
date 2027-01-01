@@ -5,7 +5,7 @@ mod TransformStrips ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.core.specs.Numbers.Simd as Simd
 from Rattle.kodecs_h264.types use transform_blocks-Rows as Rows
-from Rattle.kodecs_h264.crate.needs use forward16x4-returns-goal, satd16x4-returns-goal, transform_strips-core_transform-returns-clause-is-goal,
+from Rattle.kodecs_h264.crate.needs use transform-forward16x4-returns-goal, transform-satd16x4-returns-goal, transform_strips-core_transform-returns-clause-is-goal,
     transform_strips-difference-returns-goal, transform_strips-differences-returns-clause-bounds-goal, transform_strips-differences-returns-clause-is-goal,
     transform_strips-forward-core_transform-requires-clause-small-goal, transform_strips-forward-invariant_of-result-2-goal, transform_strips-forward-invariant_of-result-3-goal,
     transform_strips-forward-invariant_of-result-4-goal, transform_strips-forward-invariant_of-result-goal, transform_strips-forward-returns-goal,
@@ -361,14 +361,14 @@ transform_strips-of src src_stride pred pred_stride ensures is =
       ]) is ensures in
     (has-src, has-pred, ap split_rows src-is ∙ Strip.transform_blocks-are src src_stride has-src, ap split_rows pred-is ∙ Strip.transform_blocks-are pred pred_stride has-pred)
 
-pub satd16x4-returns {𝓁} : satd16x4-returns-goal {𝓁}
-satd16x4-returns known =
+pub transform-satd16x4-returns {𝓁} : transform-satd16x4-returns-goal {𝓁}
+transform-satd16x4-returns known =
     let args = known.args in
     let (has-src, has-pred, src, pred) = transform_strips-of args.src.now args.src_stride args.pred.now args.pred_stride known.rows-rows.ensures.value known.in_ok-rows.is in
     (has-src, has-pred, known.satd.ensures.value ∙ ap₂ (zip_with specs.satd) src pred)
 
-pub forward16x4-returns {𝓁} : forward16x4-returns-goal {𝓁}
-forward16x4-returns known =
+pub transform-forward16x4-returns {𝓁} : transform-forward16x4-returns-goal {𝓁}
+transform-forward16x4-returns known =
     let args = known.args in
     let (has-src, has-pred, src, pred) = transform_strips-of args.src.now args.src_stride args.pred.now args.pred_stride known.rows-rows.ensures.value known.in_ok-rows.is in
     (has-src, has-pred, known.forward.ensures.value ∙ ap₂ (zip_with specs.forward) src pred)

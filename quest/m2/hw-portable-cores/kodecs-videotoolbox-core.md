@@ -36,10 +36,6 @@ changing public API conventions settled in
 - linux - run `just rattle-prove`, `just ci`, `just miri kodecs-videotoolbox`, and `just rattle-package kodecs-videotoolbox`.
 - macos - run `just videotoolbox` to verify Apple framework compilation and hardware tests.
 
-## Required
-
-- [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by `framing.rs` in `.rt`
-
 ## Related
 
 - [videotoolbox-driver](/quest/m3/hw-rattle-drivers/videotoolbox-driver.md) - Phase 2 rewrite of `apple/*` into Rattle + C/ObjC shim
