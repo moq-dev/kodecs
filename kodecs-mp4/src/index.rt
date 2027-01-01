@@ -411,15 +411,22 @@ fn tables(stbl: &[u8], left: u64) -> Result<Tables<'_>, Fault> {
 
 // ---- The presentation
 
-/// One sample, on the timeline that its track's edit list makes.
+#[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
-pub struct Shown {
+pub struct Sample {
+    /// Where the sample starts in the file.
     pub offset: u64,
+    /// When the sample presents.
     pub pts: u64,
+    /// When the sample decodes, which is negative for one that decodes ahead of the edit's start.
+    /// It is after `pts` where the file's composition offset is negative.
     pub dts: i64,
+    /// Nonzero size in bytes.
     pub size: u32,
+    /// How long the sample lasts, or zero if the file does not say.
     pub duration: u32,
-    pub sync: bool,
+    /// Whether a decoder can start here, which holds for every audio sample.
+    pub keyframe: bool,
 }
 
 /// One sample as its tables list it.
@@ -449,7 +456,7 @@ pub struct Timeline {
     edit: Edit,
     is_audio: bool,
     phase: Phase,
-    samples: Vec<Shown>,
+    samples: Vec<Sample>,
     /// How many samples are sure to be shown. The others are only if one that decodes later is.
     sure: usize,
     /// Where the last sample ends, which a fragment without a `tfdt` goes on from.
@@ -467,7 +474,7 @@ impl Timeline {
     }
 
     /// The samples that are shown, in decode order.
-    pub fn finish(self) -> Vec<Shown> {
+    pub fn finish(self) -> Vec<Sample> {
         let Timeline { mut samples, sure, .. } = self;
         samples.truncate(sure);
         samples
@@ -490,7 +497,7 @@ impl Timeline {
     }
 
     /// Takes a sample that is shown, or one past the edit's end, which is only if a later one is shown.
-    fn show(&mut self, sample: Shown, is_past_end: bool) -> Result<(), Fault>
+    fn show(&mut self, sample: Sample, is_past_end: bool) -> Result<(), Fault>
         ensures { result ≡ Ok tt → length self.new.samples ≡ length self.old.samples + 1 }
         ensures { (error : _) → result ≡ Err error → self.new.samples ≡ self.old.samples }
     {
@@ -519,13 +526,13 @@ impl Timeline {
             Err(_) => (None, false),
         };
         let sync = raw.sync || self.is_audio;
-        let sample = Shown {
+        let sample = Sample {
             offset: raw.offset,
             pts: shown.unwrap_or(self.edit.delay()),
             dts: self.edit.decode(raw.dts)?,
             size: raw.size,
             duration: raw.duration,
-            sync,
+            keyframe: sync,
         };
         match self.phase {
             Phase::Waiting(before) if shown.is_none() => {

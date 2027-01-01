@@ -51,57 +51,97 @@ impl Credentials {
 			(Algorithm::Sha256, true) => ("SHA-256-sess", true),
 		};
 		let hash = |s: &str| {
+			// Wipe our digest buffers, including the password-equivalent HA1.
+			// This cannot wipe temporaries inside the hash implementations.
 			if sha {
-				hex(Sha256::digest(s))
+				let mut bytes = Zeroizing::new([0; 32]);
+				Sha256::new().chain_update(s).finalize_into((&mut *bytes).into());
+				hex(&*bytes)
 			} else {
-				hex(Md5::digest(s))
+				let mut bytes = Zeroizing::new([0; 16]);
+				Md5::new().chain_update(s).finalize_into((&mut *bytes).into());
+				hex(&*bytes)
 			}
 		};
 		let cnonce = self.cnonce.as_str();
 		let nonce = &c.nonce;
-		// Whoever has this hash needs no password.
-		let mut ha1 = Zeroizing::new(hash(&join(&[&self.username, &c.realm, &self.password])));
+		let mut ha1 = hash(&join(&[&self.username, &c.realm, &self.password]));
 		if c.sess {
-			ha1 = Zeroizing::new(hash(&join(&[&ha1, nonce, cnonce])));
+			ha1 = hash(&join(&[&ha1, nonce, cnonce]));
 		}
-		let ha2 = hash(&format!("{method}:{uri}"));
+		let ha2 = hash(&join(&[method, uri]));
 		let response = if c.auth {
 			hash(&join(&[&ha1, nonce, &format!("{nc:08x}"), cnonce, "auth", &ha2]))
 		} else {
 			hash(&join(&[&ha1, nonce, &ha2]))
 		};
-		let mut out = format!(
-			"Digest username={}, realm={}, nonce={}, uri={}, algorithm={name}, response=\"{response}\"",
-			quote(&self.username),
-			quote(&c.realm),
-			quote(nonce),
-			quote(uri)
-		);
-		if c.auth {
-			write!(out, ", qop=auth, nc={nc:08x}").unwrap();
-		}
-		if c.auth || c.sess {
-			write!(out, ", cnonce={}", quote(cnonce)).unwrap();
-		}
-		if let Some(value) = &c.opaque {
-			write!(out, ", opaque={}", quote(value)).unwrap();
-		}
-		Zeroizing::new(out)
+		// Count and write with the same formatter, including escapes and optional fields.
+		// Growing the string after writing a secret would leave a copy in freed memory.
+		let render = |out: &mut dyn Write| -> fmt::Result {
+			write!(
+				out,
+				"Digest username={}, realm={}, nonce={}, uri={}, algorithm={name}, response=\"{}\"",
+				Quoted(&self.username),
+				Quoted(&c.realm),
+				Quoted(nonce),
+				Quoted(uri),
+				*response
+			)?;
+			if c.auth {
+				write!(out, ", qop=auth, nc={nc:08x}")?;
+			}
+			if c.auth || c.sess {
+				write!(out, ", cnonce={}", Quoted(cnonce))?;
+			}
+			if let Some(value) = &c.opaque {
+				write!(out, ", opaque={}", Quoted(value))?;
+			}
+			Ok(())
+		};
+		let mut len = Length(0);
+		render(&mut len).unwrap();
+		let mut out = Zeroizing::new(String::with_capacity(len.0));
+		let capacity = out.capacity();
+		render(&mut *out).unwrap();
+		debug_assert_eq!(out.capacity(), capacity);
+		out
 	}
 }
 
-/// Put colons between the parts of a secret, in one allocation, as growing would leave copies behind.
+/// Put colons between the parts of a secret in one allocation.
 fn join(parts: &[&str]) -> Zeroizing<String> {
 	Zeroizing::new(parts.join(":"))
 }
 
-fn hex<T: AsRef<[u8]>>(v: T) -> String {
-	let mut out = String::with_capacity(v.as_ref().len() * 2);
-	for b in v.as_ref() {
+fn hex(bytes: &[u8]) -> Zeroizing<String> {
+	let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+	for b in bytes {
 		write!(out, "{b:02x}").unwrap();
 	}
 	out
 }
-fn quote(text: &str) -> String {
-	format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+
+struct Length(usize);
+
+impl Write for Length {
+	fn write_str(&mut self, text: &str) -> fmt::Result {
+		self.0 += text.len();
+		Ok(())
+	}
+}
+
+/// Escape directly into the header without temporary copies of the client nonce.
+struct Quoted<'a>(&'a str);
+
+impl fmt::Display for Quoted<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_char('"')?;
+		for ch in self.0.chars() {
+			if matches!(ch, '\\' | '"') {
+				f.write_char('\\')?;
+			}
+			f.write_char(ch)?;
+		}
+		f.write_char('"')
+	}
 }

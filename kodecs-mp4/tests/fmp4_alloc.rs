@@ -1,25 +1,39 @@
 //! Allocation ceilings for the amplification cases from moq-mux's fmp4/metadata.rs.
-//! Only this binary installs the counter. Build each input before measuring.
+//! The same allocator fails each allocation in turn during indexing and repair.
 #[expect(dead_code, reason = "shared builders also serve the index tests")]
 mod common;
-use common::{Track, boxed, moov, words};
+use common::{Track, boxed, mdat, moov, words};
 use kodecs_mp4::{
 	Error, FourCC, Result,
-	fmp4::{Demux, Event, Limits},
+	fmp4::{Demux, Event, Input, Limits, Mux, Run, RunFlags},
+	mp4::{self, Indexer, Repair, Writer},
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
+	/// Successful allocations left before failing one request on this thread.
+	static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
 	static BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Counting;
 
-// SAFETY: Forward each request unchanged. The const TLS cell does not allocate.
+// SAFETY: Return null or forward unchanged. The const TLS cells do not allocate.
+// The default realloc goes through alloc and preserves the old block on failure.
 // Counting cumulative requests also bounds the peak, including Vec growth.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+		let fail = LEFT.try_with(|left| match left.get() {
+			Some(n) => {
+				left.set(n.checked_sub(1));
+				n == 0
+			}
+			None => false,
+		});
+		if matches!(fail, Ok(true)) {
+			return std::ptr::null_mut();
+		}
 		let _ = BYTES.try_with(|b| b.set(b.get().saturating_add(layout.size())));
 		// SAFETY: the caller supplies a valid layout.
 		unsafe { System.alloc(layout) }
@@ -271,4 +285,133 @@ fn counts_lists_namespaces_and_recursive_boxes_stay_opaque() {
 		},
 		true,
 	);
+}
+
+fn failing<T>(skip: usize, call: impl FnOnce() -> T) -> (T, bool) {
+	LEFT.set(Some(skip));
+	let result = call();
+	(result, LEFT.take().is_none())
+}
+
+const LIMITS: Limits = Limits {
+	metadata: usize::MAX,
+	samples: u64::MAX,
+	media: u64::MAX,
+};
+
+/// Feed the top-level headers, leaving the whole movie for one push.
+fn headers(media: &[u8], movie: &[u8], limits: Limits) -> Indexer {
+	let file = [media, movie].concat();
+	let mut indexer = Indexer::with_limits(file.len() as u64, limits);
+	let body = media.len() as u64..file.len() as u64;
+	loop {
+		let range = indexer.next_range().unwrap();
+		if range == body {
+			return indexer;
+		}
+		indexer.push(&file[range.start as usize..range.end as usize]).unwrap();
+	}
+}
+
+#[test]
+fn track_allocations_fail_closed() {
+	let media = mdat(16);
+	let movie = moov(1000, &[Track::audio(16)], &[]);
+	for skip in 0.. {
+		let mut indexer = headers(&media, &movie, LIMITS);
+		let (result, failed) = failing(skip, || indexer.push(&movie));
+		if !failed {
+			assert!(skip > 0);
+			result.unwrap();
+			assert_eq!(indexer.finish().unwrap().tracks[0].samples.len(), 16);
+			break;
+		}
+		assert_eq!(result, Err(Error::OutOfMemory), "allocation {skip}");
+		assert_eq!(indexer.next_range(), None);
+		assert_eq!(indexer.push(&movie), Err(Error::State));
+		assert_eq!(indexer.finish().unwrap_err(), Error::State);
+	}
+}
+
+#[test]
+fn track_budget_precedes_sample_and_entry_allocations() {
+	let track = Track::audio(1);
+	let room = size_of::<mp4::Track>() + track.entries[0].len();
+	let movie = moov(1000, &[track], &[]);
+	// Each mdat costs two offsets. Leave room for the ID map but not the whole track.
+	let metadata = movie.len();
+	let media = mdat(1).repeat((metadata - room) / size_of::<[u64; 2]>());
+	let mut indexer = headers(&media, &movie, Limits { metadata, ..LIMITS });
+	let (result, failed) = failing(1, || indexer.push(&movie));
+	assert!(!failed, "allocated past the ID map");
+	assert!(matches!(result, Err(Error::MetadataTooLarge { kind, .. }) if kind == FourCC::new(*b"trak")));
+}
+
+#[test]
+fn finish_only_allocates_the_track_list() {
+	let media = mdat(256);
+	let movie = moov(1000, &[Track::audio(256)], &[]);
+	let ready = || {
+		let mut indexer = headers(&media, &movie, LIMITS);
+		indexer.push(&movie).unwrap();
+		indexer
+	};
+	let indexer = ready();
+	let (result, failed) = failing(0, || indexer.finish());
+	assert!(failed);
+	assert_eq!(result.unwrap_err(), Error::OutOfMemory);
+	let indexer = ready();
+	let (result, failed) = failing(1, || indexer.finish());
+	assert!(!failed, "allocated a second sample list");
+	let index = result.unwrap();
+	let samples = &index.tracks[0].samples;
+	assert_eq!(samples.len(), 256);
+	assert_eq!(samples[255].pts, 255 * 100);
+}
+
+#[test]
+fn pending_update_failure_ends_repair_and_a_fresh_pass_recovers() {
+	let movie = moov(1000, &[Track::audio(1)], &[[1, 1, 0, 0, 0]]);
+	let init = [boxed(b"ftyp", b"isom\0\0\0\0"), movie.clone()].concat();
+	let (mut writer, mut file) = Writer::new(&init, LIMITS, None).unwrap();
+	let mut fragment = Vec::new();
+	Mux::new(LIMITS)
+		.fragment(
+			Run::new(1, 1, 0, RunFlags::Inherited),
+			&[Input::new(b"audio", 100, 0)],
+			|b| fragment.extend(b),
+		)
+		.unwrap();
+	file.extend(writer.fragment(&fragment, &movie).unwrap());
+	// The pending description is the body of the moov at the end of the prefix.
+	let update = file.len() - movie.len() + 8..file.len();
+	file.extend(fragment);
+	let expected = writer.finish(&[]).unwrap();
+	for skip in 0.. {
+		let mut repair = Repair::new(file.len() as u64, LIMITS);
+		loop {
+			let range = repair.next_range().unwrap();
+			let range = range.start as usize..range.end as usize;
+			if range == update {
+				break;
+			}
+			repair.push(&file[range]).unwrap();
+		}
+		let (result, failed) = failing(skip, || repair.push(&file[update.clone()]));
+		if !failed {
+			// At least the body copy and the pending list itself.
+			assert!(skip >= 2);
+			result.unwrap();
+			while let Some(range) = repair.next_range() {
+				repair.push(&file[range.start as usize..range.end as usize]).unwrap();
+			}
+			let recovered = repair.finish(&[]).unwrap().unwrap();
+			assert!(recovered.operations().eq(expected.operations()));
+			break;
+		}
+		assert_eq!(result, Err(Error::OutOfMemory), "allocation {skip}");
+		assert_eq!(repair.next_range(), None);
+		assert_eq!(repair.push(&[]), Err(Error::State));
+		assert_eq!(repair.finish(&[]).unwrap_err(), Error::State);
+	}
 }

@@ -75,20 +75,20 @@ fn composition(version: u8, word: u32) -> i64 {
 }
 
 #[derive(Clone, Copy, Drop)]
-pub struct Sample {
+pub struct RunSample {
     pub duration: Option<u32>,
     pub size: Option<u32>,
     pub flags: Option<u32>,
     pub composition: Option<i64>,
 }
 
-pub fn sample(t: Table<'_>, index: u32) -> Result<Sample, Fault> {
+pub fn sample(t: Table<'_>, index: u32) -> Result<RunSample, Fault> {
     let mut r = row(t, index)?;
     let duration = r.optional(t.flags & 0x100 != 0)?;
     let size = r.optional(t.flags & 0x200 != 0)?;
     let flags = if index == 0 && t.first_flags.is_some() { t.first_flags } else { r.optional(t.flags & 0x400 != 0)? };
     let composition = if t.flags & 0x800 != 0 { Some(composition(t.version, r.word()?)) } else { None };
-    Ok(Sample { duration, size, flags, composition })
+    Ok(RunSample { duration, size, flags, composition })
 }
 
 pub fn edit(t: Table<'_>, index: u32) -> Result<(u64, i64, i16, i16), Fault> {

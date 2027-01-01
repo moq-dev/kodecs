@@ -1,7 +1,7 @@
 //! Forward-only fragmented media. A run occupies one interval. Even a fieldless
 //! run of 2^32 - 1 samples takes constant work to measure and one cursor to read.
 use crate::metadata::Defaults;
-use crate::table::{TRUN, Table, Sample, sample};
+use crate::table::{RunSample, TRUN, Table, sample};
 use crate::wire::{append, push, BoxHeader, Fault, Reader, header, next_box, required, unique, find};
 use crate::metadata::{defaults, fragment_track, sequence, track, timing, MVHD};
 use crate::table::{table, edit, ELST};
@@ -74,7 +74,7 @@ pub struct Resolved {
     pub sync: bool,
 }
 
-pub fn resolve(row: Sample, defaults: Values, dts: u64) -> Result<Resolved, Fault> {
+pub fn resolve(row: RunSample, defaults: Values, dts: u64) -> Result<Resolved, Fault> {
     let duration = row.duration.unwrap_or(defaults.duration);
     let size = row.size.unwrap_or(defaults.size);
     let flags = row.flags.unwrap_or(defaults.flags);

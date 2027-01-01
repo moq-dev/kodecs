@@ -407,6 +407,8 @@ impl Session {
 		if let Some(c) = challenge {
 			let credentials = self.credentials.as_ref().ok_or(Error::Challenge)?;
 			let value = credentials.authorization(&c, &method, &url, count);
+			// Include the final blank line so the request never grows after copying credentials.
+			out.reserve("Authorization: \r\n\r\n".len() + value.len());
 			write!(out, "Authorization: {}\r\n", *value).unwrap();
 		}
 		out.push_str("\r\n");

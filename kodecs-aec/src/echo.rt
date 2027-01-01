@@ -91,19 +91,37 @@ const UNHEARD: Levels = Levels { capture: 0.0, residual: 0.0, echo: 0.0, render:
 
 impl Canceller {
     pub fn new() -> Canceller {
-        Canceller {
-            suppressor: Suppressor::new(), noise: [0.0; 88], capture: 0.0, main: 0.0, shadow: 0.0, ahead: 0, behind: 0,
-            lost: 0, choice: 0, turn: 0, unclipped: 1000, found: false, agreed: 0.0, estimated: 0.0,
+        let mut it = Canceller {
+            suppressor: Suppressor::zeroed(), noise: [0.0; 88], capture: 0.0, main: 0.0, shadow: 0.0, ahead: 0, behind: 0,
+            lost: 0, choice: 0, turn: 0, unclipped: 0, found: false, agreed: 0.0, estimated: 0.0,
             levels: UNHEARD, tried: 0,
-            end: [0.0; 88], decay: 0.5, late: [0.0; 88],
-        }
+            end: [0.0; 88], decay: 0.0, late: [0.0; 88],
+        };
+        it.init();
+        it
     }
 
-    /// The only nonzero fields in newly zeroed memory, as in `new`. It takes no copy on the stack.
+    /// Initialize both newly zeroed and previously used storage without a stack copy.
     pub fn init(&mut self) {
         self.suppressor.init();
+        self.noise.fill(0.0);
+        self.capture = 0.0;
+        self.main = 0.0;
+        self.shadow = 0.0;
+        self.ahead = 0;
+        self.behind = 0;
+        self.lost = 0;
+        self.choice = 0;
+        self.turn = 0;
         self.unclipped = 1000;
+        self.found = false;
+        self.tried = 0;
+        self.agreed = 0.0;
+        self.estimated = 0.0;
+        self.levels = UNHEARD;
+        self.end.fill(0.0);
         self.decay = 0.5;
+        self.late.fill(0.0);
     }
 
     pub fn levels(&self) -> Levels { self.levels }
@@ -120,10 +138,11 @@ impl Canceller {
     /// Start over with nothing that was learned from blocks that overflowed. Only when capture clipped still holds.
     fn reset(&mut self, paths: &mut [Path])
         ensures { length paths.new ≡ length paths.old }
+        ensures { self.new.unclipped ≡ self.old.unclipped }
     {
         for i in 0..paths.len() { paths[i].reset(true); }
         let unclipped = self.unclipped;
-        *self = Canceller::new();
+        self.init();
         self.unclipped = unclipped;
     }
 

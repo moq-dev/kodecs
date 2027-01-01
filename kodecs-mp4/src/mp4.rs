@@ -102,23 +102,7 @@ impl Track {
 ///   and the keyframe that opens the presentation.
 /// - An Opus track keeps the samples that the pre-skip of its `dOps` covers, since a decoder
 ///   configured from that trims them itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Sample {
-	/// Where the sample starts in the file.
-	pub offset: u64,
-	/// Nonzero size in bytes.
-	pub size: u32,
-	/// When the sample presents.
-	pub pts: u64,
-	/// When the sample decodes, which is negative for one that decodes ahead of the edit's start. It
-	/// is after [`pts`](Self::pts) where the file's composition offset is negative.
-	pub dts: i64,
-	/// How long the sample lasts, or zero if the file does not say.
-	pub duration: u32,
-	/// Whether a decoder can start here, which holds for every audio sample.
-	pub keyframe: bool,
-}
+pub use api::Sample;
 
 /// A track that an [`Index`] leaves out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,12 +251,10 @@ struct Known {
 	index: Option<usize>,
 }
 
-/// Take one more value, whose size and `extra` heap bytes count towards the `limit` on what is kept.
-fn keep<T>(list: &mut Vec<T>, value: T, kind: u32, extra: usize, kept: &mut u64, limit: u64) -> Result<()> {
+/// Budget one more value and its heap bytes before allocating either.
+fn reserve<T>(list: &mut Vec<T>, kind: u32, extra: usize, kept: &mut u64, limit: u64) -> Result<()> {
 	charge(kind, size_of::<T>().saturating_add(extra), kept, limit)?;
-	list.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-	list.push(value);
-	Ok(())
+	list.try_reserve(1).map_err(|_| Error::OutOfMemory)
 }
 
 fn charge(kind: u32, size: usize, kept: &mut u64, limit: u64) -> Result<()> {
@@ -372,21 +354,7 @@ impl Indexer {
 			.try_reserve_exact(self.tracks.len())
 			.map_err(|_| Error::OutOfMemory)?;
 		for (mut track, timeline) in self.tracks {
-			// Both types have one layout, so this reuses the list's memory rather than allocate a second.
-			const { assert!(size_of::<api::Shown>() == size_of::<Sample>()) };
-			const { assert!(align_of::<api::Shown>() == align_of::<Sample>()) };
-			track.samples = timeline
-				.finish()
-				.into_iter()
-				.map(|sample| Sample {
-					offset: sample.offset,
-					size: sample.size,
-					pts: sample.pts,
-					dts: sample.dts,
-					duration: sample.duration,
-					keyframe: sample.sync,
-				})
-				.collect();
+			track.samples = timeline.finish();
 			tracks.push(track);
 		}
 		Ok(Index {
@@ -415,13 +383,17 @@ impl Indexer {
 				}
 			}
 			// Read after the moov, which says what tracks they are for.
-			b"moof" => keep(&mut self.fragments, at..top.end, top.kind, 0, kept, limit)?,
+			b"moof" => {
+				reserve(&mut self.fragments, top.kind, 0, kept, limit)?;
+				self.fragments.push(at..top.end);
+			}
 			b"mdat" if size > 0 => {
 				let span = api::Span {
 					start: top.payload,
 					end: top.end,
 				};
-				keep(&mut self.media, span, top.kind, 0, kept, limit)?;
+				reserve(&mut self.media, top.kind, 0, kept, limit)?;
+				self.media.push(span);
 			}
 			_ => {}
 		}
@@ -481,10 +453,19 @@ impl Indexer {
 					},
 				};
 				let limit = self.limits.metadata;
-				return keep(&mut self.skipped, skipped, trak, 0, &mut self.kept, limit);
+				reserve(&mut self.skipped, trak, 0, &mut self.kept, limit)?;
+				self.skipped.push(skipped);
+				return Ok(());
 			}
 		};
 		known.index = Some(index);
+		reserve(
+			&mut self.tracks,
+			trak,
+			track.entry.len(),
+			&mut self.kept,
+			self.limits.metadata,
+		)?;
 		let mut timeline = api::Timeline::new(edit, track.handler);
 		let media = api::Media {
 			len: self.len,
@@ -512,9 +493,8 @@ impl Indexer {
 			entry,
 			version: track.version,
 		};
-		let extra = track.entry.len();
-		let limit = self.limits.metadata;
-		keep(&mut self.tracks, (track, timeline), trak, extra, &mut self.kept, limit)
+		self.tracks.push((track, timeline));
+		Ok(())
 	}
 
 	fn fragment(&mut self, start: u64, data: &[u8]) -> Result<()> {

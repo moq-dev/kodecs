@@ -263,7 +263,7 @@ impl Mux {
 		for (index, entry) in samples.iter().enumerate() {
 			let bytes = u32::try_from(entry.data.len()).map_err(|_| Error::TooLarge(FourCC::new(*b"mdat")))?;
 			rows.push(api::Row {
-				fields: api::Sample {
+				fields: api::RunSample {
 					size: run.explicit_sizes.then_some(bytes),
 					duration: entry.duration,
 					flags: per_sample.and_then(|flags| flags.get(index).copied()),

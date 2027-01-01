@@ -43,7 +43,6 @@ public semver.
 ## Required
 
 - [srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md) - establishes `kodecs-srt/specs/Allows.antt` once `rattle#109` lands
-- [audio-protocol-hardening-leftovers](/quest/m1/audio-protocol-hardening-leftovers.md) - fixes `assert_bounded` in the `listener/mod.rs` this quest ports
 
 ## Hosts
 

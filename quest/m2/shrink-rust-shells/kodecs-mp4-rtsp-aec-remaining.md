@@ -50,10 +50,6 @@ breaking public semver or `wasm32` size budgets.
 
 - linux - run `just rattle-prove`, `just ci`, `just miri`, `just semver`, and `just rattle-package`.
 
-## Required
-
-- [audio-protocol-hardening-leftovers](/quest/m1/audio-protocol-hardening-leftovers.md) - fixes `kodecs-aec` `Canceller::reset` stack copy, `kodecs-mp4` `Indexer::finish` OOM handling, and `kodecs-rtsp` `Credentials::authorization` secret leak before porting those files
-
 ## Related
 
 - [wasm-exec-and-size-budgets-mp4-webrtc](/quest/m2/wasm-exec-and-size-budgets-mp4-webrtc.md) - `kodecs-mp4` WASM execution and size budget gate

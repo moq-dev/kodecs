@@ -815,6 +815,36 @@ fn a_flood_of_waiting_callers_takes_no_live_place() {
 	assert!(hands.dial(later, HAND, port(8)).0.is_some());
 }
 
+#[test]
+fn lowering_limits_keeps_existing_callers_but_does_not_refill_their_places() {
+	let mut hands = Hands::new();
+	let (open, conclusion) = hands.dial(START, HAND, port(1));
+	let open = open.unwrap();
+	hands.accept(START, open).unwrap();
+	let [first, second] = [2, 3].map(|n| hands.dial(START, HAND, port(n)).0.unwrap());
+	let held = remembered(&hands.listener);
+
+	hands.listener.set_max_waiting(0);
+	hands.listener.set_max_accepted(0);
+	hands.listener.handle_timeout(START);
+	hands.listener.assert_bounded();
+	assert_eq!(remembered(&hands.listener), held);
+	assert_eq!(hands.packet_from(START, conclusion, port(1)), Did::Pass(open));
+	let full = RejectReason::from(CoreRejectReason::Resource);
+	assert_eq!(hands.accept(START, first).unwrap_err(), AcceptError::Refused(full));
+	assert_eq!(hands.answer(), Did::Refuse(full));
+	hands.listener.assert_bounded();
+
+	hands.listener.set_max_accepted(3);
+	assert!(hands.dial(START, HAND, port(4)).0.is_none());
+	hands.accept(START, second).unwrap();
+	assert!(hands.dial(START, HAND, port(4)).0.is_none());
+	hands.listener.assert_bounded();
+	hands.listener.set_max_waiting(1);
+	assert!(hands.dial(START, HAND, port(4)).0.is_some());
+	hands.listener.assert_bounded();
+}
+
 /// Connections that ended count toward the accepted limit until their cookies expire, so churning
 /// through them can't forget one early, and no conclusion opens one again.
 #[test]

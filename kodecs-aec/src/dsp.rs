@@ -598,7 +598,7 @@ impl EchoStage {
 		stage
 	}
 
-	/// Set what isn't zero at the start.
+	/// Initialize the cancellers and complete the zeroed aligner and paths.
 	fn init(&mut self) {
 		self.aligner.settle();
 		self.cancellers.iter_mut().for_each(Canceller::init);
@@ -609,7 +609,6 @@ impl EchoStage {
 		self.banks.iter_mut().for_each(BandSplitter::reset);
 		bytemuck::fill_zeroes(&mut self.renders);
 		bytemuck::write_zeroes(&mut *self.aligner);
-		bytemuck::fill_zeroes(&mut self.cancellers);
 		bytemuck::fill_zeroes(&mut self.paths);
 		self.init();
 	}

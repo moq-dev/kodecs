@@ -36,7 +36,8 @@ fn feed(s: &mut Session, now: Instant, mut input: &[u8]) -> Result<Option<Event>
 }
 
 fn sent(s: &mut Session, now: Instant) -> String {
-	String::from_utf8(s.transmit(now).unwrap().unwrap().to_vec()).unwrap()
+	let request = s.transmit(now).unwrap().unwrap();
+	str::from_utf8(&request).unwrap().to_owned()
 }
 
 /// Stream the one video track of `SDP` on channels 0 and 1. The next reply is number 4.
@@ -188,7 +189,10 @@ fn digest_rfc_2617_legacy() {
 		.unwrap();
 	let credentials = Credentials::new("Mufasa", "Circle Of Life", "0a4f113b").unwrap();
 	let header = credentials.authorization(&c, "GET", "/dir/index.html", 1);
-	assert!(header.contains("response=\"670fd8c2df070c60b045671b8b24ff02\""));
+	assert!(
+		header.contains("response=\"670fd8c2df070c60b045671b8b24ff02\""),
+		"legacy digest mismatch"
+	);
 }
 
 #[test]
@@ -203,7 +207,10 @@ fn digest_rfc_7616_sha256() {
 	)
 	.unwrap();
 	let header = credentials.authorization(&c, "GET", "/dir/index.html", 1);
-	assert!(header.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\""));
+	assert!(
+		header.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\""),
+		"SHA-256 digest mismatch"
+	);
 }
 
 #[test]
@@ -218,7 +225,29 @@ fn digest_rfc_7616_md5() {
 	)
 	.unwrap();
 	let header = credentials.authorization(&c, "GET", "/dir/index.html", 1);
-	assert!(header.contains("response=\"8ca523f5e9506fed4657c9700eebdbec\""));
+	assert!(
+		header.contains("response=\"8ca523f5e9506fed4657c9700eebdbec\""),
+		"MD5 digest mismatch"
+	);
+}
+
+#[test]
+fn digest_uses_one_exact_header_buffer() {
+	let credentials = Credentials::new("a\"b", "password", "x\\\"é").unwrap();
+	for algorithm in ["MD5", "SHA-256", "MD5-sess", "SHA-256-sess"] {
+		for qop in ["", ", qop=auth"] {
+			for opaque in ["", r#", opaque="a\"b\\c""#] {
+				let challenge = format!(r#"Digest realm="r", nonce="n", algorithm={algorithm}{qop}{opaque}"#);
+				let c = crate::api::challenge(&challenge).unwrap();
+				let header = credentials.authorization(&c, "GET", "/stream", u32::MAX);
+				assert_eq!(header.capacity(), header.len());
+				assert!(header.starts_with(r#"Digest username="a\"b""#), "bad username escaping");
+				assert_eq!(header.contains(", qop=auth, nc=ffffffff"), !qop.is_empty());
+				assert_eq!(header.contains(r#", cnonce="x\\\"é""#), c.auth || c.sess);
+				assert!(header.ends_with(opaque), "bad opaque escaping");
+			}
+		}
+	}
 }
 
 #[test]
@@ -231,7 +260,7 @@ fn errors_do_not_echo_secrets() {
 	assert!(!error.to_string().contains(secret));
 	assert!(!format!("{error:?}").contains(secret));
 	let credentials = Credentials::new("user", secret, "cnonce").unwrap();
-	assert_eq!(format!("{credentials:?}"), "Credentials([redacted])");
+	assert!(format!("{credentials:?}") == "Credentials([redacted])");
 }
 
 #[test]
@@ -264,15 +293,15 @@ fn basic_and_digest_challenges_retry_with_redacted_auth() {
 	let mut input = challenge.as_slice();
 	assert!(s.receive(Instant::ZERO, &mut input).unwrap().is_none());
 	let request = s.transmit(Instant::ZERO).unwrap().unwrap();
-	let request = String::from_utf8(request.to_vec()).unwrap();
+	let request = str::from_utf8(&request).unwrap();
 	assert!(request.contains("Authorization: Digest"));
-	assert!(request.contains("cnonce=\"client-nonce\""));
-	assert!(!request.contains("Circle Of Life"));
+	assert!(request.contains("cnonce=\"client-nonce\""), "missing client nonce");
+	assert!(!request.contains("Circle Of Life"), "password exposed");
 
 	let stale = b"RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=modern, nonce=second, qop=auth, stale=true\r\n\r\n";
 	let mut input = stale.as_slice();
 	assert!(s.receive(Instant::ZERO, &mut input).unwrap().is_none());
-	let retry = String::from_utf8(s.transmit(Instant::ZERO).unwrap().unwrap().to_vec()).unwrap();
+	let retry = sent(&mut s, Instant::ZERO);
 	assert!(retry.contains("nonce=\"second\""));
 	assert!(s.receive(Instant::ZERO, &mut b"RTSP/1.0 401 Unauthorized\r\nCSeq: 3\r\nWWW-Authenticate: Digest realm=modern, nonce=third, qop=auth, stale=true\r\n\r\n".as_slice()).is_err());
 }
@@ -766,13 +795,13 @@ fn an_offered_digest_never_downgrades_to_basic() {
 		r#"Digest realm="r", nonce=a b"#,
 		"Digest",
 	] {
-		assert_eq!(answer(&[basic, digest]), Err(Error::Challenge), "{digest}");
-		assert_eq!(answer(&[digest, basic]), Err(Error::Challenge), "{digest}");
+		assert!(matches!(answer(&[basic, digest]), Err(Error::Challenge)));
+		assert!(matches!(answer(&[digest, basic]), Err(Error::Challenge)));
 		let joined = format!("{basic}, {digest}");
-		assert_eq!(answer(&[&joined]), Err(Error::Challenge), "{digest}");
+		assert!(matches!(answer(&[&joined]), Err(Error::Challenge)));
 	}
-	assert_eq!(answer(&["Basic"]), Err(Error::Challenge));
-	assert_eq!(answer(&[]), Err(Error::Challenge));
+	assert!(matches!(answer(&["Basic"]), Err(Error::Challenge)));
+	assert!(matches!(answer(&[]), Err(Error::Challenge)));
 }
 
 #[test]

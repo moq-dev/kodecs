@@ -117,26 +117,43 @@ fn random(seed: &mut u32) -> f32 {
 }
 
 impl Suppressor {
-    pub fn new() -> Suppressor {
+    pub fn zeroed() -> Suppressor {
         Suppressor {
             capture: [0.0; 80], residual: [0.0; 80], linear: [0.0; 80], tail: [0.0; 80], echo: [0.0; 88], echo_mean: [0.0; 88],
-            residual_mean: [0.0; 88], spread: [1e-12; 88], joint: [1e-12; 88],
+            residual_mean: [0.0; 88], spread: [0.0; 88], joint: [0.0; 88],
             agreed: [0.0; 11], estimated: [0.0; 11], output: [0.0; 88],
-            smooth: [0.0; 88], least: [1e9; 88], before: [0.0; 88], quiet: LISTEN - FIRST, muted: false, ramp: 40, high: [[0.0; 80]; 2], gain: 1.0, target: 1.0,
-            high_smooth: [0.0; 2], high_least: [1e9; 2], high_before: [0.0; 2], seed: 1,
+            smooth: [0.0; 88], least: [0.0; 88], before: [0.0; 88], quiet: 0, muted: false, ramp: 0,
+            high: [[0.0; 80]; 2], gain: 0.0, target: 0.0,
+            high_smooth: [0.0; 2], high_least: [0.0; 2], high_before: [0.0; 2], seed: 0,
         }
     }
 
-    /// The only nonzero fields in newly zeroed memory, as in `new`.
+    /// Initialize in place, including the history of every band on an overflow reset.
     pub fn init(&mut self) {
+        self.capture.fill(0.0);
+        self.residual.fill(0.0);
+        self.linear.fill(0.0);
+        self.tail.fill(0.0);
+        self.echo.fill(0.0);
+        self.echo_mean.fill(0.0);
+        self.residual_mean.fill(0.0);
         self.spread.fill(1e-12);
         self.joint.fill(1e-12);
+        self.agreed.fill(0.0);
+        self.estimated.fill(0.0);
+        self.output.fill(0.0);
+        self.smooth.fill(0.0);
         self.least.fill(1e9);
-        self.high_least.fill(1e9);
+        self.before.fill(0.0);
         self.quiet = LISTEN - FIRST;
+        self.muted = false;
         self.ramp = 40;
+        self.high.fill([0.0; 80]);
         self.gain = 1.0;
         self.target = 1.0;
+        self.high_smooth.fill(0.0);
+        self.high_least.fill(1e9);
+        self.high_before.fill(0.0);
         self.seed = 1;
     }
 

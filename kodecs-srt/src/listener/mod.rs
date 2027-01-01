@@ -133,9 +133,8 @@ const REPLIES: usize = 1_024;
 /// An address holds at most two callers, so one that restarts gets a second connection, and the
 /// first closes on its idle timeout.
 ///
-/// However many addresses call, the listener holds at most [`set_max_waiting`](Self::set_max_waiting)
-/// callers without an answer and [`set_max_accepted`](Self::set_max_accepted) accepted ones. It
-/// refuses callers past either limit, so a flood of handshakes takes no place from a live connection.
+/// The listener refuses callers past either [`set_max_waiting`](Self::set_max_waiting) or
+/// [`set_max_accepted`](Self::set_max_accepted). Lowering a limit leaves existing callers in place.
 ///
 /// Each call takes the time since the fixed origin of an [`Instant`], one origin for the listener and
 /// its connections. A clock that steps back stands still instead.
@@ -160,6 +159,9 @@ pub struct Listener {
 	max_refused: usize,
 	/// The callers in `callers` that count toward `max_waiting` and `max_accepted`.
 	tally: Tally,
+	/// How many already held when the limits changed may still exceed them.
+	#[cfg(any(test, feature = "fuzz"))]
+	previous: Tally,
 	max_waiting: usize,
 	max_accepted: usize,
 	next_generation: u64,
@@ -265,6 +267,8 @@ impl Listener {
 			refused: Default::default(),
 			max_refused: REFUSALS,
 			tally: Tally::default(),
+			#[cfg(any(test, feature = "fuzz"))]
+			previous: Tally::default(),
 			max_waiting: MAX_WAITING,
 			max_accepted: MAX_ACCEPTED,
 			next_generation: 0,
@@ -280,6 +284,10 @@ impl Listener {
 	///
 	/// A caller that is dropped without an answer keeps its place until its idle timeout.
 	pub fn set_max_waiting(&mut self, max: usize) {
+		#[cfg(any(test, feature = "fuzz"))]
+		{
+			self.previous.waiting = self.tally.waiting;
+		}
 		self.max_waiting = max;
 	}
 
@@ -290,6 +298,10 @@ impl Listener {
 	/// within two minutes of its handshake: forgetting it sooner would let a copy of that handshake
 	/// open the connection again under the same keys. Allow for both.
 	pub fn set_max_accepted(&mut self, max: usize) {
+		#[cfg(any(test, feature = "fuzz"))]
+		{
+			self.previous.accepted = self.tally.accepted;
+		}
 		self.max_accepted = max;
 	}
 
@@ -454,6 +466,10 @@ impl Listener {
 			self.deadlines.clear();
 			self.refused.clear();
 			self.tally = Tally::default();
+			#[cfg(any(test, feature = "fuzz"))]
+			{
+				self.previous = Tally::default();
+			}
 			return;
 		}
 		while let Some(&(wake, from)) = self.deadlines.first()
@@ -702,6 +718,12 @@ impl Listener {
 		let counts = address.tally();
 		self.tally.waiting = self.tally.waiting - counted.waiting + counts.waiting;
 		self.tally.accepted = self.tally.accepted - counted.accepted + counts.accepted;
+		// A place kept across a limit decrease can't be filled again as callers leave.
+		#[cfg(any(test, feature = "fuzz"))]
+		{
+			self.previous.waiting = self.previous.waiting.min(self.tally.waiting);
+			self.previous.accepted = self.previous.accepted.min(self.tally.accepted);
+		}
 		if address.is_empty() {
 			self.deadlines.remove(&(before, from));
 			self.callers.remove(&from);
@@ -728,9 +750,12 @@ impl Listener {
 			accepted: everyone().filter(|c| c.accepted).count(),
 		};
 		assert_eq!(self.tally, tally, "miscounts its callers");
-		assert!(tally.waiting <= self.max_waiting, "holds too many waiting callers");
 		assert!(
-			tally.accepted <= self.max_accepted,
+			tally.waiting <= self.max_waiting.max(self.previous.waiting),
+			"holds too many waiting callers"
+		);
+		assert!(
+			tally.accepted <= self.max_accepted.max(self.previous.accepted),
 			"remembers too many accepted callers"
 		);
 		let refused: std::collections::HashSet<_> = self.refused.iter().collect();

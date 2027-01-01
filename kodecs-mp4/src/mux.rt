@@ -2,14 +2,14 @@
 //! the first byte. Only headers and sample metadata cross the generated ABI.
 use crate::stream::{MDAT, MOOF, TFHD, TFDT, Values, Limits, resolve};
 use crate::metadata::Defaults;
-use crate::table::{Sample, TRUN};
+use crate::table::{RunSample, TRUN};
 use crate::wire::{append, append_header, push, Fault, encoded_size, write_header};
 
 pub fn put(out: &mut Vec<u8>, n: u32) -> Result<(), Fault> { append(out, &n.to_be_bytes()) }
 
 #[derive(Clone, Copy, Drop)]
 pub struct Row {
-    pub fields: Sample,
+    pub fields: RunSample,
     pub bytes: u32,
 }
 
@@ -22,7 +22,7 @@ pub struct Run {
     pub first_flags: Option<u32>,
 }
 
-fn shape(s: Sample) -> u32 {
+fn shape(s: RunSample) -> u32 {
     let mut flags = 1u32; // data_offset
     if s.duration.is_some() { flags |= 0x100; }
     if s.size.is_some() { flags |= 0x200; }

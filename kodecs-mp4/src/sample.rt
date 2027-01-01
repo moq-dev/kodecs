@@ -2,7 +2,7 @@
 //! `tfhd`, else of the movie's `trex`, else 0.
 
 use crate::metadata::Defaults;
-use crate::table::Sample;
+use crate::table::RunSample;
 
 /// `sample_is_non_sync_sample`, or a `sample_depends_on` that says that the sample needs others. The flags may say
 /// nothing at all, which an encoder that flags only its other samples means as a sync sample.
@@ -21,7 +21,7 @@ fn first(row: Option<u32>, fragment: Option<u32>, movie: Option<u32>) -> u32 {
     row.or(fragment).or(movie).unwrap_or(0)
 }
 
-pub fn resolve(row: Sample, fragment: &Defaults, movie: &Option<Defaults>) -> Values {
+pub fn resolve(row: RunSample, fragment: &Defaults, movie: &Option<Defaults>) -> Values {
     let (duration, size, flags) = match movie {
         Some(it) => (it.duration, it.size, it.flags),
         None => (None, None, None),
