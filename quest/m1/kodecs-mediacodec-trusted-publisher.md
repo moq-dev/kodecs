@@ -20,6 +20,16 @@ and `llms.txt:43`); or bundling other unpublished crates
 
 ## Plan
 
+Decided 2027-01-01 (maintainer, `/quest-run`):
+
+- ✅ The agent running this quest publishes `kodecs-mediacodec 0.1.0`, pushes
+  the tag and adds the Trusted Publisher itself, once every `## Required` quest
+  and the hardware encoder API alignment
+  ([#1010](https://github.com/moq-dev/kodecs/pull/1010)) have landed, and the
+  Pixel 8a device tests and the dry run pass. It asks the maintainer only for
+  sign-ins and for the phone (rejected: the maintainer running each publish by
+  hand).
+
 Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 [#954](https://github.com/moq-dev/kodecs/issues/954)):
 
@@ -37,17 +47,17 @@ not a Rattle crate (no `snek.toml`, excluded from `rattle-package` in
 `kodecs-h264 = "0.9.0"`, `kodecs-h265 = "0.6.0"`, `ndk-sys = "0.6"`), packages cleanly (`cargo package --list --locked -p kodecs-mediacodec`),
 and is already listed in `llms.txt:43` and `just/invariants.py:28`.
 
-1. **Dry-run and publish `0.1.0`**: Maintainer runs
-   `cargo publish --dry-run --locked -p kodecs-mediacodec` and then publishes
+1. **Dry-run and publish `0.1.0`**: Run
+   `cargo publish --dry-run --locked -p kodecs-mediacodec` and then publish
    `kodecs-mediacodec 0.1.0` from the landed tree with a short-lived crates.io
    token (`cargo publish --locked -p kodecs-mediacodec`, or
    `python just/rattle.py release cargo publish --locked -p kodecs-mediacodec`
    if [kodecs-mediacodec-core](/quest/m2/hw-portable-cores/kodecs-mediacodec-core.md)
    has already added `kodecs-mediacodec/snek.toml`).
-2. **Tag the published commit**: Maintainer creates and pushes git tag
+2. **Tag the published commit**: Create and push git tag
    `kodecs-mediacodec-v0.1.0` on that exact commit (required so `just semver`
    has a tag baseline and `just release` includes the crate).
-3. **Configure crates.io Trusted Publisher**: Maintainer adds the crates.io
+3. **Configure crates.io Trusted Publisher**: Add the crates.io
    Trusted Publisher for `kodecs-mediacodec` (repository `moq-dev/kodecs`,
    workflow `release.yml`, environment `publish`).
 4. **Remove `release = false` and link crates.io (only after steps 1–3)**:
@@ -73,13 +83,10 @@ and is already listed in `llms.txt:43` and `just/invariants.py:28`.
 
 ## Waiting
 
-- Maintainer (action): publish `kodecs-mediacodec 0.1.0` from the landed tree
-  with a short-lived crates.io token (`cargo publish --locked -p kodecs-mediacodec`),
-  push git tag `kodecs-mediacodec-v0.1.0` on that exact commit, and add the
-  crates.io Trusted Publisher for `moq-dev/kodecs` (workflow `release.yml`,
-  environment `publish`); verify via `cargo info kodecs-mediacodec` resolving
-  `0.1.0`, `git ls-remote --tags origin kodecs-mediacodec-v0.1.0`, and the
-  crate's Settings page on crates.io.
+- Maintainer (action): connect the Pixel 8a to `fedora` over USB with debugging
+  allowed, once [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md)
+  has landed, so the ignored device tests can run again; verify via
+  `adb devices` on `fedora` listing it as `device`.
 
 ## Hosts
 

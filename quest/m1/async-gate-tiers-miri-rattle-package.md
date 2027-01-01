@@ -28,25 +28,25 @@ or fixing `miri-vaapi` CPU and FFI Miri triggers (owned by
 
 ## Plan
 
-This quest proposes superseding two prior decisions — the 2026-12-29 maintainer
-decision in `miri-mir2rs-and-32bit-tests.md` (which placed `miri-rattle-*` in
-the merge queue) and the 2026-12-30 triage decision for `#917` in
-`rattle-ci-scoping-and-caching.md` (which kept `rattle-package` in the merge
-queue and `release.yml` for pre-landing/pre-publish offline archive
-verification) — by moving both out of `tier = "gate"` into `tier = "nightly"`
-plus mandatory pre-publish release verification, and therefore waits on the
-`Maintainer:` decision below before implementation.
+Decided 2027-01-01 (maintainer, `/quest-run`):
+
+- ✅ Move both the 14 `miri-rattle-*` suites and `rattle-package` from
+  `tier = "gate"` to `tier = "nightly"`, and require both to pass before any
+  crates.io publish. This supersedes the 2026-12-29 maintainer decision in
+  `miri-mir2rs-and-32bit-tests.md` that put `miri-rattle-*` in the merge queue,
+  and the 2026-12-30 triage decision for `#917` in
+  `rattle-ci-scoping-and-caching.md` that kept `rattle-package` there.
+  `semver`, FFI `miri-*` and the fast manifest lint stay in `tier = "gate"`
+  (rejected: moving `rattle-package` only; keeping both in the merge queue).
 
 1. **Re-tier `quest.toml` tasks and remove unnecessary `cpu_features`**:
-   - Per the maintainer's selection below, change `tier = "gate"` →
-     `tier = "nightly"` (with `cache = true` so deterministic `main` Nightly
-     passes can serve `release-gate` per `kixel-ai/quest` `docs/caching.md`)
-     for:
+   - Change `tier = "gate"` → `tier = "nightly"` (with `cache = true` so
+     deterministic `main` Nightly passes can serve `release-gate` per
+     `kixel-ai/quest` `docs/caching.md`) for:
      - `[tests.rattle-package]` (`quest.toml:65-83`), also removing
        `cpu_features = true` (offline `.crate` packaging verifies archive
        completeness, not host ISA dispatch).
-     - All 14 `[tests.miri-rattle-*]` tasks (`quest.toml:252-361`), if the
-       maintainer picks moving both.
+     - All 14 `[tests.miri-rattle-*]` tasks (`quest.toml:252-361`).
    - Remove `cpu_features = true` from `[tests.doctest]` (`quest.toml:151-160`)
      so doctest passes share across hosts with different CPU feature sets.
    - Keep `[tests.semver]` (`quest.toml:162-170`) in `tier = "gate"` and keep
@@ -63,12 +63,11 @@ plus mandatory pre-publish release verification, and therefore waits on the
      every `gate` + `nightly` task).
    - Ensure pre-release verification in `.github/workflows/release.yml` (on
      untagged release commits before `publish` runs) exercises both
-     `verify-rattle-package` and (if `miri-rattle-*` moved to `nightly`)
-     `miri-rattle-*` for the crates being published, so a regression landed
-     after the last Nightly can never be published to crates.io unchecked.
+     `verify-rattle-package` and `miri-rattle-*` for the crates being published,
+     so a regression landed after the last Nightly can never be published to crates.io unchecked.
 3. **Add fast packaging-manifest lint in `just lint` and update `just/invariants.py`**:
    - In `just/invariants.py` (and `just/invariants_test.py`):
-     - If `miri-rattle-*` moved to `tier = "nightly"`, update `miri_errors()`
+     - Update `miri_errors()`
        (`just/invariants.py:162-186`) so FFI `miri-*` tasks require
        `tier == "gate"` while Rattle `miri-rattle-*` tasks require
        `tier == "nightly"`, keeping mechanical enforcement that every Rattle
@@ -90,13 +89,6 @@ plus mandatory pre-publish release verification, and therefore waits on the
 ## Hosts
 
 - linux - run `quest check`, `quest test --json`, `just lint`, and `just ci`.
-
-## Waiting
-
-- Maintainer: Supersede the 2026-12-29 `miri-mir2rs-and-32bit-tests.md` merge-queue decision and the 2026-12-30 `#917` (`rattle-ci-scoping-and-caching.md`) decision keeping `rattle-package` in the queue, and move `miri-rattle-*` (17.4 CPU-h in ~1.7d since `#889`, 0 failures across ~130 runs, up to 11.1 GiB RAM) and/or `rattle-package` (8.3 CPU-h local + 23.7 runner-h in Release over ~5d, 0 failures across 201 runs) from `tier = "gate"` to `tier = "nightly"` plus mandatory pre-publish release gating (keeping `semver`, FFI `miri-*`, and fast manifest linting in `tier = "gate"`):
-  - Move both `miri-rattle-*` and `rattle-package` to `nightly` + pre-release gating (Recommended) - reclaims ~41% of observed `just ci` CPU and cuts full-gate RAM spikes while preventing any crates.io publish without both passing
-  - Move `rattle-package` only to `nightly` + pre-release gating - keeps `miri-mir2rs-and-32bit-tests.md` blocking on every PR while saving 13% of gate CPU from cold `-O3` archive rebuilds
-  - Keep both in `tier = "gate"` and drop this quest - preserves immediate per-PR queue rejection at the current ~25+ CPU-h/week cost
 
 ## Related
 

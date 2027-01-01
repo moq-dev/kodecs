@@ -19,6 +19,13 @@ bundling other unpublished crates; or changing `kodecs-webrtc`'s public API.
 
 ## Plan
 
+Decided 2027-01-01 (maintainer, `/quest-run`):
+
+- ✅ The agent running this quest publishes `kodecs-webrtc 0.1.0`, pushes the tag
+  and adds the Trusted Publisher itself, once every `## Required` quest has
+  landed and the dry run passes. It asks the maintainer only for sign-ins
+  (rejected: the maintainer running each publish by hand).
+
 Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 - ✅ Add `kodecs-webrtc 0.1.0` publish to `m1`, gated on
@@ -40,20 +47,21 @@ without materialized generated Rust, which would fail offline plain-Cargo
 builds).
 
 1. **Verify offline archive and dry-run materialized publish**:
-   - Confirm `nix develop --command just rattle-package kodecs-webrtc` passes.
-   - Maintainer runs
+   - Confirm `nix develop --command just rattle-package kodecs-webrtc` and the
+     `miri-rattle-webrtc` task in `quest.toml` both pass on the commit being
+     published. A publish by hand never runs the `release.yml` checks.
+   - Run
      `nix develop --command python3 just/rattle.py release cargo publish --dry-run --locked -p kodecs-webrtc`
      on a clean landed checkout.
 2. **Publish `0.1.0` with materialized Rattle sources**:
-   - Maintainer runs
+   - Run
      `nix develop --command python3 just/rattle.py release cargo publish --locked -p kodecs-webrtc`
      from the landed tree with a short-lived crates.io token (note
      `just/rattle.py release` appends `--allow-dirty` automatically while
      `src/generated/` is materialized and cleans it up on exit).
 3. **Tag and configure Trusted Publisher**:
-   - Maintainer creates and pushes git tag `kodecs-webrtc-v0.1.0` on that exact
-     commit.
-   - Maintainer adds the crates.io Trusted Publisher for `kodecs-webrtc`
+   - Create and push git tag `kodecs-webrtc-v0.1.0` on that exact commit.
+   - Add the crates.io Trusted Publisher for `kodecs-webrtc`
      (repository `moq-dev/kodecs`, workflow `release.yml`, environment
      `publish`).
 4. **Remove `release = false` and update links (only after steps 1–3)**:
@@ -76,15 +84,6 @@ builds).
 ## Required
 
 - [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - adds `/proofs/**` to `kodecs-webrtc/Cargo.toml` so the published `0.1.0` archive contains all proof files listed in `mir/sources.sha256`, and verifies SHA-256 freshness during `just/rattle.py release`
-
-## Waiting
-
-- Maintainer (action): publish `kodecs-webrtc 0.1.0` with materialized Rattle
-  sources (`nix develop --command python3 just/rattle.py release cargo publish --locked -p kodecs-webrtc`),
-  push git tag `kodecs-webrtc-v0.1.0` on that exact commit, and configure the
-  crates.io Trusted Publisher (`moq-dev/kodecs`, workflow `release.yml`,
-  environment `publish`); verify via `cargo info kodecs-webrtc` resolving
-  `0.1.0` and `git ls-remote --tags origin kodecs-webrtc-v0.1.0`.
 
 ## Hosts
 
