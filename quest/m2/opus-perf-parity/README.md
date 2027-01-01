@@ -97,6 +97,5 @@ profiles):
 - [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) - `mir2rs` proved `noalias`/`inbounds` and hardware SIMD lowering for `codec-simd-mir-ops`
 - [kixel-ai/rattle#155](https://github.com/kixel-ai/rattle/issues/155) - IEEE float rounding ops (`round_ties_even`, `floor`, `trunc`) and `core::hint::cold_path`
 - [kixel-ai/snek#729](https://github.com/kixel-ai/snek/issues/729) - `mir2rs` & `mir2llvm` lowering for `kixel-ai/rattle#155`
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - re-evaluates per-function x86-64 AVX2 on `kodecs-opus`
 - [opus-box-no-more](/quest/m2/rattle-advanced-features/opus-box-no-more.md) - retires temporary `State<T>` `Vec` wrapper once `kixel-ai/rattle#144` ships
 - [BENCHMARKS.md](/BENCHMARKS.md) - regenerated after the H.264 Rattle port

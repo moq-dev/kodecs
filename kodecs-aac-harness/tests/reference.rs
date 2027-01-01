@@ -7,6 +7,29 @@ use kodecs_aac::internals::{
 };
 use kodecs_aac_harness::{Cosines, SEQUENCES, synthesis, windows};
 
+/// Runs `check` with SSE2 and then AVX2 in a build with `--cfg mir2rs_test_sets`, which `just test` makes on x86-64. Any other
+/// build runs it once, with the vectors that the codec picks.
+///
+/// The choice is the whole process's, so the tests take turns.
+fn each_vectors(mut check: impl FnMut()) {
+	#[cfg(mir2rs_test_sets)]
+	{
+		use std::sync::{Mutex, PoisonError};
+
+		use kodecs_aac::internals::allow_avx2;
+
+		static TURN: Mutex<()> = Mutex::new(());
+		let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+		assert!(!allow_avx2(false), "the runtime still runs AVX2");
+		check();
+		if allow_avx2(true) {
+			check();
+		}
+	}
+	#[cfg(not(mir2rs_test_sets))]
+	check();
+}
+
 /// SplitMix64.
 struct Random(u64);
 
@@ -73,8 +96,7 @@ fn shapes(it: usize) -> (Shape, Shape) {
 #[test]
 #[cfg_attr(miri, ignore = "the recorded cases reach the same code")]
 fn synthesis_and_analysis_are_the_standards_sums() {
-	for enabled in [false, true] {
-		kodecs_aac::internals::allow_avx2(enabled);
+	each_vectors(|| {
 		let mut random = Random(1);
 		let mut scratch = Scratch::new();
 		let (mut out, mut lines) = (Errors::default(), Errors::default());
@@ -131,7 +153,7 @@ fn synthesis_and_analysis_are_the_standards_sums() {
 		}
 		out.check("synthesis", 2.5e-7, 2.5e-6);
 		lines.check("analysis", 2.5e-7, 2.5e-6);
-	}
+	});
 }
 
 /// Two frames whose windows fit each other give back the samples that both have.
@@ -235,8 +257,7 @@ fn the_loudest_accepted_lines_stay_finite() {
 	// What `frame::store` lets through, with signs that agree or not.
 	let loudest = 2.0f32.powi(100);
 	let mut random = Random(4);
-	for enabled in [false, true] {
-		kodecs_aac::internals::allow_avx2(enabled);
+	each_vectors(|| {
 		for agree in [true, false] {
 			let (mut scratch, mut bands) = (Scratch::new(), QmfScratch::new());
 			let (mut overlap, mut past, mut joined) = ([0.0; 1024], [0.0; 288], [0.0; 1152]);
@@ -259,5 +280,5 @@ fn the_loudest_accepted_lines_stay_finite() {
 				before = window;
 			}
 		}
-	}
+	});
 }

@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use crate::{SliceHeader, Sps, api};
 
@@ -149,9 +148,6 @@ pub struct Dpb<H> {
 	core: Box<api::Core>,
 	handles: Box<[Option<H>; SLOTS]>,
 }
-
-impl<H: UnwindSafe> UnwindSafe for Dpb<H> {}
-impl<H: RefUnwindSafe> RefUnwindSafe for Dpb<H> {}
 
 impl<H: Clone> Clone for Dpb<H> {
 	fn clone(&self) -> Self {

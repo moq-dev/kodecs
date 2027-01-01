@@ -260,7 +260,7 @@ def built_crates(crates):
 
 
 def location(path):
-    # snek permits a single crates_dir and Rust identifiers as crate names.
+    # snek permits a single crates-dir and Rust identifiers as crate names.
     top, *rest = path.parts
     if top == "rattle":
         return path
@@ -279,7 +279,8 @@ def workspace(files, crates, cleanup, program=None):
         return Path(".")
     root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
     subprocess.run(["git", "init", "--quiet", root], check=True)
-    reflink_copy(Path("snek.toml"), root / "snek.toml")
+    for path in ("snek.toml", ".gitattributes"):
+        reflink_copy(Path(path), root / path)
     for port in ports:
         # Fuzzing output that Git ignored stays behind when a crate moves out of rattle/.
         if (old := location(Path(port))).exists():
@@ -330,37 +331,6 @@ def update_records(root, crates, files):
             shutil.copytree(records, dest, dirs_exist_ok=True)
 
 
-def restore_non_exhaustive(crate, generated):
-    """mir2rs drops `#[non_exhaustive]` from public types it translates, so put it back."""
-    api = generated / "api.rs"
-    text = api.read_text(encoding="utf-8")
-    if "#[non_exhaustive]" in text:
-        sys.exit(f"{api}: mir2rs keeps #[non_exhaustive] now, so delete restore_non_exhaustive")
-    source = crate / "src"
-    for path in sorted(source.rglob("*.rt")):
-        code = path.read_text(encoding="utf-8")
-        attributes = code.count("#[non_exhaustive]")
-        types = re.findall(
-            r"^#\[non_exhaustive\]\n(?:#\[.*\]\n)*pub (enum|struct) (\w+)(?=[ \t\r\n{<(;])",
-            code,
-            re.MULTILINE,
-        )
-        if len(types) != attributes:
-            sys.exit(f"{path}: put #[non_exhaustive] first among the attributes of a public enum or struct")
-        module = "::".join([name(crate), *path.relative_to(source).with_suffix("").parts])
-        for kind, type_name in types:
-            # mir2rs names the source of each type in the last line of its docs.
-            text, count = re.subn(
-                rf"^(/// `{module}::{type_name}`\..*\n)((?:#\[.*\]\n)*pub {kind} {type_name}(?=[ \t\r\n{{<(;]))",
-                r"\1#[non_exhaustive]\n\2",
-                text,
-                flags=re.MULTILINE,
-            )
-            if count != 1:
-                sys.exit(f"{api}: expected one {kind} from {module}::{type_name}, found {count}")
-    api.write_text(text, encoding="utf-8", newline="\n")
-
-
 def materialize(root, crates, snek, cleanup):
     packages = {}
     for crate, manifest in crates.items():
@@ -386,7 +356,6 @@ def materialize(root, crates, snek, cleanup):
         snek("rs", "materialize", name(crate))
         if root != Path("."):
             shutil.copytree(staged / "src/generated", generated, dirs_exist_ok=True)
-        restore_non_exhaustive(crate, generated)
         files = packages.setdefault(package, [])
         files.extend(
             [
@@ -541,7 +510,6 @@ def run(action, args, cleanup):
         program, out, *options = args
         snek("fetch", program)
         snek("rs", "emit", program, "--out", Path(out).resolve(), *options)
-        restore_non_exhaustive(next(crate for crate in crates if name(crate) == program), Path(out))
         return
 
     if action == "check":
@@ -589,7 +557,7 @@ def run(action, args, cleanup):
     if action in ("check", "prove", "mir-check"):
         if not can_prove():
             sys.exit(
-                "Prove on x86-64 or ARM64 Linux (`just rattle-prove`), then copy the matching "
+                "Prove on x86-64 or ARM64 Linux, or ARM64 macOS (`just rattle-prove`), then copy the matching "
                 "*.rpkg.zst and *.lines files from the prover's "
                 "${XDG_CACHE_HOME:-$HOME/.cache}/snek/mir/ to the same local cache directory "
                 "(leave seen* behind) and re-run `just rattle-check`."

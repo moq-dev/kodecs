@@ -75,8 +75,8 @@ allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
 [workspace.lints.rust]
-# cargo-fuzz builds with `--cfg fuzzing`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(fuzzing)"] }
+# cargo-fuzz builds with `--cfg fuzzing`, and the tests that force SSE2 with `--cfg mir2rs_test_sets`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(fuzzing)", "cfg(mir2rs_test_sets)"] }
 unnameable_types = "warn"
 
 # kodecs-h264-harness inflates over a gigabyte of conformance streams in every `just test`, and

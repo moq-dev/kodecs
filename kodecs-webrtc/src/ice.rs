@@ -5,7 +5,7 @@ use crate::{
 	stun::{Address, Binding, Class, StunMessage, hmac_sha1, write_stun},
 };
 pub use api::{IceMode, IceSession, IceState};
-use std::{collections::HashMap, fmt, net::SocketAddr, num::NonZeroU32, panic::RefUnwindSafe, time::Duration};
+use std::{collections::HashMap, fmt, net::SocketAddr, num::NonZeroU32, time::Duration};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes a reply takes: a Binding Success to an IPv6 address.
@@ -140,9 +140,6 @@ pub struct IceAgent {
 	counter: u64,
 	session: Option<IceSession>,
 }
-
-// The core is an opaque handle, which only `&mut self` changes, and it never panics.
-impl RefUnwindSafe for IceAgent {}
 
 impl fmt::Debug for IceAgent {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -348,9 +345,6 @@ pub struct IceMux {
 	core: api::Mux,
 	owners: HashMap<Address, u32>,
 }
-
-// As for `IceAgent`.
-impl RefUnwindSafe for IceMux {}
 
 impl IceMux {
 	pub fn new(limit: NonZeroU32) -> Self {

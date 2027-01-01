@@ -18,6 +18,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	for path in ["snek.toml", "mir"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
@@ -40,7 +41,7 @@ fn main() {
 			r#"
 #[allow(
     unsafe_code, unreachable_pub, dead_code, unused_imports, unused_macros,
-    unused_unsafe, unexpected_cfgs, improper_ctypes_definitions,
+    unused_unsafe, improper_ctypes_definitions,
     clippy::allow_attributes, clippy::allow_attributes_without_reason,
     reason = "private mir2rs translation and shared runtime"
 )]

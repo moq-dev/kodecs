@@ -65,7 +65,7 @@ The published crate builds offline with plain Cargo. Git builds use the
 workspace's Python 3.11+ driver and pinned `snek` from the Nix dev shell
 to check sources and fetch hash-pinned MIR from
 <https://mir.moq.dev> or use locally proven MIR. After editing Rattle on
-x86-64 or ARM64 Linux, run `nix develop --command just rattle-prove` and commit the
+x86-64 or ARM64 Linux, or ARM64 macOS, run `nix develop --command just rattle-prove` and commit the
 updated records. `just rattle-check` verifies them without uploading.
 
 The generated crate targets little-endian 64-bit platforms, wasm32 and

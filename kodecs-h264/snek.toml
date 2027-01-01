@@ -1,8 +1,27 @@
 deps = ["rbsp"]
 
 [rs]
+no-interp-reason = "The typed API takes no byte input, so the drivers in `interpreted` replay what it runs."
 test-32bit = true
-avx2 = true
+# The parsers stay one copy. Without these, each row or strip of a kernel would pick its vectors again.
+avx2 = "leaves"
+avx2-roots = [
+  "kodecs_h264::decode_slice::reconstruct",
+  "kodecs_h264::decode_slice::skip",
+  "kodecs_h264::decode_inter::compensate_block",
+  "kodecs_h264::decode_inter::weigh_block",
+  "kodecs_h264::deblock::deblock",
+  "kodecs_h264::deblock::filter_edge",
+  "kodecs_h264::deblock_strength::strengths",
+  "kodecs_h264::luma",
+  "kodecs_h264::chroma",
+  "kodecs_h264::chroma_pair",
+  "kodecs_h264::blend",
+  "kodecs_h264::intra::predict",
+  "kodecs_h264::encode_cost::sads16x16",
+  "kodecs_h264::encode_halves::interpolate",
+  "kodecs_h264::encode_intra::candidates4x4",
+]
 exports = [
   "kodecs_h264::decode_cabac::impl-CabacEngine-a::new",
   "kodecs_h264::decode_cabac::impl-CabacEngine-a::resume",

@@ -1,63 +1,63 @@
 {
-	"comment": "Ceilings in bytes for scripts/bench-size.sh --check-budgets: a native probe's size over an empty binary, and a WebAssembly probe's after wasm-opt -Oz and then Brotli. Each is 12% over the size measured on 2026-12-29, rounded up to 1000. Refresh them the same way, on both architectures, when a deliberate feature needs the room, a toolchain or snek bump moves every probe, or a size win would otherwise leave slack to regress into.",
+	"comment": "Ceilings in bytes for scripts/bench-size.sh --check-budgets: a native probe's size over an empty binary, and a WebAssembly probe's after wasm-opt -Oz and then Brotli. Each is 12% over the size measured on 2026-12-31, rounded up to 1000. Refresh them the same way, on both architectures, when a deliberate feature needs the room, a toolchain or snek bump moves every probe, or a size win would otherwise leave slack to regress into.",
 	"native": {
 		"x86_64": {
-			"h264-syntax": 217000,
-			"h264-decode": 817000,
-			"h264-decode-encode": 1241000,
-			"opus-decode": 234000,
-			"opus-decode-encode": 665000,
-			"aac-decode": 257000,
-			"aac-decode-encode": 376000,
-			"aec-process": 208000
+			"h264-syntax": 97000,
+			"h264-decode": 642000,
+			"h264-decode-encode": 1060000,
+			"opus-decode": 283000,
+			"opus-decode-encode": 771000,
+			"aac-decode": 332000,
+			"aac-decode-encode": 458000,
+			"aec-process": 205000
 		},
 		"aarch64": {
-			"h264-syntax": 118000,
-			"h264-decode": 418000,
-			"h264-decode-encode": 675000,
-			"opus-decode": 193000,
-			"opus-decode-encode": 549000,
-			"aac-decode": 203000,
-			"aac-decode-encode": 262000,
-			"aec-process": 93000
+			"h264-syntax": 87000,
+			"h264-decode": 387000,
+			"h264-decode-encode": 705000,
+			"opus-decode": 201000,
+			"opus-decode-encode": 542000,
+			"aac-decode": 197000,
+			"aac-decode-encode": 259000,
+			"aec-process": 91000
 		}
 	},
 	"wasm": {
 		"h264-decode": {
-			"opt": 272000,
-			"brotli": 101000
+			"opt": 259000,
+			"brotli": 100000
 		},
 		"h264-decode-simd128": {
-			"opt": 291000,
-			"brotli": 105000
+			"opt": 285000,
+			"brotli": 104000
 		},
 		"h265-decode-simd128": {
-			"opt": 368000,
-			"brotli": 138000
+			"opt": 382000,
+			"brotli": 142000
 		},
 		"opus-decode-simd128": {
-			"opt": 164000,
-			"brotli": 69000
+			"opt": 167000,
+			"brotli": 75000
 		},
 		"opus-decode-encode-simd128": {
-			"opt": 342000,
-			"brotli": 160000
+			"opt": 375000,
+			"brotli": 169000
 		},
 		"aac-decode-simd128": {
-			"opt": 185000,
-			"brotli": 81000
+			"opt": 184000,
+			"brotli": 80000
 		},
 		"aac-decode-encode-simd128": {
-			"opt": 212000,
-			"brotli": 91000
+			"opt": 214000,
+			"brotli": 92000
 		},
 		"aec-process-simd128": {
 			"opt": 80000,
-			"brotli": 32000
+			"brotli": 33000
 		},
 		"yuv-simd128": {
-			"opt": 69000,
-			"brotli": 22000
+			"opt": 119000,
+			"brotli": 25000
 		}
 	}
 }

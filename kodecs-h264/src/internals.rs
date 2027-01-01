@@ -13,6 +13,7 @@ use crate::decode::deblock::Edge;
 use crate::decode::intra::{self, Edges};
 pub use crate::decode::mc::Kernels as Set;
 use crate::decode::mc::{Kernels, PAD, Plane, Write};
+#[cfg(mir2rs_test_sets)]
 pub use crate::decode::mc::{Vectors, with_vectors};
 use crate::decode::transform;
 use crate::encode::cavlc as write_cavlc;

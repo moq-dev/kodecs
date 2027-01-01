@@ -502,7 +502,13 @@ fn handles_are_unwind_safe() {
 		check::<crate::decode::SliceData>();
 		check::<crate::decode::CodingTreeUnit>();
 		check::<crate::decode::Picture>();
-		check::<crate::decode::Segment<'_, '_>>();
+		check::<crate::decode::Reconstruction>();
+		check::<crate::decode::Filter>();
+		check::<crate::decode::Factors>();
+		check::<crate::decode::Residual>();
+		check::<crate::decode::Frame>();
+		check::<crate::decode::References>();
+		check::<crate::decode::Inter>();
 	}
 }
 

@@ -13,7 +13,7 @@ use ctr::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
-use std::{fmt, num::NonZeroUsize, panic::RefUnwindSafe};
+use std::{fmt, num::NonZeroUsize};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The master key and salt for one direction.
@@ -326,9 +326,6 @@ pub struct SrtpReceiver {
 	sources: Vec<Source>,
 	limit: NonZeroUsize,
 }
-
-// The windows are opaque handles, which only `&mut self` changes, and they never panic.
-impl RefUnwindSafe for SrtpReceiver {}
 
 impl fmt::Debug for SrtpReceiver {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

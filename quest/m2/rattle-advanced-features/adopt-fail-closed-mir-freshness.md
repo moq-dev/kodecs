@@ -8,10 +8,10 @@ Rattle crates' `build.rs` guards, and negative freshness tests on top of
 `snek-v0.3.0` (which ships `kixel-ai/snek#691`), while verifying and retaining
 the `.gitattributes`, `just/rattle.py:workspace()`, and `quest.toml` baseline
 landed by
-[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md).
+bump-snek-v0-3-0.
 
 Non-goals: bumping the `snek` pin itself (owned by
-[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md));
+bump-snek-v0-3-0);
 duplicating hand-written SHA-256 hashers across all 13 `build.rs` scripts or
 publishing a shared build-helper crate to crates.io (full SHA-256 verification
 of `manifest.sha256` and `mir/sources.sha256` runs once in `just/rattle.py`
@@ -23,7 +23,7 @@ tarballs and `snek rs emit` checks Git builds); or modifying `snek` upstream.
 Decided 2026-12-30 (afk, `/quest-afk`):
 
 - ✅ Keep `#879` as its own `[S]` quest rather than folding it into
-  [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md),
+  bump-snek-v0-3-0,
   so updating all 13 `build.rs` guards plus centralized SHA-256 verification
   and negative tests lands cleanly after the pin bump.
 
@@ -32,13 +32,13 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 
 - ✅ Replace the satisfied `## Waiting` on `kixel-ai/snek#691` (shipped in
   `snek-v0.3.0`) with `## Required` on
-  [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md),
+  bump-snek-v0-3-0,
   which lands the minimal `.gitattributes`, `workspace()` copy, and
   `quest.toml` triggers needed by `snek-v0.3.0` (rejected: folding `#879` into
   `bump-snek-v0-3-0.md`, which bloats the pin bump).
 
 1. **Verify and retain root `.gitattributes`, `quest.toml`, and `just/rattle.py:workspace()`**:
-   - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
+   - bump-snek-v0-3-0
      lands the minimal `.gitattributes` rule (`rattle/** -text` after
      `* text=auto eol=lf` at `.gitattributes:1`), the `.gitattributes` copy in
      `just/rattle.py:workspace()` (`just/rattle.py:282`, beside
@@ -157,10 +157,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, and negative freshness tests.
-
-## Required
-
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - pins `snek-v0.3.0` (which ships `kixel-ai/snek#691`) and lands the minimal `.gitattributes`, `workspace()` copy, and `quest.toml` triggers
 
 ## Closes
 

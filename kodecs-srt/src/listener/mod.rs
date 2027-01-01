@@ -6,7 +6,6 @@ pub use statistics::ListenerStatistics;
 use std::{
 	collections::{BTreeSet, HashMap, VecDeque},
 	net::{IpAddr, SocketAddr},
-	panic::RefUnwindSafe,
 	time::Duration,
 };
 
@@ -169,9 +168,6 @@ pub struct Listener {
 	/// The latest time any call gave.
 	now: Instant,
 }
-
-// The Rattle core keeps plain values behind an `UnsafeCell`, which no shared reference writes to.
-impl RefUnwindSafe for Listener {}
 
 /// The answer to a handshake, until it is sent.
 #[derive(Debug)]

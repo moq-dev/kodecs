@@ -179,7 +179,6 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
 
 ## Related
 
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - baseline `snek-v0.3.0` pin bump
 - [#843](https://github.com/moq-dev/kodecs/pull/843) - open `release-plz` release PR to settle before cutover
 - [#743](https://github.com/moq-dev/kodecs/issues/743) - unrelated `mir.moq.dev` 404 edge-cache alert (not closed by this quest)
 - [kixel-ai/snek#761](https://github.com/kixel-ai/snek/issues/761) - multi-root and hyphenated crate directory support

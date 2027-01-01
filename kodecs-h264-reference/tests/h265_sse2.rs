@@ -1,7 +1,8 @@
 //! kodecs-h265's SSE2 path over the conformance streams, which `h265_decode.rs` decodes with AVX2 on CPUs that have it. The choice is
-//! the whole process's, so this is a test binary of its own.
+//! the whole process's, so this is a test binary of its own. Only a build with
+//! `--cfg mir2rs_test_sets`, which `just reference` makes for it, can force SSE2.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_arch = "x86_64", mir2rs_test_sets))]
 
 mod h265_streams;
 

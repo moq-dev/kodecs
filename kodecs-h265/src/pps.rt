@@ -439,19 +439,24 @@ pub struct Pps {
     pub qp_bd_offset_y: u32,
 }
 
+/// Resolves HEVC's scaling-list fall-back rule (7.4.3.3.1) from whether the SPS enables lists, the PPS's own and the SPS's.
+pub fn scaling_lists(enabled: bool, pps: Option<ScalingLists>, sps: Option<ScalingLists>) -> Option<ScalingLists> {
+    if !enabled {
+        return None;
+    }
+    match (pps, sps) {
+        (Some(lists), _) => Some(lists),
+        (None, Some(lists)) => Some(lists),
+        (None, None) => Some(ScalingLists::inferred()),
+    }
+}
+
 impl Pps {
     /// Resolves HEVC's scaling-list fall-back rule (7.4.3.3.1). `None` is
     /// returned only when scaling lists are disabled in the SPS.
     pub fn scaling_lists(&self, sps: &Sps) -> Option<ScalingLists>
     {
-        if !sps.scaling_list_enabled {
-            return None;
-        }
-        match (&self.scaling_list, &sps.scaling_list) {
-            (Some(lists), _) => Some(*lists),
-            (None, Some(lists)) => Some(*lists),
-            (None, None) => Some(ScalingLists::inferred()),
-        }
+        scaling_lists(sps.scaling_list_enabled, self.scaling_list, sps.scaling_list)
     }
 
     /// The id of a set that may be wrong after it.

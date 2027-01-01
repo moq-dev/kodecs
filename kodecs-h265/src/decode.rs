@@ -9,7 +9,6 @@
 //! [`Decoder`] is all of this that is public. What else can be reached is only for the crate's own examples and benchmarks.
 
 use std::fmt;
-use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use crate::{Nalu, ParseError, Pps, ScalingLists, SliceHeader, Sps, api};
 
@@ -254,13 +253,9 @@ impl Default for Residual {
 	}
 }
 
-// The translated handles hold raw cells, but change only through `&mut self`, and their code never panics.
-macro_rules! unwind_safe {
+macro_rules! opaque_debug {
 	($($name:ty),*) => {
 		$(
-			impl UnwindSafe for $name {}
-			impl RefUnwindSafe for $name {}
-
 			impl fmt::Debug for $name {
 				fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 					f.debug_struct(stringify!($name)).finish_non_exhaustive()
@@ -270,7 +265,7 @@ macro_rules! unwind_safe {
 	};
 }
 
-unwind_safe!(
+opaque_debug!(
 	SliceData,
 	CodingTreeUnit,
 	Picture,

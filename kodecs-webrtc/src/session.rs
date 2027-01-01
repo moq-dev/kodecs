@@ -13,7 +13,6 @@ use std::{
 	fmt,
 	net::SocketAddr,
 	num::NonZeroUsize,
-	panic::{RefUnwindSafe, UnwindSafe},
 	sync::Arc,
 	time::{Duration, Instant},
 };
@@ -196,10 +195,6 @@ fn room(needed: usize) -> Option<Vec<u8>> {
 	room.resize(needed, 0);
 	Some(room)
 }
-
-// Every operation on the core is proven not to panic, and nothing here is shared.
-impl RefUnwindSafe for Session {}
-impl UnwindSafe for Session {}
 
 impl fmt::Debug for Session {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

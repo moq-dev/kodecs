@@ -26,8 +26,8 @@
 
 include!(concat!(env!("OUT_DIR"), "/generated/private.rs"));
 
-// Generated handles own mutable Rattle state behind `UnsafeCell`. Shared
-// methods are observational and mutating operations require `&mut`.
+// mir2rs asserts this of a handle only if it owns nothing that could change through a `&`. MIR has just an address for the
+// `&'static [u8; N]` of SILK's codebooks, so it can't tell. Those are constants, and every change takes `&mut`.
 impl std::panic::RefUnwindSafe for api::Streams {}
 impl std::panic::RefUnwindSafe for api::OpusEncoder {}
 

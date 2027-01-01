@@ -2,13 +2,13 @@
 
 pub use crate::api::{Area, Weight, average, chroma, luma, scalar_blend, scalar_chroma, scalar_luma, weigh};
 
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, all(fuzzing, mir2rs_test_sets)))]
 pub(crate) mod check;
 #[cfg(test)]
 mod test;
 
 /// The vectors that the generated runtime picks.
-#[cfg(any(test, fuzzing, feature = "internals"))]
+#[cfg(any(test, all(mir2rs_test_sets, any(fuzzing, feature = "internals"))))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vectors {
 	/// SSE2 alone, forced on an x86-64 CPU that has AVX2.
@@ -21,7 +21,7 @@ pub enum Vectors {
 ///
 /// The choice is the whole process's, so callers take turns, and must not nest. A thread outside `check` may run either path
 /// meanwhile, which compute the same samples.
-#[cfg(any(test, fuzzing, feature = "internals"))]
+#[cfg(any(test, all(mir2rs_test_sets, any(fuzzing, feature = "internals"))))]
 pub fn each_vectors(mut check: impl FnMut(Vectors)) {
 	use std::sync::{Mutex, PoisonError};
 

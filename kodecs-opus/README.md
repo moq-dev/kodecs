@@ -94,10 +94,10 @@ reset, and DSP paths are certified `no_more`. The Rust wrappers allocate their c
 at construction too, so no encode or decode allocates.
 
 The pitch correlations, CELT pulse search, tonality network and SILK delayed-decision
-quantizer use explicit SIMD lanes. The generated code uses each target's baseline
-instruction set. Per-function AVX2 dispatch will be revisited with snek-v0.3.0.
-Independent lags
-and outputs keep each sum in scalar order, and the pulse search resolves ties in bin order
+quantizer use explicit SIMD lanes. On x86-64 the generated
+code picks AVX2 and FMA at runtime for the functions that use them, with a shared choice for
+the whole FFT, and runs SSE2 otherwise. Other targets use their baseline instruction set.
+Independent lags and outputs keep each sum in scalar order, and the pulse search resolves ties in bin order
 to preserve bit-exact agreement with scalar libopus.
 
 The port covers libopus's non-ML core: the 1.5 and 1.6 neural features (DRED, Deep PLC,

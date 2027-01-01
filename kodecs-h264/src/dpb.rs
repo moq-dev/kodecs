@@ -44,7 +44,6 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use crate::api;
 use crate::syntax::{Error, Marking, Mmco, Modification, PicOrderCnt, SliceHeader, SliceType, Sps};
@@ -226,10 +225,6 @@ pub struct Dpb<H> {
 	handles: Box<[Option<H>; SLOTS]>,
 	lsb: bool,
 }
-
-// `Core` is a plain value behind an `UnsafeCell`, which no shared reference writes to.
-impl<H: UnwindSafe> UnwindSafe for Dpb<H> {}
-impl<H: RefUnwindSafe> RefUnwindSafe for Dpb<H> {}
 
 impl<H: Clone> Clone for Dpb<H> {
 	fn clone(&self) -> Self {

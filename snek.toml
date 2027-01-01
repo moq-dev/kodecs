@@ -1,23 +1,31 @@
-crates_dir = "rattle"
+crates-dir = "rattle"
 repository = "moq-dev/kodecs"
-mir_url = "https://mir.moq.dev"
+mir-url = "https://mir.moq.dev"
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 
 # The Nix shells and Windows Nightly install this release using all four
 # SHA256SUMS entries in nix/<release-tag>.json. Update them together.
 [upstream.snek]
-url = "https://github.com/kixel-ai/rattle2"
-pins = { "snek-v0.2.0" = "b8be3f3bb5951f0e482e4121be6db2e2745bc4f5" }
+url = "https://github.com/kixel-ai/snek"
+pins = { "snek-v0.3.0" = "d365086ff6a24bdb2ec04ad92686643d0d7663aa" }
 
-# The Rattle that release proves with. Each proving host pins its compiler and proven standard
-# library, and every `mir/sources.sha256` attests them all, so either host writes the same records.
+# The Rattle that release proves with. Each proving host pins its compiler, its proven standard
+# library, and the hash of every file in that bundle. `mir/sources.sha256` attests only the commit
+# and the library's sources, so any of these hosts writes the same records.
 [rattle]
-commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+commit = "02de178b9799f273b1f11f84d6f565fd8d326263"
 
 [rattle.hosts.x86_64-linux]
-compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
-stdlib = "ed0eff63bc4401008137d0b09a4d79fef21ee8188d606429ac89f46112bdb6aa"
+compiler = "25a3940b57e9a25d235044d48c39a8138f59a3fd089693214806438998d8fd64"
+stdlib = "852cb01cb44b8a28d4e028cf26ba80158e66c068c591477698773abb26357c47"
+manifest = "67989e68802f9173360e779e05470f325068b1f197ec52fb2c105436a2189dba"
 
 [rattle.hosts.aarch64-linux]
-compiler = "26943cbedefc84d665db0a9440f908d2c5ba12fa1db990ce7d9839179cf78327"
-stdlib = "65942464a24bdfb82a41ad47abd37f12975e04d738e6b1383d905aec8e779a9d"
+compiler = "3778dbb6ce548530f7918a315d531272d29c4626d535b08f36b1de11710a922b"
+stdlib = "d5165d15127082d4987f7ff7b9d4bf0522b19e433ab374f5a9f2a775275934e2"
+manifest = "a56ef5ba9ce7d4b990083d47763a0b14ba6d1194167bb60c4a7575f6f1f46b3d"
+
+[rattle.hosts.aarch64-darwin]
+compiler = "33302ba6e5e811150b1213bc8830bfbdab4272d8a60b0a5e83bae7ee85c99d2e"
+stdlib = "f70e16e14543c7eaecbe1d9083fe3d97486298483a8b37b1b5b20d59b6f67a3e"
+manifest = "bfd932625486dd5a2bd805d3dff35d189e3f5af7c531eea1557bf532d5790f75"

@@ -341,7 +341,7 @@ def check(root):
                     errors.append(f"{path}: depends on {name}, but no crate here takes a MoQ crate")
     for path in sorted(UNSAFE - allowed):
         errors.append(f"{path}: has no unsafe, so drop it from UNSAFE")
-    # Until mir2rs asserts it: https://github.com/kixel-ai/snek/issues/699
+    # mir2rs implements it only for the handles whose every field it can tell about.
     for crate in crates:
         if crate.startswith("kodecs-") and crate not in unwind:
             errors.append(f"{crate}: assert in a test that its public types are RefUnwindSafe")

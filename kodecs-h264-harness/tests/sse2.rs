@@ -1,6 +1,7 @@
-//! Check the SSE2 path even on AVX2 CPUs, isolated from the default vector tests.
+//! Check the SSE2 path even on AVX2 CPUs, isolated from the default vector tests. Only a build
+//! with `--cfg mir2rs_test_sets`, which `just test` makes for this binary, can force it.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_arch = "x86_64", mir2rs_test_sets))]
 
 use kodecs_h264::internals::{self, Vectors};
 use kodecs_h264_harness::conformance::{self, Archive};

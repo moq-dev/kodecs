@@ -1,9 +1,7 @@
-"""Focused tests for the Rattle materialization workaround."""
+"""Focused tests for which Rattle crates a change proves and packages."""
 
 import importlib.util
-import os
 import subprocess
-import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -111,41 +109,6 @@ class Scope(unittest.TestCase):
             with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, stderr=error)), \
                     self.assertRaises(SystemExit):
                 rattle.missing_mir(CRATES, Path("."))
-
-
-class RestoreNonExhaustive(unittest.TestCase):
-    def test_restores_enums_and_generic_structs(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            crate = Path("kodecs-test")
-            source = root / crate / "src"
-            generated = root / "generated"
-            source.mkdir(parents=True)
-            generated.mkdir()
-            (source / "types.rt").write_text(
-                "#[non_exhaustive]\n#[derive(Clone)]\npub enum Error { Eof }\n"
-                "#[non_exhaustive]\n#[derive(Clone)]\npub struct Nalu<'a> { raw: &'a [u8] }\n",
-                encoding="utf-8",
-            )
-            (generated / "api.rs").write_text(
-                "/// `kodecs_test::types::Error`.\npub enum Error { Eof }\n"
-                "/// `kodecs_test::types::Nalu`.\npub struct Nalu<'a> { raw: &'a [u8] }\n",
-                encoding="utf-8",
-            )
-
-            previous = Path.cwd()
-            os.chdir(root)
-            try:
-                rattle.restore_non_exhaustive(crate, generated)
-            finally:
-                os.chdir(previous)
-
-            self.assertEqual(
-                (generated / "api.rs").read_text(encoding="utf-8"),
-                "/// `kodecs_test::types::Error`.\n#[non_exhaustive]\npub enum Error { Eof }\n"
-                "/// `kodecs_test::types::Nalu`.\n#[non_exhaustive]\npub struct Nalu<'a> { raw: &'a [u8] }\n",
-            )
-
 
 
 if __name__ == "__main__":

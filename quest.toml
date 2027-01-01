@@ -56,6 +56,7 @@ paths = [
     # A changed manifest runs the harness tests, which build the codecs.
     "inputs/",
     "**/snek.toml",
+    ".gitattributes",
     "just/rattle.just",
     "just/rattle.py",
 ]
@@ -72,7 +73,7 @@ exclude_units = [
     "*-harness", "kodecs-h264-reference", "kodecs-nvenc",
     "kodecs-alsa", "kodecs-pipewire", "kodecs-v4l",
 ]
-inputs = ["just/rattle.just", "just/rattle.py", "snek.toml"]
+inputs = [".gitattributes", "just/rattle.just", "just/rattle.py", "snek.toml"]
 run = "just rattle-package $QUEST_UNITS"
 
 # Cargo cannot see the Rattle-only dependency. Its users' Cargo dependents inherit these inputs.

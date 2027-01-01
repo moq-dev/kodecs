@@ -58,12 +58,12 @@ pub fn stream(data: &[u8]) {
 	}
 }
 
-#[cfg(feature = "decode")]
+#[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 pub use crate::decode::mc::check::Memory;
 
 /// Compares the kernels with their scalar twins, with each of this CPU's vectors. The first byte of `data` picks between those of
 /// intra prediction and residuals, of the loop filters, and of inter prediction, whose buffers are placed in `memory`.
-#[cfg(feature = "decode")]
+#[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
 	match data {
 		[pick, rest @ ..] if pick & 3 == 2 => crate::decode::mc::each_vectors(|_| filter_kernels(rest)),
@@ -74,7 +74,7 @@ pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
 }
 
 /// The first bytes of `data` pick a block, and the others are its samples.
-#[cfg(feature = "decode")]
+#[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 fn inter_kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
 	use crate::decode::mc;
 
@@ -497,13 +497,13 @@ impl Account {
 }
 
 /// How many bytes [`filter_kernels`] takes.
-#[cfg(feature = "decode")]
+#[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 pub(crate) const FILTER_BYTES: usize = 48 + 7;
 
 /// Deblocks an edge and offsets some samples with the kernels, checking both against their scalar twins.
 ///
 /// The first bytes are samples, and the others the limits and the offsets.
-#[cfg(feature = "decode")]
+#[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 pub(crate) fn filter_kernels(data: &[u8]) {
 	use crate::decode::{deblock_edge, sao_samples, scalar};
 
@@ -534,7 +534,7 @@ pub(crate) fn filter_kernels(data: &[u8]) {
 /// Predicts a block and adds a residual to it with the kernels, checking both against their scalar twins.
 ///
 /// The first bytes choose the block, the next its neighbours and the rest its levels.
-#[cfg(feature = "decode")]
+#[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 pub(crate) fn intra_kernels(data: &[u8]) {
 	use crate::ScalingLists;
 	use crate::decode::{Coefficient, Factors, Kind, LINE, Residual, predict, scalar};

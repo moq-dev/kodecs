@@ -17,7 +17,7 @@ fn start_codes() {
 	#[cfg(all(
 		target_arch = "x86_64",
 		target_feature = "sse2",
-		not(target_feature = "avx2"),
+		not(all(target_feature = "avx2", target_feature = "fma")),
 		not(mir2rs_scalar)
 	))]
 	assert_eq!(

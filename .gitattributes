@@ -1,4 +1,6 @@
 * text=auto eol=lf
+# `snek prove --write` hashes these bytes, here and in just/rattle.py's staged tree, and requires this.
+rattle/** -text
 # Raw test and fuzz inputs, which may hold CR bytes.
 **/tests/data/** -text
 **/tests/fuzz-regressions/** -text

@@ -19,7 +19,7 @@ Non-goals: replacing `release-plz` publishing or deleting `.release-plz.toml`
 (owned by
 [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md));
 bumping the `snek` pin to `snek-v0.3.0` (owned by
-[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)) or
+bump-snek-v0-3-0) or
 `snek-v0.4.0` / migrating multi-root `crates = [...]` and retiring
 `just/rattle.py` staging (owned by
 [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md));
@@ -44,7 +44,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
   and `just/rattle.py` staging retirement to
   [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md)
   (and `restore_non_exhaustive` removal to
-  [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)),
+  bump-snek-v0-3-0),
   make this quest require `bump-snek-v0-4-0-multi-root.md`, and drop its
   redundant `## Waiting` section and duplicate layout/`restore_non_exhaustive`
   sub-steps (rejected: folding `#988` here into an `[L]` monolith).
@@ -141,7 +141,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 ## Related
 
 - [#942](https://github.com/moq-dev/kodecs/issues/942) - umbrella issue for adopting `snek release` (closed by Stage 2)
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - `snek-v0.3.0` pin bump landing `rpkg` schema v3 and `kixel-ai/snek#783`/`#799` `#[non_exhaustive]` preservation
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - prerequisite `snek-v0.4.0` pin bump and multi-root `crates = [...]` migration
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - Stage 2 cutover replacing `release-plz` and deleting `.release-plz.toml`
 - [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness checks

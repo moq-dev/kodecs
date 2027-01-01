@@ -2,6 +2,7 @@ deps = ["rbsp"]
 
 # The Rust that `snek rs` makes of its MIR, for bootstrapping.
 [rs]
+no-interp-reason = "The typed API takes no byte input, so the drivers in `interpreted` replay what it runs."
 avx2 = true
 test-32bit = true
 # What safe Rust can call.
@@ -42,6 +43,7 @@ exports = [
   "kodecs_h265::sps::impl-Sps::peek_id",
   "kodecs_h265::sps::visible_rectangle",
   "kodecs_h265::sps::max_dpb_size",
+  "kodecs_h265::pps::scaling_lists",
   "kodecs_h265::sps::dpb_sequence",
   "kodecs_h265::dpb::impl-Core::new",
   "kodecs_h265::dpb::impl-Core::copy",

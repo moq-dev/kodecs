@@ -177,8 +177,8 @@ nix develop --command just test            # tests, doctests, and lints of test,
 nix develop --command just ci              # like the queue, check changed crates since origin/main and their dependents
 nix develop --command just ci --all --no-cache --no-phases  # run the full gate as Nightly does on Linux
 nix develop --command just fix             # auto-fix lint, sort, shear, and formatting issues
-nix develop --command just rattle-check    # fetch/verify MIR, proving unpublished changes on Linux
-nix develop --command just rattle-prove    # refresh tracked mir/ records on x86-64 or ARM64 Linux
+nix develop --command just rattle-check    # fetch/verify MIR, proving unpublished changes
+nix develop --command just rattle-prove    # refresh tracked mir/ records on x86-64 or ARM64 Linux, or ARM64 macOS
 nix develop --command just rattle-package  # test materialized crates.io archives offline with plain Cargo
 
 # Reference, fuzzing, benchmarks and semver

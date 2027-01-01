@@ -49,10 +49,6 @@ pub struct Clock {
 	discarded: bool,
 }
 
-// Both the timeline and the graduated HEVC parser use UnsafeCell for
-// owned state. Only exclusive access to Clock can change either one.
-impl std::panic::RefUnwindSafe for Clock {}
-
 impl Default for Timeline {
 	fn default() -> Self {
 		Self::new()

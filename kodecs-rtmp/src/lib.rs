@@ -44,17 +44,6 @@
 // Rattle proves its MIR, while the handwritten protocol and session shells remain safe Rust.
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
-// mir2rs uses UnsafeCell for owned state. Shared methods only inspect that
-// state, and every operation that changes or frees it needs exclusive access.
-#[cfg(any(test, feature = "fuzz"))]
-impl std::panic::RefUnwindSafe for api::Encoder {}
-impl std::panic::RefUnwindSafe for api::Assembler {}
-impl std::panic::RefUnwindSafe for api::Handshake {}
-impl std::panic::RefUnwindSafe for api::Outgoing {}
-impl std::panic::RefUnwindSafe for api::Link {}
-impl std::panic::RefUnwindSafe for api::ClientSession {}
-impl std::panic::RefUnwindSafe for api::ServerSession {}
-
 #[cfg(test)]
 mod test;
 

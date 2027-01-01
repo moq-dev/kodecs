@@ -1,6 +1,10 @@
 # Proven Opus codec, and what its tests and benchmarks run alone.
 [rs]
+no-interp-reason = "The typed API takes no byte input, so the drivers in `interpreted` replay what it runs."
 test-32bit = true
+# The range coder and the bit allocation stay one copy. Without its root, the FFT would pick its vectors again in each butterfly.
+avx2 = "leaves"
+avx2-roots = ["kodecs_opus::celt::fft::fft480"]
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 exports = [
   "kodecs_opus::encoder::impl-Checkpoint::new",

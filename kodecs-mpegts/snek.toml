@@ -1,6 +1,7 @@
 deps = ["rbsp"]
 
 [rs]
+no-interp-reason = "The typed API has no byte-input driver yet. Cargo tests and Miri run its Rust."
 test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7"]
 exports = [

@@ -1,15 +1,15 @@
 //! Reference planes and the safe boundary to Rattle motion compensation (8.4.2.2).
 #![forbid(unsafe_code)]
 
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, all(fuzzing, mir2rs_test_sets)))]
 pub mod fuzz;
 mod interpolate;
 pub use interpolate::*;
 #[cfg(test)]
 mod tests;
-#[cfg(any(test, fuzzing, feature = "internals"))]
+#[cfg(any(test, all(mir2rs_test_sets, any(fuzzing, feature = "internals"))))]
 mod vectors;
-#[cfg(any(test, fuzzing, feature = "internals"))]
+#[cfg(any(test, all(mir2rs_test_sets, any(fuzzing, feature = "internals"))))]
 pub use vectors::*;
 
 pub use crate::api::Plane;

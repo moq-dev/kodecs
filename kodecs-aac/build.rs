@@ -17,9 +17,12 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	println!("cargo::rerun-if-changed=mir/rpkg.sha256");
 	println!("cargo::rerun-if-changed=snek.toml");
-	let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+	let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+	// `snek rs emit` owns this whole folder, and refuses one with any other file.
+	let out = out_dir.join("generated");
 	let generated = PathBuf::from("src/generated");
 	if generated.exists() {
 		println!("cargo::rerun-if-changed=src/generated");
@@ -38,6 +41,7 @@ fn main() {
 			fs::read("snek.toml").unwrap(),
 			fs::read(generated.join("snek.toml")).unwrap()
 		);
+		fs::create_dir_all(&out).unwrap();
 		for file in ["api.rs", "mir.rs", "rt.rs", "simd.rs"] {
 			fs::write(out.join(file), fs::read(generated.join(file)).unwrap()).unwrap();
 		}
@@ -104,16 +108,21 @@ fn main() {
 	}
 	// mir2rs uses crate-relative paths. Keep the generated API private and
 	// re-export only the stable surface from the Rust shell.
-	fs::write(
-		out.join("modules.rs"),
-		r#"
-pub(crate) mod api;
-pub(crate) mod mir;
-#[allow(dead_code, improper_ctypes_definitions, unused_imports, unused_macros, reason = "shared mir2rs runtime")]
-pub(crate) mod rt;
-#[allow(dead_code, unexpected_cfgs, unused_unsafe, reason = "shared mir2rs SIMD dispatch")]
-pub(crate) mod simd;
-"#,
-	)
-	.unwrap();
+	let mut modules = String::new();
+	for (module, allow) in [
+		("api", ""),
+		("mir", ""),
+		(
+			"rt",
+			"#[allow(dead_code, improper_ctypes_definitions, unused_imports, unused_macros, reason = \"shared mir2rs runtime\")]",
+		),
+		(
+			"simd",
+			"#[allow(dead_code, unused_unsafe, reason = \"shared mir2rs SIMD dispatch\")]",
+		),
+	] {
+		let path = out.join(format!("{module}.rs"));
+		modules.push_str(&format!("{allow}\n#[path = {path:?}]\npub(crate) mod {module};\n"));
+	}
+	fs::write(out_dir.join("modules.rs"), modules).unwrap();
 }

@@ -15,6 +15,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() -> std::io::Result<()> {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
 	for path in ["mir", "snek.toml", "proofs"] {
 		println!("cargo::rerun-if-changed={path}");

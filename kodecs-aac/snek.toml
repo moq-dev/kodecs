@@ -2,6 +2,7 @@
 deps = ["rbsp"]
 
 [rs]
+no-interp-reason = "The typed API takes no byte input, so the drivers in `interpreted` replay what it runs."
 test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 avx2 = true

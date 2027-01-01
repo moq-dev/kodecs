@@ -37,14 +37,6 @@ mod writer;
 pub use error::{Error, FourCC, Result};
 pub use inspect::{Audio, Defaults, Esds, Fragment, FragmentTrack, Init, SampleEntry, Track, Visual};
 
-// These handles contain generated `UnsafeCell` state. Shared generated methods
-// inspect it, and all state-changing methods require exclusive access.
-impl std::panic::RefUnwindSafe for api::Budget {}
-impl std::panic::RefUnwindSafe for api::Timeline {}
-impl std::panic::RefUnwindSafe for api::Recording {}
-impl std::panic::RefUnwindSafe for api::Recovery {}
-impl std::panic::RefUnwindSafe for api::Stream {}
-
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

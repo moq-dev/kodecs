@@ -10,7 +10,7 @@ Pure crates (codecs, containers, sans-IO protocols) run on native Rattle cores p
 
 - **OOM atomicity**: `fallible_allocations` only proves no abort—never swallow OOM, return truncated `Ok`, or leave state half-mutated on allocation failure (allocate before mutating, or roll back).
 - **Attached proofs & oracle-backed tests**: Attach `.antt` specs directly to shipped entry points. Rattle proofs stop at 64-bit MIR: test generated Rust (including SSE2/AVX2/NEON/wasm32 scalar-vs-SIMD and 32-bit parity) and thin shells against an oracle (interpreter cases or reference codec), never panic-only replay.
-- **MIR freshness**: Never hand-merge `mir/` records; after editing `.rt`/`.antt`/recorded inputs or merging `origin/main`, rerun `just rattle-prove` on x86-64 or ARM64 Linux and commit updated `mir/` records with the sources. `just rattle-check` verifies cached or public HTTPS objects (proving unpublished digests locally on Linux); only protected `main` release uploads MIR.
+- **MIR freshness**: Never hand-merge `mir/` records; after editing `.rt`/`.antt`/recorded inputs or merging `origin/main`, rerun `just rattle-prove` on x86-64 or ARM64 Linux, or ARM64 macOS, and commit updated `mir/` records with the sources. `just rattle-check` verifies cached or public HTTPS objects (proving unpublished digests locally on those hosts); only protected `main` release uploads MIR.
 - **Upstream issues**: File language, compiler, stdlib, SIMD/intrinsics, or prover gaps on `kixel-ai/rattle`, and `snek`, translation (`mir2rs`, `mir2llvm`), FFI, or packaging gaps on `kixel-ai/snek`.
 
 # Rules

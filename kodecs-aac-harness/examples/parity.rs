@@ -1,6 +1,7 @@
 //! Replay exactly what the Rattle interpreter ran, including on bare wasm32.
 #![forbid(unsafe_code)]
 
+#[cfg(mir2rs_test_sets)]
 use kodecs_aac::internals::allow_avx2;
 use kodecs_aac::{ChannelLayout, Encoder, SampleRate};
 
@@ -136,8 +137,10 @@ fn check(function: &str) {
 }
 
 fn main() {
+	#[cfg(mir2rs_test_sets)]
 	allow_avx2(false);
 	replay();
+	#[cfg(mir2rs_test_sets)]
 	if allow_avx2(true) {
 		replay();
 	}

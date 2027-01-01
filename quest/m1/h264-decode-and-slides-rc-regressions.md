@@ -11,7 +11,7 @@ Constrained Baseline `slides-1080p/6000k` rate-control inversion is fixed in PR
 Non-goals: relaxing bit-exact conformance or introducing handwritten `unsafe`
 SIMD; blocking the encoder frontier PRs (`#938`, `#939`); fixing `x86_64`
 binary-size bloat from crate-wide `avx2 = true` (owned by
-[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) via
+bump-snek-v0-3-0 via
 `avx2-roots`).
 
 ## Plan
@@ -74,5 +74,4 @@ Decided 2026-12-31 (agent, PR #951):
 
 ## Related
 
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - reclaims `x86_64` H.264 binary size bloat via `avx2-roots`
 - [kixel-ai/snek#846](https://github.com/kixel-ai/snek/issues/846) - tracks the remaining generated `mir2rs` decoder gap after the bisected Rattle ports

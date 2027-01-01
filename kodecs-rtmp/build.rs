@@ -17,6 +17,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	let out = Path::new(&env::var_os("OUT_DIR").expect("OUT_DIR")).to_owned();
 	let generated = if Path::new("Cargo.toml.orig").is_file() {
 		env::current_dir().expect("current directory").join("src/generated")
@@ -30,7 +31,7 @@ fn main() {
 		let file = generated.join(format!("{name}.rs"));
 		modules.push_str(&format!(
 			r#"
-#[allow(unsafe_code, unreachable_pub, dead_code, missing_docs, unused_imports, unused_macros, unused_unsafe, unexpected_cfgs, improper_ctypes_definitions, clippy::allow_attributes, clippy::allow_attributes_without_reason, reason = "private mir2rs translation and shared runtime")]
+#[allow(unsafe_code, unreachable_pub, dead_code, missing_docs, unused_imports, unused_macros, unused_unsafe, improper_ctypes_definitions, clippy::allow_attributes, clippy::allow_attributes_without_reason, reason = "private mir2rs translation and shared runtime")]
 #[path = {file:?}]
 mod {name};
 "#
@@ -70,10 +71,10 @@ fn emit(out: &Path) {
 		.current_dir("..")
 		.status()
 		.expect(
-			"Git builds require Python and the snek release that ../snek.toml pins, from https://github.com/kixel-ai/rattle2",
+			"Git builds require Python and the snek release that ../snek.toml pins, from https://github.com/kixel-ai/snek",
 		);
 	assert!(
 		status.success(),
-		"snek rs emit failed. After editing Rattle sources run just rattle-prove on x86-64 or ARM64 Linux"
+		"snek rs emit failed. After editing Rattle sources run just rattle-prove on x86-64 or ARM64 Linux, or ARM64 macOS"
 	);
 }

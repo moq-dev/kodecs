@@ -93,7 +93,7 @@ fetch-tests *crates:
 	if [[ $# == 0 || " $* " == *" kodecs-opus"?(-harness)" "* ]]; then
 		manifests+=(inputs/opus.txt)
 	fi
-	if [[ $# == 0 || " $* " =~ " kodecs-"(h264-harness|vaapi|nvenc)" " ]]; then
+	if [[ $# == 0 || " $* " =~ " kodecs-"(h264|h264-harness|vaapi|nvenc)" " ]]; then
 		manifests+=(inputs/h264-conformance.txt)
 	fi
 	if (( ${#manifests[@]} )); then
@@ -371,6 +371,10 @@ reference:
 		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
 		cargo test -p kodecs-h264-reference --all-targets --all-features --locked
+		# Only this build can force SSE2 on a CPU that has AVX2.
+		if [[ $(uname -m) == x86_64 ]]; then
+			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" cargo test -p kodecs-h264-reference --test h265_sse2 --locked
+		fi
 	'
 
 # Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`), or just
@@ -463,6 +467,20 @@ test-sandboxed *crates:
 		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
+		fi
+	fi
+	# Only a build with this cfg can force SSE2 on a CPU that has AVX2. No other build has the switch.
+	if [[ $(uname -m) == x86_64 ]]; then
+		forced=(swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} --)
+		if command -v cygpath > /dev/null; then forced=(cargo test); fi
+		if [[ " ${crates[*]} " == *" kodecs-aac"?(-harness)" "* ]]; then
+			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" "${forced[@]}" --package=kodecs-aac-harness --test=reference --locked
+		fi
+		if [[ " ${crates[*]} " == *" kodecs-h264"?(-harness)" "* ]]; then
+			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" "${forced[@]}" --package=kodecs-h264-harness --test=sse2 --locked
+		fi
+		if [[ " ${crates[*]} " == *" kodecs-opus"?(-harness)" "* ]]; then
+			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" "${forced[@]}" --package=kodecs-opus-harness --test=sse2 --locked
 		fi
 	fi
 	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a

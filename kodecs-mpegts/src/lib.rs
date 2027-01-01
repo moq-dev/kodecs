@@ -56,15 +56,6 @@ mod engine {
 }
 use engine::runtime::{mir, rt, simd};
 
-// mir2rs wraps owned state in UnsafeCell. Shared methods only read it.
-// Mutation and destruction require exclusive access.
-impl std::panic::RefUnwindSafe for engine::Input {}
-impl std::panic::RefUnwindSafe for engine::Routes {}
-impl std::panic::RefUnwindSafe for engine::Pictures {}
-impl std::panic::RefUnwindSafe for engine::Planner {}
-impl std::panic::RefUnwindSafe for engine::Cadence {}
-impl std::panic::RefUnwindSafe for engine::Lookahead {}
-
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

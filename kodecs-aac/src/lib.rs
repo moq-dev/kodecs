@@ -56,6 +56,7 @@ pub use config::{
 #[forbid(unsafe_code)]
 pub mod internals {
 	pub use crate::api::*;
+	#[cfg(mir2rs_test_sets)]
 	pub use crate::simd::allow_avx2;
 }
 

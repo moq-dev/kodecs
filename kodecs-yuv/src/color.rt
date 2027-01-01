@@ -78,21 +78,17 @@ pub fn store_half(to: &mut [u8], at: usize, lanes: u8x16)
 }
 
 /// Shifts each lane right, and puts zeros in its top.
-///
-/// Whether a shift is an instruction is up to the amounts, which the generated Rust compares for every lane. LLVM only
-/// settles that at compile time where it inlines the shift. For wasm, one of sixteen lanes is mostly too long for that, and
-/// such a call takes longer than all of the rest. One of eight never is.
 #[inline(always)]
 pub fn lower(lanes: u16x16, by: u16) -> u16x16
     requires { by ≤ 15 }
 {
-    of_doubles(doubles(lanes) >> Simd::splat(by as u32)) & Simd::splat(0xffff >> by)
+    lanes >> Simd::splat(by)
 }
 
 /// The low bytes of `low`, and those of `high` above them, which has to have nothing else.
 #[inline(always)]
 pub fn stack(low: u16x16, high: u16x16) -> u16x16 {
-    low | of_doubles(doubles(high) << Simd::splat(8))
+    low | (high << Simd::splat(8))
 }
 
 /// The low bytes of the lanes of both.

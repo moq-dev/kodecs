@@ -16,6 +16,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 	let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
 	println!("cargo::rerun-if-changed=mir");
@@ -41,24 +42,13 @@ fn main() {
 	// mir2rs uses crate-relative imports. Keep all four modules private.
 	let mut modules = String::new();
 	for name in ["api", "mir", "rt", "simd"] {
-		let mut file = dir.join(format!("{name}.rs"));
-		if name == "rt" {
-			// snek v0.1.1 emits a Rust 1.97 integer helper even for programs
-			// that never call it. Preserve the workspace's 1.91 floor.
-			let runtime = fs::read_to_string(&file).unwrap();
-			file = out.join("rt.rs");
-			fs::write(
-				&file,
-				runtime.replace("mask.isolate_lowest_one()", "mask & mask.wrapping_neg()"),
-			)
-			.unwrap();
-		}
+		let file = dir.join(format!("{name}.rs"));
 		// The generator ships its own allow attributes. Keep the exceptions
 		// local to the generated code, including platform-dependent lints.
 		modules.push_str(&format!(
 			r#"#[allow(
 	clippy::allow_attributes, clippy::allow_attributes_without_reason,
-	dead_code, unused_macros, unused_imports, unexpected_cfgs,
+	dead_code, unused_macros, unused_imports,
 	unused_unsafe, improper_ctypes_definitions,
 	reason = "generated mir2rs runtime",
 )]

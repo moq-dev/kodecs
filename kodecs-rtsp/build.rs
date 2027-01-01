@@ -18,6 +18,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).to_owned();
 	let generated = if Path::new("Cargo.toml.orig").is_file() {
 		env::current_dir().unwrap().join("src/generated")
@@ -35,7 +36,7 @@ fn main() {
 			r#"
 #[allow(
     unsafe_code, unreachable_pub, dead_code, unused_imports, unused_macros,
-    unused_unsafe, unexpected_cfgs, improper_ctypes_definitions,
+    unused_unsafe, improper_ctypes_definitions,
     clippy::allow_attributes, clippy::allow_attributes_without_reason,
     reason = "private mir2rs translation and shared runtime"
 )]
@@ -81,6 +82,6 @@ fn emit(out: &Path) {
 		.expect("Git builds require Python and snek in the dev shell");
 	assert!(
 		status.success(),
-		"snek rs emit failed. After editing Rattle sources run just rattle-prove on x86-64 Linux"
+		"snek rs emit failed. After editing Rattle sources run just rattle-prove on x86-64 or ARM64 Linux, or ARM64 macOS"
 	);
 }

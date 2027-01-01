@@ -40,6 +40,6 @@ mod unescape;
 
 pub use decoder::{AccessUnit, Config, Decoder, Decoding};
 pub use error::Error;
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, all(fuzzing, mir2rs_test_sets)))]
 pub use mc::fuzz::{Memory, kernels};
 pub use picture::{Picture, PlaneRef, Yuv420};

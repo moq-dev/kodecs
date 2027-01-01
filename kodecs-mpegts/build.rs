@@ -16,6 +16,7 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
 	println!("cargo::rustc-check-cfg=cfg(rattle_packaged)");
 	println!("cargo::rerun-if-changed=snek.toml");
 	println!("cargo::rerun-if-changed=mir/rpkg.sha256");
@@ -54,6 +55,6 @@ fn main() {
 		.expect("Git builds require Python and snek from the workspace dev shell");
 	assert!(
 		status.success(),
-		"Rattle translation failed. After editing .rt sources run just rattle-prove on x86-64 or ARM64 Linux"
+		"Rattle translation failed. After editing .rt sources run just rattle-prove on x86-64 or ARM64 Linux, or ARM64 macOS"
 	);
 }

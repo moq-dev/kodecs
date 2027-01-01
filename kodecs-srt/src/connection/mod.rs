@@ -8,7 +8,6 @@ pub(crate) use engine::{ConnectionSettings, Opened};
 
 use std::{
 	net::{IpAddr, SocketAddr},
-	panic::RefUnwindSafe,
 	time::Duration,
 };
 
@@ -96,9 +95,6 @@ pub struct Connection {
 	/// Whether [`Event::Closed`] was returned.
 	closed: bool,
 }
-
-// The Rattle core keeps plain values behind an `UnsafeCell`, which no shared reference writes to.
-impl RefUnwindSafe for Connection {}
 
 #[derive(Debug)]
 enum State {

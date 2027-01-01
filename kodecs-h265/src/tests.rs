@@ -1,9 +1,6 @@
 use super::*;
 use crate::api::{decode_cases, inter_cases, kernel_cases, write_cases};
-use std::{
-	hash::{Hash, Hasher},
-	sync::Arc,
-};
+use std::{hash::Hasher, sync::Arc};
 
 /// Compare the translated parser with the interpreter, including cases tagged for Miri.
 #[test]
@@ -14,14 +11,14 @@ fn translation_matches_the_interpreter() {
 	let mut inter_compared = 0;
 	let mut kernel_compared = 0;
 	for (index, line) in include_str!("../mir/cases.txt").lines().enumerate() {
-		let fields: Vec<_> = line.split(' ').collect();
+		// snek tags the cases that are quick enough for Miri.
+		let fields: Vec<_> = line.strip_suffix(" miri").unwrap_or(line).split(' ').collect();
 		let (program, hex, expected) = match fields.as_slice() {
 			[
 				program @ ("stream_cases" | "write_cases" | "decode_cases" | "kernel_cases" | "inter_cases"),
 				hex,
 				expected,
-			]
-			| [program @ ("stream_cases" | "write_cases"), hex, expected, "miri"] => (*program, *hex, *expected),
+			] => (*program, *hex, *expected),
 			["dpb_cases", ..] => continue,
 
 			_ => panic!("unexpected record on line {}", index + 1),
@@ -73,9 +70,9 @@ impl Hasher for Fnv {
 fn translation_matches_dpb_cases() {
 	let mut compared = 0;
 	for (index, line) in include_str!("../mir/cases.txt").lines().enumerate() {
-		let fields: Vec<_> = line.split(' ').collect();
+		let fields: Vec<_> = line.strip_suffix(" miri").unwrap_or(line).split(' ').collect();
 		let (hex, expected) = match fields.as_slice() {
-			["dpb_cases", hex, expected] | ["dpb_cases", hex, expected, "miri"] => (*hex, *expected),
+			["dpb_cases", hex, expected] => (*hex, *expected),
 			["stream_cases", ..] => continue,
 			["write_cases" | "decode_cases" | "kernel_cases" | "inter_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
@@ -95,6 +92,11 @@ fn translation_matches_dpb_cases() {
 	assert_eq!(compared, 4);
 }
 
+/// Adds a value's text, which doesn't depend on how `mir2rs` lays its type out, as what `Hash` feeds does.
+fn record(hash: &mut Fnv, value: &impl std::fmt::Debug) {
+	hash.write(format!("{value:?}").as_bytes());
+}
+
 fn rust_stream_cases(bytes: &[u8]) -> u64 {
 	let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
 	let mut parser = Parser::new(MAX_BYTES);
@@ -104,36 +106,36 @@ fn rust_stream_cases(bytes: &[u8]) -> u64 {
 	loop {
 		match units.next(MAX_BYTES) {
 			Ok(Some(nalu)) => {
-				nalu.kind().hash(&mut hash);
-				nalu.layer().hash(&mut hash);
-				nalu.temporal_id().hash(&mut hash);
-				nalu.data().len().hash(&mut hash);
-				au_boundary(nalu.data()).hash(&mut hash);
+				record(&mut hash, &nalu.kind());
+				record(&mut hash, &nalu.layer());
+				record(&mut hash, &nalu.temporal_id());
+				record(&mut hash, &nalu.data().len());
+				record(&mut hash, &au_boundary(nalu.data()));
 				match nalu.kind() {
 					32 => {
-						Vps::parse(&nalu).hash(&mut hash);
-						parser.parse_vps(&nalu).hash(&mut hash);
-						parser.vps(0).as_deref().hash(&mut hash);
+						record(&mut hash, &Vps::parse(&nalu));
+						record(&mut hash, &parser.parse_vps(&nalu));
+						record(&mut hash, &parser.vps(0).as_deref());
 					}
 					33 => {
-						Sps::parse(&nalu).hash(&mut hash);
-						SpsMetadata::parse(&nalu).hash(&mut hash);
+						record(&mut hash, &Sps::parse(&nalu));
+						record(&mut hash, &SpsMetadata::parse(&nalu));
 						let id = parser.parse_sps(&nalu);
-						id.hash(&mut hash);
+						record(&mut hash, &id);
 						if let Some(sps) = parser.sps(id.unwrap_or(0)) {
-							sps.hash(&mut hash);
-							sps.visible_rectangle().hash(&mut hash);
-							sps.max_dpb_size().hash(&mut hash);
+							record(&mut hash, &sps);
+							record(&mut hash, &sps.visible_rectangle());
+							record(&mut hash, &sps.max_dpb_size());
 						}
 					}
 					34 => {
 						let id = parser.parse_pps(&nalu);
-						id.hash(&mut hash);
-						parser.pps(id.unwrap_or(0)).as_deref().hash(&mut hash);
+						record(&mut hash, &id);
+						record(&mut hash, &parser.pps(id.unwrap_or(0)).as_deref());
 					}
 					_ if nalu.is_slice() => {
 						let header = parser.parse_slice(&nalu);
-						header.hash(&mut hash);
+						record(&mut hash, &header);
 						if let Ok(header) = header {
 							if header.first_slice_segment_in_pic_flag
 								&& let Some(pps) = parser.pps(header.pic_parameter_set_id)
@@ -141,10 +143,10 @@ fn rust_stream_cases(bytes: &[u8]) -> u64 {
 							{
 								match tracker.derive(&nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4) {
 									Ok((output, update)) => {
-										output.hash(&mut hash);
+										record(&mut hash, &output);
 										tracker.commit(update);
 									}
-									Err(error) => error.hash(&mut hash),
+									Err(error) => record(&mut hash, &error),
 								}
 							}
 							if !header.dependent_slice_segment_flag {
@@ -152,7 +154,7 @@ fn rust_stream_cases(bytes: &[u8]) -> u64 {
 							} else if let Some(from) = independent.as_ref() {
 								let mut whole = header;
 								whole.inherit(from).unwrap();
-								whole.hash(&mut hash);
+								record(&mut hash, &whole);
 							}
 						}
 					}
@@ -163,7 +165,7 @@ fn rust_stream_cases(bytes: &[u8]) -> u64 {
 			}
 			Ok(None) => break,
 			Err(error) => {
-				error.hash(&mut hash);
+				record(&mut hash, &error);
 				break;
 			}
 		}
@@ -188,13 +190,13 @@ fn rust_parser_replays_all_recorded_streams() {
 			.step_by(2)
 			.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
 			.collect();
-		// The shell and generated code use the same dispatch and parser inputs. Their
-		// Rust `Hash` implementations differ in how translated enum discriminants are
-		// encoded, so fold the shell results into a checked-in aggregate oracle while
-		// keeping the generated translation parity check above as the wire-level oracle.
+		// The shell and generated code use the same dispatch and parser inputs. The recorded
+		// digests hash Rattle's own encoding of each value, so fold the shell results into a
+		// checked-in aggregate oracle while keeping the generated translation parity check
+		// above as the wire-level oracle.
 		digest.write(&rust_stream_cases(&input).to_le_bytes());
 	}
-	assert_eq!(digest.finish(), 0x4cb7_1810_9eb3_5b1a);
+	assert_eq!(digest.finish(), 0xfb6c_2646_dba0_cb45);
 }
 
 fn sps_from(bytes: &[u8]) -> Result<Sps, ParseError> {

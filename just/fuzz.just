@@ -71,6 +71,11 @@ fuzz *args:
 	export CARGO_PROFILE_RELEASE_LTO=false
 	export CARGO_PROFILE_RELEASE_STRIP=none
 
+	# These compare each of the CPU's vector sets, and only this build can force the narrower.
+	if [[ $target == kernels || $target == h265_kernels ]]; then
+		export RUSTFLAGS="${RUSTFLAGS:-} --cfg mir2rs_test_sets"
+	fi
+
 	# libFuzzer writes what it discovers to the first corpus directory, so the generated
 	# seeds and test data after it stay read-only.
 	corpora=("$dir"/corpus/"$target")

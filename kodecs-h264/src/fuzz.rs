@@ -1,6 +1,7 @@
 //! The fuzz targets' bodies: `stream`, `split`, and `access_units`, which the tests also run over
 //! the fixtures, `encode`, and `kernels`.
 
+#[cfg(any(test, mir2rs_test_sets))]
 pub use crate::decode::{Memory, kernels};
 use crate::{
 	Decoder, Error, Nalu, NaluHeader, NaluType, Parser, Picture, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape,

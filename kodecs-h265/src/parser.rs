@@ -129,12 +129,6 @@ pub struct Parser {
 	state: Arc<ParserState>,
 }
 
-// The checked generated parameter-set handles use UnsafeCell internally, but Parser only
-// exposes mutation through exclusive `&mut self` methods. A panic cannot leave an aliased
-// mutable reference to Parser, so the public wrapper retains unwind-safety guarantees.
-impl std::panic::UnwindSafe for Parser {}
-impl std::panic::RefUnwindSafe for Parser {}
-
 impl Clone for Parser {
 	fn clone(&self) -> Self {
 		Self {
@@ -479,13 +473,6 @@ impl SpsMetadata {
 impl Pps {
 	/// Resolves HEVC's scaling-list fall-back rule (7.4.3.3.1).
 	pub fn scaling_lists(&self, sps: &Sps) -> Option<crate::ScalingLists> {
-		if !sps.scaling_list_enabled {
-			return None;
-		}
-		match (&self.scaling_list, &sps.scaling_list) {
-			(Some(lists), _) => Some(*lists),
-			(None, Some(lists)) => Some(*lists),
-			(None, None) => Some(crate::ScalingLists::inferred()),
-		}
+		crate::api::scaling_lists(sps.scaling_list_enabled, self.scaling_list, sps.scaling_list)
 	}
 }

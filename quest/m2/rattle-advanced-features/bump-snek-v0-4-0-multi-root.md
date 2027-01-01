@@ -31,7 +31,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 [#988](https://github.com/moq-dev/kodecs/issues/988)):
 
 - ✅ Split `#988` into this dedicated `[M]` quest gated on
-  [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
+  bump-snek-v0-3-0
   and the published `snek-v0.4.0` release, and have
   [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md)
   require it (rejected: folding `#988` into `snek-release-plan-shadow.md` as an
@@ -128,7 +128,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 
 ## Required
 
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - baseline `snek-v0.3.0` pin bump (kebab-case `snek.toml`, `rpkg` schema v3, `restore_non_exhaustive` removal, and Windows `.zip` fix)
 - [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - lands `just/rattle.py` SHA-256 verification and the 13 `build.rs` guards before this quest retires `workspace()` / `emit` and switches `mir/sources.sha256` prefixes from `rattle/<crate_name>/` to `<crate_dir>/`
 
 ## Waiting

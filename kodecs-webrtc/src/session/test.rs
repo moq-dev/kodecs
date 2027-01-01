@@ -146,7 +146,7 @@ fn bounds_a_certificate() {
 
 #[test]
 fn unwind_safe() {
-	fn check<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 	check::<Session>();
 	check::<SrtpSender>();
 	check::<SrtpReceiver>();

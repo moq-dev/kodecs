@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+#[cfg(mir2rs_test_sets)]
+pub use crate::simd::allow_avx2;
+
 use crate::safe::workloads as kernels;
 
 /// A kernel with the input it runs on.

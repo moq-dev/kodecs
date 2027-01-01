@@ -92,7 +92,7 @@ section { padding-block: clamp(4.5rem, 9vw, 7.5rem) }
 .libavcodec { --side: 4439.5 }
 .x264 { --side: 1519.1 }
 .openh264 { --side: 1272.8 }
-.ours { --side: 1052.6 }
+.ours { --side: 972.6 }
 .scale strong, .scale em { display: block; font-style: normal; font-size: 1rem; line-height: 1.35; white-space: nowrap }
 .scale strong { font-weight: 700 }
 .scale em { margin-bottom: .55rem; font-variant-numeric: tabular-nums }

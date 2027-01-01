@@ -450,6 +450,12 @@ jobs:
             echo "::notice::The baseline $base has swole $(swole "$base") and this tree $(swole HEAD), so this run measures the current tree alone."
             base=
           fi
+          # One snek builds both trees too, and a release may refuse the manifests or the MIR of another.
+          snek() { git show "$1:snek.toml" | grep -o '"snek-v[^"]*"' | head -n 1; }
+          if [[ -n $base && $(snek "$base") != $(snek HEAD) ]]; then
+            echo "::notice::The baseline $base has $(snek "$base") and this tree $(snek HEAD), so this run measures the current tree alone."
+            base=
+          fi
           echo "sha=$base" >> "$GITHUB_OUTPUT"
 
           # Skip setup and leave the matrix empty only on unchanged scheduled runs.
@@ -804,10 +810,9 @@ jobs:
           print(snek["url"] + "/releases/download/" + tag, end="")')
           sha=$(jq -er '."x86_64-windows"' "nix/${url##*/}.json" | tr -d '\r')
           cd "$RUNNER_TEMP"
-          curl -fsSLo snek.tar.gz "$url/snek-x86_64-windows.tar.gz"
-          echo "$sha  snek.tar.gz" | sha256sum -c
-          mkdir snek
-          tar xzf snek.tar.gz -C snek
+          curl -fsSLo snek.zip "$url/snek-x86_64-windows.zip"
+          echo "$sha  snek.zip" | sha256sum -c
+          unzip -q snek.zip -d snek
           echo "$RUNNER_TEMP/snek" >> "$GITHUB_PATH"
 
       # Windows has no Nix, so the release binary stands in for the flake's quest.

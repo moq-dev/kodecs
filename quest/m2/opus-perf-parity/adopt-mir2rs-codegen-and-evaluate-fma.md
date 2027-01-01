@@ -88,10 +88,6 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 
 - kixel-ai/snek: [kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) (`mir2rs` float SIMD comparisons, `abs`, `min`/`max`, and casts), [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) (`mir2rs` proved `noalias`/`inbounds` + hardware `codec-simd-mir-ops` lowering), and [kixel-ai/snek#729](https://github.com/kixel-ai/snek/issues/729) (`round_ties_even`/`floor`/`cold_path` lowering, after [kixel-ai/rattle#155](https://github.com/kixel-ai/rattle/issues/155)) shipped in a `snek` release pinned in root `snek.toml`; verify with `gh issue view 727 728 729 -R kixel-ai/snek` and `snek.toml`.
 
-## Required
-
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - settles per-function x86-64 AVX2 evaluation on `kodecs-opus` before measuring the x86-64 closing gate
-
 ## Related
 
 - [BENCHMARKS.md](/BENCHMARKS.md)
