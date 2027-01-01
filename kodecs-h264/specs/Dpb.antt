@@ -109,6 +109,11 @@ abbrev pub find_long : ℕ → List Frame → Option Frame
 find_long _ [] = None
 find_long index (frame ∷ rest) = cond (covers (Index index) frame) (Some frame) (find_long index rest)
 
+abbrev pub find_number : ℕ → List Frame → Option Frame
+find_number _ [] = None
+find_number frame_num (frame ∷ rest) =
+    cond (is_short frame && eqb frame.frame_num frame_num) (Some frame) (find_number frame_num rest)
+
 -- ---- What always holds
 
 -- No two frames share a slot, and slots are below 17.
@@ -125,6 +130,16 @@ Sole limit (Long index) rest = (index < limit) × (find_long index rest ≡ None
 abbrev pub Longs : ℕ → List Frame → Type 0
 Longs _ [] = ⊤
 Longs limit (frame ∷ rest) = Sole limit frame.mark rest × Longs limit rest
+
+abbrev pub Numbered : Mark → ℕ → List Frame → Type 0
+Numbered Unused _ rest = ⊤
+Numbered Short frame_num rest = find_number frame_num rest ≡ None
+Numbered (Long _) _ rest = ⊤
+
+-- No two short-term frames share a frame_num (7.4.3).
+abbrev pub Shorts : List Frame → Type 0
+Shorts [] = ⊤
+Shorts (frame ∷ rest) = Numbered frame.mark frame.frame_num rest × Shorts rest
 
 -- A frame without samples never waits for output.
 abbrev pub Waits : List Frame → Type 0
@@ -153,7 +168,7 @@ Limited it = (1 ≤ it.max_references) × (it.max_references ≤ it.size) × (it
 
 abbrev pub Sound : Core → Type 0
 Sound it =
-    (length it.frames ≤ 16) × Slots it.frames × Longs it.long_limit it.frames × Waits it.frames
+    (length it.frames ≤ 16) × Slots it.frames × Longs it.long_limit it.frames × Shorts it.frames × Waits it.frames
       × (it.tolerant ≡ false → Follows it.last it.frames) × Limited it
 
 -- One frame goes out: the first of those that wait with the least order count.
@@ -165,12 +180,13 @@ Bumps old was true new out =
       × (waiting new.frames + 1 ≡ waiting old.frames)
       × (length new.frames ≤ length old.frames)
 
--- Every slot and LongTermFrameIdx that the first list has, the second has too.
+-- Every slot, LongTermFrameIdx and short-term frame_num that the first list has, the second has too.
 abbrev pub DpbWithin : List Frame → List Frame → Type 0
 DpbWithin new old =
     (length new ≤ length old)
       × ((slot : ℕ) → holds slot old ≡ false → holds slot new ≡ false)
       × ((index : ℕ) → find_long index old ≡ None → find_long index new ≡ None)
+      × ((frame_num : ℕ) → find_number frame_num old ≡ None → find_number frame_num new ≡ None)
 
 abbrev pub Has : Frame → List Frame → Type 0
 Has it [] = ⊥

@@ -19,7 +19,7 @@
 //!
 //! The state behind it is written and proven in Rattle: it holds at most 16 frames and never grows
 //! past its [`Limits`], every list entry names a reference frame it holds, no two
-//! frames share a `LongTermFrameIdx`, the frame with the least `PicOrderCnt` always goes out first,
+//! frames share a `LongTermFrameIdx` and no two short-term ones a `frame_num`, the frame with the least `PicOrderCnt` always goes out first,
 //! and nothing a stream sends makes it panic or loop. This module, which moves the handles, is only
 //! tested.
 //!
@@ -463,15 +463,16 @@ impl<H: Clone> Dpb<H> {
 		self.output(&slots, out);
 	}
 
-	/// Stores the frame `frame_num` that a gap implies (8.2.5.2), which slides the window. `poc` is
-	/// its `PicOrderCnt` under picture order count types 1 and 2, and unused under type 0. Appends
+	/// Stores the frame `frame_num` that a gap implies (8.2.5.2), which slides the window. It
+	/// takes the place of a short-term frame with its number, which the stream released in a picture
+	/// that is lost, as no two may share theirs (7.4.3). `poc` is its `PicOrderCnt` under picture order count types 1 and 2, and unused under type 0. Appends
 	/// to `out` the pictures this pushes out.
 	///
 	/// # Errors
 	///
 	/// [`Error::Reference`] if every reference is long-term, so that the window has none to drop.
 	pub fn infer(&mut self, frame_num: u32, poc: i32, out: &mut Vec<H>) -> Result<(), Error> {
-		self.core.slide(frame_num).map_err(error)?;
+		self.core.slide_gap(frame_num).map_err(error)?;
 		let mark = Mark::Short;
 		self.store(Picture { frame_num, poc, mark }, None, out)
 	}
@@ -483,8 +484,8 @@ impl<H: Clone> Dpb<H> {
 	///
 	/// # Errors
 	///
-	/// [`Error::Reference`] if the buffer already has as many references as it may, or the picture is
-	/// neither a reference nor has a handle, and [`Error::Range`] if its `LongTermFrameIdx` is above
+	/// [`Error::Reference`] if the buffer already has as many references as it may or a short-term
+	/// one with the same `frame_num`, or the picture is neither a reference nor has a handle, and [`Error::Range`] if its `LongTermFrameIdx` is above
 	/// `MaxLongTermFrameIdx`. The picture is then not stored.
 	///
 	/// [`Error::Order`] under [`Late::Refuse`] if the picture precedes one already output. It is then

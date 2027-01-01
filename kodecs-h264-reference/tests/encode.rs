@@ -5,8 +5,8 @@
 
 use std::sync::OnceLock;
 
-use kodecs_h264::encode::Profile;
-use kodecs_h264::{NaluType, Parser, SliceType, Unit};
+use kodecs_h264::encode::{Config, FrameControl, LongTermSlot, Profile, Rate as KodecsRate};
+use kodecs_h264::{Marking, Mmco, NaluType, Parser, SliceHeader, SliceType, Unit};
 use kodecs_h264_harness::encode::{self, Encoded, Rate, Settings};
 use kodecs_h264_harness::kodecs::{self, Kodecs};
 use kodecs_h264_harness::source::{self, Source};
@@ -239,6 +239,129 @@ fn check_profile(profile: Profile) {
 	}
 }
 
+/// How many frames [`check_references`] codes, past where `frame_num` wraps twice.
+const CONTROLLED: usize = 48;
+
+/// Codes [`CONTROLLED`] frames of `source`, going back and forth over a few of them so that older references match best.
+fn check_references(
+	name: &str,
+	profile: Profile,
+	references: u8,
+	control: impl Fn(u64) -> Step + 'static,
+) -> (Source, Encoded) {
+	let whole = sources().iter().find(|source| source.name == name).expect("a source");
+	let frames = (0..CONTROLLED)
+		.map(|n| whole.frames[[0, 1, 2, 1, 3][n % 5]].clone())
+		.collect();
+	let source = Source {
+		frames,
+		..whole.clone()
+	};
+	let mut config = Config::new(
+		source.frames[0].width as u32,
+		source.frames[0].height as u32,
+		source.fps,
+	);
+	config.rate = KodecsRate::Quantizer(QPS[1]);
+	config.profile = profile;
+	config.threads = 4.try_into().unwrap();
+	config.max_num_ref_frames = references;
+	let mut encoder = kodecs::Encoder::with_config(config)
+		.unwrap()
+		.controlled(move |n, encoder| match control(n) {
+			Step::Normal => FrameControl::Normal,
+			Step::Mark(slot) => FrameControl::MarkLongTerm(LongTermSlot::new(slot).unwrap()),
+			Step::Recover(slot) => {
+				let token = encoder.long_term(LongTermSlot::new(slot).unwrap());
+				FrameControl::Recover(token.expect("a marked slot"))
+			}
+		});
+	let encoded = encode::encode(&mut encoder, source.frames.iter().map(|frame| (frame, false))).unwrap();
+	check_encoded(&source, &encoded).unwrap();
+	(source, encoded)
+}
+
+/// How [`check_references`] codes a frame.
+enum Step {
+	Normal,
+	Mark(u8),
+	Recover(u8),
+}
+
+/// The header of each access unit's slice.
+fn headers(encoded: &Encoded) -> Vec<SliceHeader> {
+	let mut parser = Parser::new(encoded.stream.len());
+	let mut headers = Vec::new();
+	let mut rest = &encoded.stream[..];
+	while let Some(unit) = parser.next(&mut rest).unwrap() {
+		if let Unit::Slice { header, .. } = unit {
+			headers.push(header);
+		}
+	}
+	assert_eq!(headers.len(), encoded.units.len());
+	headers
+}
+
+/// Several short-term references, which every decoder lists in the same order across `frame_num`'s wraps.
+#[test]
+fn kodecs_many_references() {
+	for name in ["camera-720p", "screen-720p"] {
+		for profile in [Profile::ConstrainedBaseline, Profile::High] {
+			let (_, encoded) = check_references(name, profile, 4, |_| Step::Normal);
+			for (n, header) in headers(&encoded).iter().enumerate().skip(1) {
+				assert_eq!(usize::from(header.num_ref_idx_l0_active), n.min(4));
+			}
+		}
+	}
+}
+
+/// Long-term marks that hold short-term references in the buffer past where `frame_num` wraps, and recoveries from
+/// them, in a decoder that gets every picture and in one that loses those before a recovery.
+#[test]
+fn kodecs_long_term_references() {
+	// Frame 0's number returns at frame 16, and frame 15 forgets it. Frame 24 recovers, which makes its
+	// own 0, so frame 39 forgets it.
+	let control = |n, slot| match n {
+		0 | 10 | 11 | 20..24 | 25 | 26 | 44.. => Step::Normal,
+		24 => Step::Recover(slot),
+		_ => Step::Mark(slot),
+	};
+	for name in ["camera-720p", "screen-720p"] {
+		// OpenH264 2.7.0 finds only slot 0 in a CABAC slice: its `WelsReorderRefList2` looks for a
+		// `uiLongTermPicNum`, which marking the current picture leaves 0, where 8.2.4.1 makes it the slot's index.
+		for (profile, slot) in [(Profile::ConstrainedBaseline, 1), (Profile::High, 0)] {
+			let (source, encoded) = check_references(name, profile, 4, move |n| control(n, slot));
+			let headers = headers(&encoded);
+			let forgets = |n: usize| matches!(&headers[n].marking, Some(Marking::Adaptive(ops)) if ops.contains(&Mmco::ForgetShort(14)));
+			assert!(forgets(15) && forgets(39), "{:?} {:?}", headers[15], headers[39]);
+			assert_eq!(headers[24].marking, Some(Marking::Adaptive(vec![Mmco::ForgetAll])));
+
+			for lost in [20..24, 22..24] {
+				check_lossy(&source, &encoded, lost);
+			}
+		}
+	}
+}
+
+/// [`check_encoded`] for a decoder that never gets the access units in `lost`.
+fn check_lossy(source: &Source, encoded: &Encoded, lost: std::ops::Range<usize>) {
+	let (mut frames, mut left) = (Vec::new(), Encoded::default());
+	let mut reconstruction = Vec::new();
+	for n in (0..encoded.units.len()).filter(|n| !lost.contains(n)) {
+		let start = left.stream.len();
+		left.stream.extend_from_slice(encoded.unit(n));
+		left.units.push(start..left.stream.len());
+		frames.push(source.frames[n].clone());
+		reconstruction.push(encoded.reconstruction.as_ref().unwrap()[n].clone());
+	}
+	left.reconstruction = Some(reconstruction);
+	let source = Source {
+		frames,
+		..source.clone()
+	};
+	check_encoded(&source, &left).unwrap();
+}
+
 /// The reference adapters must honor the same requests on the fixed-QP path.
 #[test]
 fn reference_keys() {
@@ -288,8 +411,6 @@ fn check_keys(frames: &[source::Frame], encoder: &mut dyn Encoder, qp: u8) -> En
 #[test]
 fn kodecs_rate() {
 	use std::num::{NonZeroU32, NonZeroUsize};
-
-	use kodecs_h264::encode::{Config, Rate as KodecsRate};
 
 	for source in sources() {
 		if !(source.name.starts_with("camera") || source.name.starts_with("screen")) {
@@ -343,8 +464,6 @@ fn kodecs_rate() {
 #[test]
 fn kodecs_variable_camera_quality_rises() {
 	use std::num::{NonZeroU32, NonZeroUsize};
-
-	use kodecs_h264::encode::{Config, Rate as KodecsRate};
 
 	let source = Source::open("camera-1080p").unwrap();
 	for profile in [Profile::ConstrainedBaseline, Profile::Main, Profile::High] {
@@ -438,8 +557,6 @@ fn idr_telemetry(source: &Source, encoded: &Encoded, target: u32) -> Vec<(usize,
 fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 	use std::num::{NonZeroU32, NonZeroUsize};
 
-	use kodecs_h264::encode::{Config, Rate as KodecsRate};
-
 	let minimum = |name: &str, profile| match (name, profile) {
 		("screen-720p", Profile::ConstrainedBaseline) => 43.37,
 		("screen-720p", Profile::Main) => 47.53,
@@ -500,8 +617,6 @@ fn kodecs_variable_and_constant_still_sources_preserve_quality() {
 #[test]
 fn kodecs_variable_slides_rate_is_monotonic_and_deterministic() {
 	use std::num::{NonZeroU32, NonZeroUsize};
-
-	use kodecs_h264::encode::{Config, Rate as KodecsRate};
 
 	let source = Source::open("slides-1080p").unwrap();
 	let encode = |target, threads| {

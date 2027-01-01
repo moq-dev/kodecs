@@ -187,3 +187,30 @@ fn eighths_round_trip() {
 		}
 	});
 }
+
+/// One vector from two references isn't uniform, which the deblocking filter takes as having no edge inside.
+#[test]
+fn one_vector_from_two_references_is_not_uniform() {
+	for (ref_tags, uniform) in [([7; 4], true), ([7, 7, 8, 8], false), ([7, 8, 7, 8], false)] {
+		let coded = Coded {
+			mv: Some([[4, -8]; 4]),
+			ref_idx: ref_tags.map(|tag| (tag - 7) as u8),
+			ref_tags,
+			modes: [2; 16],
+			right: [0; 8],
+			bottom: [0; 8],
+			luma: [0; 16],
+			chroma: [[0; 8]; 2],
+			qp: None,
+			pcm: false,
+			transform_8x8: false,
+			coded: 0,
+			syntax: Neighbour::new(&Mb::new()),
+		};
+		let (mut motion, mut mbs) = (Motion::new(), Mbs::default());
+		motion.reset_motion(1).unwrap();
+		mbs.reset_picture(1, 1).unwrap();
+		coded.store(0, &mut 26, &mut motion, &mut mbs);
+		assert_eq!((mbs.uniform[0], motion.refs[0][0]), (uniform, ref_tags));
+	}
+}

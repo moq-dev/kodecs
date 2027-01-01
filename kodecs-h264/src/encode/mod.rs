@@ -18,7 +18,6 @@ mod transform;
 pub use colour::{ColourDescription, ColourPrimaries, MatrixCoefficients, Signal, TransferCharacteristics};
 pub use rate::Rate;
 
-use std::cmp::Reverse;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
@@ -29,7 +28,7 @@ use crate::decode::macroblock::{Context, Mb};
 use crate::decode::mc::{PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
-use crate::dpb::{Dpb, Late, Limits as DpbLimits, Picture as DpbPicture};
+use crate::dpb::{Dpb, Late, Limits as DpbLimits, Mark, Picture as DpbPicture};
 use crate::syntax::write::{nal, slice_bits};
 use crate::syntax::{
 	self, Error, Level, Limits, Marking, Mmco, Modification, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder,
@@ -258,7 +257,7 @@ pub struct Encoder {
 	spend: Spend,
 	/// The picture coded next, unless [`encode_control`](Self::encode_control) has yet to allocate it.
 	pic: Option<Picture>,
-	/// The bounded reference pictures in list 0 order.
+	/// The reference pictures `dpb` holds, which [`order_references`](Self::order_references) puts in list 0 order.
 	references: Vec<Reference>,
 	/// Long-term slots hold the stable frame tag they acknowledge.
 	long_term: [Option<LongTermReference>; 16],
@@ -284,7 +283,6 @@ struct Reference {
 	picture: Picture,
 	halves: Halves,
 	scroll: Scroll,
-	frame_num: u32,
 }
 
 /// Why a picture stopped.
@@ -538,67 +536,37 @@ impl Encoder {
 			Marking::Idr(false, mark_long.is_some())
 		} else if let Some(slot) = mark_long {
 			let mut ops = Vec::new();
+			let full = self.references.len() >= usize::from(self.config.max_num_ref_frames);
 			if self.long_limit != Some(self.config.max_num_ref_frames) {
 				ops.push(Mmco::MaxLong(u32::from(self.config.max_num_ref_frames)));
 			}
-			if self.references.len() >= usize::from(self.config.max_num_ref_frames)
-				&& self.long_term[usize::from(slot.0)].is_none()
-			{
-				let short = |reference: &&Reference| {
-					let tag = reference.picture.tag();
-					!self.long_term.iter().flatten().any(|it| it.tag == tag)
-				};
-				let oldest = self.references.iter().filter(short);
-				let Some(oldest) = oldest.min_by_key(|reference| reference.picture.tag()) else {
-					return Err(Error::Reference);
-				};
-				let max_frame_num = 1u32 << self.sps.log2_max_frame_num;
-				let difference = (frame_num + max_frame_num - oldest.frame_num - 1) % max_frame_num;
-				ops.push(Mmco::ForgetShort(difference));
+			if full && self.long_term[usize::from(slot.0)].is_none() {
+				// An expiring frame is the oldest too.
+				let oldest = self.short_term().map(|frame| self.age(frame_num, frame)).max();
+				ops.push(Mmco::ForgetShort(oldest.ok_or(Error::Reference)?));
+			} else {
+				ops.extend(self.expiring(frame_num));
 			}
 			ops.push(Mmco::CurrentToLong(u32::from(slot.0)));
 			Marking::Adaptive(ops)
 		} else if recover.is_some() {
 			Marking::Adaptive(vec![Mmco::ForgetAll])
+		} else if let Some(forget) = self.expiring(frame_num) {
+			// The window would drop it only from a full buffer, and this leaves room in one.
+			Marking::Adaptive(vec![forget])
 		} else {
 			Marking::Sliding
 		};
 		// Staged like everything a failed frame must leave alone.
-		let mut next_dpb = if let Some(reference) = recover {
-			let marked = self.long_term[usize::from(reference.slot.0)].ok_or(Error::Reference)?;
-			let (source_tag, source_frame_num) = self
-				.references
-				.iter()
-				.find(|it| it.picture.tag() == marked.tag)
-				.map(|it| (it.picture.tag(), it.frame_num))
-				.ok_or(Error::Reference)?;
-			let mut fresh = Dpb::new(Late::Refuse);
-			fresh.configure(&DpbLimits::new(&self.sps)?);
-			let source_mark = fresh.mark(
-				source_frame_num,
-				&Marking::Adaptive(vec![
-					Mmco::MaxLong(u32::from(self.config.max_num_ref_frames)),
-					Mmco::CurrentToLong(u32::from(reference.slot.0)),
-				]),
-			)?;
-			fresh.store(
-				DpbPicture {
-					frame_num: source_frame_num,
-					poc: i32::try_from(source_tag).unwrap_or(i32::MAX),
-					mark: source_mark,
-				},
-				Some(source_tag),
-				&mut Vec::new(),
-			)?;
-			fresh
-		} else {
-			self.dpb.clone()
-		};
+		let mut next_dpb = self.dpb.clone();
 		if idr {
 			next_dpb.clear();
 			next_dpb.configure(&DpbLimits::new(&self.sps)?);
 		}
 		let mark = next_dpb.mark(frame_num, &marking)?;
+		if recover.is_some() {
+			next_dpb.flush(&mut Vec::new());
+		}
 		let active_refs = if idr {
 			0
 		} else if recover.is_some() {
@@ -612,10 +580,7 @@ impl Encoder {
 				value: u32::from(reference.slot.0),
 			}]
 		});
-		self.order_references(frame_num, active_refs, modification.as_deref(), &next_dpb)?;
-		if active_refs > self.references.len() {
-			return Err(Error::Reference);
-		}
+		self.order_references(frame_num, active_refs, modification.as_deref())?;
 		if self.pic.is_none() {
 			self.pic = Some(Picture::new(&Format::new(&self.sps)?, self.frames)?);
 		}
@@ -677,7 +642,6 @@ impl Encoder {
 		}
 		self.pic.as_mut().expect("working picture").extend();
 		let tag = self.frames;
-		let stored_frame_num = if recover.is_some() { 0 } else { frame_num };
 		let mut halves = self
 			.spare_halves
 			.take()
@@ -685,8 +649,9 @@ impl Encoder {
 		halves.reset(&self.fractional, width_mbs);
 		next_dpb.store(
 			DpbPicture {
-				frame_num: stored_frame_num,
-				poc: i32::try_from(self.frames).unwrap_or(i32::MAX),
+				// memory_management_control_operation 5 starts the numbers over (7.4.3).
+				frame_num: if recover.is_some() { 0 } else { frame_num },
+				poc: order_count(self.frames),
 				mark,
 			},
 			Some(tag),
@@ -698,7 +663,6 @@ impl Encoder {
 				picture: self.pic.take().expect("working picture"),
 				halves,
 				scroll: Scroll::default(),
-				frame_num: stored_frame_num,
 			},
 		);
 		self.dpb = next_dpb;
@@ -737,43 +701,51 @@ impl Encoder {
 		self.long_term[usize::from(slot.0)]
 	}
 
-	/// Orders the encoder's handles by the list that its staged DPB will expose to the decoder.
+	/// The `frame_num` of each short-term reference.
+	fn short_term(&self) -> impl Iterator<Item = u32> {
+		self.dpb
+			.frames()
+			.filter(|frame| frame.mark == Mark::Short)
+			.map(|frame| frame.frame_num)
+	}
+
+	/// `difference_of_pic_nums_minus1` from the picture `frame_num` back to the short-term reference `other` (7.4.3.3).
+	fn age(&self, frame_num: u32, other: u32) -> u32 {
+		let max_frame_num = 1 << self.sps.log2_max_frame_num;
+		(frame_num + max_frame_num - other - 1) % max_frame_num
+	}
+
+	/// The command of the picture `frame_num` that forgets the short-term reference whose number the next picture takes, if
+	/// there is one: no two may share theirs (7.4.3). Long-term marks let one stay that long, as they don't slide the
+	/// window.
+	fn expiring(&self, frame_num: u32) -> Option<Mmco> {
+		let next = (frame_num + 1) % (1 << self.sps.log2_max_frame_num);
+		self.short_term()
+			.find(|&number| number == next)
+			.map(|number| Mmco::ForgetShort(self.age(frame_num, number)))
+	}
+
+	/// Puts the references in the order of the `RefPicList0` a decoder builds for the picture `frame_num` (8.2.4), before
+	/// that picture marks any.
 	fn order_references(
 		&mut self,
-		_frame_num: u32,
+		frame_num: u32,
 		active_refs: usize,
 		modification: Option<&[Modification]>,
-		_dpb: &Dpb<u64>,
 	) -> Result<(), Error> {
 		if active_refs == 0 {
 			return Ok(());
 		}
-		self.references.sort_by_key(|reference| {
-			self.long_term
-				.iter()
-				.flatten()
-				.find(|long| long.tag == reference.picture.tag())
-				.map_or((0u8, 0u8, Reverse(reference.picture.tag())), |long| {
-					(1, long.slot.0, Reverse(0))
-				})
-		});
-		if let Some(operation) = modification.and_then(|ops| ops.first())
-			&& operation.idc == 2
-		{
-			let Some(reference) = self
-				.long_term
-				.get(usize::try_from(operation.value).map_err(|_| Error::Range)?)
-				.and_then(|reference| *reference)
-			else {
-				return Err(Error::Reference);
-			};
-			let Some(index) = self.references.iter().position(|it| it.picture.tag() == reference.tag) else {
-				return Err(Error::Reference);
-			};
-			self.references.swap(0, index);
-		}
-		if self.references.len() < active_refs {
-			return Err(Error::Reference);
+		let header = SliceHeaderBuilder::new(&self.sps, &self.pps, SliceType::P)
+			.frame_num(frame_num)
+			.num_ref_idx_l0_active(u8::try_from(active_refs).map_err(|_| Error::Range)?)
+			.modification_l0(modification.map(<[_]>::to_vec))
+			.build(header(false))?;
+		let [list, _] = self.dpb.lists(&header, order_count(self.frames))?;
+		for (index, entry) in list.iter().enumerate() {
+			let tag = entry.and_then(|frame| frame.handle).ok_or(Error::Reference)?;
+			let found = self.references[index..].iter().position(|it| it.picture.tag() == *tag);
+			self.references[index..=index + found.ok_or(Error::Reference)?].rotate_right(1);
 		}
 		Ok(())
 	}
@@ -797,15 +769,6 @@ impl Encoder {
 				*slot = None;
 			}
 		}
-		self.references.sort_by_key(|reference| {
-			self.long_term
-				.iter()
-				.flatten()
-				.find(|long| long.tag == reference.picture.tag())
-				.map_or((0u8, 0u8, Reverse(reference.picture.tag())), |long| {
-					(1, long.slot.0, Reverse(0))
-				})
-		});
 	}
 
 	/// Codes `src` at `qp` into the picture, appending its access unit to `out`. Stops after the first
@@ -871,10 +834,7 @@ impl Encoder {
 		out: &mut Vec<u8>,
 	) -> Result<(), Stop> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
-		let header = NaluHeader {
-			ref_idc: 3,
-			type_: if idr { NaluType::SliceIdr } else { NaluType::Slice },
-		};
+		let header = header(idr);
 		let kind = if idr { SliceType::I } else { SliceType::P };
 		let mut slice = SliceHeaderBuilder::new(&self.sps, &self.pps, kind)
 			.frame_num(frame_num)
@@ -1018,6 +978,19 @@ impl Encoder {
 			.or(self.pic.as_ref())
 			.expect("a reference after every frame, and a working picture before the first")
 	}
+}
+
+/// The NAL unit header of a picture's slice. Every picture is a reference.
+fn header(idr: bool) -> NaluHeader {
+	NaluHeader {
+		ref_idc: 3,
+		type_: if idr { NaluType::SliceIdr } else { NaluType::Slice },
+	}
+}
+
+/// The `PicOrderCnt` the encoder's buffer takes for frame `index`, which only has to follow the last.
+fn order_count(index: u64) -> i32 {
+	i32::try_from(index).unwrap_or(i32::MAX)
 }
 
 /// Each level with its MaxMBPS, its most frames a second (`1 / fR`), and its MaxBR in the 1000

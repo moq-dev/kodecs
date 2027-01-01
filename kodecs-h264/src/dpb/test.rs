@@ -375,6 +375,31 @@ fn the_window_slides() {
 	assert_eq!(dpb.infer(1, 0, &mut Vec::new()), Err(Error::Reference));
 }
 
+/// No two short-term frames share a `frame_num` (7.4.3). A picture that would is refused, and a frame that a gap implies
+/// takes the place of the one before, which the stream released in a picture that is lost.
+#[test]
+fn short_term_numbers_are_sole() {
+	let mut dpb = references(&[3, 4]);
+	let mut out = Vec::new();
+	let again = |mark| picture(3, 9, mark);
+	assert_eq!(dpb.store(again(Mark::Short), Some(9), &mut out), Err(Error::Reference));
+	assert_eq!(marks(&dpb), [(3, Mark::Short), (4, Mark::Short)]);
+	assert_eq!(out, []);
+	dpb.infer(3, 9, &mut out).unwrap();
+	assert_eq!(marks(&dpb), [(4, Mark::Short), (3, Mark::Short)]);
+	assert!(dpb.frames().any(|it| it.frame_num == 3 && it.handle.is_none()));
+
+	// Other frames may have the same number.
+	let mut dpb = references(&[3]);
+	dpb.mark(4, &adaptive(&[Mmco::MaxLong(2), Mmco::ShortToLong(0, 0)]))
+		.unwrap();
+	dpb.store(again(Mark::Short), Some(9), &mut out).unwrap();
+	dpb.store(again(Mark::Unused), Some(10), &mut out).unwrap();
+	dpb.store(again(Mark::Long(1)), Some(11), &mut out).unwrap();
+	assert_eq!(marks(&dpb), [(3, Mark::Long(0)), (3, Mark::Short), (3, Mark::Long(1))]);
+	assert_eq!(out, [9, 10, 11]);
+}
+
 /// `RefPicList0` of a P slice orders short-term frames by descending `PicNum`, wrapping, then
 /// long-term ones by index, and a modification moves one to the front.
 #[test]

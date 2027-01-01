@@ -385,7 +385,7 @@ pub struct Coded {
 	mv: Option<[[i16; 2]; 4]>,
 	/// List 0 reference index by partition quadrant.
 	ref_idx: [u8; 4],
-	/// The source picture tag by quadrant.
+	/// The source picture by quadrant, as its tag plus 1, since 0 is none.
 	ref_tags: [u64; 4],
 	/// The Intra 4x4 mode of each block in raster order, DC where it has none.
 	modes: [u8; 16],
@@ -423,11 +423,9 @@ impl Coded {
 				*out = mv[at % 4 / 2 + at / 8 * 2];
 			}
 			motion.ref_idx[addr][0] = self.ref_idx.map(|v| v as i8);
-			// All inter blocks share the previous picture, whose id only has to differ from none's 0,
-			// as a P picture's tag does.
 			motion.refs[addr][0] = self.ref_tags;
 		}
-		mbs.uniform[addr] = self.mv.is_some_and(|mv| mv == [mv[0]; 4]);
+		mbs.uniform[addr] = self.mv.is_some_and(|mv| mv == [mv[0]; 4]) && self.ref_tags == [self.ref_tags[0]; 4];
 		*qp = self.qp.unwrap_or(*qp);
 		mbs.qp[addr] = if self.pcm { 0 } else { *qp as i8 };
 		mbs.transform_8x8[addr] = self.transform_8x8;

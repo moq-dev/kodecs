@@ -9,7 +9,7 @@ use crate::{
 #[cfg(feature = "encode")]
 use crate::{
 	Encoder, PlaneRef, Yuv420,
-	encode::{Config, Profile, Rate},
+	encode::{Config, FrameControl, LongTermSlot, Profile, Rate, Signal},
 };
 
 /// The raw NAL budget: larger than any level's, so the levels bound what parses.
@@ -245,13 +245,15 @@ fn output(index: usize, picture: &Picture) -> Output {
 	(index, picture.tag(), picture.width(), picture.height(), planes)
 }
 
-/// Encodes up to four small pictures drawn from the input, on one thread and on several, checking
-/// that both write the same bytes, that every header round trips, and that the stream decodes to
-/// the encoder's reconstruction. The first bytes pick the profile, size, threads and rate, and
-/// each picture's first bytes whether it is a key frame, how it samples the rest, and a new rate.
+/// Encodes up to four runs of small pictures drawn from the input, on one thread and on several,
+/// checking that both write the same bytes, that every header round trips, and that the stream
+/// decodes to the encoder's reconstruction, also in a receiver that loses pictures until a recovery
+/// or a key frame. The first bytes pick the profile, size, references, strides, signal, threads and
+/// rate. Each run's first bytes pick its new rate, how its pictures sample the rest and move, how
+/// many there are, past where `frame_num` wraps, and how they control the references.
 #[cfg(feature = "encode")]
 pub fn encode(data: &[u8]) {
-	let Some((&[setup, size, qp, bitrate], data)) = data.split_first_chunk() else {
+	let Some((&[setup, width, height, refs, layout, qp, bitrate], data)) = data.split_first_chunk() else {
 		return;
 	};
 	// A QP, or a bitrate from starving a picture to letting it spend all it can.
@@ -263,7 +265,7 @@ pub fn encode(data: &[u8]) {
 			_ => Rate::Constant { bitrate },
 		}
 	};
-	let (width, height) = (2 + usize::from(size & 15) * 4, 2 + usize::from(size >> 4) * 4);
+	let [width, height] = [width, height].map(|side| 2 + usize::from(side % 32) * 2);
 	let mut config = Config::new(width as u32, height as u32, (30, 1));
 	config.profile = [
 		Profile::ConstrainedBaseline,
@@ -272,14 +274,24 @@ pub fn encode(data: &[u8]) {
 		Profile::High,
 	][usize::from(setup & 1 | setup >> 4 & 2)];
 	config.rate = rate(setup >> 1, qp, bitrate);
+	config.max_num_ref_frames = 1 + refs % 16;
+	let signals = [
+		None,
+		Some(Signal::LIMITED_BT709),
+		Some(Signal::LIMITED_BT601),
+		Some(Signal::FULL_RANGE),
+	];
+	config.video_signal = signals[usize::from(layout >> 6)];
 	let mut one = Encoder::new(config).expect("a small picture encodes");
 	config.threads = (2 + usize::from(setup >> 6)).try_into().expect("a thread");
 	let mut many = Encoder::new(config).expect("a small picture encodes");
 
 	let mut decoder = Decoder::new();
+	let mut receiver = Receiver::new(config.max_num_ref_frames);
 	let mut whole = Vec::new();
-	for (n, picture) in data.chunks((data.len() / 4).max(5)).take(4).enumerate() {
-		let Some((&[flags, scale, moved, spend], texels)) = picture.split_first_chunk() else {
+	let mut n = 0;
+	for run in data.chunks((data.len() / 4).max(8)).take(4) {
+		let Some((&[flags, scale, moved, spend, count, marks, slots], texels)) = run.split_first_chunk() else {
 			break;
 		};
 		if flags & 2 != 0 {
@@ -291,63 +303,186 @@ pub fn encode(data: &[u8]) {
 			);
 			assert_eq!(many.set_rate(rate), retuned, "the rate retunes the same on threads");
 		}
-		// Blocks of 1 to 8 samples a side, each a byte of the input, panned by `moved`.
-		let shift = usize::from(scale & 3);
-		let sample = |plane: usize, x: usize, y: usize| {
-			let at = ((x + usize::from(moved & 15)) >> shift) + ((y + usize::from(moved >> 4)) >> shift) * 29;
-			texels
-				.get((at + plane * 7) % texels.len().max(1))
-				.copied()
-				.unwrap_or(128)
+		// Long runs are rare, as they take longer.
+		let count = if count & 3 == 0 {
+			1 + (count >> 3)
+		} else {
+			1 + (count >> 6)
 		};
-		let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
-			let (width, height) = if i == 0 {
-				(width, height)
-			} else {
-				(width / 2, height / 2)
+		let slot = |at: u8| LongTermSlot::new(at % config.max_num_ref_frames).expect("a slot");
+		let (marked, recovered) = (slot(slots & 15), slot(slots >> 4));
+		for step in 0..usize::from(count) {
+			// Blocks of 1 to 8 samples a side, each a byte of the input, panned by `moved` and each picture's step.
+			let shift = usize::from(scale & 3);
+			let (right, down) = (
+				usize::from(moved & 15) + step * usize::from(scale >> 2 & 3),
+				usize::from(moved >> 4) + step * usize::from(scale >> 4 & 3),
+			);
+			let sample = |plane: usize, x: usize, y: usize| {
+				let at = ((x + right) >> shift) + ((y + down) >> shift) * 29;
+				texels
+					.get((at + plane * 7) % texels.len().max(1))
+					.copied()
+					.unwrap_or(128)
 			};
-			(0..width * height)
-				.map(|at| sample(i, at % width, at / width))
-				.collect()
-		});
-		let plane = |data, width, height| PlaneRef {
-			data,
-			stride: width,
-			width,
-			height,
-		};
-		let [y, cb, cr] = &planes;
-		let frame = Yuv420 {
-			y: plane(y, width, height),
-			cb: plane(cb, width / 2, height / 2),
-			cr: plane(cr, width / 2, height / 2),
-		};
-		let (mut out, mut threaded) = (Vec::new(), Vec::new());
-		let key = flags & 1 != 0;
-		let encoded = one.encode(frame, key, &mut out).expect("a picture encodes");
-		let again = many
-			.encode(frame, key, &mut threaded)
-			.expect("a picture encodes on threads");
-		assert_eq!(
-			(encoded, &out),
-			(again, &threaded),
-			"picture {n} is the same on every number of threads"
-		);
-		assert_eq!(encoded.keyframe, key || n == 0, "picture {n} says whether it is a key");
+			// Both encoders get the same samples, but only one gets others between its rows.
+			let [padded, tight] = [usize::from(layout & 63), 0]
+				.map(|padding| [0, 1, 1].map(|half| (width >> half, height >> half, (width >> half) + padding)));
+			let fill = |layout: &[(usize, usize, usize); 3]| -> [Vec<u8>; 3] {
+				std::array::from_fn(|i| {
+					let (width, height, stride) = layout[i];
+					(0..stride * height)
+						.map(|at| match at % stride {
+							x if x < width => sample(i, x, at / stride),
+							x => !(x as u8),
+						})
+						.collect()
+				})
+			};
+			let (padded_planes, tight_planes) = (fill(&padded), fill(&tight));
+			let [frame, other] = [(&padded, &padded_planes), (&tight, &tight_planes)].map(|(layout, planes)| {
+				let plane = |i: usize| {
+					let (width, height, stride) = layout[i];
+					PlaneRef {
+						data: &planes[i],
+						stride,
+						width,
+						height,
+					}
+				};
+				Yuv420 {
+					y: plane(0),
+					cb: plane(1),
+					cr: plane(2),
+				}
+			});
 
-		let unit = decoder
-			.decode_access_unit(&out, n as u64)
-			.expect("the encoder's stream decodes");
-		assert_eq!((unit.lost, unit.abandoned), (None, None), "picture {n} decodes");
-		let picture = decoder
-			.next_picture()
-			.expect("a picture without reordering is ready at once");
-		let (_, _, _, _, got) = output(n, picture);
-		let (_, _, _, _, want) = output(n, one.reconstruction());
-		assert!(got == want, "picture {n} decodes to its reconstruction");
-		whole.append(&mut out);
+			let token = one.long_term(recovered);
+			let control = match token {
+				_ if step == 0 && flags & 1 != 0 => FrameControl::Keyframe,
+				Some(token) if step == 0 && flags & 64 != 0 => FrameControl::Recover(token),
+				_ if marks >> (step % 8) & 1 != 0 => FrameControl::MarkLongTerm(marked),
+				_ => FrameControl::Normal,
+			};
+			let first = n == 0;
+			let longs = (0..config.max_num_ref_frames)
+				.filter(|&at| one.long_term(slot(at)).is_some())
+				.count();
+			let (mut out, mut threaded) = (Vec::new(), Vec::new());
+			let encoded = one.encode_control(frame, control, &mut out);
+			let again = many.encode_control(other, control, &mut threaded);
+			assert_eq!(
+				(&encoded, &out),
+				(&again, &threaded),
+				"picture {n} is the same on every number of threads"
+			);
+			let refused = match control {
+				// An IDR picture can only take the first slot.
+				FrameControl::MarkLongTerm(slot) if first && slot.index() != 0 => Some(Error::Range),
+				// Long-term references leave no room for a short-term one.
+				FrameControl::Normal if longs == usize::from(config.max_num_ref_frames) => Some(Error::Reference),
+				_ => None,
+			};
+			let encoded = match (encoded, refused) {
+				(Ok(encoded), None) => encoded,
+				(Err(err), Some(refused)) if err == refused => {
+					assert!(out.is_empty(), "a refused picture writes nothing");
+					continue;
+				}
+				(encoded, refused) => panic!("picture {n} by {control:?}: {encoded:?}, where {refused:?} was expected"),
+			};
+			assert_eq!(
+				encoded.keyframe,
+				first || control == FrameControl::Keyframe,
+				"picture {n} says whether it is a key"
+			);
+			assert!(
+				one.long_term(recovered).is_none() || !matches!(control, FrameControl::Recover(_)),
+				"a recovery clears the long-term references"
+			);
+
+			let (_, _, _, _, want) = output(n, one.reconstruction());
+			let decode = |decoder: &mut Decoder| {
+				let unit = decoder
+					.decode_access_unit(&out, n as u64)
+					.expect("the encoder's stream decodes");
+				assert_eq!((unit.lost, unit.abandoned), (None, None), "picture {n} decodes");
+				let picture = decoder
+					.next_picture()
+					.expect("a picture without reordering is ready at once");
+				let (_, _, _, _, got) = output(n, picture);
+				assert!(got == want, "picture {n} decodes to its reconstruction");
+			};
+			decode(&mut decoder);
+			if receiver.receives(control, encoded.keyframe, longs, flags & 128 != 0 && step > 0) {
+				decode(&mut receiver.decoder);
+			}
+			if first {
+				check_signal(&out, &config);
+			}
+			whole.append(&mut out);
+			n += 1;
+		}
 	}
 	stream(&whole);
+}
+
+/// A decoder that loses pictures, and waits for one it can take up from.
+#[cfg(feature = "encode")]
+struct Receiver {
+	decoder: Decoder,
+	references: usize,
+	losing: bool,
+	/// The long-term slots whose latest picture it got.
+	heard: [bool; 16],
+	/// It has a short-term reference, or room for one, which the pictures it infers need (8.2.5.3).
+	room: bool,
+}
+
+#[cfg(feature = "encode")]
+impl Receiver {
+	fn new(references: u8) -> Self {
+		Self {
+			decoder: Decoder::new(),
+			references: references.into(),
+			losing: false,
+			heard: [false; 16],
+			room: true,
+		}
+	}
+
+	/// Whether it gets the picture coded by `control` over `longs` long-term references, if it starts to lose them when
+	/// `lose`.
+	fn receives(&mut self, control: FrameControl, key: bool, longs: usize, lose: bool) -> bool {
+		if !self.losing {
+			self.room = longs < self.references;
+		}
+		let recovers = match control {
+			FrameControl::Recover(token) => self.room && self.heard[usize::from(token.slot().index())],
+			_ => false,
+		};
+		self.losing = !key && !recovers && (self.losing || lose);
+		if key || matches!(control, FrameControl::Recover(_)) {
+			self.heard = [false; 16];
+		}
+		if let FrameControl::MarkLongTerm(slot) = control {
+			self.heard[usize::from(slot.index())] = !self.losing;
+		}
+		!self.losing
+	}
+}
+
+/// Checks that the SPS `out` starts with has the input's signal.
+#[cfg(feature = "encode")]
+fn check_signal(mut out: &[u8], config: &Config) {
+	match Parser::new(MAX_BYTES).next(&mut out) {
+		Ok(Some(Unit::Sps { sps, .. })) => assert_eq!(
+			sps.vui.as_ref().and_then(|vui| vui.video_signal),
+			config.video_signal.map(Into::into),
+			"the SPS has the signal"
+		),
+		other => panic!("a stream starts with its SPS: {other:?}"),
+	}
 }
 
 fn sps(sps: &Sps) {
@@ -440,7 +575,8 @@ mod tests {
 		}
 	}
 
-	/// Random inputs of every length encode, on both profiles and at every kind of rate.
+	/// Random inputs of every length encode, on every profile and at every kind of rate, and control
+	/// the references past where `frame_num` wraps.
 	#[cfg(feature = "encode")]
 	#[test]
 	fn random_encodes() {

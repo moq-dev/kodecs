@@ -4,9 +4,11 @@
 that parses writes back out to the same values. It starts with the checked-in
 streams in `tests/data`.
 
-`encode` encodes a few small pictures drawn from the input in either profile, at a
-fixed QP or a bitrate it retunes. It checks that several threads write the same bytes
-as one, and that the stream decodes to the encoder's reconstruction.
+`encode` encodes a few runs of small pictures drawn from the input in any profile, at a
+fixed QP or a bitrate it retunes, over up to 16 references, marking long-term ones and
+recovering from them past where `frame_num` wraps. It checks that several threads write
+the same bytes as one, and that the stream decodes to the encoder's reconstruction, also
+in a receiver that loses pictures until a recovery or a key frame.
 
 `split` decodes an Annex B stream twice, each NAL unit whole and then pushed in
 pieces split at random (a hash of the stream seeds the splits), and checks both give

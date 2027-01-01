@@ -14,7 +14,8 @@ const LIMITS: Limits = Limits {
 	size: 3,
 	references: 2,
 	reorder: 1,
-	max_frame_num: 16,
+	// Few enough that a sequence wraps.
+	max_frame_num: 4,
 	lsb: true,
 };
 
@@ -269,6 +270,10 @@ impl History for Model {
 			if matches!(frame.mark, Mark::Long(_)) && frames[..i].iter().any(|other| other.mark == frame.mark) {
 				return Err("UniqueLongTermFrameIdx");
 			}
+			let short = |it: &super::super::Frame<'_, u8>| it.mark == Mark::Short && it.frame_num == frame.frame_num;
+			if short(frame) && frames[..i].iter().any(short) {
+				return Err("UniqueShortFrameNum");
+			}
 		}
 		// Output follows order counts within a sequence, unless it tolerates one that reorders
 		// further than declared.
@@ -370,6 +375,10 @@ fn marking() {
 		.cover("unstored", |_, obs| obs.has(Fate::Unstored))
 		.cover("inferred", |_, obs| {
 			obs.dpb.frames().any(|frame| frame.handle.is_none())
+		})
+		.cover("wrapped", |_, obs| {
+			let short: Vec<_> = obs.dpb.frames().filter(|frame| frame.mark == Mark::Short).collect();
+			short.windows(2).any(|pair| pair[0].frame_num > pair[1].frame_num)
 		})
 		.cover("long_term", |_, obs| {
 			obs.dpb.frames().any(|frame| matches!(frame.mark, Mark::Long(_)))

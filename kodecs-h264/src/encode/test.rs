@@ -802,6 +802,131 @@ fn marks_after_an_idr_long_term_frame_raise_the_limit() {
 	panic!("missing mark slice");
 }
 
+/// Encodes a pan by each control in turn. Checks that its stream decodes to the reconstruction, both whole and without
+/// the access units in `lost`, and that no reference shares its `frame_num` with a short-term one (7.4.3). Returns each
+/// access unit's marking.
+fn controlled(config: Config, controls: &[FrameControl], lost: std::ops::Range<usize>) -> Vec<crate::Marking> {
+	use crate::{Parser, Unit};
+	let (width, height) = (config.width as usize, config.height as usize);
+	let mut encoder = Encoder::new(config).unwrap();
+	let mut frame = Frame::new(width, height, 0, &mut Rng::new(41));
+	let mut parser = Parser::new(usize::MAX);
+	let (mut complete, mut lossy) = (Decoder::new(), Decoder::new());
+	let mut markings = Vec::new();
+	for (n, &control) in controls.iter().enumerate() {
+		// Each slot's latest token, whatever the script's placeholder holds.
+		let control = match control {
+			FrameControl::Recover(token) => FrameControl::Recover(encoder.long_term(token.slot).unwrap()),
+			control => control,
+		};
+		let mut au = Vec::new();
+		encoder.encode_control(frame.planes(), control, &mut au).unwrap();
+		let mut rest = au.as_slice();
+		while let Some(unit) = parser.next(&mut rest).unwrap() {
+			if let Unit::Slice { header, .. } = unit {
+				markings.push(header.marking.clone().unwrap());
+			}
+		}
+		let mut numbers: Vec<_> = encoder.short_term().collect();
+		let next = encoder.frame_num;
+		assert!(!numbers.contains(&next), "frame {n} leaves a reference {next}");
+		numbers.sort_unstable();
+		assert!(numbers.is_sorted_by(|a, b| a < b), "frame {n}: {numbers:?}");
+		let want = samples(encoder.reconstruction().planes());
+		for (name, decoder) in [("complete", &mut complete), ("lossy", &mut lossy)] {
+			if name == "lossy" && lost.contains(&n) {
+				continue;
+			}
+			let unit = decoder.decode_access_unit(&au, n as u64).unwrap();
+			assert_eq!((unit.picture, unit.lost), (true, None), "{name} frame {n}");
+			let got = decoder.next_picture().expect("a decoded frame");
+			assert!(samples(got.planes()) == want, "{name} frame {n} differs");
+		}
+		for (i, plane) in frame.planes.iter_mut().enumerate() {
+			let shift = usize::from(i > 0);
+			for row in plane.chunks_exact_mut(width >> shift) {
+				row.rotate_left(2 >> shift);
+			}
+		}
+	}
+	markings
+}
+
+/// Long-term marks don't slide the window, so a short-term reference stays until `frame_num` comes round to its own.
+/// The picture before forgets it, whether that marks a long-term one itself or not, and the sliding window goes on.
+#[test]
+fn short_references_expire_before_their_number_returns() {
+	use crate::{Marking, Mmco};
+	let mark = FrameControl::MarkLongTerm(LongTermSlot::new(0).unwrap());
+	for normal in [false, true] {
+		for references in 2..=16 {
+			let mut config = Config::new(32, 32, (30, 1));
+			config.max_num_ref_frames = references;
+			let wrap = if references == 16 { 32 } else { 16 };
+			let mut controls = vec![mark; 3 * wrap];
+			controls[0] = FrameControl::Normal;
+			if normal {
+				controls[wrap - 1] = FrameControl::Normal;
+			}
+			controls.extend([FrameControl::Normal; 20]);
+			let markings = controlled(config, &controls, 0..0);
+			// Frame 0 has number 0, which frame `wrap` takes again.
+			let forget = Mmco::ForgetShort(wrap as u32 - 2);
+			let want = if normal {
+				vec![forget]
+			} else {
+				vec![forget, Mmco::CurrentToLong(0)]
+			};
+			assert_eq!(markings[wrap - 1], Marking::Adaptive(want), "{references} references");
+		}
+	}
+}
+
+/// `RefPicList0` is in the order of `FrameNumWrap` (8.2.4.2.1) among short-term references on both sides of a wrap.
+#[test]
+fn references_stay_in_order_past_a_wrap() {
+	let mark = FrameControl::MarkLongTerm(LongTermSlot::new(1).unwrap());
+	for profile in PROFILES {
+		for references in [3, 4, 15] {
+			let mut config = Config::new(64, 48, (30, 1));
+			config.profile = profile;
+			config.max_num_ref_frames = references;
+			// Short-term references at 0, 1, 12 and 16, and so on, among long-term marks.
+			let controls: Vec<_> = (0..56)
+				.map(|n| {
+					if [0, 1, 12].contains(&(n % 16)) || n > 48 {
+						FrameControl::Normal
+					} else {
+						mark
+					}
+				})
+				.collect();
+			controlled(config, &controls, 0..0);
+		}
+	}
+}
+
+/// A receiver that lost the picture that forgets an expiring reference still recovers.
+#[test]
+fn recovery_after_losing_an_expiry() {
+	let slot = LongTermSlot::new(1).unwrap();
+	let token = LongTermReference { slot, tag: 0 };
+	for (first, count) in [(13, 2), (13, 4), (15, 1), (15, 2), (15, 4), (15, 20)] {
+		for references in [3, 4, 16] {
+			let mut config = Config::new(32, 32, (30, 1));
+			config.max_num_ref_frames = references;
+			let wrap = if references == 16 { 32 } else { 16 };
+			let first = first + wrap - 16;
+			let mut controls = vec![FrameControl::MarkLongTerm(slot); first];
+			controls[0] = FrameControl::Normal;
+			controls.extend(vec![FrameControl::Normal; count]);
+			controls.push(FrameControl::Recover(token));
+			controls.extend([FrameControl::Normal; 4]);
+			controlled(config, &controls, first..first + count);
+		}
+	}
+}
+
 /// Read the actual skip run and first motion difference. Reconstruction alone
 /// would also pass for a P slice filled with intra macroblocks.
 #[test]

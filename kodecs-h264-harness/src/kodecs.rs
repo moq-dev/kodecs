@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use kodecs_h264::encode::Profile;
+use kodecs_h264::encode::{FrameControl, Profile};
 use kodecs_h264::{PlaneRef, Yuv420, decode};
 
 use crate::encode::{Chunk, Rate, Settings};
@@ -173,10 +173,14 @@ fn picture(picture: &kodecs_h264::Picture) -> Picture<'_> {
 	}
 }
 
+/// Picks how the frame of this index controls the references of the encoder about to code it.
+type Control = dyn FnMut(u64, &kodecs_h264::Encoder) -> FrameControl;
+
 /// kodecs-h264's encoder with its reconstruction.
 pub struct Encoder {
 	encoder: kodecs_h264::Encoder,
 	intra: bool,
+	control: Option<Box<Control>>,
 	/// The access unit the last frame coded, until it is received.
 	ready: Option<u64>,
 	out: Vec<u8>,
@@ -212,10 +216,19 @@ impl Encoder {
 	pub fn with_config(config: kodecs_h264::encode::Config) -> Result<Self> {
 		Ok(Self {
 			intra: false,
+			control: None,
 			encoder: kodecs_h264::Encoder::new(config).map_err(|err| Error::Encoder(Box::new(err)))?,
 			ready: None,
 			out: Vec::new(),
 		})
+	}
+
+	/// Codes each frame that isn't requested as a key by the `control` given for its index.
+	pub fn controlled(self, control: impl FnMut(u64, &kodecs_h264::Encoder) -> FrameControl + 'static) -> Self {
+		Self {
+			control: Some(Box::new(control)),
+			..self
+		}
 	}
 }
 
@@ -236,8 +249,13 @@ impl crate::Encoder for Encoder {
 			cr: plane(2),
 		};
 		self.out.clear();
+		let control = match &mut self.control {
+			_ if self.intra || key => FrameControl::Keyframe,
+			Some(control) => control(frame.id, &self.encoder),
+			None => FrameControl::Normal,
+		};
 		self.encoder
-			.encode(planes, self.intra || key, &mut self.out)
+			.encode_control(planes, control, &mut self.out)
 			.map_err(|err| Error::Encoder(Box::new(err)))?;
 		self.ready = Some(frame.id);
 		Ok(())

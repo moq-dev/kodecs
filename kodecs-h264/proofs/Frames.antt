@@ -6,7 +6,7 @@ from RattleGenerated.Prelude use
 from Rattle.kodecs_h264.types use
     dpb-Frame as Frame, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, Short, Slot, Unused
 from Rattle.kodecs_h264.specs use
-    Past, Follows, Has, Longs, Slots, Sole, Waits, DpbWithin, below, covers, earliest, find_long, holds, is_kept, is_late,
+    Past, Follows, Has, Longs, Slots, Sole, Waits, DpbWithin, Numbered, Shorts, below, covers, earliest, find_long, find_number, holds, is_kept, is_late,
     is_reference, is_short, later, mark_as, oldest, older, pruned, references, remark, show, shown, sooner, waiting
 from RattleIntegers.Integer use ltb_ℤ
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -73,6 +73,22 @@ longs_given _ _ _ [] _ _ _ _ = tt
 longs_given limit slot index (x ∷ xs) under none slots known =
     grind (longs_given limit slot index xs under, remark_absent slot (Long index) xs, none_given slot index)
 
+pub unnumbered_remark : (frame_num : ℕ) (which : Which) (to : Mark) (xs : List Frame) → to ≢ Short → find_number frame_num xs ≡ None
+    → find_number frame_num (remark which to xs) ≡ None
+unnumbered_remark _ _ _ [] _ _ = refl
+unnumbered_remark frame_num which to (x ∷ xs) apart none = grind (unnumbered_remark frame_num which to xs apart)
+
+pub shorts_remark : (which : Which) (to : Mark) (xs : List Frame) → to ≢ Short → Shorts xs → Shorts (remark which to xs)
+shorts_remark _ _ [] _ _ = tt
+shorts_remark which to (x ∷ xs) apart known =
+    grind (shorts_remark which to xs apart known.1, unnumbered_remark x.frame_num which to xs apart)
+
+pub number_forgotten : (frame_num : ℕ) (it : Frame) (xs : List Frame) → Shorts xs → Slots xs → find_number frame_num xs ≡ Some it
+    → find_number frame_num (remark (Slot it.slot) Unused xs) ≡ None
+number_forgotten _ _ [] _ _ found = grind
+number_forgotten frame_num it (x ∷ xs) shorts slots found =
+    grind (number_forgotten frame_num it xs shorts.1 slots.2, unnumbered_remark frame_num (Slot it.slot) Unused xs)
+
 -- ---- What a frame that is in the list says of the list
 
 pub shown_absent : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ false → shown slot xs ≡ xs
@@ -126,6 +142,14 @@ pub longs_pruned : (limit : ℕ) (xs : List Frame) → Longs limit xs → Longs 
 longs_pruned _ [] _ = tt
 longs_pruned limit (x ∷ xs) known = grind (longs_pruned limit xs known.1, none_pruned)
 
+pub unnumbered_pruned : (frame_num : ℕ) (xs : List Frame) → find_number frame_num xs ≡ None → find_number frame_num (pruned xs) ≡ None
+unnumbered_pruned _ [] _ = refl
+unnumbered_pruned frame_num (x ∷ xs) none = grind (unnumbered_pruned frame_num xs)
+
+pub shorts_pruned : (xs : List Frame) → Shorts xs → Shorts (pruned xs)
+shorts_pruned [] _ = tt
+shorts_pruned (x ∷ xs) known = grind (shorts_pruned xs known.1, unnumbered_pruned x.frame_num xs)
+
 pub waits_pruned : (xs : List Frame) → Waits xs → Waits (pruned xs)
 waits_pruned [] _ = tt
 waits_pruned (x ∷ xs) known = grind (waits_pruned xs known.1)
@@ -159,6 +183,14 @@ slots_shown slot (x ∷ xs) known = grind (slots_shown slot xs known.2, holds_sh
 pub longs_shown : (limit slot : ℕ) (xs : List Frame) → Longs limit xs → Longs limit (shown slot xs)
 longs_shown _ _ [] _ = tt
 longs_shown limit slot (x ∷ xs) known = grind (longs_shown limit slot xs known.1, none_shown)
+
+pub unnumbered_shown : (slot frame_num : ℕ) (xs : List Frame) → find_number frame_num xs ≡ None → find_number frame_num (shown slot xs) ≡ None
+unnumbered_shown _ _ [] _ = refl
+unnumbered_shown slot frame_num (x ∷ xs) none = grind (unnumbered_shown slot frame_num xs)
+
+pub shorts_shown : (slot : ℕ) (xs : List Frame) → Shorts xs → Shorts (shown slot xs)
+shorts_shown _ [] _ = tt
+shorts_shown slot (x ∷ xs) known = grind (shorts_shown slot xs known.1, unnumbered_shown slot x.frame_num xs)
 
 pub waits_shown : (slot : ℕ) (xs : List Frame) → Waits xs → Waits (shown slot xs)
 waits_shown _ [] _ = tt
@@ -225,6 +257,15 @@ slots_append (x ∷ xs) new known under free = grind (slots_append xs new known.
 pub longs_append : (limit : ℕ) (xs : List Frame) (new : Frame) → Longs limit xs → Sole limit new.mark xs → Longs limit (xs ++ [ new ])
 longs_append limit [] new _ sole = grind
 longs_append limit (x ∷ xs) new known sole = grind (longs_append limit xs new known.1, none_append)
+
+pub unnumbered_append : (frame_num : ℕ) (xs : List Frame) (new : Frame) → find_number frame_num xs ≡ None
+    → (is_short new && eqb new.frame_num frame_num) ≡ false → find_number frame_num (xs ++ [ new ]) ≡ None
+unnumbered_append frame_num [] new _ apart = grind
+unnumbered_append frame_num (x ∷ xs) new none apart = grind (unnumbered_append frame_num xs new)
+
+pub shorts_append : (xs : List Frame) (new : Frame) → Shorts xs → Numbered new.mark new.frame_num xs → Shorts (xs ++ [ new ])
+shorts_append [] new _ sole = grind
+shorts_append (x ∷ xs) new known sole = grind (shorts_append xs new known.1, unnumbered_append)
 
 pub waits_append : (xs : List Frame) (new : Frame) → Waits xs → (new.waiting ≡ true → new.exists ≡ true) → Waits (xs ++ [ new ])
 waits_append [] new _ exists = (exists, tt)

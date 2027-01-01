@@ -357,6 +357,18 @@ fn find_long(frames: &Frames, index: u32) -> Option<Frame>
     None
 }
 
+/// The short-term frame with this `frame_num`.
+fn find_number(frames: &Frames, frame_num: u32) -> Option<Frame>
+    ensures { result ≡ specs.find_number frame_num frames.now }
+{
+    'frames: for &frame in frames.as_slice() {
+        if is_short(frame) && frame.frame_num == frame_num {
+            return Some(frame);
+        }
+    }
+    None
+}
+
 /// A slot that no frame has. A full buffer has 16 of the 17.
 fn vacant(frames: &Frames) -> u8
     requires { length frames.now ≤ 16 }
@@ -542,6 +554,7 @@ pub struct Core {
     ghost few: { length frames ≤ 16 },
     ghost slots: { specs.Slots frames },
     ghost longs: { specs.Longs long_limit frames },
+    ghost shorts: { specs.Shorts frames },
     ghost waits: { specs.Waits frames },
     ghost follows: { tolerant ≡ false → specs.Follows last frames },
     ghost limits: { (1 ≤ max_references) × (max_references ≤ size) × (size ≤ 16) × (reorder ≤ size) × (shortfall ≤ 16) },
@@ -698,6 +711,7 @@ impl Core {
     pub fn slide(&mut self, frame_num: u32) -> Result<(), Fault>
         ensures length { length self.new.frames ≡ length self.old.frames }
         ensures room { result ≡ Ok tt → specs.references self.new.frames < self.new.max_references }
+        ensures numbers { (number : ℕ) → specs.find_number number self.old.frames ≡ None → specs.find_number number self.new.frames ≡ None }
     {
         'full: while references(&self.frames) >= self.max_references {
             match oldest(&self.frames, frame_num, self.max_frame_num) {
@@ -708,8 +722,22 @@ impl Core {
         Ok(())
     }
 
+    /// Makes room for a frame that a gap in `frame_num` implies (8.2.5.2). A short-term frame with its number goes first:
+    /// the stream released it in a picture that is lost, as no two may share theirs (7.4.3).
+    pub fn slide_gap(&mut self, frame_num: u32) -> Result<(), Fault>
+        ensures length { length self.new.frames ≡ length self.old.frames }
+        ensures room { result ≡ Ok tt → specs.references self.new.frames < self.new.max_references }
+        ensures sole { result ≡ Ok tt → specs.find_number frame_num self.new.frames ≡ None }
+    {
+        if let Some(frame) = find_number(&self.frames, frame_num) {
+            self.forget(Which::Slot(frame.slot));
+        }
+        self.slide(frame_num)
+    }
+
     /// Stores a picture once it is decoded and the references are marked (C.4.5), and gives the slots of the pictures
-    /// that go out, in order. A picture that is neither a reference nor exists can't be stored.
+    /// that go out, in order. A picture that is neither a reference nor exists can't be stored, nor can a short-term one
+    /// with the `frame_num` of another.
     pub fn store(&mut self, picture: Picture) -> (Slots, Result<(), Fault>)
         ensures { result.1 ≡ Ok tt → length self.new.frames ≤ max self.new.size (length self.old.frames) }
     {
@@ -741,6 +769,7 @@ impl Core {
     fn admit(&mut self, picture: Picture) -> Result<bool, Fault>
         ensures kept { specs.DpbWithin self.new.frames self.old.frames }
         ensures sole { (kept : Bool) → result ≡ Ok kept → specs.Sole self.new.long_limit picture.mark self.new.frames }
+        ensures number { (kept : Bool) → result ≡ Ok kept → specs.Numbered picture.mark picture.frame_num self.new.frames }
         ensures exists { result ≡ Ok false → picture.exists ≡ true }
         ensures early { result ≡ Ok false → self.new.tolerant ≡ false → specs.is_late picture.poc self.new.last ≡ false }
     {
@@ -752,7 +781,9 @@ impl Core {
                 }
                 referenced = false;
             }
-            Mark::Short => {}
+            Mark::Short => if find_number(&self.frames, picture.frame_num).is_some() {
+                return Err(Fault::Reference);
+            },
             Mark::Long(index) => {
                 if index >= self.long_limit {
                     return Err(Fault::Range);
@@ -801,6 +832,7 @@ impl Core {
     fn push(&mut self, frame: Frame)
         requires slot { (frame.slot < 17) × (specs.holds frame.slot self.old.frames ≡ false) }
         requires sole { specs.Sole self.old.long_limit frame.mark self.old.frames }
+        requires number { specs.Numbered frame.mark frame.frame_num self.old.frames }
         requires waits { frame.waiting ≡ true → frame.exists ≡ true }
         requires after { frame.waiting ≡ true → self.old.tolerant ≡ false → specs.is_late frame.poc self.old.last ≡ false }
         requires room { length self.old.frames < self.old.size }

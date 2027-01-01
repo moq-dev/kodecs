@@ -177,6 +177,11 @@ dpb-find_long = record {
   frames = λ now. specs.find_long now.index now.frames-iterator ≡ specs.find_long now.index now.args.frames.now;
 }
 
+abbrev pub dpb-find_number {𝓁} : given.dpb-find_number-given {𝓁, _}
+dpb-find_number = record {
+  frames = λ now. specs.find_number now.frame_num now.frames-iterator ≡ specs.find_number now.frame_num now.args.frames.now;
+}
+
 abbrev pub dpb-vacant {𝓁} : given.dpb-vacant-given {𝓁, _}
 dpb-vacant = record {
   slot = λ now. (now.slot ≤ specs.below now.slot now.args.frames.now) × (now.slot ≤ 16);
@@ -185,7 +190,8 @@ dpb-vacant = record {
 
 abbrev pub dpb-impl-Core-slide {𝓁} : given.dpb-impl-Core-slide-given {𝓁, _}
 dpb-impl-Core-slide = record {
-  full = λ now. specs.Sound now.self.old × (length now.self.old.frames ≡ length now.args.self.old.frames);
+  full = λ now. specs.Sound now.self.old × (length now.self.old.frames ≡ length now.args.self.old.frames)
+    × ((number : ℕ) → specs.find_number number now.args.self.old.frames ≡ None → specs.find_number number now.self.old.frames ≡ None);
   full-measure = λ now. specs.references now.self.frames;
 }
 
