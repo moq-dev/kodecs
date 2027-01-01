@@ -358,10 +358,7 @@ mod stall {
 fn an_offered_output_type_is_accepted() {
 	let _com = Com::new().unwrap();
 	let nz = |value| NonZeroU32::new(value).unwrap();
-	let rate = FrameRate {
-		numerator: nz(30),
-		denominator: nz(1),
-	};
+	let rate = FrameRate::new(nz(30), nz(1));
 	for profile in [Profile::H264High, Profile::H265Main] {
 		let config = Config::new(profile, nz(640), nz(480), rate, RateControl::Capped(nz(1_000_000)));
 		let listed = Mft::list(

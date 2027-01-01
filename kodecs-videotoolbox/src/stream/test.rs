@@ -9,13 +9,13 @@ const RASL: &[u8] = &[0x10, 1, 4];
 const DELTA: &[u8] = &[2, 1, 4];
 
 /// The timestamps a unit releases.
-fn decode(stream: &mut Stream<Scripted>, nals: &[&[u8]], pts: i64) -> Result<Vec<i64>, Error> {
-	let ready = stream.decode(&annex_b(nals), pts)?;
-	Ok(ready.into_iter().map(|picture| picture.pts).collect())
+fn decode(stream: &mut Stream<Scripted>, nals: &[&[u8]], timestamp: u64) -> Result<Vec<u64>, Error> {
+	let ready = stream.decode(&annex_b(nals), timestamp)?;
+	Ok(ready.into_iter().map(|picture| picture.timestamp).collect())
 }
 
-fn finish(stream: Stream<Scripted>) -> Vec<i64> {
-	stream.finish().into_iter().map(|picture| picture.pts).collect()
+fn finish(stream: Stream<Scripted>) -> Vec<u64> {
+	stream.finish().into_iter().map(|picture| picture.timestamp).collect()
 }
 
 /// An HEVC stream holding pictures 100 and 101 within its reorder depth of two.
@@ -63,7 +63,7 @@ fn a_session_that_will_not_open_keeps_decoded_pictures() {
 	assert!(
 		stream
 			.order
-			.push(10, crate::fuzz::Picture { id: 0, pts: 10 }, 1)
+			.push(10, crate::fuzz::Picture { id: 0, timestamp: 10 }, 1)
 			.is_empty()
 	);
 	assert_eq!(

@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 
-use crate::{Config, DecodedFrame, Error, Timestamp, platform};
+use crate::{Config, DecodedFrame, Error, platform};
 
 /// A decoded picture still in GPU memory, as an Android `AHardwareBuffer`.
 ///
@@ -12,8 +12,8 @@ use crate::{Config, DecodedFrame, Error, Timestamp, platform};
 /// draw it and drop it. It may outlive the decoder and move between threads.
 #[non_exhaustive]
 pub struct HardwareFrame {
-	/// Presentation timestamp of the access unit this picture came from.
-	pub timestamp: Timestamp,
+	/// The timestamp its access unit was submitted with, in microseconds.
+	pub timestamp: u64,
 	/// Horizontal offset of the visible picture within the buffer.
 	pub left: u32,
 	/// Vertical offset of the visible picture within the buffer.
@@ -63,13 +63,14 @@ impl Decoder {
 		})
 	}
 
-	/// Queues one complete Annex-B access unit with its presentation timestamp.
+	/// Queues one complete Annex-B access unit with its presentation timestamp in
+	/// microseconds, at most `i64::MAX / 1_000`.
 	///
 	/// The first must be a keyframe carrying its parameter sets. On
 	/// [`Error::Full`] the access unit was not taken: receive and drop frames,
 	/// then submit it again.
-	pub fn decode(&mut self, timestamp: Timestamp, access_unit: &[u8]) -> Result<(), Error> {
-		self.inner.decode(timestamp, access_unit)
+	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
+		self.inner.decode(access_unit, timestamp)
 	}
 
 	/// Receives the next picture as packed I420.

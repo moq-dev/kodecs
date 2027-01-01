@@ -22,12 +22,14 @@ The target body is not in `fuzz_targets/`; it is in kodecs-videotoolbox's `fuzz`
 regenerates `seeds/` from `kodecs_videotoolbox::fuzz::seeds()` before each run.
 
 The first input byte picks the codec, whether the decoder holds pictures back, and the
-length-prefix size. The rest is a list of submissions: a signed timestamp byte, a
+length-prefix size. The rest is a list of submissions: an unsigned timestamp byte, a
 two-byte length, and that many bytes.
 
 ## What the target asserts
 
 - A unit that parses converts back from its sample to one that parses the same.
+- H.265 is split exactly as the H.264 splitter and a strict header parser would split it,
+  so no damaged unit is skipped.
 - The SPS never declares a reorder depth over 16.
 - Every picture the session decodes is returned exactly once, whichever errors surround
   it, and the decoder never holds more than 16.

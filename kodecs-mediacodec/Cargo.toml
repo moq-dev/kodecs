@@ -16,6 +16,11 @@ categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
 [package.metadata.docs.rs]
 targets = ["aarch64-linux-android"]
 
+[features]
+# Exposes the fuzz target body and seeds to the `fuzz/` harness through the `fuzz` module. Off
+# by default.
+fuzz = []
+
 [dependencies]
 bytes = "1"
 kodecs-h264 = { path = "../kodecs-h264", version = "0.10.0", default-features = false }
@@ -23,6 +28,13 @@ kodecs-h265 = { path = "../kodecs-h265", version = "0.7.0" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
+
+# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# `--all-targets` build skips it rather than failing to find the module.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
 
 [lints]
 workspace = true

@@ -1,4 +1,6 @@
-corpus/
-artifacts/
-target/
+target
+corpus
+seeds
+artifacts
+coverage
 Cargo.lock

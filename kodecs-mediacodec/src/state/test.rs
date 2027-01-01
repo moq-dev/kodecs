@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Codec, Timestamp};
+use crate::Codec;
 
 const WAIT: Duration = Duration::from_millis(10);
 
@@ -59,10 +59,6 @@ fn a_codec_past_its_end_is_stuck() {
 
 const IDR: &[u8] = &[0, 0, 0, 1, 0x65, 0x88, 0x84];
 
-fn timestamp(micros: u64) -> Timestamp {
-	Timestamp::from_micros(micros)
-}
-
 #[test]
 fn a_cut_requests_only_one_sync_frame_while_its_picture_is_in_flight() {
 	let mut key = Keyframe::Idle.request(true, 4).unwrap();
@@ -109,7 +105,7 @@ fn units(headers: &[&[u8]]) -> Vec<u8> {
 
 fn output(state: &mut EncoderState, keyframe: bool, unit: &[u8]) -> Result<Vec<u8>, Error> {
 	let frame = state.output(0, keyframe, Bytes::copy_from_slice(unit))?;
-	Ok(frame.data.to_vec())
+	Ok(frame.payload.to_vec())
 }
 
 const H264_AUD: &[u8] = &[0x09, 0x10];
@@ -224,44 +220,41 @@ fn a_keyframe_no_decoder_could_start_at_is_refused() {
 #[test]
 fn output_is_paired_with_the_frame_it_was_encoded_from() {
 	let mut state = EncoderState::new(Codec::H264);
-	state.push_timestamp(0, timestamp(1_000));
-	state.push_timestamp(33_333, timestamp(34_333));
+	state.push_timestamp(0, 1_000);
+	state.push_timestamp(33_333, 34_333);
 
 	// The codec is a frame behind, so the first output carries the first
 	// frame's sample time while the second frame is already in.
 	let unit = Bytes::from_static(IDR);
-	assert_eq!(
-		state.output(0, false, unit.clone()).unwrap().timestamp,
-		timestamp(1_000)
-	);
-	assert_eq!(state.output(33_333, false, unit).unwrap().timestamp, timestamp(34_333));
+	assert_eq!(state.output(0, false, unit.clone()).unwrap().timestamp, 1_000);
+	assert_eq!(state.output(33_333, false, unit).unwrap().timestamp, 34_333);
 }
 
 #[test]
 fn an_unmatched_sample_time_falls_back_to_the_oldest_frame() {
 	let mut queue = TimestampQueue::default();
-	queue.push(0, timestamp(1_000));
-	assert_eq!(queue.take(12_345), timestamp(1_000));
+	queue.push(0, 1_000);
+	assert_eq!(queue.take(12_345), 1_000);
 
 	// Nothing outstanding: repeat rather than jump back to zero.
-	assert_eq!(queue.take(12_345), timestamp(1_000));
+	assert_eq!(queue.take(12_345), 1_000);
 }
 
 #[test]
 fn frames_the_codec_dropped_do_not_accumulate_or_return() {
 	let mut queue = TimestampQueue::default();
 	for sample in 0..1_000 {
-		queue.push(sample, timestamp(sample as u64));
+		queue.push(sample, sample as u64);
 		// Every other frame is dropped.
 		if sample % 2 == 1 {
-			assert_eq!(queue.take(sample), timestamp(sample as u64));
+			assert_eq!(queue.take(sample), sample as u64);
 			assert!(queue.pending.len() <= TimestampQueue::REORDER);
 		}
 	}
 	// An unknown time gets the next frame, not one dropped before.
-	queue.push(1_000, timestamp(1_000));
-	assert_eq!(queue.take(-1), timestamp(1_000));
-	assert_eq!(queue.take(-1), timestamp(1_000));
+	queue.push(1_000, 1_000);
+	assert_eq!(queue.take(-1), 1_000);
+	assert_eq!(queue.take(-1), 1_000);
 }
 
 #[test]
@@ -269,10 +262,10 @@ fn a_codec_that_gives_nothing_back_does_not_grow_the_queue() {
 	let mut queue = TimestampQueue::default();
 	let frames = 3 * TimestampQueue::LIMIT as i64;
 	for sample in 0..frames {
-		queue.push(sample, timestamp(sample as u64));
+		queue.push(sample, sample as u64);
 		assert!(queue.pending.len() <= TimestampQueue::LIMIT);
 	}
-	assert_eq!(queue.take(frames - 1), timestamp(frames as u64 - 1));
+	assert_eq!(queue.take(frames - 1), frames as u64 - 1);
 }
 
 /// A device may use B-frames although it is asked not to.
@@ -280,9 +273,9 @@ fn a_codec_that_gives_nothing_back_does_not_grow_the_queue() {
 fn reordered_output_keeps_its_timestamps() {
 	let mut queue = TimestampQueue::default();
 	for sample in 0..=TimestampQueue::REORDER as i64 {
-		queue.push(sample, timestamp(100 + sample as u64));
+		queue.push(sample, 100 + sample as u64);
 	}
 	for sample in (0..=TimestampQueue::REORDER as i64).rev() {
-		assert_eq!(queue.take(sample), timestamp(100 + sample as u64));
+		assert_eq!(queue.take(sample), 100 + sample as u64);
 	}
 }

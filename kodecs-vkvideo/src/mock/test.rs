@@ -6,8 +6,8 @@ use crate::resources::Buffer;
 use crate::session::Session;
 use crate::test::{config, n};
 use crate::{
-	Codec, Config, Device, DmaBufPlane, EncodedFrame, Encoder, Error, ExternalImageDesc, ExternalMemory, Force,
-	ImportedImage, Nv12Frame, PixelFormat, Timeline, fuzz,
+	Codec, Config, Device, DmaBufPlane, EncodedFrame, Encoder, Error, ExternalImageDesc, ExternalMemory, ImportedImage,
+	Nv12Frame, PixelFormat, Timeline, fuzz,
 };
 use ash::vk;
 use std::fs::File;
@@ -45,7 +45,7 @@ fn frame(pixels: &[u8]) -> Nv12Frame<'_> {
 }
 
 fn submit(encoder: &mut Encoder, timestamp: u64) -> Result<(), Error> {
-	encoder.submit_nv12(frame(&pixels()), timestamp, Force::None)
+	encoder.submit_nv12(frame(&pixels()), timestamp, false)
 }
 
 fn null() -> OwnedFd {
@@ -184,24 +184,24 @@ fn cpu_frames_encode_in_order() {
 		assert_eq!(encoder.parameter_sets(), headers);
 
 		let pixels = pixels();
-		let encode = |encoder: &mut Encoder, timestamp, force| {
-			let encoded = encoder.encode_nv12(frame(&pixels), timestamp, force).unwrap();
+		let encode = |encoder: &mut Encoder, timestamp, keyframe| {
+			let encoded = encoder.encode_nv12(frame(&pixels), timestamp, keyframe).unwrap();
 			assert_eq!(encoded.timestamp, timestamp);
 			(encoded.keyframe, encoded.payload)
 		};
 		let key = [&headers[..], &PICTURE].concat();
-		assert_eq!(encode(&mut encoder, 7, Force::None), (true, key.clone().into()));
+		assert_eq!(encode(&mut encoder, 7, false), (true, key.clone().into()));
 		let log = self::log();
 		assert_eq!(encodes(&log), [(true, (0, None))]);
 		assert!(log.contains(&Op::Reset) && log.contains(&Op::Rate(500_000)));
 
-		assert_eq!(encode(&mut encoder, 8, Force::None), (false, PICTURE.to_vec().into()));
+		assert_eq!(encode(&mut encoder, 8, false), (false, PICTURE.to_vec().into()));
 		let log = self::log();
 		assert_eq!(encodes(&log), [(false, (1, Some(0)))]);
 		assert!(!log.iter().any(|op| matches!(op, Op::Reset | Op::Rate(_))));
 
 		encoder.set_bitrate(NonZeroU64::new(400_000).unwrap()).unwrap();
-		assert_eq!(encode(&mut encoder, 9, Force::Keyframe), (true, key.into()));
+		assert_eq!(encode(&mut encoder, 9, true), (true, key.into()));
 		let log = self::log();
 		assert_eq!(encodes(&log), [(true, (0, None))]);
 		assert!(!log.contains(&Op::Reset) && log.contains(&Op::Rate(400_000)));
@@ -222,7 +222,7 @@ fn a_full_queue_refuses_frames_until_one_is_received() {
 	submit(&mut encoder, 0).unwrap();
 	submit(&mut encoder, 1).unwrap();
 	assert!(matches!(submit(&mut encoder, 2), Err(Error::QueueFull)));
-	let one = encoder.encode_nv12(frame(&pixels()), 2, Force::None);
+	let one = encoder.encode_nv12(frame(&pixels()), 2, false);
 	assert!(matches!(one, Err(Error::QueueFull)));
 
 	let timestamp = |frame: Option<EncodedFrame>| frame.map(|it| it.timestamp);
@@ -274,7 +274,7 @@ fn a_failed_picture_fails_every_later_one() {
 	// The last bytes of the buffer are still within it.
 	let (_mock, mut encoder) = encoder(Codec::H264);
 	state(|state| state.feedback = [size - 5, 5, complete]);
-	let encoded = encoder.encode_nv12(frame(&pixels()), 0, Force::None).unwrap();
+	let encoded = encoder.encode_nv12(frame(&pixels()), 0, false).unwrap();
 	assert!(encoded.payload.ends_with(&PICTURE));
 }
 
@@ -313,14 +313,14 @@ fn only_a_submitted_fill_pins_an_image() {
 		let mut image = import(&device, false).unwrap();
 		image.acquire(None).unwrap();
 		fail(call, after);
-		assert_lost(encoder.submit_imported(&image, 0, Force::None));
+		assert_lost(encoder.submit_imported(&image, 0, false));
 		drop(image);
 		assert_eq!(live("Image") - own, usize::from(pinned), "{call} {after}");
 	}
 	// Reusing the job lets go of it, and so does receiving.
 	let mut image = import(&device, false).unwrap();
 	image.acquire(None).unwrap();
-	encoder.submit_imported(&image, 0, Force::None).unwrap();
+	encoder.submit_imported(&image, 0, false).unwrap();
 	assert_eq!(live("Image") - own, 1);
 	drop(image);
 	assert_eq!(live("Image") - own, 1);
@@ -337,19 +337,19 @@ fn an_image_changes_hands_with_its_timeline() {
 
 	// It starts as the producer's.
 	assert_invalid(image.release(Some(1)));
-	assert_invalid(encoder.submit_imported(&image, 0, Force::None));
+	assert_invalid(encoder.submit_imported(&image, 0, false));
 	image.wait_release().unwrap();
 	assert_invalid(image.acquire(None));
 	assert_invalid(image.acquire(Some(0)));
 
 	image.acquire(Some(3)).unwrap();
 	assert_invalid(image.acquire(Some(4)));
-	encoder.submit_imported(&image, 0, Force::None).unwrap();
+	encoder.submit_imported(&image, 0, false).unwrap();
 	assert_invalid(image.release(None));
 	assert_invalid(image.release(Some(3)));
 	image.release(Some(4)).unwrap();
 	assert_invalid(image.release(Some(5)));
-	assert_invalid(encoder.submit_imported(&image, 0, Force::None));
+	assert_invalid(encoder.submit_imported(&image, 0, false));
 	image.wait_release().unwrap();
 	// The conversion ran between the two transfers.
 	let log = self::log();
@@ -396,23 +396,21 @@ fn an_image_without_a_timeline_waits_on_the_host() {
 	let mut image = import(&device, false).unwrap();
 	assert_invalid(image.acquire(Some(1)));
 	for timestamp in 0..3 {
-		let encoded = encoder
-			.encode_external(&mut image, None, timestamp, Force::None)
-			.unwrap();
+		let encoded = encoder.encode_external(&mut image, None, timestamp, false).unwrap();
 		assert_eq!(encoded.keyframe, timestamp == 0);
 	}
 	let handoff = Timeline { ready: 2, complete: 2 };
-	assert_invalid(encoder.encode_external(&mut image, Some(handoff), 3, Force::None));
+	assert_invalid(encoder.encode_external(&mut image, Some(handoff), 3, false));
 
 	// The image goes back even if encoding it fails.
 	fail("queue_submit2", 2);
-	assert_lost(encoder.encode_external(&mut image, None, 3, Force::None));
+	assert_lost(encoder.encode_external(&mut image, None, 3, false));
 	image.acquire(None).unwrap();
 
 	let other = _mock.open(Codec::H264).unwrap();
 	let mut image = import(&other, false).unwrap();
 	image.acquire(None).unwrap();
-	assert_invalid(encoder.submit_imported(&image, 4, Force::None));
+	assert_invalid(encoder.submit_imported(&image, 4, false));
 }
 
 #[test]
@@ -423,7 +421,7 @@ fn a_dma_buf_import_leaves_its_position() {
 	let mut file = dma_buf(IMAGE_BYTES);
 	let mut image = import_dma_buf(&device, &file).unwrap();
 	assert_eq!(file.stream_position().unwrap(), 0);
-	encoder.encode_external(&mut image, None, 0, Force::None).unwrap();
+	encoder.encode_external(&mut image, None, 0, false).unwrap();
 	image.wait_release().unwrap();
 	let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
 	assert_eq!(transfers(&log()), [(foreign, COMPUTE), (COMPUTE, foreign)]);
@@ -439,12 +437,12 @@ fn every_call_may_fail() {
 		state(|state| state.fail_at = fail_at);
 		let device = mock.open(codec)?;
 		let mut encoder = Encoder::new(&device, small(codec))?;
-		encoder.encode_nv12(frame(&pixels()), 0, Force::None)?;
+		encoder.encode_nv12(frame(&pixels()), 0, false)?;
 		let mut image = import(&device, true)?;
 		let handoff = Timeline { ready: 1, complete: 2 };
-		encoder.encode_external(&mut image, Some(handoff), 1, Force::None)?;
+		encoder.encode_external(&mut image, Some(handoff), 1, false)?;
 		let mut image = import_dma_buf(&device, &dma_buf(IMAGE_BYTES))?;
-		encoder.encode_external(&mut image, None, 2, Force::None)?;
+		encoder.encode_external(&mut image, None, 2, false)?;
 		Ok::<_, Error>(state(|state| state.calls))
 	};
 	for codec in [Codec::H264, Codec::H265] {

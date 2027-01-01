@@ -29,7 +29,7 @@ pub struct DecodedFrame {
 	/// The visible picture, in a texture of its own on [`Decoder::device`].
 	pub texture: Texture,
 	/// The timestamp its access unit was submitted with.
-	pub timestamp: i64,
+	pub timestamp: u64,
 	/// Whether the MFT marked the picture as interlaced: two fields captured at
 	/// different times, woven line by line into one full-height picture. Nothing
 	/// is deinterlaced.
@@ -118,7 +118,7 @@ impl Decoder {
 	/// Pictures that are single fields fail with [`Error::Unsupported`], which
 	/// includes any H.265 stream whose SPS sets `field_seq_flag`. An unreadable
 	/// H.265 SPS fails with [`Error::Invalid`]. Either ends the session.
-	pub fn decode(&mut self, access_unit: &[u8], timestamp: i64) -> Result<Vec<DecodedFrame>, Error> {
+	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<Vec<DecodedFrame>, Error> {
 		if access_unit.is_empty() {
 			return Err(Error::Invalid("empty access unit"));
 		}

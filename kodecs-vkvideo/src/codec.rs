@@ -113,8 +113,8 @@ impl Level {
 			u64::from(coded.height.div_ceil(unit)),
 		);
 		let size = width * height;
-		let rate = (u128::from(size) * u128::from(config.framerate.num.get()))
-			.div_ceil(u128::from(config.framerate.den.get()));
+		let rate = (u128::from(size) * u128::from(config.framerate.numerator.get()))
+			.div_ceil(u128::from(config.framerate.denominator.get()));
 		let need = [
 			width.max(height),
 			size,
@@ -369,11 +369,11 @@ impl H264 {
 			}),
 			chroma_loc: None,
 			timing: Some(h264::Timing {
-				num_units_in_tick: config.framerate.den.get(),
+				num_units_in_tick: config.framerate.denominator.get(),
 				// A tick is a field's.
 				time_scale: config
 					.framerate
-					.num
+					.numerator
 					.get()
 					.checked_mul(2)
 					.ok_or_else(|| unsupported("the frame rate's numerator does not fit H.264 timing"))?,
@@ -536,7 +536,7 @@ fn missing() -> Error {
 
 impl H265 {
 	pub(crate) fn new(config: &Config, coded: vk::Extent2D, level: Level, tools: h265::Tools) -> Result<Self, Error> {
-		let framerate = (config.framerate.num.get(), config.framerate.den.get());
+		let framerate = (config.framerate.numerator.get(), config.framerate.denominator.get());
 		// The nearest whole rate, at least 1. The Standard Video structures get the exact one.
 		let whole = (u64::from(framerate.0) + u64::from(framerate.1) / 2) / u64::from(framerate.1);
 		let whole = NonZeroU32::new(whole as u32).unwrap_or(NonZeroU32::MIN);
@@ -904,7 +904,7 @@ pub(crate) struct Rate {
 impl Rate {
 	/// Calls `with` with a structure to chain into beginning or controlling a coding scope.
 	pub(crate) fn control(self, codec: Codec, with: impl FnOnce(&mut vk::VideoEncodeRateControlInfoKHR<'_>)) {
-		let (num, den) = (self.framerate.num.get(), self.framerate.den.get());
+		let (num, den) = (self.framerate.numerator.get(), self.framerate.denominator.get());
 		let layer = vk::VideoEncodeRateControlLayerInfoKHR::default()
 			.average_bitrate(self.bitrate)
 			.max_bitrate(self.bitrate)

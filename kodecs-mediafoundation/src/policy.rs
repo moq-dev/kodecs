@@ -1,42 +1,65 @@
 //! Decisions that need no Windows API.
 use crate::{Codec, Error, FrameRate, Mode, Nv12Frame, RateControl, nv12_extent};
 use kodecs_h264::NaluType;
-use kodecs_h265::{SpsMetadata, Units};
+use kodecs_h265::{Nalu, SpsMetadata, Units};
 use std::{collections::VecDeque, mem::MaybeUninit, num::NonZeroU32};
 
 /// Frames of the bitrate the rate controller may buffer. A second of buffer
 /// would let a busy second after a still one run that far over the bitrate.
 const BUFFER_FRAMES: u32 = 3;
 
+const INVALID: Error = Error::Driver("encoder output is not an Annex B picture");
+
+/// The units of an H.265 access unit. [`Units`] skips those with a damaged header, so this fails
+/// unless each start code leads to the unit it returns and only zeros follow the last.
+pub(crate) fn h265_units(stream: &[u8]) -> Result<Vec<Nalu<'_>>, Error> {
+	let mut units = Units::new(stream);
+	let mut found = Vec::new();
+	loop {
+		let start = stream.len() - units.left();
+		let unit = units.next(stream.len()).map_err(|_| INVALID)?;
+		let read = &stream[start..stream.len() - units.left()];
+		match (unit, read.iter().position(|&byte| byte != 0)) {
+			(None, None) => return Ok(found),
+			(Some(unit), Some(zeros @ 2..)) if read[zeros] == 1 && read[zeros + 1..].starts_with(unit.data()) => {
+				found.push(unit);
+			}
+			_ => return Err(INVALID),
+		}
+	}
+}
+
 /// Whether an Annex B access unit holds an AVC IDR or HEVC IRAP picture. Reads
 /// only NAL headers, and fails unless it holds a slice and every NAL unit has a
 /// valid header in the base layer.
 pub(crate) fn is_keyframe(codec: Codec, mut bytes: &[u8]) -> Result<bool, Error> {
-	const INVALID: Error = Error::Driver("encoder output is not an Annex B picture");
-	// The parsers skip whatever comes before a start code, but only zeros may.
-	let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
-	if zeros < 2 || bytes.get(zeros) != Some(&1) {
-		return Err(INVALID);
-	}
-	let max = bytes.len();
 	let mut key = None;
-	while let Some(unit) = kodecs_h264::split_annex_b(&mut bytes, max).map_err(|_| INVALID)? {
-		let slice = match codec {
-			Codec::H264 => match kodecs_h264::Nalu::new(unit, max).map_err(|_| INVALID)?.header.type_ {
-				NaluType::SliceIdr => Some(true),
-				NaluType::Slice | NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => Some(false),
-				_ => None,
-			},
-			Codec::H265 => {
-				let nalu = kodecs_h265::Nalu::new(unit, max).map_err(|_| INVALID)?;
-				if nalu.layer() != 0 {
+	let mut slice = |starts: bool| key = Some(key.unwrap_or(false) || starts);
+	match codec {
+		Codec::H264 => {
+			// The splitter skips whatever comes before a start code, but only zeros may.
+			let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+			if zeros < 2 || bytes.get(zeros) != Some(&1) {
+				return Err(INVALID);
+			}
+			let max = bytes.len();
+			while let Some(unit) = kodecs_h264::split_annex_b(&mut bytes, max).map_err(|_| INVALID)? {
+				match kodecs_h264::Nalu::new(unit, max).map_err(|_| INVALID)?.header.type_ {
+					NaluType::SliceIdr => slice(true),
+					NaluType::Slice | NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => slice(false),
+					_ => {}
+				}
+			}
+		}
+		Codec::H265 => {
+			for unit in h265_units(bytes)? {
+				if unit.layer() != 0 {
 					return Err(INVALID);
 				}
-				nalu.is_slice().then(|| nalu.is_irap())
+				if unit.is_slice() {
+					slice(unit.is_irap());
+				}
 			}
-		};
-		if let Some(slice) = slice {
-			key = Some(key.unwrap_or(false) || slice);
 		}
 	}
 	key.ok_or(INVALID)
@@ -354,14 +377,14 @@ pub(crate) fn refuse_fields(access_unit: &[u8]) -> Result<(), Error> {
 
 /// Pairs the sample times an MFT echoes with the caller's timestamps.
 #[derive(Debug, Default)]
-pub(crate) struct Timestamps(VecDeque<(i64, i64)>);
+pub(crate) struct Timestamps(VecDeque<(i64, u64)>);
 
 impl Timestamps {
 	/// An access unit that yields no picture never leaves on its own. AVC and HEVC
 	/// let a decoder hold at most 16 pictures, so an entry this far back is one of those.
 	const LIMIT: usize = 256;
 
-	pub fn submit(&mut self, sample_time: i64, timestamp: i64) {
+	pub fn submit(&mut self, sample_time: i64, timestamp: u64) {
 		if self.0.len() == Self::LIMIT {
 			self.0.pop_front();
 		}
@@ -374,7 +397,7 @@ impl Timestamps {
 
 	/// Remove and return the timestamp submitted with `sample_time`, or the oldest
 	/// if the MFT echoed no known time.
-	pub fn take(&mut self, sample_time: Option<i64>) -> Option<i64> {
+	pub fn take(&mut self, sample_time: Option<i64>) -> Option<u64> {
 		let known = sample_time.and_then(|sample| self.0.iter().position(|&(time, _)| time == sample));
 		self.0.remove(known.unwrap_or(0)).map(|(_, timestamp)| timestamp)
 	}

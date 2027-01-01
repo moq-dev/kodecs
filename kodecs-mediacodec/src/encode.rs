@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 
-use crate::{Config, EncodedFrame, Error, Timestamp, platform};
+use crate::{Config, EncodedFrame, Error, platform};
 
 /// A borrowed planar 8-bit 4:2:0 picture.
 ///
@@ -85,9 +85,10 @@ impl Encoder {
 		})
 	}
 
-	/// Queues one picture. `cut` requests a keyframe at this picture.
-	pub fn encode(&mut self, timestamp: Timestamp, frame: I420<'_>, cut: bool) -> Result<(), Error> {
-		self.inner.encode(timestamp, frame, cut)
+	/// Queues one picture. Its access unit comes back with `timestamp` unchanged.
+	/// `keyframe` asks for a keyframe here.
+	pub fn encode(&mut self, frame: I420<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
+		self.inner.encode(frame, timestamp, keyframe)
 	}
 
 	/// Receives the next access unit.

@@ -796,6 +796,7 @@ dependencies = [
 name = "kodecs-mediafoundation"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "kodecs-h264",
  "kodecs-h265",
  "thiserror",
@@ -941,6 +942,7 @@ dependencies = [
 name = "kodecs-videotoolbox"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "kodecs-h264",
  "kodecs-h264-harness",
  "kodecs-h265",

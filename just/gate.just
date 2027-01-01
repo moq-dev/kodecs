@@ -939,7 +939,9 @@ miri-crates *crates:
 			# Miri runs a binary's tests one at a time, so split them.
 			kodecs-mediacodec)
 				miri kodecs-mediacodec --lib -- fuzz::test::seeded_inputs
-				miri kodecs-mediacodec --lib -- fuzz:: --skip fuzz::test::seeded_inputs
+				# The fuzz regression replay reads its inputs from disk, which isolation refuses.
+				MIRIFLAGS=-Zmiri-disable-isolation \
+					miri kodecs-mediacodec --lib -- fuzz:: --skip fuzz::test::seeded_inputs
 				miri kodecs-mediacodec --lib -- state::test::a_codec state::test::a_silent
 				miri kodecs-mediacodec --lib -- state::test::a_slow
 				miri kodecs-mediacodec --lib -- --skip fuzz:: --skip state::test::a_codec \

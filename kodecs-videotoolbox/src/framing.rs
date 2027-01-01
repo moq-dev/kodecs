@@ -1,5 +1,7 @@
 use crate::{Codec, Error, Range};
+use bytes::Bytes;
 use kodecs_h264::NaluType;
+use kodecs_h265::{Nalu, Units};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -306,6 +308,43 @@ impl ParameterSets {
 	}
 }
 
+/// The units of an H.265 access unit. [`Units`] skips those with a damaged header, so this fails
+/// unless each start code leads to the unit it returns and only zeros follow the last.
+pub(crate) fn h265_units(stream: &[u8]) -> Result<Vec<Nalu<'_>>, Error> {
+	const INVALID: Error = Error::Bitstream("invalid Annex B");
+	let mut units = Units::new(stream);
+	let mut found = Vec::new();
+	loop {
+		let start = stream.len() - units.left();
+		let unit = units.next(stream.len()).map_err(|_| INVALID)?;
+		let read = &stream[start..stream.len() - units.left()];
+		match (unit, read.iter().position(|&byte| byte != 0)) {
+			(None, None) => return Ok(found),
+			(Some(unit), Some(zeros @ 2..)) if read[zeros] == 1 && read[zeros + 1..].starts_with(unit.data()) => {
+				found.push(unit);
+			}
+			_ => return Err(INVALID),
+		}
+	}
+}
+
+/// The NAL units of an Annex B access unit, without start codes or the zeros after them.
+fn split(codec: Codec, mut input: &[u8]) -> Result<Vec<&[u8]>, Error> {
+	match codec {
+		Codec::H264 => {
+			let budget = input.len();
+			let mut nals = Vec::new();
+			while let Some(nal) =
+				kodecs_h264::split_annex_b(&mut input, budget).map_err(|_| Error::Bitstream("invalid Annex B"))?
+			{
+				nals.push(nal);
+			}
+			Ok(nals)
+		}
+		Codec::H265 => Ok(h265_units(input)?.iter().map(Nalu::data).collect()),
+	}
+}
+
 /// An Annex B access unit split into the two inputs to Core Media.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -327,7 +366,7 @@ pub struct AccessUnit {
 
 impl AccessUnit {
 	/// Accept three- and four-byte start codes, leading zeros and trailing padding.
-	pub fn parse(codec: Codec, mut input: &[u8]) -> Result<Self, Error> {
+	pub fn parse(codec: Codec, input: &[u8]) -> Result<Self, Error> {
 		if !matches!(input.iter().position(|&b| b != 0), Some(i) if i >= 2 && input[i] == 1) {
 			return Err(Error::Bitstream("expected Annex B"));
 		}
@@ -335,10 +374,7 @@ impl AccessUnit {
 		let mut sample = Vec::with_capacity(input.len());
 		let mut picture = None;
 		let mut ends = (false, false);
-		let budget = input.len();
-		while let Some(nal) =
-			kodecs_h264::split_annex_b(&mut input, budget).map_err(|_| Error::Bitstream("invalid Annex B"))?
-		{
+		for nal in split(codec, input)? {
 			match kind(codec, nal)? {
 				Kind::Set(set) => {
 					if picture.is_some() {
@@ -427,11 +463,13 @@ fn record_picture(
 }
 
 /// One encoded Annex B picture. Keyframes include the format's parameter sets.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncodedFrame {
+	/// The timestamp the frame was submitted with.
+	pub timestamp: u64,
 	/// NALs with four-byte start codes.
-	pub data: Vec<u8>,
+	pub payload: Bytes,
 	/// Contains an IDR (AVC) or random access picture (HEVC).
 	pub keyframe: bool,
 }
@@ -439,56 +477,75 @@ pub struct EncodedFrame {
 impl EncodedFrame {
 	/// Convert an AVCC/HVCC sample with 1-, 2- or 4-byte lengths. Reject the
 	/// whole sample if even the last length or NAL is incomplete.
-	pub fn from_sample(parameters: &ParameterSets, mut bytes: &[u8], length_size: usize) -> Result<Self, Error> {
-		if !matches!(length_size, 1 | 2 | 4) {
-			return Err(Error::Bitstream("invalid NAL length size"));
-		}
-		let mut picture = None;
-		let mut data = Vec::with_capacity(bytes.len());
-		// Parameter sets follow a delimiter (H.264 7.4.1.2.3, H.265 7.4.2.4.4).
-		let mut headers_at = 0;
-		while !bytes.is_empty() {
-			let (prefix, rest) = bytes
-				.split_at_checked(length_size)
-				.ok_or(Error::Bitstream("truncated NAL length"))?;
-			let len = prefix.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b));
-			let (nal, rest) = rest.split_at_checked(len).ok_or(Error::Bitstream("truncated NAL"))?;
-			let kind = kind(parameters.codec, nal)?;
-			match kind {
-				Kind::Picture {
-					keyframe,
-					rasl,
-					cra,
-					bla,
-				} => record_picture(parameters.codec, &mut picture, keyframe, rasl, cra, bla)?,
-				Kind::Set(_) => return Err(Error::Bitstream("expected out-of-band parameter sets")),
-				Kind::Sei | Kind::Delimiter | Kind::End | Kind::Other | Kind::Skip => {}
-			}
-			if matches!(kind, Kind::Skip) {
-				bytes = rest;
-				continue;
-			}
-			let leading = data.len() == headers_at;
-			data.extend_from_slice(&[0, 0, 0, 1]);
-			data.extend_from_slice(nal);
-			if leading && matches!(kind, Kind::Delimiter) {
-				headers_at = data.len();
-			}
-			bytes = rest;
-		}
-		let keyframe = picture.ok_or(Error::Bitstream("no picture in sample"))?.0;
-		if keyframe {
-			let mut headers = Vec::new();
-			for nal in parameters
-				.ordered()?
-				.into_iter()
-				.chain(parameters.sei.iter().map(Vec::as_slice))
-			{
-				headers.extend_from_slice(&[0, 0, 0, 1]);
-				headers.extend_from_slice(nal);
-			}
-			data.splice(headers_at..headers_at, headers);
-		}
-		Ok(Self { data, keyframe })
+	pub fn from_sample(
+		parameters: &ParameterSets,
+		sample: &[u8],
+		length_size: usize,
+		timestamp: u64,
+	) -> Result<Self, Error> {
+		let (payload, keyframe) = annex_b(parameters, sample, length_size)?;
+		Ok(Self {
+			timestamp,
+			payload,
+			keyframe,
+		})
 	}
+}
+
+/// Convert a sample as [`EncodedFrame::from_sample`] does, and report whether it is a keyframe.
+pub(crate) fn annex_b(
+	parameters: &ParameterSets,
+	mut bytes: &[u8],
+	length_size: usize,
+) -> Result<(Bytes, bool), Error> {
+	if !matches!(length_size, 1 | 2 | 4) {
+		return Err(Error::Bitstream("invalid NAL length size"));
+	}
+	let mut picture = None;
+	let mut data = Vec::with_capacity(bytes.len());
+	// Parameter sets follow a delimiter (H.264 7.4.1.2.3, H.265 7.4.2.4.4).
+	let mut headers_at = 0;
+	while !bytes.is_empty() {
+		let (prefix, rest) = bytes
+			.split_at_checked(length_size)
+			.ok_or(Error::Bitstream("truncated NAL length"))?;
+		let len = prefix.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b));
+		let (nal, rest) = rest.split_at_checked(len).ok_or(Error::Bitstream("truncated NAL"))?;
+		let kind = kind(parameters.codec, nal)?;
+		match kind {
+			Kind::Picture {
+				keyframe,
+				rasl,
+				cra,
+				bla,
+			} => record_picture(parameters.codec, &mut picture, keyframe, rasl, cra, bla)?,
+			Kind::Set(_) => return Err(Error::Bitstream("expected out-of-band parameter sets")),
+			Kind::Sei | Kind::Delimiter | Kind::End | Kind::Other | Kind::Skip => {}
+		}
+		if matches!(kind, Kind::Skip) {
+			bytes = rest;
+			continue;
+		}
+		let leading = data.len() == headers_at;
+		data.extend_from_slice(&[0, 0, 0, 1]);
+		data.extend_from_slice(nal);
+		if leading && matches!(kind, Kind::Delimiter) {
+			headers_at = data.len();
+		}
+		bytes = rest;
+	}
+	let keyframe = picture.ok_or(Error::Bitstream("no picture in sample"))?.0;
+	if keyframe {
+		let mut headers = Vec::new();
+		for nal in parameters
+			.ordered()?
+			.into_iter()
+			.chain(parameters.sei.iter().map(Vec::as_slice))
+		{
+			headers.extend_from_slice(&[0, 0, 0, 1]);
+			headers.extend_from_slice(nal);
+		}
+		data.splice(headers_at..headers_at, headers);
+	}
+	Ok((data.into(), keyframe))
 }

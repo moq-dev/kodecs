@@ -99,6 +99,22 @@ pub struct Color {
 	pub range: Range,
 }
 
+/// Frames per second, as the fraction `numerator / denominator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameRate {
+	/// Frames in `denominator` seconds, such as 30000.
+	pub numerator: NonZeroU32,
+	/// Seconds in which `numerator` frames pass, such as 1001.
+	pub denominator: NonZeroU32,
+}
+
+impl FrameRate {
+	/// `numerator / denominator` frames per second.
+	pub const fn new(numerator: NonZeroU32, denominator: NonZeroU32) -> Self {
+		Self { numerator, denominator }
+	}
+}
+
 /// How the encoder responds to a scene it cannot code at the target rate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameDrops {
@@ -145,8 +161,8 @@ pub struct Config {
 	pub width: NonZeroU32,
 	/// Visible luma rows.
 	pub height: NonZeroU32,
-	/// Frames per second, numerator and denominator.
-	pub frame_rate: (NonZeroU32, NonZeroU32),
+	/// Frames per second.
+	pub framerate: FrameRate,
 	/// Input colorimetry.
 	pub color: Color,
 	/// Average rate, drops and quantizer policy.
@@ -155,17 +171,20 @@ pub struct Config {
 
 impl Config {
 	/// Configure a real-time encoder with no picture reordering.
-	pub fn new(profile: Profile, width: u32, height: u32, fps: (u32, u32), bitrate: u32) -> Result<Self, Error> {
+	pub fn new(
+		profile: Profile,
+		width: NonZeroU32,
+		height: NonZeroU32,
+		framerate: FrameRate,
+		bitrate: NonZeroU32,
+	) -> Result<Self, Error> {
 		let config = Self {
 			profile,
-			width: NonZeroU32::new(width).ok_or(Error::Dimensions)?,
-			height: NonZeroU32::new(height).ok_or(Error::Dimensions)?,
-			frame_rate: (
-				NonZeroU32::new(fps.0).ok_or(Error::FrameRate)?,
-				NonZeroU32::new(fps.1).ok_or(Error::FrameRate)?,
-			),
+			width,
+			height,
+			framerate,
 			color: Color::default(),
-			rate: RateControl::new(NonZeroU32::new(bitrate).ok_or(Error::Bitrate)?),
+			rate: RateControl::new(bitrate),
 		};
 		config.validate()?;
 		Ok(config)
@@ -174,7 +193,7 @@ impl Config {
 	/// Validate dimensions, CMTime scale, bitrate and QP bounds before opening.
 	pub fn validate(&self) -> Result<(), Error> {
 		frame_len(self.width.get() as usize, self.height.get() as usize)?;
-		if self.frame_rate.0.get() > i32::MAX as u32 {
+		if self.framerate.numerator.get() > i32::MAX as u32 {
 			return Err(Error::FrameRate);
 		}
 		if self.rate.bitrate.get() > i32::MAX as u32 {
@@ -204,7 +223,7 @@ impl Config {
 				max_qp,
 				..self.rate
 			},
-			frame_rate: self.frame_rate,
+			framerate: self.framerate,
 		})
 	}
 }
@@ -215,7 +234,7 @@ impl Config {
 pub struct Applied {
 	/// Unsupported QP bounds are absent.
 	pub rate: RateControl,
-	frame_rate: (NonZeroU32, NonZeroU32),
+	framerate: FrameRate,
 }
 
 impl Applied {
@@ -226,8 +245,8 @@ impl Applied {
 		}
 		// In moq-video's M4 cut test the one-second window alone dropped 20 HEVC
 		// frames after a still scene. Adding a five-frame window kept every frame.
-		let (n, d) = self.frame_rate;
-		let burst = 5.0 * f64::from(d.get()) / f64::from(n.get());
+		let FrameRate { numerator, denominator } = self.framerate;
+		let burst = 5.0 * f64::from(denominator.get()) / f64::from(numerator.get());
 		Some([burst, 1.0].map(|seconds| (f64::from(self.rate.bitrate.get()) * seconds / 8.0, seconds)))
 	}
 }

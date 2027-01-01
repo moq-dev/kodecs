@@ -84,8 +84,7 @@ pub(crate) fn color_standard(color: Color) -> Result<i32, Error> {
 /// It is derived from the frame rate because the codec needs a clock that always
 /// increases; the caller's timestamp is paired back on output.
 pub(crate) fn sample_time(index: u64, rate: FrameRate) -> Result<i64, Error> {
-	let micros =
-		u128::from(index) * u128::from(rate.denominator().get()) * 1_000_000 / u128::from(rate.numerator().get());
+	let micros = u128::from(index) * u128::from(rate.denominator.get()) * 1_000_000 / u128::from(rate.numerator.get());
 	i64::try_from(micros).map_err(|_| Error::InvalidConfig("the stream outlasts MediaCodec's clock".into()))
 }
 
@@ -127,7 +126,7 @@ impl Layout {
 	}
 }
 
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, feature = "fuzz"))]
 impl Layout {
 	pub(crate) fn stride(&self) -> usize {
 		self.stride

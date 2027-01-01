@@ -28,10 +28,7 @@ fn nz(value: u32) -> NonZeroU32 {
 }
 
 fn config(profile: Profile, (width, height): (u32, u32)) -> Config {
-	let rate = FrameRate {
-		numerator: nz(30),
-		denominator: nz(1),
-	};
+	let rate = FrameRate::new(nz(30), nz(1));
 	Config::new(profile, nz(width), nz(height), rate, RateControl::Capped(nz(4_000_000)))
 }
 
@@ -54,8 +51,9 @@ fn frame((width, height): (u32, u32), data: &[u8]) -> Nv12Frame<'_> {
 }
 
 /// Timestamps no frame clock would produce, so they must come from the caller.
-fn stamp(index: u32) -> i64 {
-	i64::from(index) * 7_777 - 1_000_000
+fn stamp(index: u32) -> u64 {
+	// Past what the sample times an MFT echoes can hold.
+	(1 << 63) + u64::from(index) * 7_777
 }
 
 /// Where an encoder runs and what it reads.
@@ -87,7 +85,7 @@ impl Gpu {
 		encoder: &mut Encoder,
 		size: (u32, u32),
 		data: &[u8],
-		timestamp: i64,
+		timestamp: u64,
 		keyframe: bool,
 	) -> Result<Vec<EncodedFrame>, Error> {
 		match &self.device {
@@ -128,7 +126,7 @@ impl Gpu {
 fn decode(name: &str, decoder: &mut Decoder, encoded: &[EncodedFrame]) -> Vec<DecodedFrame> {
 	let mut decoded = Vec::new();
 	for unit in encoded {
-		let frames = decoder.decode(&unit.data, unit.timestamp);
+		let frames = decoder.decode(&unit.payload, unit.timestamp);
 		decoded.extend(frames.unwrap_or_else(|error| panic!("{name}, decoding {}: {error}", unit.timestamp)));
 	}
 	decoded.extend(
@@ -152,8 +150,8 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 /// Every picture came back once, in order, uncropped padding and all planes intact.
 fn check(name: &str, decoded: &[DecodedFrame], size: (u32, u32), indices: impl Iterator<Item = u32>) {
 	let indices: Vec<u32> = indices.collect();
-	let stamps: Vec<i64> = decoded.iter().map(|frame| frame.timestamp).collect();
-	let expected: Vec<i64> = indices.iter().map(|&index| stamp(index)).collect();
+	let stamps: Vec<u64> = decoded.iter().map(|frame| frame.timestamp).collect();
+	let expected: Vec<u64> = indices.iter().map(|&index| stamp(index)).collect();
 	assert_eq!(stamps, expected, "{name}");
 	for (frame, index) in decoded.iter().zip(indices) {
 		let decoded = (frame.texture.width().get(), frame.texture.height().get());
@@ -305,7 +303,7 @@ fn hold(gpu: &Gpu, encoder: &mut Encoder, start: u32) -> Vec<EncodedFrame> {
 	}
 	let (name, applied) = (&gpu.name, encoder.applied());
 	let settled = &encoded[30..];
-	let bits = settled.iter().map(|unit| unit.data.len() * 8).sum::<usize>();
+	let bits = settled.iter().map(|unit| unit.payload.len() * 8).sum::<usize>();
 	let measured = bits as f64 * 30.0 / settled.len() as f64;
 	eprintln!("{name}, {applied:?}: measured {measured:.0}");
 	let ratio = measured / f64::from(applied.bitrate.get());
@@ -537,9 +535,9 @@ fn interlaced() {
 
 	let size = (1920, 1080);
 	let progressive = Gpu::preferred().encode(&config(Profile::H264High, size), size, 3, &[]);
-	let mut units: Vec<&[u8]> = progressive.iter().map(|unit| &unit.data[..]).collect();
+	let mut units: Vec<&[u8]> = progressive.iter().map(|unit| &unit.payload[..]).collect();
 	units.extend([first, second, first, second]);
-	units.extend(progressive.iter().map(|unit| &unit.data[..]));
+	units.extend(progressive.iter().map(|unit| &unit.payload[..]));
 
 	let mut decoder = Decoder::open(Codec::H264).unwrap();
 	let mut decoded = Vec::new();

@@ -4,7 +4,7 @@
 //! or on Unix from an RGBA or BGRA image another Vulkan device or DMA-BUF producer exported.
 //!
 //! ```no_run
-//! use kodecs_vkvideo::{Codec, Config, Device, DeviceSelect, Encoder, Force, FrameRate, Nv12Frame, RateControl};
+//! use kodecs_vkvideo::{Codec, Config, Device, DeviceSelect, Encoder, FrameRate, Nv12Frame, RateControl};
 //! use std::num::{NonZeroU32, NonZeroU64};
 //!
 //! # fn main() -> Result<(), kodecs_vkvideo::Error> {
@@ -19,31 +19,39 @@
 //! )?;
 //! let mut encoder = Encoder::new(&device, config)?;
 //! let pixels = vec![128; 1280 * 720 * 3 / 2];
-//! let frame = encoder.encode_nv12(Nv12Frame::packed(&pixels, 1280, 720)?, 0, Force::None)?;
+//! let frame = encoder.encode_nv12(Nv12Frame::packed(&pixels, 1280, 720)?, 0, false)?;
 //! assert!(frame.keyframe);
 //! # Ok(())
 //! # }
 //! ```
 #![warn(missing_docs)]
+#![deny(unsafe_code)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+#[expect(unsafe_code, reason = "zeroes Standard Video structures")]
 mod codec;
 mod color;
 mod config;
+#[expect(unsafe_code, reason = "Vulkan calls")]
 mod convert;
+#[expect(unsafe_code, reason = "Vulkan calls")]
 mod device;
+#[expect(unsafe_code, reason = "Vulkan calls")]
 mod encoder;
 #[cfg(unix)]
+#[expect(unsafe_code, reason = "Vulkan calls")]
 mod import;
 mod input;
+#[expect(unsafe_code, reason = "Vulkan calls")]
 mod resources;
+#[expect(unsafe_code, reason = "Vulkan calls")]
 mod session;
 
 pub use codec::{Level, MAX_GOP};
 pub use color::{Color, Matrix, Primaries, Transfer};
 pub use config::{Applied, Codec, Config, DeviceSelect, FrameRate, Qp, RateControl};
 pub use device::Device;
-pub use encoder::{EncodedFrame, Encoder, Force};
+pub use encoder::{EncodedFrame, Encoder};
 #[cfg(unix)]
 pub use import::{DmaBufPlane, ExternalImageDesc, ExternalMemory, ImportedImage, PixelFormat, Timeline};
 pub use input::Nv12Frame;
@@ -100,8 +108,11 @@ fn check<T>(operation: &'static str, result: Result<T, ash::vk::Result>) -> Resu
 
 #[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
+#[expect(unsafe_code, reason = "reads the bytes a copy wrote")]
 pub mod fuzz;
 #[cfg(all(test, unix))]
+#[expect(unsafe_code, reason = "stands in for the Vulkan driver")]
 mod mock;
 #[cfg(test)]
+#[expect(unsafe_code, reason = "reads what the crate hands the driver")]
 mod test;

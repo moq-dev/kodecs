@@ -64,5 +64,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 ## Related
 
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - `m2` hardware crate API consistency
 - [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - `m2` level-table and builder dedup in the same files

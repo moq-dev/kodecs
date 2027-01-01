@@ -12,7 +12,7 @@ pub(crate) trait Session: Sized {
 	fn open(codec: Codec, sets: &ParameterSets, range: Range) -> Result<Self, Error>;
 
 	/// Decode one length-prefixed picture, or `None` if it was dropped.
-	fn submit(&mut self, sample: &[u8], pts: i64) -> Result<Option<Self::Picture>, Error>;
+	fn submit(&mut self, sample: &[u8], timestamp: u64) -> Result<Option<Self::Picture>, Error>;
 }
 
 pub(crate) struct Stream<S: Session> {
@@ -39,7 +39,7 @@ impl<S: Session> Stream<S> {
 
 	/// Decode one access unit and return the pictures now ready. An error returns none, so it must
 	/// leave every picture already decoded in `order`.
-	pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Vec<S::Picture>, Error> {
+	pub fn decode(&mut self, data: &[u8], timestamp: u64) -> Result<Vec<S::Picture>, Error> {
 		// Put back only on success, so an error or a panic drops the session.
 		let mut session = self.session.take();
 		let unit = AccessUnit::parse(self.codec, data)?;
@@ -50,7 +50,7 @@ impl<S: Session> Stream<S> {
 		if self.parameters.update(unit.parameters.clone())? {
 			session = None;
 		}
-		let restart = unit.keyframe && self.order.restarts(pts);
+		let restart = unit.keyframe && self.order.restarts(timestamp);
 		let skip = self.rasl.skips(&unit, session.is_none() || restart);
 		let mut ready = Vec::new();
 		if unit.has_picture && !skip {
@@ -63,13 +63,13 @@ impl<S: Session> Stream<S> {
 				}
 				None => return Err(Error::Bitstream("expected random access at sequence start")),
 			};
-			let picture = active.submit(&unit.sample, pts)?;
+			let picture = active.submit(&unit.sample, timestamp)?;
 			// Nothing below can fail, so pictures may leave the order.
 			if restart {
 				ready = self.order.restart();
 			}
 			if let Some(picture) = picture {
-				ready.extend(self.order.push(pts, picture, depth));
+				ready.extend(self.order.push(timestamp, picture, depth));
 			}
 			session = Some((active, depth));
 		}

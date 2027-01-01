@@ -79,6 +79,5 @@ listed in `llms.txt:46` and `quest.toml` (`miri-vkvideo`).
 
 ## Related
 
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - aligns unpublished hardware crate APIs while they can still break; land it first where possible
 - [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) - future Vulkan Video decode expansion
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - if it lands first, remove `release = false` from root `snek.toml` instead of `.release-plz.toml`

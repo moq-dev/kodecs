@@ -1,21 +1,29 @@
 use super::*;
 use crate::fuzz::{AVC_SPS, HEVC_SPS};
+use std::num::NonZeroU32;
+
+fn n(value: u32) -> NonZeroU32 {
+	NonZeroU32::new(value).unwrap()
+}
+
+/// A configuration at `fps`, whose numbers are not zero.
+fn config(profile: Profile, width: u32, height: u32, fps: (u32, u32), bitrate: u32) -> Result<Config, Error> {
+	let framerate = FrameRate::new(n(fps.0), n(fps.1));
+	Config::new(profile, n(width), n(height), framerate, n(bitrate))
+}
 
 #[test]
 fn validates_config_and_qp_bounds() {
-	assert_eq!(
-		Config::new(Profile::H264High, 15, 16, (30, 1), 1000),
-		Err(Error::Dimensions)
-	);
-	let mut config = Config::new(Profile::H264High, 16, 16, (30, 1), 1000).unwrap();
-	config.rate.max_qp = Some(52);
-	assert_eq!(config.validate(), Err(Error::Quantizer));
+	assert_eq!(config(Profile::H264High, 15, 16, (30, 1), 1000), Err(Error::Dimensions));
+	let mut cfg = config(Profile::H264High, 16, 16, (30, 1), 1000).unwrap();
+	cfg.rate.max_qp = Some(52);
+	assert_eq!(cfg.validate(), Err(Error::Quantizer));
 }
 
 #[test]
 fn resolve_reports_qp_support_and_limits() {
-	let config = Config::new(Profile::H264High, 16, 16, (30, 1), 800_000).unwrap();
-	let applied = config.resolve(true, true).unwrap();
+	let cfg = config(Profile::H264High, 16, 16, (30, 1), 800_000).unwrap();
+	let applied = cfg.resolve(true, true).unwrap();
 	assert_eq!(applied.rate.min_qp, Some(25));
 	let limits = applied.limits().unwrap();
 	assert_eq!(limits[1], (100_000.0, 1.0));
@@ -43,7 +51,7 @@ fn framing_rejects_truncation_and_mixed_slices() {
 		AccessUnit::parse(Codec::H264, &[1, 2]),
 		Err(Error::Bitstream("expected Annex B"))
 	);
-	let error = EncodedFrame::from_sample(&ParameterSets::new(Codec::H264), &[0, 0, 0, 4, 1], 4).unwrap_err();
+	let error = EncodedFrame::from_sample(&ParameterSets::new(Codec::H264), &[0, 0, 0, 4, 1], 4, 7).unwrap_err();
 	assert_eq!(error, Error::Bitstream("truncated NAL"));
 	let mixed = [0, 0, 1, 1, 1, 0, 0, 1, 0x65, 1];
 	assert_eq!(
@@ -178,10 +186,13 @@ fn repeats_format_description_sei_on_keyframes() {
 	)
 	.unwrap();
 	assert_eq!(sets.ordered().unwrap().len(), 3);
-	let key = EncodedFrame::from_sample(&sets, &[3, 0x26, 1, 5], 1).unwrap();
-	assert!(key.data.ends_with(&[0, 0, 0, 1, 78, 1, 0x89, 0, 0, 0, 1, 0x26, 1, 5]));
-	let delta = EncodedFrame::from_sample(&sets, &[3, 2, 1, 5], 1).unwrap();
-	assert_eq!(delta.data, [0, 0, 0, 1, 2, 1, 5]);
+	let key = EncodedFrame::from_sample(&sets, &[3, 0x26, 1, 5], 1, 7).unwrap();
+	assert!(
+		key.payload
+			.ends_with(&[0, 0, 0, 1, 78, 1, 0x89, 0, 0, 0, 1, 0x26, 1, 5])
+	);
+	let delta = EncodedFrame::from_sample(&sets, &[3, 2, 1, 5], 1, 7).unwrap();
+	assert_eq!(&delta.payload[..], [0, 0, 0, 1, 2, 1, 5]);
 }
 
 #[test]
@@ -193,16 +204,12 @@ fn accepts_an_idr_with_a_second_p_field() {
 
 #[test]
 fn invalid_sizes_rates_and_quantizers() {
-	let new = |w, h, fps, bps| Config::new(Profile::H265Main, w, h, fps, bps);
-	for (w, h) in [(0, 2), (2, 0), (1, 2), (2, 1), (1 << 31, 2), (2, 1 << 31)] {
+	let new = |w, h, fps, bps| config(Profile::H265Main, w, h, fps, bps);
+	for (w, h) in [(1, 2), (2, 1), (1 << 31, 2), (2, 1 << 31)] {
 		assert_eq!(new(w, h, (30, 1), 1), Err(Error::Dimensions));
 	}
-	for fps in [(0, 1), (1, 0), (1 << 31, 1)] {
-		assert_eq!(new(2, 2, fps, 1), Err(Error::FrameRate));
-	}
-	for rate in [0, 1 << 31] {
-		assert_eq!(new(2, 2, (30, 1), rate), Err(Error::Bitrate));
-	}
+	assert_eq!(new(2, 2, (1 << 31, 1), 1), Err(Error::FrameRate));
+	assert_eq!(new(2, 2, (30, 1), 1 << 31), Err(Error::Bitrate));
 	let mut cfg = new(2, 2, (30000, 1001), 240_000).unwrap();
 	for lo in 0..=52 {
 		for hi in 0..=52 {
@@ -216,7 +223,7 @@ fn invalid_sizes_rates_and_quantizers() {
 #[test]
 fn ceiling_only_affects_floor_when_supported() {
 	for (profile, default) in [(Profile::H264High, 25), (Profile::H265Main, 23)] {
-		let mut cfg = Config::new(profile, 320, 240, (30000, 1001), 240_000).unwrap();
+		let mut cfg = config(profile, 320, 240, (30000, 1001), 240_000).unwrap();
 		cfg.rate.max_qp = Some(20);
 		for min in [false, true] {
 			for max in [false, true] {
@@ -277,15 +284,15 @@ fn converts_all_prefix_sizes_and_preserves_non_picture_nals() {
 					sample.extend_from_slice(&(n.len() as u32).to_be_bytes()[4 - width..]);
 					sample.extend_from_slice(n);
 				}
-				let encoded = EncodedFrame::from_sample(&parameters, &sample, width).unwrap();
-				assert_eq!(encoded.keyframe, key);
-				assert_eq!(encoded.data, expected);
-				let parsed = AccessUnit::parse(codec, &encoded.data).unwrap();
+				let encoded = EncodedFrame::from_sample(&parameters, &sample, width, 7).unwrap();
+				assert_eq!((encoded.timestamp, encoded.keyframe), (7, key));
+				assert_eq!(encoded.payload, expected);
+				let parsed = AccessUnit::parse(codec, &encoded.payload).unwrap();
 				assert_eq!(parsed.keyframe, key);
 				assert!(parsed.has_picture);
 				assert_eq!(parsed.parameters.ordered().is_ok(), key);
 				assert_eq!(
-					EncodedFrame::from_sample(&parameters, &parsed.sample, 4).unwrap(),
+					EncodedFrame::from_sample(&parameters, &parsed.sample, 4, 7).unwrap(),
 					encoded
 				);
 			}
@@ -299,12 +306,12 @@ fn rejects_partial_or_invalid_sample_even_after_a_valid_slice() {
 	let sample = [0, 0, 0, 2, 0x41, 1, 0, 0, 0, 3, 0x41, 2, 3];
 	for end in 0..=sample.len() {
 		assert_eq!(
-			EncodedFrame::from_sample(&empty, &sample[..end], 4).is_ok(),
+			EncodedFrame::from_sample(&empty, &sample[..end], 4, 7).is_ok(),
 			end == 6 || end == sample.len()
 		);
 	}
 	for width in [0, 3, 5, usize::MAX] {
-		assert!(EncodedFrame::from_sample(&empty, &sample, width).is_err());
+		assert!(EncodedFrame::from_sample(&empty, &sample, width, 7).is_err());
 	}
 	for tail in [
 		&[0, 0, 0, 0][..],
@@ -314,9 +321,9 @@ fn rejects_partial_or_invalid_sample_even_after_a_valid_slice() {
 	] {
 		let mut data = sample.to_vec();
 		data.extend_from_slice(tail);
-		assert!(EncodedFrame::from_sample(&empty, &data, 4).is_err());
+		assert!(EncodedFrame::from_sample(&empty, &data, 4, 7).is_err());
 	}
-	assert!(EncodedFrame::from_sample(&empty, &[2, 0x65, 1], 1).is_err());
+	assert!(EncodedFrame::from_sample(&empty, &[2, 0x65, 1], 1, 7).is_err());
 }
 
 #[test]
@@ -474,7 +481,7 @@ fn bounded_reorder_matches_stable_sort() {
 	assert_eq!(order.push(4, 4, 1), [4]);
 	assert_eq!(order.finish(), [5]);
 	let mut order = order::Order::new();
-	assert!(!order.restarts(i64::MIN));
+	assert!(!order.restarts(0));
 	assert_eq!(order.push(100, 100, 0), [100]);
 	assert!(!order.restarts(100));
 	assert!(order.restarts(99));

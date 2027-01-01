@@ -11,18 +11,18 @@ pub enum Codec {
 	/// H.265/HEVC Main profile.
 	H265,
 }
-/// A nonzero rational frame rate.
+/// Frames per second, as the fraction `numerator / denominator`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameRate {
-	/// Numerator.
-	pub num: NonZeroU32,
-	/// Denominator.
-	pub den: NonZeroU32,
+	/// Frames in `denominator` seconds, such as 30000.
+	pub numerator: NonZeroU32,
+	/// Seconds in which `numerator` frames pass, such as 1001.
+	pub denominator: NonZeroU32,
 }
 impl FrameRate {
-	/// Creates a frame rate.
-	pub const fn new(num: NonZeroU32, den: NonZeroU32) -> Self {
-		Self { num, den }
+	/// `numerator / denominator` frames per second.
+	pub const fn new(numerator: NonZeroU32, denominator: NonZeroU32) -> Self {
+		Self { numerator, denominator }
 	}
 }
 /// Quantizer bounds, within 0..=51.

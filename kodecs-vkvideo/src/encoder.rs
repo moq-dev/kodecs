@@ -23,17 +23,6 @@ pub struct EncodedFrame {
 	pub keyframe: bool,
 }
 
-/// Whether a picture must be an IDR picture.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Force {
-	/// Follow the configured GOP.
-	#[default]
-	None,
-	/// Encode an IDR picture, which starts a new GOP.
-	Keyframe,
-}
-
 /// A Vulkan Video encoder of one stream, whose pictures come out in the order they went in.
 ///
 /// Dropping it waits for the pictures being encoded.
@@ -135,16 +124,18 @@ impl Encoder {
 		self.session.headers.clone()
 	}
 
-	/// Copies a CPU NV12 frame of the configured size and starts encoding it.
+	/// Copies a CPU NV12 frame of the configured size and starts encoding it. Its access unit comes
+	/// back with `timestamp` unchanged. `keyframe` asks for an IDR picture here, which starts a new
+	/// GOP, and otherwise the configured GOP decides.
 	///
 	/// # Errors
 	///
 	/// [`Error::QueueFull`] if [`MAX_IN_FLIGHT`](Self::MAX_IN_FLIGHT) frames wait to be received,
 	/// [`Error::InvalidFrame`] if a plane is too short, and [`Error::Failed`] after an earlier
 	/// picture failed.
-	pub fn submit_nv12(&mut self, frame: Nv12Frame<'_>, timestamp: u64, force: Force) -> Result<(), Error> {
+	pub fn submit_nv12(&mut self, frame: Nv12Frame<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
 		frame.validate(self.config.width.get(), self.config.height.get())?;
-		self.submit(Source::Nv12(frame), timestamp, force)
+		self.submit(Source::Nv12(frame), timestamp, keyframe)
 	}
 
 	/// Encodes a CPU NV12 frame and waits for its access unit.
@@ -153,9 +144,9 @@ impl Encoder {
 	///
 	/// As [`submit_nv12`](Self::submit_nv12), with [`Error::QueueFull`] if any submitted frame has
 	/// yet to be received.
-	pub fn encode_nv12(&mut self, frame: Nv12Frame<'_>, timestamp: u64, force: Force) -> Result<EncodedFrame, Error> {
+	pub fn encode_nv12(&mut self, frame: Nv12Frame<'_>, timestamp: u64, keyframe: bool) -> Result<EncodedFrame, Error> {
 		self.expect_empty()?;
-		self.submit_nv12(frame, timestamp, force)?;
+		self.submit_nv12(frame, timestamp, keyframe)?;
 		self.receive_submitted()
 	}
 
@@ -167,11 +158,11 @@ impl Encoder {
 	/// As [`submit_nv12`](Self::submit_nv12), with [`Error::InvalidFrame`] if the image is not
 	/// acquired or was imported on another device.
 	#[cfg(unix)]
-	pub fn submit_imported(&mut self, image: &ImportedImage, timestamp: u64, force: Force) -> Result<(), Error> {
+	pub fn submit_imported(&mut self, image: &ImportedImage, timestamp: u64, keyframe: bool) -> Result<(), Error> {
 		self.submit(
 			Source::External(image.readable(&self.session.device)?),
 			timestamp,
-			force,
+			keyframe,
 		)
 	}
 
@@ -188,14 +179,14 @@ impl Encoder {
 		image: &mut ImportedImage,
 		handoff: Option<Timeline>,
 		timestamp: u64,
-		force: Force,
+		keyframe: bool,
 	) -> Result<EncodedFrame, Error> {
 		self.expect_empty()?;
 		if handoff.is_some_and(|it| it.complete <= it.ready) {
 			return Err(Error::InvalidFrame("a handoff completes after it is ready".into()));
 		}
 		image.acquire(handoff.map(|it| it.ready))?;
-		let submitted = self.submit_imported(image, timestamp, force);
+		let submitted = self.submit_imported(image, timestamp, keyframe);
 		let released = image.release(handoff.map(|it| it.complete));
 		submitted?;
 		let frame = self.receive_submitted();
@@ -263,7 +254,7 @@ impl Encoder {
 		self.receive().map(|frame| frame.expect("a frame was just submitted"))
 	}
 
-	fn submit(&mut self, source: Source<'_>, timestamp: u64, force: Force) -> Result<(), Error> {
+	fn submit(&mut self, source: Source<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
 		if self.failed {
 			return Err(Error::Failed);
 		}
@@ -273,7 +264,7 @@ impl Encoder {
 		let index = (0..self.jobs.len())
 			.find(|index| !self.pending.contains(index))
 			.expect("fewer frames are pending than there are jobs");
-		let idr = self.applied_rate.is_none() || force == Force::Keyframe || self.since_idr >= self.config.gop.get();
+		let idr = self.applied_rate.is_none() || keyframe || self.since_idr >= self.config.gop.get();
 		let (picture, next) = self.stream.next(idr)?;
 
 		let job = &mut self.jobs[index];

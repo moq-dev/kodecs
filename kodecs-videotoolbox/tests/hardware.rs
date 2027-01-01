@@ -2,13 +2,16 @@
 
 use kodecs_h264_harness::{access_units, conformance};
 use kodecs_videotoolbox::{
-	AccessUnit, Codec, Config, Decoder, Encoder, Error, FrameDrops, PixelBuffer, Profile, Range,
+	AccessUnit, Codec, Config, Decoder, Encoder, Error, FrameDrops, FrameRate, PixelBuffer, Profile, Range,
 };
+use std::num::NonZeroU32;
 
 fn roundtrip(profile: Profile, range: Range) {
 	// A non-aligned width exercises row padding in both CPU paths.
 	let (w, h) = (322, 240);
-	let mut config = Config::new(profile, w as u32, h as u32, (30000, 1001), 1_000_000).unwrap();
+	let n = |value| NonZeroU32::new(value).unwrap();
+	let framerate = FrameRate::new(n(30000), n(1001));
+	let mut config = Config::new(profile, n(w as u32), n(h as u32), framerate, n(1_000_000)).unwrap();
 	config.color.range = range;
 	config.rate.frame_drops = FrameDrops::Never;
 	let mut encoder = Encoder::new(config).unwrap();
@@ -27,17 +30,19 @@ fn roundtrip(profile: Profile, range: Range) {
 	));
 	let mut surface = input;
 	for i in 0..5 {
-		let encoded = encoder.encode(&surface, i == 3).unwrap().unwrap();
-		assert_eq!(encoded.keyframe, i == 0 || i == 3);
-		let unit = AccessUnit::parse(profile.codec(), &encoded.data).unwrap();
+		// Across the sign bit of the time VideoToolbox carries.
+		let timestamp = i64::MAX as u64 - 1 + i;
+		let encoded = encoder.encode(&surface, timestamp, i == 3).unwrap().unwrap();
+		assert_eq!((encoded.timestamp, encoded.keyframe), (timestamp, i == 0 || i == 3));
+		let unit = AccessUnit::parse(profile.codec(), &encoded.payload).unwrap();
 		assert_eq!(unit.parameters.ordered().is_ok(), encoded.keyframe);
 		if encoded.keyframe {
 			assert_eq!(unit.parameters.sequence().unwrap().1, range);
 		}
-		let frames = decoder.decode(&encoded.data, i).unwrap();
+		let frames = decoder.decode(&encoded.payload, timestamp).unwrap();
 		assert_eq!(frames.len(), 1);
 		let decoded = &frames[0];
-		assert_eq!(decoded.pts, i);
+		assert_eq!(decoded.timestamp, timestamp);
 		let pixels = &decoded.pixels;
 		assert_eq!((pixels.width(), pixels.height(), pixels.range()), (w, h, range));
 		let actual = pixels.to_i420().unwrap();
@@ -85,18 +90,18 @@ fn h264_conformance() {
 		let order = stream.order();
 		assert_eq!(times.len(), order.len());
 		for (time, index) in order.iter().enumerate() {
-			times[*index] = time as i64;
+			times[*index] = time as u64;
 		}
 		let mut decoder = Decoder::new(Codec::H264);
 		let mut frames = Vec::new();
-		for (au, pts) in units.iter(&input).zip(times) {
-			frames.extend(decoder.decode(au, pts).unwrap());
+		for (au, timestamp) in units.iter(&input).zip(times) {
+			frames.extend(decoder.decode(au, timestamp).unwrap());
 		}
 		frames.extend(decoder.finish());
 		assert_eq!(frames.len(), order.len());
 		let mut start = 0;
 		for (i, frame) in frames.iter().enumerate() {
-			assert_eq!(frame.pts, i as i64);
+			assert_eq!(frame.timestamp, i as u64);
 			let bytes = frame.pixels.to_i420().unwrap();
 			assert_eq!(
 				Some((frame.pixels.width(), frame.pixels.height())),
@@ -125,7 +130,7 @@ fn errors_keep_reordered_pictures() {
 	let mut frames = Vec::new();
 	let mut held = false;
 	for (i, au) in units.iter(&input).take(6).enumerate() {
-		frames.extend(decoder.decode(au, i as i64).unwrap());
+		frames.extend(decoder.decode(au, i as u64).unwrap());
 		held |= frames.len() <= i;
 	}
 	assert!(held, "the stream reorders");
@@ -133,6 +138,6 @@ fn errors_keep_reordered_pictures() {
 	broken.extend([0, 0, 1, 0x67, 1]);
 	assert!(decoder.decode(&broken, 0).is_err());
 	frames.extend(decoder.finish());
-	let times: Vec<_> = frames.iter().map(|frame| frame.pts).collect();
+	let times: Vec<_> = frames.iter().map(|frame| frame.timestamp).collect();
 	assert_eq!(times, [0, 1, 2, 3, 4, 5]);
 }

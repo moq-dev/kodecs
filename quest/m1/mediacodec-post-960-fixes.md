@@ -13,8 +13,7 @@ on `src/android/ffi.rs` and the test and fuzz modules that need it).
 Non-goals: publishing `0.1.0` or running the maintainer's Pixel 8a hardware
 re-verification (tracked by
 [kodecs-mediacodec-trusted-publisher](/quest/m1/kodecs-mediacodec-trusted-publisher.md),
-which requires this quest first); unifying unpublished hardware APIs (owned by
-[align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md)).
+which requires this quest first).
 
 ## Plan
 
@@ -68,4 +67,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 - [kodecs-mediacodec-trusted-publisher](/quest/m1/kodecs-mediacodec-trusted-publisher.md) - gated on this quest before Pixel 8a re-run and `0.1.0` publish
 - [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - upgrades Android `kodecs-mediacodec` cross-check to `cargo clippy`
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - `m2` hardware crate fuzz plumbing & API consistency

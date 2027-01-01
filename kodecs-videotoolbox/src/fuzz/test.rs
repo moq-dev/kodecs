@@ -12,6 +12,24 @@ fn seeds_decode() {
 	}
 }
 
+/// Framing keeps its promises over noise that is mostly start codes and headers.
+#[test]
+fn noise_is_framed_whole_or_refused() {
+	let mut state = 1u32;
+	for len in 0..if cfg!(miri) { 40 } else { 4_000 } {
+		let data: Vec<u8> = (0..len % 200)
+			.map(|_| {
+				state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				let byte = (state >> 24) as u8;
+				if byte < 160 { 0 } else { byte % 4 }
+			})
+			.collect();
+		for codec in [Codec::H264, Codec::H265] {
+			framing(codec, &data, 4);
+		}
+	}
+}
+
 /// Replay the inputs committed under `fuzz/regressions/`, so a bug the fuzzer found stays
 /// fixed on the stable toolchain, in the suite CI already runs.
 #[test]

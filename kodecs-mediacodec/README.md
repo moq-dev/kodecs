@@ -9,23 +9,23 @@ are built and tested on every host. On targets other than Android, opening a cod
 ## Encoding
 
 `encode::Encoder` accepts an `I420` picture with explicit strides and emits Annex-B `EncodedFrame`
-values. Set `cut` on an input to request a keyframe there. Parameter sets are cached and added to
+values. Set `keyframe` on an input to request a keyframe there. Parameter sets are cached and added to
 a keyframe that arrives without all of them, after its access unit delimiter if it has one. A keyframe
 the device never gave parameter sets for is an error.
 
 ```rust,no_run
 use std::num::NonZeroU32;
-use kodecs_mediacodec::{Codec, Config, Error, FrameRate, Timestamp, encode::{Encoder, I420}};
+use kodecs_mediacodec::{Codec, Config, Error, FrameRate, encode::{Encoder, I420}};
 
 fn encode(planes: [&[u8]; 3]) -> Result<(), Error> {
     let n = |value| NonZeroU32::new(value).unwrap();
     let config = Config::new(Codec::H264, n(1280), n(720), FrameRate::new(n(30), n(1)), n(2_000_000));
     let mut encoder = Encoder::new(config)?;
     let [y, u, v] = planes;
-    encoder.encode(Timestamp::ZERO, I420::packed(config.width, config.height, y, u, v)?, true)?;
+    encoder.encode(I420::packed(config.width, config.height, y, u, v)?, 0, true)?;
     encoder.finish()?;
     while let Some(unit) = encoder.receive()? {
-        println!("{} bytes at {:?}", unit.data.len(), unit.timestamp);
+        println!("{} bytes at {}", unit.payload.len(), unit.timestamp);
     }
     Ok(())
 }

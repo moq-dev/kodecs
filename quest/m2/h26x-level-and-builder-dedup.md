@@ -7,9 +7,7 @@ Move the level tables and lowest-level selection that `kodecs-vkvideo` and
 the parameter-set builders so `kodecs-vkvideo` stops mutating, serializing, and
 re-parsing what they build. No backend declares a different level than before.
 
-Non-goals: breaking any published API (the core additions are additive);
-changing hardware crate conventions (owned by
-[align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md)).
+Non-goals: breaking any published API (the core additions are additive).
 
 ## Plan
 

@@ -40,7 +40,6 @@ mediafoundation-uninit-ub.
 ## Required
 
 - [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by `policy.rs` in `.rt`
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - settles `policy.rs` H.265 `Units` usage and pre-0.1.0 API conventions first
 
 ## Related
 

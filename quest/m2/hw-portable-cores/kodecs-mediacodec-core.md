@@ -36,7 +36,6 @@ breaking `aarch64-linux-android` cross-compilation.
 
 - [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by H.264 framing in `.rt`
 - [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - lands `m1` fixes in `kodecs-mediacodec` first
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - settles pre-0.1.0 API conventions first
 
 ## Related
 

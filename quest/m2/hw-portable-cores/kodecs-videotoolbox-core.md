@@ -14,7 +14,7 @@ Non-goals: rewriting `apple/{encode,decode,pixel,mod}.rs` `objc2-*` calls
 (owned by
 [videotoolbox-driver](/quest/m3/hw-rattle-drivers/videotoolbox-driver.md));
 changing public API conventions settled in
-[align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md).
+[PR #1010](https://github.com/moq-dev/kodecs/pull/1010).
 
 ## Plan
 
@@ -39,7 +39,6 @@ changing public API conventions settled in
 ## Required
 
 - [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` needed by `framing.rs` in `.rt`
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - settles `framing.rs` H.265 `Units` usage and pre-0.1.0 API conventions first
 
 ## Related
 

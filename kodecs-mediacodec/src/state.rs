@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use kodecs_h264::NaluType;
 
-use crate::{Codec, EncodedFrame, Error, Timestamp};
+use crate::{Codec, EncodedFrame, Error};
 
 /// Silence after which a codec is considered stuck.
 pub(crate) const STUCK: Duration = Duration::from_secs(10);
@@ -104,10 +104,10 @@ impl Keyframe {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimestampQueue {
 	/// By increasing sample time.
-	pending: VecDeque<(i64, Timestamp)>,
+	pending: VecDeque<(i64, u64)>,
 	/// The latest sample time an output was paired with.
 	newest: Option<i64>,
-	last: Option<Timestamp>,
+	last: Option<u64>,
 }
 
 impl TimestampQueue {
@@ -120,7 +120,7 @@ impl TimestampQueue {
 	pub(crate) const REORDER: usize = 16;
 
 	/// Remembers an input frame. Sample times have to increase.
-	pub(crate) fn push(&mut self, sample_time: i64, timestamp: Timestamp) {
+	pub(crate) fn push(&mut self, sample_time: i64, timestamp: u64) {
 		if self.pending.len() == Self::LIMIT {
 			self.pending.pop_front();
 		}
@@ -129,7 +129,7 @@ impl TimestampQueue {
 
 	/// Pairs an output with its echoed sample time, falling back to the oldest frame
 	/// after the latest one paired, then to the last timestamp.
-	pub(crate) fn take(&mut self, sample_time: i64) -> Timestamp {
+	pub(crate) fn take(&mut self, sample_time: i64) -> u64 {
 		let index = self
 			.pending
 			.iter()
@@ -141,11 +141,11 @@ impl TimestampQueue {
 			self.pending.drain(..behind.saturating_sub(Self::REORDER));
 			self.last = Some(timestamp);
 		}
-		self.last.unwrap_or(Timestamp::ZERO)
+		self.last.unwrap_or(0)
 	}
 }
 
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, feature = "fuzz"))]
 impl TimestampQueue {
 	pub(crate) fn contains(&self, sample_time: i64) -> bool {
 		self.pending.iter().any(|(fed, _)| *fed == sample_time)
@@ -211,7 +211,7 @@ fn visit(codec: Codec, stream: &[u8], mut each: impl FnMut(Unit, &[u8], usize)) 
 }
 
 /// Whether an access unit carries every parameter set a decoder needs to start at it.
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn has_parameter_sets(codec: Codec, unit: &[u8]) -> bool {
 	let mut found = [false; SETS];
 	visit(codec, unit, |unit, _, _| {
@@ -265,7 +265,7 @@ impl EncoderState {
 	}
 
 	/// Queues an input timestamp for output pairing.
-	pub(crate) fn push_timestamp(&mut self, sample_time: i64, timestamp: Timestamp) {
+	pub(crate) fn push_timestamp(&mut self, sample_time: i64, timestamp: u64) {
 		self.timestamps.push(sample_time, timestamp);
 	}
 
@@ -283,7 +283,7 @@ impl EncoderState {
 	pub(crate) fn output(&mut self, sample_time: i64, keyframe: bool, unit: Bytes) -> Result<EncodedFrame, Error> {
 		let timestamp = self.timestamps.take(sample_time);
 		self.keyframe.observe(sample_time, keyframe);
-		let data = if keyframe {
+		let payload = if keyframe {
 			self.with_parameter_sets(unit)?
 		} else {
 			unit
@@ -291,7 +291,7 @@ impl EncoderState {
 		self.sets.settled = [true; SETS];
 		Ok(EncodedFrame {
 			timestamp,
-			data,
+			payload,
 			keyframe,
 		})
 	}

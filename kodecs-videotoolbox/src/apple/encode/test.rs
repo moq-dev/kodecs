@@ -7,7 +7,8 @@ use crate::Range;
 fn rate_control() {
 	for profile in [Profile::H264High, Profile::H265Main] {
 		for drops in [FrameDrops::Allowed, FrameDrops::Never] {
-			let mut cfg = Config::new(profile, 320, 240, (30, 1), 800_000).unwrap();
+			let n = |value| NonZeroU32::new(value).unwrap();
+			let mut cfg = Config::new(profile, n(320), n(240), FrameRate::new(n(30), n(1)), n(800_000)).unwrap();
 			cfg.rate.frame_drops = drops;
 			cfg.rate.max_qp = Some(20);
 			let mut encoder = Encoder::new(cfg).unwrap();
@@ -16,9 +17,9 @@ fn rate_control() {
 			let mut pixels = vec![128; 320 * 240 * 3 / 2];
 			let mut seed = 1u32;
 			let mut total = 0;
-			for i in 0..30 {
+			for i in 0..30u64 {
 				if i == 1 {
-					encoder.set_bitrate(50_000.try_into().unwrap()).unwrap();
+					encoder.set_bitrate(n(50_000)).unwrap();
 				}
 				for x in &mut pixels[..320 * 240] {
 					seed ^= seed << 13;
@@ -27,12 +28,12 @@ fn rate_control() {
 					*x = seed as u8;
 				}
 				let input = PixelBuffer::from_nv12(320, 240, Range::Video, &pixels).unwrap();
-				let frame = encoder.encode(&input, false).unwrap();
+				let frame = encoder.encode(&input, i, false).unwrap();
 				if drops == FrameDrops::Never {
 					assert!(frame.is_some());
 				}
 				if let Some(frame) = frame {
-					total += frame.data.len();
+					total += frame.payload.len();
 				}
 			}
 			if drops == FrameDrops::Never {

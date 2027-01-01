@@ -49,8 +49,8 @@ fn config(codec: Codec, width: usize, height: usize, bitrate: usize) -> Config {
 	config
 }
 
-fn timestamp(index: u64) -> Timestamp {
-	Timestamp::from_micros(1_000_000 + index * 40_000)
+fn timestamp(index: u64) -> u64 {
+	1_000_000 + index * 40_000
 }
 
 /// Luma of the left and right halves of picture `index`.
@@ -83,7 +83,7 @@ fn encode(encoder: &mut Encoder, width: usize, height: usize, index: u64) {
 		stride_v: chroma,
 	};
 	encoder
-		.encode(timestamp(index), frame, index == 0 || index == CUT)
+		.encode(frame, timestamp(index), index == 0 || index == CUT)
 		.unwrap();
 }
 
@@ -118,11 +118,11 @@ fn encode_all(config: Config, pictures: u64) -> Vec<EncodedFrame> {
 		// share it, but the flag has to tell the truth.
 		assert!(unit.keyframe || (index != 0 && index != CUT), "picture {index}");
 		assert_eq!(
-			random_access(&unit.data, config.codec),
+			random_access(&unit.payload, config.codec),
 			unit.keyframe,
 			"picture {index}"
 		);
-		assert_eq!(has_parameter_sets(config.codec, &unit.data), unit.keyframe);
+		assert_eq!(has_parameter_sets(config.codec, &unit.payload), unit.keyframe);
 	}
 	units
 }
@@ -158,7 +158,7 @@ fn round_trip(codec: Codec, width: usize, height: usize) {
 	let mut decoder = Decoder::new(config).unwrap();
 	let mut frames = 0;
 	for unit in &units {
-		decoder.decode(unit.timestamp, &unit.data).unwrap();
+		decoder.decode(&unit.payload, unit.timestamp).unwrap();
 		while let Some(frame) = decoder.receive().unwrap() {
 			check(&frame, width, height, frames);
 			frames += 1;
@@ -198,7 +198,7 @@ fn full(codec: Codec) {
 	};
 	for unit in &units {
 		loop {
-			match decoder.decode(unit.timestamp, &unit.data) {
+			match decoder.decode(&unit.payload, unit.timestamp) {
 				Ok(()) => break,
 				Err(Error::Full) => {
 					refused += 1;
@@ -236,7 +236,7 @@ fn full_at_the_end(codec: Codec) {
 	let mut decoder = Decoder::new(config).unwrap();
 	let mut held = Vec::new();
 	for unit in &units {
-		decoder.decode(unit.timestamp, &unit.data).unwrap();
+		decoder.decode(&unit.payload, unit.timestamp).unwrap();
 		hold(&mut decoder, &mut held).unwrap();
 	}
 	// The codec may still take a while over its last pictures, but no longer than
@@ -265,7 +265,7 @@ fn hardware_buffers(codec: Codec) {
 	let mut decoder = Decoder::new(config).unwrap();
 	let mut held = Vec::new();
 	for unit in &units {
-		decoder.decode(unit.timestamp, &unit.data).unwrap();
+		decoder.decode(&unit.payload, unit.timestamp).unwrap();
 		hold(&mut decoder, &mut held).unwrap();
 	}
 	decoder.finish().unwrap();
@@ -316,11 +316,11 @@ fn set_bitrate(codec: Codec) {
 		let (y, chroma) = picture.split_at(width * height);
 		let (u, v) = chroma.split_at(chroma.len() / 2);
 		let frame = I420::packed(config.width, config.height, y, u, v).unwrap();
-		encoder.encode(timestamp(index as u64), frame, false).unwrap();
-		sizes.extend(std::iter::from_fn(|| encoder.receive().unwrap()).map(|unit| unit.data.len()));
+		encoder.encode(frame, timestamp(index as u64), false).unwrap();
+		sizes.extend(std::iter::from_fn(|| encoder.receive().unwrap()).map(|unit| unit.payload.len()));
 	}
 	encoder.finish().unwrap();
-	sizes.extend(std::iter::from_fn(|| encoder.receive().unwrap()).map(|unit| unit.data.len()));
+	sizes.extend(std::iter::from_fn(|| encoder.receive().unwrap()).map(|unit| unit.payload.len()));
 	assert_eq!(sizes.len(), 3 * PHASE);
 
 	// The second half of each phase, once rate control has settled.

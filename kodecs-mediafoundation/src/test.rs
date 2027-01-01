@@ -10,10 +10,7 @@ fn nz(value: u32) -> NonZeroU32 {
 }
 
 fn fps(numerator: u32, denominator: u32) -> FrameRate {
-	FrameRate {
-		numerator: nz(numerator),
-		denominator: nz(denominator),
-	}
+	FrameRate::new(nz(numerator), nz(denominator))
 }
 
 fn config() -> Config {
@@ -37,7 +34,7 @@ fn config_validation() {
 	refused(|c| c.width = nz(641));
 	refused(|c| c.height = nz(481));
 	refused(|c| (c.width, c.height) = (nz(1 << 20), nz(1 << 20)));
-	refused(|c| c.frame_rate = fps(10_000_001, 1));
+	refused(|c| c.framerate = fps(10_000_001, 1));
 	refused(|c| c.max_qp = Some(52));
 	refused(|c| (c.min_qp, c.max_qp) = (Some(30), Some(29)));
 }
@@ -473,8 +470,8 @@ fn timestamps_pair_by_sample_time() {
 fn dropped_pictures_leave_no_timestamps() {
 	let fill = || {
 		let mut timestamps = Timestamps::default();
-		for time in 1..=5 {
-			timestamps.submit(time * 100, time);
+		for time in 1..=5u32 {
+			timestamps.submit(i64::from(time) * 100, time.into());
 		}
 		timestamps
 	};
@@ -500,11 +497,11 @@ fn dropped_pictures_leave_no_timestamps() {
 #[test]
 fn timestamps_stay_bounded_without_pictures() {
 	let mut timestamps = Timestamps::default();
-	for time in 0..10_000 {
-		timestamps.submit(time, -time);
+	for time in 0..10_000u32 {
+		timestamps.submit(time.into(), u64::MAX - u64::from(time));
 	}
 	assert!(!timestamps.contains(9_000));
-	assert_eq!(timestamps.take(Some(9_990)), Some(-9_990));
+	assert_eq!(timestamps.take(Some(9_990)), Some(u64::MAX - 9_990));
 	timestamps.clear();
 	assert_eq!(timestamps.take(None), None);
 }

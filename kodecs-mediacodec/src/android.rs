@@ -15,7 +15,7 @@ use crate::decode::HardwareFrame;
 use crate::encode::I420;
 use crate::picture::{self, Layout, Window};
 use crate::state::{Drained, EncoderState, STUCK, Stall};
-use crate::{Config, DecodedFrame, EncodedFrame, Error, Range, Timestamp, Transfer};
+use crate::{Config, DecodedFrame, EncodedFrame, Error, Range, Transfer};
 
 mod ffi;
 
@@ -107,7 +107,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	pub(crate) fn encode(&mut self, timestamp: Timestamp, frame: I420<'_>, cut: bool) -> Result<(), Error> {
+	pub(crate) fn encode(&mut self, frame: I420<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
 		self.check_open()?;
 		let (width, height) = (self.config.width.get() as usize, self.config.height.get() as usize);
 		frame.validate(width, height)?;
@@ -118,7 +118,7 @@ impl Encoder {
 		while !stall.stuck() {
 			if let Some(buffer) = self.codec.dequeue_input(INPUT_POLL)? {
 				// Asked for only now, since a drain above may have satisfied it.
-				let request = self.state.keyframe.request(cut, time);
+				let request = self.state.keyframe.request(keyframe, time);
 				self.codec.submit(buffer, time as u64, |buffer| {
 					let size = picture::fill_nv12(buffer, frame, width, height, self.layout)?;
 					if request.is_some() {
@@ -324,17 +324,16 @@ impl Decoder {
 		})
 	}
 
-	pub(crate) fn decode(&mut self, timestamp: Timestamp, access_unit: &[u8]) -> Result<(), Error> {
+	pub(crate) fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
 		if access_unit.is_empty() {
 			return Err(Error::InvalidConfig("the access unit is empty".into()));
 		}
 		// An image carries its time as nanoseconds in an `i64`.
-		let time = timestamp.as_micros();
-		if time > i64::MAX as u64 / 1_000 {
+		if timestamp > i64::MAX as u64 / 1_000 {
 			return Err(Error::InvalidConfig("the timestamp exceeds Android's range".into()));
 		}
 		self.submit(|codec, buffer| {
-			codec.submit(buffer, time, |target| {
+			codec.submit(buffer, timestamp, |target| {
 				let capacity = target.len();
 				let target = target.get_mut(..access_unit.len()).ok_or_else(|| {
 					Error::Codec(format!(
@@ -496,7 +495,7 @@ fn retain(image: Image) -> Result<HardwareFrame, Error> {
 	};
 	let buffer = image.buffer()?;
 	Ok(HardwareFrame {
-		timestamp: Timestamp::from_micros(nanos / 1_000),
+		timestamp: nanos / 1_000,
 		left: window.left,
 		top: window.top,
 		width,

@@ -2,12 +2,14 @@
 # drives it.
 #
 # The target body lives in kodecs-mediacodec's `fuzz` module, not here: sharing the body is
-# what lets the crate's own tests run it on stable.
+# what lets the crate's own tests replay the corpus on stable.
 [package]
 name = "kodecs-mediacodec-fuzz"
 version = "0.0.0"
+license = "MIT OR Apache-2.0"
 publish = false
 edition = "2024"
+autobins = false
 
 [package.metadata]
 cargo-fuzz = true
@@ -20,7 +22,7 @@ doc = false
 bench = false
 
 [dependencies]
-kodecs-mediacodec = { path = ".." }
+kodecs-mediacodec = { path = "..", features = ["fuzz"] }
 libfuzzer-sys = "0.4"
 
 # Its own workspace: it builds on nightly, apart from the crates.

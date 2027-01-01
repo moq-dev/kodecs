@@ -5,6 +5,7 @@ use crate::{
 	Applied, Color, Config, EncodedFrame, Error, Mode, Nv12Frame, Profile, RateControl, nv12_len,
 	policy::{self, Knob, Modes, Refusal, Timestamps},
 };
+use bytes::Bytes;
 use std::{num::NonZeroU32, ptr};
 use windows::{
 	Win32::{
@@ -178,7 +179,7 @@ impl Encoder {
 		let buffer = self.applied.buffer.filter(|_| resizable);
 		if let Some(bytes) = self.applied.buffer
 			&& !resizable
-			&& !policy::holds_picture(bytes, bitrate, self.config.frame_rate)
+			&& !policy::holds_picture(bytes, bitrate, self.config.framerate)
 		{
 			return Err(Error::Unsupported(
 				"the rate buffer is too small for this bitrate and the MFT cannot grow it while encoding",
@@ -189,7 +190,7 @@ impl Encoder {
 			self.applied.bitrate,
 			bitrate,
 			buffer,
-			self.config.frame_rate,
+			self.config.framerate,
 			self.buffer_floor,
 		);
 		policy::apply(&writes, |knob, value| {
@@ -227,7 +228,7 @@ impl Encoder {
 	/// Waits for this picture unless the MFT asks for another first, in which case
 	/// a later call or [`flush`](Self::flush) returns it. `timestamp` is returned
 	/// unchanged. `keyframe` asks for a keyframe here.
-	pub fn encode(&mut self, frame: Nv12Frame<'_>, timestamp: i64, keyframe: bool) -> Result<Vec<EncodedFrame>, Error> {
+	pub fn encode(&mut self, frame: Nv12Frame<'_>, timestamp: u64, keyframe: bool) -> Result<Vec<EncodedFrame>, Error> {
 		frame.validate()?;
 		self.check_size(frame.width, frame.height)?;
 		if self.device.is_some() {
@@ -245,7 +246,7 @@ impl Encoder {
 	pub fn encode_texture(
 		&mut self,
 		texture: &Texture,
-		timestamp: i64,
+		timestamp: u64,
 		keyframe: bool,
 	) -> Result<Vec<EncodedFrame>, Error> {
 		self.check_size(texture.width(), texture.height())?;
@@ -313,7 +314,7 @@ impl Encoder {
 		Ok(output)
 	}
 
-	fn submit(&mut self, buffer: &IMFMediaBuffer, timestamp: i64, keyframe: bool) -> Result<Vec<EncodedFrame>, Error> {
+	fn submit(&mut self, buffer: &IMFMediaBuffer, timestamp: u64, keyframe: bool) -> Result<Vec<EncodedFrame>, Error> {
 		let mut frames = Vec::new();
 		while self.requested == 0 {
 			self.wait(&mut frames)?;
@@ -326,8 +327,8 @@ impl Encoder {
 				"force a keyframe",
 			)?;
 		}
-		let time = self.config.frame_rate.timestamp(self.index)?;
-		let duration = self.config.frame_rate.timestamp(self.index + 1)? - time;
+		let time = self.config.framerate.timestamp(self.index)?;
+		let duration = self.config.framerate.timestamp(self.index + 1)? - time;
 		let sample = sample(buffer, time, duration, self.restarted)?;
 		// SAFETY: the MFT is live and takes its own reference to the sample.
 		unsafe { self.mft.ProcessInput(0, &sample, 0) }.map_err(win("submit a picture"))?;
@@ -387,7 +388,7 @@ impl Encoder {
 	fn encoded(&mut self, sample: &IMFSample) -> Result<EncodedFrame, Error> {
 		// SAFETY: the sample is live.
 		let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(win("ConvertToContiguousBuffer"))?;
-		let data = Lock::new(&buffer)?.read().to_vec();
+		let payload = Bytes::copy_from_slice(Lock::new(&buffer)?.read());
 		let timestamp = timestamp(&mut self.timestamps, sample)?;
 		// SAFETY: the sample is live.
 		let times = unsafe {
@@ -402,8 +403,8 @@ impl Encoder {
 		Ok(EncodedFrame {
 			timestamp,
 			// Hardware MFTs need not flag keyframes, so read the bitstream.
-			keyframe: policy::is_keyframe(self.config.profile.codec(), &data)?,
-			data,
+			keyframe: policy::is_keyframe(self.config.profile.codec(), &payload)?,
+			payload,
 		})
 	}
 }
@@ -419,7 +420,7 @@ fn configure(api: &ICodecAPI, config: &Config, buffer_floor: NonZeroU32) -> Resu
 		mode: policy::select_mode(config.rate_control, modes(api)?)?,
 		bitrate,
 		buffer: supports(api, &CODECAPI_AVEncCommonBufferSize)
-			.then(|| policy::buffer_bytes(bitrate, config.frame_rate, buffer_floor)),
+			.then(|| policy::buffer_bytes(bitrate, config.framerate, buffer_floor)),
 		min_qp: qp(config.min_qp, &CODECAPI_AVEncVideoMinQP)?,
 		max_qp: qp(config.max_qp, &CODECAPI_AVEncVideoMaxQP)?,
 	};
@@ -516,7 +517,7 @@ fn picture_type(subtype: &GUID, config: &Config) -> Result<IMFMediaType, Error> 
 
 /// Set the attributes besides the size that the input and output types share.
 fn describe(media: &IMFMediaType, config: &Config) -> Result<(), Error> {
-	let rate = config.frame_rate;
+	let rate = config.framerate;
 	let (primaries, matrix) = match config.color {
 		Color::Bt709 => (MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709),
 		Color::Smpte170m => (MFVideoPrimaries_SMPTE170M, MFVideoTransferMatrix_BT601),

@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 
 use crate::decode::HardwareFrame;
 use crate::encode::I420;
-use crate::{Config, DecodedFrame, EncodedFrame, Error, Timestamp};
+use crate::{Config, DecodedFrame, EncodedFrame, Error};
 
 const REASON: Error = Error::Unsupported("MediaCodec is only available on Android");
 
@@ -18,7 +18,7 @@ impl Encoder {
 		Err(REASON)
 	}
 
-	pub(crate) fn encode(&mut self, _: Timestamp, _: I420<'_>, _: bool) -> Result<(), Error> {
+	pub(crate) fn encode(&mut self, _: I420<'_>, _: u64, _: bool) -> Result<(), Error> {
 		match *self {}
 	}
 
@@ -42,7 +42,7 @@ impl Decoder {
 		Err(REASON)
 	}
 
-	pub(crate) fn decode(&mut self, _: Timestamp, _: &[u8]) -> Result<(), Error> {
+	pub(crate) fn decode(&mut self, _: &[u8], _: u64) -> Result<(), Error> {
 		match *self {}
 	}
 

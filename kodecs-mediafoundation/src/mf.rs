@@ -359,7 +359,7 @@ impl Mft {
 }
 
 /// Restore the timestamp submitted with the picture in `sample`.
-fn timestamp(timestamps: &mut policy::Timestamps, sample: &IMFSample) -> Result<i64, Error> {
+fn timestamp(timestamps: &mut policy::Timestamps, sample: &IMFSample) -> Result<u64, Error> {
 	// SAFETY: the sample is live.
 	let time = unsafe { sample.GetSampleTime() }.ok();
 	timestamps

@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::*;
 use objc2_core_video::*;
@@ -10,15 +11,16 @@ use objc2_video_toolbox::*;
 
 use super::{PixelBuffer, check, created, flag, require_hardware};
 use crate::{
-	Applied, Codec, Config, EncodedFrame, Error, FrameDrops, Matrix, ParameterSets, Primaries, Profile, Transfer, sink,
+	Applied, Codec, Config, EncodedFrame, Error, FrameDrops, FrameRate, Matrix, ParameterSets, Primaries, Profile,
+	Transfer, framing::annex_b, sink,
 };
 
 // These key names work before macOS 13 / iOS 16 without linking newer symbols.
 const MIN_QP: &str = "MinAllowedFrameQP";
 const MAX_QP: &str = "MaxAllowedFrameQP";
 
-/// A dropped frame reports `None`.
-type Sink = sink::Sink<Codec, Option<EncodedFrame>>;
+/// An Annex B picture and whether it is a keyframe. A dropped frame reports `None`.
+type Sink = sink::Sink<Codec, Option<(Bytes, bool)>>;
 
 struct Session {
 	raw: CFRetained<VTCompressionSession>,
@@ -80,7 +82,7 @@ impl Encoder {
 		};
 		let session = Session { raw, sink };
 		let raw = &session.raw;
-		let (n, d) = config.frame_rate;
+		let FrameRate { numerator, denominator } = config.framerate;
 		// SAFETY: framework keys and values below are process-lifetime CFStrings.
 		let force = unsafe {
 			set(
@@ -99,7 +101,7 @@ impl Encoder {
 			set(
 				raw,
 				kVTCompressionPropertyKey_ExpectedFrameRate,
-				&CFNumber::new_f64(f64::from(n.get()) / f64::from(d.get())),
+				&CFNumber::new_f64(f64::from(numerator.get()) / f64::from(denominator.get())),
 			)?;
 			let primaries = match config.color.primaries {
 				Primaries::Bt709 => kCVImageBufferColorPrimaries_ITU_R_709_2,
@@ -176,10 +178,17 @@ impl Encoder {
 		Ok(())
 	}
 
-	/// Submit an NV12 surface. A dropped frame returns None only if allowed,
-	/// and a keyframe request carries forward until the encoder honors it. Check
-	/// EncodedFrame::keyframe. Session errors are terminal.
-	pub fn encode(&mut self, frame: &PixelBuffer, force_keyframe: bool) -> Result<Option<EncodedFrame>, Error> {
+	/// Submit an NV12 surface. A dropped frame returns None only if allowed.
+	/// `timestamp` comes back unchanged, as the frame rate alone paces the encoder.
+	/// `keyframe` asks for a keyframe here, and the request carries forward until
+	/// the encoder honors it. Check EncodedFrame::keyframe. Session errors are
+	/// terminal.
+	pub fn encode(
+		&mut self,
+		frame: &PixelBuffer,
+		timestamp: u64,
+		keyframe: bool,
+	) -> Result<Option<EncodedFrame>, Error> {
 		if self.closed {
 			return Err(Error::Closed);
 		}
@@ -190,15 +199,18 @@ impl Encoder {
 			return Err(Error::Layout);
 		}
 		self.closed = true;
-		let (n, d) = self.config.frame_rate;
-		self.pending |= force_keyframe;
+		let FrameRate { numerator, denominator } = self.config.framerate;
+		self.pending |= keyframe;
 		let props = self.pending.then(|| (*self.force).as_ref());
 		let session = &self.session.raw;
 		// SAFETY: frame and options live through submission. CompleteFrames with
 		// invalid time drains every callback before we inspect the sink.
 		unsafe {
-			let pts = CMTime::new(self.time, n.get() as i32);
-			self.time = self.time.checked_add(i64::from(d.get())).ok_or(Error::FrameRate)?;
+			let pts = CMTime::new(self.time, numerator.get() as i32);
+			self.time = self
+				.time
+				.checked_add(i64::from(denominator.get()))
+				.ok_or(Error::FrameRate)?;
 			check(
 				"VTCompressionSessionEncodeFrame",
 				session.encode_frame(
@@ -215,7 +227,11 @@ impl Encoder {
 				session.complete_frames(kCMTimeInvalid),
 			)?;
 		}
-		let output = self.session.sink.take()?;
+		let output = self.session.sink.take()?.map(|(payload, keyframe)| EncodedFrame {
+			timestamp,
+			payload,
+			keyframe,
+		});
 		match &output {
 			None if self.applied.rate.frame_drops == FrameDrops::Never => return Err(Error::Dropped),
 			// VideoToolbox does not promise to honor every request.
@@ -268,7 +284,7 @@ unsafe extern "C-unwind" fn output(
 	}
 }
 
-fn unpack(codec: Codec, sample: &CMSampleBuffer) -> Result<EncodedFrame, Error> {
+fn unpack(codec: Codec, sample: &CMSampleBuffer) -> Result<(Bytes, bool), Error> {
 	let get = match codec {
 		Codec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
 		Codec::H265 => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
@@ -310,7 +326,7 @@ fn unpack(codec: Codec, sample: &CMSampleBuffer) -> Result<EncodedFrame, Error> 
 		)?;
 		bytes
 	};
-	EncodedFrame::from_sample(&params, &bytes, prefix as usize)
+	annex_b(&params, &bytes, prefix as usize)
 }
 
 #[cfg(test)]

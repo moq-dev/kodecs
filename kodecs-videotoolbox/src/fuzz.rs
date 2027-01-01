@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 
+use crate::framing::h265_units;
 use crate::stream::{Session, Stream};
 use crate::{AccessUnit, Codec, EncodedFrame, Error, ParameterSets, Range};
 
@@ -76,7 +77,7 @@ fn random_access(codec: Codec, mut sample: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Picture {
 	pub id: usize,
-	pub pts: i64,
+	pub timestamp: u64,
 }
 
 impl Session for Scripted {
@@ -91,7 +92,7 @@ impl Session for Scripted {
 		Ok(Self { codec, started: false })
 	}
 
-	fn submit(&mut self, sample: &[u8], pts: i64) -> Result<Option<Picture>, Error> {
+	fn submit(&mut self, sample: &[u8], timestamp: u64) -> Result<Option<Picture>, Error> {
 		assert!(
 			self.started || random_access(self.codec, sample),
 			"started without random access"
@@ -103,7 +104,7 @@ impl Session for Scripted {
 			_ => {
 				let id = DECODED.get();
 				DECODED.set(id + 1);
-				Ok(Some(Picture { id, pts }))
+				Ok(Some(Picture { id, timestamp }))
 			}
 		}
 	}
@@ -119,12 +120,12 @@ pub fn stream(data: &[u8]) -> usize {
 	let first = DECODED.get();
 	let mut decoder = Stream::<Scripted>::new(codec, mode & 2 != 0);
 	let mut out = Vec::new();
-	while let Some((&[pts, high, low], tail)) = rest.split_first_chunk() {
+	while let Some((&[timestamp, high, low], tail)) = rest.split_first_chunk() {
 		let len = usize::from(u16::from_be_bytes([high, low])).min(tail.len());
 		let (unit, tail) = tail.split_at(len);
 		rest = tail;
 		framing(codec, unit, width);
-		if let Ok(ready) = decoder.decode(unit, i64::from(pts as i8)) {
+		if let Ok(ready) = decoder.decode(unit, timestamp.into()) {
 			out.extend(ready);
 		}
 		let held = DECODED.get() - first - out.len();
@@ -139,21 +140,24 @@ pub fn stream(data: &[u8]) -> usize {
 
 /// Read one unit alone, as Annex B and as a sample with `width`-byte lengths.
 fn framing(codec: Codec, data: &[u8], width: usize) {
-	let _ = EncodedFrame::from_sample(&ParameterSets::new(codec), data, width);
+	let units = h265_units(data).ok();
+	let units = units.map(|units| units.iter().map(|unit| unit.data()).collect());
+	assert_eq!(units, split(data), "no damaged unit is skipped");
+	let _ = EncodedFrame::from_sample(&ParameterSets::new(codec), data, width, 0);
 	let Ok(unit) = AccessUnit::parse(codec, data) else {
 		return;
 	};
 	if let Ok((depth, _)) = unit.parameters.sequence() {
 		assert!(depth <= 16, "reorder depth {depth}");
 	}
-	let frame = EncodedFrame::from_sample(&unit.parameters, &unit.sample, 4);
+	let frame = EncodedFrame::from_sample(&unit.parameters, &unit.sample, 4, 7);
 	if !unit.has_picture || (unit.keyframe && unit.parameters.ordered().is_err()) {
 		assert!(frame.is_err());
 		return;
 	}
 	let frame = frame.expect("a parsed picture converts back");
-	assert_eq!(frame.keyframe, unit.keyframe);
-	let mut again = AccessUnit::parse(codec, &frame.data).expect("a converted picture parses");
+	assert_eq!((frame.timestamp, frame.keyframe), (7, unit.keyframe));
+	let mut again = AccessUnit::parse(codec, &frame.payload).expect("a converted picture parses");
 	if !unit.keyframe {
 		// Only a keyframe repeats its parameter sets.
 		assert_eq!(again.parameters, ParameterSets::new(codec));
@@ -162,10 +166,24 @@ fn framing(codec: Codec, data: &[u8], width: usize) {
 	assert_eq!(again, unit);
 }
 
+/// The H.265 units of a stream, or `None` if any is damaged, by splitting first.
+fn split(stream: &[u8]) -> Option<Vec<&[u8]>> {
+	let mut rest = stream;
+	let mut found = Vec::new();
+	let zeros = stream.iter().take_while(|&&byte| byte == 0).count();
+	if zeros < stream.len() && (zeros < 2 || stream[zeros] != 1) {
+		return None;
+	}
+	while let Some(unit) = kodecs_h264::split_annex_b(&mut rest, stream.len()).ok()? {
+		found.push(kodecs_h265::Nalu::new(unit, stream.len()).ok()?.data());
+	}
+	Some(found)
+}
+
 /// Streams of both codecs with reordering, refusals, drops, sequence changes and restarts.
 pub fn seeds() -> Vec<Seed> {
 	let avc_pps: &[u8] = &[0x68, 0xe0];
-	let avc: &[(i8, &[&[u8]])] = &[
+	let avc: &[(u8, &[&[u8]])] = &[
 		(0, &[&[9, 0xf0], AVC_SPS, avc_pps, &[6, 0x80], &[0x65, 1]]),
 		(1, &[&[0x41, 1]]),
 		(2, &[&[0x41, REFUSED]]),
@@ -176,7 +194,7 @@ pub fn seeds() -> Vec<Seed> {
 		(2, &[&[0x67, 1], &[0x65, 1]]),
 	];
 	let (vps, pps): (&[u8], &[u8]) = (&[0x40, 1, 1], &[0x44, 1, 0xc0]);
-	let hevc: &[(i8, &[&[u8]])] = &[
+	let hevc: &[(u8, &[&[u8]])] = &[
 		(4, &[vps, HEVC_SPS, pps]),
 		(4, &[&[0x46, 1, 0x50], &[0x2a, 1, 4]]),
 		(2, &[&[0x10, 1, 4]]),
@@ -191,10 +209,10 @@ pub fn seeds() -> Vec<Seed> {
 	for (codec, units) in [(0, avc), (1, hevc)] {
 		for options in [0, 2, 4, 12] {
 			let mut data = vec![codec | options];
-			for &(pts, nals) in units {
+			for &(timestamp, nals) in units {
 				let unit = annex_b(nals);
 				let len = u16::try_from(unit.len()).expect("a seed unit is short");
-				data.push(pts as u8);
+				data.push(timestamp);
 				data.extend(len.to_be_bytes());
 				data.extend(unit);
 			}

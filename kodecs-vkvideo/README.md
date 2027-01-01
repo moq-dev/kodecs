@@ -13,7 +13,7 @@ machine without a loader, or without a device that encodes the codecs asked for,
   orders the handoffs without a CPU wait.
 - Output is Annex B in decode order, one IDR or P picture per frame, never reordered. Each IDR
   carries its parameter sets.
-- `Encoder::set_bitrate` retunes between frames, and `Force::Keyframe` cuts.
+- `Encoder::set_bitrate` retunes between frames, and a `keyframe` argument cuts.
 
 It does not decode.
 

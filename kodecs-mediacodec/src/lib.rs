@@ -10,8 +10,8 @@
 //! Stock Codec2 encoders on Android 10 and 11 (API levels 29 and 30) omit them, so
 //! [`encode::Encoder::new`] returns [`Error::Codec`] rather than guessing the layout.
 //!
-//! Encoded and decoded timestamps are integer microseconds, and encoded access
-//! units use Annex-B start codes.
+//! Timestamps come back unchanged, and encoded access units use Annex-B start codes.
+//! A decoder's are microseconds, as Android carries them through the codec.
 //!
 //! Android delivers finished work on the process's binder threads. Every app has
 //! them, but a native executable, such as one run from `adb shell`, must call
@@ -45,65 +45,23 @@ impl Codec {
 	}
 }
 
-/// A non-negative presentation timestamp in microseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Timestamp(u64);
-
-impl Timestamp {
-	/// The zero timestamp.
-	pub const ZERO: Self = Self(0);
-
-	/// Creates a timestamp in integer microseconds.
-	pub const fn from_micros(micros: u64) -> Self {
-		Self(micros)
-	}
-
-	/// Returns the timestamp in integer microseconds.
-	pub const fn as_micros(self) -> u64 {
-		self.0
-	}
-
-	/// Returns the timestamp as a [`Duration`].
-	pub const fn as_duration(self) -> Duration {
-		Duration::from_micros(self.0)
-	}
-}
-
-/// A reduced rational frame rate. Both parts are guaranteed non-zero.
+/// Frames per second, as the fraction `numerator / denominator`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameRate {
-	numerator: NonZeroU32,
-	denominator: NonZeroU32,
+	/// Frames in `denominator` seconds, such as 30000.
+	pub numerator: NonZeroU32,
+	/// Seconds in which `numerator` frames pass, such as 1001.
+	pub denominator: NonZeroU32,
 }
 
 impl FrameRate {
-	/// Reduces `numerator / denominator` frames per second, so equal rates compare equal.
+	/// `numerator / denominator` frames per second.
 	pub const fn new(numerator: NonZeroU32, denominator: NonZeroU32) -> Self {
-		let (mut divisor, mut rest) = (numerator.get(), denominator.get());
-		while rest != 0 {
-			(divisor, rest) = (rest, divisor % rest);
-		}
-		match (
-			NonZeroU32::new(numerator.get() / divisor),
-			NonZeroU32::new(denominator.get() / divisor),
-		) {
-			(Some(numerator), Some(denominator)) => Self { numerator, denominator },
-			_ => unreachable!(),
-		}
+		Self { numerator, denominator }
 	}
 
-	/// The numerator.
-	pub const fn numerator(self) -> NonZeroU32 {
-		self.numerator
-	}
-
-	/// The denominator.
-	pub const fn denominator(self) -> NonZeroU32 {
-		self.denominator
-	}
-
-	/// Returns the rate in frames per second.
-	pub fn as_f64(self) -> f64 {
+	#[cfg(any(target_os = "android", test, feature = "fuzz"))]
+	pub(crate) fn as_f64(self) -> f64 {
 		f64::from(self.numerator.get()) / f64::from(self.denominator.get())
 	}
 }
@@ -243,10 +201,10 @@ impl Config {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncodedFrame {
-	/// Source presentation timestamp.
-	pub timestamp: Timestamp,
+	/// The timestamp the frame was submitted with.
+	pub timestamp: u64,
 	/// Annex-B access unit bytes.
-	pub data: bytes::Bytes,
+	pub payload: bytes::Bytes,
 	/// Whether the access unit is an IDR/keyframe.
 	pub keyframe: bool,
 }
@@ -255,8 +213,8 @@ pub struct EncodedFrame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecodedFrame {
-	/// Presentation timestamp copied from the input access unit.
-	pub timestamp: Timestamp,
+	/// The timestamp its access unit was submitted with, in microseconds.
+	pub timestamp: u64,
 	/// Visible width in pixels, always even.
 	pub width: NonZeroU32,
 	/// Visible height in pixels, always even.
@@ -299,13 +257,21 @@ impl std::error::Error for Error {}
 pub mod decode;
 pub mod encode;
 
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
 pub mod fuzz;
 
-#[cfg(any(target_os = "android", test, fuzzing))]
+#[cfg(any(target_os = "android", test, feature = "fuzz"))]
+#[cfg_attr(
+	not(any(target_os = "android", test)),
+	expect(dead_code, reason = "the fuzz target drives only part of it")
+)]
 mod picture;
-#[cfg(any(target_os = "android", test, fuzzing))]
+#[cfg(any(target_os = "android", test, feature = "fuzz"))]
+#[cfg_attr(
+	not(any(target_os = "android", test)),
+	expect(dead_code, reason = "the fuzz target drives only part of it")
+)]
 mod state;
 
 #[cfg(target_os = "android")]

@@ -2,7 +2,7 @@
 //! a host without one. `KODECS_VKVIDEO_DEVICE` names a render node to test other than the first.
 #![cfg(target_os = "linux")]
 
-use kodecs_vkvideo::{Codec, Color, Config, Device, DeviceSelect, EncodedFrame, Encoder, Error, Force};
+use kodecs_vkvideo::{Codec, Color, Config, Device, DeviceSelect, EncodedFrame, Encoder, Error};
 use kodecs_vkvideo::{FrameRate, Nv12Frame, RateControl, Timeline};
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -231,13 +231,13 @@ fn encode_cpu(device: &Device, codec: Codec, size: (usize, usize)) -> (Vec<Yuv>,
 		}
 		let bytes = nv12(source);
 		let frame = Nv12Frame::packed(&bytes, size.0, size.1).unwrap();
-		let force = if i == 7 { Force::Keyframe } else { Force::None };
+		let keyframe = i == 7;
 		if i >= Encoder::MAX_IN_FLIGHT {
-			let refused = encoder.submit_nv12(frame, i as u64, force);
+			let refused = encoder.submit_nv12(frame, i as u64, keyframe);
 			assert!(matches!(refused, Err(Error::QueueFull)));
 			frames.push(encoder.receive().unwrap().unwrap());
 		}
-		encoder.submit_nv12(frame, i as u64, force).unwrap();
+		encoder.submit_nv12(frame, i as u64, keyframe).unwrap();
 	}
 	encoder.flush().unwrap();
 	while let Some(frame) = encoder.receive().unwrap() {
@@ -306,8 +306,8 @@ fn the_gop_places_idr_pictures() {
 	let keyframes: Vec<_> = (0..12)
 		.filter(|&i| {
 			// A forced cut starts the count over.
-			let force = if i == 6 { Force::Keyframe } else { Force::None };
-			encoder.encode_nv12(frame, i, force).unwrap().keyframe
+			let keyframe = i == 6;
+			encoder.encode_nv12(frame, i, keyframe).unwrap().keyframe
 		})
 		.collect();
 	assert_eq!(keyframes, [0, 4, 6, 10]);
@@ -322,8 +322,8 @@ fn dropping_drains_the_queue() {
 	let frame = Nv12Frame::packed(&bytes, SMALL.0, SMALL.1).unwrap();
 	for _ in 0..8 {
 		let mut encoder = Encoder::new(&device, config(Codec::H264, SMALL)).unwrap();
-		encoder.submit_nv12(frame, 0, Force::None).unwrap();
-		encoder.submit_nv12(frame, 1, Force::None).unwrap();
+		encoder.submit_nv12(frame, 0, false).unwrap();
+		encoder.submit_nv12(frame, 1, false).unwrap();
 	}
 }
 
@@ -390,7 +390,7 @@ fn encode_external(device: &Device, share: Share) -> Vec<(Codec, (usize, usize),
 		})
 		.collect();
 	assert!(matches!(
-		streams[0].2.submit_imported(&image, 0, Force::None),
+		streams[0].2.submit_imported(&image, 0, false),
 		Err(Error::InvalidFrame(_))
 	));
 	for capture in 0..6 {
@@ -398,7 +398,7 @@ fn encode_external(device: &Device, share: Share) -> Vec<(Codec, (usize, usize),
 		producer.upload(&quadrants(capture), ready);
 		image.acquire(Some(ready)).unwrap();
 		for (.., encoder, _) in &mut streams {
-			encoder.submit_imported(&image, capture as u64, Force::None).unwrap();
+			encoder.submit_imported(&image, capture as u64, false).unwrap();
 		}
 		// The next upload waits for this on the GPU, before any encode is received.
 		image.release(Some(ready + 1)).unwrap();
@@ -415,11 +415,7 @@ fn encode_external(device: &Device, share: Share) -> Vec<(Codec, (usize, usize),
 		ready: 13,
 		complete: 14,
 	};
-	frames.push(
-		encoder
-			.encode_external(&mut image, Some(handoff), 6, Force::None)
-			.unwrap(),
-	);
+	frames.push(encoder.encode_external(&mut image, Some(handoff), 6, false).unwrap());
 	image.wait_release().unwrap();
 	drop(image);
 	streams

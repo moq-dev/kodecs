@@ -9,14 +9,18 @@
 
 use std::num::NonZeroU32;
 
-#[cfg(any(test, fuzzing))]
+#[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
 pub mod fuzz;
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code, reason = "COM and Direct3D 11 calls are confined to this module")]
 mod mf;
 // Only Windows calls these, and every host tests them.
-#[cfg(any(target_os = "windows", test, fuzzing))]
+#[cfg(any(target_os = "windows", test, feature = "fuzz"))]
+#[cfg_attr(
+	not(any(target_os = "windows", test)),
+	expect(dead_code, reason = "the fuzz target drives only part of it")
+)]
 mod policy;
 #[cfg(target_os = "windows")]
 pub use mf::{DecodedFrame, Decoder, Encoder, Texture};
@@ -111,16 +115,21 @@ pub struct Applied {
 	pub max_qp: Option<u8>,
 }
 
-/// Exact frame rate as frames per second.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Frames per second, as the fraction `numerator / denominator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameRate {
-	/// Numerator, e.g. 30000.
+	/// Frames in `denominator` seconds, such as 30000.
 	pub numerator: NonZeroU32,
-	/// Denominator, e.g. 1001.
+	/// Seconds in which `numerator` frames pass, such as 1001.
 	pub denominator: NonZeroU32,
 }
 
 impl FrameRate {
+	/// `numerator / denominator` frames per second.
+	pub const fn new(numerator: NonZeroU32, denominator: NonZeroU32) -> Self {
+		Self { numerator, denominator }
+	}
+
 	/// Start of frame `index` in Media Foundation's 100 ns ticks, rounding down
 	/// after scaling so fractional rates do not drift.
 	fn timestamp(self, index: u64) -> Result<i64, Error> {
@@ -142,7 +151,7 @@ pub struct Config {
 	/// Visible height in pixels.
 	pub height: NonZeroU32,
 	/// Frames per second.
-	pub frame_rate: FrameRate,
+	pub framerate: FrameRate,
 	/// Codec and profile.
 	pub profile: Profile,
 	/// Bitrate and mode selection.
@@ -165,13 +174,13 @@ impl Config {
 		profile: Profile,
 		width: NonZeroU32,
 		height: NonZeroU32,
-		frame_rate: FrameRate,
+		framerate: FrameRate,
 		rate_control: RateControl,
 	) -> Self {
 		Self {
 			width,
 			height,
-			frame_rate,
+			framerate,
 			profile,
 			rate_control,
 			color: Color::default(),
@@ -185,7 +194,7 @@ impl Config {
 	/// Check the NV12 layout, sample clock and 8-bit AVC/HEVC QP domain.
 	pub fn validate(&self) -> Result<(), Error> {
 		nv12_len(self.width.get(), self.height.get())?;
-		self.frame_rate.timestamp(1)?;
+		self.framerate.timestamp(1)?;
 		if [self.min_qp, self.max_qp].into_iter().flatten().any(|qp| qp > 51)
 			|| matches!((self.min_qp, self.max_qp), (Some(min), Some(max)) if min > max)
 		{
@@ -251,13 +260,13 @@ impl Nv12Frame<'_> {
 }
 
 /// One encoded picture.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncodedFrame {
+	/// The timestamp the frame was submitted with.
+	pub timestamp: u64,
 	/// One Annex B access unit.
-	pub data: Vec<u8>,
-	/// The timestamp its picture was submitted with.
-	pub timestamp: i64,
+	pub payload: bytes::Bytes,
 	/// Whether the access unit holds an IDR or, in H.265, any IRAP picture.
 	pub keyframe: bool,
 }

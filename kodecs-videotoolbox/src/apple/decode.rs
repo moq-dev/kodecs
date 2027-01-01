@@ -14,8 +14,8 @@ use crate::{Codec, Error, ParameterSets, Range, sink, stream};
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DecodedFrame {
-	/// Presentation time in microseconds, as supplied to Decoder::decode.
-	pub pts: i64,
+	/// The timestamp its access unit was submitted with.
+	pub timestamp: u64,
 	/// The original NV12 surface returned by VideoToolbox.
 	pub pixels: PixelBuffer,
 }
@@ -38,7 +38,8 @@ impl Decoder {
 	}
 
 	/// Submit exactly one Annex B access unit in decode order. Headers may
-	/// arrive separately. Returns every picture ready for presentation. One that
+	/// arrive separately. Timestamps may use any unit. They order
+	/// presentation and come back unchanged. Returns every picture ready for presentation. One that
 	/// arrives later than the SPS's reorder depth allows is returned at once.
 	/// A random-access timestamp before any earlier picture's starts a new timeline.
 	/// An error drops the active hardware session. The next picture must be a
@@ -46,8 +47,8 @@ impl Decoder {
 	/// stay held for a later call or [`Self::finish`]. An SPS that is malformed or not
 	/// 8-bit 4:2:0 leaves the current one in place, but one that only the hardware
 	/// refuses replaces it.
-	pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Vec<DecodedFrame>, Error> {
-		self.0.decode(data, pts)
+	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<Vec<DecodedFrame>, Error> {
+		self.0.decode(access_unit, timestamp)
 	}
 
 	/// Release any pictures still held for presentation at end of stream.
@@ -123,9 +124,10 @@ impl stream::Session for Session {
 		Ok(session)
 	}
 
-	fn submit(&mut self, bytes: &[u8], pts: i64) -> Result<Option<DecodedFrame>, Error> {
+	fn submit(&mut self, bytes: &[u8], timestamp: u64) -> Result<Option<DecodedFrame>, Error> {
+		// The session only echoes the time, so a large one may wrap to negative.
 		// SAFETY: CMTime accepts signed values with a positive timescale.
-		let time = unsafe { CMTime::new(pts, 1_000_000) };
+		let time = unsafe { CMTime::new(timestamp.cast_signed(), 1_000_000) };
 		let buffer = sample(bytes, &self.format, time)?;
 		let mut info = VTDecodeInfoFlags::empty();
 		// SAFETY: the sample lives through the call and info is writable. The callback
@@ -152,7 +154,7 @@ impl stream::Session for Session {
 		if pixels.range() != self.range {
 			return Err(Error::Layout);
 		}
-		Ok(Some(DecodedFrame { pts, pixels }))
+		Ok(Some(DecodedFrame { timestamp, pixels }))
 	}
 }
 

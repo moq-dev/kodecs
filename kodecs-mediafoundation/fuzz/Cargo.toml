@@ -1,14 +1,21 @@
+# The libFuzzer harness for kodecs-mediafoundation's portable decisions. `just fuzz
+# mediafoundation_policy` drives it, and fuzz.yml runs it nightly for five minutes.
+#
+# The target body lives in kodecs-mediafoundation's `fuzz` module, not here: sharing the body is
+# what lets the crate's own tests replay the corpus on stable.
 [package]
 name = "kodecs-mediafoundation-fuzz"
 version = "0.0.0"
+license = "MIT OR Apache-2.0"
 publish = false
 edition = "2024"
+autobins = false
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
-kodecs-mediafoundation = { path = ".." }
+kodecs-mediafoundation = { path = "..", features = ["fuzz"] }
 libfuzzer-sys = "0.4"
 
 [[bin]]

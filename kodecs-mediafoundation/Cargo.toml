@@ -13,7 +13,13 @@ categories = ["multimedia::encoding", "hardware-support"]
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]
 
+[features]
+# Exposes the fuzz target body and seeds to the `fuzz/` harness through the `fuzz` module. Off
+# by default.
+fuzz = []
+
 [dependencies]
+bytes = "1"
 kodecs-h264 = { path = "../kodecs-h264", version = "0.10.0", default-features = false }
 kodecs-h265 = { path = "../kodecs-h265", version = "0.7.0" }
 thiserror = "2"
@@ -32,6 +38,13 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
 ] }
 windows-core = "0.62"
+
+# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# `--all-targets` build skips it rather than failing to find the module.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
 
 [lints]
 workspace = true

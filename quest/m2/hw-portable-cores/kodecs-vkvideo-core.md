@@ -42,7 +42,6 @@ duplicating level tables/builders from `kodecs-h264`/`kodecs-h265`.
 - [h264-library-entry](/quest/m1/h264-library-entry.md) - provides `kodecs-h264/src/lib.rt` so `kodecs-vkvideo`'s `.rt` core can import `kodecs_h264` directly
 - [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - lands `m1` alignment and vendor-gate fixes in `kodecs-vkvideo` first
 - [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - moves level tables and parameter-set builders into `kodecs-h264`/`kodecs-h265` first
-- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - settles pre-0.1.0 API conventions first
 
 ## Related
 
