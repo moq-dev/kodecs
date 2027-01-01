@@ -1,6 +1,6 @@
 use super::{Command, Config, Connected, Message, Refusal, Status};
-use crate::amf0::{Amf0Value, serialize};
-use crate::api::{self, ClientEvent, ClientSession};
+use crate::amf0::connect_object;
+use crate::api::{self, ClientEvent, ClientSession, Item};
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
@@ -58,11 +58,19 @@ impl Opening {
 		}
 		let timestamp = RtmpTimestamp::from_elapsed(now);
 		if !self.core.opened() {
-			let properties = Amf0Value::Object(mem::take(&mut self.config.connect_properties));
-			let properties = serialize(&vec![properties])?;
-			let tc_url = self.config.tc_url.as_deref();
+			let data = connect_object(
+				api::begin_connect(),
+				[
+					("app", Some(Item::Utf8String(&self.app))),
+					("flashVer", Some(Item::Utf8String("WIN 23,0,0,207"))),
+					("tcUrl", self.config.tc_url.as_deref().map(Item::Utf8String)),
+					("objectEncoding", Some(Item::Number(0))),
+				],
+				&self.config.connect_properties,
+			)?;
 			self.io
-				.respond(|link, _| self.core.open(link, &self.app, tc_url, &properties, timestamp.value))?;
+				.respond(|link, _| self.core.open(link, &data, timestamp.value))?;
+			self.config.connect_properties = Default::default();
 		}
 		while let Some(payload) = self.io.next(now)? {
 			match input(&mut self.core, &mut self.io, &self.stream_key, payload, timestamp)? {

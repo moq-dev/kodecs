@@ -3,7 +3,8 @@
 
 use super::Amf0Value;
 use super::errors::Amf0SerializationError;
-use crate::api::{self, Item};
+use crate::api::{self, Item, Writer};
+use std::collections::HashMap;
 
 /// Serializes values into an amf0 encoded vector of bytes
 #[expect(
@@ -11,9 +12,35 @@ use crate::api::{self, Item};
 	reason = "a slice would break callers that pass this function or convert to its argument"
 )]
 pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationError> {
-	let mut writer = api::Writer::new();
+	finish(Writer::new(), values.iter().map(|value| ("", value)))
+}
+
+/// Write defaults once, followed by the application's properties in map order. A configured
+/// key overrides its default, even when the value is null.
+pub(crate) fn connect_object<const N: usize>(
+	writer: Result<Writer, api::EncodeError>,
+	defaults: [(&str, Option<Item<'_>>); N],
+	properties: &HashMap<String, Amf0Value>,
+) -> Result<Vec<u8>, Amf0SerializationError> {
+	let mut writer = writer.map_err(Amf0SerializationError::encode)?;
+	let defaults =
+		defaults.map(|(name, item)| item.filter(|_| !properties.contains_key(name)).map(|item| (name, item)));
+	let count = properties.len() + defaults.iter().flatten().count();
+	writer
+		.put("", Item::Object(count))
+		.map_err(Amf0SerializationError::encode)?;
+	for (name, item) in defaults.into_iter().flatten() {
+		writer.put(name, item).map_err(Amf0SerializationError::encode)?;
+	}
+	finish(writer, properties.iter().map(|(name, value)| (name.as_str(), value)))
+}
+
+fn finish<'a>(
+	mut writer: Writer,
+	values: impl ExactSizeIterator<Item = (&'a str, &'a Amf0Value)>,
+) -> Result<Vec<u8>, Amf0SerializationError> {
 	let mut pending = Vec::new();
-	push(&mut pending, values.iter().map(|value| ("", value)))?;
+	push(&mut pending, values)?;
 	while let Some((name, value)) = pending.pop() {
 		let item = match value {
 			Amf0Value::Number(value) => Item::Number(value.to_bits()),

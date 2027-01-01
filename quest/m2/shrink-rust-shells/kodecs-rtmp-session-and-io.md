@@ -38,8 +38,7 @@ harnesses (owned by
      records.
    - Record before/after `just bench origin/main` timings (`client_send`,
      `server_send`, `connect_properties`, `amf0::properties`) in PR
-     `## Validation`, confirming parity with the post-[rtmp-partial-revert-987](/quest/m1/rtmp-partial-revert-987.md)
-     baseline.
+     `## Validation`, confirming parity with the [single-queue baseline](https://github.com/moq-dev/kodecs/pull/1023).
    - Run `nix develop --command just ci`, `just interop`,
      `just miri kodecs-rtmp`, `just semver kodecs-rtmp`, and
      `just rattle-package kodecs-rtmp`.
@@ -47,10 +46,6 @@ harnesses (owned by
 ## Hosts
 
 - linux - run `just rattle-prove`, `just bench`, `just ci`, `just interop`, `just miri kodecs-rtmp`, `just semver kodecs-rtmp`, and `just rattle-package kodecs-rtmp`.
-
-## Required
-
-- [rtmp-partial-revert-987](/quest/m1/rtmp-partial-revert-987.md) - restores OOM-atomic single-queue sends and establishes the speed baseline first
 
 ## Related
 

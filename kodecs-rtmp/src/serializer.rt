@@ -9,7 +9,7 @@ const SET_CHUNK_SIZE: u8 = 1;
 
 /// What to send around the data of a message: `first`, then each `size` bytes of the data with `continuation` between
 /// them. The data itself stays with the caller, who can send it to many peers.
-#[derive(Clone, Copy, Drop)]
+#[derive(Drop)]
 pub struct Headers {
     first: [u8; 16],
     first_len: usize,
@@ -25,14 +25,6 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// Of data that is already in chunks, and at most as long as the largest one.
-    pub fn none(length: usize) -> Headers
-        requires { 1 ≤ length }
-        ensures { result.wire_len ≡ length }
-    {
-        Headers { first: [0; 16], first_len: 0, continuation: [0; 5], continuation_len: 0, size: MAX_CHUNK, wire_len: length }
-    }
-
     pub fn first(&self) -> &[u8] {
         &self.first[..self.first_len]
     }
@@ -74,24 +66,6 @@ impl Headers {
             return Place { data, skip: within, header: false };
         }
         Place { data: data.saturating_add(self.size), skip: within - self.size, header: true }
-    }
-
-    /// The slice of a header or of a chunk of `data` at this place, which then moves past it. Slices that are not empty come
-    /// until [`Headers::wire_len`].
-    #[inline]
-    pub fn next<'a>(&'a self, data: &'a [u8], place: &mut Place) -> &'a [u8] {
-        let skip = place.skip;
-        place.skip = 0;
-        if place.header {
-            place.header = false;
-            if place.data == 0 { return &self.first[skip.min(self.first_len)..self.first_len]; }
-            return &self.continuation[skip.min(self.continuation_len)..self.continuation_len];
-        }
-        place.header = true;
-        let start = place.data.saturating_add(skip);
-        let end = data.len().min(place.data.saturating_add(self.size));
-        place.data = end;
-        &data[start.min(end)..end]
     }
 }
 

@@ -1,4 +1,4 @@
-//! Allocation accounting for synchronous receive-path tests and the `amf0` fuzz target.
+//! Allocation accounting and failure injection for synchronous tests and the `amf0` fuzz target.
 //!
 //! A binary opts in by registering [`Counting`] as its `#[global_allocator]`: this crate's unit
 //! tests do below, and the `fuzz/` target does too.
@@ -7,6 +7,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
+	#[cfg(test)]
+	static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
 	static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
@@ -22,6 +24,10 @@ pub struct Counting;
 )]
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+		#[cfg(test)]
+		if FAIL_NEXT.try_with(|fail| fail.replace(false)).unwrap_or(false) {
+			return std::ptr::null_mut();
+		}
 		let ptr = unsafe { System.alloc(layout) };
 		if !ptr.is_null() {
 			let _ = USAGE.try_with(|usage| {
@@ -47,6 +53,15 @@ unsafe impl GlobalAlloc for Counting {
 #[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// Refuse the next allocation on this thread, and verify the operation attempted one.
+#[cfg(test)]
+pub(crate) fn fail_next<T>(run: impl FnOnce() -> T) -> T {
+	FAIL_NEXT.set(true);
+	let result = run();
+	assert!(!FAIL_NEXT.replace(false), "no allocation attempted");
+	result
+}
 
 /// Run `run`, returning the peak heap it held on this thread. Not reentrant.
 pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {

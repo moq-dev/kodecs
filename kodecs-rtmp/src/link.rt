@@ -16,8 +16,6 @@ const BANDWIDTH: u32 = 8192;
 #[derive(Clone, Copy, Drop)]
 pub enum Reply<'a> {
     Control(Control),
-    /// A whole command that the caller wrote.
-    Command(&'a [u8]),
     Bandwidth,
     /// The result of `createStream` for the transaction.
     Created(u64, u32),
@@ -84,7 +82,6 @@ fn body(reply: Reply<'_>, out: &mut Vec<u8>) -> Result<u8, Fault> {
 fn values(reply: Reply<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     match reply {
         Reply::Control(_) => {}
-        Reply::Command(data) => out.try_extend_from_slice(data).map_err(|_| EncodeError::OutOfMemory)?,
         Reply::Bandwidth => {
             plain("onBWDone", 0, out)?;
             put(Value::Number(number(BANDWIDTH)), out)?;
@@ -170,17 +167,27 @@ impl Link {
     pub fn send(&mut self, reply: Reply<'_>, timestamp: u32, stream: u32, full: bool) -> Result<(), Fault> {
         let mut data = Vec::new();
         let kind = body(reply, &mut data)?;
+        let chunk = match reply { Reply::Control(Control::Chunk(size)) => Some(size), _ => None };
+        self.write(kind, &data, timestamp, stream, full, chunk)?;
+        if let Reply::Control(Control::Window(size)) = reply { self.flow.announce(size); }
+        Ok(())
+    }
+
+    /// Frame a complete connection command directly from the AMF0 writer's buffer.
+    pub fn command(&mut self, data: &[u8], timestamp: u32) -> Result<(), Fault> {
+        self.write(COMMAND, data, timestamp, 0, false, None)
+    }
+
+    fn write(&mut self, kind: u8, data: &[u8], timestamp: u32, stream: u32, full: bool, chunk: Option<u32>) -> Result<(), Fault> {
         // Later headers refer to this one, so there has to be room for it before the encoder goes on.
         let Some(room) = self.encoder.room(data.len()) else { return Err(Fault::MessageTooLong(data.len())) };
         self.out.try_reserve(room).map_err(|_| Fault::Message(MessageError::OutOfMemory))?;
-        let headers = match reply {
-            Reply::Control(Control::Chunk(size)) => self.encoder.set_max_chunk(size, timestamp),
-            _ => self.encoder.encode(timestamp, kind, stream, data.len(), full),
+        let headers = match chunk {
+            Some(size) => self.encoder.set_max_chunk(size, timestamp),
+            None => self.encoder.encode(timestamp, kind, stream, data.len(), full),
         };
         let Some(headers) = headers else { return Err(Fault::Message(MessageError::Invalid)) };
-        frame(&headers, &data, &mut self.out).map_err(|error| Fault::Message(error))?;
-        if let Reply::Control(Control::Window(size)) = reply { self.flow.announce(size); }
-        Ok(())
+        frame(&headers, data, &mut self.out).map_err(|error| Fault::Message(error))
     }
 
     /// The headers of media, whose data the caller sends without a copy. `None` if it is too long, and then nothing changes.

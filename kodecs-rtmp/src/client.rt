@@ -1,8 +1,7 @@
 //! The client has one outstanding transaction, then one active stream.
-use crate::amf0::{Amf0Error, EncodeError, Value, Values, Properties};
+use crate::amf0::{Amf0Error, EncodeError, Value, Values, Properties, Writer};
 use crate::assembler::Assembler;
 use crate::capabilities::{exact_u32, number};
-use crate::connect::object;
 use crate::link::{begin_command, Link, Reply};
 use crate::messages::{AUDIO, VIDEO, route, Control, Fault, Route};
 use core::slice::words::find_byte;
@@ -10,7 +9,6 @@ use core::slice::words::find_byte;
 // What a client announces, which no server has needed changed.
 const CHUNK_SIZE: u32 = 4096;
 const WINDOW: u32 = 2_500_000;
-const VERSION: &str = "WIN 23,0,0,207";
 /// How much media a server may send ahead of a player, in milliseconds.
 const BUFFER: u32 = 2000;
 
@@ -98,24 +96,18 @@ impl ClientSession {
         ClientSession { phase: Phase::Handshake, play, stream: 0 }
     }
 
-    /// Once, appends `connect` after the handshake. `properties` is an object with what the application says.
-    pub fn open(&mut self, link: &mut Link, app: &str, tc_url: Option<&str>, properties: &[u8], now: u32) -> Result<(), Fault> {
-        if !self.greet() { return Ok(()); }
-        let mut data = Vec::new();
-        connect(app, tc_url, properties, &mut data).map_err(|error| Fault::Encode(error))?;
-        link.send(Reply::Command(&data), now, 0, false)
+    /// Send the finished command before advancing the transaction.
+    pub fn open(&mut self, link: &mut Link, data: &[u8], now: u32) -> Result<(), Fault> {
+        if !self.opened() {
+            link.command(data, now)?;
+            self.greet();
+        }
+        Ok(())
     }
 
-    /// Whether [`ClientSession::open`] has begun.
     pub fn opened(&self) -> bool { !matches!(self.phase, Phase::Handshake) }
 
-    fn greet(&mut self) -> bool {
-        if let Phase::Handshake = self.phase {
-            self.phase = Phase::Connecting;
-            return true;
-        }
-        false
-    }
+    fn greet(&mut self) { self.phase = Phase::Connecting; }
 
     pub fn stream(&self) -> u32 { self.stream }
     pub fn completed(&self) -> bool { matches!(self.phase, Phase::Complete) }
@@ -246,16 +238,11 @@ fn request(link: &mut Link, stream: u32, play: bool, key: &str, now: u32) -> Res
     link.send(Reply::Publish(key), now, stream, false)
 }
 
-fn connect(app: &str, tc_url: Option<&str>, properties: &[u8], out: &mut Vec<u8>) -> Result<(), EncodeError> {
-    begin_command("connect", number(CONNECT), out)?;
-    let tc_url = match tc_url { Some(url) => Some(Value::Utf8String(url)), None => None };
-    let ours = [
-        ("app", Some(Value::Utf8String(app))),
-        ("flashVer", Some(Value::Utf8String(VERSION))),
-        ("tcUrl", tc_url),
-        ("objectEncoding", Some(Value::Number(0))),
-    ];
-    object(&ours, properties, out)
+/// The start of `connect`, which its object ends.
+pub fn begin_connect() -> Result<Writer, EncodeError> {
+    let mut data = Vec::new();
+    begin_command("connect", number(CONNECT), &mut data)?;
+    Ok(Writer::message(data))
 }
 
 /// Appends that the publish is over.

@@ -1,10 +1,9 @@
 //! One connection creates one message stream. A refused call leaves the
 //! current stream alone. Only a close of that exact stream is terminal.
-use crate::amf0::{Amf0Error, EncodeError, Value, Values};
+use crate::amf0::{Amf0Error, EncodeError, Value, Values, Writer};
 use crate::assembler::Assembler;
-use crate::capabilities::{exact_u32, number, seconds};
-use crate::connect::object;
-use crate::link::{begin_command, connect_status, Link, Reply};
+use crate::capabilities::{exact_u32, seconds};
+use crate::link::{begin_command, Link, Reply};
 use crate::messages::{AUDIO, VIDEO, route, Bandwidth, Control, Fault, Route};
 
 /// The one message stream that a connection can create.
@@ -224,21 +223,11 @@ impl ServerSession {
 // Fixed protocol descriptions never interpolate an untrusted app or key, so even the longest AMF0 string leaves the
 // length of a reply as it is.
 
-/// Accepts `connect`, whose transaction and encoding these are. `properties` is an object with what the application says.
-pub fn accept_connect(link: &mut Link, id: u64, encoding: u64, properties: &[u8], now: u32) -> Result<(), Fault> {
+/// The start of the reply to `connect`, before its object and status.
+pub fn begin_result(id: u64) -> Result<Writer, EncodeError> {
     let mut data = Vec::new();
-    connected(id, encoding, properties, &mut data).map_err(|error| Fault::Encode(error))?;
-    link.send(Reply::Command(&data), now, 0, false)
-}
-
-fn connected(id: u64, encoding: u64, properties: &[u8], out: &mut Vec<u8>) -> Result<(), EncodeError> {
-    begin_command("_result", id, out)?;
-    let ours = [
-        ("fmsVer", Some(Value::Utf8String("FMS/3,0,1,1233"))),
-        ("capabilities", Some(Value::Number(number(31)))),
-    ];
-    object(&ours, properties, out)?;
-    connect_status(encoding, out)
+    begin_command("_result", id, &mut data)?;
+    Ok(Writer::message(data))
 }
 
 // The stream begins before its first status, and user control goes to message stream 0 (RTMP 6.2 and 7.2.2.1).

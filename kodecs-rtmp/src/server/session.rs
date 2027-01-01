@@ -1,10 +1,9 @@
 use super::{Config, Connect, Message, PlayOptions, PlayStart};
-use crate::amf0::{Amf0Value, serialize};
-use crate::api::{self, ServerEvent, ServerSession};
+use crate::amf0::{Amf0SerializationError, connect_object};
+use crate::api::{self, Item, ServerEvent, ServerSession};
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
-use std::mem;
 use std::time::Duration;
 
 /// The server's side of the protocol, which every role drives and answers through.
@@ -147,11 +146,17 @@ impl Session {
 		let connect = Connect::parse(object)
 			.map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?
 			.ok_or(Error::NoAppName)?;
-		let properties = Amf0Value::Object(mem::take(&mut self.config.connect_properties));
-		let properties = serialize(&vec![properties])?;
-		let encoding = connect.object_encoding.to_bits();
-		self.io
-			.respond(|link, _| api::accept_connect(link, id, encoding, &properties, now.value))?;
+		let mut data = connect_object(
+			api::begin_result(id),
+			[
+				("fmsVer", Some(Item::Utf8String("FMS/3,0,1,1233"))),
+				("capabilities", Some(Item::Number(31f64.to_bits()))),
+			],
+			&self.config.connect_properties,
+		)?;
+		api::connect_status(connect.object_encoding.to_bits(), &mut data).map_err(Amf0SerializationError::encode)?;
+		self.io.respond(|link, _| link.command(&data, now.value))?;
+		self.config.connect_properties = Default::default();
 		self.connect = Some(connect);
 		Ok(())
 	}

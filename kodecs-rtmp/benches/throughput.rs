@@ -47,6 +47,59 @@ fn rtmp_connect() -> (Client<client::Publisher>, Request) {
 	pair::request(publish())
 }
 
+/// Measure each poll that builds a command, with the peer's input already buffered.
+/// Include a default override and a nested value on both sides.
+mod rtmp_connect_properties {
+	use super::{Client, NOW, Server, client, pair, publish, sent, server};
+	use kodecs_rtmp::amf0::Amf0Value;
+	use std::collections::HashMap;
+	use swole::bench;
+
+	fn properties(version: &str) -> HashMap<String, Amf0Value> {
+		let mut props: HashMap<_, _> = (0..16)
+			.map(|i| (format!("field{i}"), Amf0Value::Number(f64::from(i))))
+			.collect();
+		props.insert(version.to_owned(), Amf0Value::Utf8String("test".into()));
+		props.insert(
+			"fourCcList".into(),
+			Amf0Value::StrictArray(vec![Amf0Value::Utf8String("avc1".into())]),
+		);
+		props
+	}
+
+	fn client_input() -> Client<client::Publisher> {
+		let mut config = client::Config::default();
+		config.tc_url = Some("rtmp://example.org/live".into());
+		config.connect_properties = properties("flashVer");
+		let client = Client::publish(config, "live", "stream", [0; 32]);
+		pair::greeting(client, server::Config::default()).0
+	}
+
+	#[bench(setup = client_input, items = 1)]
+	fn connect(client: Client<client::Publisher>) -> Client<client::Publisher> {
+		let mut client = pair::dialing(client.poll_ready(NOW));
+		assert!(client.io().outgoing_len() > 1536); // C2 and the command.
+		client
+	}
+
+	fn server_input() -> Server {
+		let mut config = server::Config::default();
+		config.connect_properties = properties("fmsVer");
+		let (client, server) = pair::greeting(publish(), config);
+		let (_, mut server, command) = pair::finish(client, server);
+		sent(server.io());
+		server.io().read(&command).unwrap();
+		server
+	}
+
+	#[bench(setup = server_input, items = 1)]
+	fn result(server: Server) -> Server {
+		let mut server = pair::serving(server.poll_request(NOW));
+		assert!(server.io().outgoing_len() > 0);
+		server
+	}
+}
+
 /// Hands `client` its server's answer.
 fn ready<R: Role>(mut client: Client<R>, server: &mut Io) -> R {
 	client.io().read(&sent(server)).unwrap();

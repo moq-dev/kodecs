@@ -23,13 +23,23 @@ pub fn sent(io: &mut Io) -> Vec<u8> {
 	bytes
 }
 
-/// Runs both handshakes, returning the `connect` the server has yet to read.
-pub fn greeted<R: Role>(mut client: Client<R>) -> (Client<R>, Server, Vec<u8>) {
-	let mut server = Server::new(Config::default(), [1; 32]);
+/// Stop just before the client builds `connect`.
+pub fn greeting<R: Role>(mut client: Client<R>, config: Config) -> (Client<R>, Server) {
+	let mut server = Server::new(config, [1; 32]);
 	server.io().read(&sent(client.io())).unwrap();
 	server = serving(server.poll_request(Duration::ZERO));
 	client.io().read(&sent(server.io())).unwrap();
-	client = dialing(client.poll_ready(Duration::ZERO));
+	(client, server)
+}
+
+/// Runs both handshakes, returning the `connect` the server has yet to read.
+pub fn greeted<R: Role>(client: Client<R>) -> (Client<R>, Server, Vec<u8>) {
+	let (client, server) = greeting(client, Config::default());
+	finish(client, server)
+}
+
+pub fn finish<R: Role>(client: Client<R>, mut server: Server) -> (Client<R>, Server, Vec<u8>) {
+	let mut client = dialing(client.poll_ready(Duration::ZERO));
 	// C2 ends the handshake.
 	let mut last = sent(client.io());
 	let connect = last.split_off(1536);
@@ -54,7 +64,7 @@ pub fn request<R: Role>(client: Client<R>) -> (Client<R>, Request) {
 	}
 }
 
-fn serving(step: Step) -> Server {
+pub fn serving(step: Step) -> Server {
 	match step {
 		Step::Pending(server) => server,
 		Step::Request(_) => panic!("the client requested already"),
@@ -62,7 +72,7 @@ fn serving(step: Step) -> Server {
 	}
 }
 
-fn dialing<R>(step: client::Step<R>) -> Client<R> {
+pub fn dialing<R>(step: client::Step<R>) -> Client<R> {
 	match step {
 		client::Step::Pending(client) => client,
 		client::Step::Ready(_) => panic!("the server accepted already"),

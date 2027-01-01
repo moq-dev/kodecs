@@ -422,11 +422,17 @@ struct Open {
 pub struct Writer {
     out: Vec<u8>,
     open: Vec<Open>,
+    limited: bool,
 }
 
 impl Writer {
     pub fn new() -> Writer {
-        Writer { out: Vec::new(), open: Vec::new() }
+        Writer { out: Vec::new(), open: Vec::new(), limited: false }
+    }
+
+    /// Continue a command in its own buffer, limiting nesting to what a peer can decode.
+    pub fn message(out: Vec<u8>) -> Writer {
+        Writer { out, open: Vec::new(), limited: true }
     }
 
     /// Appends the next value, with this name if it is one of an object. After an error it is as before.
@@ -438,6 +444,9 @@ impl Writer {
     }
 
     fn value(&mut self, name: &str, item: Item<'_>) -> Result<(), EncodeError> {
+        if self.limited && self.open.len() >= MAX_DEPTH && matches!(item, Item::Object(_) | Item::StrictArray(_)) {
+            return Err(EncodeError::Invalid(Amf0Error::MaxDepthExceeded));
+        }
         if let Some(&Open { object: true, .. }) = self.open.last() { encode_string(name, &mut self.out)?; }
         let container = match item {
             Item::Object(left) => {

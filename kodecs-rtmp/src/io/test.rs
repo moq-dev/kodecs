@@ -1,4 +1,6 @@
 use super::*;
+use crate::amf0::allocation::fail_next;
+use crate::drive::flush;
 use crate::{Error, Limit};
 
 #[test]
@@ -93,4 +95,55 @@ fn one_write_can_end_past_a_reply_in_later_media() {
 fn cannot_report_more_than_queued() {
 	let mut io = Io::client([0; 32]);
 	io.sent(io.outgoing_len() + 1);
+}
+
+#[test]
+fn send_oom_preserves_header_history() {
+	let mut io = Io::greeted();
+	let message = || MessagePayload {
+		type_id: 9,
+		message_stream_id: 1,
+		data: Bytes::from_static(b"video"),
+		..MessagePayload::new()
+	};
+	let result = fail_next(|| io.send(message()));
+	assert!(matches!(result, Err(Error::OutOfMemory)));
+	assert_eq!(io.outgoing_len(), 0);
+	io.assert_bounded();
+
+	// A retry still needs a full header. A compressed one would reference an unsent packet.
+	io.send(message()).unwrap();
+	let mut reference = crate::chunk_io::ChunkSerializer::new();
+	assert_eq!(flush(&mut io), reference.serialize(&message(), false).unwrap());
+}
+
+#[test]
+fn answer_oom_precedes_the_write() {
+	let mut io = Io::greeted();
+	let mut called = false;
+	let result = fail_next(|| {
+		io.answer(&[], |link, _| {
+			called = true;
+			link.command(b"reply", 0)
+		})
+	});
+	assert!(matches!(result, Err(Error::OutOfMemory)));
+	assert!(!called);
+	assert_eq!(io.outgoing_len(), 0);
+	assert!(io.wants_read());
+	io.assert_bounded();
+}
+
+#[test]
+fn queue_reply_oom_preserves_the_read_barrier() {
+	let mut io = Io::greeted();
+	let packet = vec![1, 2, 3];
+	let result = fail_next(|| io.queue_reply(packet));
+	assert!(matches!(result, Err(Error::OutOfMemory)));
+	assert_eq!(io.outgoing_len(), 0);
+	assert!(io.wants_read());
+	io.assert_bounded();
+	io.queue_reply(vec![4, 5]).unwrap();
+	assert_eq!(flush(&mut io), [4, 5]);
+	assert!(io.wants_read());
 }

@@ -1,17 +1,16 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.alloc.specs.Lemmas.Rules use growing
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next
-from Rattle.kodecs_rtmp.crate.needs use outgoing-impl-Outgoing-push-invariant_of-self-2-goal
-from Rattle.kodecs_rtmp.specs use inside, promise, promised, wire
-from Rattle.kodecs_rtmp.types use chunk-Stream, serializer-Headers
-from native.List use drop, get_elem?, length, lengths, set, take
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.kodecs_rtmp.specs use promise, promised
+from Rattle.kodecs_rtmp.types use chunk-Stream
+from native.List use get_elem?, set
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use ap, refl, ◌≡◌
+from std.Path use ap, ◌≡◌
 
 -- ---- The sum of what the chunk streams were promised, as one of them changes
 
@@ -33,37 +32,5 @@ pub promised_push : (streams : List chunk-Stream) (new : chunk-Stream)
 promised_push [] new = omega
 promised_push (first ∷ rest) new = omega (promised_push rest new)
 
--- ---- The packets that wait to be sent, as one joins them, the first is sent, and the sent ones go
-
-pub inside_start : (packets : List serializer-Headers) → inside 0 packets
-inside_start [] = refl
-inside_start (_ ∷ _) = λ lt. absurd (omega lt)
-
-pub wire_push : (done : ℕ) (packets : List serializer-Headers) (new : serializer-Headers) (offset : ℕ)
-    → done ≤ length packets → inside offset (drop done packets)
-    → (wire (drop done (packets ++ [ new ])) ≡ wire (drop done packets) + new.wire_len)
-      × inside offset (drop done (packets ++ [ new ]))
-wire_push zero [] new offset _ start = (omega, λ lt. absurd (omega (start, lt)))
-wire_push zero (first ∷ rest) new offset _ there =
-    (omega (wire_push zero rest new 0 omega (inside_start rest)).0, there)
-wire_push (suc done) [] new offset few _ = absurd (omega few)
-wire_push (suc done) (first ∷ rest) new offset few there = wire_push done rest new offset (grind (few)) there
-
-pub front : (packets rest : List serializer-Headers) → take (length packets) (take (length packets) packets ++ rest) ≡ packets
-front [] rest = refl
-front (first ∷ packets) rest = ap (λ it. first ∷ it) (front packets rest)
-
-pub kept : (packets rest : List serializer-Headers) → take (length packets) (packets ++ rest) ≡ packets
-kept [] rest = refl
-kept (first ∷ packets) rest = ap (λ it. first ∷ it) (kept packets rest)
-
 pub ruleset default_tactic = (auto)
-pub ruleset outgoing-default_tactic = (growing, inside_start, drop_next, front, kept, lengths)
 pub ruleset chunk-default_tactic = (growing, promised_push, promised_at)
-
-pub outgoing-impl-Outgoing-push-invariant_of-self-2 {𝓁} : outgoing-impl-Outgoing-push-invariant_of-self-2-goal {𝓁}
-outgoing-impl-Outgoing-push-invariant_of-self-2 known =
-    let old = known.args.self.old in
-    let is = known.ranges.self-invariant in
-    let (sum, there) = wire_push old.done old.packets known.args.headers old.cursor.offset is.within is.inside in
-    grind (sum, there, lengths)

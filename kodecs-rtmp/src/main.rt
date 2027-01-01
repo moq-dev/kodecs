@@ -16,7 +16,6 @@ pub mod pool;
 pub mod connect;
 pub mod connection;
 pub mod messages;
-pub mod outgoing;
 pub mod serializer;
 pub mod client;
 pub mod server;

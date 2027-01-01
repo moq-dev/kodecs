@@ -75,4 +75,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 ## Related
 
 - [shrink-rust-shells](/quest/m2/shrink-rust-shells/README.md) - updated shell-shrink criteria after `#989`
-- [rtmp-partial-revert-987](/quest/m1/rtmp-partial-revert-987.md) - sibling partial revert for `#987`

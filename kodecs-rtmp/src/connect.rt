@@ -1,5 +1,5 @@
 //! What each side says about itself in the object of `connect` and of its result.
-use crate::amf0::{begin_object, encode, encode_string, end_object, Amf0Error, EncodeError, Properties, Value, Values};
+use crate::amf0::{Amf0Error, Properties, Value};
 use crate::capabilities::{fourcc, mask, merge, Codecs};
 
 const CAN_DECODE: u32 = 1;
@@ -89,36 +89,4 @@ pub fn connected_info(object: Value<'_>) -> Result<ConnectedInfo, Amf0Error> {
         },
     };
     Ok(ConnectedInfo { caps: mask(props.get("capsEx")?), video, audio: accepted(props, "audioFourCcInfoMap")? })
-}
-
-/// Appends an object of what we say, except where the application says it itself, and then of what it says. That is
-/// `theirs`, an object of its own.
-pub fn object(ours: &[(&str, Option<Value<'_>>)], theirs: &[u8], out: &mut Vec<u8>) -> Result<(), EncodeError> {
-    let theirs = match first(theirs) {
-        Ok(Some(Value::Object(theirs))) => theirs,
-        Ok(_) => return Err(EncodeError::Invalid(Amf0Error::UnexpectedEof)),
-        Err(error) => return Err(EncodeError::Invalid(error)),
-    };
-    begin_object(out)?;
-    let mut i = 0;
-    'ours: while i < ours.len() {
-        let (name, value) = ours[i];
-        i += 1;
-        let Some(value) = value else { continue };
-        match theirs.get(name) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                encode_string(name, out)?;
-                encode(value, 0, out)?;
-            }
-            Err(error) => return Err(EncodeError::Invalid(error)),
-        }
-    }
-    out.try_extend_from_slice(theirs.remaining()).map_err(|_| EncodeError::OutOfMemory)?;
-    end_object(out)
-}
-
-fn first(bytes: &[u8]) -> Result<Option<Value<'_>>, Amf0Error> {
-    let mut values = Values::decode(bytes)?;
-    values.next()
 }

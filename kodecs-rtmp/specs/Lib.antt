@@ -1,7 +1,7 @@
 pub mod Allows
 -- What a peer has promised, which is what the decoder charges it for.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.kodecs_rtmp.types use chunk-Assembly, chunk-Decoder, chunk-Stream, serializer-Headers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kodecs_rtmp.types use chunk-Assembly, chunk-Decoder, chunk-Stream
 from native.List use length
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -22,13 +22,3 @@ Sound it =
     × (length it.streams ≤ 256)
     × (it.charged ≡ promised it.streams)
     × (it.charged ≤ 67108864)
-
--- The bytes of packets with their headers.
-abbrev pub wire : List serializer-Headers → ℕ
-wire [] = 0
-wire (packet ∷ rest) = packet.wire_len + wire rest
-
--- Whether this many bytes end inside the first packet, or there is none.
-abbrev pub inside : ℕ → List serializer-Headers → Type 0
-inside offset [] = offset ≡ 0
-inside offset (packet ∷ _) = 0 < offset → offset < packet.wire_len
