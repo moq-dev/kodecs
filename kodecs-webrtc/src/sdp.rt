@@ -71,6 +71,7 @@ pub struct Description {
     pub ice_lite: bool,
     pub ice_options: Vec<String>,
     pub username_fragment: String,
+    /// The ICE password, in plain memory: copies of it, and the SDP text, are the caller's to wipe.
     pub password: String,
     /// SHA-256 of the DTLS certificate.
     pub fingerprint: [u8; 32],

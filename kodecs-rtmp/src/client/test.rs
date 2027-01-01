@@ -26,6 +26,30 @@ fn config() -> Config {
 	}
 }
 
+/// The URL's query and any property are where callers put a token.
+#[test]
+fn debug_redacts_the_config() {
+	let token = || Amf0Value::Utf8String("token=secret".to_owned());
+	let nested = Amf0Value::Object([("inner".to_owned(), token())].into());
+	let config = Config {
+		tc_url: Some("rtmp://user:password@demo.example/live?token=secret".to_owned()),
+		connect_properties: [("nested".to_owned(), nested)].into(),
+	};
+	assert_eq!(
+		format!("{config:?}"),
+		r#"Config { tc_url: Some([redacted]), connect_properties: ["nested"] }"#
+	);
+	let pretty = format!("{config:#?}");
+	assert!(
+		!pretty.contains("demo.example") && !pretty.contains("secret"),
+		"{pretty}"
+	);
+	assert_eq!(
+		format!("{:?}", Config::default()),
+		"Config { tc_url: None, connect_properties: [] }"
+	);
+}
+
 /// One thing a server sends.
 #[derive(Clone, Debug)]
 enum Op {

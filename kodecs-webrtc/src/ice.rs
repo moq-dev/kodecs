@@ -79,27 +79,30 @@ pub struct IceConfig {
 	pub locals: Vec<SocketAddr>,
 	pub local: IceCredentials,
 	pub remote: IceCredentials,
-	/// 32 bytes from a cryptographic generator, fresh for each agent. Transaction IDs and the
-	/// tie-breaker derive from it. [`IceAgent::new`] wipes this copy, and any other is the caller's to wipe.
-	pub secret: [u8; 32],
+	secret: Zeroizing<[u8; 32]>,
 	/// The agent's place in an [`IceMux`], so that answers find their way back.
 	pub session: Option<IceSession>,
 }
 
 impl IceConfig {
+	/// `secret` is 32 bytes from a cryptographic generator, fresh for each agent. Transaction IDs
+	/// and the tie-breaker derive from it. The config wipes its copy when dropped, and any other
+	/// is the caller's to wipe.
 	pub fn new(
 		mode: IceMode,
 		locals: Vec<SocketAddr>,
 		local: IceCredentials,
 		remote: IceCredentials,
-		secret: [u8; 32],
+		mut secret: [u8; 32],
 	) -> Self {
+		let wiped = Zeroizing::new(secret);
+		secret.zeroize();
 		Self {
 			mode,
 			locals,
 			local,
 			remote,
-			secret,
+			secret: wiped,
 			session: None,
 		}
 	}
@@ -179,13 +182,11 @@ fn random(secret: &[u8], counter: u64) -> Random {
 }
 
 impl IceAgent {
-	pub fn new(now: Duration, mut config: IceConfig) -> Result<Self, Error> {
-		let secret = Zeroizing::new(config.secret);
-		config.secret.zeroize();
+	pub fn new(now: Duration, config: IceConfig) -> Result<Self, Error> {
 		if config.locals.is_empty() {
 			return Err(Error::Candidate);
 		}
-		let mut core = api::Agent::new(config.mode, random(&*secret, 0).tie, millis(now));
+		let mut core = api::Agent::new(config.mode, random(&*config.secret, 0).tie, millis(now));
 		for local in config.locals {
 			core.add_local(local.try_into()?)?;
 		}
@@ -200,7 +201,7 @@ impl IceAgent {
 			outgoing: format!("{theirs}:{ours}"),
 			local: config.local,
 			remote: config.remote,
-			secret,
+			secret: config.secret,
 			counter: 1,
 			session: config.session,
 		})

@@ -112,17 +112,33 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 /// What a [`Client`] tells the server about itself.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct Config {
 	/// The `tcUrl` to report: the URL dialed without the stream key, such as
-	/// `rtmp://example.com/live`. Many servers refuse a client that sends none.
+	/// `rtmp://example.com/live`. Many servers refuse a client that sends none. Its query may
+	/// carry a token, so `Debug` tells only whether there is a URL.
 	pub tc_url: Option<String>,
 	/// Properties for `connect`'s command object, such as the Enhanced RTMP `capsEx` and
 	/// `fourCcList`. They replace the built-in `app`, `tcUrl`, `flashVer`, and
 	/// `objectEncoding` where they collide. Properties that do not fit AMF0, nest containers
 	/// deeper than 64 levels, or make a protocol reply exceed the queue limit fail the connection.
+	/// Any value may carry a token, so `Debug` lists only the names.
 	pub connect_properties: HashMap<String, Amf0Value>,
+}
+
+impl fmt::Debug for Config {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		// Without a rest pattern, a new field has to decide whether it is a secret.
+		let Self {
+			tc_url,
+			connect_properties,
+		} = self;
+		f.debug_struct("Config")
+			.field("tc_url", &tc_url.as_ref().map(|_| format_args!("[redacted]")))
+			.field("connect_properties", &connect_properties.keys())
+			.finish()
+	}
 }
 
 /// A connection whose server has not yet accepted its one request, to become an `R`: a
