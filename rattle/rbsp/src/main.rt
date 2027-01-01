@@ -1,5 +1,5 @@
 //! The same crate as `lib.rt`, as a program: Rattle gives only a program a verdict, and only a verdict has the MIR that
-//! `mir2rs` translates to `generated/rbsp`. That is just the search for start codes, as nobody calls the rest from Rust.
+//! `mir2rs` translates to `generated/rbsp`. `snek.toml` lists what Rust can call, for the tests of `kodecs-rbsp-harness`.
 #![total]
 #![never_panics]
 
@@ -7,7 +7,7 @@ pub mod annex_b;
 pub mod bits;
 mod cases;
 pub mod engine;
-mod error;
+pub mod error;
 pub mod escape;
 pub mod start_code;
 pub mod states;

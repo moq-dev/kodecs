@@ -54,13 +54,7 @@ from Rattle.rbsp.crate.needs use
     bits-impl-BitReader-a-physical_at-overflow_add-zeros-goal,
     bits-impl-BitReader-a-physical_at-overflow_add-physical-then-logical-count-goal,
     bits-impl-BitReader-a-physical_at-loop-physical-preserved-2-goal,
-    bits-impl-BitReader-a-physical_at-loop-physical-smaller-2-goal,
-    bits-impl-BitReader-a-all_zero_from-overflow_add-end-goal,
-    bits-impl-BitReader-a-all_zero_from-cast-end-goal,
-    bits-impl-BitReader-a-all_zero_from-loop-i-init-goal,
-    bits-impl-BitReader-a-all_zero_from-overflow_add-i-goal,
-    bits-impl-BitReader-a-all_zero_from-loop-i-preserved-goal,
-    bits-impl-BitReader-a-all_zero_from-loop-i-smaller-goal
+    bits-impl-BitReader-a-physical_at-loop-physical-smaller-2-goal
 
 -- ---- Parts of a word
 
@@ -171,16 +165,3 @@ pub bits-impl-BitReader-a-physical_at-loop-physical-preserved-2 {𝓁} : bits-im
 bits-impl-BitReader-a-physical_at-loop-physical-preserved-2 known = grind_qf
 pub bits-impl-BitReader-a-physical_at-loop-physical-smaller-2 {𝓁} : bits-impl-BitReader-a-physical_at-loop-physical-smaller-2-goal {𝓁}
 bits-impl-BitReader-a-physical_at-loop-physical-smaller-2 known = grind_qf
-
-pub bits-impl-BitReader-a-all_zero_from-overflow_add-end {𝓁} : bits-impl-BitReader-a-all_zero_from-overflow_add-end-goal {𝓁}
-bits-impl-BitReader-a-all_zero_from-overflow_add-end known = grind_qf
-pub bits-impl-BitReader-a-all_zero_from-cast-end {𝓁} : bits-impl-BitReader-a-all_zero_from-cast-end-goal {𝓁}
-bits-impl-BitReader-a-all_zero_from-cast-end known = grind_qf
-pub bits-impl-BitReader-a-all_zero_from-loop-i-init {𝓁} : bits-impl-BitReader-a-all_zero_from-loop-i-init-goal {𝓁}
-bits-impl-BitReader-a-all_zero_from-loop-i-init known = grind_qf
-pub bits-impl-BitReader-a-all_zero_from-overflow_add-i {𝓁} : bits-impl-BitReader-a-all_zero_from-overflow_add-i-goal {𝓁}
-bits-impl-BitReader-a-all_zero_from-overflow_add-i known = grind_qf
-pub bits-impl-BitReader-a-all_zero_from-loop-i-preserved {𝓁} : bits-impl-BitReader-a-all_zero_from-loop-i-preserved-goal {𝓁}
-bits-impl-BitReader-a-all_zero_from-loop-i-preserved known = grind_qf
-pub bits-impl-BitReader-a-all_zero_from-loop-i-smaller {𝓁} : bits-impl-BitReader-a-all_zero_from-loop-i-smaller-goal {𝓁}
-bits-impl-BitReader-a-all_zero_from-loop-i-smaller known = grind_qf

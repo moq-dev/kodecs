@@ -1,5 +1,9 @@
 use crate::{cases::start_code_cases, find, simd::allow_avx2};
 
+mod bits;
+mod engine;
+mod units;
+
 /// The runtime's switch is process-wide. Keep both suites in this one test so they
 /// cannot race. The baseline is SSE2 on x86-64 and NEON on ARM64.
 #[test]
@@ -70,6 +74,22 @@ impl Random {
 	fn below(&mut self, end: u64) -> u64 {
 		self.next() % end
 	}
+}
+
+/// Fewer under Miri.
+fn rounds(count: usize) -> usize {
+	if cfg!(miri) { 8 } else { count }
+}
+
+/// Up to `most` bytes, from only those that escapes are about to any. A box ends where they do, for a sanitizer.
+fn bytes(random: &mut Random, round: usize, most: u64) -> Box<[u8]> {
+	let kinds: &[u8] = [&[0, 3][..], &[0, 0, 1, 3, 0x80], &[0, 0, 0, 1, 2, 3, 4, 0xff], &[]][round % 4];
+	(0..random.below(most + 1))
+		.map(|_| match kinds {
+			[] => random.next() as u8,
+			kinds => kinds[random.below(kinds.len() as u64) as usize],
+		})
+		.collect()
 }
 
 fn random_buffers() {

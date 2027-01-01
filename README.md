@@ -165,7 +165,7 @@ Six unpublished workspace members are for testing and benchmarking only:
 - [`kodecs-h264-harness`](kodecs-h264-harness) — checks H.264 conformance and encoder reconstructions, and benchmarks `kodecs-h264`'s decoder kernels.
 - [`kodecs-h264-reference`](kodecs-h264-reference) — compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing and decoding against FFmpeg.
 - [`kodecs-opus-harness`](kodecs-opus-harness) — checks `kodecs-opus` bit for bit against C libopus 1.6.1.
-- [`kodecs-rbsp-harness`](kodecs-rbsp-harness) — checks SIMD start code search against the Rattle interpreter and a scalar scan.
+- [`kodecs-rbsp-harness`](kodecs-rbsp-harness) — checks the shared start code search, bit reader, CABAC engine and escapes against the Rattle interpreter and scalar models.
 
 Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host and put `quest` on `PATH` before entering the Nix dev shell.
 Run the following recipes from the checkout (see `just --list` for all recipes):

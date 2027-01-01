@@ -7,8 +7,41 @@ targets = ["host", "asan", "wasm32", "armv7", "simd"]
 # Whether each export that reaches a vector is compiled a second time for AVX2 and FMA, with all that it calls. A program then
 # picks one as it runs.
 avx2 = true
-# What safe Rust can call.
-exports = ["rbsp::start_code::find"]
+# What safe Rust can call. Only the tests of `kodecs-rbsp-harness` do, as each codec translates what it uses with its own.
+exports = [
+    "rbsp::start_code::find",
+    "rbsp::annex_b::split",
+    "rbsp::escape::escape",
+    "rbsp::escape::unescape",
+    "rbsp::bits::impl-BitReader-a::new",
+    "rbsp::bits::impl-BitReader-a::ebsp",
+    "rbsp::bits::impl-BitReader-a::ebsp_before_stop",
+    "rbsp::bits::impl-BitReader-a::before_stop",
+    "rbsp::bits::impl-BitReader-a::position",
+    "rbsp::bits::impl-BitReader-a::has_bits",
+    "rbsp::bits::impl-BitReader-a::valid",
+    "rbsp::bits::impl-BitReader-a::read_bytes",
+    "rbsp::bits::impl-BitReader-a::is_aligned",
+    "rbsp::bits::impl-BitReader-a::skip",
+    "rbsp::bits::impl-BitReader-a::flag",
+    "rbsp::bits::impl-BitReader-a::peek16",
+    "rbsp::bits::impl-BitReader-a::code",
+    "rbsp::bits::impl-BitReader-a::signed_code",
+    "rbsp::bits::impl-BitReader-a::has_more",
+    "rbsp::bits::impl-BitReader-a::finish",
+    "rbsp::bits::impl-BitReader-a::finish_extension",
+    "rbsp::engine::impl-Context::new",
+    "rbsp::engine::impl-Context::state",
+    "rbsp::engine::impl-Engine-a::start",
+    "rbsp::engine::impl-Engine-a::resume",
+    "rbsp::engine::impl-Engine-a::consumed",
+    "rbsp::engine::impl-Engine-a::offset",
+    "rbsp::engine::impl-Engine-a::range",
+    "rbsp::engine::impl-Engine-a::decision",
+    "rbsp::engine::impl-Engine-a::bypass",
+    "rbsp::engine::impl-Engine-a::terminate",
+    "rbsp::engine::impl-Engine-a::exp_golomb",
+]
 
 # What Rattle's interpreter runs, for the tests to compare. They compile its source as Rust, so it isn't translated.
 interpreted = ["rbsp::cases::start_code_cases"]

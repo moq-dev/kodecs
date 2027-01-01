@@ -89,22 +89,28 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read at most `max_prefix` escaped bytes, stopping before the last logical one bit.
-    /// Only the padding after that bit needs inspection beyond the prefix.
+    /// Only the padding after that bit needs inspection beyond the prefix. A forbidden sequence there makes the reader invalid,
+    /// and it still reads the bits before the stop bit.
     pub fn ebsp_before_stop(data: &'a [u8], max_prefix: usize) -> Result<BitReader<'a>, Error> {
         let mut end = data.len();
+        // How many zeros the padding from `end` on starts with. A third in a row is a forbidden 00 00 00.
+        let mut zeros: u8 = 0;
+        let mut padded = true;
         'padding: while end > 0 {
             let byte = data[end - 1];
             // A final 00 00 03 encodes two zeros. A literal 03 there would be 00 00 03 03.
             if byte == 0 {
+                if zeros == 2 { padded = false; } else { zeros += 1; }
                 end -= 1;
             } else if byte == 3 && end >= 3 && data[end - 2] == 0 && data[end - 3] == 0 {
+                zeros = 2;
                 end -= 3;
             } else {
                 let reader = Self::ebsp(&data[..end.min(max_prefix)])?;
                 // A forbidden sequence cut the scan short, or the stop bit is beyond the prefix.
-                if !reader.valid || end > max_prefix { return Ok(reader); }
-                let bits = reader.end.saturating_sub(8 - last_bit(byte));
-                return Ok(BitReader { position: 0, end: bits, ..reader });
+                let cut = !reader.valid || end > max_prefix;
+                let bits = if cut { reader.end } else { reader.end.saturating_sub(8 - last_bit(byte)) };
+                return Ok(BitReader { position: 0, end: bits, valid: reader.valid && padded, ..reader });
             }
         }
         Err(Error::NoStopBit)
@@ -215,8 +221,7 @@ impl<'a> BitReader<'a> {
     pub fn peek16(&self) -> u32
         ensures { result < 0x10000 }
     {
-        if self.escaped { return (self.ahead() >> 48) as u32; }
-        if self.left() >= 32 {
+        if !self.escaped && self.left() >= 32 {
             let word = u32::from_be_bytes(copy_chunk_at(self.data, (self.position / 8) as usize));
             return word << (self.position % 8) >> 16;
         }
@@ -365,25 +370,10 @@ impl<'a> BitReader<'a> {
         Ok(self.signed(min as i32, max as i32)? as i8)
     }
 
-    /// Whether there is a bit that is set after the next one.
+    /// Whether there is a bit that is set after the next one. A reader that ends before the stop bit doesn't count that.
     pub fn has_more(&self) -> bool {
         let mut ahead = *self;
-        if ahead.flag().is_err() {
-            return false;
-        }
-        'align: while !ahead.is_aligned() {
-            match ahead.flag() {
-                Ok(true) => return true,
-                Ok(false) => {}
-                Err(_) => return false,
-            }
-        }
-        if ahead.escaped { !ahead.all_zero_from((ahead.position / 8) as usize) } else { !is_zero(ahead.unread()) }
-    }
-
-    /// From the next bit's byte on.
-    fn unread(&self) -> &'a [u8] {
-        self.data.split_at(if self.escaped { self.physical as usize } else { (self.position / 8) as usize }).1
+        ahead.flag().is_ok() && !ahead.zeros_until(ahead.end)
     }
 
     /// The current logical byte, or zero in the padded tail.
@@ -452,24 +442,28 @@ impl<'a> BitReader<'a> {
         physical
     }
 
-    fn all_zero_from(&self, at: usize) -> bool {
-        let mut i = (self.position / 8) as usize;
-        if at > i { return false; }
-        let mut physical = self.physical as usize;
+    /// Whether each bit from the next one up to `end` is zero. The bits of `data` past the reader's own end count too.
+    fn zeros_until(&self, end: u32) -> bool {
+        let last = (end / 8) as usize;
+        let stop = last + if end % 8 == 0 { 0 } else { 1 };
+        let mut at = (self.position / 8) as usize;
+        let mut physical = if self.escaped { self.physical as usize } else { at };
         let mut zeros = self.zeros;
-        let end = (self.end / 8 + if self.end % 8 == 0 { 0 } else { 1 }) as usize;
-        while i < end {
-            if physical >= self.data.len() { break; }
+        // The bits of the next byte that count.
+        let mut mask: u8 = 0xff >> (self.position % 8);
+        while at < stop && physical < self.data.len() {
             let byte = self.data[physical];
-            if zeros == 2 && byte == 3 {
+            if self.escaped && zeros == 2 && byte == 3 {
                 physical += 1;
                 zeros = 0;
                 continue;
             }
-            if byte != 0 { return false; }
-            zeros = if zeros < 2 { zeros + 1 } else { 2 };
+            if at == last { mask &= !(0xff >> (end % 8)); }
+            if byte & mask != 0 { return false; }
+            mask = 0xff;
+            zeros = if byte == 0 { if zeros < 2 { zeros + 1 } else { 2 } } else { 0 };
             physical += 1;
-            i += 1;
+            at += 1;
         }
         true
     }
@@ -486,25 +480,13 @@ impl<'a> BitReader<'a> {
                 zeros = false;
             }
         }
-        if zeros && (if rest.escaped { rest.all_zero_from((rest.position / 8) as usize) } else { is_zero(rest.unread()) }) { Ok(()) } else { Err(Error::Trailing) }
+        if zeros && rest.zeros_until(rest.end) { Ok(()) } else { Err(Error::Trailing) }
     }
 
     /// As [`BitReader::finish`], after data that nobody can read yet. So the last bit that is set ends the unit.
     pub fn finish_extension(self) -> Result<(), Error> {
-        if self.escaped {
-            // An extension may consume everything up to the last logical one.
-            // has_more skips the next bit, so check that bit separately.
-            let mut next = self;
-            return if self.valid && (next.flag().unwrap_or(false) || self.has_more()) {
-                Ok(())
-            } else {
-                Err(Error::NoStopBit)
-            };
-        }
-        match stop_bit(self.data) {
-            Some(stop) if self.position <= stop => Ok(()),
-            _ => Err(Error::NoStopBit),
-        }
+        // That bit is past the end of a reader that stops before it, so this looks at all of the data.
+        if self.valid && !self.zeros_until(8 * self.data.len() as u32) { Ok(()) } else { Err(Error::NoStopBit) }
     }
 }
 
@@ -542,15 +524,6 @@ fn last_bit(byte: u8) -> u32
     ensures { (result ≤ 7) × (byte / 2 ^ (7 - result) % 2 ≡ 1) }
 {
     7 - byte.trailing_zeros()
-}
-
-fn is_zero(bytes: &[u8]) -> bool {
-    for byte in bytes {
-        if *byte != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 /// How many bits a number below `count` needs.

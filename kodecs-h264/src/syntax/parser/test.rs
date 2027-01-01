@@ -215,6 +215,26 @@ fn escaped_slice_stop_bit_bounds_every_entry_point() {
 	}
 }
 
+/// 7.4.1 forbids 00 00 00 after the stop bit too, so a cut header there is damage and not just an early end.
+#[test]
+fn forbidden_slice_padding_is_damage() {
+	let (mut parser, sps, pps) = active();
+	let whole = slice(&sps, &pps);
+	for (padding, expected) in [
+		(&[][..], Error::Eof),
+		(&[0, 0, 3], Error::Eof),
+		(&[0, 0, 3, 0, 0, 3], Error::Eof),
+		(&[0, 0, 0, 3], Error::Range),
+		(&[0, 0, 3, 0, 0, 0, 3], Error::Range),
+	] {
+		let cut = [&[0x01, 0x84, 0x80][..], padding].concat();
+		assert_eq!(parser.parse(&cut), Err(expected), "{padding:x?}");
+		// The header before the damage still reads, as with any in the slice data.
+		let whole = [&whole[..], padding].concat();
+		assert!(matches!(parser.parse(&whole), Ok(Unit::Slice { .. })), "{padding:x?}");
+	}
+}
+
 #[test]
 fn one_slice_data_bit_before_stop_is_enough() {
 	let mut parser = Parser::new(200_000);

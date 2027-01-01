@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-rbsp-harness"
-description = "Check the translated RBSP start code search against Rattle and a scalar reference"
+description = "Check the translated RBSP crate against Rattle and scalar references"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 version = "0.0.0"
 publish = false

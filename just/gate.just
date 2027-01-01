@@ -868,7 +868,11 @@ miri-crates *crates:
 				rattle kodecs-opus --lib -- one_celt_packet packet::test range:: decoder::test::empty silk::roots_and_logs \
 					encoder::test::bitrate
 				;;
-			kodecs-rbsp) rattle kodecs-rbsp-harness --lib -- start_codes ;;
+			kodecs-rbsp)
+				rattle kodecs-rbsp-harness --lib -- start_codes
+				rattle kodecs-rbsp-harness --lib -- bits::
+				rattle kodecs-rbsp-harness --lib -- engine:: units::
+				;;
 			kodecs-rtmp)
 				rattle kodecs-rtmp --lib -- amf0::deserialization::tests amf0::serialization chunk_io::serializer \
 					error::test handshake::split io::flow messages:: time::tests --skip commands_borrow

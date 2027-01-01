@@ -13,7 +13,7 @@ bits-impl-BitReader-a-ebsp = record {
 }
 
 abbrev pub bits-impl-BitReader-a-ebsp_before_stop {𝓁} : given.bits-impl-BitReader-a-ebsp_before_stop-given {𝓁, _}
-bits-impl-BitReader-a-ebsp_before_stop = record { padding = λ now. now.end ≤ length now.data.now; padding-measure = λ now. now.end }
+bits-impl-BitReader-a-ebsp_before_stop = record { padding = λ now. (now.end ≤ length now.data.now) × (now.zeros ≤ 2); padding-measure = λ now. now.end }
 
 abbrev pub bits-impl-BitReader-a-advance {𝓁} : given.bits-impl-BitReader-a-advance-given {𝓁, _}
 bits-impl-BitReader-a-advance = record {
@@ -33,10 +33,10 @@ bits-impl-BitReader-a-physical_at = record {
   loop-physical-measure = λ now. length now.self.data.now - now.physical;
 }
 
-abbrev pub bits-impl-BitReader-a-all_zero_from {𝓁} : given.bits-impl-BitReader-a-all_zero_from-given {𝓁, _}
-bits-impl-BitReader-a-all_zero_from = record {
-  loop-i = λ now. (now.physical ≤ length now.self.now.data.now) × (now.zeros ≤ 2);
-  loop-i-measure = λ now. length now.self.data.now - now.physical;
+abbrev pub bits-impl-BitReader-a-zeros_until {𝓁} : given.bits-impl-BitReader-a-zeros_until-given {𝓁, _}
+bits-impl-BitReader-a-zeros_until = record {
+  loop-at = λ now. (now.physical ≤ length now.self.now.data.now) × (now.zeros ≤ 2);
+  loop-at-measure = λ now. length now.self.data.now - now.physical;
 }
 
 abbrev pub bits-impl-BitReader-a-long_code {𝓁} : given.bits-impl-BitReader-a-long_code-given {𝓁, _}
@@ -44,9 +44,6 @@ bits-impl-BitReader-a-long_code = record {
   zeros = λ now. Reads now.rest × (now.zeros ≤ 31) × (now.base + 1 ≡ 2 ^ now.zeros);
   zeros-measure = λ now. 31 - now.zeros;
 }
-
-abbrev pub bits-impl-BitReader-a-has_more {𝓁} : given.bits-impl-BitReader-a-has_more-given {𝓁, _}
-bits-impl-BitReader-a-has_more = record { align = λ now. Reads now.ahead; align-measure = λ now. left now.ahead }
 
 abbrev pub bits-impl-BitReader-a-finish {𝓁} : given.bits-impl-BitReader-a-finish-given {𝓁, _}
 bits-impl-BitReader-a-finish = record { align = λ now. Reads now.rest; align-measure = λ now. left now.rest }
