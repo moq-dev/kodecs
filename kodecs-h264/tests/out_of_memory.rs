@@ -5,10 +5,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use kodecs_h264::encode::{Config, FrameControl, LongTermSlot, Profile as Coding};
+use kodecs_h264::encode::{Config, FrameControl, LongTermSlot, Profile as Coding, Rate};
 use kodecs_h264::{
-	Decoder, Encoder, Error, Level, NaluHeader, NaluType, Parser, PicOrderCnt, PlaneRef, PpsBuilder, Profile,
-	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Unit, Yuv420, decode, unescape, unescape_prefix,
+	Decoder, Encoder, Error, Level, Matrix, NaluHeader, NaluType, Parser, PicOrderCnt, PlaneRef, PpsBuilder, Profile,
+	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Unit, Yuv420, decode, split_annex_b, unescape, unescape_prefix,
 };
 
 thread_local! {
@@ -58,6 +58,14 @@ fn failing<T>(least: usize, skip: usize, call: impl FnOnce() -> T) -> (T, bool) 
 	ARMED.with(|armed| armed.set(Some((least, skip))));
 	let result = call();
 	(result, ARMED.with(Cell::take).is_none())
+}
+
+/// Runs `call`, returning how many allocations it made.
+fn allocations<T>(call: impl FnOnce() -> T) -> (T, usize) {
+	ARMED.with(|armed| armed.set(Some((0, usize::MAX))));
+	let result = call();
+	let (_, left) = ARMED.with(Cell::take).expect("no allocation fails");
+	(result, usize::MAX - left)
 }
 
 /// Fails each allocation of `call` in turn until it needs no more, returning how many there were.
@@ -140,48 +148,124 @@ fn parser_forgets_a_set_it_had_no_memory_for() {
 	assert_eq!(parser.pps(0).map(|it| &**it), Some(&pps));
 }
 
-/// A set the parser holds but had no memory to lend again is shared by the slices after it.
-#[test]
-fn slices_share_a_set_after_a_failed_refresh() {
+/// An SPS and a PPS whose copies each allocate, as NAL units without their start codes.
+fn heavy(sps_id: u8, pps_id: u8) -> (Vec<u8>, Vec<u8>) {
 	let cycle = PicOrderCnt::Cycle {
 		delta_always_zero: true,
 		offset_for_non_ref_pic: 0,
 		offset_for_top_to_bottom_field: 0,
 		offset_for_ref_frame: vec![1, 2, 3],
 	};
-	let sps = sps().pic_order_cnt(cycle).build().unwrap();
-	let pps = PpsBuilder::new(&sps).build().unwrap();
-	let header = SliceHeaderBuilder::new(&sps, &pps, SliceType::I)
-		.idr_pic_id(0)
-		.build(IDR);
-	let (mut seq, mut pic, mut slice) = (Vec::new(), Vec::new(), Vec::new());
+	let sps = sps().id(sps_id).pic_order_cnt(cycle).build().unwrap();
+	let mut pps = PpsBuilder::new(&sps).id(pps_id).build().unwrap();
+	pps.transform_8x8_mode = true;
+	pps.scaling = Some(Matrix {
+		lists_4x4: vec![16; 96],
+		lists_8x8: vec![16; 128],
+	});
+	let (mut seq, mut pic) = (Vec::new(), Vec::new());
 	sps.write(3, &mut seq).unwrap();
 	pps.write(3, &mut pic).unwrap();
-	header.unwrap().write(IDR, &sps, &pps, &mut slice).unwrap();
-	slice.push(0x80);
-	let mut missed = 0;
-	for skip in 0.. {
-		let mut parser = Parser::new(1 << 20);
-		parser.parse(&seq[4..]).unwrap();
-		parser.parse(&pic[4..]).unwrap();
-		// A damaged PPS of another id.
-		let (result, failed) = failing(1, skip, || parser.parse(&[0x68, 0x40]).map(|_| ()));
-		assert!(result.is_err());
-		if !failed {
-			break;
-		}
-		if parser.sps(0).is_none() {
-			assert_eq!(result, Err(Error::OutOfMemory));
-			missed += 1;
-		}
-		let mut set = || match parser.parse(&slice[4..]).unwrap() {
-			Unit::Slice { sps, .. } => sps,
-			other => panic!("a slice, not {other:?}"),
-		};
-		let (first, second) = (set(), set());
-		assert!(Arc::ptr_eq(&first, &second) && *first == sps);
+	(seq.split_off(4), pic.split_off(4))
+}
+
+/// The address of each set the parser lends, by kind and id.
+fn lent(parser: &Parser) -> Vec<Option<usize>> {
+	let sps = (0..32).map(|id| parser.sps(id).map(|it| Arc::as_ptr(it) as usize));
+	let pps = (0..=255).map(|id| parser.pps(id).map(|it| Arc::as_ptr(it) as usize));
+	sps.chain(pps).collect()
+}
+
+/// A damaged unit copies none of the sets stored before it, keeps its own error, and takes out at most the one it names.
+#[test]
+fn a_damaged_unit_leaves_the_other_sets_alone() {
+	let mut full = Parser::new(1 << 20);
+	for id in 0..32 {
+		full.parse(&heavy(id, 0).0).unwrap();
 	}
-	assert!(missed > 0);
+	for id in 0..=255 {
+		full.parse(&heavy(id % 32, id).1).unwrap();
+	}
+	let before = lent(&full);
+	assert!(before.iter().all(Option::is_some));
+
+	// Each with the place in `before` of the set it names, if any.
+	let (seq, pic) = heavy(0, 0);
+	let units: [(&[u8], Option<usize>); 8] = [
+		(&[], None),
+		(&[0x80], None),
+		(&[0xff], None),
+		(&[0x67], None),
+		(&[0x68], None),
+		(&[0x65, 0x80], None),
+		(&seq[..6], Some(0)),
+		(&pic[..3], Some(32)),
+	];
+	type Parse = fn(&mut Parser, &[u8]) -> Result<(), Error>;
+	let entries: [Parse; 2] = [
+		|parser, unit| parser.parse(unit).map(|_| ()),
+		|parser, unit| parser.next(&mut &[&[0, 0, 1], unit].concat()[..]).map(|_| ()),
+	];
+	for (unit, evicts) in units {
+		for (entry, parse) in entries.iter().enumerate() {
+			// Annex B skips an empty unit.
+			if unit.is_empty() && entry == 1 {
+				continue;
+			}
+			let (expected, needed) = allocations(|| parse(&mut Parser::new(1 << 20), unit));
+			assert!(expected.is_err() && expected != Err(Error::OutOfMemory), "{unit:x?}");
+			let mut parser = full.clone();
+			let (result, made) = allocations(|| parse(&mut parser, unit));
+			assert_eq!(result.is_err(), expected.is_err(), "{unit:x?}");
+			assert_ne!(result, Err(Error::OutOfMemory), "{unit:x?}");
+			// A PPS whose SPS is there is read further, but never by the number of sets.
+			assert!(
+				made <= needed + 2,
+				"{unit:x?} made {made} allocations, and {needed} with no set stored"
+			);
+			let mut after = before.clone();
+			if let Some(at) = evicts {
+				after[at] = None;
+			}
+			assert_eq!(lent(&parser), after, "{unit:x?}");
+
+			// With no memory past what the unit itself needs, its error is the same.
+			let mut parser = full.clone();
+			let (again, failed) = failing(1, made, || parse(&mut parser, unit));
+			assert_eq!((again, failed), (result, false), "{unit:x?}");
+		}
+	}
+}
+
+/// An SPS with no memory for the PPSs it changes takes out the one of its id alone, wherever memory runs out, and
+/// sending it again restores all.
+#[test]
+fn a_failed_sps_keeps_the_other_sets() {
+	let mut full = Parser::new(1 << 20);
+	let units = [heavy(0, 0), heavy(0, 1), heavy(1, 2)];
+	for (seq, pic) in &units {
+		full.parse(seq).unwrap();
+		full.parse(pic).unwrap();
+	}
+	let before = lent(&full);
+	let again = &units[0].0;
+	let (result, made) = allocations(|| full.clone().parse(again).map(|_| ()));
+	result.unwrap();
+	let (_, cloned) = allocations(|| full.clone());
+	// The last is the `Arc` of the SPS, which the standard library gives no way to refuse.
+	let made = made - cloned - 1;
+	assert!(made > 4);
+	for skip in 0..made {
+		let mut parser = full.clone();
+		let (result, failed) = failing(1, skip, || parser.parse(again).map(|_| ()));
+		assert_eq!((result, failed), (Err(Error::OutOfMemory), true), "{skip}");
+		let mut after = before.clone();
+		after[0] = None;
+		assert_eq!(lent(&parser), after, "{skip}");
+		parser.parse(again).unwrap();
+		assert_eq!(lent(&parser)[1..], before[1..], "{skip}");
+		assert_eq!(parser.sps(0), full.sps(0));
+	}
 }
 
 const WIDTH: usize = 64;
@@ -222,6 +306,12 @@ fn config(profile: Coding) -> Config {
 	let mut config = Config::new(WIDTH as u32, HEIGHT as u32, (30, 1));
 	config.max_num_ref_frames = 4;
 	config.profile = profile;
+	// Only a bitrate has High adapt each macroblock's QP to its activity.
+	if profile == Coding::High {
+		config.rate = Rate::Constant {
+			bitrate: 150_000.try_into().unwrap(),
+		};
+	}
 	config
 }
 
@@ -230,7 +320,7 @@ fn config(profile: Coding) -> Config {
 #[test]
 fn encoder_retries_a_failed_frame() {
 	let slot = LongTermSlot::new(0).unwrap();
-	for profile in [Coding::ConstrainedBaseline, Coding::Main] {
+	for profile in [Coding::ConstrainedBaseline, Coding::Main, Coding::High] {
 		for (failed_frame, skip) in (1..4).flat_map(|n| (0..4).map(move |skip| (n, skip))) {
 			let mut encoders = [(); 2].map(|()| Encoder::new(config(profile)).unwrap());
 			let mut streams = [Vec::new(), Vec::new()];
@@ -277,7 +367,7 @@ fn encoder_retries_a_failed_frame() {
 
 #[test]
 fn encoder_starts_without_memory() {
-	for profile in [Coding::ConstrainedBaseline, Coding::Main] {
+	for profile in [Coding::ConstrainedBaseline, Coding::Main, Coding::High] {
 		for skip in 0..6 {
 			let (result, failed) = failing(PLANE, skip, || Encoder::new(config(profile)).err());
 			assert_eq!(
@@ -323,4 +413,74 @@ fn decoder_loses_the_picture() {
 	let unit = [&[0, 0, 0, 1, 6, 5, 1, 0, 0x80], &units[0][..]].concat();
 	let (result, failed) = failing(1, 0, || decoder.decode_access_unit(&unit, 0).map(|_| ()));
 	assert_eq!((result, failed), (Err(decode::Error::Stream(Error::OutOfMemory)), true));
+}
+
+/// Memory that runs out for a unit after the picture's slices fails the access unit: nothing tells what the unit held.
+#[test]
+fn decoder_reports_a_trailing_unit_it_had_no_memory_for() {
+	let mut encoder = Encoder::new(config(Coding::Main)).unwrap();
+	let units = [FrameControl::Normal, FrameControl::Normal, FrameControl::Keyframe].map(|control| {
+		let mut out = Vec::new();
+		encode(&mut encoder, 0, control, &mut out).unwrap();
+		out
+	});
+	// The stream's own parameter sets, its slice, and the SEI message of a recovery point.
+	let mut rest = &units[0][..];
+	let mut nals = Vec::new();
+	while let Some(nal) = split_annex_b(&mut rest, units[0].len()).unwrap() {
+		nals.push(nal);
+	}
+	let of = |type_| *nals.iter().find(|nal| NaluType::new(nal[0]) == type_).unwrap();
+	// Each with how many of its first and last allocations end the process instead, as the standard library's do: a
+	// slice's receiver and first bytes, and the `Arc` of an SPS.
+	let trailing: [(&[u8], usize, usize); 4] = [
+		(of(NaluType::Sps), 0, 1),
+		(of(NaluType::Pps), 0, 0),
+		(&[6, 6, 1, 0x80, 0x80], 0, 0),
+		(of(NaluType::SliceIdr), 2, 0),
+	];
+	let start = [0, 0, 0, 1];
+	for (extra, first, last) in trailing {
+		let type_ = NaluType::new(extra[0]);
+		let unit = [&units[0][..], &start, extra].concat();
+		let mut decoder = Decoder::new();
+		let (_, before) = allocations(|| decoder.decode_access_unit(&units[0], 0).map(|_| ()));
+		let mut decoder = Decoder::new();
+		let (_, total) = allocations(|| decoder.decode_access_unit(&unit, 0).map(|_| ()));
+		let mut reported = 0;
+		for skip in before + first..total - last {
+			let mut decoder = Decoder::new();
+			let (result, failed) = failing(1, skip, || decoder.decode_access_unit(&unit, 0).map(|_| ()));
+			assert!(failed, "{type_:?}, {skip}");
+			match result {
+				Err(decode::Error::Stream(Error::OutOfMemory)) => reported += 1,
+				// Its header came through, which refuses it whatever the rest holds.
+				Err(decode::Error::Stream(Error::SecondPicture)) if type_ == NaluType::SliceIdr => {}
+				other => panic!("{type_:?}, {skip}: {other:?}"),
+			}
+			// The picture was complete, what may need the lost unit is refused, and a keyframe recovers.
+			assert_eq!(
+				decoder.next_picture().map(|picture| picture.tag()),
+				Some(0),
+				"{type_:?}"
+			);
+			let next = decoder.decode_access_unit(&units[1], 1).unwrap();
+			let why = match type_ {
+				NaluType::Sps | NaluType::Pps => Error::Missing,
+				_ => Error::Reference,
+			};
+			assert_eq!(next.lost, Some(why), "{type_:?}");
+			assert_eq!(
+				decoder.decode_access_unit(&units[2], 2).unwrap().lost,
+				None,
+				"{type_:?}"
+			);
+			assert_eq!(
+				decoder.next_picture().map(|picture| picture.tag()),
+				Some(2),
+				"{type_:?}"
+			);
+		}
+		assert!(reported > 0, "{type_:?}");
+	}
 }

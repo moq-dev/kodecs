@@ -218,6 +218,8 @@ pub enum Failure {
     Other,
     /// As one outside the decoder's scope.
     Unsupported,
+    /// For want of memory, so nothing tells what it held.
+    Memory,
 }
 
 /// What a failed NAL unit costs its access unit.
@@ -231,15 +233,17 @@ pub enum Cost {
 }
 
 /// What a failed NAL unit costs its access unit, by the state of its picture. A damaged parameter set breaks the picture after
-/// it, and fails any later one that names it. Damage past a picture's last macroblock costs only those predicted from it.
+/// it, and fails any later one that names it. Damage past a picture's last macroblock costs only those predicted from it. A unit
+/// without memory for it may have held anything, so it always costs the whole.
 pub fn cost(own: Own, failure: Failure) -> Cost
     ensures decoded { own ≡ types.Decoded → result ≢ types.OwnPicture }
+    ensures memory { failure ≡ types.Memory → result ≡ types.WholeUnit }
 {
     match failure {
         Failure::Picture => if own == Own::Decoded { Cost::Nothing } else { Cost::OwnPicture },
         Failure::Set => if own == Own::Awaited { Cost::WholeUnit } else { Cost::Nothing },
         Failure::Other => Cost::Nothing,
-        Failure::Second | Failure::Unsupported => Cost::WholeUnit,
+        Failure::Second | Failure::Unsupported | Failure::Memory => Cost::WholeUnit,
     }
 }
 

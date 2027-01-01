@@ -110,6 +110,13 @@ fn evict<T: Drop>(table: &mut Vec<Option<T>>, id: u8) {
     }
 }
 
+/// The parameter set that a unit took out without replacing it, by its id.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Evicted {
+    Sps(u8),
+    Pps(u8),
+}
+
 /// The parameter sets a stream has sent. Each table's index is an id, and it grows to the largest one sent: to 32 SPSs and
 /// 256 PPSs at most.
 #[derive(Drop)]
@@ -118,12 +125,14 @@ pub struct Parser {
     initial_max_bytes: usize,
     sps: Vec<Option<StoredSps>>,
     pps: Vec<Option<StoredPps>>,
+    /// The last eviction that `take_evicted` hasn't told of.
+    evicted: Option<Evicted>,
 }
 
 impl Parser {
     /// A parser that has seen no parameter sets, for NAL units of at most `max_bytes`.
     pub fn new(max_bytes: usize) -> Parser {
-        Parser { max_bytes, initial_max_bytes: max_bytes, sps: Vec::new(), pps: Vec::new() }
+        Parser { max_bytes, initial_max_bytes: max_bytes, sps: Vec::new(), pps: Vec::new(), evicted: None }
     }
 
     /// Copies the parser state so the copy may follow its own stream.
@@ -136,7 +145,7 @@ impl Parser {
         'pps: for stored in self.pps.iter() {
             push(&mut pps, match stored { Some(it) => Some(it.copy()?), None => None })?;
         }
-        Ok(Parser { max_bytes: self.max_bytes, initial_max_bytes: self.initial_max_bytes, sps, pps })
+        Ok(Parser { max_bytes: self.max_bytes, initial_max_bytes: self.initial_max_bytes, sps, pps, evicted: self.evicted })
     }
 
     /// Current raw NAL budget, including transport padding.
@@ -162,6 +171,29 @@ impl Parser {
             Some(Some(StoredPps { parsed: Some(pps), .. })) => Ok(Some(pps.copy()?)),
             _ => Ok(None),
         }
+    }
+
+    /// Whether the PPS stored under `id` names the SPS of `sps_id`, which may not read it.
+    pub fn pps_names(&self, id: u8, sps_id: u8) -> bool {
+        match self.pps.get(id as usize) {
+            Some(Some(stored)) => stored.sps_id == sps_id,
+            _ => false,
+        }
+    }
+
+    /// Takes the eviction by the last unit, so that a caller holding copies of the sets can follow without comparing them all.
+    /// A unit evicts at most one set, and only when it fails.
+    pub fn take_evicted(&mut self) -> Option<Evicted> {
+        let evicted = self.evicted;
+        self.evicted = None;
+        evicted
+    }
+
+    /// Removes the SPS of this id, as a unit that fails to replace it does.
+    pub fn evict_sps(&mut self, id: u8) {
+        evict(&mut self.sps, id);
+        self.max_bytes = self.framing_budget();
+        self.evicted = Some(Evicted::Sps(id));
     }
 
     /// Frames and parses the next Annex B unit using the current stream budget, skipping empty units, and gives what comes after
@@ -218,8 +250,7 @@ impl Parser {
                 Err(error) => {
                     // seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
                     if let Ok(id) = peek_id(nal.payload, 24, 31) {
-                        evict(&mut self.sps, id);
-                        self.max_bytes = self.framing_budget();
+                        self.evict_sps(id);
                     }
                     Err(error)
                 }
@@ -229,6 +260,7 @@ impl Parser {
                 Err(error) => {
                     if let Ok(id) = peek_id(nal.payload, 0, 255) {
                         evict(&mut self.pps, id);
+                        self.evicted = Some(Evicted::Pps(id));
                     }
                     Err(error)
                 }

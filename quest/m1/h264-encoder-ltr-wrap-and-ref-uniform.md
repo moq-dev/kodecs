@@ -65,5 +65,4 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 
 ## Related
 
-- [h264-decoder-oom-policy-and-parser-refresh](/quest/m1/h264-decoder-oom-policy-and-parser-refresh.md) - sibling `kodecs-h264` decoder/parser bug quest
 - [h264-decode-and-slides-rc-regressions](/quest/m1/h264-decode-and-slides-rc-regressions.md) - open `kodecs-h264` PR `#951`

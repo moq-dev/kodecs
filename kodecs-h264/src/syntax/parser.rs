@@ -64,6 +64,9 @@ pub enum Unit<'a> {
 	},
 }
 
+/// What a new SPS made of the PPS of an id, or `None` if it can't read it.
+type Reread = (usize, Option<Arc<Pps>>);
+
 /// The parameter sets a stream has sent, by id.
 pub struct Parser {
 	// Keep the generated parser out of enclosing decoder enums.
@@ -119,66 +122,83 @@ impl Parser {
 		self.pps.get(usize::from(id))?.as_ref()
 	}
 
-	/// Refreshes the compatibility references after an operation that may replace or evict sets.
-	/// One there is no memory to copy is left out rather than stale, and fails the refresh.
-	fn refresh(&mut self) -> Result<(), Error> {
-		let mut refreshed = Ok(());
-		for (id, slot) in self.sps.iter_mut().enumerate() {
-			let next = self.inner.sps(u8::try_from(id).expect("32 SPS entries"));
-			let next = next.unwrap_or_else(|error| {
-				refreshed = Err(error);
-				None
-			});
-			let keep = next
-				.as_ref()
-				.and_then(|sps| slot.as_ref().filter(|current| current.as_ref() == sps).cloned());
-			*slot = keep.or_else(|| next.map(Arc::new));
-		}
-		self.refresh_pps().and(refreshed)
-	}
-
-	// Replacing an SPS can change, invalidate or restore any PPS that names it.
-	fn refresh_pps(&mut self) -> Result<(), Error> {
-		let mut refreshed = Ok(());
-		for (id, slot) in self.pps.iter_mut().enumerate() {
-			let next = self.inner.pps(u8::try_from(id).expect("256 PPS entries"));
-			let next = next.unwrap_or_else(|error| {
-				refreshed = Err(error);
-				None
-			});
-			let keep = next
-				.as_ref()
-				.and_then(|pps| slot.as_ref().filter(|current| current.as_ref() == pps).cloned());
-			*slot = keep.or_else(|| next.map(Arc::new));
-		}
-		refreshed
-	}
-
-	fn cache_unit(&mut self, unit: &api::Unit<'_>) -> Result<(), Error> {
-		match unit {
-			// Every SPS NAL starts a new parameter-set generation, including an
-			// identical retransmission. A picture that already began must reject a
-			// continuation parsed against that new generation.
-			api::Unit::Sps { sps, .. } => {
-				self.sps[usize::from(sps.id)] = Some(Arc::new(sps.clone()));
-				self.refresh_pps()?;
+	/// Takes what the core made of a unit, keeping the references here in step with its sets. A
+	/// failed unit took out at most one, so that is all this touches, and its error stands.
+	fn accept<'a>(&mut self, unit: Result<api::Unit<'a>, Error>) -> Result<Unit<'a>, Error> {
+		let unit = unit.and_then(|unit| {
+			Ok(match unit {
+				api::Unit::Sps { sps, raw } => Unit::Sps {
+					sps: self.store_sps(sps)?,
+					raw,
+				},
+				api::Unit::Pps { pps, raw } => Unit::Pps {
+					pps: self.arc_pps(pps),
+					raw,
+				},
+				api::Unit::Slice {
+					nal,
+					header,
+					sps,
+					pps,
+					raw,
+				} => Unit::Slice {
+					nal,
+					header,
+					sps: self.arc_sps(sps),
+					pps: self.arc_pps(pps),
+					raw,
+				},
+				api::Unit::Unsupported { nal, raw } => Unit::Unsupported { nal, raw },
+				api::Unit::Other { nal, raw } => Unit::Other { nal, raw },
+			})
+		});
+		if unit.is_err() {
+			match self.inner.take_evicted() {
+				Some(api::Evicted::Sps(id)) => self.sps[usize::from(id)] = None,
+				Some(api::Evicted::Pps(id)) => self.pps[usize::from(id)] = None,
+				None => {}
 			}
-			api::Unit::Pps { pps, .. } => {
-				self.arc_pps(pps.clone());
-			}
-			api::Unit::Slice { .. } | api::Unit::Unsupported { .. } | api::Unit::Other { .. } => {}
 		}
-		Ok(())
+		unit
 	}
 
-	/// The stored reference to `sps`. Refills a slot that a refresh had no memory for, so that later
-	/// slices share one.
+	/// Follows the core in storing `sps`. Without memory for the PPSs it changed, the SPS is
+	/// evicted, as when the core finds none, and every PPS stays as it was.
+	///
+	/// Every SPS NAL starts a new parameter-set generation, including an identical retransmission. A
+	/// picture that already began must reject a continuation parsed against that new generation.
+	fn store_sps(&mut self, sps: Sps) -> Result<Arc<Sps>, Error> {
+		let id = sps.id;
+		let changed = self.changed_pps(id).inspect_err(|_| self.inner.evict_sps(id))?;
+		for (id, pps) in changed {
+			self.pps[id] = pps;
+		}
+		Ok(self.sps[usize::from(id)].insert(Arc::new(sps)).clone())
+	}
+
+	/// The PPSs that a new SPS of `sps_id` changed, invalidated or restored: only those naming it can be.
+	fn changed_pps(&self, sps_id: u8) -> Result<Vec<Reread>, Error> {
+		let mut changed = Vec::new();
+		for (id, slot) in (0..=u8::MAX).zip(&self.pps) {
+			if !self.inner.pps_names(id, sps_id) {
+				continue;
+			}
+			let next = self.inner.pps(id)?;
+			if next.as_ref() != slot.as_deref() {
+				changed.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+				changed.push((usize::from(id), next.map(Arc::new)));
+			}
+		}
+		Ok(changed)
+	}
+
+	/// The stored reference to `sps`, shared by every slice until another SPS NAL replaces it.
 	fn arc_sps(&mut self, sps: Sps) -> Arc<Sps> {
 		let slot = &mut self.sps[usize::from(sps.id)];
 		slot.get_or_insert_with(|| Arc::new(sps)).clone()
 	}
 
-	/// The stored reference to `pps`, refilled as [`arc_sps`](Self::arc_sps) does.
+	/// The stored reference to `pps`, kept when it repeats the one stored.
 	fn arc_pps(&mut self, pps: Pps) -> Arc<Pps> {
 		let slot = &mut self.pps[usize::from(pps.id)];
 		match slot {
@@ -187,77 +207,26 @@ impl Parser {
 		}
 	}
 
-	fn unit<'a>(&mut self, unit: api::Unit<'a>) -> Unit<'a> {
-		match unit {
-			api::Unit::Sps { sps, raw } => Unit::Sps {
-				sps: self.arc_sps(sps),
-				raw,
-			},
-			api::Unit::Pps { pps, raw } => Unit::Pps {
-				pps: self.arc_pps(pps),
-				raw,
-			},
-			api::Unit::Slice {
-				nal,
-				header,
-				sps,
-				pps,
-				raw,
-			} => Unit::Slice {
-				nal,
-				header,
-				sps: self.arc_sps(sps),
-				pps: self.arc_pps(pps),
-				raw,
-			},
-			api::Unit::Unsupported { nal, raw } => Unit::Unsupported { nal, raw },
-			api::Unit::Other { nal, raw } => Unit::Other { nal, raw },
-		}
-	}
-
 	/// Frames and parses the next Annex B unit using the current stream budget.
 	pub fn next<'a>(&mut self, stream: &mut &'a [u8]) -> Result<Option<Unit<'a>>, Error> {
 		let (result, rest) = self.inner.next(stream);
 		*stream = rest;
-		match result {
-			Ok(Some(unit)) => {
-				self.cache_unit(&unit)?;
-				Ok(Some(self.unit(unit)))
-			}
-			Ok(None) => Ok(None),
-			Err(error) => {
-				self.refresh()?;
-				Err(error)
-			}
+		match result.transpose() {
+			Some(unit) => self.accept(unit).map(Some),
+			None => Ok(None),
 		}
 	}
 
 	/// Parses one NAL unit without its start code.
 	pub fn parse<'a>(&mut self, nal: &'a [u8]) -> Result<Unit<'a>, Error> {
-		match self.inner.parse(nal) {
-			Ok(unit) => {
-				self.cache_unit(&unit)?;
-				Ok(self.unit(unit))
-			}
-			Err(error) => {
-				self.refresh()?;
-				Err(error)
-			}
-		}
+		let unit = self.inner.parse(nal);
+		self.accept(unit)
 	}
 
 	/// Parses a caller-framed NAL unit, charging `raw_bytes` toward the stream budget.
 	pub fn parse_unit<'a>(&mut self, nal: Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, Error> {
-		match self.inner.parse_unit_raw(nal.raw, raw_bytes) {
-			Ok(unit) => {
-				self.cache_unit(&unit)?;
-				Ok(self.unit(unit))
-			}
-			Err(error) => {
-				self.refresh()?;
-				Err(error)
-			}
-		}
+		let unit = self.inner.parse_unit_raw(nal.raw, raw_bytes);
+		self.accept(unit)
 	}
 
 	/// Parses a slice header from its unescaped RBSP, using the parameter sets held by this parser.

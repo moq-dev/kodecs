@@ -485,8 +485,9 @@ pub fn policy_cases(script: &[u8]) -> u64 {
     hash.add(decode_policy::cuts(flag(0), byte(1) as u32 % 2, (byte(2) % 2) as usize) as u64);
     let own = match byte(1) % 4 { 0 => Own::Awaited, 1 => Own::Open, 2 => Own::Decoded, _ => Own::Lost };
     hash.add(decode_policy::admit(own, flag(1), flag(2)) as u64);
-    let failure = match byte(2) % 5 {
-        0 => Failure::Picture, 1 => Failure::Second, 2 => Failure::Set, 3 => Failure::Other, _ => Failure::Unsupported,
+    let failure = match byte(2) % 6 {
+        0 => Failure::Picture, 1 => Failure::Second, 2 => Failure::Set, 3 => Failure::Other, 4 => Failure::Unsupported,
+        _ => Failure::Memory,
     };
     hash.add(decode_policy::cost(own, failure) as u64);
     let joined = Joined {
