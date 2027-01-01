@@ -37,9 +37,10 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 3. **Retire the `pvq_search` bitcast workaround (`kodecs-opus/src/celt/vq.rt`)**:
    - Replace the integer comparisons of float bits (`bits` and `ordered`) in
      `pvq_search`, `scan`, and `best_position` with native float compares and
-     `abs` (lowered to hardware by `kixel-ai/snek#727`), and add
-     `core::hint::cold_path()` where `place_pulses` falls back to `scan`, if
-     A/B benches show a win.
+     `abs` (already lowered to hardware by
+     [kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) in pinned
+     `snek-v0.3.0`), and add `core::hint::cold_path()` where `place_pulses`
+     falls back to `scan`, if A/B benches show a win.
 4. **Verify proved `noalias`/`inbounds` impact & prune redundant `.rt` workarounds**:
    - Inspect `objdump` / `perf` after `mir2rs` consumes proved
      `noalias`/`inbounds` (`kixel-ai/snek#728`) and verify pointer reloads in
@@ -52,14 +53,12 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
      scalar/`+simd128`, plus `no_more` steady-state proofs).
    - Run ≥5 alternating gated trials of
      `just bench -- -p kodecs-opus-harness --bench opus` on both `aarch64` and
-     `x86_64` (with per-function AVX2 from `bump-snek-v0-3-0`), plus
-     `kodecs-opus-harness/wasm-bench.sh` and `scripts/bench-size.sh` native
-     and `wasm32 +simd128` sizes.
+     `x86_64` (with `kodecs-opus/snek.toml:6-7`'s `avx2 = "leaves"` +
+     `avx2-roots`), plus `kodecs-opus-harness/wasm-bench.sh` and
+     `scripts/bench-size.sh` native and `wasm32 +simd128` sizes.
    - Record the complete post-wave table (`kodecs-opus` vs `opurs-scalar` vs
-     `opurs-simd` vs `libopus-1.6.1-simd`, both `f32` and `i16`, noting
-     explicitly whether per-function x86-64 AVX2 from `bump-snek-v0-3-0` is
-     enabled in `kodecs-opus/snek.toml`) in the PR summary, and apply a
-     three-way closing gate:
+     `opurs-simd` vs `libopus-1.6.1-simd`, both `f32` and `i16`) in the PR
+     summary, and apply a three-way closing gate:
      1. **Target met**: `kodecs-opus` matches or beats `opurs-scalar` and
         `libopus-1.6.1-simd` across all measured `f32`/`i16` workloads on both
         `aarch64` and `x86_64`, sits within ~5% of `opurs-simd`, and shows no
@@ -86,7 +85,7 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 
 ## Waiting
 
-- kixel-ai/snek: [kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) (`mir2rs` float SIMD comparisons, `abs`, `min`/`max`, and casts), [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) (`mir2rs` proved `noalias`/`inbounds` + hardware `codec-simd-mir-ops` lowering), and [kixel-ai/snek#729](https://github.com/kixel-ai/snek/issues/729) (`round_ties_even`/`floor`/`cold_path` lowering, after [kixel-ai/rattle#155](https://github.com/kixel-ai/rattle/issues/155)) shipped in a `snek` release pinned in root `snek.toml`; verify with `gh issue view 727 728 729 -R kixel-ai/snek` and `snek.toml`.
+- kixel-ai/snek: [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) (`mir2rs` proved `noalias`/`inbounds` + hardware `codec-simd-mir-ops` lowering) and [kixel-ai/snek#729](https://github.com/kixel-ai/snek/issues/729) (`round_ties_even`/`floor`/`cold_path` lowering, after [kixel-ai/rattle#155](https://github.com/kixel-ai/rattle/issues/155)) shipped in a `snek` release pinned in root `snek.toml` ([kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) already shipped in pinned `snek-v0.3.0`); verify with `gh issue view 728 729 -R kixel-ai/snek` and `snek.toml`.
 
 ## Related
 

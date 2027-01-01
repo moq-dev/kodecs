@@ -45,6 +45,13 @@ Each run, for every row below:
 | kodecs-alsa | [diwic/alsa-rs](https://github.com/diwic/alsa-rs) | `kodecs-alsa/README.md` | cpal's ALSA host |
 | kodecs-pipewire | [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | `kodecs-pipewire/README.md` | PipeWire's C examples, OBS's PipeWire capture |
 | kodecs-opus | [xiph/opus](https://github.com/xiph/opus) releases | `kodecs-opus/README.md` | other Rust Opus implementations on crates.io |
+| kodecs-aac | none: clean-room Rattle | none | FDK-AAC behavior/conformance only, Symphonia, FFmpeg behavior/conformance only |
+| kodecs-aec | none: clean-room Rattle | none | WebRTC AEC3 (BSD-3-Clause), SpeexDSP |
+| kodecs-webrtc | none: clean-room Rattle | none | str0m, dimpl, webrtc-rs |
+| kodecs-vkvideo | none: written here | none | Mesa RADV/ANV Vulkan Video, Khronos Vulkan Video Samples, FFmpeg behavior only |
+| kodecs-mediacodec | none: written here | none | Android MediaCodec NDK docs, Chromium `media/gpu/android` |
+| kodecs-mediafoundation | none: written here | none | Chromium `media/gpu/windows`, Microsoft Media Foundation samples |
+| kodecs-videotoolbox | none: written here | none | Chromium `media/gpu/mac`, Apple VideoToolbox docs |
 | kodecs-h264 | none: written here | none | OpenH264 and edge264, and FFmpeg as a decoder benchmark only, per the [clean-room rule](/AGENTS.md#rules) |
 
 kodecs-opus is checked bit for bit against a libopus release, so it moves only

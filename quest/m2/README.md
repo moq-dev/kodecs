@@ -2,13 +2,16 @@
 
 ## Goal
 
-Complete advanced Rattle and AnTT adoption
-(`rattle-advanced-features/` — zero-alloc/OOM-free `Allows.antt`, proof
-hygiene, credential zeroizing, and the `snek-v0.3.0` pin bump), shrink
-remaining fat Rust protocol and decoder shells into native Rattle
-(`shrink-rust-shells/`), push the post-Rattle codec frontier
-(`opus-perf-parity/`), and run recurring upstream syncs on their own schedule
-without waiting for `m1`.
+Complete advanced Rattle and AnTT adoption (`rattle-advanced-features/` —
+`snek-v0.4.0` multi-root and staging retirement, `snek release` cutover,
+`kodecs-srt` `Allows.antt`, `State<T>` retirement, AMF0/FLV cursor replay
+proofs, and `kodecs-h265` method exports), shrink remaining fat Rust shells
+(`shrink-rust-shells/`), close near-term codec/WASM vision gaps
+(`opus-perf-parity/`, `kodecs-yuv` Mitchell/Lanczos3 filters, `kodecs-h265`
+decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution and size
+budgets), publish the remaining hardware crates (`kodecs-videotoolbox`,
+`kodecs-mediafoundation`, `kodecs-vkvideo`), and run recurring upstream syncs
+on their own schedule without waiting for `m1`.
 
 ## Plan
 

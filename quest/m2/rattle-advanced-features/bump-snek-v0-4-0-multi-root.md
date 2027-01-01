@@ -101,7 +101,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      from their `rerun-if-changed` lists so `cargo build` no longer needs
      Python.
    - Update `just/rattle.py`'s `mir/sources.sha256` prefix stripping (added by
-     [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md))
+     [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md))
      from `rattle/<crate_name>/` to `<crate_dir>/` (e.g., `kodecs-aac/`).
 4. **Re-prove and verify**:
    - Run `just rattle-prove` on Linux to rewrite all 14 crates'
@@ -128,7 +128,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 
 ## Required
 
-- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - lands `just/rattle.py` SHA-256 verification and the 13 `build.rs` guards before this quest retires `workspace()` / `emit` and switches `mir/sources.sha256` prefixes from `rattle/<crate_name>/` to `<crate_dir>/`
+- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - lands `just/rattle.py` SHA-256 verification and the 13 `build.rs` guards before this quest retires `workspace()` / `emit` and switches `mir/sources.sha256` prefixes from `rattle/<crate_name>/` to `<crate_dir>/`
 
 ## Waiting
 
@@ -144,5 +144,5 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 - [kixel-ai/snek#825](https://github.com/kixel-ai/snek/pull/825) - multi-root `crates = [...]` support in `snek`
 - [kixel-ai/snek#761](https://github.com/kixel-ai/snek/issues/761) - support Rattle crates in several roots and hyphenated directories
 - [kixel-ai/snek#832](https://github.com/kixel-ai/snek/pull/832) - opaque `Debug` impls on `mir2rs` handles
-- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness checks
+- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness checks
 - [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate built on `snek-v0.4.0`

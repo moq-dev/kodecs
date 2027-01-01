@@ -128,6 +128,6 @@ Decided 2027-01-01 (orchestrator, `/quest-import` triage of
 
 ## Related
 
-- [h264-decode-and-slides-rc-regressions](/quest/m1/h264-decode-and-slides-rc-regressions.md) - `#937` H.264 decode optimization quest that immediately benefits from deterministic whole-clip `swole sim` / `swole inspect`
+- [h264-decode-perf-recovery](/quest/m1/h264-decode-perf-recovery.md) - `#937` H.264 decode optimization quest that immediately benefits from deterministic whole-clip `swole sim` / `swole inspect`
 - [bump-swole-v0-5-0](/quest/m1/bump-swole-v0-5-0.md) - `#816` `Peak` vs `Counter` migration (`LATENCY_MAX`, `DELAY_MAX`) and `scripts/bench-report.sh` audit will span both `kodecs-h264-harness/benches/decode.rs` and `kodecs-h264-reference/benches/decode.rs`
 - [kixel-ai/swole#622](https://github.com/kixel-ai/swole/issues/622) - upstream issue closed as out of scope for SwoleSim's frozen kernel-emulation boundary

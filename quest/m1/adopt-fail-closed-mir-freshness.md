@@ -5,13 +5,11 @@
 Adopt `kixel-ai/snek#691`'s fail-closed MIR and materialized-Rust freshness
 checks across `Cargo.toml` `include` lists, `just/rattle.py`, all 13 published
 Rattle crates' `build.rs` guards, and negative freshness tests on top of
-`snek-v0.3.0` (which ships `kixel-ai/snek#691`), while verifying and retaining
-the `.gitattributes`, `just/rattle.py:workspace()`, and `quest.toml` baseline
-landed by
-bump-snek-v0-3-0.
+pinned `snek-v0.3.0` (`#996`, which ships `kixel-ai/snek#691`), while verifying
+and retaining the `.gitattributes`, `just/rattle.py:workspace()`, and
+`quest.toml` baseline landed by `#996`.
 
-Non-goals: bumping the `snek` pin itself (owned by
-bump-snek-v0-3-0);
+Non-goals: bumping the `snek` pin (already on `snek-v0.3.0` from `#996`);
 duplicating hand-written SHA-256 hashers across all 13 `build.rs` scripts or
 publishing a shared build-helper crate to crates.io (full SHA-256 verification
 of `manifest.sha256` and `mir/sources.sha256` runs once in `just/rattle.py`
@@ -37,12 +35,19 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
   `quest.toml` triggers needed by `snek-v0.3.0` (rejected: folding `#879` into
   `bump-snek-v0-3-0.md`, which bloats the pin bump).
 
+Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
+
+- ✅ Pull from `m2/rattle-advanced-features/` to `m1`: unblocked now that
+  `#996` (`snek-v0.3.0`) landed, fixes three live packaged-mode `build.rs`
+  guard bugs (`kodecs-aac`, `kodecs-h265`, `kodecs-yuv`) and missing
+  `/mir/sources.sha256` & `/proofs/**` tarball entries, and unblocks
+  `bump-snek-v0-4-0-multi-root.md` and `replace-release-plz-with-snek-release.md`.
+
 1. **Verify and retain root `.gitattributes`, `quest.toml`, and `just/rattle.py:workspace()`**:
-   - bump-snek-v0-3-0
-     lands the minimal `.gitattributes` rule (`rattle/** -text` after
-     `* text=auto eol=lf` at `.gitattributes:1`), the `.gitattributes` copy in
-     `just/rattle.py:workspace()` (`just/rattle.py:282`, beside
-     `reflink_copy(Path("snek.toml"), root / "snek.toml")`), and the
+   - `#996` (`snek-v0.3.0`) landed the minimal `.gitattributes` rule
+     (`rattle/** -text` after `* text=auto eol=lf` at `.gitattributes:1`), the
+     `.gitattributes` copy in `just/rattle.py:workspace()` (`just/rattle.py:282`,
+     beside `reflink_copy(Path("snek.toml"), root / "snek.toml")`), and the
      `.gitattributes` entries in `quest.toml` (`[tests.rattle]` `paths` at
      `quest.toml:48-61` and `[tests.rattle-package]` `inputs` at
      `quest.toml:75`). Verify and retain all three here rather than

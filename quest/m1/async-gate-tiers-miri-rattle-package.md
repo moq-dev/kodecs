@@ -76,7 +76,7 @@ plus mandatory pre-publish release verification, and therefore waits on the
      - Verify every publishable Rattle crate's `Cargo.toml` `package.include`
        (when present) includes `/snek.toml`, `/mir/rpkg.sha256`, `/specs/**`,
        and `/proofs/**` when present (coordinating cleanly with
-       [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md)
+       [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)
        and PR `#1005`).
 4. **Verification**:
    - Run `nix develop --command just lint` (verifying `just/invariants_test.py`
@@ -102,5 +102,5 @@ plus mandatory pre-publish release verification, and therefore waits on the
 - [scope-release-workflow-and-parallelize-proving](/quest/m1/scope-release-workflow-and-parallelize-proving.md) - moves `Release / verify-rattle-package` off every `main` push to release commits
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
 - [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - optimizes the remaining blocking FFI Miri gates
-- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - also updates Rattle crate `Cargo.toml` `include` lists
+- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - also updates Rattle crate `Cargo.toml` `include` lists
 - [#1005](https://github.com/moq-dev/kodecs/pull/1005) - open PR whose `ci-and-invariants-hardening.md` also touches `just/invariants.py:miri_errors()`

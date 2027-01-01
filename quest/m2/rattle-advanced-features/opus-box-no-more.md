@@ -1,13 +1,13 @@
-# [S] Certify steady-state Opus encode/decode with Rattle no_more over Box
+# [S] Retire kodecs-opus State shim and prove no_more directly over Box
 
 ## Goal
 
-Prove `kodecs-opus`'s steady-state encode, decode, concealment, reset, and DSP
-paths `no_more` directly over `Box<T, Global>`—retiring PR
-[#848](https://github.com/moq-dev/kodecs/pull/848)'s temporary 1-element-`Vec`
-`State<T>` wrapper (along with its manual lemma and `Allows.antt` exemptions),
-or replacing PR [#821](https://github.com/moq-dev/kodecs/pull/821)'s
-crate-wide `allocations` default if `#848` does not land with `State<T>`—with
+Retire PR [#848](https://github.com/moq-dev/kodecs/pull/848)'s temporary
+1-element-`Vec` `State<T>` wrapper (`kodecs-opus/src/opus.rt:70`), its manual
+lemma, and its `Allows.antt` exemptions once
+[kixel-ai/rattle#144](https://github.com/kixel-ai/rattle/issues/144) ships,
+keeping `kodecs-opus`'s steady-state encode, decode, concealment, reset, and
+DSP paths certified `no_more` directly over `Box<T, Global>` with
 `fallible_allocations` scoped strictly to state constructors, `Drop` impls,
 and interpreter entry points, closing
 [#840](https://github.com/moq-dev/kodecs/issues/840).
@@ -37,38 +37,24 @@ Decided 2026-12-29 (`/quest-import` triage of `#840`):
   `bump-snek-v0-3-0`, since `snek-v0.3.0` is not waiting on `rattle#144`;
   closing `#840` before `#848`/`#821` land and `State<T>` is retired).
 
-1. **Migrate or upgrade directly over `Box<T, Global>` once `rattle#144` ships
-   in root `snek.toml`** (handling whichever outcome `#821` and `#848` land):
-   - **If PR [#848](https://github.com/moq-dev/kodecs/pull/848) landed with
-     the temporary 1-element-`Vec<T>` `State<T>` wrapper** in
-     `kodecs-opus/src/opus.rt` (`ghost one: { length value ≡ 1 }`) and
-     `opus-State-is_parametric` in `kodecs-opus/proofs/Invariants.antt`:
-     - Replace all 7 `State<T>` fields back with direct `Box<T>` (defaulting
-       to `Box<T, Global>`) initialized via `Box::try_new_in(..., Global).ok()?`:
-       - `OpusEncoder`: `analysis`, `silk`, `celt`, `delay_buffer`, `pcm_buf`
-         (`kodecs-opus/src/opus/encoder.rt:172-180,227-232`).
-       - `OpusStream`: `celt`, `silk`
-         (`kodecs-opus/src/opus/stream.rt:50-51,76-77`).
-     - Delete `State<T>`, `state`, its `Deref`/`DerefMut` impls (and any now
-       unused imports) from `kodecs-opus/src/opus.rt`, delete
-       `opus-State-is_parametric` (and any now unused `length-map` import)
-       from `kodecs-opus/proofs/Invariants.antt`, and drop the `opus::state`
-       and `opus::State::impl-Drop` entries from
-       `kodecs-opus/specs/Allows.antt`. This retires 7
-       `Vec::try_reserve_exact`/`try_push` monomorphizations and saves
-       112 bytes of struct header across `OpusEncoder` and `OpusStream`.
-   - **If PR [#848](https://github.com/moq-dev/kodecs/pull/848) did not land
-     `State<T>`** (e.g. PR [#821](https://github.com/moq-dev/kodecs/pull/821)
-     left `kodecs-opus/specs/Allows.antt` at
-     `[("", allocations), ("opus::rates::rank", no_more)]`, or `specs/` was
-     not yet added):
-     - Upgrade (or create) `kodecs-opus/specs/Allows.antt` directly over the
-       existing `Box<T>` fields in
-       `kodecs-opus/src/opus/encoder.rt:172-180,227-232` and
-       `kodecs-opus/src/opus/stream.rt:50-51,76-77`.
-     - Ensure `kodecs-opus/specs/Lib.antt` (`pub mod Allows`), `"/specs/**"`
-       in `kodecs-opus/Cargo.toml:3-16`, and `"specs"` in
-       `kodecs-opus/build.rs:47` are present.
+1. **Replace `State<T>` directly with `Box<T, Global>` once `rattle#144` ships
+   in root `snek.toml`**:
+   - PR [#848](https://github.com/moq-dev/kodecs/pull/848) landed the temporary
+     1-element-`Vec<T>` `State<T>` wrapper at `kodecs-opus/src/opus.rt:70` and
+     `kodecs-opus/specs/Allows.antt` already certifies `("", no_more)`.
+   - Replace all 7 `State<T>` fields back with direct `Box<T>` (defaulting
+     to `Box<T, Global>`) initialized via `Box::try_new_in(..., Global).ok()?`:
+     - `OpusEncoder`: `analysis`, `silk`, `celt`, `delay_buffer`, `pcm_buf`
+       (`kodecs-opus/src/opus/encoder.rt`).
+     - `OpusStream`: `celt`, `silk` (`kodecs-opus/src/opus/stream.rt`).
+   - Delete `State<T>`, `state`, its `Deref`/`DerefMut` impls (and any now
+     unused imports) from `kodecs-opus/src/opus.rt`, delete
+     `opus-State-is_parametric` (and any now unused `length-map` import)
+     from `kodecs-opus/proofs/Invariants.antt`, and drop the `opus::state`
+     and `opus::State::impl-Drop` entries from
+     `kodecs-opus/specs/Allows.antt`. This retires 7
+     `Vec::try_reserve_exact`/`try_push` monomorphizations and saves
+     112 bytes of struct header across `OpusEncoder` and `OpusStream`.
 2. **Enforce the exact sound `Allows.antt` boundary** (per
    [kixel-ai/rattle#151](https://github.com/kixel-ai/rattle/pull/151)):
    - Upstream [kixel-ai/rattle#144](https://github.com/kixel-ai/rattle/issues/144)

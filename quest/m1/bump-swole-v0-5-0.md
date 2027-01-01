@@ -3,10 +3,11 @@
 ## Goal
 
 Upgrade `kodecs`'s pinned `swole` CLI and workspace `swole` dev-dependencies
-from `0.3.0` to `0.5.0` once `kixel-ai/swole` publishes `cargo-swole-v0.5.0`,
-updating `.github/workflows/nightly.yml`'s `bench-report` reader (and any
-affected benchmark harnesses and `scripts/bench-report.sh`) to validate schema
-v6 fail-closed with fixture tests.
+from `0.3.0` to `0.5.0` (now published as `cargo-swole-v0.5.0` on
+`kixel-ai/swole` and `swole 0.5.0` on crates.io), updating
+`.github/workflows/nightly.yml`'s `bench-report` reader (and any affected
+benchmark harnesses and `scripts/bench-report.sh`) to validate schema v6
+fail-closed with fixture tests.
 
 Non-goals: keeping a dual v4/v6 reader in `.github/workflows/nightly.yml`
 (`bench-report` downloads only same-run `bench-report-*` artifacts, with no
@@ -19,17 +20,19 @@ rejection of unknown schema versions, verdicts, reasons, or malformed bounds.
 1. **Bump `swole` CLI and workspace dev-dependency pins atomically**:
    - Update `flake.nix:32-33` (`github:kixel-ai/swole/cargo-swole-v0.3.0` ->
      `cargo-swole-v0.5.0`) and `flake.lock:238` via `nix flake update swole`.
-   - Update all 9 workspace `Cargo.toml` dev-dependencies from `swole = "0.3.0"`
+   - Update all 11 workspace `Cargo.toml` dev-dependencies from `swole = "0.3.0"`
      to `swole = "0.5.0"` and refresh `Cargo.lock`:
      - `kodecs-aac-harness/Cargo.toml:15`
      - `kodecs-aec-harness/Cargo.toml:14`
      - `kodecs-h264-harness/Cargo.toml:22`
-     - `kodecs-h264-reference/Cargo.toml:32`
-     - `kodecs-mpegts/Cargo.toml:44`
-     - `kodecs-opus-harness/Cargo.toml:25`
-     - `kodecs-opus/Cargo.toml:41`
+     - `kodecs-h264-reference/Cargo.toml:37`
+     - `kodecs-mpegts/Cargo.toml:46`
+     - `kodecs-opus-harness/Cargo.toml:29`
+     - `kodecs-opus/Cargo.toml:42`
      - `kodecs-rtmp/Cargo.toml:49`
      - `kodecs-srt/Cargo.toml:65`
+     - `kodecs-webrtc/Cargo.toml:53`
+     - `kodecs-yuv/Cargo.toml:24`
    - Note that `.github/workflows/nightly.yml:349-354` already compares `swole`
      `MAJOR.MINOR` between base and head in `Cargo.lock` and falls back to
      measuring `HEAD` alone across wire-incompatible versions.
@@ -103,10 +106,6 @@ rejection of unknown schema versions, verdicts, reasons, or malformed bounds.
 ## Hosts
 
 - linux - update `flake.lock`, run `swole bench --report`, fixture checks, and `just ci`.
-
-## Waiting
-
-- kixel-ai/swole: release `cargo-swole-v0.5.0` (tracked in `kixel-ai/swole#518`) and publish `swole 0.5.0` on crates.io; verify with `gh release view cargo-swole-v0.5.0 -R kixel-ai/swole` and crates.io index for `swole 0.5.0`.
 
 ## Closes
 
