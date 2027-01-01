@@ -87,6 +87,10 @@ fn catalog_and_decoder_admission() {
 		(Profile::Baseline, 0xc0, Level::L3_1)
 	);
 	assert_eq!((meta.width, meta.height, meta.frame_mbs_only), (1280, 720, true));
+	assert_eq!(
+		(meta.chroma_format_idc, meta.bit_depth_luma, meta.bit_depth_chroma),
+		(1, 8, 8)
+	);
 	assert!(meta.vui.is_err());
 	assert!(parser.parse(&short).is_err());
 	assert!(parser.sps(meta.id).is_none());
@@ -120,6 +124,16 @@ fn catalog_and_decoder_admission() {
 	let meta = SpsMetadata::parse(&absent, absent.len()).unwrap();
 	assert_eq!((meta.width, meta.height, meta.vui), (16, 16, Err(Error::Range)));
 	assert!(SpsMetadata::parse(&short[..4], short.len()).is_err());
+
+	// A High 4:2:2 SPS with 10-bit luma, 9-bit chroma, and a damaged VUI keeps its sample format.
+	let deep = [0x67, 122, 0, 10, 0b1011_0110, 0b1000_1011, 0b0100_1111, 0b0110_0000];
+	let meta = SpsMetadata::parse(&deep, deep.len()).unwrap();
+	assert_eq!(
+		(meta.chroma_format_idc, meta.bit_depth_luma, meta.bit_depth_chroma),
+		(2, 10, 9)
+	);
+	assert_eq!((meta.width, meta.height), (16, 16));
+	assert!(meta.vui.is_err());
 }
 
 #[test]

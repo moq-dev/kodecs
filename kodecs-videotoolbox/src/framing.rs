@@ -18,6 +18,8 @@ enum Kind {
 		bla: bool,
 	},
 	Sei,
+	/// An access unit delimiter, which only comes first.
+	Delimiter,
 	/// An HEVC end of sequence or bitstream, after which a CRA starts afresh.
 	End,
 	Other,
@@ -45,7 +47,8 @@ fn kind(codec: Codec, raw: &[u8]) -> Result<Kind, Error> {
 					bla: false,
 				},
 				NaluType::Sei => Kind::Sei,
-				NaluType::AuDelimiter | NaluType::SeqEnd | NaluType::StreamEnd | NaluType::FillerData => Kind::Other,
+				NaluType::AuDelimiter => Kind::Delimiter,
+				NaluType::SeqEnd | NaluType::StreamEnd | NaluType::FillerData => Kind::Other,
 				NaluType::PrefixUnit
 				| NaluType::SliceAux
 				| NaluType::SliceExt
@@ -72,7 +75,8 @@ fn kind(codec: Codec, raw: &[u8]) -> Result<Kind, Error> {
 				34 => Kind::Set(Set::Pps),
 				36 | 37 => Kind::End,
 				39 | 40 => Kind::Sei,
-				35 | 38 => Kind::Other,
+				35 => Kind::Delimiter,
+				38 => Kind::Other,
 				8 | 9 => Kind::Picture {
 					keyframe: false,
 					rasl: true,
@@ -94,32 +98,27 @@ fn kind(codec: Codec, raw: &[u8]) -> Result<Kind, Error> {
 		Codec::H264 => 1,
 		Codec::H265 => 2,
 	};
-	if !matches!(k, Kind::Sei | Kind::End | Kind::Other | Kind::Skip) && raw.len() <= header {
+	if !matches!(k, Kind::Sei | Kind::Delimiter | Kind::End | Kind::Other | Kind::Skip) && raw.len() <= header {
 		return Err(Error::Bitstream("missing NAL payload"));
 	}
 	Ok(k)
 }
 
-/// Read a PPS's ID, the first Exp-Golomb code of its payload. The longest valid
-/// one ends before emulation prevention can start.
+/// Read a PPS's ID, which needs no SPS.
 fn pps_id(codec: Codec, nal: &[u8]) -> Result<u8, Error> {
-	let bad = Error::Bitstream("invalid PPS ID");
-	let (header, max) = match codec {
-		Codec::H264 => (1, 255),
-		Codec::H265 => (2, 63),
-	};
-	let mut word = [0; 4];
-	for (to, from) in word.iter_mut().zip(nal.get(header..).unwrap_or_default()) {
-		*to = *from;
+	const BAD: Error = Error::Bitstream("invalid PPS ID");
+	match codec {
+		Codec::H264 => {
+			let nalu = kodecs_h264::Nalu::new(nal, nal.len()).map_err(|_| BAD)?;
+			let rbsp = kodecs_h264::unescape(nalu.payload, nal.len()).map_err(|_| BAD)?;
+			let (id, _) = kodecs_h264::Pps::ids(&rbsp).map_err(|_| BAD)?;
+			Ok(id)
+		}
+		Codec::H265 => {
+			let nalu = kodecs_h265::Nalu::new(nal, nal.len()).map_err(|_| BAD)?;
+			kodecs_h265::Pps::peek_id(&nalu).map_err(|_| BAD)
+		}
 	}
-	let word = u32::from_be_bytes(word);
-	let zeros = word.leading_zeros();
-	// IDs up to 255 need at most eight leading zeros.
-	if zeros > 8 || (nal.len() - header) * 8 < 2 * zeros as usize + 1 {
-		return Err(bad);
-	}
-	let id = (word >> (31 - 2 * zeros)) - 1;
-	u8::try_from(id).ok().filter(|&id| id <= max).ok_or(bad)
 }
 
 /// A single active sequence: one VPS (HEVC only) and SPS, and a PPS for each ID.
@@ -212,6 +211,11 @@ impl ParameterSets {
 		Ok(sets)
 	}
 
+	#[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
+	pub(crate) fn has_sequence(&self) -> bool {
+		self.sps.is_some()
+	}
+
 	/// Read the maximum presentation reorder depth and video signal range from the SPS.
 	/// As specified by AVC and HEVC, a missing full-range flag defaults to video range.
 	pub fn sequence(&self) -> Result<(usize, Range), Error> {
@@ -241,6 +245,12 @@ impl ParameterSets {
 							.map_err(|_| Error::Bitstream("invalid AVC SPS"))?;
 						if metadata.vui.is_ok() {
 							return Err(Error::Bitstream("invalid AVC SPS"));
+						}
+						if metadata.chroma_format_idc != 1
+							|| metadata.bit_depth_luma != 8
+							|| metadata.bit_depth_chroma != 8
+						{
+							return Err(Error::Bitstream("expected 8-bit AVC 4:2:0"));
 						}
 						(16, false)
 					}
@@ -345,7 +355,7 @@ impl AccessUnit {
 				} => record_picture(codec, &mut picture, keyframe, rasl, cra, bla)?,
 				Kind::End if picture.is_some() => ends.1 = true,
 				Kind::End => ends.0 = true,
-				Kind::Sei | Kind::Other => {}
+				Kind::Sei | Kind::Delimiter | Kind::Other => {}
 				Kind::Skip => continue,
 			}
 			let size = u32::try_from(nal.len()).map_err(|_| Error::Bitstream("NAL length exceeds u32"))?;
@@ -367,14 +377,14 @@ impl AccessUnit {
 
 /// Which HEVC RASL pictures reference a GOP the decoder does not hold: those of
 /// a BLA, and of a CRA that starts a sequence (`NoRaslOutputFlag`, H.265 8.1.3).
-#[cfg(any(test, target_vendor = "apple"))]
+#[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
 #[derive(Default)]
 pub(crate) struct Rasl {
 	skip: bool,
 	ended: bool,
 }
 
-#[cfg(any(test, target_vendor = "apple"))]
+#[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
 impl Rasl {
 	/// Whether to skip this unit's picture. `restart` means that a random access
 	/// picture here has no usable earlier GOP: a new session or timeline.
@@ -435,6 +445,8 @@ impl EncodedFrame {
 		}
 		let mut picture = None;
 		let mut data = Vec::with_capacity(bytes.len());
+		// Parameter sets follow a delimiter (H.264 7.4.1.2.3, H.265 7.4.2.4.4).
+		let mut headers_at = 0;
 		while !bytes.is_empty() {
 			let (prefix, rest) = bytes
 				.split_at_checked(length_size)
@@ -450,14 +462,18 @@ impl EncodedFrame {
 					bla,
 				} => record_picture(parameters.codec, &mut picture, keyframe, rasl, cra, bla)?,
 				Kind::Set(_) => return Err(Error::Bitstream("expected out-of-band parameter sets")),
-				Kind::Sei | Kind::End | Kind::Other | Kind::Skip => {}
+				Kind::Sei | Kind::Delimiter | Kind::End | Kind::Other | Kind::Skip => {}
 			}
 			if matches!(kind, Kind::Skip) {
 				bytes = rest;
 				continue;
 			}
+			let leading = data.len() == headers_at;
 			data.extend_from_slice(&[0, 0, 0, 1]);
 			data.extend_from_slice(nal);
+			if leading && matches!(kind, Kind::Delimiter) {
+				headers_at = data.len();
+			}
 			bytes = rest;
 		}
 		let keyframe = picture.ok_or(Error::Bitstream("no picture in sample"))?.0;
@@ -471,7 +487,7 @@ impl EncodedFrame {
 				headers.extend_from_slice(&[0, 0, 0, 1]);
 				headers.extend_from_slice(nal);
 			}
-			data.splice(..0, headers);
+			data.splice(headers_at..headers_at, headers);
 		}
 		Ok(Self { data, keyframe })
 	}

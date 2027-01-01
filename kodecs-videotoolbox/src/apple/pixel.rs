@@ -22,9 +22,17 @@ unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 
 impl PixelBuffer {
-	/// Import an existing NV12 buffer without copying. Keep its contents
-	/// immutable while the encoder or other readers are using it.
-	pub fn import(buffer: CFRetained<CVPixelBuffer>) -> Result<Self, Error> {
+	/// Import an existing NV12 buffer without copying.
+	///
+	/// # Safety
+	/// Every visible byte of both planes must be initialized and readable before a safe method can
+	/// read it: a new `CVPixelBuffer` may hold uninitialized memory, which this can't detect.
+	///
+	/// Until every clone of the returned surface is dropped, and every encoder it was submitted to
+	/// has released it, nothing may write to the buffer's planes or change its attachments, on any
+	/// thread or through any other reference, `IOSurface` or texture included. Safe methods read the
+	/// planes from any thread, so a write would race with them.
+	pub unsafe fn import(buffer: CFRetained<CVPixelBuffer>) -> Result<Self, Error> {
 		let surface = Self(buffer);
 		frame_len(surface.width(), surface.height())?;
 		let fmt = CVPixelBufferGetPixelFormatType(&surface.0);
@@ -34,7 +42,11 @@ impl PixelBuffer {
 		Ok(surface)
 	}
 
-	/// Share the Core Video object directly with another framework.
+	/// Share the Core Video object directly with another framework, for reading only. This surface
+	/// may be read from any thread, so the contract of [`Self::import`] holds for the returned
+	/// object and its retains too: write to them only after every clone of this surface is dropped and
+	/// every encoder it was submitted to has released it. Never write to a decoded picture, as the
+	/// decoder may still predict from it.
 	pub fn buffer(&self) -> &CFRetained<CVPixelBuffer> {
 		&self.0
 	}
@@ -66,7 +78,9 @@ impl PixelBuffer {
 			let status = CVPixelBufferCreate(None, width, height, format(range), None, NonNull::from(&mut raw));
 			created("CVPixelBufferCreate", status, raw)?
 		};
-		let surface = Self::import(buffer)?;
+		// SAFETY: nothing else holds this new buffer. The copy below initializes every visible byte
+		// before the surface is read or shared, and an error drops it unread.
+		let surface = unsafe { Self::import(buffer)? };
 		let lock = Lock::new(&surface.0, CVPixelBufferLockFlags(0))?;
 		for (row, src) in lock.rows(width, height)?.zip(bytes.chunks_exact(width)) {
 			// SAFETY: rows checks both plane extents under the lock. This fresh

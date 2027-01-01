@@ -174,8 +174,8 @@ exclude_units = ["kodecs-h264-reference"]
 cache = false
 run = "just semver $QUEST_UNITS"
 
-# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all seven
-# suites daily to cover source changes in the codec crates they call.
+# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs every
+# suite daily to cover source changes in the codec crates they call.
 [tests.miri-alsa]
 tier = "gate"
 os = ["linux"]
@@ -239,6 +239,15 @@ inputs = [
     "rattle/rbsp/",
 ]
 run = "just miri kodecs-nvenc"
+
+# The portable modules, including the callback context, as Miri can't call Apple's frameworks.
+[tests.miri-videotoolbox]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-videotoolbox/"]
+inputs = ["kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+run = "just miri kodecs-videotoolbox"
 
 [tests.miri-vkvideo]
 tier = "gate"

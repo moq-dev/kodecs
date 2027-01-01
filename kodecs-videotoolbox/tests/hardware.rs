@@ -46,7 +46,8 @@ fn roundtrip(profile: Profile, range: Range) {
 		assert!(actual[..w * h].iter().all(|&x| x < 104));
 		assert!(actual[w * h..w * h * 5 / 4].iter().all(|&x| (104..128).contains(&x)));
 		assert!(actual[w * h * 5 / 4..].iter().all(|&x| x > 128));
-		surface = PixelBuffer::import(pixels.buffer().clone()).unwrap();
+		// SAFETY: the decoder is done with this picture, and nothing here writes to it.
+		surface = unsafe { PixelBuffer::import(pixels.buffer().clone()) }.unwrap();
 		assert!(std::ptr::eq(&**surface.buffer(), &**pixels.buffer()));
 	}
 	assert!(decoder.finish().is_empty());
@@ -110,4 +111,28 @@ fn h264_conformance() {
 		}
 		assert_eq!(start, reference.len());
 	}
+}
+
+#[test]
+#[ignore = "requires VideoToolbox hardware"]
+fn errors_keep_reordered_pictures() {
+	// A failure mid-stream must not lose the pictures held for reordering.
+	let stream = conformance::stream("CABA3_SVA_B").unwrap();
+	let archive = conformance::Archive::open(stream).unwrap();
+	let input = archive.bitstream().unwrap();
+	let units = access_units(&input, true).unwrap();
+	let mut decoder = Decoder::new(Codec::H264);
+	let mut frames = Vec::new();
+	let mut held = false;
+	for (i, au) in units.iter(&input).take(6).enumerate() {
+		frames.extend(decoder.decode(au, i as i64).unwrap());
+		held |= frames.len() <= i;
+	}
+	assert!(held, "the stream reorders");
+	let mut broken = units.iter(&input).next().unwrap().to_vec();
+	broken.extend([0, 0, 1, 0x67, 1]);
+	assert!(decoder.decode(&broken, 0).is_err());
+	frames.extend(decoder.finish());
+	let times: Vec<_> = frames.iter().map(|frame| frame.pts).collect();
+	assert_eq!(times, [0, 1, 2, 3, 4, 5]);
 }

@@ -29,16 +29,19 @@ impl<T> Order<T> {
 		self.held.drain(..ready).map(|(_, frame)| frame).collect()
 	}
 
-	/// Restart presentation ordering when a random-access timestamp moves back.
-	/// Any pictures held from the previous timeline are released before the new
-	/// timeline begins. Returns None on the same timeline.
-	pub fn restart_if_earlier(&mut self, time: i64) -> Option<Vec<T>> {
-		if self.last.is_some_and(|last| time < last) {
-			self.last = None;
-			Some(self.held.drain(..).map(|(_, frame)| frame).collect())
-		} else {
-			None
-		}
+	/// Whether a random access picture at this time starts a new timeline. Every picture decoded
+	/// before an AVC IDR or HEVC IRAP (H.265 7.4.2.2) is presented before it, whether already released
+	/// or still held.
+	pub fn restarts(&self, time: i64) -> bool {
+		// Every held picture is at or after the last one released.
+		let latest = self.held.last().map(|&(pts, _)| pts).or(self.last);
+		latest.is_some_and(|latest| time < latest)
+	}
+
+	/// Release every held picture and start a new timeline.
+	pub fn restart(&mut self) -> Vec<T> {
+		self.last = None;
+		self.held.drain(..).map(|(_, frame)| frame).collect()
 	}
 
 	pub fn finish(self) -> Vec<T> {

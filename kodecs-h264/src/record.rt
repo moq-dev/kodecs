@@ -137,12 +137,16 @@ pub(crate) fn hash_sps(it: &Sps, hash: &mut Fnv) {
 
 pub(crate) fn hash_metadata(it: &SpsMetadata, hash: &mut Fnv) {
     let SpsMetadata {
-        profile, constraint_flags, level, id, width, height, frame_mbs_only, log2_max_frame_num, pic_order_cnt, vui,
+        profile, constraint_flags, level, id, chroma_format_idc, bit_depth_luma, bit_depth_chroma, width, height,
+        frame_mbs_only, log2_max_frame_num, pic_order_cnt, vui,
     } = it;
     profile.hash(hash);
     constraint_flags.hash(hash);
     level.hash(hash);
     id.hash(hash);
+    chroma_format_idc.hash(hash);
+    bit_depth_luma.hash(hash);
+    bit_depth_chroma.hash(hash);
     width.hash(hash);
     height.hash(hash);
     frame_mbs_only.hash(hash);

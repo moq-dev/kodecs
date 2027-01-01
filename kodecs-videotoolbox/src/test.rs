@@ -1,4 +1,5 @@
 use super::*;
+use crate::fuzz::{AVC_SPS, HEVC_SPS};
 
 #[test]
 fn validates_config_and_qp_bounds() {
@@ -23,7 +24,7 @@ fn resolve_reports_qp_support_and_limits() {
 
 #[test]
 fn framing_round_trips_avc_and_hevc() {
-	let avc = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 0x83, 0, 0, 0, 1, 0x65, 4];
+	let avc = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 0xc3, 0, 0, 0, 1, 0x65, 4];
 	let parsed = AccessUnit::parse(Codec::H264, &avc).unwrap();
 	assert!(parsed.keyframe);
 	assert_eq!(parsed.sample, [0, 0, 0, 2, 0x65, 4]);
@@ -63,7 +64,7 @@ fn framing_rejects_distinct_parameter_sets() {
 #[test]
 fn framing_drops_extension_and_leading_nals() {
 	let avc = [
-		0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 0x82, 0, 0, 1, 0x0e, 3, 0, 0, 1, 0x65, 4,
+		0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 0xc2, 0, 0, 1, 0x0e, 3, 0, 0, 1, 0x65, 4,
 	];
 	let parsed = AccessUnit::parse(Codec::H264, &avc).unwrap();
 	assert_eq!(parsed.sample, [0, 0, 0, 2, 0x65, 4]);
@@ -122,9 +123,9 @@ fn keeps_a_pps_for_each_id() {
 		(
 			Codec::H264,
 			&[0x67, 1][..],
-			&[0x68, 0x80][..],
-			&[0x68, 0x40][..],
-			&[0x68, 0x41][..],
+			&[0x68, 0xe0][..],
+			&[0x68, 0x58][..],
+			&[0x68, 0x5c][..],
 		),
 		(Codec::H265, &[66, 1, 1], &[68, 1, 0x80], &[68, 1, 0x40], &[68, 1, 0x41]),
 	] {
@@ -148,9 +149,9 @@ fn reads_every_pps_id() {
 	for (codec, header, max) in [(Codec::H264, &[0x68][..], 255u32), (Codec::H265, &[68, 1], 63)] {
 		let nal = |id: u32| {
 			let zeros = (id + 1).ilog2();
-			// The stop bit directly after the code keeps the last byte nonzero.
-			let bits = ((id + 1) << 1 | 1) << (30 - 2 * zeros);
-			let len = (2 * zeros as usize + 2).div_ceil(8);
+			// Then an SPS ID of zero and the stop bit.
+			let bits = ((id + 1) << 2 | 3) << (29 - 2 * zeros);
+			let len = (2 * zeros as usize + 3).div_ceil(8);
 			[header, &bits.to_be_bytes()[..len]].concat()
 		};
 		let nals: Vec<_> = (0..=max).map(nal).collect();
@@ -238,16 +239,18 @@ fn ceiling_only_affects_floor_when_supported() {
 
 #[test]
 fn converts_all_prefix_sizes_and_preserves_non_picture_nals() {
-	for (codec, sets, sei, idr, delta) in [
+	for (codec, delimiter, sets, sei, idr, delta) in [
 		(
 			Codec::H264,
-			vec![&[0x67, 1][..], &[0x68, 0x81]],
+			&[9, 0xf0][..],
+			vec![&[0x67, 1][..], &[0x68, 0xc1]],
 			&[6, 128][..],
 			&[0x65, 1][..],
 			&[0x41, 2][..],
 		),
 		(
 			Codec::H265,
+			&[0x46, 1, 0x50][..],
 			vec![&[64, 1, 2][..], &[66, 1, 3], &[68, 1, 0x84]],
 			&[78, 1, 128][..],
 			&[42, 1, 5][..],
@@ -259,13 +262,18 @@ fn converts_all_prefix_sizes_and_preserves_non_picture_nals() {
 		for (nal, key) in [(idr, true), (delta, false)] {
 			let mut expected = Vec::new();
 			let headers = if key { &sets[..] } else { &[] };
-			for n in headers.iter().copied().chain([sei, nal, nal]) {
+			// The delimiter stays first, with the parameter sets right after it.
+			for n in [delimiter]
+				.into_iter()
+				.chain(headers.iter().copied())
+				.chain([sei, nal, nal])
+			{
 				expected.extend_from_slice(&[0, 0, 0, 1]);
 				expected.extend_from_slice(n);
 			}
 			for width in [1, 2, 4] {
 				let mut sample = Vec::new();
-				for n in [sei, nal, nal] {
+				for n in [delimiter, sei, nal, nal] {
 					sample.extend_from_slice(&(n.len() as u32).to_be_bytes()[4 - width..]);
 					sample.extend_from_slice(n);
 				}
@@ -356,17 +364,7 @@ fn accumulate_replace_and_reuse_parameter_sets() {
 
 #[test]
 fn sps_reorder_and_range() {
-	// AVC Baseline from kodecs-h264's crate example and a two-frame HEVC
-	// B-pyramid from moq-video's presentation-order fixtures.
-	let avc = [
-		0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c, 0x48, 0x99, 0x20,
-	];
-	let hevc = [
-		0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0xa0, 0x20, 0x81, 5, 0x96, 0x56, 0x59, 0x24,
-		0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x0c, 0xb0, 0x0a, 0x48, 0x2f, 0, 7, 0xa1, 0x20, 0, 0xf4,
-		0x24, 0x40,
-	];
-	for (codec, nal, depth) in [(Codec::H264, &avc[..], 0), (Codec::H265, &hevc[..], 2)] {
+	for (codec, nal, depth) in [(Codec::H264, AVC_SPS, 0), (Codec::H265, HEVC_SPS, 2)] {
 		assert_eq!(
 			ParameterSets::from_nals(codec, [nal]).unwrap().sequence().unwrap(),
 			(depth, Range::Video)
@@ -376,56 +374,81 @@ fn sps_reorder_and_range() {
 
 #[test]
 fn malformed_vui_keeps_sequence_metadata() {
-	let avc = [
-		0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c, 0x48, 0x99, 0x20,
-	];
-	for byte in 1..avc.len() {
-		for bit in 0..8 {
-			let mut damaged = avc;
-			damaged[byte] ^= 1 << bit;
-			let strict = kodecs_h264::Sps::parse(&damaged, damaged.len());
-			let metadata = kodecs_h264::SpsMetadata::parse(&damaged, damaged.len());
-			if strict.is_err() && metadata.as_ref().is_ok_and(|m| m.vui.is_err()) {
-				assert_eq!(
-					ParameterSets::from_nals(Codec::H264, [&damaged[..]])
-						.unwrap()
-						.sequence(),
-					Ok((16, Range::Video))
-				);
-				return;
-			}
-		}
+	// This bit damages only the VUI.
+	let mut damaged = AVC_SPS.to_vec();
+	damaged[4] ^= 1;
+	assert!(kodecs_h264::Sps::parse(&damaged, damaged.len()).is_err());
+	let metadata = kodecs_h264::SpsMetadata::parse(&damaged, damaged.len()).unwrap();
+	assert!(metadata.vui.is_err());
+	let sets = ParameterSets::from_nals(Codec::H264, [&damaged[..]]).unwrap();
+	assert_eq!(sets.sequence(), Ok((16, Range::Video)));
+}
+
+/// A High-family AVC SPS for 16x16 pictures whose VUI is cut short.
+fn damaged_high_sps(profile: u8, chroma: u32, luma_minus8: u32, chroma_minus8: u32) -> Vec<u8> {
+	let code = |value: u32| {
+		let text = format!("{:b}", value + 1);
+		"0".repeat(text.len() - 1) + &text
+	};
+	let mut bits = [
+		// The SPS ID and format, with no bypass or scaling matrix.
+		&[0, chroma, luma_minus8, chroma_minus8].map(code).concat(),
+		"00",
+		// The frame number width, picture order count type 2, one reference, and no gaps.
+		&[0, 2, 1].map(code).concat(),
+		"0",
+		// One macroblock each way.
+		&[0, 0].map(code).concat(),
+		// Frames only, 8x8 inference, no cropping, a VUI that ends at once, then the stop bit.
+		"11011",
+	]
+	.concat();
+	while !bits.len().is_multiple_of(8) {
+		bits.push('0');
 	}
-	panic!("fixture has no single-bit malformed-VUI mutation");
+	let bytes = bits.as_bytes().chunks(8);
+	let bytes = bytes.map(|byte| byte.iter().fold(0, |n, bit| n << 1 | (bit - b'0')));
+	[0x67, profile, 0, 10].into_iter().chain(bytes).collect()
+}
+
+#[test]
+fn malformed_vui_still_requires_8_bit_420() {
+	for (profile, chroma, luma, chroma_depth, supported) in [
+		(100, 1, 0, 0, true),
+		(100, 0, 0, 0, false),
+		(110, 1, 0, 0, true),
+		(110, 1, 2, 2, false),
+		(110, 1, 2, 0, false),
+		(110, 1, 0, 2, false),
+		(122, 1, 0, 0, true),
+		(122, 2, 0, 0, false),
+		(122, 2, 2, 2, false),
+	] {
+		let sps = damaged_high_sps(profile, chroma, luma, chroma_depth);
+		let metadata = kodecs_h264::SpsMetadata::parse(&sps, sps.len()).unwrap();
+		assert!(metadata.vui.is_err());
+		assert_eq!((metadata.width, metadata.height), (16, 16));
+		let expected = if supported {
+			Ok((16, Range::Video))
+		} else {
+			Err(Error::Bitstream("expected 8-bit AVC 4:2:0"))
+		};
+		let sets = ParameterSets::from_nals(Codec::H264, [&sps[..]]).unwrap();
+		assert_eq!(sets.sequence(), expected, "profile {profile}");
+	}
 }
 
 #[test]
 fn malformed_hevc_vui_keeps_sequence_metadata() {
-	let hevc = [
-		0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0xa0, 0x20, 0x81, 5, 0x96, 0x56, 0x59, 0x24,
-		0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x0c, 0xb0, 0x0a, 0x48, 0x2f, 0, 7, 0xa1, 0x20, 0, 0xf4,
-		0x24, 0x40,
-	];
-	for byte in 2..hevc.len() {
-		for bit in 0..8 {
-			let mut damaged = hevc;
-			damaged[byte] ^= 1 << bit;
-			let nalu = kodecs_h265::Nalu::new(&damaged, damaged.len());
-			let Ok(nalu) = nalu else { continue };
-			let strict = kodecs_h265::Sps::parse(&nalu);
-			let metadata = kodecs_h265::SpsMetadata::parse(&nalu);
-			if strict.is_err() && metadata.as_ref().is_ok_and(|m| m.vui.is_err()) {
-				assert_eq!(
-					ParameterSets::from_nals(Codec::H265, [&damaged[..]])
-						.unwrap()
-						.sequence(),
-					Ok((2, Range::Video))
-				);
-				return;
-			}
-		}
-	}
-	panic!("fixture has no single-bit malformed-VUI mutation");
+	// This bit damages only the VUI.
+	let mut damaged = HEVC_SPS.to_vec();
+	damaged[27] ^= 1 << 4;
+	let nalu = kodecs_h265::Nalu::new(&damaged, damaged.len()).unwrap();
+	assert!(kodecs_h265::Sps::parse(&nalu).is_err());
+	let metadata = kodecs_h265::SpsMetadata::parse(&nalu).unwrap();
+	assert!(metadata.vui.is_err());
+	let sets = ParameterSets::from_nals(Codec::H265, [&damaged[..]]).unwrap();
+	assert_eq!(sets.sequence(), Ok((2, Range::Video)));
 }
 
 #[test]
@@ -451,8 +474,25 @@ fn bounded_reorder_matches_stable_sort() {
 	assert_eq!(order.push(4, 4, 1), [4]);
 	assert_eq!(order.finish(), [5]);
 	let mut order = order::Order::new();
+	assert!(!order.restarts(i64::MIN));
 	assert_eq!(order.push(100, 100, 0), [100]);
-	assert_eq!(order.restart_if_earlier(100), None);
-	assert_eq!(order.restart_if_earlier(0), Some(vec![]));
+	assert!(!order.restarts(100));
+	assert!(order.restarts(99));
+	assert_eq!(order.restart(), []);
+	assert_eq!(order.push(0, 0, 0), [0]);
+}
+
+#[test]
+fn restarts_before_any_picture_is_released() {
+	let mut order = order::Order::new();
+	// Two pictures within a reorder depth of four, so none has left yet.
+	assert_eq!(order.push(100, 100, 4), []);
+	assert_eq!(order.push(101, 101, 4), []);
+	assert!(!order.restarts(102));
+	// A random access picture follows every earlier picture, the last one held included.
+	assert!(order.restarts(100));
+	assert!(order.restarts(0));
+	assert_eq!(order.restart(), [100, 101]);
+	assert!(!order.restarts(0));
 	assert_eq!(order.push(0, 0, 0), [0]);
 }

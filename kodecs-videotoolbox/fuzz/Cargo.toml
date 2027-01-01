@@ -1,0 +1,29 @@
+# The libFuzzer harness for kodecs-videotoolbox's portable framing and decoder state.
+# `just fuzz videotoolbox_stream` drives it, and fuzz.yml runs it nightly.
+#
+# The target body lives in kodecs-videotoolbox's `fuzz` module, not here: sharing the body is
+# what lets the crate's own tests replay the corpus on stable.
+[package]
+name = "kodecs-videotoolbox-fuzz"
+version = "0.0.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "videotoolbox_stream"
+path = "fuzz_targets/videotoolbox_stream.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+kodecs-videotoolbox = { path = "..", features = ["fuzz"] }
+libfuzzer-sys = "0.4"
+
+# Its own workspace: it builds on nightly, apart from the crates.
+[workspace]

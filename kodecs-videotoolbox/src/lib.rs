@@ -4,8 +4,15 @@
 
 mod config;
 mod framing;
-#[cfg(any(test, target_vendor = "apple"))]
+#[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
+pub mod fuzz;
+#[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
 mod order;
+#[cfg(any(test, target_vendor = "apple"))]
+mod sink;
+#[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
+mod stream;
 
 pub use config::*;
 pub use framing::{AccessUnit, EncodedFrame, ParameterSets};
@@ -53,7 +60,7 @@ pub enum Error {
 	/// The encoder dropped a frame despite the requested policy.
 	#[error("unexpected frame drop")]
 	Dropped,
-	/// The active video session is unavailable until it is reopened after an error.
+	/// An error closed the encoder, which must be reopened.
 	#[error("reopen the session after an error")]
 	Closed,
 }

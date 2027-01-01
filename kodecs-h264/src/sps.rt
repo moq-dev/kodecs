@@ -58,6 +58,12 @@ pub struct SpsMetadata {
     pub level: Level,
     /// Sequence parameter set ID.
     pub id: u8,
+    /// `chroma_format_idc`: 0 monochrome, 1 4:2:0, 2 4:2:2, or 3 4:4:4.
+    pub chroma_format_idc: u8,
+    /// Luma bit depth, in 8..=14.
+    pub bit_depth_luma: u8,
+    /// Chroma bit depth, in 8..=14.
+    pub bit_depth_chroma: u8,
     /// Width after cropping, in luma samples.
     pub width: u32,
     /// Frame height after cropping, in luma samples.
@@ -355,6 +361,9 @@ impl SpsMetadata {
             constraint_flags,
             level,
             id: sps.id,
+            chroma_format_idc: sps.format.chroma_format_idc,
+            bit_depth_luma: sps.format.bit_depth_luma,
+            bit_depth_chroma: sps.format.bit_depth_chroma,
             width,
             height,
             frame_mbs_only: sps.frame.frame_mbs_only,

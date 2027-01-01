@@ -8,14 +8,22 @@ The portable core validates even 4:2:0 dimensions, frame rates, bitrates and
 quantizer bounds. It converts strict Annex-B access units to four-byte AVCC or
 HVCC samples, extracts VPS/SPS/PPS parameter sets, checks for 8-bit 4:2:0, reads the
 presentation reorder depth, then reconstructs self-contained Annex-B keyframes
-from VideoToolbox samples. These helpers and their unit tests run on Linux.
+from VideoToolbox samples. These helpers, the decoder's sequence and reorder state
+and the callback context run on Linux, under unit tests, Miri and a
+[fuzz target](fuzz/README.md).
 
 On Apple targets the synchronous encoder requires hardware acceleration,
 requests no frame reordering, reports the QP and rate controls that the session
 accepted, and supports both CPU I420 uploads and retained NV12 `CVPixelBuffer`
 surfaces. The decoder requests NV12 output and retains each returned pixel
-buffer for zero-copy handoff. Session callbacks finish before a call returns,
-and `Drop` waits for pending callbacks before invalidating the session.
+buffer for zero-copy handoff. An error drops the decoder's session but not the
+pictures already decoded. Session callbacks finish before a call returns, never
+unwind into the framework, and `Drop` waits for pending callbacks before
+invalidating the session.
+
+`PixelBuffer::import` is `unsafe`: the caller promises that its visible pixels
+are initialized and that nothing writes to the buffer while the surface, its
+clones, or an encoder they were submitted to are using it.
 
 Hardware tests are ignored by default because they require Apple Silicon
 VideoToolbox. Nightly lints the crate and runs the other tests on a hosted

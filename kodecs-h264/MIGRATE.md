@@ -1,5 +1,12 @@
 # Migrating kodecs-h264
 
+## kodecs-h264 0.9 -> 0.10
+
+`SpsMetadata` gains `chroma_format_idc`, `bit_depth_luma`, and `bit_depth_chroma`, which tell 8-bit
+4:2:0 from the other formats that a High profile allows. Code that only reads its fields is
+unaffected. Set the new fields where you build one, and end a pattern that lists every field with
+`..`.
+
 ## kodecs-h264 0.6 -> 0.7
 
 ### Decode a whole access unit

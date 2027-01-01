@@ -1,0 +1,215 @@
+//! Test support, enabled by the `fuzz` feature: the fuzz target body and its seeds.
+//!
+//! `videotoolbox_stream` feeds hostile access units through the framing and the decoder's state
+//! over a scripted session. The body lives here rather than in `fuzz/fuzz_targets/` so the tests
+//! replay it on stable, and so it can reach crate-private state.
+//!
+//! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
+
+use std::cell::Cell;
+
+use crate::stream::{Session, Stream};
+use crate::{AccessUnit, Codec, EncodedFrame, Error, ParameterSets, Range};
+
+/// One fuzz target body. It returns how many pictures came out.
+pub type Target = fn(&[u8]) -> usize;
+
+/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+pub const TARGETS: &[(&str, Target)] = &[("videotoolbox_stream", stream)];
+
+/// An input to start fuzzing `target` from.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Seed {
+	/// The target's name in [`TARGETS`].
+	pub target: &'static str,
+	/// The input.
+	pub data: Vec<u8>,
+}
+
+/// An AVC Baseline SPS from kodecs-h264's crate example, which allows no reordering.
+pub(crate) const AVC_SPS: &[u8] = &[
+	0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c, 0x48, 0x99, 0x20,
+];
+
+/// An HEVC Main SPS from moq-video's presentation-order fixtures, which reorders by two.
+pub(crate) const HEVC_SPS: &[u8] = &[
+	0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0xa0, 0x20, 0x81, 5, 0x96, 0x56, 0x59, 0x24,
+	0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x0c, 0xb0, 0x0a, 0x48, 0x2f, 0, 7, 0xa1, 0x20, 0, 0xf4,
+	0x24, 0x40,
+];
+
+/// The last byte of a sample that [`Scripted`] refuses or drops.
+pub(crate) const REFUSED: u8 = 0xfe;
+pub(crate) const DROPPED: u8 = 0xfd;
+
+/// An AVC PPS that [`Scripted`] refuses to open with.
+pub(crate) const UNOPENABLE: &[u8] = &[0x68, 0xc0, 0xfe];
+
+thread_local! {
+	/// Pictures the scripted sessions have decoded on this thread, which number them.
+	static DECODED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A session that decodes any sample but those marked otherwise.
+pub(crate) struct Scripted {
+	codec: Codec,
+	started: bool,
+}
+
+/// Whether a sample holds an AVC IDR or HEVC random access picture.
+fn random_access(codec: Codec, mut sample: &[u8]) -> bool {
+	while let Some((&len, rest)) = sample.split_first_chunk() {
+		let (nal, rest) = rest.split_at(u32::from_be_bytes(len) as usize);
+		if match codec {
+			Codec::H264 => nal[0] & 31 == 5,
+			Codec::H265 => (16..24).contains(&(nal[0] >> 1)),
+		} {
+			return true;
+		}
+		sample = rest;
+	}
+	false
+}
+
+/// A decoded picture, by its order of submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Picture {
+	pub id: usize,
+	pub pts: i64,
+}
+
+impl Session for Scripted {
+	type Picture = Picture;
+
+	fn open(codec: Codec, sets: &ParameterSets, range: Range) -> Result<Self, Error> {
+		assert_eq!(sets.sequence().expect("the SPS was read before opening").1, range);
+		let sets = sets.ordered()?;
+		if codec == Codec::H264 && sets.contains(&UNOPENABLE) {
+			return Err(Error::Hardware);
+		}
+		Ok(Self { codec, started: false })
+	}
+
+	fn submit(&mut self, sample: &[u8], pts: i64) -> Result<Option<Picture>, Error> {
+		assert!(
+			self.started || random_access(self.codec, sample),
+			"started without random access"
+		);
+		self.started = true;
+		match sample.last() {
+			Some(&REFUSED) => Err(Error::Output("scripted refusal")),
+			Some(&DROPPED) => Ok(None),
+			_ => {
+				let id = DECODED.get();
+				DECODED.set(id + 1);
+				Ok(Some(Picture { id, pts }))
+			}
+		}
+	}
+}
+
+/// Decode a list of submissions, as `fuzz/README.md` describes.
+pub fn stream(data: &[u8]) -> usize {
+	let Some((&mode, mut rest)) = data.split_first() else {
+		return 0;
+	};
+	let codec = if mode & 1 == 0 { Codec::H264 } else { Codec::H265 };
+	let width = [1, 2, 3, 4][usize::from(mode >> 2 & 3)];
+	let first = DECODED.get();
+	let mut decoder = Stream::<Scripted>::new(codec, mode & 2 != 0);
+	let mut out = Vec::new();
+	while let Some((&[pts, high, low], tail)) = rest.split_first_chunk() {
+		let len = usize::from(u16::from_be_bytes([high, low])).min(tail.len());
+		let (unit, tail) = tail.split_at(len);
+		rest = tail;
+		framing(codec, unit, width);
+		if let Ok(ready) = decoder.decode(unit, i64::from(pts as i8)) {
+			out.extend(ready);
+		}
+		let held = DECODED.get() - first - out.len();
+		assert!(held <= 16, "holding {held} pictures");
+	}
+	out.extend(decoder.finish());
+	let mut ids: Vec<_> = out.iter().map(|picture| picture.id).collect();
+	ids.sort_unstable();
+	assert!(ids.into_iter().eq(first..DECODED.get()), "lost or repeated a picture");
+	out.len()
+}
+
+/// Read one unit alone, as Annex B and as a sample with `width`-byte lengths.
+fn framing(codec: Codec, data: &[u8], width: usize) {
+	let _ = EncodedFrame::from_sample(&ParameterSets::new(codec), data, width);
+	let Ok(unit) = AccessUnit::parse(codec, data) else {
+		return;
+	};
+	if let Ok((depth, _)) = unit.parameters.sequence() {
+		assert!(depth <= 16, "reorder depth {depth}");
+	}
+	let frame = EncodedFrame::from_sample(&unit.parameters, &unit.sample, 4);
+	if !unit.has_picture || (unit.keyframe && unit.parameters.ordered().is_err()) {
+		assert!(frame.is_err());
+		return;
+	}
+	let frame = frame.expect("a parsed picture converts back");
+	assert_eq!(frame.keyframe, unit.keyframe);
+	let mut again = AccessUnit::parse(codec, &frame.data).expect("a converted picture parses");
+	if !unit.keyframe {
+		// Only a keyframe repeats its parameter sets.
+		assert_eq!(again.parameters, ParameterSets::new(codec));
+		again.parameters = unit.parameters.clone();
+	}
+	assert_eq!(again, unit);
+}
+
+/// Streams of both codecs with reordering, refusals, drops, sequence changes and restarts.
+pub fn seeds() -> Vec<Seed> {
+	let avc_pps: &[u8] = &[0x68, 0xe0];
+	let avc: &[(i8, &[&[u8]])] = &[
+		(0, &[&[9, 0xf0], AVC_SPS, avc_pps, &[6, 0x80], &[0x65, 1]]),
+		(1, &[&[0x41, 1]]),
+		(2, &[&[0x41, REFUSED]]),
+		(3, &[AVC_SPS, avc_pps, &[0x65, 1]]),
+		(4, &[AVC_SPS, UNOPENABLE, &[0x65, 1]]),
+		(0, &[AVC_SPS, avc_pps, &[0x65, 1], &[0x41, 1]]),
+		(1, &[&[0x41, DROPPED]]),
+		(2, &[&[0x67, 1], &[0x65, 1]]),
+	];
+	let (vps, pps): (&[u8], &[u8]) = (&[0x40, 1, 1], &[0x44, 1, 0xc0]);
+	let hevc: &[(i8, &[&[u8]])] = &[
+		(4, &[vps, HEVC_SPS, pps]),
+		(4, &[&[0x46, 1, 0x50], &[0x2a, 1, 4]]),
+		(2, &[&[0x10, 1, 4]]),
+		(8, &[&[2, 1, 4]]),
+		(6, &[&[2, 1, 4], &[0x48, 1]]),
+		(1, &[vps, HEVC_SPS, pps, &[0x2a, 1, 4]]),
+		(0, &[&[0x10, 1, 4]]),
+		(3, &[&[2, 1, REFUSED]]),
+		(9, &[&[0x26, 1, 4]]),
+	];
+	let mut seeds = Vec::new();
+	for (codec, units) in [(0, avc), (1, hevc)] {
+		for options in [0, 2, 4, 12] {
+			let mut data = vec![codec | options];
+			for &(pts, nals) in units {
+				let unit = annex_b(nals);
+				let len = u16::try_from(unit.len()).expect("a seed unit is short");
+				data.push(pts as u8);
+				data.extend(len.to_be_bytes());
+				data.extend(unit);
+			}
+			seeds.push(Seed {
+				target: "videotoolbox_stream",
+				data,
+			});
+		}
+	}
+	seeds
+}
+
+pub(crate) fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
+	nals.iter().flat_map(|nal| [&[0, 0, 0, 1], *nal].concat()).collect()
+}
+
+#[cfg(test)]
+mod test;

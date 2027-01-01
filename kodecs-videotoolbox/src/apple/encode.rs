@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::*;
@@ -10,27 +10,26 @@ use objc2_video_toolbox::*;
 
 use super::{PixelBuffer, check, created, flag, require_hardware};
 use crate::{
-	Applied, Codec, Config, EncodedFrame, Error, FrameDrops, Matrix, ParameterSets, Primaries, Profile, Transfer,
+	Applied, Codec, Config, EncodedFrame, Error, FrameDrops, Matrix, ParameterSets, Primaries, Profile, Transfer, sink,
 };
 
 // These key names work before macOS 13 / iOS 16 without linking newer symbols.
 const MIN_QP: &str = "MinAllowedFrameQP";
 const MAX_QP: &str = "MaxAllowedFrameQP";
 
-struct Sink {
-	codec: Codec,
-	output: Mutex<Option<Result<Option<EncodedFrame>, Error>>>,
-}
+/// A dropped frame reports `None`.
+type Sink = sink::Sink<Codec, Option<EncodedFrame>>;
 
 struct Session {
 	raw: CFRetained<VTCompressionSession>,
-	sink: Box<Sink>,
+	/// The callback context, which outlives `raw`'s last callback.
+	sink: Arc<Sink>,
 }
 
 impl Drop for Session {
 	fn drop(&mut self) {
-		// SAFETY: finish pending output and invalidate before freeing the
-		// stable callback context, including on a partial setup or encode error.
+		// SAFETY: finish pending output and invalidate before releasing the
+		// callback context, including on a partial setup or encode error.
 		unsafe {
 			self.raw.complete_frames(kCMTimeInvalid);
 			self.raw.invalidate();
@@ -54,17 +53,14 @@ impl Encoder {
 	pub fn new(config: Config) -> Result<Self, Error> {
 		config.validate()?;
 		let codec = config.profile.codec();
-		let sink = Box::new(Sink {
-			codec,
-			output: Mutex::default(),
-		});
+		let sink = Sink::new(codec);
 		let mut raw = ptr::null_mut();
 		let codec_type = match codec {
 			Codec::H264 => kCMVideoCodecType_H264,
 			Codec::H265 => kCMVideoCodecType_HEVC,
 		};
 		// SAFETY: the hardware specification is a CFString -> CFBoolean dictionary.
-		// The boxed mutex lives through invalidation and raw receives a Create retain.
+		// The shared sink lives through invalidation and raw receives a Create retain.
 		let raw = unsafe {
 			let require_hardware = CFString::from_static_str("RequireHardwareAcceleratedVideoEncoder");
 			let spec = flag(&require_hardware);
@@ -77,7 +73,7 @@ impl Encoder {
 				None,
 				None,
 				Some(output),
-				ptr::from_ref(&*sink).cast_mut().cast(),
+				sink.context(),
 				NonNull::from(&mut raw),
 			);
 			created("VTCompressionSessionCreate", status, raw)?
@@ -219,14 +215,7 @@ impl Encoder {
 				session.complete_frames(kCMTimeInvalid),
 			)?;
 		}
-		let output = self
-			.session
-			.sink
-			.output
-			.lock()
-			.map_err(|_| Error::Output("encode callback"))?
-			.take()
-			.ok_or(Error::Output("missing encode callback"))??;
+		let output = self.session.sink.take()?;
 		match &output {
 			None if self.applied.rate.frame_drops == FrameDrops::Never => return Err(Error::Dropped),
 			// VideoToolbox does not promise to honor every request.
@@ -269,18 +258,12 @@ unsafe extern "C-unwind" fn output(
 	_: VTEncodeInfoFlags,
 	sample: *mut CMSampleBuffer,
 ) {
-	// SAFETY: Session owns the stable sink until invalidation. VideoToolbox
-	// borrows the sample to us for this callback, including on a worker thread.
-	let sink = unsafe { &*context.cast::<Sink>() };
-	let result = check("encode callback", status).and_then(|()| {
-		// SAFETY: null denotes a drop, otherwise the callback has a live sample.
-		unsafe { sample.as_ref() }.map(|s| unpack(sink.codec, s)).transpose()
-	});
-	if let Ok(mut slot) = sink.output.lock() {
-		*slot = Some(if slot.is_some() {
-			Err(Error::Output("multiple encode callbacks"))
-		} else {
-			result
+	// SAFETY: Session keeps the sink it registered until after invalidation. VideoToolbox
+	// lends the sample to this callback, on any thread, and null denotes a drop.
+	unsafe {
+		Sink::report(context, |&codec| {
+			check("encode callback", status)?;
+			sample.as_ref().map(|sample| unpack(codec, sample)).transpose()
 		});
 	}
 }

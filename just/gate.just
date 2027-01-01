@@ -709,7 +709,7 @@ miri-crates *crates:
 	set -euo pipefail
 	if [[ $# -eq 0 ]]; then
 		set -- kodecs-alsa kodecs-mediacodec kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc \
-			kodecs-vkvideo \
+			kodecs-videotoolbox kodecs-vkvideo \
 			kodecs-aac kodecs-aec kodecs-flv kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-mpegts \
 			kodecs-opus kodecs-rbsp kodecs-rtmp kodecs-rtsp kodecs-srt kodecs-webrtc kodecs-yuv
 	fi
@@ -721,7 +721,8 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa) targets+=("$narrow") ;;
-			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | kodecs-vkvideo) ;;
+			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
+				kodecs-videotoolbox | kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mp4 | kodecs-mpegts | \
 				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
@@ -953,6 +954,13 @@ miri-crates *crates:
 				vkvideo --lib -- mock::test::every_call
 				vkvideo --lib -- mock:: --skip mock::test::a_ --skip mock::test::every_call
 				vkvideo -- --skip mock::
+				;;
+			# Its portable half, which holds the callback context that Apple's frameworks call through.
+			# The fuzz regression replay reads its inputs from disk, which isolation refuses.
+			kodecs-videotoolbox)
+				# Miri runs a binary's tests one at a time, so split off the slow PPS ID sweep.
+				miri kodecs-videotoolbox --lib -- pps_id
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-videotoolbox --lib -- --skip pps_id
 				;;
 			kodecs-nvenc)
 				# Only tests named leaks_* intentionally keep driver-visible memory alive. Among them is

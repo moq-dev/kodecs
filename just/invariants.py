@@ -24,7 +24,7 @@ ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-flv", "kodecs-yuv"}
 ROOT_NO_MORE = {"kodecs-opus", "rattle/rbsp"}
 
 # FFI crates that have yet to get a Miri gate in quest.toml.
-UNMIRI = {"kodecs-mediafoundation", "kodecs-videotoolbox"}
+UNMIRI = {"kodecs-mediafoundation"}
 
 # Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
 # `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.
