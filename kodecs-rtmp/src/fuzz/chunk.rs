@@ -93,7 +93,7 @@ pub(super) fn control(deserializer: &mut ChunkDeserializer, message: &MessagePay
 	match message.to_rtmp_message().map_err(drop)? {
 		RtmpMessage::SetChunkSize { size } => deserializer.set_max_chunk_size(size as usize).map_err(drop),
 		RtmpMessage::Abort { stream_id } => {
-			deserializer.abort(stream_id);
+			deserializer.assembler.abort(stream_id);
 			Ok(())
 		}
 		_ => Ok(()),

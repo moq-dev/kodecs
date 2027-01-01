@@ -9,7 +9,7 @@ const SET_CHUNK_SIZE: u8 = 1;
 
 /// What to send around the data of a message: `first`, then each `size` bytes of the data with `continuation` between
 /// them. The data itself stays with the caller, who can send it to many peers.
-#[derive(Drop)]
+#[derive(Clone, Copy, Drop)]
 pub struct Headers {
     first: [u8; 16],
     first_len: usize,
@@ -18,12 +18,21 @@ pub struct Headers {
     size: usize,
     /// Of the whole message with all of its headers.
     wire_len: usize,
+    ghost some: { 1 ≤ wire_len },
     ghost first_fits: { first_len ≤ 16 },
     ghost continuation_fits: { continuation_len ≤ 5 },
     ghost chunk: { (1 ≤ size) × (size < 2 ^ 31) },
 }
 
 impl Headers {
+    /// Of data that is already in chunks, and at most as long as the largest one.
+    pub fn none(length: usize) -> Headers
+        requires { 1 ≤ length }
+        ensures { result.wire_len ≡ length }
+    {
+        Headers { first: [0; 16], first_len: 0, continuation: [0; 5], continuation_len: 0, size: MAX_CHUNK, wire_len: length }
+    }
+
     pub fn first(&self) -> &[u8] {
         &self.first[..self.first_len]
     }
@@ -41,7 +50,9 @@ impl Headers {
 
     /// The bytes that the message takes with all of its headers.
     #[inline]
-    pub fn wire_len(&self) -> usize {
+    pub fn wire_len(&self) -> usize
+        ensures { result ≡ self.now.wire_len }
+    {
         self.wire_len
     }
 

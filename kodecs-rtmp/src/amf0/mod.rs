@@ -15,7 +15,6 @@ mod serialization;
 pub use deserialization::deserialize;
 pub use errors::{Amf0DeserializationError, Amf0SerializationError};
 pub use serialization::serialize;
-pub(crate) use serialization::serialize_value;
 
 use std::collections::HashMap;
 

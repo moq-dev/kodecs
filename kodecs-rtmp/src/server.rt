@@ -1,9 +1,10 @@
 //! One connection creates one message stream. A refused call leaves the
 //! current stream alone. Only a close of that exact stream is terminal.
-use crate::amf0::{Value, Values, Amf0Error};
-use crate::capabilities::{exact_u32, seconds};
-use crate::chunk::Decoder;
-use crate::link::{Link, Reply};
+use crate::amf0::{Amf0Error, EncodeError, Value, Values};
+use crate::assembler::Assembler;
+use crate::capabilities::{exact_u32, number, seconds};
+use crate::connect::object;
+use crate::link::{begin_command, connect_status, Link, Reply};
 use crate::messages::{AUDIO, VIDEO, route, Bandwidth, Control, Fault, Route};
 
 /// The one message stream that a connection can create.
@@ -42,8 +43,6 @@ enum ServerAction<'a> {
 #[derive(Clone, Copy, Drop)]
 pub enum ServerEvent<'a> {
     Nothing,
-    /// The peer aborted the message at this [`crate::chunk::Run::index`], whose header promised this length.
-    Dropped(usize, usize),
     Audio,
     Video,
     Data,
@@ -90,7 +89,7 @@ impl ServerSession {
     }
 
     /// Does what a message asks, and appends the answer.
-    pub fn receive<'a>(&mut self, link: &mut Link, decoder: &mut Decoder, kind: u8, stream: u32, data: &'a [u8], now: u32) -> Result<ServerEvent<'a>, Fault>
+    pub fn receive<'a>(&mut self, link: &mut Link, input: &mut Assembler, kind: u8, stream: u32, data: &'a [u8], now: u32) -> Result<ServerEvent<'a>, Fault>
     {
         // Media means nothing before the request and after the close.
         let streaming = self.streaming(stream);
@@ -101,10 +100,10 @@ impl ServerSession {
         }
         Ok(match route(kind, data)? {
             Route::Data if streaming => ServerEvent::Data,
-            Route::Control(control) => match link.control(decoder, control, now)? {
-                Some((index, length)) => ServerEvent::Dropped(index, length),
-                None => ServerEvent::Nothing,
-            },
+            Route::Control(control) => {
+                link.control(input, control, now)?;
+                ServerEvent::Nothing
+            }
             Route::Command(name, id, object, args) => {
                 match self.handle(stream, name, id, args).map_err(|error| Fault::Amf0(error))? {
                     ServerAction::Ignore => ServerEvent::Nothing,
@@ -224,6 +223,23 @@ impl ServerSession {
 
 // Fixed protocol descriptions never interpolate an untrusted app or key, so even the longest AMF0 string leaves the
 // length of a reply as it is.
+
+/// Accepts `connect`, whose transaction and encoding these are. `properties` is an object with what the application says.
+pub fn accept_connect(link: &mut Link, id: u64, encoding: u64, properties: &[u8], now: u32) -> Result<(), Fault> {
+    let mut data = Vec::new();
+    connected(id, encoding, properties, &mut data).map_err(|error| Fault::Encode(error))?;
+    link.send(Reply::Command(&data), now, 0, false)
+}
+
+fn connected(id: u64, encoding: u64, properties: &[u8], out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    begin_command("_result", id, out)?;
+    let ours = [
+        ("fmsVer", Some(Value::Utf8String("FMS/3,0,1,1233"))),
+        ("capabilities", Some(Value::Number(number(31)))),
+    ];
+    object(&ours, properties, out)?;
+    connect_status(encoding, out)
+}
 
 // The stream begins before its first status, and user control goes to message stream 0 (RTMP 6.2 and 7.2.2.1).
 fn begin(link: &mut Link, now: u32) -> Result<(), Fault> {

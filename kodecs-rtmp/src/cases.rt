@@ -1,7 +1,8 @@
 //! Interpreter traces for the permanent wire vectors, including network read boundaries.
 
 use crate::amf0::{self, Amf0Error, EncodeError, Properties, Value, Values, MAX_DEPTH};
-use crate::chunk::{ChunkError, Decoder};
+use crate::assembler::{Assembler, Slab};
+use crate::chunk::{ChunkError, Run};
 use crate::handshake::{Handshake, HandshakeError, RANDOM};
 use crate::link::frame;
 use crate::serializer::{Encoder, Headers};
@@ -225,40 +226,37 @@ pub fn chunks(bytes: &[u8]) -> Trace {
 }
 
 fn decode_chunks(bytes: &[u8], seed: u8, out: &mut Vec<u8>) {
-    let mut decoder = Decoder::new();
+    let mut input = Assembler::new();
     let mut pending = Vec::new();
-    // What came of each chunk stream's message.
-    let mut unfinished: Vec<Vec<u8>> = Vec::new();
+    // The buffer of the last message that nobody reads any more.
+    let mut released = Vec::new();
     let mut pieces = Pieces { rest: bytes, seed: seed as u32 };
     'pieces: loop {
         let _ = pending.try_extend_from_slice(pieces.next());
         // Each run has a header, so there are fewer than bytes.
         'runs: for _ in 0..bytes.len() {
-            match decoder.next(&pending) {
+            match input.next(&pending) {
                 Ok(Some(run)) => {
-                    let end = decoder.consumed();
-                    let index = run.index();
-                    if index >= unfinished.len() {
-                        if unfinished.try_push(Vec::new()).is_err() { return; }
-                    }
-                    if index >= unfinished.len() {
-                        return;
-                    }
-                    let mut data = mem::take(&mut unfinished[index]);
-                    unchunk(&pending[run.start()..end], run.size(), run.gap(), &mut data);
-                    if run.is_complete() {
-                        let _ = out.try_push(1);
-                        put(out, run.timestamp());
-                        put(out, run.stream());
-                        let _ = out.try_push(run.kind());
-                        put_bytes(out, &data);
-                        if let Some(index) = follow(&mut decoder, run.kind(), &data, out) {
-                            if index < unfinished.len() {
-                                unfinished[index] = Vec::new();
-                            }
-                        }
+                    let end = input.consumed();
+                    let data = &pending[run.start()..end];
+                    if run.is_direct() {
+                        put_run(&run, data, out);
+                        follow(&mut input, run.kind(), data, out);
                     } else {
-                        unfinished[index] = data;
+                        let spare = match input.slab(&run) {
+                            Ok(Slab::Reuse(_)) => mem::take(&mut released),
+                            Ok(Slab::Keep | Slab::Clear) => Vec::new(),
+                            Err(error) => return put_chunk_error(error, out),
+                        };
+                        match input.append(&run, data, spare) {
+                            Ok(Some(whole)) => {
+                                put_run(&run, &whole.data, out);
+                                follow(&mut input, run.kind(), &whole.data, out);
+                                if whole.slab.is_some() { released = whole.data; }
+                            }
+                            Ok(None) => {}
+                            Err(error) => return put_chunk_error(error, out),
+                        }
                     }
                     let remaining = pending.len() - end;
                     pending.copy_within(end.., 0);
@@ -268,7 +266,7 @@ fn decode_chunks(bytes: &[u8], seed: u8, out: &mut Vec<u8>) {
                 Err(error) => {
                     put_chunk_error(error, out);
                     // From here on there is only this error.
-                    if let Err(error) = decoder.next(&[]) {
+                    if let Err(error) = input.next(&[]) {
                         put_chunk_error(error, out);
                     }
                     return;
@@ -279,33 +277,27 @@ fn decode_chunks(bytes: &[u8], seed: u8, out: &mut Vec<u8>) {
             break;
         }
     }
-    put(out, decoder.max_chunk() as u32);
+    put(out, input.max_chunk() as u32);
 }
 
-/// Copies the data of a run without the headers between its chunks.
-fn unchunk(run: &[u8], size: usize, gap: usize, data: &mut Vec<u8>) {
-    let mut rest = run;
-    'chunks: loop {
-        let (chunk, after) = rest.split_at(rest.len().min(size));
-    let _ = data.try_extend_from_slice(chunk);
-        if after.is_empty() || size == 0 {
-            break;
-        }
-        rest = &after[gap.min(after.len())..];
-    }
+fn put_run(run: &Run, data: &[u8], out: &mut Vec<u8>) {
+    let _ = out.try_push(1);
+    put(out, run.timestamp());
+    put(out, run.stream());
+    let _ = out.try_push(run.kind());
+    put_bytes(out, data);
 }
 
-/// Does what a session does for `SetChunkSize` and `Abort`, and gives what the latter forgets.
-fn follow(decoder: &mut Decoder, kind: u8, data: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+/// Does what a session does for `SetChunkSize` and `Abort`.
+fn follow(input: &mut Assembler, kind: u8, data: &[u8], out: &mut Vec<u8>) {
     if let &[a, b, c, d] = data {
         let number = u32::from_be_bytes([a, b, c, d]);
         if kind == 1 {
-            let _ = out.try_push(if decoder.set_max_chunk(number as usize) { 1 } else { 0 });
+            let _ = out.try_push(if input.set_max_chunk(number as usize) { 1 } else { 0 });
         } else if kind == 2 {
-            return Some(decoder.abort(number)?.0);
+            input.abort(number);
         }
     }
-    None
 }
 
 fn put_chunk_error(error: ChunkError, out: &mut Vec<u8>) {

@@ -58,9 +58,16 @@ impl<'a> Values<'a> {
 			api::Amf0Error::UnknownMarker(marker) => Error::UnknownMarker { marker },
 			api::Amf0Error::UnexpectedEof => Error::UnexpectedEof,
 			api::Amf0Error::InvalidString(len, remaining) => {
-				// Recreate the public Utf8Error from exactly the rejected string or name.
-				let end = bytes.len() - remaining;
-				Error::StringParseError(std::str::from_utf8(&bytes[end - len..end]).unwrap_err())
+				// Recreate the public Utf8Error from exactly the rejected string or name. Callers that
+				// cannot cite the message pass no bytes.
+				let rejected = bytes.len().checked_sub(remaining).and_then(|end| {
+					let start = end.checked_sub(len)?;
+					std::str::from_utf8(bytes.get(start..end)?).err()
+				});
+				match rejected {
+					Some(error) => Error::StringParseError(error),
+					None => Error::BufferReadError(std::io::ErrorKind::InvalidData.into()),
+				}
 			}
 			api::Amf0Error::OutOfMemory => Error::OutOfMemory,
 		}

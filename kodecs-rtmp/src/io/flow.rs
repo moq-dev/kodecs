@@ -10,9 +10,7 @@ const NOW: u32 = 3;
 
 /// Applies a control message, and returns what it was answered with.
 fn control(io: &mut Io, message: Control) -> Vec<u8> {
-	if let Some((index, length)) = io.respond(|link, decoder| link.control(decoder, message, NOW)).unwrap() {
-		io.dropped(index, length);
-	}
+	io.respond(|link, input| link.control(input, message, NOW)).unwrap();
 	flush(io)
 }
 

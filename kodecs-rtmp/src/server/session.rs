@@ -1,10 +1,9 @@
 use super::{Config, Connect, Message, PlayOptions, PlayStart};
-use crate::amf0::{Amf0SerializationError, Amf0Value, serialize_value};
+use crate::amf0::{Amf0Value, serialize};
 use crate::api::{self, ServerEvent, ServerSession};
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
-use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
 
@@ -94,16 +93,12 @@ impl Session {
 			message_stream_id,
 			data,
 		} = payload;
-		let event = self.io.answer(&data, |link, decoder| {
+		let event = self.io.answer(&data, |link, input| {
 			self.core
-				.receive(link, decoder, type_id, message_stream_id, &data, now.value)
+				.receive(link, input, type_id, message_stream_id, &data, now.value)
 		})?;
 		let (key, kind) = match event {
 			ServerEvent::Nothing => return Ok(None),
-			ServerEvent::Dropped(index, length) => {
-				self.io.dropped(index, length);
-				return Ok(None);
-			}
 			ServerEvent::Connect(id, object) => {
 				self.connect(id, object, now)?;
 				return Ok(None);
@@ -152,17 +147,12 @@ impl Session {
 		let connect = Connect::parse(object)
 			.map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?
 			.ok_or(Error::NoAppName)?;
-		let mut properties = HashMap::from([
-			("fmsVer".to_owned(), Amf0Value::Utf8String("FMS/3,0,1,1233".to_owned())),
-			("capabilities".to_owned(), Amf0Value::Number(31.0)),
-		]);
-		properties.extend(mem::take(&mut self.config.connect_properties));
-		let mut result = Vec::new();
-		api::begin_command("_result", id, &mut result).map_err(Amf0SerializationError::encode)?;
-		serialize_value(&Amf0Value::Object(properties), &mut result)?;
-		api::connect_status(connect.object_encoding.to_bits(), &mut result).map_err(Amf0SerializationError::encode)?;
-		self.connect = Some(connect);
+		let properties = Amf0Value::Object(mem::take(&mut self.config.connect_properties));
+		let properties = serialize(&vec![properties])?;
+		let encoding = connect.object_encoding.to_bits();
 		self.io
-			.respond(|link, _| link.send(api::Reply::Command(&result), now.value, 0, false))
+			.respond(|link, _| api::accept_connect(link, id, encoding, &properties, now.value))?;
+		self.connect = Some(connect);
+		Ok(())
 	}
 }

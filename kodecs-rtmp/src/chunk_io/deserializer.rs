@@ -1,4 +1,4 @@
-use crate::api::{ChunkError, Decoder, Pool, Run};
+use crate::api::{Assembler, ChunkError, Slab, Whole};
 use crate::chunk_io::ChunkDeserializationError;
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
@@ -13,60 +13,15 @@ const MAX_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(any(test, feature = "fuzz"))]
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
-/// The released frames that Rattle's pool counts, one per power-of-two size. Smaller frames
-/// cannot evict a keyframe, and a slightly larger or smaller keyframe can reuse its storage.
-struct Slabs {
-	idle: Vec<Bytes>,
-	pool: Pool,
-}
-
-impl Default for Slabs {
-	fn default() -> Self {
-		Self {
-			idle: Vec::new(),
-			pool: Pool::new(),
-		}
-	}
-}
-
-impl Slabs {
-	fn take(&mut self, length: usize) -> BytesMut {
-		let Some(size) = self.pool.take(length) else {
-			return BytesMut::new();
-		};
-		// A caller or a downstream viewer may still hold the previous frame.
-		let Ok(mut slab) = mem::take(&mut self.idle[size.ilog2() as usize]).try_into_mut() else {
-			return BytesMut::new();
-		};
-		debug_assert_eq!(slab.capacity(), size);
-		self.pool.hold(size, length);
-		slab.clear();
-		slab
-	}
-
-	fn finish(&mut self, data: BytesMut) -> Bytes {
-		let size = data.capacity();
-		let data = data.freeze();
-		if self.pool.finish(size, data.len()) {
-			let index = size.ilog2() as usize;
-			if self.idle.len() <= index {
-				self.idle.resize_with(index + 1, Bytes::new);
-			}
-			self.idle[index] = data.clone();
-		}
-		data
-	}
-}
-
-/// Rattle owns chunk history, reservations and where each payload lies in the input.
-/// Rust owns the bytes, so payloads can share them with the caller.
+/// Rattle owns chunk history, reservations and the bytes of unfinished messages. Rust owns the
+/// input and the whole messages, so payloads can share them with the caller.
 pub(crate) struct ChunkDeserializer {
-	pub(crate) decoder: Decoder,
+	pub(crate) assembler: Assembler,
 	/// Unread input. Dropped on a fatal error, which refuses any more.
 	buffer: Option<BytesMut>,
-	/// What came of each chunk stream's incomplete message, by [`Run::index`].
-	assemblies: Vec<BytesMut>,
-	slabs: Slabs,
+	/// The last message of each power-of-two size, where Rattle says. Smaller frames cannot evict
+	/// a keyframe, and a slightly larger or smaller keyframe can reuse its storage.
+	released: Vec<Bytes>,
 }
 
 impl Default for ChunkDeserializer {
@@ -78,10 +33,9 @@ impl Default for ChunkDeserializer {
 impl ChunkDeserializer {
 	pub(crate) fn new() -> Self {
 		Self {
-			decoder: Decoder::new(),
+			assembler: Assembler::new(),
 			buffer: Some(BytesMut::with_capacity(4096)),
-			assemblies: Vec::new(),
-			slabs: Slabs::default(),
+			released: Vec::new(),
 		}
 	}
 
@@ -95,10 +49,9 @@ impl ChunkDeserializer {
 	) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
 		let result = self.push(bytes).and_then(|()| self.read_message());
 		if result.is_err() {
-			self.decoder.poison();
+			self.assembler.poison();
 			self.buffer = None;
-			self.assemblies = Vec::new();
-			self.slabs = Slabs::default();
+			self.released = Vec::new();
 		}
 		result
 	}
@@ -115,42 +68,33 @@ impl ChunkDeserializer {
 
 	fn read_message(&mut self) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
 		let buffer = self.buffer.as_mut().ok_or(ChunkDeserializationError::Poisoned)?;
-		while let Some(run) = self.decoder.next(buffer)? {
-			let end = self.decoder.consumed();
+		while let Some(run) = self.assembler.next(buffer)? {
+			let end = self.assembler.consumed();
 			let data = if run.is_direct() {
 				buffer.advance(run.start());
 				buffer.split_to(end - run.start()).freeze()
 			} else {
-				// The decoder has already released the reservation of a complete message.
-				let reserved = self.decoder.charged() + if run.is_complete() { run.length() } else { 0 };
-				let index = run.index();
-				if self.assemblies.len() <= index {
-					self.assemblies.resize_with(index + 1, BytesMut::new);
-				}
-				if self.assemblies[index].is_empty() {
-					// The declaration fits. Discard cached capacity before it could
-					// deny a legitimate reservation.
-					if self.slabs.pool.crowded(reserved) {
-						self.slabs.idle.clear();
-						self.slabs.pool.clear();
-						trim(&self.decoder, &self.slabs.pool, &mut self.assemblies);
+				let spare = match self.assembler.slab(&run)? {
+					Slab::Keep => Vec::new(),
+					Slab::Clear => {
+						self.released.clear();
+						Vec::new()
 					}
-					self.assemblies[index] = self.slabs.take(run.length());
-				}
-				let data = &mut self.assemblies[index];
-				if let Some(capacity) = self
-					.slabs
-					.pool
-					.grow(data.capacity(), run.received(), run.length(), reserved)
-				{
-					*data = moved(data, capacity);
-				}
-				append(data, &run, &buffer[run.start()..end]);
+					Slab::Reuse(place) => reclaim(&mut self.released[place]),
+				};
+				let whole = self.assembler.append(&run, &buffer[run.start()..end], spare)?;
 				buffer.advance(end);
-				if !run.is_complete() {
+				let Some(Whole { data, slab }) = whole else {
 					continue;
+				};
+				let data = Bytes::from(data);
+				if let Some(place) = slab {
+					if self.released.len() <= place {
+						self.released.resize_with(place + 1, Bytes::new);
+					}
+					self.released[place] = data.clone();
 				}
-				self.slabs.finish(mem::take(data))
+				data
 			};
 			return Ok(Some(MessagePayload {
 				timestamp: RtmpTimestamp::new(run.timestamp()),
@@ -164,33 +108,21 @@ impl ChunkDeserializer {
 
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn set_max_chunk_size(&mut self, chunk_size: usize) -> Result<(), ChunkDeserializationError> {
-		self.decoder
+		self.assembler
 			.set_max_chunk(chunk_size)
 			.then_some(())
 			.ok_or(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size })
 	}
 
-	/// Discard the bytes of the message the decoder aborted, by its [`Run::index`] and declared length.
-	pub(crate) fn dropped(&mut self, index: usize, length: usize) {
-		let data = mem::take(&mut self.assemblies[index]);
-		self.slabs.pool.release(data.capacity(), length);
-	}
-
-	/// Discard an incomplete payload but retain header history.
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn abort(&mut self, csid: u32) {
-		if let Some((index, length)) = self.decoder.abort(csid) {
-			self.dropped(index, length);
-		}
-	}
-
 	/// Each incomplete message's chunk stream, declared length and bytes.
 	#[cfg(any(test, feature = "fuzz"))]
-	fn assemblies(&self) -> impl Iterator<Item = (u32, usize, &BytesMut)> {
-		self.assemblies.iter().enumerate().filter_map(|(index, data)| {
-			let (csid, length, received) = self.decoder.stream_info(index).unwrap();
+	fn assemblies(&self) -> impl Iterator<Item = (u32, usize, &[u8], usize)> {
+		(0..self.assembler.stream_count()).filter_map(|index| {
+			let (csid, length, received) = self.assembler.stream_info(index).unwrap();
+			let (data, capacity) = self.assembler.part(index).unwrap_or_default();
 			assert_eq!(received, data.len(), "the decoder lost track of its bytes");
-			(length != 0).then_some((csid, length, data))
+			assert!(!data.is_empty() || capacity == 0, "an empty assembly kept its buffer");
+			(length != 0).then_some((csid, length, data, capacity))
 		})
 	}
 
@@ -201,53 +133,39 @@ impl ChunkDeserializer {
 				.as_ref()
 				.is_none_or(|buffer| buffer.len() <= MAX_INPUT_BYTES)
 		);
-		assert!(self.decoder.stream_count() <= MAX_CHUNK_STREAMS);
-		assert!(self.assemblies.len() <= self.decoder.stream_count());
+		assert!(self.assembler.stream_count() <= MAX_CHUNK_STREAMS);
 		let mut charged = 0;
 		let mut extra = 0;
-		for (index, slab) in self.slabs.idle.iter().enumerate() {
-			if !slab.is_empty() {
-				assert_eq!(slab.len().next_power_of_two(), 1 << index);
-				extra += 1 << index;
+		for (place, data) in self.released.iter().enumerate() {
+			if !data.is_empty() {
+				assert_eq!(data.len().next_power_of_two(), 1 << place);
+				extra += 1 << place;
 			}
 		}
-		for data in &self.assemblies {
-			assert!(!data.is_empty() || data.capacity() == 0);
-		}
-		for (_, length, data) in self.assemblies() {
+		for (_, length, data, capacity) in self.assemblies() {
 			assert!(data.len() < length, "a complete message stayed buffered");
-			assert!(data.capacity() <= length.next_power_of_two());
+			assert!(capacity <= length.next_power_of_two());
 			charged += length;
-			extra += data.capacity().saturating_sub(length);
+			extra += capacity.saturating_sub(length);
 		}
-		assert_eq!(charged, self.decoder.charged(), "assemblies disagree with their charge");
-		assert_eq!(extra, self.slabs.pool.extra());
+		assert_eq!(
+			charged,
+			self.assembler.charged(),
+			"assemblies disagree with their charge"
+		);
+		assert_eq!(extra, self.assembler.extra());
 		assert!(charged + extra <= MAX_ASSEMBLY_BYTES);
 	}
 }
 
-/// Make room for declared lengths even when other streams borrowed oversized slabs.
-fn trim(decoder: &Decoder, pool: &Pool, assemblies: &mut [BytesMut]) {
-	for (index, data) in assemblies.iter_mut().enumerate().filter(|(_, data)| !data.is_empty()) {
-		let (_, length, _) = decoder.stream_info(index).expect("an assembly has a chunk stream");
-		if let Some(capacity) = pool.trim(data.capacity(), length, data.len()) {
-			*data = moved(data, capacity);
-		}
-	}
-}
-
-/// The same bytes in storage of another size. Only copies what peers actually sent.
-fn moved(data: &[u8], capacity: usize) -> BytesMut {
-	let mut slab = BytesMut::with_capacity(capacity);
-	slab.extend_from_slice(data);
-	slab
-}
-
-/// Copy a run's payload without the headers between its chunks.
-fn append(data: &mut BytesMut, run: &Run, bytes: &[u8]) {
-	for chunk in bytes.chunks(run.size() + run.gap()) {
-		data.extend_from_slice(&chunk[..chunk.len().min(run.size())]);
-	}
+/// The storage of a released message, unless a caller or a downstream viewer still holds it.
+fn reclaim(released: &mut Bytes) -> Vec<u8> {
+	let Ok(mut data) = mem::take(released).try_into_mut() else {
+		return Vec::new();
+	};
+	// An empty buffer moves back into a vector without a copy.
+	data.clear();
+	data.into()
 }
 
 impl From<ChunkError> for ChunkDeserializationError {

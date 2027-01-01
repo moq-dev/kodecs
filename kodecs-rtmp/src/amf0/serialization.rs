@@ -3,43 +3,53 @@
 
 use super::Amf0Value;
 use super::errors::Amf0SerializationError;
-use crate::api;
+use crate::api::{self, Item};
 
 /// Serializes values into an amf0 encoded vector of bytes
+#[expect(
+	clippy::ptr_arg,
+	reason = "a slice would break callers that pass this function or convert to its argument"
+)]
 pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationError> {
-	let mut bytes = vec![];
-	for value in values {
-		serialize_value(value, &mut bytes)?;
+	let mut writer = api::Writer::new();
+	let mut pending = Vec::new();
+	push(&mut pending, values.iter().map(|value| ("", value)))?;
+	while let Some((name, value)) = pending.pop() {
+		let item = match value {
+			Amf0Value::Number(value) => Item::Number(value.to_bits()),
+			Amf0Value::Boolean(value) => Item::Boolean(*value),
+			Amf0Value::Utf8String(value) => Item::Utf8String(value),
+			Amf0Value::Object(properties) => {
+				push(
+					&mut pending,
+					properties.iter().map(|(name, value)| (name.as_str(), value)),
+				)?;
+				Item::Object(properties.len())
+			}
+			Amf0Value::StrictArray(values) => {
+				push(&mut pending, values.iter().map(|value| ("", value)))?;
+				Item::StrictArray(values.len())
+			}
+			Amf0Value::Null => Item::Null,
+			Amf0Value::Undefined => Item::Undefined,
+		};
+		writer.put(name, item).map_err(Amf0SerializationError::encode)?;
 	}
-
-	Ok(bytes)
+	writer.finish().map_err(Amf0SerializationError::encode)
 }
 
-pub(crate) fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
-	let scalar = match value {
-		Amf0Value::Boolean(value) => api::Value::Boolean(*value),
-		Amf0Value::Null => api::Value::Null,
-		Amf0Value::Undefined => api::Value::Undefined,
-		Amf0Value::Number(value) => api::Value::Number(value.to_bits()),
-		Amf0Value::Utf8String(value) => api::Value::Utf8String(value),
-		Amf0Value::Object(properties) => {
-			api::begin_object(bytes).map_err(Amf0SerializationError::encode)?;
-			for (name, value) in properties {
-				api::encode_string(name, bytes).map_err(Amf0SerializationError::encode)?;
-				serialize_value(value, bytes)?;
-			}
-			api::end_object(bytes).map_err(Amf0SerializationError::encode)?;
-			return Ok(());
-		}
-		Amf0Value::StrictArray(values) => {
-			api::begin_array(values.len() as u32, bytes).map_err(Amf0SerializationError::encode)?;
-			for value in values {
-				serialize_value(value, bytes)?;
-			}
-			return Ok(());
-		}
-	};
-	api::encode(scalar, 0, bytes).map_err(Amf0SerializationError::encode)
+/// Puts `values` before those pending, the first of them last.
+fn push<'a>(
+	pending: &mut Vec<(&'a str, &'a Amf0Value)>,
+	values: impl ExactSizeIterator<Item = (&'a str, &'a Amf0Value)>,
+) -> Result<(), Amf0SerializationError> {
+	let start = pending.len();
+	pending
+		.try_reserve(values.len())
+		.map_err(|_| Amf0SerializationError::OutOfMemory)?;
+	pending.extend(values);
+	pending[start..].reverse();
+	Ok(())
 }
 
 impl Amf0SerializationError {
@@ -47,7 +57,7 @@ impl Amf0SerializationError {
 		match error {
 			api::EncodeError::StringTooLong => Self::NormalStringTooLong,
 			api::EncodeError::OutOfMemory => Self::OutOfMemory,
-			api::EncodeError::Invalid(_) => unreachable!("only scalars and names cross the owned encoder boundary"),
+			api::EncodeError::Invalid(_) => Self::InvalidContainer,
 		}
 	}
 }

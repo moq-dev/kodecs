@@ -1,4 +1,4 @@
-//! How large the buffers of unfinished messages are. The caller has their bytes, and keeps one released buffer for each
+//! How large the buffers of unfinished messages are. [`crate::assembler`] has their bytes, and its caller keeps one released buffer for each
 //! power of two, which a message of up to that length reuses. All of it fits what [`crate::chunk::MAX_ASSEMBLY`] leaves.
 use crate::chunk::MAX_ASSEMBLY;
 

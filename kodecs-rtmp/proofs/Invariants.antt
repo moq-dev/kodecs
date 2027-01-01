@@ -13,9 +13,10 @@ from Rattle.kodecs_rtmp.crate.given use
     cases-amf0_encoded-given, cases-decode_chunks-given, cases-handshake-given, cases-put_properties-given,
     cases-put_properties-size-type, cases-put_value-size-type, cases-put_values-given, cases-put_values-size-type,
     cases-serializer-given,
-    chunk-follow-given, cases-unchunk-given
-from Rattle.kodecs_rtmp.specs use Sound
-from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
+    chunk-follow-given, assembler-unchunk-given, assembler-impl-Assembler-trim-given, assembler-impl-Assembler-append-given,
+    connect-object-given, outgoing-impl-Outgoing-sent-given, amf0-impl-Writer-ends-given
+from Rattle.kodecs_rtmp.specs use inside, Sound, wire
+from RattleGenerated.Prelude use ⊤, drop, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
 
 -- ---- AMF0: a container at depth 64 is refused, so each step into one is a step towards 0
 
@@ -105,13 +106,36 @@ cases-handshake = record { pieces = λ _. ⊤; pieces-measure = λ now. length n
 
 abbrev pub cases-decode_chunks {𝓁} : cases-decode_chunks-given {𝓁, _}
 cases-decode_chunks = record {
-  pieces = λ now. Sound now.decoder;
+  pieces = λ now. Sound now.input.decoder;
   pieces-measure = λ now. length now.pieces.rest.now;
-  runs = λ now. Sound now.decoder;
+  runs = λ now. Sound now.input.decoder;
 }
 
-abbrev pub cases-unchunk {𝓁} : cases-unchunk-given {𝓁, _}
-cases-unchunk = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
+abbrev pub assembler-unchunk {𝓁} : assembler-unchunk-given {𝓁, _}
+assembler-unchunk = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
+
+abbrev pub assembler-impl-Assembler-trim {𝓁} : assembler-impl-Assembler-trim-given {𝓁, _}
+assembler-impl-Assembler-trim = record { parts = λ _. ⊤; parts-measure = λ now. length now.self.parts - now.i }
+
+abbrev pub assembler-impl-Assembler-append {𝓁} : assembler-impl-Assembler-append-given {𝓁, _}
+assembler-impl-Assembler-append = record { parts = λ _. ⊤; parts-measure = λ now. now.index + 1 - length now.self.parts }
+
+abbrev pub connect-object {𝓁} : connect-object-given {𝓁, _}
+connect-object = record { ours = λ _. ⊤; ours-measure = λ now. length now.ours - now.i }
+
+abbrev pub outgoing-impl-Outgoing-sent {𝓁} : outgoing-impl-Outgoing-sent-given {𝓁, _}
+outgoing-impl-Outgoing-sent = record {
+  packets = λ now.
+    (now.self.old.done ≤ length now.self.old.packets)
+    × (now.self.old.cursor.queued + now.self.old.cursor.offset ≡ wire (drop now.self.old.done now.self.old.packets))
+    × inside now.self.old.cursor.offset (drop now.self.old.done now.self.old.packets)
+    × (now.left ≤ now.self.old.cursor.queued)
+    × (now.self.old.cursor.queued + now.count ≡ now.args.self.old.cursor.queued + now.left);
+  packets-measure = λ now. now.left;
+}
+
+abbrev pub amf0-impl-Writer-ends {𝓁} : amf0-impl-Writer-ends-given {𝓁, _}
+amf0-impl-Writer-ends = record { closing = λ _. ⊤; closing-measure = λ now. length now.self.«open» }
 
 abbrev pub link-frame {𝓁} : link-frame-given {𝓁, _}
 link-frame = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }

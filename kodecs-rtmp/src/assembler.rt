@@ -1,0 +1,194 @@
+//! Messages from their runs of chunks. The caller has the input and shares it with a message of one chunk. It also keeps
+//! the buffers of whole messages, as only it knows when nobody reads one any more. We own the bytes of all others.
+use crate::chunk::{ChunkError, Decoder, Run};
+use crate::pool::Pool;
+use core::mem;
+
+/// What the caller does with the released buffers before [`Assembler::append`].
+#[derive(Clone, Copy, Drop)]
+pub enum Slab {
+    /// The message has a buffer, or gets a new one.
+    Keep,
+    /// The declared lengths need the room of all released buffers.
+    Clear,
+    /// The one kept at this place is large enough, if nobody else still reads it.
+    Reuse(usize),
+}
+
+/// A whole message, and where to keep its buffer for the next one of its size.
+#[derive(Drop)]
+pub struct Whole {
+    pub data: Vec<u8>,
+    pub slab: Option<usize>,
+}
+
+#[derive(Drop)]
+pub struct Assembler {
+    decoder: Decoder,
+    pool: Pool,
+    /// What came of each chunk stream's unfinished message, by [`Run::index`]. An empty one has no buffer.
+    parts: Vec<Vec<u8>>,
+}
+
+impl Assembler {
+    pub fn new() -> Assembler {
+        Assembler { decoder: Decoder::new(), pool: Pool::new(), parts: Vec::new() }
+    }
+
+    /// Like [`Decoder::next`]. Give each run that isn't direct to [`Assembler::slab`] and then to [`Assembler::append`].
+    #[inline]
+    pub fn next(&mut self, bytes: &[u8]) -> Result<Option<Run>, ChunkError>
+        ensures { self.new.decoder.start ≤ length bytes.now }
+        ensures { (run : _) → result ≡ Ok (Some run) → run.start ≤ self.new.decoder.start }
+    {
+        self.decoder.next(bytes)
+    }
+
+    #[inline]
+    pub fn consumed(&self) -> usize
+        ensures { result ≡ self.now.decoder.start }
+    {
+        self.decoder.consumed()
+    }
+
+    /// Forgets everything and refuses any more, as after each error.
+    pub fn poison(&mut self) {
+        self.decoder.poison();
+        self.pool = Pool::new();
+        self.parts = Vec::new();
+    }
+
+    pub fn set_max_chunk(&mut self, size: usize) -> bool {
+        self.decoder.set_max_chunk(size)
+    }
+
+    pub fn max_chunk(&self) -> usize
+        ensures { (1 ≤ result) × (result < 2 ^ 31) }
+    {
+        self.decoder.max_chunk()
+    }
+
+    /// Drops the unfinished message of a chunk stream, if there is one.
+    pub fn abort(&mut self, csid: u32) {
+        let Some((index, length)) = self.decoder.abort(csid) else { return };
+        if index < self.parts.len() {
+            let data = mem::take(&mut self.parts[index]);
+            self.pool.release(data.capacity(), length);
+        }
+    }
+
+    /// What all unfinished messages may hold by their headers, with this one also if it is whole now.
+    fn reserved(&self, run: &Run) -> usize {
+        self.decoder.charged().saturating_add(if run.is_complete() { run.length() } else { 0 })
+    }
+
+    /// Picks the buffer of a message that begins.
+    pub fn slab(&mut self, run: &Run) -> Result<Slab, ChunkError> {
+        let index = run.index();
+        if index < self.parts.len() && !self.parts[index].is_empty() { return Ok(Slab::Keep); }
+        // The declaration fits, so what we keep beyond it must not deny it.
+        if self.pool.crowded(self.reserved(run)) {
+            self.trim()?;
+            self.pool.clear();
+            return Ok(Slab::Clear);
+        }
+        Ok(match self.pool.take(run.length()) {
+            Some(size) => Slab::Reuse(place(size)),
+            None => Slab::Keep,
+        })
+    }
+
+    /// Shrinks the buffers that are larger than their headers promised.
+    fn trim(&mut self) -> Result<(), ChunkError> {
+        let mut i = 0;
+        'parts: while i < self.parts.len() {
+            if let Some((_, length, received)) = self.decoder.stream_info(i) {
+                if !self.parts[i].is_empty() {
+                    if let Some(capacity) = self.pool.trim(self.parts[i].capacity(), length, received) {
+                        let data = moved(&self.parts[i], capacity)?;
+                        self.parts[i] = data;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Adds the `bytes` of a run to its message, and gives that if it is whole. `spare` is the released buffer that
+    /// [`Assembler::slab`] picked, or has no capacity.
+    pub fn append(&mut self, run: &Run, bytes: &[u8], spare: Vec<u8>) -> Result<Option<Whole>, ChunkError> {
+        let index = run.index();
+        'parts: while self.parts.len() <= index {
+            self.parts.try_push(Vec::new()).map_err(|_| ChunkError::OutOfMemory)?;
+        }
+        let mut data = mem::take(&mut self.parts[index]);
+        if data.is_empty() && spare.capacity() != 0 {
+            data = spare;
+            data.clear();
+            self.pool.hold(data.capacity(), run.length());
+        }
+        if let Some(capacity) = self.pool.grow(data.capacity(), run.received(), run.length(), self.reserved(run)) {
+            data = moved(&data, capacity)?;
+        }
+        unchunk(bytes, run.size(), run.gap(), &mut data)?;
+        if !run.is_complete() {
+            self.parts[index] = data;
+            return Ok(None);
+        }
+        let capacity = data.capacity();
+        let slab = if self.pool.finish(capacity, data.len()) { Some(place(capacity)) } else { None };
+        Ok(Some(Whole { data, slab }))
+    }
+
+    /// Like [`Decoder::charged`].
+    pub fn charged(&self) -> usize {
+        self.decoder.charged()
+    }
+
+    /// Like [`Pool::extra`].
+    pub fn extra(&self) -> usize {
+        self.pool.extra()
+    }
+
+    /// Like [`Decoder::stream_count`].
+    pub fn stream_count(&self) -> usize {
+        self.decoder.stream_count()
+    }
+
+    /// Like [`Decoder::stream_info`].
+    pub fn stream_info(&self, index: usize) -> Option<(u32, usize, usize)> {
+        self.decoder.stream_info(index)
+    }
+
+    /// What came of the unfinished message at this [`Run::index`], and the size of its buffer.
+    pub fn part(&self, index: usize) -> Option<(&[u8], usize)> {
+        if index >= self.parts.len() { return None; }
+        let data = &self.parts[index];
+        Some((data.as_slice(), data.capacity()))
+    }
+}
+
+/// Where the caller keeps a buffer of this size, which is a power of two up to 2^24.
+fn place(size: usize) -> usize {
+    size.trailing_zeros() as usize
+}
+
+/// The same bytes in a buffer of another size. Only copies what the peer sent.
+fn moved(data: &[u8], capacity: usize) -> Result<Vec<u8>, ChunkError> {
+    let mut slab = Vec::new();
+    slab.try_reserve_exact(capacity).map_err(|_| ChunkError::OutOfMemory)?;
+    slab.try_extend_from_copies(data).map_err(|_| ChunkError::OutOfMemory)?;
+    Ok(slab)
+}
+
+/// Copies the data of a run without the headers between its chunks.
+fn unchunk(run: &[u8], size: usize, gap: usize, data: &mut Vec<u8>) -> Result<(), ChunkError> {
+    let mut rest = run;
+    'chunks: loop {
+        let (chunk, after) = rest.split_at(rest.len().min(size));
+        data.try_extend_from_copies(chunk).map_err(|_| ChunkError::OutOfMemory)?;
+        if after.is_empty() || size == 0 { return Ok(()); }
+        rest = &after[gap.min(after.len())..];
+    }
+}

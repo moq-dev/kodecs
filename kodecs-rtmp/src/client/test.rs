@@ -670,6 +670,44 @@ fn connect_sends_the_configured_properties() {
 	assert_eq!(command_object, &Amf0Value::Object(expected));
 }
 
+/// The application comes first on the wire and the configured properties last, each name once.
+#[test]
+fn connect_orders_its_properties() {
+	let mut config = config();
+	config.connect_properties = HashMap::from([("tcUrl".to_owned(), string("mine"))]);
+	let mut client = Client::publish(config, "live", "key", SEED);
+	flush(client.io());
+	client.io().read(&greeting()).unwrap();
+	let mut client = pending(client.poll_ready(NOW));
+	let wire = flush(client.io());
+	let mut names = ["app", "flashVer", "tcUrl", "objectEncoding"].map(|name| {
+		let name = [&[0, name.len() as u8], name.as_bytes()].concat();
+		let places: Vec<_> = (0..wire.len()).filter(|&at| wire[at..].starts_with(&name)).collect();
+		assert_eq!(places.len(), 1);
+		places[0]
+	});
+	names.swap(2, 3);
+	assert!(names.is_sorted());
+}
+
+/// Properties that no peer could read back fail the connect rather than panic.
+#[test]
+fn properties_nested_too_deep_fail_the_connect() {
+	use crate::amf0::Amf0SerializationError;
+	let mut config = config();
+	config.connect_properties = crate::server::test::nested(64);
+	let mut client = Client::publish(config, "live", "key", SEED);
+	flush(client.io());
+	client.io().read(&greeting()).unwrap();
+	assert!(matches!(
+		client.poll_ready(NOW),
+		Step::Failed {
+			error: Error::Amf0(Amf0SerializationError::InvalidContainer),
+			..
+		}
+	));
+}
+
 /// The role keeps what the server advertised when it accepted the connection.
 #[test]
 fn the_role_knows_what_the_server_advertised() {

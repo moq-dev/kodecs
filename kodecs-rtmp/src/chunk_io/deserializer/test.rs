@@ -138,16 +138,16 @@ fn interleaved_compressed_headers_and_fragmented_input_match_independent_streams
 		assert_eq!(result, expected);
 		assert_eq!(decoder.get_next_message(&[]).unwrap(), None);
 		assert!(decoder.assemblies().next().is_none());
-		assert_eq!(decoder.decoder.charged(), 0);
+		assert_eq!(decoder.assembler.charged(), 0);
 	}
 }
 
 /// Asserts a failed decoder released everything it retained and refuses further input.
 fn assert_released(decoder: &mut ChunkDeserializer) {
 	assert!(decoder.assemblies().next().is_none());
-	assert_eq!(decoder.decoder.stream_count(), 0);
+	assert_eq!(decoder.assembler.stream_count(), 0);
 	assert!(decoder.buffer.is_none());
-	assert_eq!(decoder.decoder.charged(), 0);
+	assert_eq!(decoder.assembler.charged(), 0);
 	// A fresh full header would decode on a reset decoder, but the stream lost sync.
 	let valid = form_type_0_chunk(2, 0, 1, 9, &[42], 128);
 	for input in [&valid[..], &[]] {
@@ -167,9 +167,9 @@ fn chunk_stream_limit_includes_incomplete_ids_and_releases_connection() {
 		let header = if csid < 64 { 12 } else { 13 };
 		assert_eq!(decoder.get_next_message(&packet[..header + 1]).unwrap(), None);
 	}
-	assert_eq!(decoder.decoder.stream_count(), MAX_CHUNK_STREAMS);
+	assert_eq!(decoder.assembler.stream_count(), MAX_CHUNK_STREAMS);
 	assert_eq!(decoder.assemblies().count(), MAX_CHUNK_STREAMS);
-	assert_eq!(decoder.decoder.charged(), MAX_CHUNK_STREAMS * 2);
+	assert_eq!(decoder.assembler.charged(), MAX_CHUNK_STREAMS * 2);
 	let packet = form_type_0_chunk(258, 0, 1, 9, &[42], 1);
 	assert!(matches!(
 		decoder.get_next_message(&packet),
@@ -188,9 +188,9 @@ fn completed_ids_retain_headers_and_reuse_does_not_consume_slots() {
 	for _ in 0..100 {
 		let packet = form_type_3_chunk(2, &[42], 128, None);
 		assert!(decoder.get_next_message(&packet).unwrap().is_some());
-		assert_eq!(decoder.decoder.charged(), 0);
+		assert_eq!(decoder.assembler.charged(), 0);
 		assert!(decoder.assemblies().next().is_none());
-		assert_eq!(decoder.decoder.stream_count(), MAX_CHUNK_STREAMS);
+		assert_eq!(decoder.assembler.stream_count(), MAX_CHUNK_STREAMS);
 	}
 	let packet = form_type_0_chunk(258, 0, 1, 9, &[42], 128);
 	assert!(matches!(
@@ -209,15 +209,15 @@ fn aggregate_declared_lengths_are_charged_before_allocation() {
 		first[4..7].copy_from_slice(&[0xff; 3]);
 		assert_eq!(decoder.get_next_message(&first).unwrap(), None);
 	}
-	assert_eq!(decoder.decoder.charged(), MAX_ASSEMBLY_BYTES - 4);
+	assert_eq!(decoder.assembler.charged(), MAX_ASSEMBLY_BYTES - 4);
 	// Completion gives back the whole reservation, while the other IDs remain incomplete.
 	let small = form_type_0_chunk(6, 0, 1, 9, &[42; 4], 1);
 	assert!(decoder.get_next_message(&small).unwrap().is_some());
-	assert_eq!(decoder.decoder.charged(), MAX_ASSEMBLY_BYTES - 4);
+	assert_eq!(decoder.assembler.charged(), MAX_ASSEMBLY_BYTES - 4);
 	assert_eq!(decoder.get_next_message(&small[..13]).unwrap(), None);
-	assert_eq!(decoder.decoder.charged(), MAX_ASSEMBLY_BYTES);
+	assert_eq!(decoder.assembler.charged(), MAX_ASSEMBLY_BYTES);
 	// Each assembly holds only the one byte received, not its declared 16 MiB.
-	assert!(decoder.assemblies().all(|(_, _, data)| data.capacity() == 1));
+	assert!(decoder.assemblies().all(|(.., capacity)| capacity == 1));
 	// A single-chunk message reserves nothing, but a split one is refused.
 	let single = form_type_0_chunk(7, 0, 1, 9, &[42], 1);
 	assert!(decoder.get_next_message(&single).unwrap().is_some());
@@ -235,11 +235,11 @@ fn incomplete_message_reservations_are_reclaimed_on_repeated_reuse() {
 	let packet = form_type_0_chunk(6, 0, 1, 9, &[42; 200], 128);
 	for _ in 0..100 {
 		assert_eq!(decoder.get_next_message(&packet[..140]).unwrap(), None);
-		assert_eq!(decoder.decoder.charged(), 200);
+		assert_eq!(decoder.assembler.charged(), 200);
 		assert!(decoder.get_next_message(&packet[140..]).unwrap().is_some());
-		assert_eq!(decoder.decoder.charged(), 0);
+		assert_eq!(decoder.assembler.charged(), 0);
 		assert!(decoder.assemblies().next().is_none());
-		assert_eq!(decoder.decoder.stream_count(), 1);
+		assert_eq!(decoder.assembler.stream_count(), 1);
 	}
 }
 
@@ -270,7 +270,7 @@ fn input_budget_is_checked_before_buffering_and_releases_assemblies() {
 	let mut input = complete;
 	input.resize(MAX_INPUT_BYTES, 0);
 	assert!(decoder.get_next_message(&input).unwrap().is_some());
-	assert_eq!(decoder.decoder.charged(), 200);
+	assert_eq!(decoder.assembler.charged(), 200);
 	// Appending exactly the consumed bytes fits. The zero-filled suffix starts
 	// with a valid empty message on CSID 64, which consumes another 13 bytes.
 	assert!(decoder.get_next_message(&[0; 13]).unwrap().is_some());
@@ -318,13 +318,13 @@ fn largest_numeric_csid_and_zero_length_messages_are_supported() {
 	let first = decoder.get_next_message(&packet).unwrap().unwrap();
 	assert_eq!(first.message_stream_id, 1);
 	assert!(first.data.is_empty());
-	assert_eq!(decoder.decoder.stream_count(), 1);
-	assert!(matches!(decoder.decoder.stream_info(0), Some((65599, ..))));
+	assert_eq!(decoder.assembler.stream_count(), 1);
+	assert!(matches!(decoder.assembler.stream_info(0), Some((65599, ..))));
 	let next = decoder.get_next_message(&[0xc1, 255, 255]).unwrap().unwrap();
 	assert_eq!(next.timestamp, RtmpTimestamp::new(20));
 	assert!(next.data.is_empty());
 	assert!(decoder.assemblies().next().is_none());
-	assert_eq!(decoder.decoder.charged(), 0);
+	assert_eq!(decoder.assembler.charged(), 0);
 	assert_eq!(decoder.get_next_message(&[]).unwrap(), None);
 }
 
@@ -335,14 +335,14 @@ fn abort_reclaims_reservation_and_keeps_compressed_header_history() {
 		let packet = form_type_0_chunk(csid, 0, 1, 9, &[42; 200], 128);
 		assert_eq!(decoder.get_next_message(&packet[..140]).unwrap(), None);
 	}
-	decoder.abort(6);
-	assert_eq!(decoder.decoder.charged(), 200);
+	decoder.assembler.abort(6);
+	assert_eq!(decoder.assembler.charged(), 200);
 	assert_eq!(decoder.assemblies().count(), 1);
 	assert!(decoder.assemblies().any(|(csid, ..)| csid == 4));
-	assert_eq!(decoder.decoder.stream_count(), 2);
-	decoder.abort(6);
-	decoder.abort(65599);
-	assert_eq!(decoder.decoder.charged(), 200);
+	assert_eq!(decoder.assembler.stream_count(), 2);
+	decoder.assembler.abort(6);
+	decoder.assembler.abort(65599);
+	assert_eq!(decoder.assembler.charged(), 200);
 }
 
 #[test]
@@ -353,10 +353,10 @@ fn chunk_size_bounds() {
 			decoder.set_max_chunk_size(chunk_size),
 			Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: size }) if size == chunk_size
 		));
-		assert_eq!(decoder.decoder.max_chunk(), 128);
+		assert_eq!(decoder.assembler.max_chunk(), 128);
 	}
 	decoder.set_max_chunk_size(1).unwrap();
-	assert_eq!(decoder.decoder.max_chunk(), 1);
+	assert_eq!(decoder.assembler.max_chunk(), 1);
 }
 
 #[test]
@@ -672,7 +672,7 @@ fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
 	assert!(decoder.get_next_message(&small).unwrap().is_some());
 	assert_eq!(decoder.get_next_message(&small[..13]).unwrap(), None);
 	decoder.assert_bounded();
-	assert_eq!(decoder.slabs.pool.extra(), 1);
+	assert_eq!(decoder.assembler.extra(), 1);
 
 	// Three maximal declarations and one a byte shorter, plus the
 	// three-byte assembly, leave exactly two bytes in the declared budget.
@@ -681,7 +681,7 @@ fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
 		first[4..7].copy_from_slice(&[0xff, 0xff, if csid == 5 { 0xfe } else { 0xff }]);
 		assert_eq!(decoder.get_next_message(&first).unwrap(), None);
 	}
-	assert_eq!(decoder.decoder.charged(), MAX_ASSEMBLY_BYTES - 2);
+	assert_eq!(decoder.assembler.charged(), MAX_ASSEMBLY_BYTES - 2);
 	// Two more declared bytes fit only after reclaiming the extra byte.
 	let base = form_type_0_chunk(7, 1, 1, 9, &[10], 1);
 	assert!(decoder.get_next_message(&base).unwrap().is_some());
@@ -709,7 +709,7 @@ fn repeated_pressure_keeps_the_trimmed_assembly_in_place() {
 		first[4..7].copy_from_slice(&length.to_be_bytes()[1..]);
 		assert_eq!(decoder.get_next_message(&first).unwrap(), None);
 	}
-	assert_eq!(decoder.decoder.charged(), MAX_ASSEMBLY_BYTES - 16);
+	assert_eq!(decoder.assembler.charged(), MAX_ASSEMBLY_BYTES - 16);
 	let frame = form_type_0_chunk(6, 0, 1, 9, &[42; 13], 1);
 	// Nine payload bytes plus eight one-byte continuation headers.
 	let (first, tail) = frame.split_at(12 + 9 + 8);

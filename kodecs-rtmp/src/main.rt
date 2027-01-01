@@ -4,6 +4,7 @@
 #![never_panics]
 
 pub mod amf0;
+pub mod assembler;
 pub mod capabilities;
 pub mod cases;
 pub mod chunk;
@@ -15,6 +16,7 @@ pub mod pool;
 pub mod connect;
 pub mod connection;
 pub mod messages;
+pub mod outgoing;
 pub mod serializer;
 pub mod client;
 pub mod server;

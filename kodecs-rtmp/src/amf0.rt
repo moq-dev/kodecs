@@ -1,5 +1,6 @@
 //! AMF0 values. A container keeps its encoded bytes instead of a node for each value that a peer sends, so nothing here
 //! allocates while it reads.
+use core::mem;
 
 /// Containers nest at most this deep.
 pub const MAX_DEPTH: usize = 64;
@@ -384,7 +385,6 @@ pub fn encode_string(text: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     }
 }
 
-/// The Rust shell walks owned maps and arrays in the caller's iteration order.
 pub fn begin_object(out: &mut Vec<u8>) -> Result<(), EncodeError> {
     out.try_push(OBJECT).map_err(|_| EncodeError::OutOfMemory)
 }
@@ -393,7 +393,99 @@ pub fn end_object(out: &mut Vec<u8>) -> Result<(), EncodeError> {
     out.try_extend_from_slice(&[0, 0, OBJECT_END]).map_err(|_| EncodeError::OutOfMemory)
 }
 
-pub fn begin_array(count: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+fn begin_array(count: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     out.try_push(STRICT_ARRAY).map_err(|_| EncodeError::OutOfMemory)?;
     out.try_extend_from_slice(&count.to_be_bytes()).map_err(|_| EncodeError::OutOfMemory)
+}
+
+/// A value to write. Those in a container come after it, each with its own contents.
+#[derive(Clone, Copy, Drop)]
+pub enum Item<'a> {
+    Number(u64),
+    Boolean(bool),
+    Utf8String(&'a str),
+    Object(usize),
+    StrictArray(usize),
+    Null,
+    Undefined,
+}
+
+/// A container, and how many of its values are to come.
+#[derive(Clone, Copy, Drop)]
+struct Open {
+    left: usize,
+    object: bool,
+}
+
+/// Writes values that the caller owns, however deep they nest, without recursion.
+#[derive(Drop)]
+pub struct Writer {
+    out: Vec<u8>,
+    open: Vec<Open>,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer { out: Vec::new(), open: Vec::new() }
+    }
+
+    /// Appends the next value, with this name if it is one of an object. After an error it is as before.
+    pub fn put(&mut self, name: &str, item: Item<'_>) -> Result<(), EncodeError> {
+        let start = self.out.len();
+        let put = self.value(name, item);
+        if put.is_err() { self.out.truncate(start); }
+        put
+    }
+
+    fn value(&mut self, name: &str, item: Item<'_>) -> Result<(), EncodeError> {
+        if let Some(&Open { object: true, .. }) = self.open.last() { encode_string(name, &mut self.out)?; }
+        let container = match item {
+            Item::Object(left) => {
+                begin_object(&mut self.out)?;
+                Some(Open { left, object: true })
+            }
+            Item::StrictArray(left) => {
+                begin_array(u32::try_from(left).unwrap_or(u32::MAX), &mut self.out)?;
+                Some(Open { left, object: false })
+            }
+            Item::Number(bits) => scalar(Value::Number(bits), &mut self.out)?,
+            Item::Boolean(value) => scalar(Value::Boolean(value), &mut self.out)?,
+            Item::Utf8String(text) => scalar(Value::Utf8String(text), &mut self.out)?,
+            Item::Null => scalar(Value::Null, &mut self.out)?,
+            Item::Undefined => scalar(Value::Undefined, &mut self.out)?,
+        };
+        // Room for this container and the ends of all, so that nothing fails once `open` changes.
+        self.open.try_reserve(1).map_err(|_| EncodeError::OutOfMemory)?;
+        self.out.try_reserve(self.open.len().saturating_add(1).saturating_mul(3)).map_err(|_| EncodeError::OutOfMemory)?;
+        if let Some(container) = container {
+            self.open.try_push(container).map_err(|_| EncodeError::OutOfMemory)?;
+            if container.left != 0 { return Ok(()); }
+        }
+        self.ends(container.is_some())
+    }
+
+    /// Ends the containers that the last value completes, of which the innermost may be `empty`.
+    fn ends(&mut self, empty: bool) -> Result<(), EncodeError> {
+        let mut empty = empty;
+        'closing: while let Some(Open { left, object }) = self.open.pop() {
+            let left = if empty { 0 } else { left.saturating_sub(1) };
+            empty = false;
+            if left != 0 {
+                return self.open.try_push(Open { left, object }).map_err(|_| EncodeError::OutOfMemory);
+            }
+            if object { end_object(&mut self.out)?; }
+        }
+        Ok(())
+    }
+
+    /// The bytes of all values, unless a container lacks some of its own.
+    pub fn finish(&mut self) -> Result<Vec<u8>, EncodeError> {
+        if !self.open.is_empty() { return Err(EncodeError::Invalid(Amf0Error::UnexpectedEof)); }
+        Ok(mem::take(&mut self.out))
+    }
+}
+
+fn scalar(value: Value<'_>, out: &mut Vec<u8>) -> Result<Option<Open>, EncodeError> {
+    encode(value, 0, out)?;
+    Ok(None)
 }

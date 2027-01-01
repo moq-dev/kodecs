@@ -1,20 +1,18 @@
 use super::{Command, Config, Connected, Message, Refusal, Status};
-use crate::amf0::{Amf0SerializationError, Amf0Value, serialize_value};
+use crate::amf0::{Amf0Value, serialize};
 use crate::api::{self, ClientEvent, ClientSession};
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
-use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
-
-const FLASH_VERSION: &str = "WIN 23,0,0,207";
 
 /// The client's side of the protocol until the server answers its request.
 pub(super) struct Opening {
 	pub(super) io: Io,
 	core: ClientSession,
-	properties: HashMap<String, Amf0Value>,
+	app: String,
+	config: Config,
 	stream_key: String,
 	connected: Connected,
 }
@@ -35,20 +33,12 @@ pub struct Accepted {
 
 impl Opening {
 	pub(super) fn new(config: Config, app: &str, request: Command, stream_key: &str, seed: [u8; 32]) -> Self {
-		let mut properties = HashMap::from([
-			("app".to_owned(), Amf0Value::Utf8String(app.to_owned())),
-			("flashVer".to_owned(), Amf0Value::Utf8String(FLASH_VERSION.to_owned())),
-			("objectEncoding".to_owned(), Amf0Value::Number(0.0)),
-		]);
-		if let Some(tc_url) = config.tc_url {
-			properties.insert("tcUrl".to_owned(), Amf0Value::Utf8String(tc_url));
-		}
-		properties.extend(config.connect_properties);
 		Self {
 			io: Io::client(seed),
 			core: ClientSession::new(request == Command::Play),
+			app: app.to_owned(),
+			config,
 			stream_key: stream_key.to_owned(),
-			properties,
 			connected: Connected::default(),
 		}
 	}
@@ -67,12 +57,12 @@ impl Opening {
 			return Ok(None);
 		}
 		let timestamp = RtmpTimestamp::from_elapsed(now);
-		if self.core.greet() {
-			let mut connect = Vec::new();
-			api::begin_connect(&mut connect).map_err(Amf0SerializationError::encode)?;
-			serialize_value(&Amf0Value::Object(mem::take(&mut self.properties)), &mut connect)?;
+		if !self.core.opened() {
+			let properties = Amf0Value::Object(mem::take(&mut self.config.connect_properties));
+			let properties = serialize(&vec![properties])?;
+			let tc_url = self.config.tc_url.as_deref();
 			self.io
-				.respond(|link, _| link.send(api::Reply::Command(&connect), timestamp.value, 0, false))?;
+				.respond(|link, _| self.core.open(link, &self.app, tc_url, &properties, timestamp.value))?;
 		}
 		while let Some(payload) = self.io.next(now)? {
 			match input(&mut self.core, &mut self.io, &self.stream_key, payload, timestamp)? {
@@ -171,8 +161,8 @@ fn input(
 		message_stream_id,
 		data,
 	} = payload;
-	let event = io.answer(&data, |link, decoder| {
-		core.receive(link, decoder, stream_key, type_id, message_stream_id, &data, now.value)
+	let event = io.answer(&data, |link, input| {
+		core.receive(link, input, stream_key, type_id, message_stream_id, &data, now.value)
 	})?;
 	let status = |code: &str, description: &str| Status {
 		code: code.to_owned(),
@@ -180,10 +170,6 @@ fn input(
 	};
 	Ok(match event {
 		ClientEvent::Nothing => Input::Ignore,
-		ClientEvent::Dropped(index, length) => {
-			io.dropped(index, length);
-			Input::Ignore
-		}
 		ClientEvent::Connected(object) => {
 			Input::Connected(Connected::parse(object).map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?)
 		}

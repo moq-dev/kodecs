@@ -49,4 +49,9 @@ pub enum Amf0SerializationError {
 	/// The output buffer could not grow without aborting.
 	#[error("AMF0 output ran out of memory")]
 	OutOfMemory,
+
+	/// An object in `connect_properties` could not be read back, because it nests containers
+	/// deeper than the 64 levels that peers decode.
+	#[error("AMF0 container cannot be read back")]
+	InvalidContainer,
 }

@@ -1,7 +1,7 @@
 //! What a connection says besides media: our side of the chunk headers and flow control, and the bodies of all replies.
 use crate::amf0::{begin_object, encode, encode_string, end_object, EncodeError, Value};
 use crate::capabilities::number;
-use crate::chunk::Decoder;
+use crate::assembler::Assembler;
 use crate::connection::Flow;
 use crate::messages::{control_kind, encode_control, Control, Fault, MessageError};
 use crate::serializer::{Encoder, Headers};
@@ -63,7 +63,7 @@ fn begin_status(level: &str, code: &str, description: &str, out: &mut Vec<u8>) -
     field("description", Value::Utf8String(description), out)
 }
 
-/// The argument of `connect`'s result, after the object that the application adds to.
+/// The argument of `connect`'s result, after its object.
 pub fn connect_status(encoding: u64, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     begin_status("status", "NetConnection.Connect.Success", "Connection succeeded.", out)?;
     field("objectEncoding", Value::Number(encoding), out)?;
@@ -206,14 +206,12 @@ impl Link {
         }
     }
 
-    /// Does what the peer asks of the connection, and appends the answer. An abort gives what [`Decoder::abort`] does.
-    pub fn control(&mut self, decoder: &mut Decoder, control: Control, now: u32)
-        -> Result<Option<(usize, usize)>, Fault>
-    {
+    /// Does what the peer asks of the connection, and appends the answer.
+    pub fn control(&mut self, input: &mut Assembler, control: Control, now: u32) -> Result<(), Fault> {
         match control {
-            Control::Abort(csid) => return Ok(decoder.abort(csid)),
+            Control::Abort(csid) => input.abort(csid),
             Control::Chunk(size) => {
-                if !decoder.set_max_chunk(size as usize) { return Err(Fault::Message(MessageError::Invalid)); }
+                if !input.set_max_chunk(size as usize) { return Err(Fault::Message(MessageError::Invalid)); }
             }
             other => {
                 if let Some(reply) = self.flow.control(other) {
@@ -221,6 +219,6 @@ impl Link {
                 }
             }
         }
-        Ok(None)
+        Ok(())
     }
 }

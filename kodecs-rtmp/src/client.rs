@@ -120,8 +120,8 @@ pub struct Config {
 	pub tc_url: Option<String>,
 	/// Properties for `connect`'s command object, such as the Enhanced RTMP `capsEx` and
 	/// `fourCcList`. They replace the built-in `app`, `tcUrl`, `flashVer`, and
-	/// `objectEncoding` where they collide. Properties that make a protocol reply exceed the queue
-	/// limit fail the connection.
+	/// `objectEncoding` where they collide. Properties that do not fit AMF0, nest containers
+	/// deeper than 64 levels, or make a protocol reply exceed the queue limit fail the connection.
 	pub connect_properties: HashMap<String, Amf0Value>,
 }
 

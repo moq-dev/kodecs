@@ -1,7 +1,8 @@
 //! The client has one outstanding transaction, then one active stream.
 use crate::amf0::{Amf0Error, EncodeError, Value, Values, Properties};
+use crate::assembler::Assembler;
 use crate::capabilities::{exact_u32, number};
-use crate::chunk::Decoder;
+use crate::connect::object;
 use crate::link::{begin_command, Link, Reply};
 use crate::messages::{AUDIO, VIDEO, route, Control, Fault, Route};
 use core::slice::words::find_byte;
@@ -9,6 +10,7 @@ use core::slice::words::find_byte;
 // What a client announces, which no server has needed changed.
 const CHUNK_SIZE: u32 = 4096;
 const WINDOW: u32 = 2_500_000;
+const VERSION: &str = "WIN 23,0,0,207";
 /// How much media a server may send ahead of a player, in milliseconds.
 const BUFFER: u32 = 2000;
 
@@ -40,8 +42,6 @@ enum ClientAction<'a> {
 #[derive(Clone, Copy, Drop)]
 pub enum ClientEvent<'a> {
     Nothing,
-    /// The peer aborted the message at this [`crate::chunk::Run::index`], whose header promised this length.
-    Dropped(usize, usize),
     Audio,
     Video,
     Data,
@@ -98,7 +98,18 @@ impl ClientSession {
         ClientSession { phase: Phase::Handshake, play, stream: 0 }
     }
 
-    pub fn greet(&mut self) -> bool {
+    /// Once, appends `connect` after the handshake. `properties` is an object with what the application says.
+    pub fn open(&mut self, link: &mut Link, app: &str, tc_url: Option<&str>, properties: &[u8], now: u32) -> Result<(), Fault> {
+        if !self.greet() { return Ok(()); }
+        let mut data = Vec::new();
+        connect(app, tc_url, properties, &mut data).map_err(|error| Fault::Encode(error))?;
+        link.send(Reply::Command(&data), now, 0, false)
+    }
+
+    /// Whether [`ClientSession::open`] has begun.
+    pub fn opened(&self) -> bool { !matches!(self.phase, Phase::Handshake) }
+
+    fn greet(&mut self) -> bool {
         if let Phase::Handshake = self.phase {
             self.phase = Phase::Connecting;
             return true;
@@ -125,7 +136,7 @@ impl ClientSession {
     }
 
     /// Does what a message asks, and appends the answer or the next command. `key` names the stream to ask for.
-    pub fn receive<'a>(&mut self, link: &mut Link, decoder: &mut Decoder, key: &str, kind: u8, stream: u32, data: &'a [u8],
+    pub fn receive<'a>(&mut self, link: &mut Link, input: &mut Assembler, key: &str, kind: u8, stream: u32, data: &'a [u8],
         now: u32) -> Result<ClientEvent<'a>, Fault>
     {
         match kind {
@@ -135,10 +146,10 @@ impl ClientSession {
         }
         Ok(match route(kind, data)? {
             Route::Data if self.media(stream) => if playback_end(data) { self.end() } else { ClientEvent::Data },
-            Route::Control(control) => match link.control(decoder, control, now)? {
-                Some((index, length)) => ClientEvent::Dropped(index, length),
-                None => ClientEvent::Nothing,
-            },
+            Route::Control(control) => {
+                link.control(input, control, now)?;
+                ClientEvent::Nothing
+            }
             Route::Command(name, id, object, args) => {
                 match self.handle(stream, name, id, args).map_err(|error| Fault::Amf0(error))? {
                     ClientAction::Ignore => ClientEvent::Nothing,
@@ -235,9 +246,16 @@ fn request(link: &mut Link, stream: u32, play: bool, key: &str, now: u32) -> Res
     link.send(Reply::Publish(key), now, stream, false)
 }
 
-/// The start of `connect`, which its object ends.
-pub fn begin_connect(out: &mut Vec<u8>) -> Result<(), EncodeError> {
-    begin_command("connect", number(CONNECT), out)
+fn connect(app: &str, tc_url: Option<&str>, properties: &[u8], out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    begin_command("connect", number(CONNECT), out)?;
+    let tc_url = match tc_url { Some(url) => Some(Value::Utf8String(url)), None => None };
+    let ours = [
+        ("app", Some(Value::Utf8String(app))),
+        ("flashVer", Some(Value::Utf8String(VERSION))),
+        ("tcUrl", tc_url),
+        ("objectEncoding", Some(Value::Number(0))),
+    ];
+    object(&ours, properties, out)
 }
 
 /// Appends that the publish is over.

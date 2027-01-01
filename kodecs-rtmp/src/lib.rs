@@ -48,12 +48,10 @@ include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 // state, and every operation that changes or frees it needs exclusive access.
 #[cfg(any(test, feature = "fuzz"))]
 impl std::panic::RefUnwindSafe for api::Encoder {}
-impl std::panic::RefUnwindSafe for api::Headers {}
-impl std::panic::RefUnwindSafe for api::Decoder {}
+impl std::panic::RefUnwindSafe for api::Assembler {}
 impl std::panic::RefUnwindSafe for api::Handshake {}
-impl std::panic::RefUnwindSafe for api::Cursor {}
+impl std::panic::RefUnwindSafe for api::Outgoing {}
 impl std::panic::RefUnwindSafe for api::Link {}
-impl std::panic::RefUnwindSafe for api::Pool {}
 impl std::panic::RefUnwindSafe for api::ClientSession {}
 impl std::panic::RefUnwindSafe for api::ServerSession {}
 

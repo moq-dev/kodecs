@@ -1,5 +1,5 @@
 use super::*;
-use crate::amf0;
+use crate::amf0::{self, Amf0SerializationError};
 use crate::chunk_io::ChunkSerializer;
 use crate::drive::server::{Answer, Seen, drive};
 use crate::drive::{FRAME, HANDSHAKE, NOW, Replies, SEED, flush};
@@ -543,6 +543,32 @@ fn connect_answers_with_the_configured_properties() {
 	let mut expected = HashMap::from(properties);
 	expected.insert("fmsVer".to_owned(), Amf0Value::Utf8String("FMS/3,0,1,1233".to_owned()));
 	assert_eq!(command_object, &Amf0Value::Object(expected));
+}
+
+/// An object whose one property nests this many arrays. A peer reads 64 containers deep, this one included.
+pub(crate) fn nested(depth: usize) -> HashMap<String, Amf0Value> {
+	let value = (0..depth).fold(Amf0Value::Null, |value, _| Amf0Value::StrictArray(vec![value]));
+	HashMap::from([("nested".to_owned(), value)])
+}
+
+/// Properties that no peer could read back fail the connect rather than panic.
+#[test]
+fn properties_nested_too_deep_fail_the_connect() {
+	for (depth, fits) in [(63, true), (64, false)] {
+		let config = Config {
+			connect_properties: nested(depth),
+		};
+		let mut server = Server::new(config, SEED);
+		server.io().read(&[greeting(), encode(&PLAY[..1])].concat()).unwrap();
+		match server.poll_request(NOW) {
+			Step::Pending(_) => assert!(fits),
+			Step::Failed {
+				error: Error::Amf0(Amf0SerializationError::InvalidContainer),
+				..
+			} => assert!(!fits),
+			_ => panic!("neither answered nor refused"),
+		}
+	}
 }
 
 /// Each window's worth of input is acknowledged once polled.
