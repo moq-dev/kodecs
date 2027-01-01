@@ -52,12 +52,12 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
      scalar/`+simd128`, plus `no_more` steady-state proofs).
    - Run ≥5 alternating gated trials of
      `just bench -- -p kodecs-opus-harness --bench opus` on both `aarch64` and
-     `x86_64` (with per-function AVX2 from `bump-snek-v0-3-0`), plus
+     `x86_64` (with per-function AVX2 from `adopt-snek-v0-3-0-codegen`), plus
      `kodecs-opus-harness/wasm-bench.sh` and `scripts/bench-size.sh` native
      and `wasm32 +simd128` sizes.
    - Record the complete post-wave table (`kodecs-opus` vs `opurs-scalar` vs
      `opurs-simd` vs `libopus-1.6.1-simd`, both `f32` and `i16`, noting
-     explicitly whether per-function x86-64 AVX2 from `bump-snek-v0-3-0` is
+     explicitly whether per-function x86-64 AVX2 from `adopt-snek-v0-3-0-codegen` is
      enabled in `kodecs-opus/snek.toml`) in the PR summary, and apply a
      three-way closing gate:
      1. **Target met**: `kodecs-opus` matches or beats `opurs-scalar` and
@@ -90,7 +90,7 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 
 ## Required
 
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - settles per-function x86-64 AVX2 evaluation on `kodecs-opus` before measuring the x86-64 closing gate
+- [adopt-snek-v0-3-0-codegen](/quest/m2/rattle-advanced-features/adopt-snek-v0-3-0-codegen.md) - settles per-function x86-64 AVX2 evaluation on `kodecs-opus` before measuring the x86-64 closing gate
 
 ## Related
 

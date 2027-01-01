@@ -3,14 +3,13 @@
 ## Goal
 
 Adopt `kixel-ai/snek#691`'s fail-closed MIR and materialized-Rust freshness
-checks across `.gitattributes`, `quest.toml`, `just/rattle.py`, all 13
+checks across `just/rattle.py`, all 13
 published Rattle crates' `Cargo.toml` `include` lists and `build.rs` guards,
-and negative freshness tests once `kixel-ai/snek#691` ships in a pinned `snek`
-release.
+and negative freshness tests.
 
-Non-goals: bumping the `snek` pin itself (owned by
-[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) or a
-subsequent pin bump); duplicating hand-written SHA-256 hashers across all 13
+Non-goals: bumping the `snek` pin, or the `.gitattributes` rule that it needs
+(both owned by
+[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)); duplicating hand-written SHA-256 hashers across all 13
 `build.rs` scripts or publishing a shared build-helper crate to crates.io (full
 SHA-256 verification of `manifest.sha256` and `mir/sources.sha256` runs once in
 `just/rattle.py` with Python's stdlib `hashlib`, while Cargo already checksums
@@ -21,28 +20,15 @@ registry `.crate` tarballs and `snek rs emit` checks Git builds); or modifying
 
 Decided 2026-12-30 (afk, `/quest-afk`):
 
-- ✅ Keep `#879` as its own `[S]` quest, because `kixel-ai/snek#691` is still
-  open and updating all 13 `build.rs` guards plus negative tests lands
+- ✅ Keep `#879` as its own `[S]` quest, because updating all 13 `build.rs` guards plus negative tests lands
   independently of the pin bump (rejected: folding `#879` into
   [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md),
   which would block that bump or close `#879` early).
 
-1. **Root `.gitattributes`, `quest.toml`, and `just/rattle.py:workspace()`**:
-   - After `* text=auto eol=lf` (`.gitattributes:1`), add `rattle/** -text`
-     only — do not add `-text` rules for top-level `kodecs-*/**` paths, because
-     `.gitattributes:1` already enforces `eol=lf` on checkout and normalizes
-     CRLF to LF on commit (turning off `text` on `kodecs-*/**` would let a
-     Windows editor commit CRLF bytes and break source hashes).
-   - Stage `.gitattributes` into `just/rattle.py:workspace()`'s temporary Git
-     tree (`just/rattle.py:213-215`, alongside
-     `reflink_copy(Path("snek.toml"), root / "snek.toml")`) because
-     `snek prove --write` runs `git check-attr text` on `rattle/**` inside that
-     temp repo (`snek/src/cmd/prove.rs:28-48`). Copying root `.gitattributes`
-     (rather than hardcoding a string) fails closed if root `.gitattributes`
-     ever drops `rattle/** -text`.
-   - Add `.gitattributes` to `paths` for both `[tests.rattle]`
-     (`quest.toml:50-58`) and `[tests.rattle-package]` (`quest.toml:65`) so a
-     PR that edits only `.gitattributes` still triggers the Rattle gates.
+1. **Git attributes**: the pin bump adds `rattle/** -text` and stages
+   `.gitattributes`. Add no such rule for `kodecs-*/**`, because `* text=auto
+   eol=lf` already normalizes those files and turning `text` off would let a
+   Windows editor commit CRLF bytes and break the source hashes.
 2. **Published `Cargo.toml` `include` lists**:
    - Add `/mir/sources.sha256` to the 4 published Rattle crates that currently
      omit it:
@@ -153,9 +139,9 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, and negative freshness tests.
 
-## Waiting
+## Required
 
-- kixel-ai/snek: `kixel-ai/snek#691` merged and shipped in a `snek` release pinned in root `snek.toml`; verify with `gh pr view 691 -R kixel-ai/snek` and root `snek.toml`
+- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - pins `snek-v0.3.0`, which contains `kixel-ai/snek#691`
 
 ## Closes
 
@@ -164,4 +150,4 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 ## Related
 
 - [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR and materialized-Rust freshness checks
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - prerequisite or companion `snek` release bump
+- [multi-root-snek-crates](/quest/m2/rattle-advanced-features/multi-root-snek-crates.md) - changes the `rattle/<crate>/` prefix in `mir/sources.sha256`

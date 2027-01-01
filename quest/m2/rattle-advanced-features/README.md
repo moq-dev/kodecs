@@ -11,7 +11,7 @@ verified byte/bit/CRC scanning and H.265 header parsing (`carryless_mul`,
 Opus SIMD encode gap and verify DSP floats (`f64::*_nearest`,
 `Simd::*_faithful`, `RattleFloats.Tracking`), speed up proofs and delete
 defensive table clamps (`PREFIX-default_tactic`, `native.Bool.eq_of_all_below`,
-`by_decoding`, stdlib rulesets), and adopt `snek-v0.3.0` once released.
+`by_decoding`, stdlib rulesets), and adopt `snek-v0.3.0`.
 
 Non-goals: adopting Linux-only `std::os::linux` / `std::thread` / `async` /
 `core::algebra` / `KeyedMutex` / `extern "C"` Rattle features (all 13 Rattle
@@ -45,8 +45,8 @@ AnTT features):
   / +80% native round-trip bloat for 0% wall-clock gain on `snek-v0.2.0`) while
   **keeping** all four proven bit-exact `std::simd` loops unconditionally
   ([#848](https://github.com/moq-dev/kodecs/pull/848)),
-  and re-evaluate per-function AVX2 on those loops once `snek-v0.3.0` ships
-  ([bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)).
+  and re-evaluate per-function AVX2 on those loops on `snek-v0.3.0`
+  ([adopt-snek-v0-3-0-codegen](/quest/m2/rattle-advanced-features/adopt-snek-v0-3-0-codegen.md)).
 - ✅ **File upstream enablement issues instead of cross-repo quests**:
   [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) (`arena`/
   `bump` in `snek` `LIBRARY`),
@@ -82,8 +82,10 @@ Shared rules for every child quest:
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
-- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness once `kixel-ai/snek#691` ships
-- [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate once `snek-v0.3.0`, `kixel-ai/snek#761`, `kixel-ai/snek#783`, and `kixel-ai/snek#819` ship
+- [adopt-snek-v0-3-0-codegen](/quest/m2/rattle-advanced-features/adopt-snek-v0-3-0-codegen.md) - per-function AVX2 and deleted workarounds on that pin
+- [multi-root-snek-crates](/quest/m2/rattle-advanced-features/multi-root-snek-crates.md) - the next pin, without `just/rattle.py`'s staged mirror
+- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness
+- [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate once a `snek` release has `kixel-ai/snek#819`
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - Stage 2 cutover replacing `release-plz` with `snek release` and retiring `.release-plz.toml`
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt`, `stack-depth`, and `antt report`

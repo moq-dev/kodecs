@@ -2,22 +2,21 @@
 
 ## Goal
 
-Update `kodecs`'s pinned `snek` toolchain from `snek-v0.2.0` to `snek-v0.3.0`
-in `snek.toml` and `nix/snek-v0.3.0.json` (which `flake.nix` and the Windows
-Nightly workflow already read dynamically), applying `snek-v0.3.0`'s breaking
-manifest and MIR schema updates (kebab-case `snek.toml` keys,
-`[rattle.hosts.*].manifest`, `rpkg` schema v2, host-independent
-`mir/sources.sha256`), adopting per-function AVX2 + SSSE3/SSE4.1 lowering,
-uniform SIMD shifts, borrowed safe-boundary ergonomics, macOS ARM64 proving,
-`snek tv` (`mir2llvm-tv`) where applicable, and private SIMD test overrides
-(`kixel-ai/snek#675`), while deleting the `mir2rs` workarounds `snek-v0.3.0`
-makes obsolete.
+Update `kodecs`'s pinned `snek` toolchain from `snek-v0.2.0` to
+[`snek-v0.3.0`](https://github.com/kixel-ai/snek/releases/tag/snek-v0.3.0)
+(`d365086ff`) in `snek.toml` and `nix/snek-v0.3.0.json` (which `flake.nix` and
+the Windows Nightly workflow already read dynamically). Apply its breaking
+changes in one pass: kebab-case `snek.toml` keys, `[rattle.hosts.*].manifest`,
+`rpkg` schema v1 to v3, host-independent `mir/sources.sha256`, the `-text` and
+output-folder rules of `kixel-ai/snek#691`, and private SIMD test overrides
+(`kixel-ai/snek#675`). Delete the `mir2rs` workarounds that no longer build.
 
-Non-goals: bumping `snek` before `snek-v0.3.0` is published with attested
-platform archives; full fail-closed freshness adoption (`#879`, owned by
+Non-goals: optional codegen and API cleanups (owned by
+[adopt-snek-v0-3-0-codegen](/quest/m2/rattle-advanced-features/adopt-snek-v0-3-0-codegen.md));
+full fail-closed freshness adoption (`#879`, owned by
 [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md));
-or rewriting `just/rattle.py` gate concurrency (owned by
-rattle-gate-and-packaging).
+or `crates = [...]` discovery, which `snek-v0.3.0` predates (owned by
+[multi-root-snek-crates](/quest/m2/rattle-advanced-features/multi-root-snek-crates.md)).
 
 ## Plan
 
@@ -26,8 +25,15 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 - ✅ Keep `[rattle]` pinned in root `snek.toml` per `AGENTS.md`, and leave
   `#879` to
   [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md)
-  (rejected: dropping `[rattle]` for `snek`'s built-in pins; folding `#879` in
-  here while `kixel-ai/snek#691` is still open).
+  (rejected: dropping `[rattle]` for `snek`'s built-in pins).
+
+Decided 2026-12-31 (orchestrator, `/quest-import` triage of
+[#980](https://github.com/moq-dev/kodecs/issues/980)):
+
+- ✅ Bump now, and move the optional cleanups to their own quest, so that
+  benchmarked codec changes don't hold up the toolchain (rejected: one larger
+  bump; waiting for a release with `kixel-ai/snek#825` to prove only once, as
+  none is scheduled and six issues wait on this pin).
 
 1. **Bump the `snek` pin atomically**:
    - Rename `crates_dir` -> `crates-dir` (`snek.toml:1`) and `mir_url` ->
@@ -44,7 +50,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `nix/<release-tag>.json` — do not duplicate hardcoded pins in those files).
    - Update `[rattle]` `commit` and copy `compiler`, `stdlib`, and the newly
      required `manifest` hash (`kixel-ai/snek#706`) for every proving host
-     (`x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` if shipped) from
+     (`x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`) from
      the exact `snek-v0.3.0` tag's `snek.toml` (keeping `[rattle]` pinned in
      root `snek.toml` per `AGENTS.md`). Note `kixel-ai/snek#706` also ignores
      `SNEK_RUNNER` (zero uses in `kodecs`), and `kixel-ai/snek#707` (`#893`, C
@@ -52,14 +58,14 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `snek ffi` callers.
    - Run `just rattle-prove` unconditionally across all 14 Rattle crates on
      x86-64 or ARM64 Linux (not conditional on stdlib advancing) to refresh
-     tracked `mir/` records for both `kixel-ai/snek#717` (host-independent
+     tracked `mir/` records for `kixel-ai/snek#717` (host-independent
      `mir/sources.sha256`, pruning `rattle/interpret` and
      `SNEK_INTERPRET_DIGEST` from crates without `interpreted`/`calls`/`shown`)
-     and `kixel-ai/snek#705` (`.rpkg.zst` `SCHEMA_VERSION = 2`; `mir2rs`
-     refuses v1). PRs never upload MIR; `.github/workflows/release.yml` on
-     `main` uploads and verifies the new v2 `.rpkg.zst` objects via
+     and the `.rpkg.zst` schema, which goes straight from v1 to v3
+     (`kixel-ai/snek#705`, `kixel-ai/snek#799`). PRs never upload MIR; `.github/workflows/release.yml` on
+     `main` uploads and verifies the new v3 `.rpkg.zst` objects via
      `just mir upload` and `just mir verify`.
-   - If `snek-v0.3.0` includes `kixel-ai/snek#691`, add `rattle/** -text` to
+   - For `kixel-ai/snek#691`, add `rattle/** -text` to
      `.gitattributes`, copy `.gitattributes` into
      `just/rattle.py:workspace()` (`just/rattle.py:213-215`), and add
      `.gitattributes` to `paths` for `[tests.rattle]` and
@@ -68,47 +74,28 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      gates; full `just/rattle.py`, `Cargo.toml`, and `build.rs` freshness
      adoption is tracked in
      [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md).
-2. **Delete obsolete `mir2rs` workarounds unlocked by `snek-v0.3.0`**:
-   - **`kodecs-yuv/src/color.rt:77-86`** (`lower` & `stack`): delete
-     the `u16x16 -> u32x8` bitcast-shift-mask workaround now that uniform SIMD
-     shifts lower to scalar runtime calls (`kixel-ai/snek` `2b6f03a385`), and
-     verify native + `wasm32 +simd128` speed and accuracy tests.
-   - **Per-function AVX2 + SSSE3/SSE4.1 lowering (`kixel-ai/snek` `a42d37caae`)**:
-     configure `avx2-roots` (kebab-case per `kixel-ai/snek#702`) in
-     `kodecs-h264/snek.toml` so `mir2rs` clones only SIMD kernels instead of
-     duplicating CABAC/CAVLC/syntax parsing, and ratchet
-     `scripts/size-budgets.json` back down across both `x86_64` and `aarch64`
-     (reversing `#899`'s +19%/+16.5% `x86_64` ceiling bump once sizes drop).
-     Also verify `kodecs-aac`, `kodecs-aec`, `kodecs-yuv`, and `rattle/rbsp`
-     SIMD parity tests and binary sizes improve without regressions, and
-     re-evaluate per-function AVX2 on `kodecs-opus`'s four lane-vectorized
-     kernels (reverted from crate-wide `avx2 = true` by
-     [#848](https://github.com/moq-dev/kodecs/pull/848), whose
-     `## Validation` records the size and `celt-10ms` baselines,
-     isolating any forced-dispatch test in its own test binary rather than
-     `--lib`).
-   - **Generated `#[non_exhaustive]` preservation
-     ([kixel-ai/snek#783](https://github.com/kixel-ai/snek/issues/783))**:
-     if included in `snek-v0.3.0`, delete the `restore_non_exhaustive` regex
-     workaround in `just/rattle.py:333` (and its tests in `just/rattle_test.py`)
-     once `mir2rs` emits `#[non_exhaustive]` directly.
-   - **Safe-boundary borrowed arrays/`NonZero`/`Range` (`97052c7cf2`) &
-     borrowed `Value` structs (`kixel-ai/snek#629` / PR #639 if included in
-     `snek-v0.3.0`)**: delete the manually duplicated Rust reimplementations of
-     `Sps::visible_rectangle`, `Sps::max_dpb_size`,
-     `SpsMetadata::visible_rectangle`, and `Pps::scaling_lists` in
-     `kodecs-h265/src/parser.rs:365-466` once `&self` methods on
-     `Vec`-containing `Value` structs are accepted across the `mir2rs`
-     boundary (otherwise leave a follow-up note pointing to `kixel-ai/snek#629`).
-   - **Automatic `RefUnwindSafe` on opaque `mir2rs` handles
-     ([kixel-ai/snek#699](https://github.com/kixel-ai/snek/issues/699))**:
-     if included in `snek-v0.3.0` (or the subsequent release), remove the
-     manual `impl std::panic::RefUnwindSafe for api::*` workarounds across
-     `kodecs-rtmp/src/lib.rs:49-56`, `kodecs-mpegts/src/lib.rs:60-62`,
-     `kodecs-h264`, `kodecs-opus`, `kodecs-mp4`, and `kodecs-rtsp` so generated
-     impls do not collide with `E0119`.
-   - Update `AGENTS.md` / `just/rattle.py` proving-host notes if `aarch64-darwin`
-     proving ships in `snek-v0.3.0`.
+   - `kixel-ai/snek#691` also makes `snek rs emit` refuse an `--out` folder
+     holding files it does not own, and replace the whole folder. Three
+     `build.rs` scripts write their own file into it, so their second build
+     would fail: `kodecs-aac/build.rs:108` (`modules.rs`, where the folder is
+     `OUT_DIR` itself), `kodecs-aec/build.rs:98` and `kodecs-opus/build.rs:73`
+     (`private.rs`). Emit into `OUT_DIR/generated` and write these files beside
+     it, as the other crates do. Check every other `build.rs` too, including
+     `kodecs-rbsp-harness`, by rebuilding after touching an `.rt` file.
+2. **Delete the workarounds that fail on `snek-v0.3.0`**:
+   - Delete `restore_non_exhaustive` (`just/rattle.py:333`), its two callers,
+     and its tests in `just/rattle_test.py`. It exits once `mir2rs` emits
+     `#[non_exhaustive]` itself (`kixel-ai/snek#799`). Before deleting it,
+     compare the set of attributed types in every generated `api.rs` under both
+     pins: no intended attribute may go missing, and none may appear on an
+     already published type without a breaking title.
+   - Delete the manual `impl RefUnwindSafe for api::*` in `kodecs-rtmp`,
+     `kodecs-mpegts`, `kodecs-h264`, `kodecs-h265`, `kodecs-opus`,
+     `kodecs-mp4`, and `kodecs-rtsp` wherever `mir2rs` now emits it
+     (`kixel-ai/snek#770`), since both together fail with `E0119`. Keep impls
+     on handwritten types, and keep the auto-trait guards passing.
+   - Update the `AGENTS.md` and `just/rattle.py` proving-host notes, since
+     `aarch64-darwin` proves too.
 3. **Keep SIMD test overrides private (`kixel-ai/snek#675`)**:
    - Declare `cargo::rustc-check-cfg=cfg(mir2rs_test_sets)` in every Rattle
      crate's `build.rs`, beside the `mir2rs_scalar` each declares, dropping
@@ -185,11 +172,7 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 ## Hosts
 
 - linux - refresh `mir/` records and run `just ci` and `just rattle-package`.
-- macos - verify `aarch64-darwin` `snek-v0.3.0` toolchain and proving if shipped.
-
-## Waiting
-
-- kixel-ai/snek: release `snek-v0.3.0` (tracked in `kixel-ai/snek` `quest/m19/release-snek-v0-3-0.md`); verify with `gh release view snek-v0.3.0 -R kixel-ai/snek` showing all platform archives and `SHA256SUMS`
+- macos - verify `aarch64-darwin` `snek-v0.3.0` toolchain and proving.
 
 ## Closes
 
@@ -198,15 +181,17 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 - [#881](https://github.com/moq-dev/kodecs/issues/881)
 - [#887](https://github.com/moq-dev/kodecs/issues/887)
 - [#891](https://github.com/moq-dev/kodecs/issues/891)
+- [#980](https://github.com/moq-dev/kodecs/issues/980)
 
 ## Related
 
-- [kixel-ai/snek#629](https://github.com/kixel-ai/snek/issues/629) - borrowed `&T` views for `kodecs-h265/src/parser.rs` deduplication
+- [adopt-snek-v0-3-0-codegen](/quest/m2/rattle-advanced-features/adopt-snek-v0-3-0-codegen.md) - optional codegen and API cleanups this pin allows
+- [multi-root-snek-crates](/quest/m2/rattle-advanced-features/multi-root-snek-crates.md) - the next pin bump
 - [kixel-ai/snek#675](https://github.com/kixel-ai/snek/pull/675) - private SIMD test overrides and removed `unexpected_cfgs` suppression
 - [kixel-ai/snek#702](https://github.com/kixel-ai/snek/pull/702) - unified strict kebab-case `snek.toml` manifest parsing
-- [kixel-ai/snek#705](https://github.com/kixel-ai/snek/pull/705) - `rpkg` schema v2, exact `From`/`TryFrom`, callback refusals, and `needs_64bit` 32-bit guards
+- [kixel-ai/snek#705](https://github.com/kixel-ai/snek/pull/705) - `rpkg` schema v2 (superseded by v3), exact `From`/`TryFrom`, callback refusals, and `needs_64bit` 32-bit guards
 - [kixel-ai/snek#706](https://github.com/kixel-ai/snek/pull/706) - required `[rattle.hosts.*].manifest` stdlib hash and `SNEK_RUNNER` removal
 - [kixel-ai/snek#717](https://github.com/kixel-ai/snek/pull/717) - host-independent `mir/sources.sha256` schema
 - [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR freshness checks
-- [kixel-ai/snek#783](https://github.com/kixel-ai/snek/issues/783) - preserve `#[non_exhaustive]` in `mir2rs` so `just/rattle.py`'s `restore_non_exhaustive` shim can be deleted
-- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - owns `#879`: full `build.rs`, `Cargo.toml`, and `manifest.sha256` adoption once `kixel-ai/snek#691` ships
+- [kixel-ai/snek#799](https://github.com/kixel-ai/snek/pull/799) - `rpkg` schema v3, which keeps `#[non_exhaustive]`
+- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - owns `#879`: full `build.rs`, `Cargo.toml`, and `manifest.sha256` adoption
