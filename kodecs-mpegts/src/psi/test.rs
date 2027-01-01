@@ -63,7 +63,7 @@ fn crc_matches_mpeg2() {
 
 /// Fold in one section, as a packet holding it alone does.
 fn push(pat: &mut PatAssembler, section: &[u8]) -> Option<PatUpdate> {
-	pat.push([section])
+	allocated(pat.push([section]))
 }
 
 #[test]
@@ -137,7 +137,8 @@ impl Rebuilding {
 		if section[5] & 1 == 0 || number > last {
 			return None;
 		}
-		let programs = body(section)?
+		let programs = section
+			.get(8..section.len().checked_sub(4)?)?
 			.as_chunks::<4>()
 			.0
 			.iter()
@@ -213,8 +214,8 @@ fn pat_reports_what_rebuilding_every_repetition_did() {
 				let expected = packet
 					.iter()
 					.fold(None, |whole, section| old.section(section).or(whole));
-				let peeked = pat.clone().push(packet.iter().map(Vec::as_slice));
-				let update = pat.push(packet.iter().map(Vec::as_slice));
+				let peeked = allocated(pat.clone().push(packet.iter().map(Vec::as_slice)));
+				let update = allocated(pat.push(packet.iter().map(Vec::as_slice)));
 				assert_eq!(peeked, update, "seed {seed}");
 				let table = match update {
 					Some(PatUpdate::Changed(table)) => {

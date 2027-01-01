@@ -681,6 +681,12 @@ pub fn arrange(packets: &[u8], clock: u16, system: &[u16], links: &mut [usize], 
     }
 }
 
+/// The PCR on the wire at `ticks` of a timeline that runs `origin` seconds ahead of the media's.
+pub fn on_wire(ticks: u64, origin: u64) -> u64 {
+    let ahead = origin as u128 * 27_000_000 % WRAP;
+    ((ticks as u128 % WRAP + WRAP - ahead) % WRAP) as u64
+}
+
 /// A PCR as the adaptation field has it. Its six reserved bits are ones.
 pub fn pcr_field(ticks: u64) -> [u8; 6] {
     let base = ticks / 300 % 0x2_0000_0000;

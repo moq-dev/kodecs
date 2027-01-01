@@ -175,7 +175,7 @@ fn run(input: &[u8]) -> bool {
 			placed.iter().map(|section| section.data()).eq(expected.iter()),
 			"offsets changed the sections"
 		);
-		let held = expected.iter().map(Vec::len).sum::<usize>() + plain.acc.len();
+		let held = expected.iter().map(Vec::len).sum::<usize>() + plain.held();
 		assert_eq!(staging.usage().0, held, "staging is not what is held");
 		for section in &mut expected {
 			read = true;

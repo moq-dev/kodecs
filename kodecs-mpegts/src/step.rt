@@ -1,6 +1,11 @@
 //! Each packet supplies at most one PCR and one new stream vote. The
 //! demuxer owns the cursor, PID sets and bytes of incomplete headers.
 use crate::clock::delta;
+use crate::health::Chain;
+use crate::packet::{adaptation_valid, indicator, pcr};
+use crate::pes::{Fragment, fragment, header_len, pes_start};
+use crate::programs::OutOfMemory;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Drop)]
 pub enum Motion { Flagged, Back(u64), Leap(u64) }
@@ -110,5 +115,466 @@ pub fn verdict(state: Ballot, timeout: bool, heard: bool, pending: bool) -> Outc
         _ if !heard => if timeout { Outcome::Route } else { Outcome::Wait },
         Motion::Back(by) => Outcome::Rewind(by, false),
         Motion::Leap(by) => Outcome::Leap(by),
+    }
+}
+
+/// A set of PIDs, a bit for each.
+#[derive(Drop)]
+pub struct Pids { bits: Vec<u64> }
+
+impl Pids {
+    /// None, with the room for any, so that only this can fail.
+    pub fn new() -> Result<Pids, OutOfMemory> {
+        let mut bits = Vec::new();
+        bits.try_resize(128, 0u64).map_err(|_| OutOfMemory {})?;
+        Ok(Pids { bits })
+    }
+
+    pub fn contains(&self, pid: u16) -> bool {
+        match self.bits.get((pid / 64) as usize) { Some(word) => *word & (1u64 << (pid % 64)) != 0, None => false }
+    }
+
+    pub fn insert(&mut self, pid: u16) {
+        if let Some(word) = self.bits.get_mut((pid / 64) as usize) { *word |= 1u64 << (pid % 64); }
+    }
+
+    pub fn remove(&mut self, pid: u16) {
+        if let Some(word) = self.bits.get_mut((pid / 64) as usize) { *word &= !(1u64 << (pid % 64)); }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        'words: for word in &self.bits { if *word != 0 { return false; } }
+        true
+    }
+
+    /// Keeps only those in another.
+    pub fn keep(&mut self, other: &Pids) {
+        'words: for i in 0..128usize {
+            if let (Some(word), Some(kept)) = (self.bits.get_mut(i), other.bits.get(i)) { *word &= *kept; }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Begun { pid: u16, data: Vec<u8> }
+
+/// The PES headers that PIDs have begun, in the order of these.
+///
+/// Packets join by the import's verdicts on their continuity, so that no timestamp is read of bytes
+/// that it never joins.
+#[derive(Drop)]
+pub struct Headers { held: Vec<Begun> }
+
+/// What a packet leaves of its PID's header.
+#[derive(Drop)]
+enum Left {
+    Kept,
+    /// It was completed, abandoned or lost.
+    Dropped,
+    /// It is still not whole.
+    Held(Vec<u8>),
+}
+
+// Gives the DTS, or the PTS without one, of a header that is whole.
+fn stamp(header: &[u8]) -> Option<u64> {
+    let Ok((_, _, pts, dts, _)) = pes_start(header) else { return None };
+    dts.or(pts)
+}
+
+fn joined(held: &[u8], more: &[u8]) -> Result<Vec<u8>, OutOfMemory> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(held.len().saturating_add(more.len())).map_err(|_| OutOfMemory {})?;
+    data.try_extend_from_copies(held).map_err(|_| OutOfMemory {})?;
+    data.try_extend_from_copies(more).map_err(|_| OutOfMemory {})?;
+    Ok(data)
+}
+
+impl Headers {
+    pub fn new() -> Self { Self { held: Vec::new() } }
+
+    /// How many there are.
+    pub fn len(&self) -> usize { self.held.len() }
+
+    // Where the PID's header is, or else would be.
+    fn find(&self, pid: u16) -> (usize, bool) {
+        let mut low: usize = 0;
+        let mut high = self.held.len();
+        'search: while low < high {
+            let middle = low + (high - low) / 2;
+            let Some(begun) = self.held.get(middle) else { break };
+            if begun.pid == pid { return (middle, true); }
+            if begun.pid < pid { low = middle + 1; } else { high = middle; }
+        }
+        (low, false)
+    }
+
+    fn get(&self, pid: u16) -> Option<&[u8]> {
+        let (at, found) = self.find(pid);
+        if !found { return None; }
+        match self.held.get(at) { Some(begun) => Some(begun.data.as_slice()), None => None }
+    }
+
+    /// Another with the same headers.
+    pub fn copy(&self) -> Result<Headers, OutOfMemory> {
+        let mut held = Vec::new();
+        held.try_reserve_exact(self.held.len()).map_err(|_| OutOfMemory {})?;
+        'headers: for begun in &self.held {
+            let data = joined(begun.data.as_slice(), &[])?;
+            held.try_push(Begun { pid: begun.pid, data }).map_err(|_| OutOfMemory {})?;
+        }
+        Ok(Headers { held })
+    }
+
+    // What a packet leaves of its PID's header, and the DTS, or the PTS without one, of a header that it
+    // completes.
+    fn read(&self, pid: u16, p: &[u8], chain: Chain) -> Result<(Left, Option<u64>), OutOfMemory> {
+        let begun = self.get(pid);
+        let (held, more): (&[u8], &[u8]) = match fragment(p, chain, begun.is_some()) {
+            Fragment::Keep => return Ok((Left::Kept, None)),
+            Fragment::Drop => return Ok((Left::Dropped, None)),
+            // A start abandons the header before it, where the import ends that too.
+            Fragment::Start(at) => (&[], p.get(at..).unwrap_or(&[])),
+            Fragment::Join(at) => (begun.unwrap_or(&[]), p.get(at..).unwrap_or(&[])),
+        };
+        // Most are whole in their first packet.
+        if held.is_empty() {
+            return match header_len(more) {
+                Ok(len) if more.len() < len => Ok((Left::Held(joined(more, &[])?), None)),
+                Ok(_) => Ok((Left::Dropped, stamp(more))),
+                Err(_) => Ok((Left::Dropped, None)),
+            };
+        }
+        let header = joined(held, more)?;
+        match header_len(header.as_slice()) {
+            Ok(len) if header.len() < len => Ok((Left::Held(header), None)),
+            Ok(_) => Ok((Left::Dropped, stamp(header.as_slice()))),
+            Err(_) => Ok((Left::Dropped, None)),
+        }
+    }
+
+    fn apply(&mut self, pid: u16, left: Left) -> Result<(), OutOfMemory> {
+        match left {
+            Left::Kept => {}
+            Left::Dropped => {
+                let (at, found) = self.find(pid);
+                if found && at < self.held.len() { self.held.remove(at); }
+            }
+            Left::Held(data) => {
+                let (at, found) = self.find(pid);
+                if found {
+                    if let Some(begun) = self.held.get_mut(at) { begun.data = data; }
+                } else if at <= self.held.len() {
+                    self.held.try_insert(at, Begun { pid, data }).map_err(|_| OutOfMemory {})?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Keeps those of these PIDs.
+    fn retain(&mut self, pids: &Pids) {
+        let mut at: usize = 0;
+        'headers: while at < self.held.len() {
+            let kept = match self.held.get(at) { Some(begun) => pids.contains(begun.pid), None => break };
+            if kept { at += 1; } else { self.held.remove(at); }
+        }
+    }
+}
+
+/// What a packet says of the clocks.
+#[derive(Drop)]
+pub struct Marks {
+    /// Its break is flagged on the clock's PID.
+    flagged: bool,
+    pcr: Option<u64>,
+    /// The time of the PES header that it completes.
+    pes: Option<u64>,
+    left: Left,
+}
+
+fn marks(headers: &Headers, p: &[u8], pid: u16, chain: Chain, clock: bool, timed: bool)
+    -> Result<Marks, OutOfMemory>
+{
+    // A timed PID's header follows all packets that the import's does, even the damaged ones.
+    let (left, pes) = if timed { headers.read(pid, p, chain)? } else { (Left::Kept, None) };
+    let mut marks = Marks { flagged: false, pcr: None, pes, left };
+    // The import trusts nothing in a packet that is corrupt, or whose adaptation field runs past it.
+    if clock && p.len() == 188 && p[1] & 0x80 == 0 && adaptation_valid(p) {
+        marks.flagged = indicator(p, 0x80);
+        marks.pcr = pcr(p);
+    }
+    Ok(marks)
+}
+
+// A PID's last time.
+#[derive(Clone, Copy, Drop)]
+struct Seen {
+    pid: u16,
+    ticks: u64,
+    // The program's clock when it was routed.
+    at: Option<u64>,
+}
+
+/// The clocks of a program as its packets were routed.
+#[derive(Drop)]
+pub struct Cadence {
+    // The last PCR, whichever PID it was on.
+    last: Option<u64>,
+    // In the order of their PIDs.
+    seen: Vec<Seen>,
+    headers: Headers,
+}
+
+fn place(seen: &[Seen], pid: u16) -> (usize, bool) {
+    let mut low: usize = 0;
+    let mut high = seen.len();
+    'search: while low < high {
+        let middle = low + (high - low) / 2;
+        let Some(last) = seen.get(middle) else { break };
+        if last.pid == pid { return (middle, true); }
+        if last.pid < pid { low = middle + 1; } else { high = middle; }
+    }
+    (low, false)
+}
+
+// The one of this PID, whose last time there is.
+fn last_of(seen: &[Seen], pid: u16) -> Option<Seen> {
+    let (at, found) = place(seen, pid);
+    if found { seen.get(at).copied() } else { None }
+}
+
+fn put(seen: &mut Vec<Seen>, one: Seen) -> Result<(), OutOfMemory> {
+    let (at, found) = place(seen.as_slice(), one.pid);
+    if found {
+        if let Some(last) = seen.get_mut(at) { *last = one; }
+    } else if at <= seen.len() {
+        seen.try_insert(at, one).map_err(|_| OutOfMemory {})?;
+    }
+    Ok(())
+}
+
+impl Cadence {
+    pub fn new() -> Self { Self { last: None, seen: Vec::new(), headers: Headers::new() } }
+
+    /// Reads a packet before it is routed. `clock` says that it is on the clock's PID, and `timed` that
+    /// its PID has PES with times.
+    pub fn read(&self, p: &[u8], pid: u16, chain: Chain, clock: bool, timed: bool) -> Result<Marks, OutOfMemory> {
+        marks(&self.headers, p, pid, chain, clock, timed)
+    }
+
+    /// The program has no clock any more.
+    pub fn unclock(&mut self) { self.last = None; }
+
+    /// The step that a packet shows.
+    pub fn change(&self, pid: u16, marks: &Marks) -> Option<Motion> {
+        let pes = match (last_of(self.seen.as_slice(), pid), marks.pes) {
+            (Some(seen), Some(value)) => Some((seen.ticks, value)),
+            _ => None,
+        };
+        trigger(marks.flagged, self.last, marks.pcr, pes)
+    }
+
+    /// The PID with the time of this number, in order.
+    pub fn pid(&self, index: usize) -> Option<u16> {
+        match self.seen.get(index) { Some(seen) => Some(seen.pid), None => None }
+    }
+
+    /// How many PIDs and headers it has.
+    pub fn sizes(&self) -> (usize, usize) { (self.seen.len(), self.headers.len()) }
+
+    /// Starts to judge a step at the packet at byte `at` on `pid`. All PIDs that kept their cadence up
+    /// to `now` have to step too, and so has one with a time in the packet.
+    pub fn ahead(&self, at: u64, pid: u16, marks: &Marks, change: Motion, clock: Option<u16>,
+                 now: Option<u64>, limit: u64) -> Result<Lookahead, OutOfMemory>
+    {
+        let mut pids = Pids::new()?;
+        'seen: for seen in &self.seen {
+            if cadenced(seen.at, now, limit) { pids.insert(seen.pid); }
+        }
+        if marks.pes.is_some() && last_of(self.seen.as_slice(), pid).is_some() { pids.insert(pid); }
+        let ballot = Ballot { change, need_pcr: !matches!(change, Motion::Flagged), since: None, back: None };
+        Ok(Lookahead { at, ballot, pids, heard: Pids::new()?, headers: self.headers.copy()?, clock, origins: None })
+    }
+
+    /// A packet is routed.
+    pub fn observe(&mut self, pid: u16, marks: Marks, now: Option<u64>) -> Result<(), OutOfMemory> {
+        let Marks { flagged: _, pcr, pes, left } = marks;
+        // Room first, so that a failure changes nothing.
+        self.seen.try_reserve(1).map_err(|_| OutOfMemory {})?;
+        self.headers.apply(pid, left)?;
+        if let Some(ticks) = pes { put(&mut self.seen, Seen { pid, ticks, at: now })?; }
+        if pcr.is_some() { self.last = pcr; }
+        Ok(())
+    }
+
+    /// Takes the times along to the PIDs that streams move to. A new PID starts with no header.
+    pub fn revise(&mut self, old: &[Listed], new: &[Listed], kinds: usize) -> Result<(), OutOfMemory> {
+        let moves = matching(old, new, kinds)?;
+        let mut seen = Vec::new();
+        let mut kept = Pids::new()?;
+        'moves: for &[to, from] in &moves {
+            if to == from { kept.insert(to); }
+            if let Some(last) = last_of(self.seen.as_slice(), from) {
+                put(&mut seen, Seen { pid: to, ticks: last.ticks, at: last.at })?;
+            }
+        }
+        self.seen = seen;
+        self.headers.retain(&kept);
+        Ok(())
+    }
+}
+
+/// A PID that a PMT lists. Two of the same kind are listed alike.
+#[derive(Clone, Copy, Drop)]
+pub struct Listed { pub pid: u16, pub kind: usize }
+
+#[derive(Clone, Copy, Drop)]
+struct Tally { removed: usize, from: u16, added: usize }
+
+fn index(listed: &[Listed]) -> Result<BTreeMap<u16, usize>, OutOfMemory> {
+    let mut kinds = BTreeMap::new();
+    'listed: for one in listed { kinds.try_put(one.pid, one.kind).map_err(|_| OutOfMemory {})?; }
+    Ok(kinds)
+}
+
+/// Gives each new PID that can be compared with an old one, and that one. Those that stay are first
+/// their own. One that moved has to be the only one of its kind both to go and to come. There are
+/// `kinds` of them.
+pub fn matching(old: &[Listed], new: &[Listed], kinds: usize) -> Result<Vec<[u16; 2]>, OutOfMemory> {
+    let (before, after) = (index(old)?, index(new)?);
+    let mut tallies: Vec<Tally> = Vec::new();
+    tallies.try_resize(kinds, Tally { removed: 0, from: 0, added: 0 }).map_err(|_| OutOfMemory {})?;
+    'old: for one in old {
+        if after.get(&one.pid) == Some(&one.kind) { continue; }
+        if let Some(tally) = tallies.get_mut(one.kind) {
+            tally.removed = tally.removed.saturating_add(1);
+            tally.from = one.pid;
+        }
+    }
+    'new: for one in new {
+        if before.get(&one.pid) == Some(&one.kind) { continue; }
+        if let Some(tally) = tallies.get_mut(one.kind) { tally.added = tally.added.saturating_add(1); }
+    }
+    let mut moves = Vec::new();
+    moves.try_reserve_exact(new.len()).map_err(|_| OutOfMemory {})?;
+    'moves: for one in new {
+        let from = if before.get(&one.pid) == Some(&one.kind) { one.pid }
+            else {
+                match tallies.get(one.kind) {
+                    Some(tally) if tally.removed == 1 && tally.added == 1 => tally.from,
+                    _ => continue,
+                }
+            };
+        moves.try_push([one.pid, from]).map_err(|_| OutOfMemory {})?;
+    }
+    Ok(moves)
+}
+
+/// A step being judged, from the packet that showed it on.
+#[derive(Drop)]
+pub struct Lookahead {
+    at: u64,
+    ballot: Ballot,
+    // Those that still have to step too, by their PIDs at the start.
+    pids: Pids,
+    // Those whose first PES since was judged.
+    heard: Pids,
+    headers: Headers,
+    clock: Option<u16>,
+    // The PIDs at the start of those listed now, once a PMT changed them.
+    origins: Option<BTreeMap<u16, u16>>,
+}
+
+/// What a step being judged comes to.
+#[derive(Clone, Copy, Drop)]
+pub enum Judged {
+    Wait,
+    /// It is none, so all up to here routes.
+    Route,
+    /// Back by so many nanoseconds, and whether that was flagged.
+    Rewind(u64, bool),
+    Leap(u64),
+}
+
+impl Lookahead {
+    /// This PID doesn't have to step.
+    pub fn excuse(&mut self, pid: u16) { self.pids.remove(pid); }
+
+    /// Whether the scan can read on from byte `cursor`, within `budget` bytes.
+    pub fn in_budget(&self, cursor: u64, budget: u64) -> bool { in_budget(self.at, cursor, budget) }
+
+    /// The PID at the start of the stream now on this one.
+    pub fn origin(&self, pid: u16) -> Option<u16> {
+        match &self.origins { Some(origins) => origins.get(&pid).copied(), None => Some(pid) }
+    }
+
+    /// The PID of the clock.
+    pub fn clock(&self) -> Option<u16> { self.clock }
+
+    /// Reads a packet ahead. `origin` is its stream's PID at the start, if that is timed.
+    pub fn read(&mut self, cadence: &Cadence, p: &[u8], pid: u16, chain: Chain, origin: Option<u16>, limit: u64)
+        -> Result<Judged, OutOfMemory>
+    {
+        let marks = marks(&self.headers, p, pid, chain, self.clock == Some(pid), origin.is_some())?;
+        // Each stream votes at most once, even if a PMT moves it.
+        let voter = match (origin, marks.pes) {
+            (Some(from), Some(value)) if !self.heard.contains(from) => {
+                match last_of(cadence.seen.as_slice(), from) {
+                    Some(seen) => Some((from, seen.ticks, value)),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let times = match voter { Some((_, old, value)) => Some((old, value)), None => None };
+        let ballot = match vote(self.ballot, marks.flagged, cadence.last, marks.pcr, times, limit) {
+            Vote::Reject => return Ok(Judged::Route),
+            Vote::Timeout => return Ok(self.judged(true)),
+            Vote::Continue(next) => next,
+        };
+        self.headers.apply(pid, marks.left)?;
+        self.ballot = ballot;
+        if let Some((from, _, _)) = voter {
+            self.heard.insert(from);
+            self.pids.remove(from);
+        }
+        Ok(Judged::Wait)
+    }
+
+    /// What it comes to after a packet and the tables in it.
+    pub fn judge(&self) -> Judged { self.judged(false) }
+
+    fn judged(&self, timeout: bool) -> Judged {
+        match verdict(self.ballot, timeout, !self.heard.is_empty(), !self.pids.is_empty()) {
+            Outcome::Wait => Judged::Wait,
+            Outcome::Route => Judged::Route,
+            Outcome::Rewind(by, flagged) => Judged::Rewind(by, flagged),
+            Outcome::Leap(by) => Judged::Leap(by),
+        }
+    }
+
+    /// A PMT names this clock. Gives whether the step can still be judged.
+    pub fn reclock(&mut self, clock: Option<u16>) -> bool {
+        let Some(ballot) = revised(self.ballot, clock != self.clock, clock.is_some()) else { return false };
+        self.ballot = ballot;
+        self.clock = clock;
+        true
+    }
+
+    /// A PMT lists other streams.
+    pub fn revise(&mut self, old: &[Listed], new: &[Listed], kinds: usize) -> Result<(), OutOfMemory> {
+        let moves = matching(old, new, kinds)?;
+        let mut origins = BTreeMap::new();
+        let (mut kept, mut remaining) = (Pids::new()?, Pids::new()?);
+        'moves: for &[to, from] in &moves {
+            if to == from { kept.insert(to); }
+            let Some(first) = self.origin(from) else { continue };
+            remaining.insert(first);
+            origins.try_put(to, first).map_err(|_| OutOfMemory {})?;
+        }
+        self.headers.retain(&kept);
+        self.pids.keep(&remaining);
+        self.origins = Some(origins);
+        Ok(())
     }
 }

@@ -1,0 +1,101 @@
+//! Puts sections back together, which packets split anywhere, even in their 3-byte header. The shell
+//! keeps the bytes of the one that is begun.
+use crate::clock::{Place, Program};
+use crate::health::Chain;
+use crate::packet::{Take, section};
+use crate::programs::OutOfMemory;
+use crate::psi::assembled;
+
+/// A whole section, and where its first byte was.
+#[derive(Drop)]
+pub struct Whole {
+    pub place: Option<Place>,
+    pub data: Vec<u8>,
+}
+
+// The place of a section whose `len` bytes so far end at `end` in the input. All of it came in the
+// packet there, so it starts no earlier than the input, whatever offset that packet has.
+fn locate(clock: Option<&Program>, end: u64, len: usize) -> Option<Place> {
+    clock?.span(end.checked_sub(len as u64)?)
+}
+
+// Copies out the whole sections that bytes ending at `end` start with. Gives how many bytes are spent,
+// which is all if what follows is stuffing.
+fn split(data: &[u8], clock: Option<&Program>, end: u64, place: &mut Option<Place>, out: &mut Vec<Whole>)
+    -> Result<usize, OutOfMemory>
+{
+    let mut at: usize = 0;
+    'sections: while at < data.len() {
+        let rest = &data[at..];
+        let size = match assembled(rest) { None => return Ok(data.len()), Some(size) => size };
+        if size == 0 { break; }
+        let Some(whole) = rest.get(..size) else { break };
+        let mut copy = Vec::new();
+        copy.try_extend_from_copies(whole).map_err(|_| OutOfMemory {})?;
+        out.try_push(Whole { place: *place, data: copy }).map_err(|_| OutOfMemory {})?;
+        at = at.saturating_add(size);
+        *place = locate(clock, end, data.len().saturating_sub(at));
+    }
+    Ok(at.min(data.len()))
+}
+
+// Forgets the first `count` bytes.
+fn skip(held: &mut Vec<u8>, count: usize) {
+    let left = held.len().saturating_sub(count);
+    if count == 0 { return; }
+    'shift: for to in 0..left {
+        let Some(from) = to.checked_add(count) else { break };
+        let Some(&byte) = held.get(from) else { break };
+        if let Some(slot) = held.get_mut(to) { *slot = byte; }
+    }
+    held.truncate(left);
+}
+
+fn read(held: &mut Vec<u8>, take: Take, p: &[u8], clock: Option<&Program>, end: u64,
+        place: &mut Option<Place>, out: &mut Vec<Whole>) -> Result<(), OutOfMemory>
+{
+    match take {
+        Take::Nothing => {}
+        // Bytes that follow on nothing are of no section, even if they look like one.
+        Take::Join(at) => if !held.is_empty() {
+            held.try_extend_from_copies(p.get(at..).unwrap_or(&[])).map_err(|_| OutOfMemory {})?;
+            let spent = split(held.as_slice(), clock, end, place, out)?;
+            skip(held, spent);
+        },
+        // The pointer_field is a hard boundary, so what is left of the section before goes.
+        Take::Start(tail, start) => {
+            let next = p.get(start..).unwrap_or(&[]);
+            let next_at = end.saturating_sub(next.len() as u64);
+            if !held.is_empty() {
+                held.try_extend_from_copies(p.get(tail..start).unwrap_or(&[])).map_err(|_| OutOfMemory {})?;
+                split(held.as_slice(), clock, next_at, place, out)?;
+            }
+            *place = locate(clock, end, next.len());
+            let spent = split(next, clock, end, place, out)?;
+            let old = held.len();
+            held.try_extend_from_copies(next.get(spent..).unwrap_or(&[])).map_err(|_| OutOfMemory {})?;
+            skip(held, old);
+        }
+    }
+    Ok(())
+}
+
+/// Takes the packet at byte `at` of the input, and gives the place of the section now begun in `held`
+/// and the sections that the packet completed. `place` is that of the section begun before. `fresh` says
+/// that no packet was taken before. If memory runs out, only a section that the packet lost is gone.
+pub fn reassemble(held: &mut Vec<u8>, place: Option<Place>, fresh: bool, p: &[u8], chain: Chain,
+                  at: u64, clock: Option<&Program>) -> Result<(Option<Place>, Vec<Whole>), OutOfMemory>
+{
+    let (lost, take) = section(p, chain, fresh);
+    if lost { held.clear(); }
+    let before = held.len();
+    let mut place = place;
+    let mut out = Vec::new();
+    match read(held, take, p, clock, at.saturating_add(188), &mut place, &mut out) {
+        Ok(()) => Ok((place, out)),
+        Err(error) => {
+            held.truncate(before);
+            Err(error)
+        }
+    }
+}

@@ -72,6 +72,11 @@ pub struct Assembly {
 	retained: Option<Retained>,
 }
 
+/// The bytes of `tail` between offsets that the core found in it.
+fn staged(tail: &[u8], range: impl std::slice::SliceIndex<[u8], Output = [u8]>) -> Result<&[u8]> {
+	tail.get(range).ok_or_else(|| malformed!("missing Annex B start code"))
+}
+
 impl Assembly {
 	/// Begin a new elementary stream.
 	pub fn new(codec: Codec) -> Self {
@@ -111,10 +116,6 @@ impl Assembly {
 	}
 
 	/// Return one AU at a time so later parameter sets cannot precede its validation.
-	#[expect(
-		clippy::indexing_slicing,
-		reason = "the core returns the prefix and search offsets within the staged tail"
-	)]
 	pub fn next(&mut self, eof: bool) -> Result<Option<Unit>> {
 		loop {
 			if self.tail.is_empty() {
@@ -136,7 +137,7 @@ impl Assembly {
 				}
 				Header::Read(start) => start,
 			};
-			let (first, slice) = self.codec.boundary(&self.tail[start..])?;
+			let (first, slice) = self.codec.boundary(staged(&self.tail, start..)?)?;
 			let from = match self.pictures.begin(start, first, slice).map_err(assembly_error)? {
 				Boundary::Emit => return self.emit(false),
 				Boundary::Orphan => {
@@ -148,7 +149,7 @@ impl Assembly {
 				Boundary::Scan(from) => from,
 			};
 			self.account()?;
-			let rest = &self.tail[from..];
+			let rest = staged(&self.tail, from..)?;
 			let found = engine::find_start_code(rest);
 			work(found.unwrap_or(rest.len()));
 			let Some(end) = self.pictures.end(from, rest, found, eof) else {
@@ -158,7 +159,7 @@ impl Assembly {
 
 			// Validate again on exactly this NAL. A following prefix can
 			// otherwise supply header bytes missing from a truncated NAL.
-			let nal = &self.tail[start..end];
+			let nal = staged(&self.tail, start..end)?;
 			let (_, slice) = self.codec.boundary(nal)?;
 			let action = self.pictures.consume(nal, slice, end).map_err(assembly_error)?;
 			match action {

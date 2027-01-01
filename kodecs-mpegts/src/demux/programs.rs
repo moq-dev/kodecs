@@ -41,7 +41,7 @@ pub(super) struct Programs {
 	clocks: FxHashMap<Pid, ProgramClock>,
 	/// What was known of the multiplex rate before, which each clock starts from.
 	pub verdict: Verdict,
-	/// A table was only partly followed for want of memory, so nothing more can be read.
+	/// A table was only partly read or followed for want of memory, so nothing more can be read.
 	failed: bool,
 }
 
@@ -121,10 +121,11 @@ impl Programs {
 		pkt: &TsPacket,
 		continuation: Continuation,
 		errors: &mut Errors,
-	) -> Option<PatUpdate> {
+	) -> Result<Option<PatUpdate>> {
 		self.intervals.table(Pid::PAT, pkt, continuation, errors);
 		let mut corrupt = 0;
-		let pat = reader.push(pkt, continuation, &mut corrupt);
+		let pat = reader.read(pkt, continuation, &mut corrupt);
+		let pat = self.allocated(pat)?;
 		self.corrupt(Pid::PAT, corrupt);
 		if let Some(PatUpdate::Changed(pat)) = &pat {
 			self.pending = Some(
@@ -134,7 +135,13 @@ impl Programs {
 					.collect(),
 			);
 		}
-		pat
+		Ok(pat)
+	}
+
+	/// What the core returned, or the error that every later packet gets too.
+	pub fn allocated<T>(&mut self, result: Result<T, OutOfMemory>) -> Result<T> {
+		self.failed |= result.is_err();
+		Ok(result?)
 	}
 
 	/// Follow the PAT last read, which nobody refused. Fails for good once any table could not be
@@ -169,7 +176,8 @@ impl Programs {
 			return Ok(Vec::new());
 		};
 		let mut corrupt = 0;
-		let pmts = table.push(pkt, continuation, &mut corrupt);
+		let pmts = table.read(pkt, continuation, &mut corrupt);
+		let pmts = self.allocated(pmts)?;
 		self.intervals.table(pid, pkt, continuation, errors);
 		self.corrupt(pid, corrupt);
 		for pmt in &pmts {
@@ -253,11 +261,7 @@ impl Programs {
 
 	/// Apply in order, including the clock transfer before its old PID is retired.
 	fn apply(&mut self, changes: Result<Vec<Change>, OutOfMemory>, errors: &mut Errors) -> Result<()> {
-		let changes = changes.map_err(|_| {
-			self.failed = true;
-			Error::OutOfMemory
-		})?;
-		for change in changes {
+		for change in self.allocated(changes)? {
 			match change {
 				Change::NameTable(pid) => {
 					self.intervals.name_table(Pid(pid));

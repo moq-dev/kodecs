@@ -190,6 +190,10 @@ impl ProgramClock {
 		self.core.generation()
 	}
 
+	pub(crate) fn core(&self) -> &engine::Program {
+		&self.core
+	}
+
 	/// A PES or section whose first byte sits at input offset `at`, after the last PCR;
 	/// `None` before the timebase's first.
 	pub fn span(&self, at: u64) -> Option<Span> {
@@ -201,7 +205,17 @@ impl ProgramClock {
 #[derive(Clone, Copy)]
 pub struct Span(engine::Place);
 
+impl From<engine::Place> for Span {
+	fn from(place: engine::Place) -> Self {
+		Self(place)
+	}
+}
+
 impl Span {
+	pub(crate) fn core(self) -> engine::Place {
+		self.0
+	}
+
 	/// The [`ProgramClock::generation`] it started in.
 	pub fn generation(&self) -> u64 {
 		self.0.generation()

@@ -89,8 +89,7 @@ impl Errors {
 	/// Add `count` to one of `pid`'s checks, leaving a PID with nothing to count out.
 	fn count(&mut self, pid: Pid, count: u64, check: impl Fn(&mut PidErrors) -> &mut u64) {
 		if count > 0 {
-			let check = check(self.pid(pid));
-			*check = check.saturating_add(count);
+			add(check(self.pid(pid)), count);
 		}
 	}
 }
@@ -132,14 +131,10 @@ impl Multiplex {
 	///
 	/// A packet with `transport_error_indicator` set counts `Transport_error` and nothing else:
 	/// TR 101 290 derives no further error from it.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "at most one error per counter per u64 packet number"
-	)]
 	pub fn packet(&mut self, pkt: &[u8; crate::packet::PACKET_SIZE]) -> Continuation {
 		let pid = Pid::of(pkt);
 		if pkt[1] & 0x80 != 0 {
-			self.errors.pid(pid).transport_error += 1;
+			self.errors.count(pid, 1, |pid| &mut pid.transport_error);
 		}
 		// The null PID's counter is undefined (ISO/IEC 13818-1 2.4.3.3).
 		if pid == Pid::NULL {
@@ -148,7 +143,7 @@ impl Multiplex {
 
 		let (chain, error) = self.continuity.entry(pid).or_default().observe(pkt);
 		if error {
-			self.errors.pid(pid).continuity_count_error += 1;
+			self.errors.count(pid, 1, |pid| &mut pid.continuity_count_error);
 		}
 		Continuation::of(chain)
 	}
@@ -248,6 +243,10 @@ impl Default for Grid {
 	}
 }
 
+fn add(counter: &mut u64, count: u64) {
+	*counter = counter.saturating_add(count);
+}
+
 /// `to` in nanoseconds since `from`, negative before it.
 fn since(from: Instant, to: Instant) -> i64 {
 	let nanos = |duration: std::time::Duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
@@ -257,10 +256,6 @@ fn since(from: Instant, to: Instant) -> i64 {
 	}
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "counters advance at most once per packet or expired interval"
-)]
 impl Intervals {
 	/// The input reached the packet at `at`. A later chunk starting means the earlier one was read
 	/// whole, so it is graded at its arrival.
@@ -310,7 +305,7 @@ impl Intervals {
 			Table::Other => 0,
 		};
 		match pid {
-			Pid::PAT => errors.pat_error += count,
+			Pid::PAT => add(&mut errors.pat_error, count),
 			_ => errors.count(pid, count, |pid| &mut pid.pmt_error),
 		}
 	}
@@ -400,7 +395,7 @@ impl Intervals {
 
 	/// Count what has run out since each timer last restarted into `errors`, a copy.
 	pub fn report(&self, errors: &mut Errors) {
-		errors.pat_error += self.pat.late(&self.clock, TABLE_LIMIT);
+		add(&mut errors.pat_error, self.pat.late(&self.clock, TABLE_LIMIT));
 		for (&pid, timer) in &self.pmt {
 			errors.count(pid, timer.late(&self.clock, TABLE_LIMIT), |pid| &mut pid.pmt_error);
 		}
@@ -424,22 +419,18 @@ impl Intervals {
 #[derive(Default)]
 struct Sync(Grid);
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "at most one error per counter per u64 packet number"
-)]
 impl Sync {
 	fn routed(&mut self, buf: &[u8], at: usize, errors: &mut Errors) {
 		let slips = self.0.routed(buf, at);
-		errors.sync_byte_error += slips.bytes;
-		errors.ts_sync_loss += slips.losses;
+		add(&mut errors.sync_byte_error, slips.bytes);
+		add(&mut errors.ts_sync_loss, slips.losses);
 	}
 
 	/// Held packets are graded when they route.
 	fn drained(&mut self, buf: &[u8], off: usize, errors: &mut Errors) {
 		let slips = self.0.drained(buf, off);
-		errors.sync_byte_error += slips.bytes;
-		errors.ts_sync_loss += slips.losses;
+		add(&mut errors.sync_byte_error, slips.bytes);
+		add(&mut errors.ts_sync_loss, slips.losses);
 	}
 }
 

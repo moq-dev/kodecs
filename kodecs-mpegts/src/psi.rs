@@ -5,16 +5,15 @@
 //! used only when its CRC-32/MPEG-2 matches: a corrupt one is dropped whole, and the last
 //! good table stays in force until a repetition replaces it.
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Pid;
 
-use super::error::{Context, Result, malformed, unsupported};
+use super::error::{Context, Result, allocated, malformed, unsupported};
 use crate::descriptor::Descriptor;
-use crate::engine::{self, Collection, Fold, SectionError, Stills};
+use crate::engine::{self, Collection, Fold, OutOfMemory, SectionError, Stills};
 use crate::work::work;
 
 /// CRC-32/MPEG-2 (ISO/IEC 13818-1 Annex A), MSB first with no final XOR.
@@ -42,8 +41,7 @@ pub fn encode_pat(pat: &Pat, version: crate::packet::VersionNumber) -> Result<by
 	let encoded = (|| {
 		engine::begin_section(&mut section, PAT_TABLE_ID, pat.transport_stream_id, version.as_u8())?;
 		for entry in &pat.programs {
-			section.extend_from_slice(&entry.program_number.to_be_bytes());
-			engine::put_pid(&mut section, entry.pmt_pid.as_u16())?;
+			engine::put_program(&mut section, entry.program_number, entry.pmt_pid.as_u16())?;
 		}
 		engine::finish_section(&mut section)
 	})();
@@ -59,8 +57,7 @@ pub fn encode_pmt(pmt: &Pmt, version: crate::packet::VersionNumber) -> Result<by
 		engine::put_pid(&mut section, pmt.pcr_pid.unwrap_or(Pid::NULL).as_u16())?;
 		encode_descriptors(&mut section, &pmt.program_info)?;
 		for stream in &pmt.streams {
-			section.push(stream.stream_type);
-			engine::put_pid(&mut section, stream.pid.as_u16())?;
+			engine::put_stream(&mut section, stream.stream_type, stream.pid.as_u16())?;
 			encode_descriptors(&mut section, &stream.descriptors)?;
 		}
 		engine::finish_section(&mut section)
@@ -82,11 +79,6 @@ fn encode_descriptors(out: &mut Vec<u8>, descriptors: &[Descriptor]) -> Result<(
 pub const PAT_TABLE_ID: u8 = 0x00;
 /// The table_id of a PMT section.
 pub const PMT_TABLE_ID: u8 = 0x02;
-
-/// What a PAT or PMT section carries between its header and its CRC.
-fn body(section: &[u8]) -> Option<&[u8]> {
-	section.get(8..section.len().checked_sub(4)?)
-}
 
 /// One program the PAT lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +114,7 @@ struct Sections {
 	collection: Collection,
 	transport_stream_id: u16,
 	/// By section_number, each shared with every clone.
-	entries: BTreeMap<u8, Arc<[Association]>>,
+	entries: BTreeMap<u8, Arc<Vec<[u16; 2]>>>,
 }
 
 impl Sections {
@@ -133,7 +125,11 @@ impl Sections {
 			programs: self
 				.entries
 				.values()
-				.flat_map(|entries| entries.iter().copied())
+				.flat_map(|entries| entries.iter())
+				.map(|&[program_number, pid]| Association {
+					program_number,
+					pmt_pid: Pid(pid),
+				})
 				.collect(),
 		}
 	}
@@ -157,11 +153,11 @@ impl PatAssembler {
 	/// The table is built at most once, and only when it changed. A revision arrives under
 	/// another version, so a section that differs from the one held under its number starts the
 	/// table over: each table built has had every section sent for it.
-	pub fn push<'a>(&mut self, sections: impl IntoIterator<Item = &'a [u8]>) -> Option<PatUpdate> {
+	pub fn push<'a>(&mut self, sections: impl IntoIterator<Item = &'a [u8]>) -> Result<Option<PatUpdate>, OutOfMemory> {
 		let mut whole = None;
 		let mut changed = false;
 		for section in sections {
-			let Some(new) = self.section(section) else {
+			let Some(new) = self.section(section)? else {
 				continue;
 			};
 			if let Some(sections) = self.sections.as_ref().filter(|sections| sections.collection.complete()) {
@@ -169,35 +165,32 @@ impl PatAssembler {
 				whole = Some(sections.clone());
 			}
 		}
-		let whole = whole?;
-		Some(match changed {
+		Ok(whole.map(|whole| match changed {
 			true => PatUpdate::Changed(whole.table()),
 			false => PatUpdate::Repeated,
-		})
+		}))
 	}
 
 	/// Collect one section, returning whether it was new, or `None` for one the table in force
 	/// has no use for.
-	fn section(&mut self, section: &[u8]) -> Option<bool> {
-		let header = engine::pat_section(section)?;
-		let (entries, _) = body(section)?.as_chunks::<4>();
-		work(entries.len());
-		let entries = entries.iter().map(|entry| Association {
-			program_number: u16::from_be_bytes([entry[0], entry[1]]),
-			pmt_pid: Pid::field([entry[2], entry[3]]),
-		});
+	fn section(&mut self, section: &[u8]) -> Result<Option<bool>, OutOfMemory> {
+		let Some(header) = engine::pat_section(section) else {
+			return Ok(None);
+		};
+		work(section.len());
 		if let Some(sections) = &mut self.sections {
 			let held = sections.entries.get(&header.number);
-			let same = held.is_some_and(|held| held.iter().copied().eq(entries.clone()));
+			let same = held.is_some_and(|held| engine::lists(section, held));
 			let mut collection = sections.collection;
 			match collection.fold(header, same) {
-				Fold::Repeats => return Some(false),
+				Fold::Repeats => return Ok(Some(false)),
 				Fold::Adds => {
+					let entries = Arc::new(engine::programs(section)?);
 					// Another clone still holding these sections costs a copy of at most 256 pointers.
 					let sections = Arc::make_mut(sections);
 					sections.collection = collection;
-					sections.entries.insert(header.number, entries.collect());
-					return Some(true);
+					sections.entries.insert(header.number, entries);
+					return Ok(Some(true));
 				}
 				Fold::Replaces => {}
 			}
@@ -205,9 +198,9 @@ impl PatAssembler {
 		self.sections = Some(Arc::new(Sections {
 			collection: Collection::new(header),
 			transport_stream_id: header.stream,
-			entries: BTreeMap::from([(header.number, entries.collect())]),
+			entries: BTreeMap::from([(header.number, Arc::new(engine::programs(section)?))]),
 		}));
-		Some(true)
+		Ok(Some(true))
 	}
 }
 
@@ -264,64 +257,48 @@ impl Pmt {
 	/// Parse one CRC-protected PMT section. `None` for a table not yet in force, one that
 	/// claims more than one section (a PMT never does), one longer than a PMT section may be
 	/// (1,024 bytes), or one whose lengths overrun it.
-	#[expect(
-		clippy::indexing_slicing,
-		reason = "program and stream headers are checked before reading, loops are length-checked and indices refer to inserted streams"
-	)]
 	pub fn parse(section: &[u8]) -> Option<Self> {
-		let program_number = engine::pmt_program(section)?;
-		let body = body(section)?;
-		let (clock, end) = crate::engine::info(body, false)?;
-		let pcr_pid = Some(Pid(clock)).filter(|&pid| pid != Pid::NULL);
-		let program_info = descriptors(&body[4..end])?;
-		let mut rest = &body[end..];
-		let mut streams = Vec::new();
-		// A PID the loop lists again takes the later entry, in the earlier one's place.
-		let mut index = HashMap::new();
-		while !rest.is_empty() {
-			work(1);
-			let (pid, end) = crate::engine::info(rest, true)?;
-			let es = Es {
-				stream_type: rest[0],
-				pid: Pid(pid),
-				descriptors: descriptors(&rest[5..end])?,
-			};
-			match index.entry(es.pid) {
-				Entry::Occupied(entry) => streams[*entry.get()] = es,
-				Entry::Vacant(entry) => {
-					entry.insert(streams.len());
-					streams.push(es);
-				}
-			}
-			rest = &rest[end..];
-		}
-		Some(Self {
-			program_number,
-			pcr_pid,
-			program_info,
-			streams,
-		})
+		allocated(Self::read(section))
 	}
-}
 
-/// A descriptor loop, or `None` if a descriptor runs past it.
-#[expect(
-	clippy::indexing_slicing,
-	reason = "descriptor headers require two bytes and their lengths are checked before advancing"
-)]
-fn descriptors(mut data: &[u8]) -> Option<Vec<Descriptor>> {
-	let mut out = Vec::new();
-	while !data.is_empty() {
-		work(1);
-		let (tag, end) = crate::engine::descriptor(data)?;
-		let body = &data[2..end];
-		out.push(Descriptor {
-			tag,
-			data: bytes::Bytes::copy_from_slice(body),
-		});
-		data = &data[end..];
+	/// [`parse`](Self::parse), or an error when memory runs out.
+	pub(crate) fn read(section: &[u8]) -> Result<Option<Self>, OutOfMemory> {
+		let Some(map) = engine::program_map(section)? else {
+			return Ok(None);
+		};
+		work(map.streams.len().saturating_add(map.descriptors.len()));
+		// The core keeps both ranges within what it read.
+		let descriptors = |first: usize, last: usize| {
+			map.descriptors
+				.get(first..last)?
+				.iter()
+				.map(|descriptor| {
+					let data = section.get(descriptor.start..descriptor.end)?;
+					Some(Descriptor {
+						tag: descriptor.tag,
+						data: bytes::Bytes::copy_from_slice(data),
+					})
+				})
+				.collect::<Option<Vec<_>>>()
+		};
+		let table = || {
+			Some(Self {
+				program_number: map.program,
+				pcr_pid: Some(Pid(map.clock)).filter(|&pid| pid != Pid::NULL),
+				program_info: descriptors(0, map.info)?,
+				streams: (map.streams.iter())
+					.map(|stream| {
+						Some(Es {
+							stream_type: stream.kind,
+							pid: Pid(stream.pid),
+							descriptors: descriptors(stream.first, stream.last)?,
+						})
+					})
+					.collect::<Option<_>>()?,
+			})
+		};
+		Ok(table())
 	}
-	Some(out)
 }
 
 /// A complete PES header and the payload bytes that follow it.
@@ -342,7 +319,7 @@ pub struct PesStart<'a> {
 	pub data: &'a [u8],
 }
 
-fn pes_error(error: crate::engine::PesError) -> crate::Error {
+pub(crate) fn pes_error(error: crate::engine::PesError) -> crate::Error {
 	use crate::engine::PesError::*;
 	crate::Error::Malformed(
 		match error {

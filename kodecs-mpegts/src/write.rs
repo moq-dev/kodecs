@@ -1,6 +1,7 @@
 //! TS, PES and section serialization. Continuity counters are assigned in wire order.
 use crate::{
-	Pid, Result,
+	Error, Pid, Result,
+	engine::{self, PesFields, WriteError},
 	error::{ensure, malformed},
 	psi,
 };
@@ -30,17 +31,10 @@ pub fn number<S: std::hash::BuildHasher>(
 			continue;
 		}
 		let next = counters.entry(pid).or_default();
-		let cc = if packet[3] & 0x10 != 0 {
-			std::mem::replace(next, next.wrapping_add(1) & 15) & 15
-		} else {
-			next.wrapping_sub(1) & 15
-		};
-		packet[3] = (packet[3] & 0xf0) | cc;
+		*next = engine::number(packet, *next);
 	}
 }
 
-/// Mask for the PTS and DTS fields.
-pub(crate) const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
 /// Parameters for writing one PES. Timestamps are continuous 90 kHz ticks.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -72,6 +66,11 @@ impl PesUnit {
 		}
 	}
 
+	/// The id it goes out with.
+	fn stream_id(&self) -> u8 {
+		self.stream_id.unwrap_or(if self.is_video { 0xe0 } else { 0xc0 })
+	}
+
 	/// An unbounded video PES on `pid` presented at `pts`, with no other field set.
 	pub fn video(pid: Pid, pts: u64) -> Self {
 		Self {
@@ -81,122 +80,48 @@ impl PesUnit {
 	}
 }
 
-fn timestamp(prefix: u8, ticks: u64) -> [u8; 5] {
-	let ticks = ticks & TS_TIMESTAMP_MASK;
-	[
-		prefix << 4 | ((ticks >> 29) as u8 & 14) | 1,
-		(ticks >> 22) as u8,
-		(ticks >> 14) as u8 | 1,
-		(ticks >> 7) as u8,
-		(ticks << 1) as u8 | 1,
-	]
+fn write_error(error: WriteError, pid: Pid, unit: Option<&PesUnit>) -> Error {
+	match error {
+		WriteError::Pid => malformed!("PID out of range: {pid}"),
+		WriteError::Stream => malformed!(
+			"stream id {} does not carry timestamps",
+			unit.map_or(0, PesUnit::stream_id)
+		),
+		WriteError::Length => malformed!("non-video PES exceeds the 65535-byte PES_packet_length"),
+		WriteError::Empty => malformed!("empty PES"),
+		WriteError::Section => malformed!("incomplete section"),
+		WriteError::OutOfMemory => Error::OutOfMemory,
+	}
 }
 
-/// Append a timestamped PES to the transport packet buffer.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "the prefix has room for two five-byte timestamps and a bounded payload length is checked before writing"
-)]
+/// Append a timestamped PES to the transport packet buffer. On an error, `out` is as it was.
 pub fn pes_packets(out: &mut Vec<u8>, unit: &PesUnit, payload: &[u8], flag: bool) -> Result<()> {
-	let id = unit.stream_id.unwrap_or(if unit.is_video { 0xe0 } else { 0xc0 });
-	ensure!(psi::has_optional_header(id), "stream id {id} does not carry timestamps");
-	let stamps = if unit.dts.is_some() { 10 } else { 5 };
-	let len = if unit.is_video {
-		0
-	} else {
-		u16::try_from(3 + stamps + payload.len())
-			.map_err(|_| malformed!("non-video PES exceeds the 65535-byte PES_packet_length"))?
+	let fields = PesFields {
+		pid: unit.pid.as_u16(),
+		stream: unit.stream_id(),
+		video: unit.is_video,
+		keyframe: unit.keyframe,
+		pts: unit.pts,
+		dts: unit.dts,
 	};
-	let mut prefix = [0u8; 19];
-	prefix[..9].copy_from_slice(&[
-		0,
-		0,
-		1,
-		id,
-		(len >> 8) as u8,
-		len as u8,
-		0x84,
-		if unit.dts.is_some() { 0xc0 } else { 0x80 },
-		stamps as u8,
-	]);
-	prefix[9..14].copy_from_slice(&timestamp(if unit.dts.is_some() { 3 } else { 2 }, unit.pts));
-	if let Some(dts) = unit.dts {
-		prefix[14..].copy_from_slice(&timestamp(1, dts));
-	}
-	packetize(
-		out,
-		unit.pid,
-		&prefix[..9 + stamps],
-		payload,
-		(u8::from(flag) << 7) | (u8::from(unit.keyframe) << 6),
-	)
+	engine::pes_packets(out, &fields, payload, flag).map_err(|error| write_error(error, unit.pid, Some(unit)))
 }
 
-/// Carry an already validated whole PES unchanged.
+/// Carry an already validated whole PES unchanged. On an error, `out` is as it was.
 pub fn whole_pes_packets(out: &mut Vec<u8>, pid: Pid, pes: &[u8], flag: bool) -> Result<()> {
-	ensure!(!pes.is_empty(), "empty PES");
-	packetize(out, pid, &[], pes, u8::from(flag) << 7)
+	engine::whole_pes_packets(out, pid.as_u16(), pes, flag).map_err(|error| write_error(error, pid, None))
 }
 
-/// Append one complete section, with a zero pointer field on the first packet.
+/// Append one complete section, with a zero pointer field on the first packet. On an error, `out`
+/// is as it was.
 pub fn section_packets(out: &mut Vec<u8>, pid: Pid, section: &[u8], flag: bool) -> Result<()> {
-	ensure!(crate::si::is_complete_section(section), "incomplete section");
-	packetize(out, pid, &[0], section, u8::from(flag) << 7)
-}
-
-// The first payload begins with a PES header, a section pointer, or no prefix for a whole PES.
-// Use adaptation stuffing even for a one-byte gap (a length byte without a flags byte).
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "prefixes have at most 19 bytes, flags reserve two bytes and take is capped at the remaining packet space"
-)]
-fn packetize(out: &mut Vec<u8>, pid: Pid, mut prefix: &[u8], mut data: &[u8], mut flags: u8) -> Result<()> {
-	ensure!(pid != Pid::NULL, "PID out of range: {pid}");
-	let pid = pid.as_u16();
-	let mut start = 0x40;
-	loop {
-		let take = data.len().min(184 - prefix.len() - if flags == 0 { 0 } else { 2 });
-		let field = 184 - prefix.len() - take;
-		out.extend_from_slice(&[
-			0x47,
-			start | (pid >> 8) as u8,
-			pid as u8,
-			if field == 0 { 0x10 } else { 0x30 },
-		]);
-		if field != 0 {
-			out.push((field - 1) as u8);
-		}
-		if field > 1 {
-			out.push(flags);
-			out.resize(out.len() + field - 2, 0xff);
-		}
-		out.extend_from_slice(prefix);
-		out.extend_from_slice(&data[..take]);
-		data = &data[take..];
-		if data.is_empty() {
-			return Ok(());
-		}
-		prefix = &[];
-		flags = 0;
-		start = 0;
-	}
+	engine::section_packets(out, pid.as_u16(), section, flag).map_err(|error| write_error(error, pid, None))
 }
 
 /// An adaptation-only packet carrying `pcr`, if any, in 27 MHz ticks, its continuity counter
 /// left for [`number`].
 pub fn adaptation_packet(pid: Pid, pcr: Option<u64>) -> crate::packet::TsPacket {
-	let [high, low] = pid.as_u16().to_be_bytes();
-	let mut packet = [0xff; crate::packet::PACKET_SIZE];
-	// adaptation_field_control = adaptation field only, no scrambling. Its length covers the rest
-	// of the packet, and it sets no flag but PCR_flag.
-	packet[..6].copy_from_slice(&[0x47, high, low, 0x20, 183, 0]);
-	if let Some(pcr) = pcr {
-		packet[5] = 0x10;
-		packet[6..12].copy_from_slice(&crate::schedule::pcr_field(pcr));
-	}
-	packet
+	engine::adaptation_packet(pid.as_u16(), pcr)
 }
 /// Validated header information for a complete verbatim PES.
 #[non_exhaustive]
@@ -237,87 +162,15 @@ impl PesPacket {
 /// A 33-bit PTS read off a placed PES, on the media timeline in 90 kHz ticks: the value
 /// nearest its placement `at` that the wrapped field allows, since a PES decodes close to
 /// where it is placed.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "two u64 times and the 33-bit wrap fit i128"
-)]
 pub fn unwrap_pts(pts: u64, at: u64) -> u128 {
-	const WRAP: i128 = 1 << 33;
-	let base = i128::from(at);
-	let ahead = (i128::from(pts) - base).rem_euclid(WRAP);
-	let ticks = base + if ahead >= WRAP / 2 { ahead - WRAP } else { ahead };
-	ticks.max(0) as u128
+	engine::unwrap_pts(pts, at)
 }
 
 /// Lead from transport placement (`place` in 90 kHz ticks) to the earliest explicit SCTE-35 splice time.
 /// Encrypted, cancelled and immediate commands don't establish a later deadline, and neither does a
 /// section failing its CRC or of a `protocol_version` other than 0.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "clock fields have 33 bits, command lengths have 12 and component offsets are checked against the command"
-)]
 pub fn splice_lead(section: &[u8], place: u64) -> Option<Duration> {
-	/// The `pts_time` of the `splice_time()` opening `bytes`, if it specifies one, and what follows
-	/// it. One that doesn't is a single byte (ANSI/SCTE 35 `splice_time()`).
-	fn splice_time(bytes: &[u8]) -> Option<(Option<u64>, &[u8])> {
-		let (&flags, rest) = bytes.split_first()?;
-		if flags & 0x80 == 0 {
-			return Some((None, rest));
-		}
-		let (pts, rest) = rest.split_first_chunk()?;
-		Some((
-			Some((u64::from(flags & 1) << 32) | u64::from(u32::from_be_bytes(*pts))),
-			rest,
-		))
-	}
-
-	if !crate::si::is_complete_section(section)
-		|| section[0] != 0xfc
-		|| *section.get(3)? != 0
-		|| *section.get(4)? & 0x80 != 0
-		|| !psi::crc_ok(section)
-	{
-		return None;
-	}
-	let adjustment =
-		(u64::from(section[4] & 1) << 32) | u64::from(u32::from_be_bytes(section.get(5..9)?.try_into().ok()?));
-	let len = (usize::from(*section.get(11)? & 0x0f) << 8) | usize::from(*section.get(12)?);
-	// The CRC_32 is no part of the command, however far it declares it runs.
-	let body = section.get(..section.len().checked_sub(4)?)?;
-	let command = match len {
-		// Older splicers leave the length unspecified, which ANSI/SCTE 35 reserves this value for.
-		0xfff => body.get(14..)?,
-		_ => body.get(14..14 + len)?,
-	};
-	let unwrap = |pts| unwrap_pts((pts + adjustment) & TS_TIMESTAMP_MASK, place);
-	let ticks = match *section.get(13)? {
-		0x06 => unwrap(splice_time(command)?.0?), // time_signal
-		0x05 => {
-			// splice_insert: event id, cancel indicator, then splice flags.
-			if *command.get(4)? & 0x80 != 0 || *command.get(5)? & 0x10 != 0 {
-				return None;
-			}
-			if command[5] & 0x40 != 0 {
-				unwrap(splice_time(command.get(6..)?)?.0?)
-			} else {
-				let (&count, mut components) = command.get(6..)?.split_first()?;
-				let mut earliest = None;
-				for _ in 0..count {
-					// Each is a component_tag and its splice_time.
-					let (time, rest) = splice_time(components.get(1..)?)?;
-					if let Some(ticks) = time.map(unwrap) {
-						earliest = Some(earliest.map_or(ticks, |first: u128| first.min(ticks)));
-					}
-					components = rest;
-				}
-				earliest?
-			}
-		}
-		_ => return None,
-	};
-	let lead = ticks.checked_sub(u128::from(place))?;
-	Some(Duration::from_nanos(u64::try_from(lead * 1_000_000_000 / 90_000).ok()?))
+	engine::splice_lead(section, place).map(Duration::from_nanos)
 }
 /// Shift a SCTE-35 `splice_info_section`'s splice times by `offset`, the shift its media took
 /// onto the output clock.
@@ -327,66 +180,15 @@ pub fn splice_lead(section: &[u8], place: u64) -> Option<Duration> {
 /// absorbs the offset and the `CRC_32` is recomputed. The field is outside the encrypted part, so
 /// an encrypted section is adjusted alike. Any other section, one too short to be a SCTE-35
 /// section, or one failing its CRC is left alone.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "a validated 14-byte minimum covers the adjustment and CRC and the shift is reduced modulo 33 bits"
-)]
 pub fn adjust_splice(section: &mut [u8], offset: i128) {
-	const TABLE_ID: u8 = 0xFC;
-	const FIELD: i128 = 1 << 33;
-	// table_id through cw_index, plus the CRC_32: the shortest section carrying the field.
-	if offset == 0 || section.len() < 14 || section[0] != TABLE_ID {
-		return;
-	}
-	// A corrupt section stays corrupt rather than gaining a CRC that vouches for it.
-	if !psi::crc_ok(section) {
-		return;
-	}
-
-	// pts_adjustment: the low bit of byte 4, then bytes 5..9.
-	let field =
-		((section[4] as u64 & 1) << 32) | u32::from_be_bytes([section[5], section[6], section[7], section[8]]) as u64;
-	let adjusted = (field as i128 + offset.rem_euclid(FIELD)).rem_euclid(FIELD) as u64;
-	section[4] = (section[4] & !1) | (adjusted >> 32) as u8;
-	section[5..9].copy_from_slice(&(adjusted as u32).to_be_bytes());
-
-	let body = section.len() - 4;
-	let crc = psi::checksum(&section[..body]);
-	section[body..].copy_from_slice(&crc.to_be_bytes());
+	engine::adjust_splice(section, offset);
 }
 
 /// Move a whole PES's PTS and DTS onto the output clock in place, modulo 2^33 as a media PTS
 /// moves, leaving their prefix and marker bits and every other byte as they were. The PES CRC
 /// covers the previous packet's data bytes, not this header, so it stays valid.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "PesStart validates the optional header and timestamp fields and the shift is reduced modulo 33 bits"
-)]
 pub fn rebase(pes: &mut [u8], offset: i128) {
-	const FIELD: i128 = 1 << 33;
-	if offset == 0 || psi::PesStart::parse(pes).is_err() || !psi::has_optional_header(pes[3]) {
-		return;
-	}
-	let fields = match pes[7] >> 6 {
-		0b10 => 1,
-		0b11 => 2,
-		_ => 0,
-	};
-	for field in pes[9..9 + 5 * fields].as_chunks_mut::<5>().0 {
-		let value = (u64::from(field[0] >> 1) & 0x07) << 30
-			| u64::from(field[1]) << 22
-			| u64::from(field[2] >> 1) << 15
-			| u64::from(field[3]) << 7
-			| u64::from(field[4] >> 1);
-		let value = (i128::from(value) + offset.rem_euclid(FIELD)).rem_euclid(FIELD) as u64;
-		field[0] = (field[0] & 0xf1) | ((value >> 29) & 0x0e) as u8;
-		field[1] = (value >> 22) as u8;
-		field[2] = (field[2] & 0x01) | ((value >> 14) & 0xfe) as u8;
-		field[3] = (value >> 7) as u8;
-		field[4] = (field[4] & 0x01) | ((value << 1) & 0xfe) as u8;
-	}
+	engine::rebase(pes, offset);
 }
 
 #[cfg(test)]

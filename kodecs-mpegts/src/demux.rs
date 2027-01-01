@@ -168,8 +168,9 @@ impl Demux {
 	/// The next whole packet pushed, or `None` once only a partial packet remains, at which
 	/// point the caller [`drain`](Self::drain)s.
 	///
-	/// [`Error::OutOfMemory`](crate::Error::OutOfMemory) if the programs a table lists could not be
-	/// followed. That loses the packet and part of the table, so every later call fails too.
+	/// [`Error::OutOfMemory`](crate::Error::OutOfMemory) if a section could not be read or the programs
+	/// a table lists followed. That loses the packet and part of the table, so every later call fails
+	/// too.
 	#[expect(
 		clippy::should_implement_trait,
 		reason = "the packet borrows the demux scratch buffer"
@@ -221,14 +222,15 @@ impl Demux {
 			self.programs.table(pid),
 			self.si.is_some() && SI_PIDS.contains(&pid),
 		) {
-			Reader::Pat => pat = self.programs.pat(&mut self.pat, pkt, continuation, errors),
+			Reader::Pat => pat = self.programs.pat(&mut self.pat, pkt, continuation, errors)?,
 			Reader::Pmt => self.pmts = self.programs.pmts(pkt, continuation, errors)?,
 			Reader::Si => {
-				let mut sections = Vec::new();
 				if let Some(si) = &mut self.si {
-					si.entry(pid).or_default().push(pkt, continuation, &mut sections);
+					let sections = si.entry(pid).or_default().read(pkt, continuation, 0, None);
+					let sections = self.programs.allocated(sections)?;
+					self.sections
+						.extend(sections.into_iter().map(|section| Bytes::from(section.data)));
 				}
-				self.sections.extend(sections.into_iter().map(Bytes::from));
 			}
 			Reader::None => {}
 		}
@@ -326,16 +328,15 @@ impl Demux {
 
 	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, split where
 	/// the chunks it was pushed in meet, each with both timestamps.
-	#[expect(
-		clippy::indexing_slicing,
-		reason = "each chunk end was recorded at the end of scratch"
-	)]
 	pub fn remainder(&self) -> Vec<(Bytes, Arrival)> {
 		let mut previous = 0;
 		let mut chunks = Vec::new();
 		for &(end, time) in &self.arrivals {
-			if let Some((start, stop)) = self.input.remainder(previous, end) {
-				chunks.push((Bytes::copy_from_slice(&self.scratch[start..stop]), time));
+			// Each chunk's end was recorded at the end of `scratch`.
+			if let Some((start, stop)) = self.input.remainder(previous, end)
+				&& let Some(chunk) = self.scratch.get(start..stop)
+			{
+				chunks.push((Bytes::copy_from_slice(chunk), time));
 			}
 			previous = end;
 		}

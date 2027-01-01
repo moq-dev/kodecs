@@ -62,24 +62,12 @@ pub fn long_form(section: &[u8]) -> bool {
 /// Split a frame payload back into its individual sections (they are
 /// self-delimiting via `section_length`). Stops at the first malformed or
 /// truncated header.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "each three-byte header and its 12-bit length are checked before splitting"
-)]
 pub fn split_sections(payload: &Bytes) -> Vec<Bytes> {
 	let mut out = Vec::new();
-	let mut off = 0;
-	while payload.len() >= off + 3 {
+	let mut rest = payload.clone();
+	while let Some(len) = crate::engine::section_size(&rest).filter(|&len| len <= rest.len()) {
 		work(1);
-		let Some(len) = crate::engine::section_size(&payload[off..]) else {
-			break;
-		};
-		if payload.len() < off + len {
-			break;
-		}
-		out.push(payload.slice(off..off + len));
-		off += len;
+		out.push(rest.split_to(len));
 	}
 	out
 }

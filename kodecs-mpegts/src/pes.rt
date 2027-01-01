@@ -76,6 +76,91 @@ pub fn append(held: usize, offered: usize, declared: Option<usize>) -> usize
     match declared { Some(n) => offered.min(n.saturating_sub(held)), None => offered }
 }
 
+/// A share of the program's budget.
+#[derive(Clone, Copy, Drop)]
+pub struct Charge { pub bytes: usize, pub units: usize }
+
+impl Charge {
+    pub fn new(bytes: usize, units: usize) -> Self { Self { bytes, units } }
+
+    /// What this has more than another.
+    pub fn over(self, other: Charge) -> Charge {
+        Self { bytes: self.bytes.saturating_sub(other.bytes), units: self.units.saturating_sub(other.units) }
+    }
+
+    pub fn add(&mut self, other: Charge) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.units = self.units.saturating_add(other.units);
+    }
+
+    /// Gives away up to this much.
+    pub fn take(&mut self, wanted: Charge) -> Charge
+        ensures whole { wanted.bytes ≤ self.old.bytes → (result.bytes ≡ wanted.bytes) × (self.new.bytes + result.bytes ≡ self.old.bytes) }
+    {
+        let bytes = if wanted.bytes <= self.bytes { wanted.bytes } else { self.bytes };
+        let units = if wanted.units <= self.units { wanted.units } else { self.units };
+        *self = Self { bytes: self.bytes - bytes, units: self.units - units };
+        Self { bytes, units }
+    }
+}
+
+/// How long a PES says it is, as its data comes and goes.
+#[derive(Clone, Copy, Drop)]
+pub struct Extent {
+    // What of it is still to be split off, or was never.
+    left: Option<usize>,
+    declared: Option<usize>,
+}
+
+impl Extent {
+    /// Its data has `header` bytes before the payload. `None` if that can't be counted.
+    pub fn new(payload: Option<usize>, header: usize) -> Option<Self> {
+        let left = match payload { Some(len) => Some(len.checked_add(header)?), None => None };
+        Some(Self { left, declared: None })
+    }
+
+    /// How many of the bytes offered are its own and not stuffing.
+    pub fn room(&self, held: usize, offered: usize) -> usize
+        ensures { result ≤ offered }
+    { append(held, offered, self.left) }
+
+    pub fn complete(&self, held: usize) -> bool { self.left == Some(held) }
+
+    pub fn truncated(&self, held: usize) -> bool { self.left.is_some_and(|len| len > held) }
+
+    pub fn split_from(&self) -> Option<usize> { self.declared }
+
+    /// Splits off the `held` bytes, and gives the extent of that piece.
+    pub fn split(&mut self, held: usize) -> Extent {
+        self.declared = self.declared.or(self.left);
+        self.left = self.left.map(|len| len.saturating_sub(held));
+        Self { left: None, declared: self.declared }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum GatherError {
+    /// More than a packet's payload, or the header was already whole.
+    Fragment,
+    Header(PesError),
+    OutOfMemory,
+}
+
+/// Adds a packet's payload to a header, and gives whether that is whole.
+pub fn gather(header: &mut Vec<u8>, payload: &[u8]) -> Result<bool, GatherError> {
+    if !header.is_empty() {
+        let need = header_len(header.as_slice()).map_err(|error| GatherError::Header(error))?;
+        if header.len() >= need { return Err(GatherError::Fragment); }
+    }
+    if payload.len() > 184 { return Err(GatherError::Fragment); }
+    if !extend(header, payload) { return Err(GatherError::OutOfMemory); }
+    let need = header_len(header.as_slice()).map_err(|error| GatherError::Header(error))?;
+    Ok(header.len() >= need)
+}
+
+/// Appends bytes, or gives `false` and changes nothing if there is no memory.
+pub fn extend(data: &mut Vec<u8>, bytes: &[u8]) -> bool { data.try_extend_from_copies(bytes).is_ok() }
+
 /// What a packet does to the PES header that its PID has begun.
 #[derive(Clone, Copy, Drop)]
 pub enum Fragment { Keep, Drop, Start(usize), Join(usize) }

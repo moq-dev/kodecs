@@ -1,7 +1,9 @@
 //! MPEG transport packets, adaptation fields and section assembly.
 use crate::clock::{ProgramClock, Span};
 use crate::descriptor::Descriptor;
-use crate::{Error, Result, error::ensure, health::Continuation, psi, psi::Pmt, work::work};
+use crate::engine::{self, OutOfMemory, Whole};
+use crate::error::{allocated, ensure};
+use crate::{Error, Result, health::Continuation, psi, psi::Pmt, work::work};
 use std::collections::HashMap;
 
 /// A 188-byte transport packet.
@@ -253,8 +255,18 @@ impl PatReader {
 		continuation: Continuation,
 		crc_error: &mut u64,
 	) -> Option<psi::PatUpdate> {
-		let sections = self.sections.tables(pkt, continuation, psi::PAT_TABLE_ID, crc_error);
-		self.table.push(sections.iter().map(Vec::as_slice))
+		allocated(self.read(pkt, continuation, crc_error))
+	}
+
+	/// [`push`](Self::push), or an error when memory runs out.
+	pub(crate) fn read(
+		&mut self,
+		pkt: &[u8; crate::packet::PACKET_SIZE],
+		continuation: Continuation,
+		crc_error: &mut u64,
+	) -> Result<Option<psi::PatUpdate>, OutOfMemory> {
+		let sections = self.sections.tables(pkt, continuation, psi::PAT_TABLE_ID, crc_error)?;
+		self.table.push(sections.iter().map(|section| section.data.as_slice()))
 	}
 
 	/// Forget the table collected, so it reads as a change once every section comes round again.
@@ -275,14 +287,14 @@ pub(crate) struct PmtReader(SectionReassembler);
 impl PmtReader {
 	/// Consume one packet on the PID judged `continuation`, counting each section dropped for a bad
 	/// CRC into `crc_error`. Returns the PMTs it completed.
-	pub fn push(
+	pub fn read(
 		&mut self,
 		pkt: &[u8; crate::packet::PACKET_SIZE],
 		continuation: Continuation,
 		crc_error: &mut u64,
-	) -> Vec<Pmt> {
-		(self.0.tables(pkt, continuation, psi::PMT_TABLE_ID, crc_error).iter())
-			.filter_map(|section| Pmt::parse(section))
+	) -> Result<Vec<Pmt>, OutOfMemory> {
+		(self.0.tables(pkt, continuation, psi::PMT_TABLE_ID, crc_error)?.iter())
+			.filter_map(|section| Pmt::read(&section.data).transpose())
 			.collect()
 	}
 }
@@ -325,25 +337,19 @@ pub struct SectionReassembler {
 	/// Bytes of the section currently being reassembled. Its 3-byte header (and
 	/// thus section_length) may not all be present yet, so completeness is
 	/// re-checked as bytes arrive; empty means no section in progress.
-	pub(crate) acc: Vec<u8>,
+	acc: Vec<u8>,
 	/// Placement of the partial section's first byte, bracketed even while it assembles.
 	pub span: Option<Span>,
 	/// Whether any packet has reached it, so a duplicate repeats one it read.
 	started: bool,
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "payload is nonempty, pointer and section lengths are checked before slicing, and the cursor follows the buffered bytes"
-)]
 impl SectionReassembler {
 	/// Consume one 188-byte TS packet judged `continuation`, appending every completed section
 	/// to `out`.
 	pub fn push(&mut self, pkt: &[u8; 188], continuation: Continuation, out: &mut Vec<Vec<u8>>) {
-		let mut completed = Vec::new();
-		self.push_at(pkt, continuation, None, &mut completed);
-		out.extend(completed.into_iter().map(|(_, section)| section));
+		let completed = allocated(self.read(pkt, continuation, 0, None));
+		out.extend(completed.into_iter().map(|section| section.data));
 	}
 
 	/// The sections of `table_id` one packet completed, counting those whose CRC fails into
@@ -354,88 +360,45 @@ impl SectionReassembler {
 		continuation: Continuation,
 		table_id: u8,
 		crc_error: &mut u64,
-	) -> Vec<Vec<u8>> {
-		let mut sections = Vec::new();
-		self.push(pkt, continuation, &mut sections);
+	) -> Result<Vec<Whole>, OutOfMemory> {
+		let mut sections = self.read(pkt, continuation, 0, None)?;
 		sections.retain(|section| {
-			let ours = section.first() == Some(&table_id);
-			let good = ours && psi::crc_ok(section);
+			let ours = section.data.first() == Some(&table_id);
+			let good = ours && psi::crc_ok(&section.data);
 			*crc_error = crc_error.saturating_add(u64::from(ours && !good));
 			good
 		});
-		sections
+		Ok(sections)
 	}
 
-	pub(crate) fn push_at(
+	/// The sections that the packet at input offset `at` completed, placed on `clock`. When memory
+	/// runs out, the packet counts as not read.
+	pub(crate) fn read(
 		&mut self,
 		pkt: &[u8; 188],
 		continuation: Continuation,
-		source: Option<(u64, Option<&ProgramClock>)>,
-		out: &mut Vec<(Option<Span>, Vec<u8>)>,
-	) {
-		use crate::engine::Take;
-		let (lost, take) = crate::engine::section(pkt, continuation.chain(), !self.started);
+		at: u64,
+		clock: Option<&ProgramClock>,
+	) -> Result<Vec<Whole>, OutOfMemory> {
+		let (place, out) = engine::reassemble(
+			&mut self.acc,
+			self.span.map(Span::core),
+			!self.started,
+			pkt,
+			continuation.chain(),
+			at,
+			clock.map(ProgramClock::core),
+		)?;
+		self.span = place.map(Span::from);
 		// The first packet since a reader began following the PID may repeat one it never got.
 		self.started |= continuation != Continuation::Corrupt;
-		if lost {
-			self.acc.clear();
-		}
-		let end = source.map_or(crate::packet::PACKET_SIZE as u64, |(at, _)| {
-			at.saturating_add(crate::packet::PACKET_SIZE as u64)
-		});
-		let clock = source.and_then(|(_, clock)| clock);
-		match take {
-			Take::Nothing => {}
-			Take::Start(tail, start) => {
-				if !self.acc.is_empty() {
-					// Complete the section in progress with its tail. With nothing in
-					// progress (stream just joined, or a reset dropped the partial) these
-					// bytes are an orphaned fragment, so skip straight to the pointer_field.
-					self.acc.extend_from_slice(&pkt[tail..start]);
-					self.drain(out, clock, end - (pkt.len() - start) as u64);
-				}
-				// The pointer_field is a hard section boundary: drop any leftover partial
-				// and start the section it points to.
-				self.acc.clear();
-				self.acc.extend_from_slice(&pkt[start..]);
-				self.span = self.place(clock, end);
-				self.drain(out, clock, end);
-			}
-			// A packet that starts no section and follows on none is unaligned, so it is ignored until
-			// the next start, rather than resuming on stray bytes that merely look like a section.
-			Take::Join(_) if self.acc.is_empty() => {}
-			Take::Join(at) => {
-				self.acc.extend_from_slice(&pkt[at..]);
-				self.drain(out, clock, end);
-			}
-		}
+		work(out.iter().map(|section| section.data.len()).sum());
+		Ok(out)
 	}
 
-	/// Move every complete section out of `acc` into `out`, stopping at the first
-	/// partial. The 3-byte header (which holds section_length) can itself be split
-	/// across TS packets, so a short buffer waits for more bytes rather than being
-	/// dropped. Every complete section is carried verbatim (SCTE-35 and any other
-	/// private-section table on the PID); only 0xff stuffing is dropped.
-	fn drain(&mut self, out: &mut Vec<(Option<Span>, Vec<u8>)>, clock: Option<&ProgramClock>, end: u64) {
-		loop {
-			let full = match crate::engine::assembled(&self.acc) {
-				None => {
-					self.acc.clear();
-					return;
-				}
-				Some(0) => return,
-				Some(n) => n,
-			};
-			work(self.acc.len());
-			out.push((self.span.take(), self.acc.drain(..full).collect()));
-			self.span = self.place(clock, end);
-		}
-	}
-
-	/// Where the section opening `acc`, which ends at input offset `end`, starts. All of it came in
-	/// the packet `end` is in, so it starts no earlier than the input whatever offset that packet has.
-	fn place(&self, clock: Option<&ProgramClock>, end: u64) -> Option<Span> {
-		clock?.span(end.checked_sub(self.acc.len() as u64)?)
+	/// How many bytes of a partial section it holds.
+	pub(crate) fn held(&self) -> usize {
+		self.acc.len()
 	}
 }
 /// Whether a packet's adaptation field sets `random_access_indicator`.

@@ -1,6 +1,7 @@
 //! Advance on the source PCR until a splice. The Rust byte queue drains
 //! the old run before beginning the new timebase.
 use crate::clock::{along, forward, splice, Sample, PCR_WRAP};
+use crate::packet::{adaptation_valid, indicator, pcr};
 
 fn sample_step(last: u64, raw: u64, changed: bool, flagged: bool, single: bool) -> Option<u64> {
     let by = forward(last, raw, true);
@@ -164,4 +165,100 @@ impl Recovery {
 
     /// A run got this time.
     pub fn commit(&mut self, micros: u64) { self.micros = Some(micros); }
+}
+
+/// Counts the packets that go in and the bytes that wait.
+#[derive(Clone, Copy, Drop)]
+pub struct Intake {
+    // How many bytes were searched for tables before they were timed.
+    probed: u64,
+    offset: u64,
+    // The next PCR starts over.
+    broken: bool,
+    waiting: usize,
+}
+
+impl Intake {
+    pub fn new() -> Self { Self { probed: 0, offset: 0, broken: false, waiting: 0 } }
+
+    /// Where the next packet is.
+    pub fn offset(&self) -> u64 { self.offset }
+
+    pub fn probed(&self) -> u64 { self.probed }
+
+    /// Another packet is searched after those up to `probed`. Gives where that ends, and whether it is
+    /// within `limit` bytes of the last one timed.
+    pub fn probe(&self, probed: u64, limit: u64) -> (u64, bool) {
+        let end = probed.saturating_add(188);
+        (end, end.saturating_sub(self.offset) <= limit)
+    }
+
+    pub fn probed_to(&mut self, end: u64) { self.probed = end; }
+
+    /// Whether the next packet's tables were not read yet.
+    pub fn unread(&self) -> bool { self.offset >= self.probed }
+
+    /// Takes a packet, `clock` if it is on the clock's PID. Gives the PCR on it.
+    pub fn packet(&mut self, p: &[u8], clock: bool) -> Option<u64>
+        ensures { self.old.offset + 188 < 2 ^ 64 → self.new.offset ≡ self.old.offset + 188 }
+    {
+        self.offset = self.offset.saturating_add(188);
+        if !clock || p.len() != 188 || p[1] & 0x80 != 0 || !adaptation_valid(p) { return None; }
+        self.broken |= indicator(p, 0x80);
+        pcr(p)
+    }
+
+    /// Whether a break came before the PCR.
+    pub fn take_break(&mut self) -> bool {
+        let broken = self.broken;
+        self.broken = false;
+        broken
+    }
+
+    /// Keeps a run of `len` bytes that ends at `end`. Gives where it starts, or `None` if more than
+    /// `limit` would wait.
+    pub fn hold(&mut self, len: usize, end: u64, limit: usize) -> Option<u64>
+        ensures { (at : _) → result ≡ Some at → self.new.waiting ≤ limit }
+    {
+        self.waiting = crate::pes::reserve(self.waiting, len, limit)?;
+        Some(end.saturating_sub(len as u64))
+    }
+
+    pub fn release(&mut self, len: usize) { self.waiting = self.waiting.saturating_sub(len); }
+
+    /// Nothing waits any more, and no packet has to be searched.
+    pub fn discard(&mut self) {
+        self.waiting = 0;
+        self.probed = self.offset;
+    }
+}
+
+/// Cuts one read of whole packets into runs.
+#[derive(Clone, Copy, Drop)]
+pub struct Cut { from: usize, to: usize }
+
+impl Cut {
+    pub fn new() -> Self { Self { from: 0, to: 0 } }
+
+    /// Where the bytes start that are in no run yet.
+    pub fn rest(&self) -> usize { self.from }
+
+    /// Where the next packet starts, if there is one in `len` bytes.
+    pub fn next(&self, len: usize) -> Option<usize>
+        ensures { (at : _) → result ≡ Some at → at + 188 ≤ len }
+    {
+        if self.to <= len && len - self.to >= 188 { Some(self.to) } else { None }
+    }
+
+    /// Adds the next packet to the run.
+    pub fn advance(&mut self) { self.to = self.to.saturating_add(188); }
+
+    /// Ends the run, unless it is empty. Gives its first and last byte, and whether it is so little of
+    /// `len` bytes that it shouldn't keep them all.
+    pub fn take(&mut self, len: usize) -> Option<(usize, usize, bool)> {
+        let (from, to) = (self.from, self.to);
+        if from >= to { return None; }
+        self.from = to;
+        Some((from, to, to - from < len / 2))
+    }
 }

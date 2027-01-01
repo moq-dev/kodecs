@@ -3399,7 +3399,7 @@ fn a_unit_decoding_before_the_media_zero_goes_out_in_time() {
 		let slot = schedule.next(None).unwrap().unwrap();
 		assert_eq!(slot.packets.len(), crate::packet::PACKET_SIZE);
 		assert_eq!(slot.index, super::slot(decode) - super::slot(window));
-		let wrap = PCR_WRAP as i128;
+		let wrap = i128::from(crate::mux_rate::PCR_WRAP);
 		let sent = i128::from(schedule.on_wire(slot.pcr)) - wrap;
 		let dts = -(LEAD.as_nanos() as i128) * 27 / 1_000;
 		let ahead = (window + PCR_INTERVAL).as_nanos() as i128 * 27 / 1_000;

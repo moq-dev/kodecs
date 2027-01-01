@@ -11,8 +11,9 @@ rate and scheduling use native Rattle with `#![total]` and `#![never_panics]`.
 Rattle proves termination and panic freedom on the 64-bit `core` and `alloc`
 MIR. This includes the packet cursor, PAT and PMT routing, access-unit
 boundaries and PES timestamp ownership, conversion from picture order counts to
-presentation time, continuity verdicts and TR 101 290 timers, section and
-descriptor layout, and the schedule: its slot lattice, transport buffers and Bsys, what
+presentation time, continuity verdicts and TR 101 290 timers, the packet, PES and
+section writers, section reassembly, PAT and PMT reading and writing, SCTE-35 splice
+times, the lookahead that judges clock steps, and the schedule: its slot lattice, transport buffers and Bsys, what
 waits on each PID, and which packets each slot takes. `specs/Allows.antt` holds the
 header, clock and slot arithmetic to no allocation and the rest to fallible allocation.
 
@@ -20,7 +21,8 @@ When the allocator refuses the core, the call returns `Error::OutOfMemory` or
 `schedule::Error::OutOfMemory`. A `demux::Demux` that ran out keeps failing, so replace it. A
 `schedule::Schedule` fails until `schedule::Schedule::clear`. This does not make the crate safe
 against running out of memory: the Rust shells still grow ordinary `Vec`s, maps and `Bytes`
-buffers, which abort the process.
+buffers, which abort the process, as do the calls with no error to return, such as
+`psi::Pmt::parse`.
 
 The Rust shells forbid `unsafe`. They retain the `bytes::Bytes` buffers, the
 data attached to units, `std::time::Instant` arrivals and public APIs, search for Annex B start codes,

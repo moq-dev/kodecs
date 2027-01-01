@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 
 use kodecs_mpegts::Error;
 use kodecs_mpegts::demux::Demux;
+use kodecs_mpegts::health::Continuation;
 use kodecs_mpegts::packet::{Pid, VersionNumber};
-use kodecs_mpegts::pes::{Carriage, Header, Pes, Staging};
+use kodecs_mpegts::pes::{Carriage, Header, Pes, Sections, Staging};
 use kodecs_mpegts::psi::{self, Association, Es, Pat, PatUpdate, Pmt};
+use kodecs_mpegts::release_clock::{self, Clock};
 use kodecs_mpegts::schedule::{self, Psi, Schedule, Si, Tables, Timing, Unit};
 use kodecs_mpegts::video::{Assembly, Codec};
-use kodecs_mpegts::write::{NULL_PACKET, PesUnit, pes_packets, section_packets};
+use kodecs_mpegts::write::{NULL_PACKET, PesUnit, pes_packets, section_packets, whole_pes_packets};
 
 thread_local! {
 	/// Refuse the next allocation of this thread. `const`, so the allocator reads it without allocating.
@@ -141,6 +143,97 @@ fn a_demux_keeps_failing() {
 	for _ in 0..3 {
 		assert!(matches!(demux.next(), Err(Error::OutOfMemory)));
 	}
+}
+
+/// Nor can it follow one of which it lost a section.
+#[test]
+fn a_demux_fails_past_a_section_it_lost() {
+	let mut demux = Demux::default();
+	// The first packet on a PID also grows the shell's maps.
+	let mut repeat = tables();
+	repeat[3] |= 1;
+	demux.push(&[tables(), repeat].concat(), Instant::now().into());
+	for _ in 0..2 {
+		demux.next().unwrap().unwrap();
+	}
+	assert!(matches!(starved(|| demux.next().map(|_| ())), Err(Error::OutOfMemory)));
+	assert!(matches!(demux.next(), Err(Error::OutOfMemory)));
+}
+
+/// What was written before stands, alone.
+#[test]
+fn the_writers_write_all_or_nothing() {
+	type Write<'a> = &'a dyn Fn(&mut Vec<u8>) -> kodecs_mpegts::Result<()>;
+	let (unit, bytes) = (PesUnit::video(pid(VIDEO), 0), [0, 0, 1, 7]);
+	let writes: [Write<'_>; 3] = [
+		&|out| pes_packets(out, &unit, &bytes, false),
+		&|out| whole_pes_packets(out, pid(VIDEO), &bytes, false),
+		&|out| section_packets(out, pid(PMT), &bytes, false),
+	];
+	for write in writes {
+		let mut out = vec![7];
+		out.shrink_to_fit();
+		assert!(matches!(starved(|| write(&mut out)), Err(Error::OutOfMemory)));
+		assert_eq!(out, [7]);
+		write(&mut out).unwrap();
+		assert_eq!(out.len(), 189);
+	}
+}
+
+/// A packet refused can be pushed again, as if for the first time.
+#[test]
+fn a_reader_takes_the_packet_again() {
+	let tables = tables();
+	let (packets, _) = tables.as_chunks::<188>();
+	let mut sections = Sections::new(Arc::default());
+	let mut push = || sections.push(&packets[1], Continuation::Contiguous, 0, None);
+	assert!(matches!(starved(&mut push).map(|_| ()), Err(Error::OutOfMemory)));
+	assert_eq!(push().unwrap().len(), 1);
+
+	let mut pes = Vec::new();
+	pes_packets(&mut pes, &PesUnit::video(pid(VIDEO), 0), &[1, 2, 3], false).unwrap();
+	let staging = Arc::<Staging>::default();
+	let mut header = Header::new(staging.clone(), None);
+	assert!(matches!(
+		starved(|| header.push(payload(&pes)).map(|_| ())),
+		Err(Error::OutOfMemory)
+	));
+	let start = header.push(payload(&pes)).unwrap().unwrap();
+	assert!(matches!(
+		starved(|| Pes::start(staging.clone(), &start, None, Carriage::Payload).map(|_| ())),
+		Err(Error::OutOfMemory)
+	));
+	let mut unit = Pes::start(staging, &start, None, Carriage::Payload).unwrap();
+	let more = [4; 4096];
+	assert!(matches!(starved(|| unit.push(&more)), Err(Error::OutOfMemory)));
+	assert_eq!(unit.data(), [1, 2, 3]);
+	unit.push(&more).unwrap();
+	assert_eq!(unit.data().len(), 3 + more.len());
+}
+
+/// The table refused is still read from the same packet, not taken for a repeat of itself.
+#[test]
+fn a_release_clock_reads_its_tables_again() {
+	let mut clock = Clock::<()>::default();
+	clock.declare(None, Some(2)).unwrap();
+	let input = |packets: Vec<u8>| release_clock::Input::new(packets.into(), Instant::now(), ());
+	// The first packet on a PID also grows the shell's maps.
+	clock.push(input(tables())).unwrap();
+	// A PAT whose reading shows: the clock refuses the PID it gives program 2.
+	let refused = Pat {
+		transport_stream_id: 1,
+		programs: vec![Association {
+			program_number: 2,
+			pmt_pid: Pid::NULL,
+		}],
+	};
+	let section = psi::encode_pat(&refused, VersionNumber::from_u8(1).unwrap()).unwrap();
+	let mut packets = Vec::new();
+	section_packets(&mut packets, Pid::PAT, &section, false).unwrap();
+	packets[3] |= 1;
+	let frame = input(packets.clone());
+	assert!(matches!(starved(|| clock.push(frame)), Err(Error::OutOfMemory)));
+	assert!(matches!(clock.push(input(packets)), Err(Error::Malformed(_))));
 }
 
 #[test]

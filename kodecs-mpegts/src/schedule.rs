@@ -246,8 +246,6 @@ fn aligned(packets: &[u8]) -> Result<()> {
 pub const PAYLOAD: usize = crate::packet::PACKET_SIZE - 4;
 /// The system clock in Hz, the unit of a PCR.
 const SYSTEM_CLOCK: u128 = 27_000_000;
-/// A PCR wraps at 2^33 ticks of 90 kHz, each 300 ticks of the system clock.
-const PCR_WRAP: u128 = (1 << 33) * 300;
 
 /// The grid slot a unit whose last byte has to arrive by `by` must be sent by: the
 /// slot's bytes are timed up to its boundary.
@@ -542,7 +540,8 @@ impl Psi {
 			}
 			// The packets are numbered only as they go out, so their counters say nothing here.
 			let reader = readers.entry(pid).or_default();
-			for pmt in reader.push(packet, Continuation::Contiguous, &mut 0) {
+			let pmts = reader.read(packet, Continuation::Contiguous, &mut 0);
+			for pmt in pmts.map_err(|_| Error::OutOfMemory)? {
 				let streams = pmt.streams.iter().filter(|es| es.hold() > HOLD);
 				holds.extend(streams.map(|es| engine::Stay {
 					secs: es.hold().as_secs(),
@@ -655,15 +654,13 @@ fn period(every: Duration) -> u128 {
 	slot(every).max(1)
 }
 
-#[expect(
-	clippy::indexing_slicing,
-	reason = "only aligned runs and whole clock packets supply a PID"
-)]
+/// The PID of a packet, which aligned runs and clock packets are whole ones of.
 fn pid(packet: &[u8]) -> Pid {
-	Pid::field([packet[1], packet[2]])
+	match packet {
+		&[_, high, low, ..] => Pid::field([high, low]),
+		_ => Pid::NULL,
+	}
 }
-
-pub(crate) use engine::pcr_field;
 
 /// One grid slot's worth of output.
 pub struct Slot<T = ()> {
@@ -718,28 +715,30 @@ impl<T> Slot<T> {
 	/// them, so they still lead the keyframe they were written for and a reader knows each PID
 	/// before its first packet. Without a multiplex rate nothing paces them against TBsys and
 	/// Bsys: unpadded output makes no system-buffer claim.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		clippy::indexing_slicing,
-		reason = "the core gives each packet's index once, and completions name those same packets"
-	)]
 	pub fn layout(
 		&mut self,
 		clock: &crate::packet::TsPacket,
 		null: &crate::packet::TsPacket,
 	) -> (Vec<u8>, Completions<T>) {
 		let packets = self.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		let count = usize::from(!self.clocked)
+			.saturating_add(packets.len())
+			.saturating_add(self.nulls);
 		let finish = |positions: &[usize], completions: Vec<(usize, Vec<T>)>| {
 			let mut completions: Vec<_> = completions
 				.into_iter()
-				.map(|(packet, completions)| (positions[packet] + 1, completions))
+				.map(|(packet, completions)| {
+					// The core gives each packet its position, and completions name those packets.
+					debug_assert!(packet < positions.len(), "a unit completes outside its slot");
+					let through = positions.get(packet).map_or(count, |at| at.saturating_add(1));
+					(through, completions)
+				})
 				.collect();
 			completions.sort_unstable_by_key(|(through, _)| *through);
 			Completions::from(completions)
 		};
 		if let Some(positions) = &self.positions {
-			let count = usize::from(!self.clocked) + packets.len() + self.nulls;
-			let mut out = Vec::with_capacity(count * crate::packet::PACKET_SIZE);
+			let mut out = Vec::with_capacity(count.saturating_mul(crate::packet::PACKET_SIZE));
 			if !self.clocked {
 				out.extend_from_slice(clock);
 			}
@@ -755,9 +754,9 @@ impl<T> Slot<T> {
 			return (out, finish(positions, std::mem::take(&mut self.completions)));
 		}
 		// The packets and nulls after the clock.
-		let mut order = vec![0; packets.len() + self.nulls];
+		let mut order = vec![0; packets.len().saturating_add(self.nulls)];
 		// Each packet may be on a PID of its own, beside the clock's and the nulls'.
-		let mut lanes = vec![engine::Turns::new(); packets.len() + 2];
+		let mut lanes = vec![engine::Turns::new(); packets.len().saturating_add(2)];
 		let mut links = vec![0; packets.len()];
 		engine::arrange(
 			&self.packets,
@@ -767,15 +766,16 @@ impl<T> Slot<T> {
 			&mut lanes,
 			&mut order,
 		);
-		let mut out = Vec::with_capacity((1 + order.len()) * crate::packet::PACKET_SIZE);
+		let mut out = Vec::with_capacity(count.saturating_mul(crate::packet::PACKET_SIZE));
 		// Only completions need to know where each packet went.
 		let mut positions = vec![0; if self.completions.is_empty() { 0 } else { packets.len() }];
 		out.extend_from_slice(clock);
-		for (at, &packet) in order.iter().enumerate() {
+		// The clock's packet is ahead of them.
+		for (at, &packet) in (1..).zip(&order) {
 			match packets.get(packet) {
 				Some(bytes) => {
 					if let Some(position) = positions.get_mut(packet) {
-						*position = at + 1;
+						*position = at;
 					}
 					out.extend_from_slice(bytes);
 				}
@@ -1094,13 +1094,9 @@ impl<T> Schedule<T> {
 	/// The next slot to lay out, and the first slot a unit still to be pushed could go out in
 	/// once every unit that may ride it is known: the `known` that settles it. A running
 	/// clock can settle the very next slot before one with queued media comes due.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "the next boundary is one interval past a slot in the Duration timeline"
-	)]
 	pub fn upcoming(&self, continuous: bool) -> Option<(u128, u128)> {
 		let index = self.core.following(None, continuous)?;
-		Some((index, index + 1))
+		Some((index, index.saturating_add(1)))
 	}
 
 	/// The earliest slot for tables leading the next unit, including the backfill
@@ -1128,13 +1124,8 @@ impl<T> Schedule<T> {
 
 	/// The PCR on the wire for `ticks` on its timeline ([`Slot::pcr`]): [`Self::origin`] back on
 	/// the media's, through the 33-bit wrap below its zero as a DTS there goes.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "both terms are reduced to one PCR period, and whole u64 seconds in ticks fit u128"
-	)]
 	pub fn on_wire(&self, ticks: u64) -> u64 {
-		let origin = u128::from(self.origin.as_secs()) * SYSTEM_CLOCK % PCR_WRAP;
-		((u128::from(ticks) % PCR_WRAP + PCR_WRAP - origin) % PCR_WRAP) as u64
+		engine::on_wire(ticks, self.origin.as_secs())
 	}
 
 	/// Skip slots in an empty grid after its sink fell behind.
@@ -1201,10 +1192,6 @@ impl<T> Schedule<T> {
 
 	/// Copy the packets of `run` into `out`. The core plans only packets it was given, so an error is a bug
 	/// in one of the two.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "a run lies within its unit, whose bytes are in memory"
-	)]
 	fn copy(&mut self, run: engine::Run, out: &mut Slot<T>) -> Result<()> {
 		const SIZE: usize = crate::packet::PACKET_SIZE;
 		if run.copy && run.from == 0 {
@@ -1220,11 +1207,13 @@ impl<T> Schedule<T> {
 			};
 			self.units.insert(run.seq, payload);
 		}
+		// Where `packets` more end after `from` of them, in bytes.
+		let end = |from: usize, packets: usize| from.checked_add(packets)?.checked_mul(SIZE);
 		let ticks = self.on_wire(out.pcr);
 		let payload = self.units.get_mut(&run.seq).ok_or(Error::Packets)?;
 		if out.clocked && out.packets.is_empty() {
-			let rest = (payload.packets)
-				.get((run.from - payload.gone) * SIZE..)
+			let rest = (run.from.checked_sub(payload.gone))
+				.and_then(|from| payload.packets.get(end(from, 0)?..))
 				.ok_or(Error::Packets)?;
 			let mut moved = Vec::new();
 			if !engine::with_pcr(rest, ticks, &mut moved).map_err(|_| Error::OutOfMemory)? {
@@ -1233,11 +1222,17 @@ impl<T> Schedule<T> {
 			payload.packets = moved.into();
 			payload.gone = run.from;
 		}
-		let from = (run.from - payload.gone) * SIZE;
-		let packets = payload.packets.get(from..from + run.count * SIZE);
-		out.packets.extend_from_slice(packets.ok_or(Error::Packets)?);
+		let (packets, rest) = (run.from.checked_sub(payload.gone))
+			.and_then(|from| {
+				payload
+					.packets
+					.get(end(from, 0)?..)?
+					.split_at_checked(end(0, run.count)?)
+			})
+			.ok_or(Error::Packets)?;
+		out.packets.extend_from_slice(packets);
 		debug_assert!(
-			!run.last || payload.packets.len() == from + run.count * SIZE,
+			!run.last || rest.is_empty(),
 			"the core ends a unit elsewhere than its bytes do"
 		);
 		if run.last
@@ -1245,7 +1240,7 @@ impl<T> Schedule<T> {
 			&& !payload.completions.is_empty()
 		{
 			out.completions
-				.push((out.packets.len() / SIZE - 1, payload.completions));
+				.push(((out.packets.len() / SIZE).saturating_sub(1), payload.completions));
 		}
 		Ok(())
 	}

@@ -128,3 +128,39 @@ admit-impl-Planner-padded = record {
   positions-measure = λ now. now.count - now.position;
   wake = λ _. ⊤;
 }
+
+abbrev pub sections-split {𝓁} : given.sections-split-given {𝓁, _}
+sections-split = record {
+  sections = λ _. ⊤;
+  sections-measure = λ now. length now.data - now.at;
+}
+
+abbrev pub psi-describe {𝓁} : given.psi-describe-given {𝓁, _}
+psi-describe = record {
+  descriptors = λ _. ⊤;
+  descriptors-measure = λ now. length now.data - now.at;
+}
+
+abbrev pub step-impl-Headers-find {𝓁} : given.step-impl-Headers-find-given {𝓁, _}
+step-impl-Headers-find = record {
+  search = λ _. ⊤;
+  search-measure = λ now. now.high - now.low;
+}
+
+abbrev pub step-place {𝓁} : given.step-place-given {𝓁, _}
+step-place = record {
+  search = λ _. ⊤;
+  search-measure = λ now. now.high - now.low;
+}
+
+abbrev pub step-impl-Headers-retain {𝓁} : given.step-impl-Headers-retain-given {𝓁, _}
+step-impl-Headers-retain = record {
+  headers = λ _. ⊤;
+  headers-measure = λ now. length now.self.held - now.at;
+}
+
+abbrev pub psi-program_map {𝓁} : given.psi-program_map-given {𝓁, _}
+psi-program_map = record {
+  streams = λ _. ⊤;
+  streams-measure = λ now. now.end - now.at;
+}

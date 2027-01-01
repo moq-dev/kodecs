@@ -1,5 +1,7 @@
 //! DVB length-delimited descriptor and Opus access unit readers.
-pub fn descriptor(data: &[u8]) -> Option<(u8, usize)> {
+pub fn descriptor(data: &[u8]) -> Option<(u8, usize)>
+    ensures { (v : _) → result ≡ Some v → (2 ≤ v.1) × (v.1 ≤ length data.now) }
+{
     if data.len() < 2 { return None; }
     let end = 2 + data[1] as usize;
     if end > data.len() { None } else { Some((data[0], end)) }

@@ -181,26 +181,16 @@ pub fn registration(format: &'static [u8; 4]) -> Descriptor {
 /// Wrap a raw Opus packet in the Opus-in-TS access-unit control header, producing one
 /// PES access unit. Emits the 11-bit `0x3FF` sync (no trim, no control extension), then
 /// the `0xFF`-run `au_size`, then the packet.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "slice lengths fit isize and each 255-byte run is subtracted only when present"
-)]
 pub fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
-	let mut out = Vec::with_capacity(packet.len() + 4);
+	let mut out = Vec::with_capacity(packet.len().saturating_add(4));
 	// Sync 0x3FF over 11 bits: all of byte 0 (0x7F) plus the top 3 bits of byte 1. The
 	// low 5 bits of byte 1 are the start-trim/end-trim/control-extension flags, all clear.
 	out.push(0x7f);
 	out.push(0xe0);
 	// au_size: a run of 0xFF bytes summing toward the size, then a final byte < 0xFF. A
 	// size that is an exact multiple of 255 still emits a terminating 0x00 byte.
-	let mut n = packet.len();
-	loop {
-		out.push(n.min(255) as u8);
-		if n < 255 {
-			break;
-		}
-		n -= 255;
-	}
+	out.extend(std::iter::repeat_n(0xff, packet.len() / 255));
+	out.push((packet.len() % 255) as u8);
 	out.extend_from_slice(packet);
 	out
 }

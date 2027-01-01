@@ -1,0 +1,272 @@
+//! Writes TS packets and PES headers, and moves the times in PES and SCTE-35 sections (ISO/IEC
+//! 13818-1 and ANSI/SCTE 35).
+use crate::pes::{optional, pes_start};
+use crate::psi::{crc32, section_size};
+
+const PTS_WRAP: u64 = 8589934592;
+// What a packet carries after its header.
+const ROOM: usize = 184;
+
+#[derive(Clone, Copy, Drop)]
+pub enum WriteError {
+    /// The PID of null packets.
+    Pid,
+    /// The stream id has no optional header, and so no timestamps.
+    Stream,
+    /// Only video may leave out its length.
+    Length,
+    Empty,
+    Section,
+    OutOfMemory,
+}
+
+/// What a PES header says.
+#[derive(Clone, Copy, Drop)]
+pub struct PesFields {
+    pub pid: u16,
+    pub stream: u8,
+    pub video: bool,
+    pub keyframe: bool,
+    pub pts: u64,
+    pub dts: Option<u64>,
+}
+
+/// Gives a packet its continuity counter, and returns the PID's next one. One without a payload
+/// repeats the counter before it.
+pub fn number(packet: &mut [u8], next: u8) -> u8
+    ensures { next < 16 → result < 16 }
+{
+    let Some(control) = packet.get_mut(3) else { return next };
+    if *control & 0x10 == 0 {
+        *control = *control & 0xf0 | next.wrapping_sub(1) & 15;
+        return next;
+    }
+    *control = *control & 0xf0 | next & 15;
+    next.wrapping_add(1) & 15
+}
+
+fn timestamp(prefix: u8, ticks: u64) -> [u8; 5] {
+    [
+        prefix << 4 | ((ticks >> 29) & 14) as u8 | 1,
+        ((ticks >> 22) & 0xff) as u8,
+        ((ticks >> 14) & 0xff) as u8 | 1,
+        ((ticks >> 7) & 0xff) as u8,
+        ((ticks << 1) & 0xff) as u8 | 1,
+    ]
+}
+
+// How much of `len` bytes goes into a packet after its prefix. Flags need two bytes of adaptation.
+fn take(prefix: usize, len: usize, flags: u8) -> usize
+    ensures { prefix ≤ types.write-ROOM → prefix + result ≤ types.write-ROOM }
+{
+    len.min(ROOM.saturating_sub(prefix).saturating_sub(if flags == 0 { 0 } else { 2 }))
+}
+
+// Stuffing in the adaptation field fills a packet, even a gap of one byte, which is its length alone.
+fn packet(pid: u16, start: bool, prefix: &[u8], data: &[u8], flags: u8) -> [u8; 188] {
+    let mut packet = [0xffu8; 188];
+    let [high, low] = pid.to_be_bytes();
+    let body = 188usize.saturating_sub(data.len());
+    let at = body.saturating_sub(prefix.len());
+    packet[0] = 0x47;
+    packet[1] = if start { 0x40 | high } else { high };
+    packet[2] = low;
+    packet[3] = if at > 4 { 0x30 } else { 0x10 };
+    if at > 4 { packet[4] = (at - 5) as u8; }
+    if at > 5 { packet[5] = flags; }
+    if let Some(to) = packet.get_mut(at..body) {
+        if to.len() == prefix.len() { to.copy_from_slice(prefix); }
+    }
+    if let Some(to) = packet.get_mut(body..) {
+        if to.len() == data.len() { to.copy_from_slice(data); }
+    }
+    packet
+}
+
+// The first payload begins with a PES header, a section pointer, or nothing before a whole PES.
+fn packetize(out: &mut Vec<u8>, pid: u16, prefix: &[u8], data: &[u8], flags: u8) -> Result<(), WriteError> {
+    if pid >= 0x1fff { return Err(WriteError::Pid); }
+    let first = take(prefix.len(), data.len(), flags);
+    let packets = data.len().saturating_sub(first).div_ceil(ROOM).saturating_add(1);
+    let before = out.len();
+    out.try_reserve(packets.saturating_mul(188)).map_err(|_| WriteError::OutOfMemory)?;
+    let (head, rest) = data.split_at_checked(first).unwrap_or((data, &[]));
+    if out.try_extend_from_copies(&packet(pid, true, prefix, head, flags)).is_err() {
+        return Err(WriteError::OutOfMemory);
+    }
+    'packets: for body in rest.chunks(ROOM) {
+        if out.try_extend_from_copies(&packet(pid, false, &[], body, 0)).is_err() {
+            out.truncate(before);
+            return Err(WriteError::OutOfMemory);
+        }
+    }
+    Ok(())
+}
+
+/// Appends a PES with timestamps.
+pub fn pes_packets(out: &mut Vec<u8>, pes: &PesFields, payload: &[u8], discontinuity: bool)
+    -> Result<(), WriteError>
+{
+    if !optional(pes.stream) { return Err(WriteError::Stream); }
+    let stamps: usize = if pes.dts.is_some() { 10 } else { 5 };
+    let size = payload.len().saturating_add(3 + stamps);
+    let size = if pes.video { 0 } else if size > 0xffff { return Err(WriteError::Length); } else { size as u16 };
+    let [high, low] = size.to_be_bytes();
+    let (kind, pts) = match pes.dts {
+        Some(_) => (0xc0, timestamp(3, pes.pts)),
+        None => (0x80, timestamp(2, pes.pts)),
+    };
+    let dts = timestamp(1, pes.dts.unwrap_or(0));
+    let prefix = [
+        0, 0, 1, pes.stream, high, low, 0x84, kind, stamps as u8,
+        pts[0], pts[1], pts[2], pts[3], pts[4],
+        dts[0], dts[1], dts[2], dts[3], dts[4],
+    ];
+    let flags = if discontinuity { 0x80 } else { 0 } | if pes.keyframe { 0x40 } else { 0 };
+    packetize(out, pes.pid, &prefix[..9 + stamps], payload, flags)
+}
+
+/// Appends a whole PES as it is.
+pub fn whole_pes_packets(out: &mut Vec<u8>, pid: u16, pes: &[u8], discontinuity: bool) -> Result<(), WriteError> {
+    if pes.is_empty() { return Err(WriteError::Empty); }
+    packetize(out, pid, &[], pes, if discontinuity { 0x80 } else { 0 })
+}
+
+/// Appends one section behind a zero pointer_field.
+pub fn section_packets(out: &mut Vec<u8>, pid: u16, section: &[u8], discontinuity: bool) -> Result<(), WriteError> {
+    if section_size(section) != Some(section.len()) { return Err(WriteError::Section); }
+    packetize(out, pid, &[0], section, if discontinuity { 0x80 } else { 0 })
+}
+
+/// A packet of adaptation field alone, which sets no flag but PCR_flag.
+pub fn adaptation_packet(pid: u16, pcr: Option<u64>) -> [u8; 188] {
+    let mut packet = [0xffu8; 188];
+    let [high, low] = pid.to_be_bytes();
+    packet[0] = 0x47;
+    packet[1] = high;
+    packet[2] = low;
+    packet[3] = 0x20;
+    packet[4] = 183;
+    packet[5] = 0;
+    if let Some(ticks) = pcr {
+        packet[5] = 0x10;
+        let field = crate::schedule::pcr_field(ticks);
+        'field: for i in 0..6usize { packet[6 + i] = field[i]; }
+    }
+    packet
+}
+
+/// The time nearest `at` that wraps to `pts`, or zero if that is before the clock's.
+pub fn unwrap_pts(pts: u64, at: u64) -> u128 {
+    let pts = pts % PTS_WRAP;
+    let base = at % PTS_WRAP;
+    let ahead = if pts >= base { pts - base } else { pts + PTS_WRAP - base };
+    let ticks = at as u128 + ahead as u128;
+    if ahead >= PTS_WRAP / 2 { ticks.saturating_sub(PTS_WRAP as u128) } else { ticks }
+}
+
+// Reads the splice_time() that bytes start with: its time, if it has one, and its length.
+fn splice_time(bytes: &[u8]) -> Option<(Option<u64>, usize)> {
+    let flags = *bytes.first()?;
+    if flags & 0x80 == 0 { return Some((None, 1)); }
+    let &[_, a, b, c, d] = bytes.first_chunk::<5>()?;
+    Some((Some(((flags & 1) as u64) << 32 | u32::from_be_bytes([a, b, c, d]) as u64), 5))
+}
+
+/// How many nanoseconds after `place` the earliest time of a splice is. An encrypted, cancelled or
+/// immediate command has none, and neither has a section that is damaged or of another protocol.
+pub fn splice_lead(s: &[u8], place: u64) -> Option<u64> {
+    if s.len() < 18 || section_size(s)? != s.len() { return None; }
+    if s[0] != 0xfc || s[3] != 0 || s[4] & 0x80 != 0 || crc32(s) != 0 { return None; }
+    let adjustment = ((s[4] & 1) as u64) << 32 | u32::from_be_bytes([s[5], s[6], s[7], s[8]]) as u64;
+    let size = (s[11] as usize % 16) * 256 + s[12] as usize;
+    // The CRC is no part of the command, however long that says it is.
+    let command = &s[14..s.len() - 4];
+    // Older splicers leave the length out, for which SCTE 35 reserves this value.
+    let command = if size == 0xfff { command } else { command.get(..size)? };
+    let time = |pts: u64| unwrap_pts(pts.wrapping_add(adjustment), place);
+    let ticks = match s[13] {
+        // time_signal
+        6 => time(splice_time(command)?.0?),
+        // splice_insert, which is an id, whether it cancels, and then flags.
+        5 => {
+            if *command.get(4)? & 0x80 != 0 { return None; }
+            let flags = *command.get(5)?;
+            if flags & 0x10 != 0 { return None; }
+            if flags & 0x40 != 0 {
+                time(splice_time(command.get(6..)?)?.0?)
+            } else {
+                let count = *command.get(6)?;
+                let mut at: usize = 7;
+                let mut earliest: Option<u128> = None;
+                // Each has a component_tag and a splice_time().
+                'components: for _ in 0..count {
+                    let from = at.checked_add(1)?;
+                    let (pts, size) = splice_time(command.get(from..)?)?;
+                    if let Some(pts) = pts {
+                        let ticks = time(pts);
+                        earliest = Some(match earliest { Some(first) => first.min(ticks), None => ticks });
+                    }
+                    at = from.checked_add(size)?;
+                }
+                earliest?
+            }
+        }
+        _ => return None,
+    };
+    let lead = ticks.checked_sub(place as u128)?.checked_mul(100_000)? / 9;
+    u64::try_from(lead).ok()
+}
+
+// `offset` as a shift forward within a wrap.
+fn shift(ticks: u64, offset: i128) -> u64
+    ensures { result < 8589934592 }
+{
+    (ticks % PTS_WRAP + offset.rem_euclid(PTS_WRAP as i128) as u64) % PTS_WRAP
+}
+
+/// Shifts the splice times of a SCTE-35 section. Its pts_adjustment takes that, which isn't encrypted,
+/// and the CRC follows. Anything else, or a damaged section, stays as it is.
+pub fn adjust_splice(s: &mut [u8], offset: i128) {
+    // From table_id to cw_index, and the CRC.
+    if offset == 0 || s.len() < 14 || s[0] != 0xfc || crc32(s) != 0 { return; }
+    let field = ((s[4] & 1) as u64) << 32 | u32::from_be_bytes([s[5], s[6], s[7], s[8]]) as u64;
+    let moved = shift(field, offset);
+    let [_, _, _, top, a, b, c, d] = moved.to_be_bytes();
+    s[4] = s[4] & 0xfe | top & 1;
+    s[5] = a;
+    s[6] = b;
+    s[7] = c;
+    s[8] = d;
+    let body = s.len() - 4;
+    let crc = crc32(&s[..body]).to_be_bytes();
+    s[body] = crc[0];
+    s[body + 1] = crc[1];
+    s[body + 2] = crc[2];
+    s[body + 3] = crc[3];
+}
+
+// Moves the timestamp at `at`, keeping its prefix and marker bits.
+fn rebase_field(pes: &mut [u8], at: usize, offset: i128) {
+    let Some(field) = pes.get_mut(at..) else { return };
+    if field.len() < 5 { return; }
+    let value = (((field[0] >> 1) & 7) as u64) << 30
+        | (field[1] as u64) << 22
+        | ((field[2] >> 1) as u64) << 15
+        | (field[3] as u64) << 7
+        | (field[4] >> 1) as u64;
+    let to = timestamp(0, shift(value, offset));
+    field[0] = field[0] & 0xf1 | to[0] & 0x0e;
+    field[1] = to[1];
+    field[2] = field[2] & 1 | to[2] & 0xfe;
+    field[3] = to[3];
+    field[4] = field[4] & 1 | to[4] & 0xfe;
+}
+
+/// Moves a whole PES's PTS and DTS, modulo their wrap. A malformed one stays as it is.
+pub fn rebase(pes: &mut [u8], offset: i128) {
+    if offset == 0 || pes_start(pes).is_err() || pes.len() < 9 || !optional(pes[3]) { return; }
+    let flags = pes[7];
+    if flags & 0x80 != 0 { rebase_field(pes, 9, offset); }
+    if flags & 0xc0 == 0xc0 { rebase_field(pes, 14, offset); }
+}

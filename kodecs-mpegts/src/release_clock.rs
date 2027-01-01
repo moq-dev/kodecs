@@ -10,12 +10,12 @@ use super::health::Multiplex;
 #[cfg(test)]
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Association};
-use crate::Error;
 use crate::clock::PCR_OFFSET;
-use crate::engine::{BadInterval, Follow, Recovery};
-use crate::packet::{PatReader, PmtReader, adaptation_valid, discontinuity_indicator, pcr};
+use crate::engine::{BadInterval, Cut, Follow, Intake, Recovery};
+use crate::packet::{PatReader, PmtReader};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
+use crate::{Error, LimitKind};
 use std::time::Duration;
 
 /// A contiguous sequence of aligned packets from a single read, with what its caller attached.
@@ -65,18 +65,13 @@ pub struct Clock<T = ()> {
 	pmt_pcr_pid: Option<Pid>,
 	// A read may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
-	probed: u64,
-
+	intake: Intake,
 	probe_loss: bool,
-
-	offset: u64,
-	pending_break: bool,
 	after_loss: bool,
 	// Its samples straddle the pending runs, except at a loss, a restart, or EOF.
 	recovery: Recovery,
 	pending: VecDeque<(u64, Timed<T>)>,
 	ready: VecDeque<Timed<T>>,
-	pending_bytes: u64,
 	input: VecDeque<Cursor<T>>,
 }
 
@@ -94,15 +89,12 @@ impl<T> Default for Clock<T> {
 			pmt: PmtReader::default(),
 			association: None,
 			pmt_pcr_pid: None,
-			probed: 0,
+			intake: Intake::new(),
 			probe_loss: false,
-			offset: 0,
-			pending_break: false,
 			after_loss: false,
 			recovery: Recovery::new(),
 			pending: VecDeque::new(),
 			ready: VecDeque::new(),
-			pending_bytes: 0,
 			input: VecDeque::new(),
 		}
 	}
@@ -140,15 +132,10 @@ struct Cursor<T> {
 	arrived: Instant,
 	read: Instant,
 	attached: Option<T>,
-	from: usize,
-	cursor: usize,
+	cut: Cut,
 	after_loss: bool,
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "only whole packets enter the byte cursor, pending runs partition that input and PCR differences are modulo 42 bits"
-)]
 impl<T> Clock<T> {
 	/// Whether all queued and partially timed runs have been drained.
 	pub fn is_empty(&self) -> bool {
@@ -167,7 +154,7 @@ impl<T> Clock<T> {
 		let input = self
 			.input
 			.iter()
-			.map(|input| (None, input.payload.get(input.from..).unwrap_or_default()));
+			.map(|input| (None, input.payload.get(input.cut.rest()..).unwrap_or_default()));
 		ready.chain(pending).chain(input)
 	}
 
@@ -199,29 +186,29 @@ impl<T> Clock<T> {
 	pub fn push(&mut self, frame: Input<T>) -> crate::Result<()> {
 		let (packets, rest) = frame.payload.as_chunks::<{ crate::packet::PACKET_SIZE }>();
 		work(packets.len());
-		if packets.is_empty() || !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
+		if packets.is_empty() || !rest.is_empty() || packets.iter().any(|&[sync, ..]| sync != 0x47) {
 			return Err(Error::InvalidObject);
 		}
 		if !self.recovery.started() && self.pid().is_none() {
-			let probed = self.probed;
+			// A refused read is not queued, so none of it was probed.
+			let mut probed = self.intake.probed();
 			for packet in packets {
 				// All inputs contain at least one packet. Limit the byte span so read
 				// granularity cannot change whether an otherwise valid stream fits.
-				self.probed += crate::packet::PACKET_SIZE as u64;
-				if self.probed.saturating_sub(self.offset) > STAGING_BYTES_MAX as u64 {
+				let (end, fits) = self.intake.probe(probed, STAGING_BYTES_MAX as u64);
+				if !fits {
+					self.intake.probed_to(end);
 					return Err(Error::MissingClock {
 						when: "the MPEG-TS probe budget was exhausted",
 					});
 				}
-				if let Err(error) = self.tables(Pid::of(packet), packet) {
-					// A refused read is not queued, so none of it was probed.
-					self.probed = probed;
-					return Err(error);
-				}
+				self.tables(Pid::of(packet), packet)?;
+				probed = end;
 				if self.pid().is_some() {
 					break;
 				}
 			}
+			self.intake.probed_to(probed);
 		}
 		let probe_loss = std::mem::take(&mut self.probe_loss);
 		let after_loss = frame.after_loss;
@@ -231,8 +218,7 @@ impl<T> Clock<T> {
 			arrived: frame.arrived,
 			read: frame.read,
 			attached: Some(frame.attached),
-			from: 0,
-			cursor: 0,
+			cut: Cut::new(),
 			after_loss: after_loss || probe_loss,
 		});
 		Ok(())
@@ -270,42 +256,35 @@ impl<T> Clock<T> {
 			if std::mem::take(&mut input.after_loss) {
 				self.gap()?;
 			}
-			while input.cursor < input.payload.len() {
+			while let Some(at) = input.cut.next(input.payload.len()) {
 				work(1);
-				let to = input.cursor + crate::packet::PACKET_SIZE;
-				let packet = input
-					.payload
-					.get(input.cursor..)
+				let packet = (input.payload.get(at..))
 					.and_then(|tail| tail.first_chunk::<{ crate::packet::PACKET_SIZE }>())
 					.ok_or(Error::InvalidObject)?;
 				let pid = Pid::of(packet);
-				let at = self.offset;
-				if at >= self.probed
+				if self.intake.unread()
 					&& let Err(error) = self.tables(pid, packet)
 				{
 					// The packets stay on hand.
 					self.input.push_front(input);
 					return Err(error);
 				}
-				self.offset += crate::packet::PACKET_SIZE as u64;
-				if self.pid() == Some(pid) && packet[1] & 0x80 == 0 && adaptation_valid(packet) {
-					self.pending_break |= discontinuity_indicator(packet);
-					if let Some(raw) = pcr(packet) {
-						self.enqueue(&mut input, at)?;
-						self.sample(pid, raw, at + PCR_OFFSET)?;
-						input.cursor = to;
-						if !self.ready.is_empty() {
-							break;
-						}
-						continue;
+				let at = self.intake.offset();
+				if let Some(raw) = self.intake.packet(packet, self.pid() == Some(pid)) {
+					self.enqueue(&mut input, at)?;
+					self.sample(pid, raw, at.saturating_add(PCR_OFFSET))?;
+					input.cut.advance();
+					if !self.ready.is_empty() {
+						break;
 					}
+					continue;
 				}
-				input.cursor = to;
+				input.cut.advance();
 			}
-			if input.cursor < input.payload.len() {
+			if input.cut.next(input.payload.len()).is_some() {
 				self.input.push_front(input);
 			} else {
-				self.enqueue(&mut input, self.offset)?;
+				self.enqueue(&mut input, self.intake.offset())?;
 				self.drain(true, immediate)?;
 			}
 		}
@@ -333,9 +312,7 @@ impl<T> Clock<T> {
 		}
 		self.input.clear();
 		self.pending.clear();
-		self.pending_bytes = 0;
-		self.probed = self.offset;
-
+		self.intake.discard();
 		true
 	}
 
@@ -369,24 +346,24 @@ impl<T> Clock<T> {
 	}
 
 	fn enqueue(&mut self, input: &mut Cursor<T>, end: u64) -> crate::Result<()> {
-		if input.from == input.cursor {
+		let Some((from, to, small)) = input.cut.take(input.payload.len()) else {
 			return Ok(());
-		}
-		let payload = input.payload.slice(input.from..input.cursor);
-		let at = end - payload.len() as u64;
+		};
+		let payload = input.payload.slice(from..to);
 		// A small slice must not pin a large input buffer.
-		let payload = if payload.len() < input.payload.len() / 2 {
+		let payload = if small {
 			bytes::Bytes::copy_from_slice(&payload)
 		} else {
 			payload
 		};
-		self.pending_bytes = crate::engine::reserve(self.pending_bytes as usize, payload.len(), STAGING_BYTES_MAX)
-			.ok_or(crate::Error::Limit(crate::error::LimitKind::ReleaseClockBuffer))? as u64;
+		let at = (self.intake)
+			.hold(payload.len(), end, STAGING_BYTES_MAX)
+			.ok_or(Error::Limit(LimitKind::ReleaseClockBuffer))?;
 		self.pending.push_back((
 			at,
 			Timed {
 				payload,
-				keyframe: input.from == 0 && input.keyframe,
+				keyframe: from == 0 && input.keyframe,
 				timestamp: Duration::ZERO,
 				arrived: input.arrived,
 				read: input.read,
@@ -397,12 +374,11 @@ impl<T> Clock<T> {
 				attached: input.attached.take(),
 			},
 		));
-		input.from = input.cursor;
 		Ok(())
 	}
 
 	fn sample(&mut self, pid: Pid, raw: u64, at: u64) -> crate::Result<()> {
-		let flagged = std::mem::take(&mut self.pending_break);
+		let flagged = self.intake.take_break();
 		let follow = self.recovery.follow(pid.as_u16(), raw, flagged);
 		if matches!(follow, Follow::Restarts) {
 			self.drain(false, false)?;
@@ -439,7 +415,7 @@ impl<T> Clock<T> {
 		self.recovery.commit(timestamp.as_micros() as u64);
 		item.timestamp = timestamp;
 		item.provisional = !self.has_rate();
-		self.pending_bytes -= item.payload.len() as u64;
+		self.intake.release(item.payload.len());
 		self.ready.push_back(item);
 		Ok(())
 	}
@@ -451,7 +427,12 @@ impl<T> Clock<T> {
 		}
 		if pid == Pid::PAT {
 			let continuation = self.continuity.packet(packet);
-			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, continuation, &mut 0) {
+			let update = self.pat.read(packet, continuation, &mut 0);
+			if update.is_err() {
+				// The packet is read again, rather than as its own duplicate.
+				self.continuity.restart(pid);
+			}
+			if let Some(psi::PatUpdate::Changed(pat)) = update? {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});
@@ -472,7 +453,11 @@ impl<T> Clock<T> {
 			&& pid == program.pmt_pid
 		{
 			let continuation = self.continuity.packet(packet);
-			for pmt in self.pmt.push(packet, continuation, &mut 0) {
+			let pmts = self.pmt.read(packet, continuation, &mut 0);
+			if pmts.is_err() {
+				self.continuity.restart(pid);
+			}
+			for pmt in pmts? {
 				if pmt.program_number == program.program_number {
 					self.pmt_pcr_pid = pmt.pcr_pid;
 				}

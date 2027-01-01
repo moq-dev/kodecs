@@ -1,9 +1,11 @@
 //! Shared program budget and packetized elementary stream assembly.
 use crate::clock::{ProgramClock, Span};
-use crate::error::ensure;
+use crate::engine::{self, Charge, Extent, GatherError};
+use crate::error::{ensure, malformed};
 use crate::health::Continuation;
 use crate::packet::SectionReassembler;
-use crate::{Result, psi::PesStart};
+use crate::psi::{PesStart, pes_error};
+use crate::{Error, LimitKind, Result};
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
@@ -22,23 +24,24 @@ pub struct Staging {
 	pub(crate) units: AtomicUsize,
 }
 
+impl Staging {
+	fn release(&self, charge: Charge) {
+		self.bytes.fetch_sub(charge.bytes, Ordering::Relaxed);
+		self.units.fetch_sub(charge.units, Ordering::Relaxed);
+	}
+}
+
 /// Accounting follows ownership through flush, loss, remapping, and importer drop.
 pub(crate) struct Retained {
 	staging: Arc<Staging>,
-	bytes: usize,
-	units: usize,
+	charge: Charge,
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "each reservation is bounded by the shared limits, and resize grows before subtracting the excess"
-)]
 impl Retained {
 	pub(crate) fn new(staging: Arc<Staging>) -> Self {
 		Self {
 			staging,
-			bytes: 0,
-			units: 0,
+			charge: Charge::new(0, 0),
 		}
 	}
 
@@ -49,7 +52,7 @@ impl Retained {
 			}
 			// `fetch_update` is deprecated in Rust 1.99, and its replacement needs 1.95.
 			let mut held = used.load(Ordering::Relaxed);
-			while let Some(sum) = crate::engine::reserve(held, add, max) {
+			while let Some(sum) = engine::reserve(held, add, max) {
 				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
 					Ok(_) => return true,
 					Err(now) => held = now,
@@ -58,64 +61,51 @@ impl Retained {
 			false
 		};
 		if !reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX) {
-			return Err(crate::Error::Limit(crate::LimitKind::StagedBytes));
+			return Err(Error::Limit(LimitKind::StagedBytes));
 		}
 		if !reserve(&self.staging.units, units, STAGING_UNITS_MAX) {
-			self.staging.bytes.fetch_sub(bytes, Ordering::Relaxed);
-			return Err(crate::Error::Limit(crate::LimitKind::StagedUnits));
+			self.staging.release(Charge::new(bytes, 0));
+			return Err(Error::Limit(LimitKind::StagedUnits));
 		}
-		self.bytes += bytes;
-		self.units += units;
+		self.charge.add(Charge::new(bytes, units));
 		Ok(())
 	}
 
 	pub(crate) fn resize(&mut self, bytes: usize, units: usize) -> Result<()> {
-		self.grow(bytes.saturating_sub(self.bytes), units.saturating_sub(self.units))?;
-		self.staging.bytes.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
-		self.staging.units.fetch_sub(self.units - units, Ordering::Relaxed);
-		self.bytes = bytes;
-		self.units = units;
+		let target = Charge::new(bytes, units);
+		let more = target.over(self.charge);
+		self.grow(more.bytes, more.units)?;
+		self.staging.release(self.charge.over(target));
+		self.charge = target;
 		Ok(())
 	}
 
 	pub(crate) fn take(&mut self, bytes: usize, units: usize) -> Self {
-		debug_assert!(self.bytes >= bytes && self.units >= units);
-		self.bytes -= bytes;
-		self.units -= units;
+		debug_assert!(self.charge.bytes >= bytes && self.charge.units >= units);
 		Self {
 			staging: self.staging.clone(),
-			bytes,
-			units,
+			charge: self.charge.take(Charge::new(bytes, units)),
 		}
 	}
 
+	pub(crate) fn absorb(&mut self, mut other: Self) -> Result<()> {
+		ensure!(
+			Arc::ptr_eq(&self.staging, &other.staging),
+			"cannot combine different program budgets"
+		);
+		self.charge.add(std::mem::replace(&mut other.charge, Charge::new(0, 0)));
+		Ok(())
+	}
+
 	fn clear(&mut self) {
-		self.staging.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
-		self.staging.units.fetch_sub(self.units, Ordering::Relaxed);
-		self.bytes = 0;
-		self.units = 0;
+		self.staging
+			.release(std::mem::replace(&mut self.charge, Charge::new(0, 0)));
 	}
 }
 
 impl Drop for Retained {
 	fn drop(&mut self) {
 		self.clear();
-	}
-}
-
-impl Retained {
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "both reservations have already been counted under the same program limits"
-	)]
-	pub(crate) fn absorb(&mut self, mut other: Self) -> Result<()> {
-		ensure!(
-			Arc::ptr_eq(&self.staging, &other.staging),
-			"cannot combine different program budgets"
-		);
-		self.bytes += std::mem::take(&mut other.bytes);
-		self.units += std::mem::take(&mut other.units);
-		Ok(())
 	}
 }
 
@@ -141,12 +131,12 @@ impl Header {
 	}
 	/// Supply one TS payload. Stop on the first complete header and route its payload with [`Pes::start`].
 	pub fn push(&mut self, bytes: &[u8]) -> Result<Option<PesStart<'_>>> {
-		ensure!(
-			bytes.len() <= 184 && (self.data.is_empty() || self.data.len() < PesStart::header_len(&self.data)?),
-			"invalid PES header fragment"
-		);
-		self.data.extend_from_slice(bytes);
-		if self.data.len() < PesStart::header_len(&self.data)? {
+		let whole = engine::gather(&mut self.data, bytes).map_err(|error| match error {
+			GatherError::Fragment => malformed!("invalid PES header fragment"),
+			GatherError::Header(error) => pes_error(error),
+			GatherError::OutOfMemory => Error::OutOfMemory,
+		})?;
+		if !whole {
 			if let Err(error) = self.retained.resize(self.data.len(), 0) {
 				self.data.clear();
 				self.retained.clear();
@@ -174,8 +164,7 @@ pub enum Carriage {
 pub struct Pes {
 	pub(crate) retained: Retained,
 	pub(crate) data: Vec<u8>,
-	data_len: Option<usize>,
-	split_from: Option<usize>,
+	extent: Extent,
 	/// Unwrapped 90 kHz presentation time supplied at the start.
 	pub pts: Option<u64>,
 	/// Original decode time in the 33-bit field.
@@ -185,16 +174,11 @@ pub struct Pes {
 	/// True for a fragment after the first of the same PES.
 	pub continuation: bool,
 }
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "data is capped at the declared packet size and every split removes exactly the buffered prefix"
-)]
 impl Pes {
 	/// Payload bytes the bounded PES this was [split](Self::split) from declared, or `None` for
 	/// one never split or unbounded.
 	pub fn split_from(&self) -> Option<usize> {
-		self.split_from
+		self.extent.split_from()
 	}
 	/// Start a PES on the shared program budget, trimming any TS stuffing.
 	pub fn start(staging: Arc<Staging>, pes: &PesStart<'_>, pts: Option<u64>, carriage: Carriage) -> Result<Self> {
@@ -205,14 +189,7 @@ impl Pes {
 		let mut unit = Self {
 			retained: Retained::new(staging),
 			data: Vec::new(),
-			data_len: match pes.data_len {
-				Some(n) => Some(
-					n.checked_add(header.len())
-						.ok_or_else(|| crate::Error::Malformed("PES length overflow".into()))?,
-				),
-				None => None,
-			},
-			split_from: None,
+			extent: Extent::new(pes.data_len, header.len()).ok_or_else(|| malformed!("PES length overflow"))?,
 			pts,
 			dts: pes.dts,
 			span,
@@ -222,24 +199,29 @@ impl Pes {
 		// Charge units for packets held for placement and for timestamp owners in video.
 		// A payload carrying the first PTS must still be able to release a full section queue.
 		unit.retained.grow(header.len(), usize::from(span.is_some()))?;
-		unit.data.extend_from_slice(header);
+		if !engine::extend(&mut unit.data, header) {
+			return Err(Error::OutOfMemory);
+		}
 		unit.push(pes.data)?;
 		Ok(unit)
 	}
-	/// Append the next payload, up to the declared packet length.
+	/// Append the next payload, up to the declared packet length. On an error, nothing is appended.
 	pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-		let len = crate::engine::append(self.data.len(), bytes.len(), self.data_len);
+		let len = self.extent.room(self.data.len(), bytes.len());
 		self.retained.grow(len, 0)?;
-		self.data.extend_from_slice(&bytes[..len]);
+		if !engine::extend(&mut self.data, bytes.get(..len).unwrap_or(bytes)) {
+			drop(self.retained.take(len, 0));
+			return Err(Error::OutOfMemory);
+		}
 		Ok(())
 	}
 	/// True once a bounded PES has all its bytes.
 	pub fn complete(&self) -> bool {
-		self.data_len == Some(self.data.len())
+		self.extent.complete(self.data.len())
 	}
 	/// A new start or EOF would truncate this packet.
 	pub fn truncated(&self) -> bool {
-		self.data_len.is_some_and(|len| len > self.data.len())
+		self.extent.truncated(self.data.len())
 	}
 	/// Data accumulated since the last split.
 	pub fn data(&self) -> &[u8] {
@@ -253,9 +235,8 @@ impl Pes {
 	pub fn split(&mut self) -> Result<Self> {
 		ensure!(self.span.is_none(), "whole PES cannot be split");
 
-		self.split_from = self.split_from.or(self.data_len);
 		let data = std::mem::take(&mut self.data);
-		self.data_len = self.data_len.map(|len| len - data.len());
+		let extent = self.extent.split(data.len());
 		let retained = self.retained.take(data.len(), 0);
 		// A read ending exactly at the header has no elementary bytes to stamp.
 		let continuation = self.continuation;
@@ -268,8 +249,7 @@ impl Pes {
 		Ok(Self {
 			retained,
 			data,
-			data_len: None,
-			split_from: self.split_from,
+			extent,
 			pts,
 			dts,
 			span: None,
@@ -315,10 +295,6 @@ impl Sections {
 	}
 	/// Consume the packet at input offset `at`, judged `continuation`, transferring reservations
 	/// into all the sections it completes. `clock` places them, for a program with one.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "a single packet can complete at most one carried section and 184 new bytes"
-	)]
 	pub fn push(
 		&mut self,
 		pkt: &[u8; 188],
@@ -326,21 +302,21 @@ impl Sections {
 		at: u64,
 		clock: Option<&ProgramClock>,
 	) -> Result<Vec<Section>> {
-		let mut out = Vec::new();
-		self.reader.push_at(pkt, continuation, Some((at, clock)), &mut out);
-		let partial = self.reader.acc.len();
-		let bytes = out.iter().map(|(_, data)| data.len()).sum::<usize>() + partial;
-		if let Err(error) = self.retained.resize(bytes, out.len() + usize::from(partial != 0)) {
+		let out = self.reader.read(pkt, continuation, at, clock)?;
+		let partial = self.reader.held();
+		let bytes = (out.iter()).fold(partial, |bytes, section| bytes.saturating_add(section.data.len()));
+		let units = out.len().saturating_add(usize::from(partial != 0));
+		if let Err(error) = self.retained.resize(bytes, units) {
 			self.reader = SectionReassembler::default();
 			self.retained.clear();
 			return Err(error);
 		}
 		Ok(out
 			.into_iter()
-			.map(|(span, data)| Section {
-				span,
-				_retained: self.retained.take(data.len(), 1),
-				data,
+			.map(|section| Section {
+				span: section.place.map(Span::from),
+				_retained: self.retained.take(section.data.len(), 1),
+				data: section.data,
 			})
 			.collect())
 	}

@@ -33,7 +33,8 @@
 	clippy::panic,
 	clippy::unwrap_used,
 	clippy::expect_used,
-	reason = "generated from proven MIR"
+	unnameable_types,
+	reason = "generated from proven MIR, and private"
 )]
 mod engine {
 	#[cfg(rattle_packaged)]
@@ -61,6 +62,8 @@ impl std::panic::RefUnwindSafe for engine::Input {}
 impl std::panic::RefUnwindSafe for engine::Routes {}
 impl std::panic::RefUnwindSafe for engine::Pictures {}
 impl std::panic::RefUnwindSafe for engine::Planner {}
+impl std::panic::RefUnwindSafe for engine::Cadence {}
+impl std::panic::RefUnwindSafe for engine::Lookahead {}
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
