@@ -13,7 +13,7 @@ Non-goals: rewriting `mf/{encode,decode,d3d11,events,mod}.rs` Windows COM
 calls (owned by
 [mediafoundation-driver](/quest/m3/hw-rattle-drivers/mediafoundation-driver.md));
 conflicting with
-[mediafoundation-uninit-ub](/quest/m1/mediafoundation-uninit-ub.md).
+mediafoundation-uninit-ub.
 
 ## Plan
 
@@ -44,6 +44,5 @@ conflicting with
 
 ## Related
 
-- [mediafoundation-uninit-ub](/quest/m1/mediafoundation-uninit-ub.md) - `m1` COM buffer UB fix in `mf/*`
 - [mediafoundation-driver](/quest/m3/hw-rattle-drivers/mediafoundation-driver.md) - Phase 2 rewrite of `mf/*` into Rattle + COM shim
 - [kodecs-mediafoundation-trusted-publisher](/quest/m2/kodecs-mediafoundation-trusted-publisher.md) - `0.1.0` publish

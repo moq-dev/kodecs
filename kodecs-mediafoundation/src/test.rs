@@ -1,8 +1,9 @@
 use super::*;
 use crate::policy::{
 	Crop, Interlace, Knob, Modes, Refusal, Refused, Timestamps, Write, apply, buffer_bytes, buffer_floor, check_qp,
-	crop, holds_picture, is_keyframe, pack_nv12, refuse_fields, retune, select_mode,
+	crop, fill, holds_picture, is_keyframe, nv12_rows, refuse_fields, retune, select_mode,
 };
+use std::mem::MaybeUninit;
 
 fn nz(value: u32) -> NonZeroU32 {
 	NonZeroU32::new(value).unwrap()
@@ -268,9 +269,10 @@ fn nv12_rows_lose_their_padding() {
 		data: &data[..22],
 	};
 	frame.validate().unwrap();
-	let mut packed = [0; 12];
-	pack_nv12(frame, &mut packed);
-	assert_eq!(packed, [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21]);
+	assert_eq!(
+		nv12_rows(frame).collect::<Vec<_>>().concat(),
+		[0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21]
+	);
 
 	frame.data = &data[..21];
 	assert!(frame.validate().is_err());
@@ -278,6 +280,27 @@ fn nv12_rows_lose_their_padding() {
 	assert!(frame.validate().is_err());
 	frame.stride = usize::MAX;
 	assert!(frame.validate().is_err());
+}
+
+/// Split every short input every way in three, over buffers of every size around it.
+#[test]
+#[expect(unsafe_code, reason = "only unsafe code can read what `fill` initialized")]
+fn filling_initializes_every_byte_or_fails() {
+	let data = [1, 2, 3, 4, 5, 6];
+	for len in 0..=data.len() {
+		for (a, b) in (0..=len).flat_map(|b| (0..=b).map(move |a| (a, b))) {
+			for size in 0..=data.len() + 1 {
+				let mut out = vec![MaybeUninit::uninit(); size];
+				let filled = fill(&mut out, [&data[..a], &data[a..b], &data[b..len]]);
+				assert_eq!(filled.is_ok(), size == len, "{size} bytes from {a}, {b}, {len}");
+				if filled.is_ok() {
+					// SAFETY: `fill` initialized every byte.
+					let out: Vec<u8> = out.iter().map(|byte| unsafe { byte.assume_init() }).collect();
+					assert_eq!(out, data[..len]);
+				}
+			}
+		}
+	}
 }
 
 #[test]

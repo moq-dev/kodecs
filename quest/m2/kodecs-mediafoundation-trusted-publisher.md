@@ -57,10 +57,6 @@ listed in `llms.txt:44`.
      `nix develop .#demo --command just site-test`, and
      `nix develop --command just ci`, and deletes this quest.
 
-## Required
-
-- [mediafoundation-uninit-ub](/quest/m1/mediafoundation-uninit-ub.md) - fixes the `Lock::write` uninitialized-slice UB before `0.1.0` ships it
-
 ## Waiting
 
 - Maintainer (action): after the `mediafoundation-uninit-ub` fix

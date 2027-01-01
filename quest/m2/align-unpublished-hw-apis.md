@@ -40,5 +40,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 ## Related
 
 - [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - `m1` `kodecs-vkvideo` bounds and H.265 vendor gate
-- [mediafoundation-uninit-ub](/quest/m1/mediafoundation-uninit-ub.md) - `m1` `kodecs-mediafoundation` UB fix
 - [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - `m1` `kodecs-mediacodec` pre-publish fixes

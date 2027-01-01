@@ -1,6 +1,13 @@
 //! Media Foundation helpers shared by the encoder and decoder.
 use crate::{Codec, Error, policy};
-use std::{ffi::c_void, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr};
+use std::{
+	alloc::Layout,
+	ffi::c_void,
+	marker::PhantomData,
+	mem::{ManuallyDrop, MaybeUninit},
+	ops::Deref,
+	ptr,
+};
 use windows::{
 	Win32::{
 		Graphics::Direct3D11::ID3D11Device,
@@ -117,13 +124,15 @@ impl<'a> Lock<'a> {
 		unsafe { std::slice::from_raw_parts(self.data, self.current) }
 	}
 
-	fn write(&mut self, len: usize) -> Result<&mut [u8], Error> {
+	/// The first `len` bytes, which a new buffer does not initialize.
+	fn write(&mut self, len: usize) -> Result<&mut [MaybeUninit<u8>], Error> {
 		if len > self.max {
 			return Err(Error::Driver("Media Foundation buffer too small"));
 		}
 		// SAFETY: `len` is within the `max` mapped bytes, which `MFCreateMemoryBuffer`
 		// allocated and `new` checked, and `&mut self` excludes any other view of them.
-		Ok(unsafe { std::slice::from_raw_parts_mut(self.data, len) })
+		// `MaybeUninit` claims nothing about their contents.
+		Ok(unsafe { std::slice::from_raw_parts_mut(self.data.cast::<MaybeUninit<u8>>(), len) })
 	}
 }
 
@@ -134,15 +143,38 @@ impl Drop for Lock<'_> {
 	}
 }
 
-/// A system-memory buffer of `len` bytes filled by `fill`.
-fn memory(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFMediaBuffer, Error> {
+/// A system-memory buffer holding `parts` one after another, which add up to `len` bytes.
+fn memory<'a>(len: usize, parts: impl IntoIterator<Item = &'a [u8]>) -> Result<IMFMediaBuffer, Error> {
 	let size = u32::try_from(len).map_err(|_| Error::Invalid("input exceeds a Media Foundation buffer"))?;
 	// SAFETY: takes no pointers.
 	let buffer = unsafe { MFCreateMemoryBuffer(size) }.map_err(win("MFCreateMemoryBuffer"))?;
-	fill(Lock::new(&buffer)?.write(len)?);
+	policy::fill(Lock::new(&buffer)?.write(len)?, parts)?;
 	// SAFETY: `size` is the allocated length, which `fill` initialized.
 	unsafe { buffer.SetCurrentLength(size) }.map_err(win("SetCurrentLength"))?;
 	Ok(buffer)
+}
+
+/// Take every value out of an array a COM call returned, and free it.
+///
+/// # Safety
+///
+/// `values` is null or a task allocation of `count` initialized values, and the
+/// caller owns both it and them.
+unsafe fn take_array<T>(values: *mut T, count: u32) -> Result<Vec<T>, Error> {
+	if values.is_null() {
+		return Ok(Vec::new());
+	}
+	// No allocation passes `isize::MAX` bytes, and no pointer may move further.
+	let taken = match Layout::array::<T>(count as usize) {
+		// SAFETY: `values` holds `count` values. Reading each once moves it out.
+		Ok(_) => Ok((0..count as usize)
+			.map(|index| unsafe { values.add(index).read() })
+			.collect()),
+		Err(_) => Err(Error::Driver("Media Foundation returned an impossibly long array")),
+	};
+	// SAFETY: the caller owns the task allocation, and nothing reads it again.
+	unsafe { CoTaskMemFree(Some(values.cast::<c_void>())) };
+	taken
 }
 
 /// An input sample. `restarted` marks the first of a new stream after a drain.
@@ -240,17 +272,9 @@ impl Mft {
 		// SAFETY: the filters and out pointers live through the call.
 		unsafe { MFTEnumEx(category, flags, Some(&input), Some(&output), &mut list, &mut count) }
 			.map_err(win("MFTEnumEx"))?;
-		if list.is_null() {
-			return Ok(Vec::new());
-		}
-		// SAFETY: the call returned `count` owned references in one task
-		// allocation. Taking them all leaves only the block to free.
-		unsafe {
-			let entries = std::slice::from_raw_parts_mut(list, count as usize);
-			let taken = entries.iter_mut().filter_map(Option::take).collect();
-			CoTaskMemFree(Some(list.cast::<c_void>()));
-			Ok(taken)
-		}
+		// SAFETY: the call returned `count` owned references in one task allocation.
+		let listed = unsafe { take_array(list, count) }?;
+		Ok(listed.into_iter().flatten().collect())
 	}
 
 	/// Activate a listed MFT. The caller holds a `Com`.

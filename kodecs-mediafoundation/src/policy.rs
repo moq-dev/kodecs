@@ -2,7 +2,7 @@
 use crate::{Codec, Error, FrameRate, Mode, Nv12Frame, RateControl, nv12_extent};
 use kodecs_h264::NaluType;
 use kodecs_h265::{SpsMetadata, Units};
-use std::{collections::VecDeque, num::NonZeroU32};
+use std::{collections::VecDeque, mem::MaybeUninit, num::NonZeroU32};
 
 /// Frames of the bitrate the rate controller may buffer. A second of buffer
 /// would let a busy second after a still one run that far over the bitrate.
@@ -198,12 +198,31 @@ pub(crate) fn check_qp(qp: u8, range: Option<(u32, u32)>) -> Result<(), Error> {
 	}
 }
 
-/// Copy a validated picture's rows into `out`, which holds exactly the packed picture.
-pub(crate) fn pack_nv12(frame: Nv12Frame<'_>, out: &mut [u8]) {
-	let width = frame.width.get() as usize;
-	for (to, from) in out.chunks_exact_mut(width).zip(frame.data.chunks(frame.stride)) {
-		to.copy_from_slice(&from[..width]);
+/// A validated picture's rows without their padding, which together are packed NV12.
+pub(crate) fn nv12_rows(frame: Nv12Frame<'_>) -> impl Iterator<Item = &[u8]> {
+	let (width, height) = (frame.width.get() as usize, frame.height.get() as usize);
+	let rows = frame.data.chunks(frame.stride).take(height + height / 2);
+	rows.map(move |row| &row[..width])
+}
+
+/// Write `parts` one after another over `out`. Succeeds only once every byte is
+/// initialized, so the caller may then hand the memory to code that reads it.
+pub(crate) fn fill<'a>(
+	mut out: &mut [MaybeUninit<u8>],
+	parts: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), Error> {
+	const MISMATCH: Error = Error::Invalid("input does not fill its Media Foundation buffer");
+	for part in parts {
+		let (to, rest) = out.split_at_mut_checked(part.len()).ok_or(MISMATCH)?;
+		for (to, &from) in to.iter_mut().zip(part) {
+			to.write(from);
+		}
+		out = rest;
 	}
+	if !out.is_empty() {
+		return Err(MISMATCH);
+	}
+	Ok(())
 }
 
 /// The visible part of a decoder's coded picture.

@@ -1,9 +1,11 @@
-use super::{Com, Lock, Mft, Step, Texture, events, media_type, memory, pack, sample, subtype, timestamp, win};
+use super::{
+	Com, Lock, Mft, Step, Texture, events, media_type, memory, pack, sample, subtype, take_array, timestamp, win,
+};
 use crate::{
 	Applied, Color, Config, EncodedFrame, Error, Mode, Nv12Frame, Profile, RateControl, nv12_len,
 	policy::{self, Knob, Modes, Refusal, Timestamps},
 };
-use std::{ffi::c_void, num::NonZeroU32, ptr};
+use std::{num::NonZeroU32, ptr};
 use windows::{
 	Win32::{
 		Foundation::{E_NOTIMPL, S_OK},
@@ -25,7 +27,7 @@ use windows::{
 			eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High,
 			eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
 		},
-		System::{Com::CoTaskMemFree, Variant::VARIANT},
+		System::Variant::VARIANT,
 	},
 	core::{GUID, Interface},
 };
@@ -233,7 +235,7 @@ impl Encoder {
 		}
 		self.run(|encoder| {
 			let len = nv12_len(frame.width.get(), frame.height.get())?;
-			let buffer = memory(len, |out| policy::pack_nv12(frame, out))?;
+			let buffer = memory(len, policy::nv12_rows(frame))?;
 			encoder.submit(&buffer, timestamp, keyframe)
 		})
 	}
@@ -414,7 +416,7 @@ fn configure(api: &ICodecAPI, config: &Config, buffer_floor: NonZeroU32) -> Resu
 		_ => Ok(None),
 	};
 	let applied = Applied {
-		mode: policy::select_mode(config.rate_control, modes(api))?,
+		mode: policy::select_mode(config.rate_control, modes(api)?)?,
 		bitrate,
 		buffer: supports(api, &CODECAPI_AVEncCommonBufferSize)
 			.then(|| policy::buffer_bytes(bitrate, config.frame_rate, buffer_floor)),
@@ -487,25 +489,22 @@ fn range(api: &ICodecAPI, key: &GUID) -> Option<(u32, u32)> {
 }
 
 /// The rate-control modes the MFT lists, or `None` if it lists nothing.
-fn modes(api: &ICodecAPI) -> Option<Modes> {
-	let mut modes = Modes::default();
+fn modes(api: &ICodecAPI) -> Result<Option<Modes>, Error> {
 	let mut values: *mut VARIANT = ptr::null_mut();
 	let mut count = 0;
 	// SAFETY: the out pointers are live.
 	let listed = unsafe { api.GetParameterValues(&CODECAPI_AVEncCommonRateControlMode, &mut values, &mut count) };
-	if listed.is_err() || values.is_null() {
-		return None;
+	if listed.is_err() {
+		return Ok(None);
 	}
-	for index in 0..count as usize {
-		// SAFETY: the MFT returned `count` owned VARIANTs. Reading each once moves
-		// it out, and it clears itself on drop.
-		let mode = u32::try_from(&unsafe { values.add(index).read() });
-		modes.peak_constrained_vbr |= mode == Ok(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
-		modes.cbr |= mode == Ok(eAVEncCommonRateControlMode_CBR.0 as u32);
-	}
-	// SAFETY: the values were moved out, leaving only the task allocation.
-	unsafe { CoTaskMemFree(Some(values.cast::<c_void>())) };
-	(count > 0).then_some(modes)
+	// SAFETY: the MFT returned `count` owned VARIANTs in one task allocation. Each
+	// clears itself on drop.
+	let values = unsafe { take_array(values, count) }?;
+	let lists = |mode: i32| values.iter().any(|value| u32::try_from(value) == Ok(mode as u32));
+	Ok((!values.is_empty()).then(|| Modes {
+		peak_constrained_vbr: lists(eAVEncCommonRateControlMode_PeakConstrainedVBR.0),
+		cbr: lists(eAVEncCommonRateControlMode_CBR.0),
+	}))
 }
 
 /// The attributes the input and output types share.

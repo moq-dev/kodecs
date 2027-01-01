@@ -126,7 +126,7 @@ impl Decoder {
 			if decoder.codec == Codec::H265 {
 				refuse_fields(access_unit)?;
 			}
-			let buffer = memory(access_unit.len(), |out| out.copy_from_slice(access_unit))?;
+			let buffer = memory(access_unit.len(), [access_unit])?;
 			let time = decoder.index * TICK;
 			let sample = sample(&buffer, time, TICK, decoder.restarted)?;
 			let mut frames = Vec::new();

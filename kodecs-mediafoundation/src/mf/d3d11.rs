@@ -2,7 +2,7 @@
 use super::{Lock, win};
 use crate::{
 	Error, Nv12Frame, nv12_extent, nv12_len,
-	policy::{Crop, pack_nv12},
+	policy::{Crop, nv12_rows},
 };
 use std::{ffi::c_void, num::NonZeroU32, ptr};
 use windows::{
@@ -17,7 +17,7 @@ use windows::{
 				D3D11_FORMAT_SUPPORT_RENDER_TARGET, D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
 				D3D11_FORMAT_SUPPORT_VIDEO_ENCODER, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
 				D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-				D3D11CreateDevice, ID3D11Device, ID3D11Texture2D,
+				D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 			},
 			Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
 		},
@@ -55,6 +55,33 @@ pub(super) fn protect(device: &ID3D11Device) -> Result<(), Error> {
 	// SAFETY: the device is live. The call returns the previous setting.
 	let _ = unsafe { multithread.SetMultithreadProtected(true) };
 	Ok(())
+}
+
+/// A staging texture mapped for reading, unmapped on drop.
+pub(super) struct Mapped<'a> {
+	context: &'a ID3D11DeviceContext,
+	texture: &'a ID3D11Texture2D,
+	memory: D3D11_MAPPED_SUBRESOURCE,
+}
+
+impl<'a> Mapped<'a> {
+	pub(super) fn new(context: &'a ID3D11DeviceContext, texture: &'a ID3D11Texture2D) -> Result<Self, Error> {
+		let mut memory = D3D11_MAPPED_SUBRESOURCE::default();
+		// SAFETY: the texture and out pointer are live, and drop balances the map.
+		unsafe { context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut memory)) }.map_err(win("map texture"))?;
+		Ok(Self {
+			context,
+			texture,
+			memory,
+		})
+	}
+}
+
+impl Drop for Mapped<'_> {
+	fn drop(&mut self) {
+		// SAFETY: balances the map taken in `new`.
+		unsafe { self.context.Unmap(self.texture, 0) };
+	}
 }
 
 /// An NV12 Direct3D 11 texture holding exactly one picture.
@@ -111,42 +138,33 @@ impl Texture {
 
 	/// Copy the picture to memory as packed NV12.
 	pub fn to_nv12(&self) -> Result<Vec<u8>, Error> {
-		let mut packed = vec![0; nv12_len(self.width.get(), self.height.get())?];
-		let desc = D3D11_TEXTURE2D_DESC {
-			Usage: D3D11_USAGE_STAGING,
-			CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-			..nv12_desc(self.width, self.height)
-		};
-		let staging = create(&self.device, &desc, None)?;
+		let mut packed = Vec::with_capacity(nv12_len(self.width.get(), self.height.get())?);
+		let staging = staging(&self.device, self.width, self.height)?;
 		// SAFETY: both textures are live on this device with the same format and size.
 		let context = unsafe {
 			let context = self.device.GetImmediateContext().map_err(win("GetImmediateContext"))?;
 			context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.raw, 0, None);
 			context
 		};
-		let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-		// SAFETY: the staging texture allows CPU reads and is unmapped below.
-		unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.map_err(win("map texture"))?;
-		let stride = mapped.RowPitch as usize;
-		let extent = nv12_extent(self.width.get(), self.height.get(), stride)
+		let mapped = Mapped::new(&context, &staging)?;
+		let stride = mapped.memory.RowPitch as usize;
+		let len = nv12_extent(self.width.get(), self.height.get(), stride)
 			.ok()
-			.filter(|_| !mapped.pData.is_null());
-		if let Some(len) = extent {
-			// SAFETY: a mapped NV12 texture holds `height` Y rows then `height / 2` UV
-			// rows, `stride` bytes apart, which `len` covers without passing `isize::MAX`.
-			// It stays mapped and unwritten until the slice is gone.
-			let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
-			let frame = Nv12Frame {
-				width: self.width,
-				height: self.height,
-				stride,
-				data,
-			};
-			pack_nv12(frame, &mut packed);
+			.filter(|_| !mapped.memory.pData.is_null())
+			.ok_or(Error::Driver("Direct3D 11 mapped an invalid texture"))?;
+		// SAFETY: a mapped NV12 texture holds `height` Y rows then `height / 2` UV
+		// rows, `stride` bytes apart, which `len` covers without passing `isize::MAX`.
+		// It stays mapped and unwritten until `mapped` drops, after the slice is gone.
+		let data = unsafe { std::slice::from_raw_parts(mapped.memory.pData.cast::<u8>(), len) };
+		let frame = Nv12Frame {
+			width: self.width,
+			height: self.height,
+			stride,
+			data,
+		};
+		for row in nv12_rows(frame) {
+			packed.extend_from_slice(row);
 		}
-		// SAFETY: balances the map above. No pointer into it survives.
-		unsafe { context.Unmap(&staging, 0) };
-		extent.ok_or(Error::Driver("Direct3D 11 mapped an invalid texture"))?;
 		Ok(packed)
 	}
 
@@ -295,6 +313,16 @@ fn nv12_desc(width: NonZeroU32, height: NonZeroU32) -> D3D11_TEXTURE2D_DESC {
 		Usage: D3D11_USAGE_DEFAULT,
 		..Default::default()
 	}
+}
+
+/// An NV12 texture the CPU can read.
+pub(super) fn staging(device: &ID3D11Device, width: NonZeroU32, height: NonZeroU32) -> Result<ID3D11Texture2D, Error> {
+	let desc = D3D11_TEXTURE2D_DESC {
+		Usage: D3D11_USAGE_STAGING,
+		CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+		..nv12_desc(width, height)
+	};
+	create(device, &desc, None)
 }
 
 /// Create an NV12 texture, holding `picture` if given: packed and the same size.

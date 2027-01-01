@@ -4,19 +4,29 @@ use crate::{
 	policy::{Interlace, crop},
 };
 use std::{
+	cell::Cell,
 	num::NonZeroU32,
+	panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+	rc::Rc,
 	time::{Duration, Instant},
 };
 use windows::Win32::{
+	Foundation::{E_FAIL, HMODULE, S_OK},
 	Graphics::{
-		Direct3D11::D3D11_TEXTURE2D_DESC,
+		Direct3D::D3D_DRIVER_TYPE_WARP,
+		Direct3D11::{
+			D3D11_MAP, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11CreateDevice,
+			ID3D11DeviceContext, ID3D11DeviceContext_Vtbl,
+		},
 		Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
 	},
 	Media::MediaFoundation::{
 		IMF2DBuffer, MF_MT_MINIMUM_DISPLAY_APERTURE, MFCreate2DMediaBuffer, MFT_CATEGORY_VIDEO_ENCODER,
 		MFT_ENUM_FLAG_HARDWARE, MFVideoArea, MFVideoFormat_NV12,
 	},
+	System::Com::CoTaskMemAlloc,
 };
+use windows::core::HRESULT;
 
 /// A decoder that falls back to software returns pictures in system memory.
 /// Real streams reach this only on a GPU that cannot decode them.
@@ -25,7 +35,7 @@ use windows::Win32::{
 fn software_pictures_reach_a_texture() {
 	let _com = Com::new().unwrap();
 	let coded: Vec<u8> = (0..64 * 48 * 3 / 2).map(|at: u32| (at * 7 % 251) as u8).collect();
-	let buffer = memory(coded.len(), |out| out.copy_from_slice(&coded)).unwrap();
+	let buffer = memory(coded.len(), [&coded[..]]).unwrap();
 	let sample = sample(&buffer, 0, 1, false).unwrap();
 	let crop = crop((64, 48), Some((2, 4, 60, 40))).unwrap();
 	let texture = Texture::copy_from(&d3d11::device().unwrap(), &sample, crop, None).unwrap();
@@ -41,6 +51,128 @@ fn a_refused_field_ends_the_session() {
 	assert!(matches!(refused, Err(Error::Unsupported(_))));
 	assert!(matches!(decoder.decode(&[0, 0, 1, 9], 0), Err(Error::Ended)));
 	assert!(matches!(decoder.flush(), Err(Error::Ended)));
+}
+
+/// A context that passes `Map` and `Unmap` no further than a count of the maps
+/// left open. Drivers need not refuse a second map, so only the calls show a leak.
+#[repr(C)]
+struct Maps {
+	vtable: *const ID3D11DeviceContext_Vtbl,
+	refuse: Cell<bool>,
+	open: Cell<i32>,
+}
+
+impl Maps {
+	unsafe extern "system" fn map(
+		this: *mut c_void,
+		_: *mut c_void,
+		_: u32,
+		_: D3D11_MAP,
+		_: u32,
+		_: *mut D3D11_MAPPED_SUBRESOURCE,
+	) -> HRESULT {
+		// SAFETY: `this` is the live `Maps` the test called through.
+		let maps = unsafe { &*this.cast::<Self>() };
+		if maps.refuse.get() {
+			return E_FAIL;
+		}
+		maps.open.set(maps.open.get() + 1);
+		S_OK
+	}
+
+	unsafe extern "system" fn unmap(this: *mut c_void, _: *mut c_void, _: u32) {
+		// SAFETY: as in `map`.
+		let maps = unsafe { &*this.cast::<Self>() };
+		maps.open.set(maps.open.get() - 1);
+	}
+}
+
+#[test]
+fn every_map_is_unmapped_once() {
+	let (mut device, mut context) = (None, None);
+	// SAFETY: the out pointers live through the call.
+	unsafe {
+		D3D11CreateDevice(
+			None,
+			D3D_DRIVER_TYPE_WARP,
+			HMODULE::default(),
+			Default::default(),
+			None,
+			D3D11_SDK_VERSION,
+			Some(&mut device),
+			None,
+			Some(&mut context),
+		)
+	}
+	.unwrap();
+	let size = NonZeroU32::new(64).unwrap();
+	let texture = d3d11::staging(&device.unwrap(), size, size).unwrap();
+	let context = context.unwrap();
+	// SAFETY: a vtable is plain function pointers.
+	let mut vtable = unsafe { ptr::read(Interface::vtable(&context)) };
+	(vtable.Map, vtable.Unmap) = (Maps::map, Maps::unmap);
+	let maps = Maps {
+		vtable: &vtable,
+		refuse: Cell::new(false),
+		open: Cell::new(0),
+	};
+	let raw = (&raw const maps).cast_mut().cast::<c_void>();
+	// SAFETY: `maps` starts with a vtable pointer, as every COM object does, and
+	// outlives this borrow, through which only `Map` and `Unmap` are called.
+	let context = unsafe { ID3D11DeviceContext::from_raw_borrowed(&raw) }.unwrap();
+
+	let mapped = d3d11::Mapped::new(context, &texture).unwrap();
+	assert_eq!(maps.open.get(), 1);
+	drop(mapped);
+	assert_eq!(maps.open.get(), 0);
+
+	let panicked = catch_unwind(AssertUnwindSafe(|| {
+		let _mapped = d3d11::Mapped::new(context, &texture).unwrap();
+		assert_eq!(maps.open.get(), 1);
+		resume_unwind(Box::new("while mapped"));
+	}));
+	assert_eq!(panicked.unwrap_err().downcast_ref(), Some(&"while mapped"));
+	assert_eq!(maps.open.get(), 0);
+
+	maps.refuse.set(true);
+	assert!(d3d11::Mapped::new(context, &texture).is_err());
+	assert_eq!(maps.open.get(), 0, "unmapped a texture that never mapped");
+}
+
+#[test]
+fn memory_holds_exactly_its_parts() {
+	let _com = Com::new().unwrap();
+	let buffer = memory(5, [&[1, 2][..], &[], &[3, 4, 5]]).unwrap();
+	assert_eq!(Lock::new(&buffer).unwrap().read(), [1, 2, 3, 4, 5]);
+	for len in [4, 6] {
+		assert!(matches!(memory(len, [&[1, 2, 3, 4, 5][..]]), Err(Error::Invalid(_))));
+	}
+}
+
+#[test]
+fn com_arrays_are_taken_or_refused_whole() {
+	// SAFETY: each array is a task allocation that `take_array` frees. It holds
+	// `count` values, except the last, which is refused before anything reads it.
+	unsafe {
+		assert_eq!(take_array(ptr::null_mut::<u8>(), 3), Ok(Vec::new()));
+
+		let value = Rc::new(());
+		let values = CoTaskMemAlloc(3 * size_of::<Rc<()>>()).cast::<Rc<()>>();
+		assert!(!values.is_null());
+		for index in 0..3 {
+			values.add(index).write(value.clone());
+		}
+		let taken = take_array(values, 3).unwrap();
+		assert_eq!((taken.len(), Rc::strong_count(&value)), (3, 4));
+		drop(taken);
+		assert_eq!(Rc::strong_count(&value), 1);
+
+		// Eight of these are one byte past `isize::MAX`.
+		type Huge = [u8; isize::MAX as usize / 8 + 1];
+		let values = CoTaskMemAlloc(1).cast::<Huge>();
+		assert!(!values.is_null());
+		assert!(matches!(take_array(values, 8), Err(Error::Driver(_))));
+	}
 }
 
 /// Holds only while `Com` is not `Send`: otherwise both impls apply and inference fails.
@@ -82,9 +214,7 @@ fn system_pictures_may_be_padded_or_split() {
 				rest = tail;
 			}
 			parts.push(rest);
-			let buffers = parts
-				.iter()
-				.map(|part| memory(part.len(), |out| out.copy_from_slice(part)).unwrap());
+			let buffers = parts.iter().map(|&part| memory(part.len(), [part]).unwrap());
 			let mut sample = None;
 			for buffer in buffers {
 				match &sample {

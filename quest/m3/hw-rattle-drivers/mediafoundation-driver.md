@@ -35,7 +35,7 @@ with a zero-dependency raw/opaque COM pointer interop type is an intentional
    - Port `mf/{encode,decode,d3d11,events,mod}.rs` session orchestration into
      `.rt` with linear handle ownership, uninit-safe buffer writes, and scoped
      `Map`/`Unmap` cleanup (preserving all fixes from
-     [mediafoundation-uninit-ub](/quest/m1/mediafoundation-uninit-ub.md)).
+     mediafoundation-uninit-ub).
    - Replace `Encoder::open_d3d11`'s `windows::ID3D11Device` parameter with a
      zero-dependency raw COM pointer interop handle (`D3D11DevicePtr`, marking
      the PR `!` for `0.x`), delete `kodecs-mediafoundation/src/*.rs`, and
@@ -56,7 +56,6 @@ with a zero-dependency raw/opaque COM pointer interop type is an intentional
 
 ## Required
 
-- [mediafoundation-uninit-ub](/quest/m1/mediafoundation-uninit-ub.md) - settles COM buffer uninit safety and `Map`/`Unmap` invariants first
 - [kodecs-mediafoundation-core](/quest/m2/hw-portable-cores/kodecs-mediafoundation-core.md) - extracts portable framing/policy/validation into `.rt` first
 
 ## Waiting
