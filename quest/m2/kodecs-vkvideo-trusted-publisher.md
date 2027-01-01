@@ -5,8 +5,8 @@
 Publish `kodecs-vkvideo 0.1.0` on crates.io with git tag
 `kodecs-vkvideo-v0.1.0` and a crates.io Trusted Publisher for `moq-dev/kodecs`
 (workflow `release.yml`, environment `publish`) once the alignment and
-non-AMD H.265 transform-depth gate (`vkvideo-alignment-and-h265-gate`, planned
-in PR `#1005`) lands and `just vkvideo` passes, then remove its
+non-AMD H.265 transform-depth gate (`vkvideo-alignment-and-h265-gate`)
+lands and `just vkvideo` passes, then remove its
 `release = false` entry from `.release-plz.toml:44-46` (and from root
 `snek.toml` `[release]` if
 [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md)
@@ -22,7 +22,7 @@ bundling other unpublished crates.
 
 Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
-- ✅ Track `kodecs-vkvideo 0.1.0` publish in `m2`, gated on PR `#1005`'s
+- ✅ Track `kodecs-vkvideo 0.1.0` publish in `m2`, gated on the
   `vkvideo-alignment-and-h265-gate` fix rather than blocking `0.1.0` on decode
   (rejected: holding `0.1.0` until Vulkan Video decode lands; leaving
   `kodecs-vkvideo` with no publish path).
@@ -33,7 +33,7 @@ published crates (`ash = "0.38"`, `bytes = "1"`, `kodecs-h264 = "0.10.0"`,
 listed in `llms.txt:46` and `quest.toml` (`miri-vkvideo`).
 
 1. **Confirm safety/vendor gate and `just vkvideo` pass**: Verify
-   `vkvideo-alignment-and-h265-gate` (from PR `#1005`) has landed on `main` and
+   `vkvideo-alignment-and-h265-gate` has landed on `main` and
    `just vkvideo` passes with Vulkan validation enabled.
 2. **Dry-run and publish `0.1.0`**: Maintainer runs
    `cargo publish --dry-run --locked -p kodecs-vkvideo` and
@@ -57,10 +57,14 @@ listed in `llms.txt:46` and `quest.toml` (`miri-vkvideo`).
      `nix develop .#demo --command just site-test`, and
      `nix develop --command just ci`, and deletes this quest.
 
+## Required
+
+- [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - bounds driver-aligned bitstream sizes and gates H.265 transform depths on non-AMD vendors before `0.1.0`
+
 ## Waiting
 
-- Maintainer (action): after `vkvideo-alignment-and-h265-gate` (planned in PR
-  `#1005`) lands on `main` and `just vkvideo` passes, publish
+- Maintainer (action): after `vkvideo-alignment-and-h265-gate`
+  lands on `main` and `just vkvideo` passes, publish
   `kodecs-vkvideo 0.1.0` (`cargo publish --locked -p kodecs-vkvideo`), push git
   tag `kodecs-vkvideo-v0.1.0`, and configure the crates.io Trusted Publisher
   (`moq-dev/kodecs`, `release.yml`, `publish`); verify via
@@ -73,6 +77,6 @@ listed in `llms.txt:46` and `quest.toml` (`miri-vkvideo`).
 
 ## Related
 
-- [#1005](https://github.com/moq-dev/kodecs/pull/1005) - plans the `vkvideo-alignment-and-h265-gate` prerequisite
+- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - aligns unpublished hardware crate APIs while they can still break; land it first where possible
 - [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) - future Vulkan Video decode expansion
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - if it lands first, remove `release = false` from root `snek.toml` instead of `.release-plz.toml`

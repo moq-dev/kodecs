@@ -11,8 +11,9 @@ m0 holds urgent work: broken landing, CI, or publishing, and fixes that cannot w
 m1 holds immediate correctness, live-streaming quality/performance, and
 verification gates: H.264 live rate-control burst/overshoot and decode speed
 recovery, fail-closed MIR/materialized-Rust freshness, `swole v0.5.0`,
-`kodecs-h264/src/lib.rt`, and ready first-publish crates (`kodecs-mediacodec`,
-`kodecs-webrtc`).
+`kodecs-h264/src/lib.rt`, audit-driven partial reverts and soundness fixes, CI
+cost, and first publishes (`kodecs-mediacodec`, `kodecs-webrtc`) once the fixes
+they require land.
 m2 holds adopting advanced Rattle and AnTT capabilities
 (`rattle-advanced-features/` — `snek-v0.4.0` multi-root, `snek release`,
 `kodecs-srt` `Allows.antt`, `State<T>` retirement, AMF0/FLV replay proofs,

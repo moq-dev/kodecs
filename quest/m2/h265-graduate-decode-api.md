@@ -13,15 +13,15 @@ Non-goals: enabling `decode` in `kodecs-h265`'s default features (hardware
 crates like `kodecs-vaapi`, `kodecs-nvenc`, `kodecs-vkvideo`,
 `kodecs-mediacodec`, `kodecs-mediafoundation`, and `kodecs-videotoolbox` depend
 on syntax + `dpb` only); adding 10-bit / Main10 or software H.265 encoding; or
-duplicating decoder buffer pooling / `avx2 = "leaves"` size work (planned in PR
-`#1005`'s `h265-decoder-pooling-and-size-budgets`).
+duplicating decoder buffer pooling / `avx2 = "leaves"` size work (owned by
+[h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md)).
 
 ## Plan
 
 Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 - ✅ Graduate `kodecs-h265`'s `decode` feature to a semver-checked public API
-  once PR `#1005`'s `h265-decoder-pooling-and-size-budgets` lands, keeping it
+  once `h265-decoder-pooling-and-size-budgets` lands, keeping it
   opt-in behind `features = ["decode"]` so hardware backends pay zero decoder
   compile/binary cost (rejected: leaving `decode` permanently outside semver
   and `BENCHMARKS.md`; enabling `decode` by default).
@@ -53,16 +53,16 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
      `scripts/bench-report.sh` so `BENCHMARKS.md` tracks `kodecs-h265` vs
      FFmpeg decode timing alongside H.264 and Opus.
 4. **Verify**:
-   - Confirm PR `#1005`'s `h265-decoder-pooling-and-size-budgets` has landed so
+   - Confirm `h265-decoder-pooling-and-size-budgets` has landed so
      `BENCHMARKS.md` and size budgets reflect pooled buffers and
      `avx2 = "leaves"`.
    - Run `nix develop --command just ci`, `just reference` (136/136 ITU-T
      H.265.1 conformance), `just semver kodecs-h265`, and
      `just rattle-package kodecs-h265`.
 
-## Waiting
+## Required
 
-- moq-dev/kodecs: land the `h265-decoder-pooling-and-size-budgets` work planned in PR `#1005` before putting `["decode"]` under semver checks and recording `BENCHMARKS.md` rows; verify `kodecs-h265/snek.toml` uses `avx2 = "leaves"` and decoder buffer pooling has landed on `main`.
+- [h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md) - pools decoder buffers and adopts `avx2 = "leaves"` before `["decode"]` goes under semver checks and into `BENCHMARKS.md`
 
 ## Hosts
 
@@ -70,5 +70,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 ## Related
 
-- [#1005](https://github.com/moq-dev/kodecs/pull/1005) - plans `h265-decoder-pooling-and-size-budgets` ahead of API graduation
 - [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - mirrors `kodecs-h265` semver feature sets in root `snek.toml`

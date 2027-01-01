@@ -64,6 +64,10 @@ and is already listed in `llms.txt:43` and `just/invariants.py:28`.
    - Runs `just semver kodecs-mediacodec`, `nix develop .#demo --command just site-test`,
      and `nix develop --command just ci`, and deletes this quest.
 
+## Required
+
+- [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - fixes `EncoderState::with_parameter_sets` duplication, 32-bit `isize::MAX` FFI checks, and `on_image` null guard before Pixel 8a re-verification and `0.1.0` publish
+
 ## Waiting
 
 - Maintainer (action): publish `kodecs-mediacodec 0.1.0` from the landed tree

@@ -14,7 +14,8 @@ cost so downstream `moq-video`
 `fast_image_resize` and fix its ~8 VMAF 180p bilinear loss using `kodecs-yuv`.
 
 Non-goals: aspect-aware horizontal-vs-vertical pass ordering (queued separately
-in PR `#1005`'s `hw-dedup-api-and-yuv-scaling`); adding non-8-bit or 10-bit
+in
+[yuv-aspect-aware-pass-order](/quest/m2/yuv-aspect-aware-pass-order.md)); adding non-8-bit or 10-bit
 pixel formats; or migrating `moq-dev/moq` inside this repository.
 
 ## Plan
@@ -75,4 +76,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 ## Related
 
 - [moq-dev/moq#15157](https://github.com/moq-dev/moq/issues/15157) - ~8 VMAF 180p loss from bilinear scaling in `moq-video`
-- [#1005](https://github.com/moq-dev/kodecs/pull/1005) - plans aspect-aware pass ordering and x86-64/WASM benches in `hw-dedup-api-and-yuv-scaling`
+- [yuv-aspect-aware-pass-order](/quest/m2/yuv-aspect-aware-pass-order.md) - aspect-aware pass ordering and x86-64/WASM benches

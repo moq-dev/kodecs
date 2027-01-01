@@ -73,4 +73,5 @@ published crates (`kodecs-h264 = "0.10.0"`, `kodecs-h265 = "0.7.0"`,
 
 ## Related
 
+- [align-unpublished-hw-apis](/quest/m2/align-unpublished-hw-apis.md) - aligns unpublished hardware crate APIs while they can still break; land it first where possible
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - if it lands first, remove `release = false` from root `snek.toml` instead of `.release-plz.toml`

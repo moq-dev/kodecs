@@ -77,7 +77,8 @@ plus mandatory pre-publish release verification, and therefore waits on the
        (when present) includes `/snek.toml`, `/mir/rpkg.sha256`, `/specs/**`,
        and `/proofs/**` when present (coordinating cleanly with
        [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)
-       and PR `#1005`).
+       and
+       [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md)).
 4. **Verification**:
    - Run `nix develop --command just lint` (verifying `just/invariants_test.py`
      and `just/invariants.py`).
@@ -103,4 +104,4 @@ plus mandatory pre-publish release verification, and therefore waits on the
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
 - [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - optimizes the remaining blocking FFI Miri gates
 - [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - also updates Rattle crate `Cargo.toml` `include` lists
-- [#1005](https://github.com/moq-dev/kodecs/pull/1005) - open PR whose `ci-and-invariants-hardening.md` also touches `just/invariants.py:miri_errors()`
+- [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - also touches `just/invariants.py:miri_errors()`

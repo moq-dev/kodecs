@@ -171,3 +171,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 - [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR and materialized-Rust freshness checks (in `snek-v0.3.0`)
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - later `snek-v0.4.0` multi-root migration (requires this quest and updates `mir/sources.sha256` prefix stripping from `rattle/<crate_name>/` to `<crate_dir>/`)
+- [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - adds `/proofs/**` to `kodecs-flv`/`kodecs-rtsp`/`kodecs-webrtc` and enforces `/proofs/**` packaging in `just/invariants.py`

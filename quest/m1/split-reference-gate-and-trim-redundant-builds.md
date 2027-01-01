@@ -18,7 +18,7 @@ Non-goals: moving H.264 `clips`/`encode`, `h265_sse2`, or WASM parity out of
 `tier = "gate"` (all stay blocking in `tier = "gate"` per the 2026-12-29
 `merge-queue-reference-gate.md` and `wasm-simd-and-size-gates.md` decisions);
 removing native `--cfg mir2rs_test_sets` SSE2 replay for AAC; or weakening
-`#1005`'s Android `clippy` or ARM64 queue x86-64 `mir2rs_test_sets` checks.
+`ci-and-invariants-hardening`'s Android `clippy` or ARM64 queue x86-64 `mir2rs_test_sets` checks.
 
 ## Plan
 
@@ -118,4 +118,4 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` CPU-first CI audit):
 - [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md) - moves zero-failure `miri-rattle-*` and `rattle-package` behind a maintainer decision
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - splits `just/gate.just` into per-domain modules
 - [bump-swole-v0-5-0](/quest/m1/bump-swole-v0-5-0.md) - coordinates `swole` test/bench harness upgrades
-- [#1005](https://github.com/moq-dev/kodecs/pull/1005) - open PR whose `ci-and-invariants-hardening.md` upgrades Android check to `clippy` and adds ARM64 queue x86-64 `mir2rs_test_sets` check
+- [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - upgrades Android check to `clippy` and adds ARM64 queue x86-64 `mir2rs_test_sets` check
