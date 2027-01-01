@@ -7,9 +7,7 @@ Replace `release-plz` with `snek release {bump, publish}` across
 `quest.toml`, `flake.nix`, and `just/rattle.py`, and retire `.release-plz.toml`
 in two sequenced landings once Stage 1 shadow CI
 ([snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md))
-and fail-closed freshness
-([adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md))
-have landed, and a live `main` publish under `environment: publish` proves
+has landed, and a live `main` publish under `environment: publish` proves
 registry/artifact readback, OIDC credentials, duplicate-publish/rerun/rollback
 behavior, and the release-PR/changelog/GitHub-Release workflow.
 
@@ -39,9 +37,7 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
      ([snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md))
      is green on `main` with version, `.rpkg.zst`, generated-source, checksum,
      and exclusion parity against `release-plz`, and that
-     [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)
-     has landed (ensuring all 13 Rattle crates package `mir/sources.sha256` and
-     `manifest.sha256`).
+     all Rattle crates package `mir/sources.sha256` and `src/generated/manifest.sha256`.
    - Confirm no pending `release-plz` bump PR is open on `main` before cutover
      (the earlier `#843` release PR already landed in `9ff1cf8e`).
    - Explicitly settle the behavioral differences and preserve every safety
@@ -81,7 +77,7 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
      - **Credentials, freshness, `#[non_exhaustive]`, and rollback**: keep
        crates.io OIDC Trusted Publishing (`environment: publish`,
        `id-token: write`, no long-lived registry tokens), preserve
-       [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)'s
+       `just/rattle.py`'s
        release-time SHA-256 verification and `SNEK_ALLOW_MATERIALIZED=1`
        handling, confirm `kixel-ai/snek#783` (`#[non_exhaustive]` preserved by
        `mir2rs`, required in Stage 1) is active before letting `snek release`
@@ -152,7 +148,7 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
        (`just/rattle.py:632-640,649-650`, and the `release-plz` comment at
        `just/rattle.py:403`) once `snek release` directly satisfies MIR
        fetching, materialization (`kixel-ai/snek#783`), and fail-closed
-       freshness (`adopt-fail-closed-mir-freshness.md`).
+       freshness checks.
      - Update remaining active repo docs/quests pointing to `.release-plz.toml`
        to point to root `snek.toml`'s `[release]` section.
      - Delete `.release-plz.toml`.
@@ -169,7 +165,6 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
 ## Required
 
 - [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing shadow CI proving version, `.rpkg.zst`, generated-source, checksum, and exclusion parity against `release-plz`
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - ensures all 13 Rattle crates ship `mir/sources.sha256` and `manifest.sha256` and adds release-time SHA-256 verification before Stage 2 readback and wrapper retirement
 
 ## Closes
 

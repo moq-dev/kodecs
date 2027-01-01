@@ -16,16 +16,61 @@ fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
 	}
 }
 
+// Full file hashes are checked by just/rattle.py before release and on the unpacked archive.
+fn packaged() -> bool {
+	use std::path::Path;
+
+	println!("cargo::rerun-if-env-changed=SNEK_ALLOW_MATERIALIZED");
+	for path in [
+		"snek.toml",
+		"mir",
+		"mir/rpkg.sha256",
+		"mir/sources.sha256",
+		"specs",
+		"proofs",
+	] {
+		println!("cargo::rerun-if-changed={path}");
+	}
+	if !Path::new("Cargo.toml.orig").try_exists().unwrap() {
+		assert!(
+			env::var("SNEK_ALLOW_MATERIALIZED").as_deref() == Ok("1")
+				|| !Path::new("src/generated").try_exists().unwrap(),
+			"unexpected src/generated in a Git checkout"
+		);
+		return false;
+	}
+	println!("cargo::rerun-if-changed=src/generated");
+	for path in ["src/generated/manifest.sha256", "mir/sources.sha256"] {
+		assert!(Path::new(path).is_file(), "missing {path}");
+	}
+	let root = fs::read_to_string("src/generated/lib.rs").expect("missing src/generated/lib.rs");
+	let hashes = fs::read_to_string("mir/rpkg.sha256").expect("missing mir/rpkg.sha256");
+	let mut entries = hashes.lines().filter_map(|line| line.strip_suffix("  rpkg.json"));
+	let digest = entries.next().expect("missing MIR digest");
+	assert!(
+		entries.next().is_none()
+			&& digest.len() == 64
+			&& digest.bytes().all(|b| b.is_ascii_hexdigit())
+			&& root
+				.lines()
+				.filter_map(|line| line.strip_prefix("// snek-rpkg-sha256: "))
+				.eq([digest]),
+		"wrong MIR in package"
+	);
+	assert_eq!(
+		fs::read("snek.toml").expect("missing snek.toml"),
+		fs::read("src/generated/snek.toml").expect("missing src/generated/snek.toml"),
+		"stale exports in package"
+	);
+	true
+}
+
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
 	println!("cargo::rustc-check-cfg=cfg(mir2rs_test_sets)");
-	for path in ["snek.toml", "mir"] {
-		println!("cargo::rerun-if-changed={path}");
-	}
+
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).to_owned();
-	let generated = if Path::new("Cargo.toml.orig").exists() {
-		println!("cargo::rerun-if-changed=src/generated");
-		validate();
+	let generated = if packaged() {
 		env::current_dir().unwrap().join("src/generated")
 	} else {
 		let dir = out.join("generated");
@@ -53,29 +98,9 @@ mod {name};
 	fs::write(out.join("modules.rs"), modules).unwrap();
 }
 
-/// Check that the packaged Rust came from the recorded MIR and exports.
-fn validate() {
-	let root = fs::read_to_string("src/generated/lib.rs").expect("missing materialized Rust");
-	let hashes = fs::read_to_string("mir/rpkg.sha256").unwrap();
-	let hash = hashes
-		.lines()
-		.find_map(|line| line.strip_suffix("  rpkg.json"))
-		.expect("missing MIR hash");
-	assert!(
-		root.lines()
-			.any(|line| line.strip_prefix("// snek-rpkg-sha256: ") == Some(hash)),
-		"wrong MIR in package"
-	);
-	assert_eq!(
-		fs::read("snek.toml").unwrap(),
-		fs::read("src/generated/snek.toml").unwrap(),
-		"stale exports in package"
-	);
-}
-
 fn emit(out: &Path) {
 	watch_rattle_sources("src");
-	for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs"] {
+	for path in ["../snek.toml", "../just/rattle.py"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
 	let status = Command::new("python")

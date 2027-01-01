@@ -74,9 +74,7 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
        crate stays covered by Miri.
      - Verify every publishable Rattle crate's `Cargo.toml` `package.include`
        (when present) includes `/snek.toml`, `/mir/rpkg.sha256`, `/specs/**`,
-       and `/proofs/**` when present (coordinating cleanly with
-       [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)
-       and
+       `/mir/sources.sha256`, and `/proofs/**` when present (coordinate with
        [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md)).
 4. **Verification**:
    - Run `nix develop --command just lint` (verifying `just/invariants_test.py`
@@ -95,5 +93,4 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 - [scope-release-workflow-and-parallelize-proving](/quest/m1/scope-release-workflow-and-parallelize-proving.md) - moves `Release / verify-rattle-package` off every `main` push to release commits
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
 - [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - optimizes the remaining blocking FFI Miri gates
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - also updates Rattle crate `Cargo.toml` `include` lists
 - [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - also touches `just/invariants.py:miri_errors()`

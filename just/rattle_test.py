@@ -1,8 +1,12 @@
-"""Focused tests for which Rattle crates a change proves and packages."""
+"""Selection and freshness of Rattle crates in Git, archives and releases."""
 
+import hashlib
 import importlib.util
+import os
 import subprocess
+import tempfile
 import unittest
+from contextlib import chdir, contextmanager
 from unittest.mock import patch
 from pathlib import Path
 
@@ -109,6 +113,164 @@ class Scope(unittest.TestCase):
             with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, stderr=error)), \
                     self.assertRaises(SystemExit):
                 rattle.missing_mir(CRATES, Path("."))
+
+
+def records(root, paths, prefix=""):
+    return "".join(f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {prefix}{path}\n" for path in paths)
+
+
+def fixture(crate):
+    generated = crate / "src/generated"
+    generated.mkdir(parents=True)
+    (crate / "mir").mkdir()
+    (crate / "proofs").mkdir()
+    (crate / "Cargo.toml.orig").touch()
+    (crate / "snek.toml").write_bytes(b"[rs]\n")
+    (generated / "snek.toml").write_bytes(b"[rs]\n")
+    for module in ("api", "mir", "rt", "simd"):
+        (generated / f"{module}.rs").touch()
+    digest = "a" * 64
+    (generated / "lib.rs").write_bytes(f"// snek-rpkg-sha256: {digest}\npub use api::*;\n".encode())
+    modules = ["lib.rs", "snek.toml", "api.rs", "mir.rs", "rt.rs", "simd.rs"]
+    (generated / "manifest.sha256").write_text(records(generated, modules))
+    (crate / "src/lib.rt").touch()
+    (crate / "proofs/Lib.antt").touch()
+    sources = records(crate, ["src/lib.rt", "proofs/Lib.antt"], f"rattle/{crate.name.replace('-', '_')}/")
+    external = ["snek.toml", "SNEK_PRINT_DIGEST", ":metadata", "rattle/rbsp/src/lib.rt",
+                "rattle/interpret/src/main.rt", "rattle/mirtext/src/main.rt"]
+    (crate / "mir/sources.sha256").write_text(sources + "".join(f"{digest}  {p}\n" for p in external))
+    (crate / "mir/rpkg.sha256").write_text(f"{digest}  rpkg.json\n" + records(crate / "mir", ["sources.sha256"]))
+
+
+@contextmanager
+def corrupt(file, value):
+    original = file.read_bytes() if file.exists() else None
+    try:
+        if value is None:
+            file.unlink()
+        else:
+            file.write_bytes(value)
+        yield
+    finally:
+        if original is None:
+            file.unlink()
+        else:
+            file.write_bytes(original)
+
+
+class Freshness(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.crate = Path("kodecs-aac")
+        fixture(self.crate)
+
+    def release(self):
+        crate = self.crate
+        with patch.object(rattle, "discover", return_value=([], {crate: {"rs": {}}})), \
+                patch.object(rattle, "workspace"), patch("subprocess.run"), \
+                patch("subprocess.check_output", return_value=b""), \
+                patch.object(rattle, "materialize", return_value={crate: {crate: []}}), \
+                patch("subprocess.call", return_value=0) as call:
+            rattle.run("release", ["release-plz"], None)
+            return call
+
+    def test_release(self):
+        before = os.environ.copy()
+        self.release().assert_called_once_with(["release-plz", "--allow-dirty"],
+                                               env=dict(before, SNEK_ALLOW_MATERIALIZED="1"))
+        self.assertEqual(os.environ, before)
+
+    def test_no_materialization(self):
+        with patch.object(rattle, "discover", return_value=([], {})), \
+                patch("subprocess.call", return_value=1) as call:
+            self.assertEqual(rattle.run("release", ["release-plz"], None), 1)
+            self.assertEqual(call.call_args.args, (["release-plz"],))
+            self.assertNotIn("SNEK_ALLOW_MATERIALIZED", call.call_args.kwargs["env"])
+
+    def test_corruption_blocks_release(self):
+        sources = records(self.crate / "mir", ["sources.sha256"]).encode()
+        for path, value in [
+            ("src/generated/api.rs", b"edited"),
+            ("src/generated/extra.rs", b""),
+            ("src/generated/manifest.sha256", None),
+            ("src/generated/manifest.sha256", b""),
+            ("src/lib.rt", b"edited"),
+            ("proofs/Lib.antt", b"edited"),
+            ("proofs/Lib.antt", None),
+            ("src/extra.rt", b""),
+            ("mir/sources.sha256", None),
+            ("mir/sources.sha256", (self.crate / "mir/sources.sha256").read_bytes() + b"a" * 64 + b"  :other\n"),
+            ("mir/rpkg.sha256", None),
+            ("mir/rpkg.sha256", b""),
+            ("mir/rpkg.sha256", sources),
+            ("mir/rpkg.sha256", b"b" * 64 + b"  rpkg.json\n" + sources),
+            ("mir/rpkg.sha256", b"a" * 64 + b"  rpkg.json\n"),
+            ("snek.toml", b"edited"),
+        ]:
+            with self.subTest(path=path, value=value), corrupt(self.crate / path, value), self.assertRaises(SystemExit):
+                self.release()
+
+    def test_duplicate_manifest_entry(self):
+        manifest = self.crate / "src/generated/manifest.sha256"
+        manifest.write_bytes(manifest.read_bytes() * 2)
+        with self.assertRaises(SystemExit):
+            self.release()
+
+
+class BuildScripts(unittest.TestCase):
+    def test_guards(self):
+        # Compile the actual build scripts, without compiling any codec or needing the MIR cache.
+        for manifest in sorted(Path().glob("kodecs-*/snek.toml")):
+            with self.subTest(crate=manifest.parent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                crate = root / manifest.parent
+                fixture(crate)
+                out = root / "out"
+                out.mkdir()
+                binary = root / ("build.exe" if os.name == "nt" else "build")
+                subprocess.run(["rustc", "--edition=2024", manifest.parent / "build.rs", "-o", binary], check=True)
+                (root / "just").mkdir()
+                (root / "just/rattle.py").write_text("raise SystemExit('test emit')\n")
+
+                def build(allow=None):
+                    env = dict(os.environ, OUT_DIR=str(out), CARGO_MANIFEST_DIR=str(crate), OPT_LEVEL="0")
+                    env.pop("SNEK_ALLOW_MATERIALIZED", None)
+                    if allow is not None:
+                        env["SNEK_ALLOW_MATERIALIZED"] = allow
+                    return subprocess.run([binary], cwd=crate, env=env, text=True, capture_output=True)
+
+                clean = build()
+                self.assertEqual(clean.returncode, 0, clean.stderr)
+                for path in ("src/generated/manifest.sha256", "mir/sources.sha256", "src/generated/lib.rs",
+                             "mir/rpkg.sha256", "src/generated/snek.toml"):
+                    with self.subTest(missing=path), corrupt(crate / path, None):
+                        result = build("1")
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(path, result.stderr)
+                        self.assertNotIn("test emit", result.stderr)
+                for path, value in [
+                    ("snek.toml", b"changed exports"),
+                    ("mir/rpkg.sha256", b"b" * 64 + b"  rpkg.json\n"),
+                    ("src/generated/lib.rs", (crate / "src/generated/lib.rs").read_bytes() * 2),
+                ]:
+                    with self.subTest(edited=path), corrupt(crate / path, value):
+                        result = build()
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("test emit", result.stderr)
+                (crate / "Cargo.toml.orig").unlink()
+                for allow in (None, "0"):
+                    with self.subTest(mode="stray", allow=allow):
+                        result = build(allow)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("src/generated", result.stderr)
+                        self.assertNotIn("test emit", result.stderr)
+                with self.subTest(mode="release"):
+                    result = build("1")
+                    self.assertIn("test emit", result.stderr)
+                    self.assertNotIn("cargo::rerun-if-env-changed=PATH", result.stdout)
+                    self.assertIn("cargo::rerun-if-changed=mir/sources.sha256", result.stdout)
+                    self.assertIn("cargo::rerun-if-changed=specs", result.stdout)
+                    self.assertIn("cargo::rerun-if-env-changed=SNEK_ALLOW_MATERIALIZED", result.stdout)
 
 
 if __name__ == "__main__":

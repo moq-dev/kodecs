@@ -143,7 +143,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 - [#942](https://github.com/moq-dev/kodecs/issues/942) - umbrella issue for adopting `snek release` (closed by Stage 2)
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - prerequisite `snek-v0.4.0` pin bump and multi-root `crates = [...]` migration
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - Stage 2 cutover replacing `release-plz` and deleting `.release-plz.toml`
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness checks
 - [kixel-ai/snek#761](https://github.com/kixel-ai/snek/issues/761) - multi-root and hyphenated crate directory support
 - [kixel-ai/snek#783](https://github.com/kixel-ai/snek/issues/783) - preserve `#[non_exhaustive]` in `mir2rs`
 - [kixel-ai/snek#819](https://github.com/kixel-ai/snek/issues/819) - per-crate `release = false` exclusions and semver feature-set selection

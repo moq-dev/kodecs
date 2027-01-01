@@ -100,8 +100,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      lets `CARGO_MANIFEST_DIR` override `cwd`), removing `../just/rattle.py`
      from their `rerun-if-changed` lists so `cargo build` no longer needs
      Python.
-   - Update `just/rattle.py`'s `mir/sources.sha256` prefix stripping (added by
-     [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md))
+   - Update `just/rattle.py`'s `mir/sources.sha256` prefix stripping
      from `rattle/<crate_name>/` to `<crate_dir>/` (e.g., `kodecs-aac/`).
 4. **Re-prove and verify**:
    - Run `just rattle-prove` on Linux to rewrite all 14 crates'
@@ -126,10 +125,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 - linux - refresh `mir/` records and run `just ci` and `just rattle-package`.
 - macos - verify `aarch64-darwin` `snek-v0.4.0` pin and proving.
 
-## Required
-
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - lands `just/rattle.py` SHA-256 verification and the 13 `build.rs` guards before this quest retires `workspace()` / `emit` and switches `mir/sources.sha256` prefixes from `rattle/<crate_name>/` to `<crate_dir>/`
-
 ## Waiting
 
 - kixel-ai/snek: release `snek-v0.4.0` containing both `kixel-ai/snek#825` (commit `63165055e`, multi-root `crates = [...]`) and `kixel-ai/snek#859` (commit `18f9c4901`, closing `kixel-ai/snek#819` per-crate release exclusions and semver feature sets; tracked in `kixel-ai/snek` `quest/m22/release-snek-v0-4-0.md`); verify with `gh release view snek-v0.4.0 -R kixel-ai/snek` showing all platform archives and `SHA256SUMS` and `gh api repos/kixel-ai/snek/compare/18f9c4901...snek-v0.4.0 --jq .status` (plus `63165055e`) returning `ahead` or `identical`
@@ -144,5 +139,4 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 - [kixel-ai/snek#825](https://github.com/kixel-ai/snek/pull/825) - multi-root `crates = [...]` support in `snek`
 - [kixel-ai/snek#761](https://github.com/kixel-ai/snek/issues/761) - support Rattle crates in several roots and hyphenated directories
 - [kixel-ai/snek#832](https://github.com/kixel-ai/snek/pull/832) - opaque `Debug` impls on `mir2rs` handles
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness checks
 - [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate built on `snek-v0.4.0`

@@ -1,6 +1,7 @@
 """Run the pinned snek on standalone Rattle crates and ports inside Cargo crates."""
 
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -331,6 +332,57 @@ def update_records(root, crates, files):
             shutil.copytree(records, dest, dirs_exist_ok=True)
 
 
+def digests(path):
+    if not path.is_file():
+        sys.exit(f"missing {path}")
+    entries = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        digest, _, key = line.partition("  ")
+        if not re.fullmatch("[0-9a-f]{64}", digest) or not key or key in entries:
+            sys.exit(f"{path}: invalid or duplicate digest entry: {line}")
+        entries[key] = digest
+    return entries
+
+
+def sha256(path):
+    if not path.is_file():
+        sys.exit(f"missing {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_files(root, files, expected):
+    # Only open paths discovered on disk, never a path supplied by a digest list.
+    actual = {path.relative_to(root).as_posix(): sha256(path) for path in files}
+    if actual != expected:
+        stale = sorted(key for key in actual.keys() | expected.keys() if actual.get(key) != expected.get(key))
+        sys.exit(f"{root}: missing, extra or stale files: {', '.join(stale)}")
+
+
+def verify_materialized(root, crate):
+    """Check both the release tree and its unpacked archive against the same records."""
+    generated = root / "src/generated"
+    rpkg = digests(root / "mir/rpkg.sha256")
+    sources = root / "mir/sources.sha256"
+    if sha256(sources) != rpkg.get("sources.sha256"):
+        sys.exit(f"{sources}: wrong digest in mir/rpkg.sha256")
+    lib = (generated / "lib.rs").read_text(encoding="utf-8")
+    if re.findall(r"^// snek-rpkg-sha256: (.*)$", lib, re.MULTILINE) != [rpkg.get("rpkg.json")]:
+        sys.exit(f"{generated}/lib.rs: wrong MIR digest")
+    if (generated / "snek.toml").read_bytes() != (root / "snek.toml").read_bytes():
+        sys.exit(f"{generated}/snek.toml: stale exports")
+    check_files(generated, [*generated.rglob("*.rs"), generated / "snek.toml"],
+                digests(generated / "manifest.sha256"))
+
+    # The workspace record also attests dependencies (e.g. rbsp), toolchain and
+    # metadata. Only this staged crate's Rattle sources belong in its archive.
+    prefix = location(crate).as_posix() + "/"
+    expected = {key.removeprefix(prefix): digest for key, digest in digests(sources).items()
+                if key.startswith(prefix) and key.endswith((".rt", ".antt"))}
+    files = (path for folder in ("src", "specs", "lemmas", "proofs")
+             for path in (root / folder).rglob("*") if path.suffix in {".rt", ".antt"})
+    check_files(root, files, expected)
+
+
 def materialize(root, crates, snek, cleanup):
     packages = {}
     for crate, manifest in crates.items():
@@ -356,14 +408,12 @@ def materialize(root, crates, snek, cleanup):
         snek("rs", "materialize", name(crate))
         if root != Path("."):
             shutil.copytree(staged / "src/generated", generated, dirs_exist_ok=True)
-        files = packages.setdefault(package, [])
-        files.extend(
-            [
-                crate / "snek.toml",
-                crate / "mir/rpkg.sha256",
-                *[path for path in generated.rglob("*") if path.is_file()],
-            ]
-        )
+        if not (generated / "manifest.sha256").is_file():
+            sys.exit(f"missing {generated}/manifest.sha256")
+        packages.setdefault(package, {})[crate] = [
+            crate / "snek.toml", crate / "mir/rpkg.sha256", crate / "mir/sources.sha256",
+            *(file for file in generated.rglob("*") if file.is_file()),
+        ]
     return packages
 
 
@@ -371,7 +421,7 @@ def verify(packages, tested):
     # Package the local dependency closure of the tested packages together. Cargo can
     # then resolve versions that release-plz has not yet published to crates.io.
     members = {path: p for path, p in workspace_packages().items() if p["publish"] != []}
-    materialized = {p.resolve(): files for p, files in packages.items()}
+    materialized = {p.resolve(): crates for p, crates in packages.items()}
     tested = [p.resolve() for p in tested]
     for path in tested:
         if path not in members:
@@ -392,10 +442,13 @@ def verify(packages, tested):
             with tarfile.open(temp / "package" / f"{name}.crate") as archive:
                 archive.extractall(unpacked, filter="data")
             roots[path] = unpacked / name
-            for file in materialized.get(path, []):
-                packaged = roots[path] / file.resolve().relative_to(path)
-                if not packaged.is_file() or packaged.read_bytes() != file.read_bytes():
-                    sys.exit(f"{name}.crate did not include {file} intact")
+            for crate, files in materialized.get(path, {}).items():
+                packaged = roots[path] / crate.resolve().relative_to(path)
+                for file in files:
+                    archived = packaged / file.relative_to(crate)
+                    if not archived.is_file() or archived.read_bytes() != file.read_bytes():
+                        sys.exit(f"{name}.crate did not include {file} intact")
+                verify_materialized(packaged, crate)
 
         # Resolve siblings from the unpacked archives only. No overrides in
         # the checkout or the package, and no snek or MIR cache during tests.
@@ -484,12 +537,27 @@ def can_prove():
     return status == 0
 
 
+def release(args, packages):
+    env = os.environ.copy()
+    env.pop("SNEK_ALLOW_MATERIALIZED", None)
+    if packages:
+        for crates in packages.values():
+            for crate in crates:
+                verify_materialized(crate, crate)
+        # Cargo counts even ignored files when the package includes them.
+        args = [*args, "--allow-dirty"]
+        env["SNEK_ALLOW_MATERIALIZED"] = "1"
+    return subprocess.call(args, env=env)
+
+
 def run(action, args, cleanup):
     files, crates = discover()
     manifests = crates
     if not crates:
         if action == "emit":
             sys.exit("no Rattle crates found")
+        if action == "release":
+            return release(args, {})
         return
     if action == "package":
         if args:
@@ -601,9 +669,7 @@ def run(action, args, cleanup):
         snek("fetch")
         if subprocess.check_output(["git", "status", "--porcelain"]):
             sys.exit("Rattle releases require a clean checkout before materialization")
-        if materialize(root, crates, snek, cleanup):
-            # Cargo counts even ignored files when the package includes them.
-            args.append("--allow-dirty")
+        return release(args, materialize(root, crates, snek, cleanup))
     else:
         sys.exit(f"unknown Rattle action: {action}")
 
@@ -613,6 +679,4 @@ if __name__ == "__main__":
     # Cargo sets this to the package directory, which would override snek's cwd.
     os.environ.pop("CARGO_MANIFEST_DIR", None)
     with ExitStack() as cleanup:
-        run(action, args, cleanup)
-        if action == "release":
-            sys.exit(subprocess.call(args))
+        sys.exit(run(action, args, cleanup))

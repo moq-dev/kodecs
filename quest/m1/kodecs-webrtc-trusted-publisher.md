@@ -29,7 +29,7 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 - ✅ Add `kodecs-webrtc 0.1.0` publish to `m1`, gated on
-  [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)
+  [archive freshness checks](https://github.com/moq-dev/kodecs/pull/1021)
   so `/proofs/**` ships in the published `0.1.0` archive alongside
   `mir/sources.sha256` (`kodecs-webrtc` is already proven in native Rattle with
   `specs/Allows.antt`, `klaw` models, fuzz targets, FFmpeg/`str0m` interop,
@@ -39,9 +39,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
   is added to `kodecs-webrtc/Cargo.toml`).
 
 `kodecs-webrtc` is a native Rattle crate (`kodecs-webrtc/snek.toml`), so its
-manual `0.1.0` publish **must** run after
-[adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md)
-(adding `/proofs/**` to `kodecs-webrtc/Cargo.toml`) and materialize
+manual `0.1.0` publish **must** retain `/proofs/**` in the archive and materialize
 `src/generated/` via `just/rattle.py release` (never bare `cargo publish`
 without materialized generated Rust, which would fail offline plain-Cargo
 builds).
@@ -80,10 +78,6 @@ builds).
    - Runs `just semver kodecs-webrtc`,
      `nix develop .#demo --command just site-test`, and
      `nix develop --command just ci`, and deletes this quest.
-
-## Required
-
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - adds `/proofs/**` to `kodecs-webrtc/Cargo.toml` so the published `0.1.0` archive contains all proof files listed in `mir/sources.sha256`, and verifies SHA-256 freshness during `just/rattle.py release`
 
 ## Hosts
 

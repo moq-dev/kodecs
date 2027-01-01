@@ -66,10 +66,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
      - every `rattle/rbsp`-dependent Rattle crate includes `"rattle/rbsp/"` in
        its `[tests.miri-rattle-*].paths`.
    - Enforce `"/proofs/**"` in `Cargo.toml` `package.include` whenever
-     `{crate}/proofs/` exists on disk, and add `"/proofs/**"` to the 3 crates
-     currently missing it (`kodecs-flv/Cargo.toml`, `kodecs-rtsp/Cargo.toml`,
-     `kodecs-webrtc/Cargo.toml`), coordinating with
-     [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md).
+     `{crate}/proofs/` exists on disk. The current manifests already include it.
    - Add unit tests in `just/invariants_test.py` for every new/fixed check
      (including `let _ = v.try_push(x)?;`, `.ok()`, `[u8; 4]` in `#[cfg(test)]`,
      `ROOT_NO_MORE`, Miri sync, and `/proofs/**`).
@@ -83,5 +80,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 ## Related
 
-- [adopt-fail-closed-mir-freshness](/quest/m1/adopt-fail-closed-mir-freshness.md) - also packages `/mir/sources.sha256` and `/proofs/**`
 - [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - sibling `kodecs-mediacodec` FFI hardening

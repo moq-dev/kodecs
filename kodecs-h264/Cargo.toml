@@ -19,6 +19,7 @@ include = [
     "/README.md",
     "/mir/cases.txt",
     "/mir/rpkg.sha256",
+    "/mir/sources.sha256",
     "/proofs/**",
     "/snek.toml",
     "/specs/**",
