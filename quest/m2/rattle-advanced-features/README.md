@@ -82,8 +82,9 @@ Shared rules for every child quest:
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
-- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness once `kixel-ai/snek#691` ships
-- [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate once `snek-v0.3.0`, `kixel-ai/snek#761`, `kixel-ai/snek#783`, and `kixel-ai/snek#819` ship
+- [adopt-fail-closed-mir-freshness](/quest/m2/rattle-advanced-features/adopt-fail-closed-mir-freshness.md) - fail-closed MIR and materialized-Rust freshness on top of `snek-v0.3.0` (`kixel-ai/snek#691`)
+- [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - `snek-v0.4.0` pin bump, multi-root `crates = [...]` (`kixel-ai/snek#825`), and `just/rattle.py` staging retirement
+- [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate on top of `bump-snek-v0-4-0-multi-root` (`snek-v0.4.0`, including `kixel-ai/snek#819`/`#859`)
 - [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md) - Stage 2 cutover replacing `release-plz` with `snek release` and retiring `.release-plz.toml`
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt`, `stack-depth`, and `antt report`

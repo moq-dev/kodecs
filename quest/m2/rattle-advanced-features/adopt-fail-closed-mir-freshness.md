@@ -3,61 +3,67 @@
 ## Goal
 
 Adopt `kixel-ai/snek#691`'s fail-closed MIR and materialized-Rust freshness
-checks across `.gitattributes`, `quest.toml`, `just/rattle.py`, all 13
-published Rattle crates' `Cargo.toml` `include` lists and `build.rs` guards,
-and negative freshness tests once `kixel-ai/snek#691` ships in a pinned `snek`
-release.
+checks across `Cargo.toml` `include` lists, `just/rattle.py`, all 13 published
+Rattle crates' `build.rs` guards, and negative freshness tests on top of
+`snek-v0.3.0` (which ships `kixel-ai/snek#691`), while verifying and retaining
+the `.gitattributes`, `just/rattle.py:workspace()`, and `quest.toml` baseline
+landed by
+[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md).
 
 Non-goals: bumping the `snek` pin itself (owned by
-[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) or a
-subsequent pin bump); duplicating hand-written SHA-256 hashers across all 13
-`build.rs` scripts or publishing a shared build-helper crate to crates.io (full
-SHA-256 verification of `manifest.sha256` and `mir/sources.sha256` runs once in
-`just/rattle.py` with Python's stdlib `hashlib`, while Cargo already checksums
-registry `.crate` tarballs and `snek rs emit` checks Git builds); or modifying
-`snek` upstream.
+[bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md));
+duplicating hand-written SHA-256 hashers across all 13 `build.rs` scripts or
+publishing a shared build-helper crate to crates.io (full SHA-256 verification
+of `manifest.sha256` and `mir/sources.sha256` runs once in `just/rattle.py`
+with Python's stdlib `hashlib`, while Cargo already checksums registry `.crate`
+tarballs and `snek rs emit` checks Git builds); or modifying `snek` upstream.
 
 ## Plan
 
 Decided 2026-12-30 (afk, `/quest-afk`):
 
-- ✅ Keep `#879` as its own `[S]` quest, because `kixel-ai/snek#691` is still
-  open and updating all 13 `build.rs` guards plus negative tests lands
-  independently of the pin bump (rejected: folding `#879` into
+- ✅ Keep `#879` as its own `[S]` quest rather than folding it into
   [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md),
-  which would block that bump or close `#879` early).
+  so updating all 13 `build.rs` guards plus centralized SHA-256 verification
+  and negative tests lands cleanly after the pin bump.
 
-1. **Root `.gitattributes`, `quest.toml`, and `just/rattle.py:workspace()`**:
-   - After `* text=auto eol=lf` (`.gitattributes:1`), add `rattle/** -text`
-     only — do not add `-text` rules for top-level `kodecs-*/**` paths, because
-     `.gitattributes:1` already enforces `eol=lf` on checkout and normalizes
-     CRLF to LF on commit (turning off `text` on `kodecs-*/**` would let a
-     Windows editor commit CRLF bytes and break source hashes).
-   - Stage `.gitattributes` into `just/rattle.py:workspace()`'s temporary Git
-     tree (`just/rattle.py:213-215`, alongside
-     `reflink_copy(Path("snek.toml"), root / "snek.toml")`) because
-     `snek prove --write` runs `git check-attr text` on `rattle/**` inside that
-     temp repo (`snek/src/cmd/prove.rs:28-48`). Copying root `.gitattributes`
-     (rather than hardcoding a string) fails closed if root `.gitattributes`
-     ever drops `rattle/** -text`.
-   - Add `.gitattributes` to `paths` for both `[tests.rattle]`
-     (`quest.toml:50-58`) and `[tests.rattle-package]` (`quest.toml:65`) so a
-     PR that edits only `.gitattributes` still triggers the Rattle gates.
+Decided 2026-12-31 (orchestrator, `/quest-import` triage of
+[#980](https://github.com/moq-dev/kodecs/issues/980)):
+
+- ✅ Replace the satisfied `## Waiting` on `kixel-ai/snek#691` (shipped in
+  `snek-v0.3.0`) with `## Required` on
+  [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md),
+  which lands the minimal `.gitattributes`, `workspace()` copy, and
+  `quest.toml` triggers needed by `snek-v0.3.0` (rejected: folding `#879` into
+  `bump-snek-v0-3-0.md`, which bloats the pin bump).
+
+1. **Verify and retain root `.gitattributes`, `quest.toml`, and `just/rattle.py:workspace()`**:
+   - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
+     lands the minimal `.gitattributes` rule (`rattle/** -text` after
+     `* text=auto eol=lf` at `.gitattributes:1`), the `.gitattributes` copy in
+     `just/rattle.py:workspace()` (`just/rattle.py:282`, beside
+     `reflink_copy(Path("snek.toml"), root / "snek.toml")`), and the
+     `.gitattributes` entries in `quest.toml` (`[tests.rattle]` `paths` at
+     `quest.toml:48-61` and `[tests.rattle-package]` `inputs` at
+     `quest.toml:75`). Verify and retain all three here rather than
+     duplicating or weakening them (do not add blanket `kodecs-*/** -text`,
+     which would let a Windows editor commit CRLF bytes into Rust sources;
+     multi-root targeted rules belong to
+     [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md)).
 2. **Published `Cargo.toml` `include` lists**:
    - Add `/mir/sources.sha256` to the 4 published Rattle crates that currently
      omit it:
-     - `kodecs-h264/Cargo.toml:14-28`
-     - `kodecs-opus/Cargo.toml:3-17`
-     - `kodecs-rtmp/Cargo.toml:10-26`
-     - `kodecs-h265/Cargo.toml:9-21`
-   - Add missing `/specs/**` and `/proofs/**` entries so each packaged `.crate`
-     contains all of its own `.rt`/`.antt` files listed under its
-     `rattle/<crate>/` prefix in `mir/sources.sha256` (matching
-     `snek rs verify-package`'s archive contents check):
-     - Missing both `/specs/**` and `/proofs/**`: `kodecs-flv/Cargo.toml`,
-       `kodecs-rtsp/Cargo.toml`, `kodecs-webrtc/Cargo.toml`
-     - Missing `/specs/**`: `kodecs-mp4/Cargo.toml`, `kodecs-mpegts/Cargo.toml`,
-       `kodecs-yuv/Cargo.toml`
+     - `kodecs-h264/Cargo.toml`
+     - `kodecs-opus/Cargo.toml`
+     - `kodecs-rtmp/Cargo.toml`
+     - `kodecs-h265/Cargo.toml`
+   - Add missing `/proofs/**` entries so each packaged `.crate` contains all
+     of its own `.rt`/`.antt` files listed under its `rattle/<crate>/` prefix
+     in `mir/sources.sha256` (matching `snek rs verify-package`'s archive
+     contents check):
+     - `kodecs-flv/Cargo.toml`, `kodecs-rtsp/Cargo.toml`, and
+       `kodecs-webrtc/Cargo.toml` (all 13 published Rattle crates already
+       include `/specs/**`; verify before narrowing any glob).
    - Preserve `mir/cases.txt` wherever packaged crate tests read it via
      `include_str!` (`kodecs-h264/src/decode/cases.rs:22`,
      `kodecs-opus/src/safe/test/range.rs:5`, `kodecs-rtmp/src/test.rs:9`,
@@ -65,10 +71,10 @@ Decided 2026-12-30 (afk, `/quest-afk`):
      `kodecs-aec/src/test.rs:6`) — verify every crate's tests before narrowing
      any `/mir/**` glob.
 3. **`just/rattle.py` centralized SHA-256 verification and scoped release env**:
-   - In `just/rattle.py:materialize()` (`just/rattle.py:284-298`), assert
+   - In `just/rattle.py:materialize()` (`just/rattle.py:364-398`), assert
      `(generated / "manifest.sha256").is_file()` after `snek rs materialize`
      and include `crate / "mir/sources.sha256"` in the returned `files` list so
-     `just/rattle.py:verify()` (`just/rattle.py:324-327`) verifies every
+     `just/rattle.py:verify()` (`just/rattle.py:423-426`) verifies every
      packaged `.crate` ships both `mir/sources.sha256` and
      `src/generated/manifest.sha256` byte-for-byte.
    - Add one shared Python verifier (`hashlib.sha256`) in `just/rattle.py`,
@@ -88,32 +94,31 @@ Decided 2026-12-30 (afk, `/quest-afk`):
        toolchain/metadata entries (`rattle/rbsp/**`, `rattle/interpret/**`,
        `rattle/mirtext/**`, `snek.toml`, `SNEK_*`, and `:` entries), which no
        crates.io archive ships.
-   - In `action == "release"` (`just/rattle.py:517-535`, invoked by
-     `just/nightly.just:164`), pass `SNEK_ALLOW_MATERIALIZED=1` narrowly in
+   - In `action == "release"` (`just/rattle.py:632-650`, invoked by
+     `just/nightly.just:118`), pass `SNEK_ALLOW_MATERIALIZED=1` narrowly in
      the `subprocess.call(args, env=...)` environment only when `materialize()`
      materialized crates (while `src/generated/` exists inside the `ExitStack`
      scope), never globally in workflows or dev shells.
 4. **Lightweight fail-closed guards across all 13 published Rattle `build.rs` scripts**:
    - Keep `kodecs`'s `python just/rattle.py emit <crate>` Git-build invocation
-     and crate-specific transforms (e.g., `kodecs-aac/build.rs:59-93` and
-     `kodecs-aec/build.rs:65-85` `bytemuck::Zeroable`,
-     `kodecs-h264/build.rs:76` `simd_runtime` if still present,
-     `kodecs-mp4/build.rs:57-71` / `kodecs-aec/build.rs:86-89` /
-     `kodecs-opus/build.rs:67-72` `pub use api::*;` stripping,
-     `kodecs-yuv/build.rs:44-54` `isolate_lowest_one` patch if still
-     present) — do not copy `snek/tests/consumer/build.rs`'s ~250-line
-     pure-std SHA-256 verifier into 13 `build.rs` files.
+     and crate-specific transforms (e.g., `kodecs-aac/build.rs:98` and
+     `kodecs-aec/build.rs:88` `bytemuck::Zeroable`,
+     `kodecs-h264/build.rs:77` `simd_runtime` if still present,
+     `kodecs-mp4/build.rs:61` / `kodecs-aec/build.rs:97` /
+     `kodecs-opus/build.rs:71` `pub use api::*;` stripping,
+     `kodecs-yuv/build.rs:52` `isolate_lowest_one` patch if still present) — do
+     not copy `snek/tests/consumer/build.rs`'s ~250-line pure-std SHA-256
+     verifier into 13 `build.rs` files.
    - Update all 13 published Rattle `build.rs` scripts (`kodecs-aac`,
      `kodecs-aec`, `kodecs-flv`, `kodecs-h264`, `kodecs-mp4`, `kodecs-mpegts`,
      `kodecs-opus`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`, `kodecs-webrtc`,
-     `kodecs-h265`, `kodecs-yuv`) with lightweight zero-hasher
-     guards:
+     `kodecs-h265`, `kodecs-yuv`) with lightweight zero-hasher guards:
      - Fix the 3 existing packaged-mode guard bugs so every crate gates
        strictly on `Cargo.toml.orig`: `kodecs-aac/build.rs:24` (currently
        checks `generated.exists()` instead of `Cargo.toml.orig`),
-       `kodecs-h265/build.rs:24` (currently falls through to `emit` if
+       `kodecs-h265/build.rs:25` (currently falls through to `emit` if
        `src/generated/lib.rs` is missing in an archive), and
-       `kodecs-yuv/build.rs:22-25` (currently skips packaged validation
+       `kodecs-yuv/build.rs:23-24` (currently skips packaged validation
        altogether).
      - In packaged mode (`Cargo.toml.orig` present): assert
        `src/generated/lib.rs`, `src/generated/manifest.sha256`,
@@ -126,8 +131,8 @@ Decided 2026-12-30 (afk, `/quest-afk`):
        enforces full `mir/sources.sha256` and `mir/rpkg.sha256` freshness).
      - Emit `cargo::rerun-if-changed=mir/sources.sha256`,
        `cargo::rerun-if-changed=specs` (currently omitted in
-       `kodecs-mp4/build.rs:18`, `kodecs-mpegts/build.rs:43`,
-       `kodecs-rtsp/build.rs:71`), and
+       `kodecs-mp4/build.rs:19`, `kodecs-mpegts/build.rs:44`, and
+       `kodecs-rtsp/build.rs:72`), and
        `cargo::rerun-if-env-changed=SNEK_ALLOW_MATERIALIZED`. Do not watch
        `PATH` (every crate already watches root `snek.toml`, and watching
        `PATH` would retranslate every Rattle crate on every Nix dev-shell or
@@ -153,9 +158,9 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, and negative freshness tests.
 
-## Waiting
+## Required
 
-- kixel-ai/snek: `kixel-ai/snek#691` merged and shipped in a `snek` release pinned in root `snek.toml`; verify with `gh pr view 691 -R kixel-ai/snek` and root `snek.toml`
+- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - pins `snek-v0.3.0` (which ships `kixel-ai/snek#691`) and lands the minimal `.gitattributes`, `workspace()` copy, and `quest.toml` triggers
 
 ## Closes
 
@@ -163,5 +168,5 @@ Decided 2026-12-30 (afk, `/quest-afk`):
 
 ## Related
 
-- [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR and materialized-Rust freshness checks
-- [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - prerequisite or companion `snek` release bump
+- [kixel-ai/snek#691](https://github.com/kixel-ai/snek/pull/691) - fail-closed MIR and materialized-Rust freshness checks (in `snek-v0.3.0`)
+- [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - later `snek-v0.4.0` multi-root migration (requires this quest and updates `mir/sources.sha256` prefix stripping from `rattle/<crate_name>/` to `<crate_dir>/`)
