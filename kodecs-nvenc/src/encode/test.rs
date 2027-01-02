@@ -89,6 +89,7 @@ fn a_picture_comes_back_with_its_input() {
 	driver(|driver| {
 		let (params, _) = &driver.settings[0];
 		assert_eq!((params.encodeWidth, params.encodeHeight), (4, 2));
+		assert_eq!((params.darWidth, params.darHeight), (0, 0));
 		assert_eq!((params.frameRateNum, params.frameRateDen), (30, 1));
 		assert_eq!(params.enablePTD, 1);
 	});
@@ -1144,6 +1145,7 @@ fn av1_session_encodes_forces_idr_and_reconfigures() {
 
 	let check_av1_settings = |(params, settings): &(NV_ENC_INITIALIZE_PARAMS, NV_ENC_CONFIG), bitrate: u32| {
 		assert_eq!(params.encodeGUID, NV_ENC_CODEC_AV1_GUID);
+		assert_eq!((params.darWidth, params.darHeight), (4, 2));
 		assert_eq!(settings.profileGUID, NV_ENC_AV1_PROFILE_MAIN_GUID);
 		assert_eq!(settings.gopLength, 60);
 		assert_eq!(settings.frameIntervalP, 1);

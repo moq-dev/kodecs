@@ -536,6 +536,10 @@ fn assert_settings(config: &Config, bitrate: NonZeroU32) -> NV_ENC_CONFIG {
 	// Either would make the driver hold pictures.
 	assert_eq!((settings.frameIntervalP, settings.rcParams.enableLookahead()), (1, 0));
 	if config.codec == Codec::Av1 {
+		assert_eq!(
+			(params.darWidth, params.darHeight),
+			(config.size.width, config.size.height)
+		);
 		// SAFETY: AV1 sessions populate the AV1 codec config arm.
 		let av1 = unsafe { settings.encodeCodecConfig.av1Config };
 		assert_eq!(

@@ -599,6 +599,11 @@ const TUNING: NV_ENC_TUNING_INFO = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LA
 
 /// The parameters of a session for `config`, pointing at its `settings`.
 fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE_PARAMS {
+	// For AV1, `darWidth`/`darHeight` specify the render size (square pixels matching encode size).
+	let (dar_width, dar_height) = match config.codec {
+		Codec::Av1 => (config.size.width, config.size.height),
+		Codec::H264(_) | Codec::H265 => (0, 0),
+	};
 	NV_ENC_INITIALIZE_PARAMS {
 		version: NV_ENC_INITIALIZE_PARAMS_VER,
 		encodeGUID: config.codec.guid(),
@@ -606,6 +611,8 @@ fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_IN
 		tuningInfo: TUNING,
 		encodeWidth: config.size.width,
 		encodeHeight: config.size.height,
+		darWidth: dar_width,
+		darHeight: dar_height,
 		frameRateNum: config.framerate.numerator.get(),
 		frameRateDen: config.framerate.denominator.get(),
 		// The driver decides picture types, which the low-latency presets are tuned for.
