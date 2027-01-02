@@ -1,0 +1,329 @@
+//! One connection across the handshake, command exchange and stream. Reads
+//! are atomic. A failed poll ends the connection, retaining only whole replies.
+use crate::assembler::Assembler;
+use crate::client::{self, ClientEvent, ClientSession};
+use crate::server::{self, ServerEvent, ServerSession};
+use core::mem;
+use crate::chunk::{ChunkError, Run, MAX_INPUT};
+use crate::handshake::{Handshake, HandshakeError};
+use crate::io::{Blocked, input_room};
+use crate::link::{connect_status, Link};
+use crate::messages::{Fault, Frame, MessageError};
+use crate::outgoing::Outgoing;
+
+#[derive(Drop)]
+pub struct Transport {
+    handshake: Option<Handshake>,
+    startup_failed: bool,
+    output: Outgoing,
+    link: Link,
+    assembler: Assembler,
+    // A read is polled all the way to the next incomplete chunk before another read.
+    bytes: Vec<u8>,
+    offset: usize,
+    // The current message either occupies start..offset or was assembled across chunks.
+    start: usize,
+    whole: Option<Vec<u8>>,
+    ghost bounds: { (start ≤ offset) × (offset ≤ length bytes) × (length bytes ≤ 67108864) },
+}
+
+/// Application decisions between polls.
+#[derive(Clone, Copy, Drop)]
+pub enum Decision<'a> {
+    Publish, Play, Reject(&'a str, &'a str), Complete,
+}
+
+impl Transport {
+    pub fn new(seed: [u8; 32], client: bool, greeted: bool) -> Transport {
+        let mut output = Outgoing::new();
+        let mut handshake = Handshake::seeded(seed);
+        let mut opening = Vec::new();
+        // The public constructors are infallible. Surface a failure on the first
+        // read or poll, without publishing part of the opening.
+        let failed = client && !greeted && (handshake.start(&mut opening).is_err() || output.reply(opening).is_err());
+        Transport {
+            handshake: if greeted { None } else { Some(handshake) },
+            startup_failed: failed, output, link: Link::new(), assembler: Assembler::new(),
+            bytes: Vec::new(), offset: 0, start: 0, whole: None,
+        }
+    }
+
+    #[inline]
+    pub fn outgoing(&self) -> &Outgoing { &self.output }
+
+    pub fn reply(&mut self, data: Vec<u8>) -> Result<(), Blocked> { self.output.reply(data) }
+
+    pub fn readable(&self) -> bool { !self.startup_failed && self.output.readable().is_ok() }
+
+    pub fn read(&mut self, bytes: &[u8]) -> Result<(), Fault> {
+        self.output.readable().map_err(|why| Fault::Blocked(why))?;
+        if self.startup_failed { return Err(Fault::Blocked(Blocked::OutOfMemory)); }
+        if bytes.is_empty() { return Ok(()); }
+        let held = self.bytes.len() - self.offset;
+        if !input_room(held, bytes.len()) { return Err(Fault::Chunk(ChunkError::InputLimit)); }
+        // Compact only at a read boundary. Allocation failure leaves every unread byte intact.
+        self.bytes.copy_within(self.offset.., 0);
+        self.bytes.truncate(held);
+        self.start = 0;
+        self.offset = 0;
+        if self.bytes.capacity() < held + bytes.len() {
+            // An independent read can transfer its allocation to a single
+            // frame. Only grow geometrically when accumulating fragments.
+            let capacity = if held == 0 { bytes.len() } else {
+                self.bytes.capacity().saturating_mul(2).min(MAX_INPUT).max(held + bytes.len())
+            };
+            self.bytes.try_reserve_exact(capacity - held).map_err(|_| Fault::Blocked(Blocked::OutOfMemory))?;
+        }
+        self.bytes.try_extend_from_copies(bytes).map_err(|_| Fault::Blocked(Blocked::OutOfMemory))?;
+        if self.handshake.is_none() { self.link.receive(bytes.len() as u32); }
+        self.output.read();
+        Ok(())
+    }
+
+    fn greet(&mut self) -> Result<bool, Fault> {
+        if self.output.ended() { return Err(Fault::Blocked(Blocked::Ended)); }
+        if self.startup_failed { return Err(Fault::Blocked(Blocked::OutOfMemory)); }
+        let Some(handshake) = &mut self.handshake else { return Ok(true) };
+        if self.bytes.is_empty() { return Ok(false); }
+        self.output.reserve().map_err(|why| Fault::Blocked(why))?;
+        let mut answer = Vec::new();
+        let prefix = self.bytes.len().min(handshake.needed());
+        let done = handshake.process(&self.bytes[..prefix], &mut answer).map_err(|error| match error {
+            HandshakeError::BadVersion => Fault::Version,
+            HandshakeError::Finished => Fault::Blocked(Blocked::Ended),
+            HandshakeError::OutOfMemory => Fault::Blocked(Blocked::OutOfMemory),
+        })?;
+        self.output.reply(answer).map_err(|why| Fault::Blocked(why))?;
+        if done {
+            self.start = prefix;
+            self.offset = prefix;
+            self.link.receive((self.bytes.len() - prefix) as u32);
+            self.handshake = None;
+            if prefix == self.bytes.len() {
+                self.start = 0;
+                self.offset = 0;
+                self.bytes = Vec::new();
+            }
+        } else {
+            self.start = 0;
+            self.offset = 0;
+            self.bytes.clear();
+            self.output.exhausted();
+        }
+        Ok(done)
+    }
+
+    /// Keep only what the application may still flush after an end or error.
+    pub fn end(&mut self) {
+        self.output.end();
+        self.handshake = None;
+        self.assembler.poison();
+        self.start = 0;
+        self.offset = 0;
+        self.bytes = Vec::new();
+        self.whole = None;
+    }
+
+    /// Reserve before a reply can change the session. Flow and header changes
+    /// are private to this transaction until commit.
+    fn stage(&mut self) -> Result<Link, Fault>
+        ensures { (self.new.offset ≡ self.old.offset) × (self.new.bytes ≡ self.old.bytes) }
+    {
+        self.output.reserve().map_err(|why| Fault::Blocked(why))?;
+        Ok(self.link.stage())
+    }
+
+    fn commit(&mut self, mut link: Link) -> Result<(), Fault>
+        ensures { (self.new.offset ≡ self.old.offset) × (self.new.bytes ≡ self.old.bytes) }
+    {
+        if let Some(reply) = link.take() {
+            self.output.reply(reply).map_err(|why| Fault::Blocked(why))?;
+        }
+        self.link = link;
+        Ok(())
+    }
+
+    fn exhausted(&mut self, now: u32) -> Result<(), Fault> {
+        if self.output.exhausted() && self.link.due() {
+            let mut staged = self.stage()?;
+            staged.acknowledge(now)?;
+            self.commit(staged)?;
+        }
+        Ok(())
+    }
+
+    /// Run once per chunk stream switch, even on arbitrarily interleaved input.
+    #[inline]
+    fn next(&mut self) -> Result<Option<Run>, Fault>
+        ensures { self.new.bytes ≡ self.old.bytes }
+        ensures progress { (run : _) → result ≡ Ok (Some run) → self.old.offset < self.new.offset }
+    {
+        self.whole = None;
+        'runs: loop {
+            if self.offset == self.bytes.len() { return Ok(None); }
+            let unread = &self.bytes[self.offset..];
+            let Some(run) = self.assembler.next(unread).map_err(|error| Fault::Chunk(error))? else { return Ok(None) };
+            let end = self.assembler.consumed();
+            self.start = self.offset + run.start();
+            self.offset += end;
+            if run.is_direct() { return Ok(Some(run)); }
+            let data = &self.bytes[self.start..self.offset];
+            if let Some(bytes) = self.assembler.collect(&run, data).map_err(|error| Fault::Chunk(error))? {
+                self.whole = Some(bytes);
+                return Ok(Some(run));
+            }
+        }
+    }
+
+    pub fn source(&self) -> &[u8] {
+        match &self.whole {
+            Some(bytes) => bytes.as_slice(),
+            None => &self.bytes[self.start..self.offset],
+        }
+    }
+
+    /// Bytes can take exact vectors without allocating a shared control block.
+    /// Otherwise materialize only this frame, never a peer-sized backing store.
+    #[inline]
+    pub fn payload(&mut self) -> Result<(Vec<u8>, usize), Fault> {
+        if let Some(bytes) = &self.whole {
+            if bytes.capacity() == bytes.len() { return Ok((self.whole.take().unwrap_or(Vec::new()), 0)); }
+        } else if self.start <= 18 && self.offset == self.bytes.len() && self.bytes.capacity() == self.offset {
+            // A single chunk with at most one header (3 basic + 11 message + 4 extended).
+            let prefix = self.start;
+            self.start = 0;
+            self.offset = 0;
+            return Ok((mem::take(&mut self.bytes), prefix));
+        }
+        let data = self.source();
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(data.len()).map_err(|_| Fault::Message(MessageError::OutOfMemory))?;
+        copy.try_extend_from_copies(data).map_err(|_| Fault::Message(MessageError::OutOfMemory))?;
+        Ok((copy, 0))
+    }
+
+    #[inline]
+    pub fn media(&mut self, slot: usize, timestamp: u32, frame: Frame, stream: Option<u32>, length: usize) -> Result<(), Blocked> {
+        let Some(stream) = stream else { return Err(Blocked::Closed) };
+        self.output.media(&mut self.link, slot, timestamp, frame.kind(), stream, length)
+    }
+
+    #[inline]
+    pub fn advance(&mut self, count: usize) -> Option<(usize, Option<usize>)> { self.output.advance(count) }
+
+    pub fn input(&self) -> &Assembler { &self.assembler }
+
+    pub fn buffered(&self) -> (usize, usize, usize) {
+        let greeting = match &self.handshake { Some(it) => it.remaining().len(), None => 0 };
+        (greeting, self.bytes.len(), self.bytes.capacity())
+    }
+    pub fn connect(&mut self, session: &mut ClientSession, command: &[u8], now: u32) -> Result<(), Fault> {
+        let mut link = self.stage()?;
+        let mut next = *session;
+        next.open(&mut link, command, now)?;
+        self.commit(link)?;
+        *session = next;
+        Ok(())
+    }
+
+    pub fn result(&mut self, session: &mut ServerSession, mut command: Vec<u8>, encoding: u64, now: u32) -> Result<(), Fault> {
+        connect_status(encoding, &mut command).map_err(|error| Fault::Encode(error))?;
+        let mut link = self.stage()?;
+        link.command(&command, now)?;
+        self.commit(link)?;
+        session.connected();
+        Ok(())
+    }
+
+    pub fn finish(&mut self, session: &ClientSession, now: u32) -> Result<(), Fault> {
+        let mut link = self.stage()?;
+        client::close(&mut link, session.stream(), now)?;
+        self.commit(link)?;
+        self.end();
+        Ok(())
+    }
+
+    pub fn decide(&mut self, session: &mut ServerSession, decision: Decision<'_>, now: u32) -> Result<(), Fault> {
+        let ending = matches!(decision, Decision::Reject(_, _) | Decision::Complete);
+        if session.closed() { return if ending { Ok(()) } else { Err(Fault::Closed) }; }
+        let mut link = self.stage()?;
+        match decision {
+            Decision::Publish => server::accept_publish(&mut link, now)?,
+            Decision::Play => server::accept_play(&mut link, now)?,
+            Decision::Reject(code, text) => server::refuse(&mut link, code, text, now)?,
+            Decision::Complete => server::complete_play(&mut link, now)?,
+        }
+        self.commit(link)?;
+        if matches!(decision, Decision::Publish) { session.accepted(); }
+        if ending { self.end(); }
+        Ok(())
+    }
+
+    /// Stop only for a public event, a caller-owned property map, or more input.
+    pub fn poll_client(&mut self, session: &mut ClientSession, key: &str, now: u32) -> Result<Option<ClientEvent>, Fault> {
+        if session.completed() { return Ok(None); }
+        if !self.greet()? { return Ok(None); }
+        if !session.opened() { return Ok(Some(ClientEvent::Open)); }
+        'messages: while let Some(run) = self.next()? {
+            // Media cannot generate replies. Only commands and controls need a
+            // transaction over compression and flow state.
+            let event = if let Some(frame) = Frame::from_kind(run.kind()) {
+                session.frame(frame, run.stream(), run.timestamp(), self.source())
+            } else {
+                let mut next = *session;
+                let mut link = self.stage()?;
+                let data = match &self.whole {
+                    Some(bytes) => bytes.as_slice(),
+                    None => &self.bytes[self.start..self.offset],
+                };
+                let event = next.receive(&mut link, &mut self.assembler, key, run.kind(), run.stream(), data, now)?;
+                self.commit(link)?;
+                *session = next;
+                event
+            };
+            if matches!(event, ClientEvent::Nothing) { continue; }
+            if matches!(event, ClientEvent::End | ClientEvent::Refused(_, _, _) | ClientEvent::Failed(_, _)) { self.end(); }
+            return Ok(Some(event));
+        }
+        self.exhausted(now)?;
+        Ok(None)
+    }
+
+    /// Stop only for a public event, a caller-owned property map, or more input.
+    pub fn poll_server(&mut self, session: &mut ServerSession, now: u32) -> Result<Option<ServerEvent>, Fault> {
+        if session.closed() || session.stalled() { return Ok(None); }
+        if let Some(event) = session.resume() { return Ok(Some(event)); }
+        if !self.greet()? { return Ok(None); }
+        if !session.opened() {
+            let mut link = self.stage()?;
+            let mut next = *session;
+            next.open(&mut link)?;
+            self.commit(link)?;
+            *session = next;
+        }
+        'messages: while let Some(run) = self.next()? {
+            // Media cannot generate replies. Only commands and controls need a
+            // transaction over compression and flow state.
+            let event = if let Some(frame) = Frame::from_kind(run.kind()) {
+                session.media(frame, run.stream(), run.timestamp())
+            } else {
+                let mut next = *session;
+                let mut link = self.stage()?;
+                let data = match &self.whole {
+                    Some(bytes) => bytes.as_slice(),
+                    None => &self.bytes[self.start..self.offset],
+                };
+                let event = next.receive(&mut link, &mut self.assembler, run.kind(), run.stream(), data, now)?;
+                self.commit(link)?;
+                *session = next;
+                event
+            };
+            if session.stalled() { return Ok(None); }
+            if matches!(event, ServerEvent::Nothing) { continue; }
+            if matches!(event, ServerEvent::End) { self.end(); }
+            return Ok(Some(event));
+        }
+        self.exhausted(now)?;
+        Ok(None)
+    }
+}

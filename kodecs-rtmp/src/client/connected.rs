@@ -15,15 +15,21 @@ pub struct Connected {
 	pub audio_fourccs: Option<FourCcSupport>,
 }
 
+#[cfg(test)]
 impl Connected {
 	/// Reads the command object of `connect`'s result.
 	pub(crate) fn parse(object: api::Value<'_>) -> Result<Self, api::Amf0Error> {
-		let info = api::connected_info(object)?;
-		Ok(Self {
+		api::connected_info(object).map(Self::from_info)
+	}
+}
+
+impl Connected {
+	pub(super) fn from_info(info: api::ConnectedInfo) -> Self {
+		Self {
 			caps_ex: info.caps,
 			video_fourccs: info.video.map(FourCcSupport::new),
 			audio_fourccs: info.audio.map(FourCcSupport::new),
-		})
+		}
 	}
 }
 

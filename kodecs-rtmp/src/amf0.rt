@@ -437,8 +437,14 @@ impl Writer {
     }
 
     /// Continue a command in its own buffer, limiting nesting to what a peer can decode.
-    pub fn message(out: Vec<u8>) -> Writer {
-        Writer { out, open: Vec::new(), limited: true }
+    pub fn message(mut out: Vec<u8>, count: usize) -> Result<Writer, EncodeError> {
+        let mut open = Vec::new();
+        if count == 0 {
+            end_object(&mut out)?;
+        } else {
+            open.try_push(Open { left: count, object: true }).map_err(|_| EncodeError::OutOfMemory)?;
+        }
+        Ok(Writer { out, open, limited: true })
     }
 
     /// Appends the next value, with this name if it is one of an object. After an error it is as before.
@@ -469,6 +475,14 @@ impl Writer {
             Item::Null => scalar(Value::Null, &mut self.out)?,
             Item::Undefined => scalar(Value::Undefined, &mut self.out)?,
         };
+        // A scalar that does not close anything needs no stack operation.
+        if container.is_none() {
+            let Some(top) = self.open.last_mut() else { return Ok(()) };
+            if top.left > 1 {
+                top.left -= 1;
+                return Ok(());
+            }
+        }
         // Room for this container and the ends of all, so that nothing fails once `open` changes.
         self.open.try_reserve(1).map_err(|_| EncodeError::OutOfMemory)?;
         self.out.try_reserve(self.open.len().saturating_add(1).saturating_mul(3)).map_err(|_| EncodeError::OutOfMemory)?;

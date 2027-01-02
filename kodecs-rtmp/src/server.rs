@@ -88,7 +88,9 @@ pub use self::connect::Connect;
 
 use self::session::{Event, Kind, Session};
 use crate::amf0::Amf0Value;
-use crate::api;
+use crate::api::Decision;
+use crate::api::Frame;
+#[cfg(test)]
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
@@ -158,7 +160,6 @@ impl Server {
 					connect: requested.connect,
 					stream_key: requested.stream_key,
 					mode,
-					early: None,
 				}),
 				Kind::Play(options) => Request::Play(Play {
 					session,
@@ -214,9 +215,6 @@ pub struct Publish {
 	connect: Connect,
 	stream_key: String,
 	mode: PublishMode,
-	/// The first message of a client that publishes before its request was accepted. Decoding
-	/// stops behind it, so the client stalls instead of being buffered.
-	early: Option<Message>,
 }
 
 impl Publish {
@@ -246,28 +244,15 @@ impl Publish {
 	/// [`Io::wants_read`] stays false until the request is accepted. The [`Publisher`] then
 	/// returns that media first, and only it shows a withdrawal behind the media.
 	pub fn poll_closed(&mut self, now: Duration) -> Result<bool, Error> {
-		while self.early.is_none()
-			&& let Some(event) = self.session.poll(now)?
-		{
-			if let Event::Message(message) = event {
-				self.early = Some(message);
-			}
-		}
+		self.session.poll(now)?;
 		Ok(self.session.closed())
 	}
 
 	/// Tells the client to start publishing. Fails with [`Error::Closed`] once
 	/// [`poll_closed`](Self::poll_closed) saw the request withdrawn.
 	pub fn accept(mut self, now: Duration) -> Result<Publisher, Error> {
-		if self.session.closed() {
-			return Err(Error::Closed);
-		}
-		let now = RtmpTimestamp::from_elapsed(now).value;
-		self.session.io.respond(|link, _| api::accept_publish(link, now))?;
-		Ok(Publisher {
-			session: self.session,
-			early: self.early,
-		})
+		self.session.decide(Decision::Publish, now)?;
+		Ok(Publisher { session: self.session })
 	}
 
 	/// Refuses the request with a status `code`, such as `NetStream.Publish.Denied`, and a
@@ -342,11 +327,7 @@ impl Play {
 	/// Tells the client that playback starts. Fails with [`Error::Closed`] once
 	/// [`poll_closed`](Self::poll_closed) saw the request withdrawn.
 	pub fn accept(mut self, now: Duration) -> Result<Player, Error> {
-		if self.session.closed() {
-			return Err(Error::Closed);
-		}
-		let now = RtmpTimestamp::from_elapsed(now).value;
-		self.session.io.respond(|link, _| api::accept_play(link, now))?;
+		self.session.decide(Decision::Play, now)?;
 		Ok(Player { session: self.session })
 	}
 
@@ -393,7 +374,6 @@ pub enum Message {
 /// A client sending the one stream it publishes.
 pub struct Publisher {
 	session: Session,
-	early: Option<Message>,
 }
 
 impl Publisher {
@@ -405,12 +385,9 @@ impl Publisher {
 	/// The next message the client sent, or `None` until more is read. AMF3 data messages
 	/// (type 15) are skipped.
 	///
-	/// A message can share the memory of everything that was read with it, so copy the data of
-	/// one kept past the next few reads.
+	/// A received payload owns its bytes with at most one header’s worth of extra storage.
+	/// It can be retained or shared across viewers without copying.
 	pub fn poll_message(&mut self, now: Duration) -> Result<Option<Message>, Error> {
-		if let Some(message) = self.early.take() {
-			return Ok(Some(message));
-		}
 		while let Some(event) = self.session.poll(now)? {
 			if let Event::Message(message) = event {
 				return Ok(Some(message));
@@ -444,32 +421,24 @@ impl Player {
 	/// Fails with [`Error::Closed`] once [`poll_closed`](Self::poll_closed) saw the client stop,
 	/// and with [`Error::MessageTooLong`] past 16,777,215 bytes, which queues nothing.
 	pub fn send_video(&mut self, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.send(9, data, timestamp)
+		self.send(Frame::Video, data, timestamp)
 	}
 
 	/// Queues an audio message, whose `data` is an FLV audio tag body. Fails as
 	/// [`send_video`](Self::send_video) does.
 	pub fn send_audio(&mut self, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.send(8, data, timestamp)
+		self.send(Frame::Audio, data, timestamp)
 	}
 
 	/// Queues a data message such as `onMetaData`, whose `data` is AMF0 values from
 	/// [`amf0::serialize`](crate::amf0::serialize) or relayed from [`Message::Data`]. Fails as
 	/// [`send_video`](Self::send_video) does.
 	pub fn send_data(&mut self, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.send(18, data, timestamp)
+		self.send(Frame::Data, data, timestamp)
 	}
 
-	fn send(&mut self, type_id: u8, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		if self.session.closed() {
-			return Err(Error::Closed);
-		}
-		self.session.io.send(MessagePayload {
-			timestamp,
-			type_id,
-			message_stream_id: self.session.core.stream(),
-			data,
-		})
+	fn send(&mut self, frame: Frame, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
+		self.session.io.send(frame, data, timestamp, self.session.core.stream())
 	}
 
 	/// Tells the client the stream is complete. Send what the returned [`Io`] still holds, then
@@ -477,11 +446,7 @@ impl Player {
 	///
 	/// A client that already stopped is told nothing.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
-		if !self.session.closed() {
-			let now = RtmpTimestamp::from_elapsed(now).value;
-			self.session.io.respond(|link, _| api::complete_play(link, now))?;
-			self.session.io.end();
-		}
+		self.session.decide(Decision::Complete, now)?;
 		Ok(self.session.io)
 	}
 }

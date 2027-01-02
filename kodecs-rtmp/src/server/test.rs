@@ -1033,3 +1033,58 @@ fn fanout_borrows_audio_and_video_at_their_original_addresses() {
 		assert_eq!(io.outgoing_len(), 0);
 	}
 }
+
+/// Two partial chunks on different CSIDs survive split reads. An abort on
+/// CSID 2 cancels only the video. No encoder is involved in this fixture.
+#[test]
+fn control_abort_disposes_only_the_named_assembly() {
+	let mut publisher = greeted_publisher();
+	let mut input = vec![4, 0, 0, 1, 0, 0, 130, 9, 1, 0, 0, 0];
+	input.extend([0xa1; 128]);
+	input.extend([5, 0, 0, 2, 0, 0, 130, 8, 1, 0, 0, 0]);
+	input.extend([0xb2; 128]);
+	input.extend([2, 0, 0, 0, 0, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0, 4]);
+	input.extend([4, 0, 0, 3, 0, 0, 1, 9, 1, 0, 0, 0, 0xc3]);
+	input.extend([0xc5, 0xb2, 0xb2]);
+	let mut seen = Vec::new();
+	for part in reads(&input, &[140, 139, 5, 13, 14]) {
+		publisher.io().read(part).unwrap();
+		while let Some(message) = publisher.poll_message(NOW).unwrap() {
+			seen.push(message);
+		}
+		publisher.io().assert_bounded();
+		assert!(publisher.io().wants_read());
+	}
+	assert_eq!(
+		seen,
+		[
+			Message::Video {
+				data: Bytes::from_static(&[0xc3]),
+				timestamp: RtmpTimestamp::new(3)
+			},
+			Message::Audio {
+				data: Bytes::from_static(&[0xb2; 130]),
+				timestamp: RtmpTimestamp::new(2)
+			},
+		]
+	);
+}
+
+#[test]
+fn control_failure_releases_input_while_replies_are_flushed() {
+	let mut publisher = greeted_publisher();
+	let mut client = Client::default();
+	let mut bytes = client.encode(&Op::Ping(42));
+	// Leave a video unfinished before an invalid delta header on a new CSID.
+	bytes.extend([4, 0, 0, 0, 0, 0, 129, 9, 1, 0, 0, 0]);
+	bytes.extend([42; 128]);
+	bytes.push(0x8a);
+	publisher.io().read(&bytes).unwrap();
+	assert!(matches!(publisher.poll_message(NOW), Err(Error::Malformed(_))));
+	let io = publisher.io();
+	assert_eq!(io.core.buffered(), (0, 0, 0));
+	assert_eq!(io.core.input().stream_count(), 0);
+	io.assert_bounded();
+	assert!(!flush(io).is_empty());
+	assert!(!io.wants_read());
+}

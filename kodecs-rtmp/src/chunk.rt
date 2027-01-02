@@ -42,6 +42,8 @@ pub struct Run {
     received: usize,
     complete: bool,
     direct: bool,
+    ghost slot: { index < 256 },
+    ghost amount: { received ≤ header.length },
 }
 
 impl Run {
@@ -64,7 +66,9 @@ impl Run {
     }
 
     /// Counts the chunk streams in the order in which they came, so it is less than [`MAX_STREAMS`].
-    pub fn index(&self) -> usize {
+    pub fn index(&self) -> usize
+        ensures { result < 256 }
+    {
         self.index
     }
 
@@ -150,7 +154,7 @@ impl Decoder {
     /// Discard [`Decoder::consumed`] before the next call.
     pub fn next(&mut self, bytes: &[u8]) -> Result<Option<Run>, ChunkError>
         ensures { self.new.start ≤ length bytes.now }
-        ensures { (run : _) → result ≡ Ok (Some run) → run.start ≤ self.new.start }
+        ensures { (run : _) → result ≡ Ok (Some run) → (0 < self.new.start) × (run.start ≤ self.new.start) }
     {
         let mut complete = false;
         do {
@@ -234,7 +238,7 @@ impl Decoder {
 
     fn read(&mut self, input: &[u8]) -> Result<Option<Run>, ChunkError>
         ensures bounded { self.new.start ≤ length input.now }
-        ensures ordered { (run : _) → result ≡ Ok (Some run) → run.start ≤ self.new.start }
+        ensures ordered { (run : _) → result ≡ Ok (Some run) → (0 < self.new.start) × (run.start ≤ self.new.start) }
     {
         self.start = 0;
         if self.poisoned {
@@ -412,10 +416,10 @@ impl<'a> Reader<'a> {
         if format < EMPTY {
             header.field = self.three()?;
             // Only a full header has a time. The others have what to add to the last one.
-            header.timestamp = if format == FULL { header.field } else { header.timestamp.wrapping_add(header.field) };
+            header.timestamp = if format == FULL { header.field } else { crate::time::later(header.timestamp, header.field) };
         } else if !continues {
             // The next message without any change also comes as much later. The other chunks of a message add nothing.
-            header.timestamp = header.timestamp.wrapping_add(header.field);
+            header.timestamp = crate::time::later(header.timestamp, header.field);
         }
         if format < NO_LENGTH {
             header.length = self.three()?;
@@ -431,7 +435,7 @@ impl<'a> Reader<'a> {
                 header.timestamp = time;
             } else if format < EMPTY || !continues {
                 // The marker was added above in the place of this one. An encoder may send a smaller one, so this wraps.
-                header.timestamp = header.timestamp.wrapping_add(time.wrapping_sub(MARKER));
+                header.timestamp = crate::time::later(header.timestamp, crate::time::elapsed(time, MARKER));
             }
         }
         Some(())

@@ -1,0 +1,16 @@
+//! RTMP timestamps are whole milliseconds modulo 2^32 (section 4).
+
+#[inline]
+pub fn later(time: u32, delta: u32) -> u32 { time.wrapping_add(delta) }
+
+#[inline]
+pub fn elapsed(time: u32, start: u32) -> u32 { time.wrapping_sub(start) }
+
+/// A separation of exactly half a cycle has no shorter direction.
+#[inline]
+pub fn adjacent(time: u32, other: u32) -> Option<i32> {
+    let delta = elapsed(time, other);
+    if delta == 1 << 31 { return None; }
+    if delta == 0 { return Some(0); }
+    Some(if delta < 1 << 31 { 1 } else { -1 })
+}

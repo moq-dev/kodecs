@@ -79,7 +79,15 @@ pub struct Place {
     pub header: bool,
 }
 
-#[derive(Drop)]
+#[derive(Clone, Copy, Drop)]
+pub struct History {
+    slot: usize,
+    format: u8,
+    header: Header,
+    ghost valid: { slot < 5 },
+}
+
+#[derive(Clone, Copy, Drop)]
 pub struct Encoder {
     max_chunk: usize,
     // The first chunk of the last message on each chunk stream, including its format.
@@ -115,16 +123,26 @@ impl Encoder {
     /// header, which some peers need. `None` if it is longer than [`MAX_MESSAGE`], and then nothing changes.
     #[inline]
     pub fn encode(&mut self, timestamp: u32, kind: u8, stream: u32, length: usize, uncompressed: bool) -> Option<Headers> {
-        if length > MAX_MESSAGE {
-            return None;
-        }
+        let (headers, history) = self.plan(timestamp, kind, stream, length, uncompressed)?;
+        self.commit(history);
+        Some(headers)
+    }
+
+    /// The queue can still refuse a packet. Publish its history only after insertion.
+    #[inline]
+    pub fn commit(&mut self, history: History) {
+        self.previous[history.slot] = Some((history.format, history.header));
+    }
+
+    #[inline]
+    pub fn plan(&self, timestamp: u32, kind: u8, stream: u32, length: usize, uncompressed: bool) -> Option<(Headers, History)> {
+        if length > MAX_MESSAGE { return None; }
         let slot = slot_of(kind);
         // These numbers leave room for a basic header of one byte.
         let csid = slot as u8 + 2;
         let full = Header { timestamp, field: timestamp, length: length as u32, kind, stream };
         let (format, header) = if uncompressed { (FULL, full) } else { self.compress(slot, full) };
-        self.previous[slot] = Some((format, header));
-        Some(write(format, csid, header, self.max_chunk))
+        Some((write(format, csid, header, self.max_chunk), History { slot, format, header }))
     }
 
     /// Compress against the previous message on this chunk stream.
@@ -137,7 +155,7 @@ impl Encoder {
             return (FULL, full);
         }
         // RTMP timestamps are only ordered within half a 32-bit cycle.
-        let delta = full.timestamp.wrapping_sub(previous.timestamp);
+        let delta = crate::time::elapsed(full.timestamp, previous.timestamp);
         if delta >= 1 << 31 {
             return (FULL, full);
         }
@@ -181,7 +199,8 @@ fn write(format: u8, csid: u8, header: Header, size: usize) -> Headers
         continuation_len = 5;
     }
     let length = header.length as usize;
-    let wire_len = first_len + length + length.saturating_sub(1) / size * continuation_len;
+    let extra = if length > size { (length - 1) / size * continuation_len } else { 0 };
+    let wire_len = first_len + length + extra;
     Headers { first, first_len, continuation, continuation_len, size, wire_len }
 }
 

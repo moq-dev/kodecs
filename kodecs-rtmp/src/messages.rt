@@ -6,6 +6,21 @@ pub const AUDIO: u8 = 8;
 pub const VIDEO: u8 = 9;
 
 #[derive(Clone, Copy, Drop)]
+pub enum Frame { Audio, Video, Data }
+
+impl Frame {
+    #[inline]
+    pub fn from_kind(kind: u8) -> Option<Frame> {
+        match kind { AUDIO => Some(Frame::Audio), VIDEO => Some(Frame::Video), 18 => Some(Frame::Data), _ => None }
+    }
+
+    #[inline]
+    pub fn kind(self) -> u8 {
+        match self { Frame::Audio => AUDIO, Frame::Video => VIDEO, Frame::Data => 18 }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
 pub enum Bandwidth { Hard, Soft, Dynamic }
 
 #[derive(Clone, Copy, Drop)]
@@ -120,6 +135,11 @@ pub fn control_kind(control: Control) -> u8 {
 /// Why a session can't go on, or a reply has no bytes.
 #[derive(Clone, Copy, Drop)]
 pub enum Fault {
+    Blocked(crate::io::Blocked),
+    Chunk(crate::chunk::ChunkError),
+    Version,
+    Closed,
+    NoAppName,
     Amf0(Amf0Error),
     Message(MessageError),
     Encode(EncodeError),
@@ -135,15 +155,12 @@ pub enum Fault {
 pub enum Route<'a> {
     /// AMF3 data, which AMF0 can't be told from, and what we don't know.
     Skip,
-    /// Script data stays undecoded, so a value that we can't read ends nothing.
-    Data,
     Control(Control),
     Command(&'a str, u64, Value<'a>, Values<'a>),
 }
 
 pub fn route<'a>(kind: u8, data: &'a [u8]) -> Result<Route<'a>, Fault> {
     if kind == 15 { return Ok(Route::Skip); }
-    if kind == 18 { return Ok(Route::Data); }
     if let Some(body) = command_body(kind, data) {
         return match command(body) {
             Ok(Some((name, id, object, args))) => Ok(Route::Command(name, id, object, args)),

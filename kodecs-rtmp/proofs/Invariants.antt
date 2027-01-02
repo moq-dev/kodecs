@@ -13,7 +13,9 @@ from Rattle.kodecs_rtmp.crate.given use
     cases-amf0_encoded-given, cases-decode_chunks-given, cases-handshake-given, cases-put_properties-given,
     cases-put_properties-size-type, cases-put_value-size-type, cases-put_values-given, cases-put_values-size-type,
     cases-serializer-given,
-    chunk-follow-given, assembler-unchunk-given, assembler-impl-Assembler-trim-given, assembler-impl-Assembler-append-given,
+    transport-impl-Transport-poll_client-given,
+    transport-impl-Transport-poll_server-given,
+    transport-impl-Transport-next-given, chunk-follow-given, assembler-unchunk-given, assembler-impl-Assembler-collect-given,
     amf0-impl-Writer-ends-given
 from Rattle.kodecs_rtmp.specs use Sound
 from Rattle.kodecs_rtmp.specs.Parser use Through, Fields, Items, end
@@ -113,11 +115,8 @@ cases-decode_chunks = record {
 abbrev pub assembler-unchunk {𝓁} : assembler-unchunk-given {𝓁, _}
 assembler-unchunk = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
 
-abbrev pub assembler-impl-Assembler-trim {𝓁} : assembler-impl-Assembler-trim-given {𝓁, _}
-assembler-impl-Assembler-trim = record { parts = λ _. ⊤; parts-measure = λ now. length now.self.parts - now.i }
-
-abbrev pub assembler-impl-Assembler-append {𝓁} : assembler-impl-Assembler-append-given {𝓁, _}
-assembler-impl-Assembler-append = record { parts = λ _. ⊤; parts-measure = λ now. now.index + 1 - length now.self.parts }
+abbrev pub assembler-impl-Assembler-collect {𝓁} : assembler-impl-Assembler-collect-given {𝓁, _}
+assembler-impl-Assembler-collect = record { parts = λ now. (now.index < 256) × (length now.self.old.parts ≤ 256); parts-measure = λ now. now.index + 1 - length now.self.parts }
 
 abbrev pub amf0-impl-Writer-ends {𝓁} : amf0-impl-Writer-ends-given {𝓁, _}
 amf0-impl-Writer-ends = record { closing = λ _. ⊤; closing-measure = λ now. length now.self.«open» }
@@ -154,4 +153,27 @@ abbrev pub client-contains {𝓁} : client-contains-given {𝓁, _}
 client-contains = record {
   loop-first = λ now. now.from ≤ length now.code.now;
   loop-first-measure = λ now. length now.code - now.from;
+}
+
+abbrev pub transport-impl-Transport-next {𝓁} : transport-impl-Transport-next-given {𝓁, _}
+transport-impl-Transport-next = record {
+  runs = λ now.
+    (now.self.old.bytes ≡ now.args.self.old.bytes)
+    × (now.args.self.old.offset ≤ now.self.old.offset)
+    × (now.self.old.start ≤ now.self.old.offset)
+    × (now.self.old.offset ≤ length now.self.old.bytes)
+    × (length now.self.old.bytes ≤ 67108864);
+  runs-measure = λ now. length now.self.bytes - now.self.offset;
+}
+
+abbrev pub transport-impl-Transport-poll_client {𝓁} : transport-impl-Transport-poll_client-given {𝓁, _}
+transport-impl-Transport-poll_client = record {
+  messages = λ now. (now.self.old.start ≤ now.self.old.offset) × (now.self.old.offset ≤ length now.self.old.bytes) × (length now.self.old.bytes ≤ 67108864);
+  messages-measure = λ now. length now.self.bytes - now.self.offset;
+}
+
+abbrev pub transport-impl-Transport-poll_server {𝓁} : transport-impl-Transport-poll_server-given {𝓁, _}
+transport-impl-Transport-poll_server = record {
+  messages = λ now. (now.self.old.start ≤ now.self.old.offset) × (now.self.old.offset ≤ length now.self.old.bytes) × (length now.self.old.bytes ≤ 67108864);
+  messages-measure = λ now. length now.self.bytes - now.self.offset;
 }

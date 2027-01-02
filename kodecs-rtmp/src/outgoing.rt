@@ -1,0 +1,135 @@
+//! The one wire queue. It owns replies and headers. A media packet names an
+//! unordered slot in the caller's shared Bytes storage. Only this queue knows
+//! which packet is next or how much of it has gone out.
+use crate::io::{Blocked, Cursor};
+use crate::link::Link;
+use crate::serializer::Headers;
+ghost { from native.List use drop };
+
+#[derive(Drop)]
+pub enum Payload {
+    Reply(Vec<u8>),
+    Media(usize, Headers),
+}
+
+#[derive(Drop)]
+struct Packet {
+    wire_len: usize,
+    payload: Payload,
+    ghost nonempty: { 0 < wire_len },
+}
+
+#[derive(Drop)]
+pub struct Outgoing {
+    cursor: Cursor,
+    packets: Vec<Packet>,
+    done: usize,
+    ghost within: { done ≤ length packets },
+    ghost exact: { cursor.queued + cursor.offset ≡ specs.wire (drop done packets) },
+    ghost inside: { specs.inside cursor.offset (drop done packets) },
+}
+
+impl Outgoing {
+    pub fn new() -> Outgoing {
+        Outgoing { cursor: Cursor::new(), packets: Vec::new(), done: 0 }
+    }
+
+    pub fn readable(&self) -> Result<(), Blocked> { self.cursor.readable() }
+    pub fn read(&mut self) { self.cursor.read(); }
+    pub fn exhausted(&mut self) -> bool { self.cursor.exhausted() }
+    pub fn end(&mut self) { self.cursor.end(); }
+    #[inline]
+    pub fn ended(&self) -> bool { self.cursor.ended() }
+    #[inline]
+    pub fn queued(&self) -> u64 { self.cursor.queued() }
+    pub fn replies(&self) -> (u64, usize) { self.cursor.replies() }
+    #[inline]
+    pub fn offset(&self) -> usize { self.cursor.offset() }
+
+    /// Borrow all the information for one packet, including repeated headers.
+    #[inline]
+    pub fn packet(&self, index: usize) -> Option<&Payload> {
+        let at = self.done.saturating_add(index);
+        if at >= self.packets.len() { return None; }
+        Some(&self.packets[at].payload)
+    }
+
+    #[inline]
+    pub fn reserve(&mut self) -> Result<(), Blocked> {
+        if self.packets.len() == self.packets.capacity() {
+            self.packets.try_reserve(1).map_err(|_| Blocked::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
+    /// Commit the read barrier and the packet together. The caller reserved a slot
+    /// before starting the reply, so this operation never allocates.
+    #[inline]
+    fn push(&mut self, packet: Packet, reply: bool) -> Result<(), Blocked> {
+        let mut cursor = self.cursor;
+        cursor.queue(packet.wire_len, reply)?;
+        self.packets.push_within_capacity(packet).map_err(|_| Blocked::OutOfMemory)?;
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    pub fn reply(&mut self, data: Vec<u8>) -> Result<(), Blocked> {
+        if data.is_empty() { return Ok(()); }
+        self.reserve()?;
+        self.push(Packet { wire_len: data.len(), payload: Payload::Reply(data) }, true)
+    }
+
+    #[inline]
+    pub fn media(&mut self, link: &mut Link, slot: usize, timestamp: u32, kind: u8, stream: u32, length: usize)
+        -> Result<(), Blocked>
+    {
+        if self.ended() { return Err(Blocked::Ended); }
+        self.reserve()?;
+        let Some((headers, history)) = link.media(timestamp, kind, stream, length) else { return Err(Blocked::TooLong(length)) };
+        self.push(Packet { wire_len: headers.wire_len(), payload: Payload::Media(slot, headers) }, false)?;
+        link.commit(history);
+        Ok(())
+    }
+
+    /// Advance through at most one packet, returning its media slot exactly when
+    /// the last byte is sent. Never consume a prefix of an excessive count.
+    #[inline]
+    pub fn advance(&mut self, count: usize) -> Option<(usize, Option<usize>)>
+        ensures taken {
+            (used : _) → (slot : _) → result ≡ Some (used, slot) →
+            (self.new.cursor.queued + used ≡ self.old.cursor.queued) × (used ≤ count) × (0 < count → 0 < used)
+        }
+        ensures none { result ≡ None → self.old.cursor.queued < count }
+    {
+        if count as u64 > self.cursor.queued() { return None; }
+        if count == 0 { return Some((0, None)); }
+        let packet = &self.packets[self.done];
+        let (used, spent) = self.cursor.advance(packet.wire_len, count);
+        if !spent { return Some((used, None)); }
+        let slot = match &packet.payload {
+            Payload::Media(slot, _) => Some(*slot),
+            Payload::Reply(_) => None,
+        };
+        self.done += 1;
+        self.settle(slot.is_none());
+        Some((used, slot))
+    }
+
+    /// Release reply storage immediately. Move a live packet at most once per
+    /// retired packet, and reuse the allocation even after a complete drain.
+    #[inline]
+    fn settle(&mut self, reply: bool)
+        ensures { self.new.cursor ≡ self.old.cursor }
+    {
+        let left = self.packets.len() - self.done;
+        if left == 0 {
+            self.packets.clear();
+            self.done = 0;
+        } else if self.done >= left {
+            self.packets.drain(..self.done);
+            self.done = 0;
+        } else if reply && self.done != 0 {
+            self.packets[self.done - 1].payload = Payload::Reply(Vec::new());
+        }
+    }
+}

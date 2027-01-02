@@ -11,9 +11,9 @@ pub fn input_room(held: usize, added: usize) -> bool
 }
 
 #[derive(Clone, Copy, Drop)]
-pub enum Blocked { Ended, Unpolled, Unsent, Replies }
+pub enum Blocked { Ended, Closed, Unpolled, Unsent, Replies, OutOfMemory, TooLong(usize) }
 
-#[derive(Drop)]
+#[derive(Clone, Copy, Drop)]
 pub struct Cursor {
     offset: usize,
     queued: u64,
@@ -71,6 +71,7 @@ impl Cursor {
 
     pub fn replies(&self) -> (u64, usize) { (self.barrier, self.pending) }
 
+    #[inline]
     pub fn queue(&mut self, len: usize, reply: bool) -> Result<(), Blocked>
         ensures added { result ≡ Ok tt → self.new.queued ≡ self.old.queued + len }
         ensures kept { (why : _) → result ≡ Err why → self.new.queued ≡ self.old.queued }
@@ -90,12 +91,8 @@ impl Cursor {
 
     // Advance only on a confirmed write. Return the number taken and whether
     // the packet is spent, so exactly its data can be released.
-    pub fn advance(&mut self, packet: usize, count: usize) -> (usize, bool) {
-        if packet <= self.offset || count as u64 > self.queued { return (0, false); }
-        self.consume(packet, count)
-    }
-
-    fn consume(&mut self, packet: usize, count: usize) -> (usize, bool)
+    #[inline]
+    pub fn advance(&mut self, packet: usize, count: usize) -> (usize, bool)
         requires { (self.old.offset < packet) × (count ≤ self.old.queued) }
         ensures taken { (result.0 ≤ count) × (self.new.queued + result.0 ≡ self.old.queued) × (0 < count → 0 < result.0) }
         ensures spent { result.1 ≡ true → (self.old.offset + result.0 ≡ packet) × (self.new.offset ≡ 0) }

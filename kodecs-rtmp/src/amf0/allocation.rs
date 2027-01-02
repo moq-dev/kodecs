@@ -8,7 +8,7 @@ use std::cell::Cell;
 
 thread_local! {
 	#[cfg(test)]
-	static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+	static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
 	static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
@@ -25,7 +25,14 @@ pub struct Counting;
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		#[cfg(test)]
-		if FAIL_NEXT.try_with(|fail| fail.replace(false)).unwrap_or(false) {
+		if FAIL_AFTER
+			.try_with(|fail| {
+				let Some(left) = fail.get() else { return false };
+				fail.set(left.checked_sub(1));
+				left == 0
+			})
+			.unwrap_or(false)
+		{
 			return std::ptr::null_mut();
 		}
 		let ptr = unsafe { System.alloc(layout) };
@@ -57,10 +64,25 @@ static ALLOCATOR: Counting = Counting;
 /// Refuse the next allocation on this thread, and verify the operation attempted one.
 #[cfg(test)]
 pub(crate) fn fail_next<T>(run: impl FnOnce() -> T) -> T {
-	FAIL_NEXT.set(true);
-	let result = run();
-	assert!(!FAIL_NEXT.replace(false), "no allocation attempted");
+	let (result, failed) = fail_after(0, run);
+	assert!(failed, "no allocation attempted");
 	result
+}
+
+/// Fail one allocation after `before` successes. The flag distinguishes the
+/// last injected failure from a complete run that needed no more allocations.
+#[cfg(test)]
+pub(crate) fn fail_after<T>(before: usize, run: impl FnOnce() -> T) -> (T, bool) {
+	struct Reset;
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			FAIL_AFTER.set(None);
+		}
+	}
+	let _reset = Reset;
+	FAIL_AFTER.set(Some(before));
+	let result = run();
+	(result, FAIL_AFTER.get().is_none())
 }
 
 /// Run `run`, returning the peak heap it held on this thread. Not reentrant.

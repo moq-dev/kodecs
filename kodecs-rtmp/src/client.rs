@@ -101,7 +101,8 @@ pub use self::connected::Connected;
 
 use self::session::{Accepted, Opening, Outcome, Stream};
 use crate::amf0::Amf0Value;
-use crate::api;
+use crate::api::Frame;
+#[cfg(test)]
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
@@ -331,29 +332,26 @@ impl Publisher {
 	/// Fails with [`Error::Ended`] once [`poll_status`](Self::poll_status) failed, and with
 	/// [`Error::MessageTooLong`] past 16,777,215 bytes, which queues nothing.
 	pub fn send_video(&mut self, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.send(9, data, timestamp)
+		self.send(Frame::Video, data, timestamp)
 	}
 
 	/// Queues an audio message, whose `data` is an FLV audio tag body. Fails as
 	/// [`send_video`](Self::send_video) does.
 	pub fn send_audio(&mut self, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.send(8, data, timestamp)
+		self.send(Frame::Audio, data, timestamp)
 	}
 
 	/// Queues a data message such as `@setDataFrame("onMetaData", ...)`, whose `data` is AMF0
 	/// values from [`amf0::serialize`](crate::amf0::serialize) or relayed from another
 	/// connection. Fails as [`send_video`](Self::send_video) does.
 	pub fn send_data(&mut self, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.send(18, data, timestamp)
+		self.send(Frame::Data, data, timestamp)
 	}
 
-	fn send(&mut self, type_id: u8, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.stream.io.send(MessagePayload {
-			timestamp,
-			type_id,
-			message_stream_id: self.stream.core.stream(),
-			data,
-		})
+	fn send(&mut self, frame: Frame, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
+		self.stream
+			.io
+			.send(frame, data, timestamp, Some(self.stream.core.stream()))
 	}
 
 	/// Tells the server the publish is over. Send what the returned [`Io`] still holds, then close
@@ -361,10 +359,12 @@ impl Publisher {
 	/// [`Error::Limit`] when the final protocol reply would exceed the pending
 	/// reply limit.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
-		let id = self.stream.core.stream();
 		let now = RtmpTimestamp::from_elapsed(now).value;
-		self.stream.io.respond(|link, _| api::close(link, id, now))?;
-		self.stream.io.end();
+		self.stream
+			.io
+			.core
+			.finish(&self.stream.core, now)
+			.map_err(|fault| self.stream.io.error(fault))?;
 		Ok(self.stream.io)
 	}
 }
@@ -433,8 +433,8 @@ impl Player {
 	/// The next message the server sent, or `None` until more is read. AMF3 data messages
 	/// (type 15) are skipped. Fails with [`Error::Status`] once the server fails the playback.
 	///
-	/// A message can share the memory of everything that was read with it, so copy the data of
-	/// one kept past the next few reads.
+	/// A received payload owns its bytes with at most one header’s worth of extra storage.
+	/// It can be retained or shared across viewers without copying.
 	pub fn poll_message(&mut self, now: Duration) -> Result<Option<Message>, Error> {
 		self.stream.poll(now)
 	}

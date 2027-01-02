@@ -7,11 +7,14 @@ mod owned;
 pub(crate) use self::deserialization_errors::MessageDeserializationError;
 #[cfg(any(test, feature = "fuzz"))]
 pub(crate) use self::owned::{PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
+#[cfg(any(test, feature = "fuzz"))]
 use crate::time::RtmpTimestamp;
+#[cfg(any(test, feature = "fuzz"))]
 use bytes::Bytes;
 
 /// A message between chunks and a session, in either direction.
-#[cfg_attr(any(test, feature = "fuzz"), derive(Debug, PartialEq))]
+#[cfg(any(test, feature = "fuzz"))]
+#[derive(Debug, PartialEq)]
 pub(crate) struct MessagePayload {
 	pub(crate) timestamp: RtmpTimestamp,
 	/// The RTMP message type ID, such as 8 for audio or 20 for an AMF0 command.

@@ -4,7 +4,7 @@ use crate::capabilities::number;
 use crate::assembler::Assembler;
 use crate::connection::Flow;
 use crate::messages::{control_kind, encode_control, Control, Fault, MessageError};
-use crate::serializer::{Encoder, Headers};
+use crate::serializer::{Encoder, Headers, History};
 use core::mem;
 
 const COMMAND: u8 = 20;
@@ -38,7 +38,7 @@ fn text(value: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     encode(Value::Utf8String(value), 0, out)
 }
 
-fn field(name: &str, value: Value<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+pub fn field(name: &str, value: Value<'_>, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     encode_string(name, out)?;
     encode(value, 0, out)
 }
@@ -190,10 +190,20 @@ impl Link {
         frame(&headers, data, &mut self.out).map_err(|error| Fault::Message(error))
     }
 
-    /// The headers of media, whose data the caller sends without a copy. `None` if it is too long, and then nothing changes.
+    /// Stage an entire reply group, including its compression and flow history.
+    /// Only replace the live link once the queue has accepted the complete group.
+    pub fn stage(&self) -> Link {
+        Link { encoder: self.encoder, flow: self.flow, out: Vec::new() }
+    }
+
     #[inline]
-    pub fn media(&mut self, timestamp: u32, kind: u8, stream: u32, length: usize) -> Option<Headers> {
-        self.encoder.encode(timestamp, kind, stream, length, false)
+    pub fn media(&self, timestamp: u32, kind: u8, stream: u32, length: usize) -> Option<(Headers, History)> {
+        self.encoder.plan(timestamp, kind, stream, length, false)
+    }
+
+    #[inline]
+    pub fn commit(&mut self, history: History) {
+        self.encoder.commit(history);
     }
 
     pub fn receive(&mut self, count: u32) {
@@ -204,6 +214,8 @@ impl Link {
     pub fn announced(&self) -> Option<u32> {
         self.flow.announced()
     }
+
+    pub fn due(&self) -> bool { self.flow.due() }
 
     /// Appends an acknowledgement if the peer's window is due.
     pub fn acknowledge(&mut self, now: u32) -> Result<(), Fault> {

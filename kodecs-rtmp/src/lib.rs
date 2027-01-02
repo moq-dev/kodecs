@@ -32,7 +32,7 @@
 //! # Implementation
 //!
 //! Rattle proves termination and absence of panics in the 64-bit MIR for the
-//! wire formats, session transitions, flow control and I/O accounting.
+//! wire formats, session transitions, input assembly and the outgoing queue.
 //! Tests check the generated Rust against the
 //! interpreter. Its private runtime must preserve slice lifetimes, layout and
 //! unique ownership of transferred vectors, including their lengths and capacities.
@@ -41,7 +41,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 #![warn(unreachable_pub, unnameable_types)]
 // mir2rs emits the generated translation and runtime into private modules.
-// Rattle proves its MIR, while the handwritten protocol and session shells remain safe Rust.
+// Rattle proves its MIR, while the public type and shared byte adapters remain safe Rust.
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 #[cfg(test)]

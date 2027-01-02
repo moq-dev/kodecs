@@ -7,7 +7,7 @@ Networking-agnostic [RTMP](https://en.wikipedia.org/wiki/Real-Time_Messaging_Pro
 
 Neither touches a socket or a clock. Drive every state the same way: write what its `Io` holds, read the socket into it, and poll with the time elapsed. The handshake, chunking, acknowledgements, and pings happen inside. A peer that never reads its replies stalls instead of growing memory.
 
-Queue a frame for multiple viewers by cloning its `Bytes`. Each viewer's `Io::outgoing_slices` borrows the same payload between its own RTMP chunk headers. Pass those slices to `write_vectored`, call `Io::sent` with the number of bytes written, and check `Io::outgoing_len` before queueing more for a slow viewer. This measures wire bytes. A small received frame can pin the entire input buffer, so copy it once before cloning it if it may wait a long time.
+Queue a frame for multiple viewers by cloning its `Bytes`. Each viewer's `Io::outgoing_slices` borrows the same payload between its own RTMP chunk headers. Pass those slices to `write_vectored`, call `Io::sent` with the number of bytes written, and check `Io::outgoing_len` before queueing more for a slow viewer. This measures wire bytes. A slice supplied by the application may retain a larger allocation. Received frames take ownership of their own payload and at most one header’s worth of extra bytes.
 
 [`src/server.rs`](src/server.rs) and [`src/client.rs`](src/client.rs) open with the whole loop. Coming from the older sessions, see [MIGRATE.md](MIGRATE.md).
 
@@ -18,13 +18,18 @@ Licensed under [MIT](LICENSE), as the upstream crates are.
 
 ## Rattle proof boundary
 
-AMF0, chunk and header planning, the assembly of split messages, the simple handshake,
-session state machines, Enhanced RTMP capability parsing, flow control, and wire byte accounting
-are native Rattle cores. Rattle proves termination and panic freedom for their 64-bit `core` and
-`alloc` MIR. The Rust shell selects the `connect` properties, stores input and whole messages,
-and queues each outgoing payload with its headers. Tests check that the cursor counts the
-unsent bytes in that queue, including after short writes. The generated `mir2rs` translation
-and runtime contain unsafe implementation details and are tested, as are `rustc`, the Rust shell,
-and 32-bit target builds. The wire cores have interpreter parity and allocation tests.
-Session, flow-control, capability, and I/O cores are covered by Rust, klaw, fuzz, conformance, and
-FFmpeg interoperability suites.
+The native Rattle transport drives both sessions from the simple handshake through
+shutdown. It owns input, interleaved chunk assembly, flow control, AMF0 command
+encoding and one outgoing queue. It reserves space before sending and commits
+a reply group and its compressed header history together.
+
+Rattle proves termination and panic freedom for the 64-bit MIR. Attached specs
+bound unread input, chunk streams, outstanding message declarations and pending
+replies. They also relate the outgoing cursor to the sum of the remaining packet
+lengths, including after a short write.
+
+The Rust adapters expose public types, traverse application property maps and
+hold shared `Bytes` handles by slot. They turn each packet into a batch of
+`IoSlice` views. Tests check this boundary and the generated Rust, including
+its unsafe runtime and 32-bit builds, with interpreter cases, wire fixtures,
+allocation failure injection, klaw histories and FFmpeg interoperability.

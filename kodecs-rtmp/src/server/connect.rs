@@ -50,17 +50,24 @@ impl fmt::Debug for Connect {
 	}
 }
 
+#[cfg(test)]
 impl Connect {
 	/// Reads `connect`'s command object, or `None` when it names no application.
 	pub(crate) fn parse(object: api::Value<'_>) -> Result<Option<Self>, api::Amf0Error> {
-		Ok(api::connect_info(object)?.map(|info| Self {
-			app: info.app.to_owned(),
-			tc_url: info.tc_url.map(str::to_owned),
+		Ok(api::connect_info(object)?.map(Self::from_info))
+	}
+}
+
+impl Connect {
+	pub(super) fn from_info(info: api::ConnectInfo) -> Self {
+		Self {
+			app: info.app,
+			tc_url: info.tc_url,
 			caps_ex: info.caps,
 			video_fourccs: FourCcSupport::new(info.video),
 			audio_fourccs: FourCcSupport::new(info.audio),
 			object_encoding: f64::from_bits(info.encoding),
-		}))
+		}
 	}
 }
 

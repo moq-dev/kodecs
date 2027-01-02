@@ -18,6 +18,7 @@
 //! assert_eq!(after.cmp_adjacent(RtmpTimestamp::new(0x8000_0000)), None);
 //! ```
 
+use crate::api;
 use std::cmp::Ordering;
 use std::ops::{Add, Sub};
 use std::time::Duration;
@@ -41,11 +42,7 @@ impl RtmpTimestamp {
 	/// apart. The comparison assumes a separation of at most 2<sup>31</sup> - 1 milliseconds.
 	/// It can be cyclic across a wider span, so unwrap timestamps before sorting such a span.
 	pub fn cmp_adjacent(&self, other: Self) -> Option<Ordering> {
-		let delta = self.value.wrapping_sub(other.value) as i32;
-		match delta {
-			i32::MIN => None,
-			_ => Some(delta.cmp(&0)),
-		}
+		api::adjacent(self.value, other.value).map(|delta| delta.cmp(&0))
 	}
 
 	/// Converts elapsed time to whole milliseconds modulo 2^32.
@@ -64,7 +61,7 @@ impl Add for RtmpTimestamp {
 
 	fn add(self, other: RtmpTimestamp) -> Self {
 		RtmpTimestamp {
-			value: self.value.wrapping_add(other.value),
+			value: api::later(self.value, other.value),
 		}
 	}
 }
@@ -74,7 +71,7 @@ impl Add<u32> for RtmpTimestamp {
 
 	fn add(self, other: u32) -> Self {
 		RtmpTimestamp {
-			value: self.value.wrapping_add(other),
+			value: api::later(self.value, other),
 		}
 	}
 }
@@ -84,7 +81,7 @@ impl Sub for RtmpTimestamp {
 
 	fn sub(self, other: RtmpTimestamp) -> Self {
 		RtmpTimestamp {
-			value: self.value.wrapping_sub(other.value),
+			value: api::elapsed(self.value, other.value),
 		}
 	}
 }
@@ -94,7 +91,7 @@ impl Sub<u32> for RtmpTimestamp {
 
 	fn sub(self, other: u32) -> Self {
 		RtmpTimestamp {
-			value: self.value.wrapping_sub(other),
+			value: api::elapsed(self.value, other),
 		}
 	}
 }

@@ -156,6 +156,11 @@ impl Error {
 	pub(crate) fn fault(fault: api::Fault, data: &[u8]) -> Self {
 		use api::MessageError;
 		match fault {
+			api::Fault::Blocked(why) => Self::blocked(why),
+			api::Fault::Chunk(error) => ChunkDeserializationError::from(error).into(),
+			api::Fault::NoAppName => Self::NoAppName,
+			api::Fault::Version => Self::Version,
+			api::Fault::Closed => Self::Closed,
 			api::Fault::Amf0(error) => MessageDeserializationError::from(Values::error(data, error)).into(),
 			api::Fault::Message(MessageError::OutOfMemory) => Self::OutOfMemory,
 			api::Fault::Message(MessageError::Invalid) => MessageDeserializationError::InvalidMessageFormat.into(),

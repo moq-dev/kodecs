@@ -104,6 +104,17 @@ impl Handshake {
         Ok(())
     }
 
+    /// The prefix of a read that belongs to the handshake. Leave any
+    /// following chunks in the transport's input buffer.
+    pub fn needed(&self) -> usize {
+        match self.stage {
+            Stage::Start | Stage::Version => 1 + 2 * PACKET,
+            Stage::Packet1 => (2 * PACKET).saturating_sub(self.input.len()),
+            Stage::Packet2 => PACKET.saturating_sub(self.input.len()),
+            Stage::Finished => 0,
+        }
+    }
+
     /// Reads peer bytes, appending the packet 1 echo and reporting completion.
     pub fn process(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<bool, HandshakeError> {
         let mut rest = bytes;
@@ -124,6 +135,15 @@ impl Handshake {
                     rest = after;
                 }
             }
+        }
+        // Reserve both packets, including an echo completed by this read,
+        // before advancing either buffer or the stage.
+        let first = if matches!(self.stage, Stage::Start) { PACKET + 1 } else { 0 };
+        let echo = !matches!(self.stage, Stage::Packet2) && self.input.len().saturating_add(rest.len()) >= PACKET;
+        let write = first + if echo { PACKET } else { 0 };
+        out.try_reserve(write).map_err(|_| HandshakeError::OutOfMemory)?;
+        self.input.try_reserve(rest.len()).map_err(|_| HandshakeError::OutOfMemory)?;
+        if let Stage::Start | Stage::Version = self.stage {
             self.start(out)?;
             self.stage = Stage::Packet1;
         }

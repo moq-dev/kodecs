@@ -2,7 +2,7 @@
 //! from the distance to the next acknowledgement, which can span a wrap.
 use crate::messages::{Bandwidth, Control};
 
-#[derive(Drop)]
+#[derive(Clone, Copy, Drop)]
 pub struct Flow {
     received: u32,
     since_ack: u32,
@@ -21,8 +21,10 @@ impl Flow {
         self.since_ack = self.since_ack.saturating_add(count);
     }
 
+    pub fn due(&self) -> bool { self.window != 0 && self.since_ack >= self.window }
+
     pub fn acknowledge(&mut self) -> Option<u32> {
-        if self.window == 0 || self.since_ack < self.window { return None; }
+        if !self.due() { return None; }
         self.since_ack = 0;
         Some(self.received)
     }
