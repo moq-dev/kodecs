@@ -12,16 +12,15 @@ struct Input {
 	luma: (usize, usize),
 }
 
-/// From 1280x720 to these heights, or to 16x10, whose windows have hundreds of samples.
-fn setup(height: usize, filter: Filter) -> Input {
-	let input = Size {
-		width: 1280,
-		height: 720,
-	};
-	let output = Size {
+/// A 16:9 NV12 picture rounded down to an even width (16x10 for the thumbnail).
+fn size(height: usize) -> Size {
+	Size {
 		width: height * 16 / 9 / 2 * 2,
 		height,
-	};
+	}
+}
+
+fn setup(input: Size, output: Size, filter: Filter) -> Input {
 	let luma = (input.width * input.height, output.width * output.height);
 	Input {
 		scaler: YuvScaler::new(input, output, filter).unwrap(),
@@ -35,11 +34,32 @@ fn setup(height: usize, filter: Filter) -> Input {
 }
 
 fn setup_bilinear(height: usize) -> Input {
-	setup(height, Filter::Bilinear)
+	setup(HD, size(height), Filter::Bilinear)
 }
 
 fn setup_catmull_rom(height: usize) -> Input {
-	setup(height, Filter::CatmullRom)
+	setup(HD, size(height), Filter::CatmullRom)
+}
+
+fn setup_mitchell(height: usize) -> Input {
+	setup(HD, size(height), Filter::Mitchell)
+}
+
+fn setup_lanczos3(height: usize) -> Input {
+	setup(HD, size(height), Filter::Lanczos3)
+}
+
+#[derive(Clone, Copy)]
+struct Upscale(usize, Filter);
+
+impl std::fmt::Display for Upscale {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}p-{:?}", self.0, self.1)
+	}
+}
+
+fn setup_upscale(Upscale(height, filter): Upscale) -> Input {
+	setup(size(height), HD, filter)
 }
 
 fn run(input: &mut Input) -> u8 {
@@ -61,13 +81,36 @@ fn run(input: &mut Input) -> u8 {
 	input.dst[0]
 }
 
-#[bench(args = [10, 360, 1080], setup = setup_bilinear)]
+#[bench(args = [10, 180, 360, 1080], setup = setup_bilinear)]
 fn bilinear(input: &mut Input) -> u8 {
 	run(input)
 }
 
-#[bench(args = [10, 360, 1080], setup = setup_catmull_rom)]
+#[bench(args = [10, 180, 360, 1080], setup = setup_catmull_rom)]
 fn catmull_rom(input: &mut Input) -> u8 {
+	run(input)
+}
+
+#[bench(args = [180, 360], setup = setup_mitchell)]
+fn mitchell(input: &mut Input) -> u8 {
+	run(input)
+}
+
+#[bench(args = [180, 360], setup = setup_lanczos3)]
+fn lanczos3(input: &mut Input) -> u8 {
+	run(input)
+}
+
+fn upscales() -> impl Iterator<Item = Upscale> {
+	[180, 360].into_iter().flat_map(|height| {
+		[Filter::Bilinear, Filter::CatmullRom, Filter::Mitchell, Filter::Lanczos3]
+			.into_iter()
+			.map(move |filter| Upscale(height, filter))
+	})
+}
+
+#[bench(args = upscales(), setup = setup_upscale)]
+fn to_720(input: &mut Input) -> u8 {
 	run(input)
 }
 

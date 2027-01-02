@@ -3,6 +3,7 @@ use crate::image::{Size, Error, Packed, Plane, PlaneMut, Format, Source, Target,
 use crate::scale;
 
 /// Pixel-centred convolution. The footprint grows with the reduction and is cut off at the borders.
+/// An axis whose length stays the same is always copied exactly.
 #[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Filter {
@@ -10,6 +11,10 @@ pub enum Filter {
     Bilinear,
     /// Keys' cubic with a = -1/2, which is sharper and reaches twice as far.
     CatmullRom,
+    /// Mitchell-Netravali cubic (B = C = 1/3), with less ringing than Catmull-Rom.
+    Mitchell,
+    /// Three-lobe windowed sinc, reaching three samples in either direction.
+    Lanczos3,
 }
 
 // AV1 codes the length of each side minus one in sixteen bits.
@@ -72,12 +77,15 @@ struct Axis<T> {
 
 impl Axis<i32> {
     fn new(dst: usize, taps: usize) -> Result<Self, Error> {
+        // A window spans at most ceil(6 * max(src, dst) / dst) samples.
+        // Include one rounding sample per output and bound the whole allocation on wasm32.
         let len = dst.checked_mul(taps).ok_or(Error::Dimensions)?;
+        if len > 7 * MAX_SIDE { return Err(Error::Dimensions); }
         Ok(Self { taps, starts: zeros(dst)?, weights: zeros(len)? })
     }
 
-    fn weigh(&mut self, src: usize, cubic: bool, wide: bool) -> u32 {
-        scale::weigh(src, self.starts.len(), cubic, self.taps, self.starts.as_mut_slice(), self.weights.as_mut_slice(), wide)
+    fn weigh(&mut self, src: usize, filter: Filter, wide: bool) -> Result<u32, Error> {
+        scale::weigh(src, self.starts.len(), filter, self.taps, self.starts.as_mut_slice(), self.weights.as_mut_slice(), wide)
     }
 
     fn narrow(self) -> Result<Axis<i16>, Error> {
@@ -106,15 +114,15 @@ struct Plan {
 impl Plan {
     fn new(src: Size, dst: Size, filter: Filter) -> Result<Plan, Error> {
         if !valid(src, false) || !valid(dst, false) { return Err(Error::Dimensions); }
-        let (cubic, gain) = match filter { Filter::Bilinear => (false, 1u64), Filter::CatmullRom => (true, 2u64) };
-        let tx = scale::count_taps(src.width, dst.width, cubic);
-        let ty = scale::count_taps(src.height, dst.height, cubic);
+        let gain = if filter == Filter::Bilinear { 1u64 } else { 2u64 };
+        let tx = scale::count_taps(src.width, dst.width, filter);
+        let ty = scale::count_taps(src.height, dst.height, filter);
         if tx == 0 || ty == 0 || tx > MAX_SIDE || ty > MAX_SIDE { return Err(Error::Dimensions); }
         let mut order = choose(src, dst, tx, ty, true);
         let mut x = Axis::new(dst.width, tx)?;
         let mut y = Axis::new(dst.height, ty)?;
         if order == Order::Bands {
-            let error = x.weigh(src.width, cubic, false) as u64 + y.weigh(src.height, cubic, false) as u64;
+            let error = x.weigh(src.width, filter, false)? as u64 + y.weigh(src.height, filter, false)? as u64;
             // Each axis has zero total weight error, so centre bytes on 127.5. Bound the other filter's
             // absolute sum by its gain, including half a Q6 unit of intermediate rounding.
             if gain * (255 * error + (1 << 20)) < 2 << 26 {
@@ -123,8 +131,8 @@ impl Plan {
             order = choose(src, dst, tx, ty, false);
         }
         // Reuse both allocations if the Q14 error budget forced the switch to Q26.
-        x.weigh(src.width, cubic, true);
-        y.weigh(src.height, cubic, true);
+        x.weigh(src.width, filter, true)?;
+        y.weigh(src.height, filter, true)?;
         let passes = if order == Order::Horizontal { Passes::Lines(x, y, true) } else { Passes::Lines(y, x, false) };
         Ok(Plan { src, dst, passes })
     }

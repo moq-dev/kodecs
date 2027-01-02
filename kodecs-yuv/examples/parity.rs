@@ -10,7 +10,7 @@ use kodecs_yuv::*;
 mod outputs;
 
 /// The losing intermediate has 2^32 pixels. Evaluate the one-dimensional reference
-/// once: complementary pairs average to 127.5 for either symmetric filter.
+/// once: complementary pairs average to 127.5 for every symmetric filter.
 fn extreme_aspects() {
 	const N: usize = 1 << 16;
 	let wide = Size { width: N, height: 1 };
@@ -18,7 +18,7 @@ fn extreme_aspects() {
 	let input: Vec<u8> = (0..N).flat_map(|i| [i as u8, (i % 2) as u8 * 255, 173]).collect();
 	let mut pixels = vec![0; input.len()];
 	for (src, dst) in [(wide, tall), (tall, wide)] {
-		for filter in [Filter::Bilinear, Filter::CatmullRom] {
+		for filter in [Filter::Bilinear, Filter::CatmullRom, Filter::Mitchell, Filter::Lanczos3] {
 			pixels.fill(0);
 			let mut scaler = PackedScaler::new(src, dst, filter).unwrap();
 			scaler
@@ -42,16 +42,45 @@ fn extreme_aspects() {
 	}
 }
 
-/// FNV-1a of every output, in order.
+fn identity() {
+	let size = Size { width: 33, height: 17 };
+	let src: Vec<u8> = (0..33 * 17 * 3).map(|i| (i * 97) as u8).collect();
+	for filter in [Filter::Bilinear, Filter::CatmullRom, Filter::Mitchell, Filter::Lanczos3] {
+		let mut dst = vec![0; src.len()];
+		PackedScaler::new(size, size, filter)
+			.unwrap()
+			.scale(
+				Plane { data: &src, stride: 99 },
+				Plane {
+					data: &mut dst,
+					stride: 99,
+				},
+				Packed::Rgb,
+			)
+			.unwrap();
+		assert_eq!(dst, src);
+	}
+}
+
+/// FNV-1a of every output, in order. Keep the original digest fixed.
 const DIGEST: u64 = 11_944_592_893_429_304_401;
 
-fn check() {
-	extreme_aspects();
+fn digest(filters: &[Filter]) -> u64 {
 	let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-	for &byte in outputs::outputs().iter().flatten() {
+	for &byte in outputs::outputs(filters).iter().flatten() {
 		digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
 	}
-	assert_eq!(digest, DIGEST);
+	digest
+}
+
+fn check() {
+	identity();
+	extreme_aspects();
+	assert_eq!(digest(&[Filter::Bilinear, Filter::CatmullRom]), DIGEST);
+	assert_eq!(
+		digest(&[Filter::Mitchell, Filter::Lanczos3]),
+		12_634_823_342_318_554_914
+	);
 }
 
 fn main() {

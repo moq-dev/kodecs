@@ -1,5 +1,8 @@
 pub mod Allows
-from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌, ◌<◌
+from RattleIntegers.Integer use ℤ, pos, magnitude, ◌+ℤ◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
 
@@ -17,3 +20,19 @@ HasPairs format pairs y u v =
 
 abbrev pub HasBlock : (format pair y u v : ℕ) → Type 0
 HasBlock format pair y u v = HasPairs format (pair + 16) y u v
+
+abbrev pub total : List ℤ → ℤ
+total [] = pos 0
+total (w ∷ rest) = w +ℤ total rest
+
+abbrev pub mass : List ℤ → ℕ
+mass [] = 0
+mass (w ∷ rest) = magnitude w + mass rest
+
+-- The exact DC gain and the absolute sum against bytes and signed Q6
+-- intermediates. Include both rounding biases before each right shift.
+abbrev pub Bounded : List ℤ → Bool → Type 0
+Bounded ws false = (total ws ≡ pos 16384) × (mass ws ≤ 32768)
+    × (255 * mass ws + 128 < 32768 * 256) × (32768 * mass ws + 524288 < 2147483648)
+Bounded ws true = (total ws ≡ pos 67108864) × (mass ws ≤ 134217728)
+    × (255 * mass ws + 524288 < 32768 * 1048576) × (32768 * mass ws + 2147483648 < 9223372036854775808)

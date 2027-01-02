@@ -25,11 +25,11 @@ fuzz_target!(|data: &[u8]| {
 		return;
 	}
 	let (mut input, mut output) = (size([w, w2], [h, h2]), size([x, x2], [y, y2]));
-	let filter = if f & 1 == 0 { Filter::Bilinear } else { Filter::CatmullRom };
-	let layout = [Packed::Rgb, Packed::Rgba, Packed::Bgra][f as usize / 2 % 3];
+	let filter = [Filter::Bilinear, Filter::CatmullRom, Filter::Mitchell, Filter::Lanczos3][f as usize % 4];
+	let layout = [Packed::Rgb, Packed::Rgba, Packed::Bgra][f as usize / 4 % 3];
 	let channels = if layout == Packed::Rgb { 3 } else { 4 };
 	// Mostly even sides, which 4:2:0 needs, and strides and lengths that mostly do.
-	if f & 8 == 0 {
+	if f & 16 == 0 {
 		for side in [&mut input.width, &mut input.height, &mut output.width, &mut output.height] {
 			*side = side.next_multiple_of(2);
 		}

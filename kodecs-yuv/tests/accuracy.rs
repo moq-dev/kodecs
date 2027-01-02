@@ -2,6 +2,9 @@
 
 use kodecs_yuv::*;
 
+mod reference;
+use reference::FILTERS;
+
 fn plane<B>(data: B, stride: usize) -> Plane<B> {
 	Plane { data, stride }
 }
@@ -166,12 +169,7 @@ fn weights(x: usize, src: usize, dst: usize, filter: Filter) -> Vec<(usize, f64)
 	}
 	let sample = (src as f64 / dst as f64).max(1.);
 	let centre = (x as f64 + 0.5) * src as f64 / dst as f64;
-	let kernel = |t: f64| match filter {
-		Filter::Bilinear => (1. - t).max(0.),
-		_ if t < 1. => 1.5 * t.powi(3) - 2.5 * t.powi(2) + 1.,
-		_ if t < 2. => -0.5 * t.powi(3) + 2.5 * t.powi(2) - 4. * t + 2.,
-		_ => 0.,
-	};
+	let kernel = |t| reference::kernel(filter, t);
 	let all: Vec<_> = (0..src)
 		.map(|i| (i, kernel((i as f64 + 0.5 - centre).abs() / sample)))
 		.filter(|w| w.1 != 0.)
@@ -211,7 +209,7 @@ fn check_plane(
 /// Enlarging, reducing a little or a lot, single axes, no change, and sides around the 16 and 32 of the vector blocks.
 #[test]
 fn planar_filters() {
-	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+	for filter in FILTERS {
 		let mut errors = Errors::default();
 		for (input, output) in [
 			(Size { width: 2, height: 2 }, Size { width: 14, height: 10 }),
@@ -308,7 +306,7 @@ fn planar_filters() {
 /// Packed pixels may have odd sides, and alpha is a channel like the others.
 #[test]
 fn packed_filters() {
-	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+	for filter in FILTERS {
 		let mut errors = Errors::default();
 		for (input, output) in [
 			(Size { width: 1, height: 1 }, Size { width: 3, height: 5 }),
@@ -353,7 +351,7 @@ fn reduction_does_not_alias() {
 		},
 		Size { width: 64, height: 64 },
 	);
-	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+	for filter in FILTERS {
 		let mut scaler = YuvScaler::new(input, output, filter).unwrap();
 		for is_vertical in [false, true] {
 			let src: Vec<u8> = (0..192 * 192)
@@ -474,7 +472,7 @@ fn extreme_reductions() {
 	const N: usize = 65536;
 	let wide = Size { width: N, height: 1 };
 	let tall = Size { width: 1, height: N };
-	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+	for filter in FILTERS {
 		let mut src = vec![0; 3 * N];
 		let (mut sum, mut rounded, mut reference) = (0., 0., 0.);
 		for (at, weight) in weights(0, N, 1, filter) {
@@ -594,6 +592,26 @@ fn large_reductions_bilinear() {
 #[test]
 fn large_reductions_catmull_rom() {
 	large_reductions(Filter::CatmullRom);
+}
+
+#[test]
+fn flat_areas_mitchell() {
+	flat_areas(Filter::Mitchell);
+}
+
+#[test]
+fn flat_areas_lanczos3() {
+	flat_areas(Filter::Lanczos3);
+}
+
+#[test]
+fn large_reductions_mitchell() {
+	large_reductions(Filter::Mitchell);
+}
+
+#[test]
+fn large_reductions_lanczos3() {
+	large_reductions(Filter::Lanczos3);
 }
 
 /// Even an 80:1 reduction can exceed one level at Q14. Light samples whose

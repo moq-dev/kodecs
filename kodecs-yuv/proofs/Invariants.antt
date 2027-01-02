@@ -3,7 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ⊤
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
-from Rattle.kodecs_yuv.crate.given use rows-decode_blocks-given, rows-encode_blocks-given, rows-repack_blocks-given, scale-horizontal-given, scale-sum_columns-given, scale-turn-given, scale-sum_rows-given, scale-vertical-given, scale-weigh-given
+from Rattle.kodecs_yuv.crate.given use rows-decode_blocks-given, rows-encode_blocks-given, rows-repack_blocks-given, scale-horizontal-given, scale-sum_columns-given, scale-turn-given, scale-sum_rows-given, scale-vertical-given, scale-weigh-given, scale-bounded-given, scale-count_taps-given
+use Rattle.kodecs_yuv.specs as specs
+from RattleIntegers.Integer use pos, ◌+ℤ◌, ◌≤ℤ◌
 from native.List use length
 from std.Path use ◌≡◌
 
@@ -18,6 +20,17 @@ abbrev pub rows-decode_blocks {𝓁} : rows-decode_blocks-given {𝓁, _}
 rows-decode_blocks = record {
   blocks = λ now. (now.at ≤ now.pairs) × (length now.row.old ≡ length now.args.row.old);
   blocks-measure = λ now. now.pairs - now.at;
+}
+
+abbrev pub scale-count_taps {𝓁} : scale-count_taps-given {𝓁, _}
+scale-count_taps = record { windows = λ now. now.most ≤ now.args.src }
+
+abbrev pub scale-bounded {𝓁} : scale-bounded-given {𝓁, _}
+scale-bounded = record {
+  taps = λ now. (now.sum +ℤ specs.total now.taps-iterator ≡ specs.total now.args.weights.now)
+    × (now.mass + specs.mass now.taps-iterator ≡ specs.mass now.args.weights.now)
+    × (now.mass + 2147483648 * length now.taps-iterator ≤ 9223372034707292160)
+    × (pos 0 ≤ℤ now.sum +ℤ pos now.mass) × (now.sum ≤ℤ pos now.mass);
 }
 
 abbrev pub scale-weigh {𝓁} : scale-weigh-given {𝓁, _}

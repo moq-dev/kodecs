@@ -23,12 +23,14 @@ written opaque. Typed conversion functions convert between I420 and NV12 without
 
 `YuvScaler` resizes I420 and NV12 between two fixed even sizes. `PackedScaler` resizes packed pixels between any two fixed sizes. They
 compute their weights once and keep scratch, so later frames of the same kind allocate nothing. No side may be longer than 65536, which bounds what they allocate, and
-running out of memory is an error. Both filters are centred on output pixels and widen
-with the reduction, so fine patterns turn into their mean and do not alias.
-Bilinear is a triangle and Catmull-Rom a sharper cubic that costs up to twice as
-much. Each filter is cut off at the borders and made to add up to one. Every
-channel is filtered by itself: premultiply colours that have partly
-transparent alpha, and undo it afterwards.
+running out of memory is an error. All four filters are centred on output pixels and widen
+with the reduction to suppress aliasing. `Filter::Bilinear` uses a triangle.
+`Filter::CatmullRom` is a sharper cubic, while `Filter::Mitchell` uses the
+Mitchell–Netravali cubic with B = C = 1/3 for less ringing.
+`Filter::Lanczos3` uses a three-lobe windowed sinc with the widest footprint.
+Weights are cut off at the borders and normalized to sum to one. Unscaled axes
+are copied exactly, even for Mitchell. Each channel is filtered separately.
+Premultiply colours that have partly transparent alpha, and undo it afterwards.
 
 ```rust
 use kodecs_yuv::{Filter, Packed, PackedScaler, Plane, Size};
@@ -45,7 +47,12 @@ Conversion kernels process rows in blocks of 32 pixels. The scaler compares the 
 the number of taps and the width of the SIMD kernels. Short filters usually
 run sixteen rows at a time. For large reductions and extreme aspect changes,
 the scaler can instead use scalar dot products with higher precision weights
-and a single row or column of intermediate sums. The vector kernels check
+and a single row or column of intermediate sums. Lanczos3's wider window
+can require the higher precision at smaller reductions. For example, at
+3840×2160 → 240×136 only Lanczos3 uses scalar passes. At 3840×2160 → 320×180
+all four filters use the vector kernels.
+
+The vector kernels check
 once per image for AVX2 on x86-64 and otherwise use SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built
 with `-C target-feature=+simd128`.
 
@@ -56,7 +63,10 @@ and `kodecs_yuv::resize` for both scalers from `src/lib.rt`. The program in
 `src/main.rt` exercises the same modules for Rust translation.
 `just rattle-prove` checks termination, absence of panics, bounds
 and checked scalar arithmetic in MIR, including the stride and plane
-checks, row loops, and both pass orders. SIMD integer operations have wrapping
+checks, row loops, and both pass orders. At setup the scaler verifies the exact
+Q14 or Q26 sum and bounds the sum of absolute weights by twice that unit.
+The check's postcondition bounds the resulting dot products, including the
+rounding offsets for signed Q6 intermediates. SIMD integer operations have wrapping
 semantics. The proof does not say that lanes stay in range or that the output
 is right, and does not cover the Rust adapters, generated Rust or SIMD runtime. The tests compare all of these with
 direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the

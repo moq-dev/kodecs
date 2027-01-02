@@ -344,3 +344,40 @@ fn i420_clone_rejects_a_short_last_plane_before_luma() {
 		}
 	}
 }
+
+mod reference;
+
+/// Short enough for both Miri target widths. Vary the row while the
+/// unchanged height has to stay sharp, even with the Mitchell kernel.
+#[test]
+fn single_axis_filters() {
+	const INPUT: [u8; 9] = [0, 0, 255, 0, 0, 128, 96, 224, 64];
+	let src: Vec<_> = INPUT.into_iter().flat_map(|x| [x, 255 - x, 80]).collect();
+	for filter in reference::FILTERS {
+		for width in [1, 3, 9, 13] {
+			let mut dst = vec![0; width * 3];
+			PackedScaler::new(size(INPUT.len(), 1), size(width, 1), filter)
+				.unwrap()
+				.scale(plane(&src, src.len()), plane(&mut dst, width * 3), Packed::Rgb)
+				.unwrap();
+			if width == INPUT.len() {
+				assert_eq!(dst, src);
+				continue;
+			}
+			let ratio = INPUT.len() as f64 / width as f64;
+			for (x, rgb) in dst.as_chunks::<3>().0.iter().enumerate() {
+				let center = (x as f64 + 0.5) * ratio;
+				let mut total = 0.;
+				let mut sum = 0.;
+				for (at, value) in INPUT.into_iter().enumerate() {
+					let weight = reference::kernel(filter, (at as f64 + 0.5 - center).abs() / ratio.max(1.));
+					total += weight;
+					sum += weight * f64::from(value);
+				}
+				let red = (sum / total).round().clamp(0., 255.) as u8;
+				assert!(rgb[0].abs_diff(red) <= 1 && rgb[1].abs_diff(255 - red) <= 1);
+				assert_eq!(rgb[2], 80);
+			}
+		}
+	}
+}

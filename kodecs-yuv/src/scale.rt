@@ -3,6 +3,8 @@
 //! For short filters, sixteen rows at a time: down the columns first, to Q6 in 16 bits, and then along rows that lie on their side. So both
 //! passes work on whole vectors, whatever the number of channels.
 use crate::color::{load, lower, split, stack, store_half, words};
+use crate::image::Error;
+use crate::resize::Filter;
 use core::num::{MaybeNan, casts::FloatCast};
 use core::slice::{chunk_at_mut, copy_chunk_at};
 use std::simd::{ToBytes, num::*, prelude::*};
@@ -11,13 +13,18 @@ use std::simd::{ToBytes, num::*, prelude::*};
 
 /// The source samples that count for sample `at`: the first, and the one after the last. In steps of half a source sample
 /// times `dst`, those centres are less than the radius away. The radius grows with the reduction.
-fn window(at: usize, src: usize, dst: usize, is_cubic: bool) -> (usize, usize)
+fn window(at: usize, src: usize, dst: usize, filter: Filter) -> (usize, usize)
     requires { (1 ≤ src) × (1 ≤ dst) }
     ensures { (result.0 ≤ result.1) × (result.1 ≤ src) }
 {
     let (from, to) = (src as u64, dst as u64);
     let centre = (at as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(from);
-    let reach = if from < to { to } else { from }.wrapping_mul(if is_cubic && src != dst { 4 } else { 2 });
+    let diameter = match filter {
+        Filter::Bilinear => 2,
+        Filter::CatmullRom | Filter::Mitchell => 4,
+        Filter::Lanczos3 => 6,
+    };
+    let reach = if from < to { to } else { from }.wrapping_mul(if src == dst { 2 } else { diameter });
     let twice = to.saturating_mul(2);
     let first = centre.saturating_sub(reach);
     let first = if first < to { 0 } else { (first - to) / twice + 1 };
@@ -32,39 +39,87 @@ fn real(x: f64) -> Real {
     x.into()
 }
 
-/// The triangle, or Keys' cubic with a = -1/2, at a distance of `t` samples.
-fn curve(t: Real, is_cubic: bool) -> Real {
-    if !is_cubic {
-        real(1.0) - t
-    } else if t < real(1.0) {
-        (real(1.5) * t - real(2.5)) * t * t + real(1.0)
-    } else {
-        ((real(2.5) - real(0.5) * t) * t - real(4.0)) * t + real(2.0)
+/// sin(pi t)/(pi t) on [0, 3]. Fold the sine to [-pi/2, pi/2], retaining
+/// exact zeros at integer lobes. The first omitted term of sin(x)/x is
+/// bounded by (pi/2)^20 / 21! < 2e-16. No target math library or FMA.
+fn sinc(t: Real) -> Real {
+    let r = if t <= real(0.5) { t }
+        else if t <= real(1.5) { real(1.0) - t }
+        else if t <= real(2.5) { t - real(2.0) }
+        else { real(3.0) - t };
+    let x = r * real(3.141592653589793);
+    let z = x * x;
+    let p = real(1.0) / real(121645100408832000.0);
+    let p = real(1.0) / real(355687428096000.0) - z * p;
+    let p = real(1.0) / real(1307674368000.0) - z * p;
+    let p = real(1.0) / real(6227020800.0) - z * p;
+    let p = real(1.0) / real(39916800.0) - z * p;
+    let p = real(1.0) / real(362880.0) - z * p;
+    let p = real(1.0) / real(5040.0) - z * p;
+    let p = real(1.0) / real(120.0) - z * p;
+    let p = real(1.0) / real(6.0) - z * p;
+    let value = real(1.0) - z * p;
+    if t <= real(0.5) { value } else { value * r / t }
+}
+
+/// Evaluate only inside the open support selected by window.
+fn curve(t: Real, filter: Filter) -> Real {
+    match filter {
+        Filter::Bilinear => real(1.0) - t,
+        Filter::CatmullRom => if t < real(1.0) {
+            (real(1.5) * t - real(2.5)) * t * t + real(1.0)
+        } else {
+            ((real(2.5) - real(0.5) * t) * t - real(4.0)) * t + real(2.0)
+        },
+        Filter::Mitchell => if t < real(1.0) {
+            ((real(21.0) * t - real(36.0)) * t * t + real(16.0)) / real(18.0)
+        } else {
+            let d = real(2.0) - t;
+            (real(8.0) - real(7.0) * t) * d * d / real(18.0)
+        },
+        Filter::Lanczos3 => sinc(t) * sinc(t / real(3.0)),
     }
 }
 
 /// How much source sample `from` counts for sample `at`, before they are made to add up to one.
-fn weight(from: usize, at: usize, src: usize, dst: usize, is_cubic: bool) -> Real {
+fn weight(from: usize, at: usize, src: usize, dst: usize, filter: Filter) -> Real {
     let own = (from as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(dst as u64);
     let centre = (at as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(src as u64);
     let sample = (if src < dst { dst } else { src } as u64).wrapping_mul(2);
     let (away, sample): (Real, Real) = (own.abs_diff(centre).cast(), sample.cast());
-    curve(away / sample, is_cubic)
+    curve(away / sample, filter)
 }
 
 /// The most samples that any window has.
-pub fn count_taps(src: usize, dst: usize, is_cubic: bool) -> usize {
+pub fn count_taps(src: usize, dst: usize, filter: Filter) -> usize
+    ensures { result ≤ src }
+{
     if src == 0 {
         return 0;
     }
     let mut most = 0;
-    for at in 0..dst {
-        let (first, end) = window(at, src, dst, is_cubic);
+    'windows: for at in 0..dst {
+        let (first, end) = window(at, src, dst, filter);
         if end - first > most {
             most = end - first;
         }
     }
     most
+}
+
+/// Check the emitted integers once at setup. The absolute mass bounds
+/// every partial dot product, including samples under negative lobes.
+fn bounded(weights: &[i32], wide: bool) -> bool
+    ensures { result ≡ true → specs.Bounded weights.now wide }
+{
+    if weights.len() > u32::MAX as usize { return false; }
+    let (mut sum, mut mass) = (0i64, 0u64);
+    'taps: for w in weights {
+        sum += *w as i64;
+        mass += w.unsigned_abs() as u64;
+    }
+    if wide { sum == 67108864 && mass <= 134217728 }
+    else { sum == 16384 && mass <= 32768 }
 }
 
 /// The first sample of each window, and `taps` weights for each, in Q14 or Q26. A window that has fewer samples, as at an edge, gets
@@ -74,18 +129,17 @@ pub fn count_taps(src: usize, dst: usize, is_cubic: bool) -> usize {
 /// next ones make good, however many share the unit, and each is less than one off. They add up to exactly one, and those of
 /// a run whose exact weights have the same sign keep it. Return the largest sum of absolute weight errors over any
 /// window, rounded up in Q26, so the driver can check whether Q14 meets the pixel error budget.
-pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [u32], table: &mut [i32], wide: bool) -> u32 {
+pub fn weigh(src: usize, dst: usize, filter: Filter, taps: usize, starts: &mut [u32], table: &mut [i32], wide: bool) -> Result<u32, Error> {
     if taps == 0 || src < taps || src > u32::MAX as usize {
-        return u32::MAX;
+        return Err(Error::Dimensions);
     }
     let mut worst = real(0.0);
-    let most = if dst < starts.len() { dst } else { starts.len() };
-    let most = if most <= table.len() / taps { most } else { table.len() / taps };
-    'windows: for at in 0..most {
-        let (first, end) = window(at, src, dst, is_cubic);
+    if dst > starts.len() || dst > table.len() / taps { return Err(Error::Dimensions); }
+    'windows: for at in 0..dst {
+        let (first, end) = window(at, src, dst, filter);
         let mut total = real(0.0);
         'total: for from in first..end {
-            total = total + weight(from, at, src, dst, is_cubic);
+            total = total + weight(from, at, src, dst, filter);
         }
         let start = if first < src - taps { first } else { src - taps };
         // The last sum repeats the additions of `total`, so their ratio is exactly one.
@@ -94,7 +148,7 @@ pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [
         'taps: for tap in 0..taps {
             let from = start + tap;
             if first <= from && from < end {
-                sum = sum + weight(from, at, src, dst, is_cubic);
+                sum = sum + weight(from, at, src, dst, filter);
             }
             let part = sum / total * real(if wide { 67108864.0 } else { 16384.0 });
             let rounded: i32 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
@@ -106,6 +160,7 @@ pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [
             table[at * taps + tap] = rounded.wrapping_sub(before);
             before = rounded;
         }
+        if !bounded(&table[at * taps..at * taps + taps], wide) { return Err(Error::Dimensions); }
         starts[at] = start as u32;
         if worst < error {
             worst = error;
@@ -114,7 +169,7 @@ pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [
     // Round up and reserve one further Q26 unit for floating-point summation.
     // Even 65536 differences at the precision of the Q26 cumulative sums cost
     // only about 2^16 * 2^26 * 2^-52 units.
-    (worst * real(if wide { 1.0 } else { 4096.0 }) + real(2.0)).cast()
+    Ok((worst * real(if wide { 1.0 } else { 4096.0 }) + real(2.0)).cast())
 }
 
 // ---- One line at a time, in either order

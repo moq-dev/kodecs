@@ -8,7 +8,7 @@ fn plane<B>(data: B, stride: usize) -> Plane<B> {
 }
 
 /// Every kernel's output for one picture whose sides leave a rest in each vector block.
-pub fn outputs() -> Vec<Vec<u8>> {
+pub fn outputs(filters: &[Filter]) -> Vec<Vec<u8>> {
 	let size = Size { width: 150, height: 38 };
 	let bytes: Vec<u8> = (0..150u32 * 38 * 4)
 		.map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
@@ -100,7 +100,7 @@ pub fn outputs() -> Vec<Vec<u8>> {
 	};
 	i420_to_nv12(size, from, to).unwrap();
 	all.extend([y, u, v, luma, uv]);
-	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+	for &filter in filters {
 		for output in [Size { width: 46, height: 12 }, Size { width: 198, height: 62 }] {
 			let (width, height) = (output.width, output.height);
 			let (mut y, mut uv) = (vec![0; width * height], vec![0; width * height / 2]);
