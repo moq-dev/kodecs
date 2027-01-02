@@ -1,3 +1,4 @@
+use crate::api::ChunkError;
 use thiserror::Error;
 
 /// An error deserializing RTMP chunks. Each one [`ChunkDeserializer::get_next_message`]
@@ -51,4 +52,18 @@ pub(crate) enum ChunkDeserializationError {
 	/// A bounded chunk-stream table could not grow without aborting.
 	#[error("RTMP chunk stream table ran out of memory")]
 	OutOfMemory,
+}
+
+impl From<ChunkError> for ChunkDeserializationError {
+	fn from(error: ChunkError) -> Self {
+		match error {
+			ChunkError::NoPreviousChunk(csid) => Self::NoPreviousChunkOnStream { csid },
+			ChunkError::ChunkStreamLimit => Self::ChunkStreamLimit,
+			ChunkError::AssemblyLimit => Self::AssemblyLimit,
+			ChunkError::InputLimit => Self::InputLimit,
+			ChunkError::InconsistentMessage(csid) => Self::InconsistentMessage { csid },
+			ChunkError::Poisoned => Self::Poisoned,
+			ChunkError::OutOfMemory => Self::OutOfMemory,
+		}
+	}
 }

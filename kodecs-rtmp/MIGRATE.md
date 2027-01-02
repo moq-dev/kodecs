@@ -30,7 +30,7 @@ Each chunk uses a header slice and a payload slice. At the roles’ 4096-byte
 chunk size, the example’s 16 slices carry up to 32 KiB of media per call.
 Use a larger array where the writer supports it. For example, 128 slices
 can cover a 256 KiB frame in one call. Queued slices pin their backing
-allocations. For long queues, copy small received frames once before fanout.
+allocations. A received frame owns its payload with at most one header’s worth of extra storage. Clone its `Bytes` directly for fanout.
 
 ## kodecs-rtmp 0.6 -> 0.7
 

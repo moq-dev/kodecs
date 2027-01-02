@@ -54,16 +54,23 @@ Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1055` and `#1012`):
      `no_more`).
 2. **Make `Units` report damaged units (`#1012`) and adopt across hardware crates**:
    - Update `kodecs-h265`'s Annex B `Units` iterator (proven in Rattle) to
-     report damaged/empty/forbidden-bit units as `Err` items while advancing
-     cleanly so callers can either fail closed (`?`) or explicitly skip errors.
+     report malformed/forbidden-bit NAL headers as `Err` items while advancing
+     cleanly (skipping empty units between back-to-back start codes, matching
+     `kodecs-h264/src/parser.rt:199` and `decode/decoder.rs:521`, or flagging
+     empty units strictly only where framing callers reject zero-length slices).
    - Define and test the exact behavior of `kodecs-h265`'s internal callers
      (`Decoder` at `src/decode/decoder.rs:379` and `Parser::next` at
-     `src/parser.rs:177`): per `AGENTS.md`'s strict-scope / fail-loud rule
-     (matching `kodecs-h264`), both `Decoder` and `Parser::next` propagate the
-     damaged-unit `Err` and fail the access unit rather than silently skipping
-     damaged NALs; add explicit regression tests for both `Decoder` and
-     `Parser::next` receiving an empty or forbidden-bit NAL preceding valid
-     slices, and note this behavior change in `kodecs-h265/MIGRATE.md`.
+     `src/parser.rs:177`):
+     - `Parser::next` propagates the malformed-header `Err` to its caller.
+     - `Decoder` records the malformed-header `Err` and **continues** scanning
+       the rest of the access unit (matching `kodecs-h264` and its own
+       documented promise so later parameter sets still count, instead of
+       breaking out of the loop early at `decode/decoder.rs:384`), returning
+       the recorded error for the access unit.
+     - Add explicit regression tests for both `Decoder` and `Parser::next`
+       receiving (a) back-to-back start codes (empty unit) and (b) a
+       forbidden-bit/truncated-header NAL preceding parameter sets and slices,
+       and note the behavior change in `kodecs-h265/MIGRATE.md`.
    - Delete `kodecs-mediafoundation`'s duplicate `h265_units` wrapper and
      update `kodecs-mediacodec` (`state.rs` / `.rt`) to refuse damaged H.264
      and H.265 NALs instead of copying them verbatim into keyframe payloads.

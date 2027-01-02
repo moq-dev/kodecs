@@ -61,8 +61,15 @@ Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1026`/`#1050`/`#1051`
        `cpu_features = true` (offline `.crate` packaging verifies archive
        completeness, not host ISA dispatch).
      - All 14 `[tests.miri-rattle-*]` tasks (`quest.toml:252-361`).
-     - `[tests.miri-mediafoundation]` (`quest.toml:203-209`), which runs only
-       portable `mir2rs` Rattle tests on Linux with zero Windows COM FFI.
+     - `[tests.miri-mediafoundation]` (`quest.toml:203-209`), which compiles
+       zero Windows COM FFI on Linux; note it also executes handwritten
+       `policy.rs` and `filling_initializes_every_byte_or_fails` (`unsafe {
+       byte.assume_init() }` in `kodecs-mediafoundation/src/test.rs:285-295`),
+       so either keep that tiny handwritten `fill` test in `tier = "gate"` or
+       explicitly accept Nightly + mandatory pre-publish coverage for it. This
+       quest owns `[tests.miri-mediafoundation]`'s final `tier` and `cache`
+       setting (coordinating with
+       [fix-rattle-package-bench-size-and-tooling-crutches](/quest/m1/fix-rattle-package-bench-size-and-tooling-crutches.md)).
    - Keep all 8 maintainer-named FFI `miri-*` tasks (`vaapi`, `nvenc`,
      `pipewire`, `alsa`, `v4l`, `vkvideo`, `mediacodec`, `videotoolbox`) in
      `tier = "gate"`; future `m2/hw-portable-cores/` PRs keep handwritten FFI

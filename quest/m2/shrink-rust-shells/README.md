@@ -7,8 +7,8 @@ codec/container/protocol crates into proven native Rattle cores (`#![total]`,
 `#![never_panics]`, explicit `specs/Allows.antt`, zero `unsafe` in `.rt`),
 including `kodecs-h264`'s remaining decoder/syntax shells and encoder
 heuristics/rate control/ME/wavefront rows, `kodecs-h265`, `kodecs-mpegts`,
-`kodecs-rtmp`, `kodecs-srt`, and `kodecs-webrtc` (non-DTLS) (`kodecs-mp4`,
-`kodecs-rtsp`, `kodecs-aec`, and `kodecs-yuv` have landed). Each crate moves as
+`kodecs-srt`, and `kodecs-webrtc` (non-DTLS) (`kodecs-mp4`, `kodecs-rtsp`,
+`kodecs-aec`, `kodecs-yuv`, and `kodecs-rtmp` have landed). Each crate moves as
 a cohesive pipeline with zero mid-pipeline Rust↔Rattle FFI hops so net code
 size, speed, and OOM atomicity hold.
 

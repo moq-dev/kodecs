@@ -68,10 +68,13 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` root-causes & physics-limits aud
 3. **Fix `miri-mediafoundation` over-trigger in `quest.toml:195-201`**:
    - Remove `kodecs-h264/`, `kodecs-h265/`, and `rattle/rbsp/` from
      `[tests.miri-mediafoundation].inputs` (matching the other 5 FFI Miri tasks
-     in [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md))
-     and set `cache = false` (uncached per `quest.toml:20`, covered daily by
-     Nightly). Verify `quest test --tier gate --json` on a synthetic
-     `kodecs-h264/` edit no longer selects `miri-mediafoundation`.
+     in [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md)).
+     Leave `tier` and `cache` ownership to
+     [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md)
+     (setting `cache = false` only if the task is still in `tier = "gate"` when
+     this lands). Verify `quest test --tier nightly --json` (and `--tier gate`
+     if still in gate) on a synthetic `kodecs-h264/` edit no longer selects
+     `miri-mediafoundation`.
 4. **Fix macOS `just fuzz` 10-minute `atos` stall (`#1013`)**:
    - Provide `llvm-symbolizer` in the `.#fuzz` Nix dev shell (`nix/` /
      `flake.nix`) and export `ASAN_SYMBOLIZER_PATH` / `LLVM_SYMBOLIZER_PATH`

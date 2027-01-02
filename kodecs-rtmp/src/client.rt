@@ -1,9 +1,11 @@
 //! The client has one outstanding transaction, then one active stream.
 use crate::amf0::{EncodeError, Value, Values, Properties, Writer};
 use crate::assembler::Assembler;
+use crate::connect::{connected_info, ConnectedInfo, owned};
 use crate::capabilities::{exact_u32, number};
-use crate::link::{begin_command, Link, Reply};
-use crate::messages::{AUDIO, VIDEO, route, Control, Fault, Route};
+use crate::link::{begin_command, field as write_field, Link, Reply};
+use crate::amf0::begin_object;
+use crate::messages::{Frame, route, Control, Fault, Route};
 use core::slice::words::find_byte;
 
 // What a client announces, which no server has needed changed.
@@ -22,7 +24,7 @@ enum Phase { Handshake, Connecting, Creating, Requesting, Active, Complete }
 #[derive(Clone, Copy, Drop)]
 pub enum Call { Connect, Create, Publish, Play }
 
-#[derive(Drop)]
+#[derive(Clone, Copy, Drop)]
 pub struct ClientSession {
     phase: Phase,
     play: bool,
@@ -37,20 +39,19 @@ enum ClientAction<'a> {
 }
 
 /// What a message is for the application.
-#[derive(Clone, Copy, Drop)]
-pub enum ClientEvent<'a> {
+#[derive(Drop)]
+pub enum ClientEvent {
     Nothing,
-    Audio,
-    Video,
-    Data,
+    Open,
+    Media(Frame, u32),
     End,
     /// What the server said about itself.
-    Connected(Value<'a>),
+    Connected(ConnectedInfo),
     Accepted,
-    Refused(Call, &'a str, &'a str),
+    Refused(Call, String, String),
     /// The server ended what it had accepted.
-    Failed(&'a str, &'a str),
-    Status(&'a str, &'a str),
+    Failed(String, String),
+    Status(String, String),
 }
 
 fn contains(code: &[u8], word: &[u8]) -> bool {
@@ -127,17 +128,18 @@ impl ClientSession {
         matches!(self.phase, Phase::Active)
     }
 
+    #[inline]
+    pub fn frame(&mut self, kind: Frame, stream: u32, time: u32, data: &[u8]) -> ClientEvent {
+        if !self.media(stream) { return ClientEvent::Nothing; }
+        if matches!(kind, Frame::Data) && playback_end(data) { return self.end(); }
+        ClientEvent::Media(kind, time)
+    }
+
     /// Does what a message asks, and appends the answer or the next command. `key` names the stream to ask for.
-    pub fn receive<'a>(&mut self, link: &mut Link, input: &mut Assembler, key: &str, kind: u8, stream: u32, data: &'a [u8],
-        now: u32) -> Result<ClientEvent<'a>, Fault>
+    pub fn receive(&mut self, link: &mut Link, input: &mut Assembler, key: &str, kind: u8, stream: u32, data: &[u8],
+        now: u32) -> Result<ClientEvent, Fault>
     {
-        match kind {
-            AUDIO if self.media(stream) => return Ok(ClientEvent::Audio),
-            VIDEO if self.media(stream) => return Ok(ClientEvent::Video),
-            _ => {}
-        }
         Ok(match route(kind, data)? {
-            Route::Data if self.media(stream) => if playback_end(data) { self.end() } else { ClientEvent::Data },
             Route::Control(control) => {
                 link.control(input, control, now)?;
                 ClientEvent::Nothing
@@ -147,7 +149,7 @@ impl ClientSession {
                     ClientAction::Ignore => ClientEvent::Nothing,
                     ClientAction::Create => {
                         create(link, now)?;
-                        ClientEvent::Connected(object)
+                        ClientEvent::Connected(connected_info(object).map_err(|e| Fault::Amf0(e))?)
                     }
                     ClientAction::NoStreamId => return Err(Fault::NoStreamId),
                     ClientAction::NoStatusCode => return Err(Fault::NoStatusCode),
@@ -156,9 +158,9 @@ impl ClientSession {
                         ClientEvent::Nothing
                     }
                     ClientAction::Accepted => ClientEvent::Accepted,
-                    ClientAction::Refused(call, code, description) => ClientEvent::Refused(call, code, description),
-                    ClientAction::Failed(code, description) => ClientEvent::Failed(code, description),
-                    ClientAction::Status(code, description) => ClientEvent::Status(code, description),
+                    ClientAction::Refused(call, code, description) => ClientEvent::Refused(call, owned(code).map_err(|e| Fault::Amf0(e))?, owned(description).map_err(|e| Fault::Amf0(e))?),
+                    ClientAction::Failed(code, description) => ClientEvent::Failed(owned(code).map_err(|e| Fault::Amf0(e))?, owned(description).map_err(|e| Fault::Amf0(e))?),
+                    ClientAction::Status(code, description) => ClientEvent::Status(owned(code).map_err(|e| Fault::Amf0(e))?, owned(description).map_err(|e| Fault::Amf0(e))?),
                     ClientAction::End => self.end(),
                 }
             }
@@ -166,7 +168,7 @@ impl ClientSession {
         })
     }
 
-    fn end<'a>(&mut self) -> ClientEvent<'a> {
+    fn end(&mut self) -> ClientEvent {
         self.phase = Phase::Complete;
         ClientEvent::End
     }
@@ -239,10 +241,15 @@ fn request(link: &mut Link, stream: u32, play: bool, key: &str, now: u32) -> Res
 }
 
 /// The start of `connect`, which its object ends.
-pub fn begin_connect() -> Result<Writer, EncodeError> {
+pub fn begin_connect(count: usize, app: Option<&str>, flash: bool, url: Option<&str>, encoding: bool) -> Result<Writer, EncodeError> {
     let mut data = Vec::new();
     begin_command("connect", number(CONNECT), &mut data)?;
-    Ok(Writer::message(data))
+    begin_object(&mut data)?;
+    if let Some(name) = app { write_field("app", Value::Utf8String(name), &mut data)?; }
+    if flash { write_field("flashVer", Value::Utf8String("WIN 23,0,0,207"), &mut data)?; }
+    if let Some(text) = url { write_field("tcUrl", Value::Utf8String(text), &mut data)?; }
+    if encoding { write_field("objectEncoding", Value::Number(0), &mut data)?; }
+    Writer::message(data, count)
 }
 
 /// Appends that the publish is over.

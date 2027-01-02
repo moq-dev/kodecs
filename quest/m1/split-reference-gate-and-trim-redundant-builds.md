@@ -80,8 +80,8 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` CPU-first CI audit):
        under SSE2, which `swole test` does not build with `mir2rs_test_sets`),
        dropping only the duplicate second (`debug` vs `--release`) native build.
    - Move the 2× `wasm32` parity builds (`--cfg mir2rs_scalar` and
-     `-C target-feature=+simd128` for `aac`, `aec`, `h264`, `h265`, `opus`,
-     `yuv`) out of `test-sandboxed` into a dedicated **`[tests.wasm-parity]`**
+     `-C target-feature=+simd128` for `aac`, `aec`, `h264`, `h265`, `mp4`,
+     `opus`, `webrtc`, `yuv`) out of `test-sandboxed` into a dedicated **`[tests.wasm-parity]`**
      task (`tier = "gate"`, `workspace = "cargo"`, `cache = true`, no
      `cpu_features = true` since WASM runs in Node's portable VM!), compiling
      with `CARGO_PROFILE_RELEASE_OPT_LEVEL=2` / `CARGO_PROFILE_RELEASE_LTO=false`

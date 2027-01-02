@@ -15,24 +15,15 @@ pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationEr
 	finish(Writer::new(), values.iter().map(|value| ("", value)))
 }
 
-/// Write defaults once, followed by the application's properties in map order. A configured
-/// key overrides its default, even when the value is null.
-pub(crate) fn connect_object<const N: usize>(
+/// Adapt the application's map in iteration order to the command writer.
+pub(crate) fn connect_object(
 	writer: Result<Writer, api::EncodeError>,
-	defaults: [(&str, Option<Item<'_>>); N],
 	properties: &HashMap<String, Amf0Value>,
 ) -> Result<Vec<u8>, Amf0SerializationError> {
-	let mut writer = writer.map_err(Amf0SerializationError::encode)?;
-	let defaults =
-		defaults.map(|(name, item)| item.filter(|_| !properties.contains_key(name)).map(|item| (name, item)));
-	let count = properties.len() + defaults.iter().flatten().count();
-	writer
-		.put("", Item::Object(count))
-		.map_err(Amf0SerializationError::encode)?;
-	for (name, item) in defaults.into_iter().flatten() {
-		writer.put(name, item).map_err(Amf0SerializationError::encode)?;
-	}
-	finish(writer, properties.iter().map(|(name, value)| (name.as_str(), value)))
+	finish(
+		writer.map_err(Amf0SerializationError::encode)?,
+		properties.iter().map(|(name, value)| (name.as_str(), value)),
+	)
 }
 
 fn finish<'a>(

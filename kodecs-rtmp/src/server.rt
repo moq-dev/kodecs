@@ -2,9 +2,11 @@
 //! current stream alone. Only a close of that exact stream is terminal.
 use crate::amf0::{EncodeError, Value, Values, Writer};
 use crate::assembler::Assembler;
+use crate::connect::{connect_info, ConnectInfo, owned};
 use crate::capabilities::{exact_u32, seconds};
-use crate::link::{begin_command, Link, Reply};
-use crate::messages::{AUDIO, VIDEO, route, Bandwidth, Control, Fault, Route};
+use crate::link::{begin_command, field, Link, Reply};
+use crate::amf0::begin_object;
+use crate::messages::{route, Bandwidth, Control, Fault, Frame, Route};
 
 /// The one message stream that a connection can create.
 const STREAM: u32 = 1;
@@ -15,10 +17,15 @@ const WINDOW: u32 = 1_073_741_824;
 const BANDWIDTH: u32 = 2_500_000;
 
 #[derive(Clone, Copy, Drop)]
-enum Phase { Handshake, Started, Connected, Created, Requested, Closed }
+enum Phase { Handshake, Started, Connected, Created, Pending, Publishing, Playing, Closed }
 
-#[derive(Drop)]
-pub struct ServerSession { phase: Phase }
+#[derive(Clone, Copy, Drop)]
+pub struct ServerSession {
+    phase: Phase,
+    // The payload stays in Transport until acceptance. Its unpolled read
+    // blocks the next one, including a close behind this message.
+    held: Option<(Frame, u32)>,
+}
 
 #[derive(Clone, Copy, Drop)]
 pub enum Mode { Live, Append, Record }
@@ -39,17 +46,15 @@ enum ServerAction<'a> {
 }
 
 /// What a message is for the application.
-#[derive(Clone, Copy, Drop)]
-pub enum ServerEvent<'a> {
+#[derive(Drop)]
+pub enum ServerEvent {
     Nothing,
-    Audio,
-    Video,
-    Data,
+    Media(Frame, u32),
     End,
     /// To be answered with the application's own properties.
-    Connect(u64, Value<'a>),
-    Publish(&'a str, Mode),
-    Play(&'a str, Start, Option<u32>, bool),
+    Connect(u64, ConnectInfo),
+    Publish(String, Mode),
+    Play(String, Start, Option<u32>, bool),
 }
 
 fn ascii(name: &[u8], lower: &[u8]) -> bool {
@@ -75,7 +80,7 @@ fn duration(value: Option<Value<'_>>) -> Option<u32> {
 }
 
 impl ServerSession {
-    pub fn new() -> ServerSession { ServerSession { phase: Phase::Handshake } }
+    pub fn new() -> ServerSession { ServerSession { phase: Phase::Handshake, held: None } }
 
     /// Once, appends what a server announces after the handshake: at time 0 and with whole headers.
     pub fn open(&mut self, link: &mut Link) -> Result<(), Fault> {
@@ -88,17 +93,9 @@ impl ServerSession {
     }
 
     /// Does what a message asks, and appends the answer.
-    pub fn receive<'a>(&mut self, link: &mut Link, input: &mut Assembler, kind: u8, stream: u32, data: &'a [u8], now: u32) -> Result<ServerEvent<'a>, Fault>
+    pub fn receive(&mut self, link: &mut Link, input: &mut Assembler, kind: u8, stream: u32, data: &[u8], now: u32) -> Result<ServerEvent, Fault>
     {
-        // Media means nothing before the request and after the close.
-        let streaming = self.streaming(stream);
-        match kind {
-            AUDIO if streaming => return Ok(ServerEvent::Audio),
-            VIDEO if streaming => return Ok(ServerEvent::Video),
-            _ => {}
-        }
         Ok(match route(kind, data)? {
-            Route::Data if streaming => ServerEvent::Data,
             Route::Control(control) => {
                 link.control(input, control, now)?;
                 ServerEvent::Nothing
@@ -107,7 +104,7 @@ impl ServerSession {
                 match self.handle(stream, name, id, args) {
                     ServerAction::Ignore => ServerEvent::Nothing,
                     ServerAction::RepeatedConnect => return Err(Fault::RepeatedConnect),
-                    ServerAction::Connect => ServerEvent::Connect(id, object),
+                    ServerAction::Connect => ServerEvent::Connect(id, connect_info(object).map_err(|e| Fault::Amf0(e))?.ok_or(Fault::NoAppName)?),
                     ServerAction::Created => {
                         // Flash clients read the result only on stream 0.
                         link.send(Reply::Created(id, STREAM), now, 0, false)?;
@@ -117,8 +114,8 @@ impl ServerSession {
                         link.send(Reply::Refused(id, code, description), now, stream, false)?;
                         ServerEvent::Nothing
                     }
-                    ServerAction::Publish(key, mode) => ServerEvent::Publish(key, mode),
-                    ServerAction::Play(key, start, length, reset) => ServerEvent::Play(key, start, length, reset),
+                    ServerAction::Publish(key, mode) => ServerEvent::Publish(owned(key).map_err(|e| Fault::Amf0(e))?, mode),
+                    ServerAction::Play(key, start, length, reset) => ServerEvent::Play(owned(key).map_err(|e| Fault::Amf0(e))?, start, length, reset),
                     ServerAction::End => ServerEvent::End,
                 }
             }
@@ -135,12 +132,38 @@ impl ServerSession {
     }
 
     /// The message stream of all media.
-    pub fn stream(&self) -> u32 { STREAM }
+    pub fn stream(&self) -> Option<u32> { if self.closed() { None } else { Some(STREAM) } }
+
+    pub fn opened(&self) -> bool { !matches!(self.phase, Phase::Handshake) }
+
+    /// The application's property map was encoded and the complete result queued.
+    pub fn connected(&mut self) { self.phase = Phase::Connected; }
 
     pub fn closed(&self) -> bool { matches!(self.phase, Phase::Closed) }
 
     fn streaming(&self, stream: u32) -> bool {
-        stream == STREAM && matches!(self.phase, Phase::Requested)
+        stream == STREAM && matches!(self.phase, Phase::Pending | Phase::Publishing)
+    }
+
+    #[inline]
+    pub fn media(&mut self, frame: Frame, stream: u32, time: u32) -> ServerEvent {
+        if !self.streaming(stream) { return ServerEvent::Nothing; }
+        if matches!(self.phase, Phase::Pending) {
+            self.held = Some((frame, time));
+            return ServerEvent::Nothing;
+        }
+        ServerEvent::Media(frame, time)
+    }
+
+    pub fn stalled(&self) -> bool { self.held.is_some() && matches!(self.phase, Phase::Pending) }
+
+    /// Called only once the entire acceptance reply is queued.
+    pub fn accepted(&mut self) { self.phase = Phase::Publishing; }
+
+    pub fn resume(&mut self) -> Option<ServerEvent> {
+        if !matches!(self.phase, Phase::Publishing) { return None; }
+        let (frame, time) = self.held.take()?;
+        Some(ServerEvent::Media(frame, time))
     }
 
     fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
@@ -149,7 +172,6 @@ impl ServerSession {
         let key = name.as_bytes();
         if key == "connect".as_bytes() {
             if !matches!(self.phase, Phase::Started) { return ServerAction::RepeatedConnect; }
-            self.phase = Phase::Connected;
             return ServerAction::Connect;
         }
         if key == "createStream".as_bytes() {
@@ -171,7 +193,7 @@ impl ServerSession {
             }
         } else { false };
         if close {
-            if let Phase::Requested = self.phase {
+            if let Phase::Pending | Phase::Publishing | Phase::Playing = self.phase {
                 self.phase = Phase::Closed;
                 return ServerAction::End;
             }
@@ -215,7 +237,7 @@ impl ServerSession {
             let reset = matches!(args.next(), Some(Value::Boolean(true)));
             ServerAction::Play(key, start, length, reset)
         };
-        self.phase = Phase::Requested;
+        self.phase = if publish { Phase::Pending } else { Phase::Playing };
         request
     }
 }
@@ -224,10 +246,13 @@ impl ServerSession {
 // length of a reply as it is.
 
 /// The start of the reply to `connect`, before its object and status.
-pub fn begin_result(id: u64) -> Result<Writer, EncodeError> {
+pub fn begin_result(id: u64, count: usize, version: bool, caps: bool) -> Result<Writer, EncodeError> {
     let mut data = Vec::new();
     begin_command("_result", id, &mut data)?;
-    Ok(Writer::message(data))
+    begin_object(&mut data)?;
+    if version { field("fmsVer", Value::Utf8String("FMS/3,0,1,1233"), &mut data)?; }
+    if caps { field("capabilities", Value::Number(crate::capabilities::number(31)), &mut data)?; }
+    Writer::message(data, count)
 }
 
 // The stream begins before its first status, and user control goes to message stream 0 (RTMP 6.2 and 7.2.2.1).

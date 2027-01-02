@@ -617,10 +617,10 @@ fn form_type_3_chunk(
 	cursor.into_inner()
 }
 
-/// A fragmented keyframe can reuse storage after delivery, even across reads.
+/// A fragmented keyframe owns exactly its payload after delivery.
 /// A consumer still holding its frame must keep seeing the original bytes.
 #[test]
-fn keyframes_reuse_only_released_storage() {
+fn keyframes_reuse_no_storage_still_held_by_the_consumer() {
 	use crate::chunk_io::ChunkSerializer;
 	let mut encoder = ChunkSerializer::new();
 	let mut decoder = ChunkDeserializer::new();
@@ -645,34 +645,30 @@ fn keyframes_reuse_only_released_storage() {
 	};
 	let wire = packet(&mut encoder, 17, 200_000);
 	let first = read(&mut decoder, &wire);
-	let storage = first.as_ptr();
-	drop(first);
-	// A run of smaller split frames must not evict the keyframe slab.
+	assert_eq!(first.len(), 200_000);
 	for len in [10_000, 11_000, 9_000] {
 		let data = read(&mut decoder, &packet(&mut encoder, 23, len));
 		assert_eq!(data.len(), len);
 	}
 	let wire = packet(&mut encoder, 17, 210_000);
-	let (held, peak) = crate::amf0::allocation::measure(|| read(&mut decoder, &wire));
-	assert_eq!(held.as_ptr(), storage);
-	assert!(peak < 4096, "allocated another chunk: {peak} bytes");
+	let held = read(&mut decoder, &wire);
+	assert_ne!(held.as_ptr(), first.as_ptr());
 	assert_eq!(held.len(), 210_000);
 	let other = read(&mut decoder, &packet(&mut encoder, 31, 190_000));
 	assert!(other.iter().all(|&b| b == 31));
 	assert!(held.iter().all(|&b| b == 17));
 }
 
-/// The declared budget is still available when a borrowed slab has slack.
-/// Reclaiming it must not apply a compressed timestamp delta twice.
+/// A split message can fill the declared budget without applying a compressed delta twice.
 #[test]
-fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
+fn interleaving_can_use_the_entire_declared_budget() {
 	let mut decoder = ChunkDeserializer::new();
 	decoder.set_max_chunk_size(1).unwrap();
 	let small = form_type_0_chunk(6, 0, 1, 9, &[42; 3], 1);
 	assert!(decoder.get_next_message(&small).unwrap().is_some());
 	assert_eq!(decoder.get_next_message(&small[..13]).unwrap(), None);
 	decoder.assert_bounded();
-	assert_eq!(decoder.assembler.extra(), 1);
+	assert_eq!(decoder.assemblies().next().unwrap().3, 1);
 
 	// Three maximal declarations and one a byte shorter, plus the
 	// three-byte assembly, leave exactly two bytes in the declared budget.
@@ -682,7 +678,7 @@ fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
 		assert_eq!(decoder.get_next_message(&first).unwrap(), None);
 	}
 	assert_eq!(decoder.assembler.charged(), MAX_ASSEMBLY_BYTES - 2);
-	// Two more declared bytes fit only after reclaiming the extra byte.
+	// The last two declared bytes still fit.
 	let base = form_type_0_chunk(7, 1, 1, 9, &[10], 1);
 	assert!(decoder.get_next_message(&base).unwrap().is_some());
 	let mut last = form_type_1_chunk(7, 5, 9, &[1, 2]);
@@ -696,10 +692,9 @@ fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
 	decoder.assert_bounded();
 }
 
-/// Once a growing assembly gives up its slack, interleaved messages must
-/// not make it grow and shrink again on every continuation.
+/// After the last growth, interleaved messages must not move the assembly.
 #[test]
-fn repeated_pressure_keeps_the_trimmed_assembly_in_place() {
+fn repeated_pressure_keeps_the_grown_assembly_in_place() {
 	let mut decoder = ChunkDeserializer::new();
 	decoder.set_max_chunk_size(1).unwrap();
 	// Reserve all but 16 bytes without allocating the declared payloads.
@@ -718,17 +713,18 @@ fn repeated_pressure_keeps_the_trimmed_assembly_in_place() {
 	assert!(decoder.get_next_message(&small).unwrap().is_some());
 	let storage =
 		|decoder: &mut ChunkDeserializer| decoder.assemblies().find(|&(csid, ..)| csid == 6).unwrap().2.as_ptr();
-	let trimmed = storage(&mut decoder);
-	for continuation in tail.chunks(2) {
+	assert_eq!(decoder.get_next_message(&tail[..2]).unwrap(), None);
+	let grown = storage(&mut decoder);
+	for continuation in tail[2..].chunks(2) {
 		if let Some(message) = decoder.get_next_message(continuation).unwrap() {
-			assert_eq!(message.data.as_ptr(), trimmed);
+			assert_eq!(message.data.as_ptr(), grown);
 			assert_eq!(message.data.as_ref(), &[42; 13]);
 			return;
 		}
-		assert_eq!(storage(&mut decoder), trimmed);
+		assert_eq!(storage(&mut decoder), grown);
 		assert!(decoder.get_next_message(&small).unwrap().is_some());
 		decoder.assert_bounded();
-		assert_eq!(storage(&mut decoder), trimmed);
+		assert_eq!(storage(&mut decoder), grown);
 	}
 	panic!("incomplete frame");
 }

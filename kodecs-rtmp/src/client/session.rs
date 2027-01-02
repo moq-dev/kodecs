@@ -1,7 +1,6 @@
 use super::{Command, Config, Connected, Message, Refusal, Status};
 use crate::amf0::connect_object;
-use crate::api::{self, ClientEvent, ClientSession, Item};
-use crate::messages::MessagePayload;
+use crate::api::{self, ClientEvent, ClientSession};
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
 use std::mem;
@@ -11,9 +10,9 @@ use std::time::Duration;
 pub(super) struct Opening {
 	pub(super) io: Io,
 	core: ClientSession,
-	app: String,
+	app: Result<String, std::collections::TryReserveError>,
 	config: Config,
-	stream_key: String,
+	stream_key: Result<String, std::collections::TryReserveError>,
 	connected: Connected,
 }
 
@@ -31,14 +30,21 @@ pub struct Accepted {
 	pub(super) early: Option<Message>,
 }
 
+fn copy(text: &str) -> Result<String, std::collections::TryReserveError> {
+	let mut owned = String::new();
+	owned.try_reserve_exact(text.len())?;
+	owned.push_str(text);
+	Ok(owned)
+}
+
 impl Opening {
 	pub(super) fn new(config: Config, app: &str, request: Command, stream_key: &str, seed: [u8; 32]) -> Self {
 		Self {
 			io: Io::client(seed),
 			core: ClientSession::new(request == Command::Play),
-			app: app.to_owned(),
+			app: copy(app),
 			config,
-			stream_key: stream_key.to_owned(),
+			stream_key: copy(stream_key),
 			connected: Connected::default(),
 		}
 	}
@@ -53,39 +59,54 @@ impl Opening {
 	}
 
 	fn advance(&mut self, now: Duration) -> Result<Option<Outcome>, Error> {
-		if !self.io.poll_handshake()? {
-			return Ok(None);
-		}
-		let timestamp = RtmpTimestamp::from_elapsed(now);
-		if !self.core.opened() {
-			let data = connect_object(
-				api::begin_connect(),
-				[
-					("app", Some(Item::Utf8String(&self.app))),
-					("flashVer", Some(Item::Utf8String("WIN 23,0,0,207"))),
-					("tcUrl", self.config.tc_url.as_deref().map(Item::Utf8String)),
-					("objectEncoding", Some(Item::Number(0))),
-				],
-				&self.config.connect_properties,
-			)?;
-			self.io
-				.respond(|link, _| self.core.open(link, &data, timestamp.value))?;
-			self.config.connect_properties = Default::default();
-		}
-		while let Some(payload) = self.io.next(now)? {
-			match input(&mut self.core, &mut self.io, &self.stream_key, payload, timestamp)? {
-				Input::Ignore => {}
-				Input::Connected(connected) => self.connected = connected,
-				Input::Refused(refusal) => return Ok(Some(Outcome::Refused(refusal))),
-				input_event @ (Input::Accepted | Input::Message(_)) => {
-					let early = if let Input::Message(message) = input_event {
-						Some(message)
-					} else {
+		let now = RtmpTimestamp::from_elapsed(now).value;
+		let key = self.stream_key.as_deref().map_err(|_| Error::OutOfMemory)?;
+		while let Some(event) = self
+			.io
+			.core
+			.poll_client(&mut self.core, key, now)
+			.map_err(|fault| self.io.error(fault))?
+		{
+			match event {
+				ClientEvent::Open => {
+					let map = &self.config.connect_properties;
+					let app = self.app.as_deref().map_err(|_| Error::OutOfMemory)?;
+					let writer = api::begin_connect(
+						map.len(),
+						(!map.contains_key("app")).then_some(app),
+						!map.contains_key("flashVer"),
+						self.config.tc_url.as_deref().filter(|_| !map.contains_key("tcUrl")),
+						!map.contains_key("objectEncoding"),
+					);
+					let data = connect_object(writer, map)?;
+					self.io
+						.core
+						.connect(&mut self.core, &data, now)
+						.map_err(|fault| self.io.error(fault))?;
+					self.config.connect_properties = Default::default();
+				}
+				ClientEvent::Connected(info) => self.connected = Connected::from_info(info),
+				ClientEvent::Refused(call, code, description) => {
+					return Ok(Some(Outcome::Refused(Refusal {
+						command: match call {
+							api::Call::Connect => Command::Connect,
+							api::Call::Create => Command::CreateStream,
+							api::Call::Publish => Command::Publish,
+							api::Call::Play => Command::Play,
+						},
+						code,
+						description,
+					})));
+				}
+				other => {
+					let early = if matches!(other, ClientEvent::Accepted) {
 						None
+					} else {
+						Some(message(&mut self.io, other)?)
 					};
 					return Ok(Some(Outcome::Accepted(Accepted {
 						connected: mem::take(&mut self.connected),
-						core: mem::replace(&mut self.core, ClientSession::new(false)),
+						core: self.core,
 						early,
 					})));
 				}
@@ -118,36 +139,21 @@ impl Stream {
 	}
 
 	pub(super) fn poll(&mut self, now: Duration) -> Result<Option<Message>, Error> {
-		let result = match self.early.take() {
-			Some(message) => Ok(Some(message)),
-			None if self.core.completed() => return Ok(None),
-			None => self.advance(now),
-		};
-		if matches!(result, Ok(Some(Message::End)) | Err(_)) {
+		if let Some(message) = self.early.take() {
+			return Ok(Some(message));
+		}
+		let now = RtmpTimestamp::from_elapsed(now).value;
+		let result = self
+			.io
+			.core
+			.poll_client(&mut self.core, "", now)
+			.map_err(|fault| self.io.error(fault))
+			.and_then(|event| event.map(|event| message(&mut self.io, event)).transpose());
+		if result.is_err() {
 			self.io.end();
 		}
 		result
 	}
-
-	fn advance(&mut self, now: Duration) -> Result<Option<Message>, Error> {
-		let timestamp = RtmpTimestamp::from_elapsed(now);
-		while let Some(payload) = self.io.next(now)? {
-			match input(&mut self.core, &mut self.io, "", payload, timestamp)? {
-				Input::Message(message) => return Ok(Some(message)),
-				Input::Ignore => {}
-				_ => unreachable!("established streams cannot reopen"),
-			}
-		}
-		Ok(None)
-	}
-}
-
-enum Input {
-	Ignore,
-	Connected(Connected),
-	Refused(Refusal),
-	Accepted,
-	Message(Message),
 }
 
 impl From<Status> for Error {
@@ -156,47 +162,21 @@ impl From<Status> for Error {
 	}
 }
 
-fn input(
-	core: &mut ClientSession,
-	io: &mut Io,
-	stream_key: &str,
-	payload: MessagePayload,
-	now: RtmpTimestamp,
-) -> Result<Input, Error> {
-	let MessagePayload {
-		timestamp,
-		type_id,
-		message_stream_id,
-		data,
-	} = payload;
-	let event = io.answer(&data, |link, input| {
-		core.receive(link, input, stream_key, type_id, message_stream_id, &data, now.value)
-	})?;
-	let status = |code: &str, description: &str| Status {
-		code: code.to_owned(),
-		description: description.to_owned(),
-	};
+#[inline]
+fn message(io: &mut Io, event: ClientEvent) -> Result<Message, Error> {
 	Ok(match event {
-		ClientEvent::Nothing => Input::Ignore,
-		ClientEvent::Connected(object) => {
-			Input::Connected(Connected::parse(object).map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?)
+		ClientEvent::Failed(code, description) => return Err(Status { code, description }.into()),
+		ClientEvent::Status(code, description) => Message::Status(Status { code, description }),
+		ClientEvent::Media(frame, time) => {
+			let timestamp = RtmpTimestamp::new(time);
+			let data = io.payload()?;
+			match frame {
+				api::Frame::Audio => Message::Audio { data, timestamp },
+				api::Frame::Video => Message::Video { data, timestamp },
+				api::Frame::Data => Message::Data { data, timestamp },
+			}
 		}
-		ClientEvent::Accepted => Input::Accepted,
-		ClientEvent::Refused(call, code, description) => Input::Refused(Refusal {
-			command: match call {
-				api::Call::Connect => Command::Connect,
-				api::Call::Create => Command::CreateStream,
-				api::Call::Publish => Command::Publish,
-				api::Call::Play => Command::Play,
-			},
-			code: code.to_owned(),
-			description: description.to_owned(),
-		}),
-		ClientEvent::Failed(code, description) => return Err(status(code, description).into()),
-		ClientEvent::Status(code, description) => Input::Message(Message::Status(status(code, description))),
-		ClientEvent::Audio => Input::Message(Message::Audio { data, timestamp }),
-		ClientEvent::Video => Input::Message(Message::Video { data, timestamp }),
-		ClientEvent::Data => Input::Message(Message::Data { data, timestamp }),
-		ClientEvent::End => Input::Message(Message::End),
+		ClientEvent::End => Message::End,
+		_ => unreachable!("established streams cannot reopen"),
 	})
 }

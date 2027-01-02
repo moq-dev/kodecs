@@ -1,7 +1,6 @@
 use super::{Config, Connect, Message, PlayOptions, PlayStart};
-use crate::amf0::{Amf0SerializationError, connect_object};
-use crate::api::{self, Item, ServerEvent, ServerSession};
-use crate::messages::MessagePayload;
+use crate::amf0::connect_object;
+use crate::api::{self, Decision, ServerEvent, ServerSession};
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
 use std::time::Duration;
@@ -18,7 +17,7 @@ pub(super) struct Session {
 pub(super) enum Event {
 	/// Raised once, by a session no role holds yet.
 	Requested(Requested),
-	/// Raised only after `Requested`, whether or not that was a publish.
+	/// Media from an accepted publisher or the end of either stream.
 	Message(Message),
 }
 
@@ -50,114 +49,92 @@ impl Session {
 	/// Handles what the client sent up to the next event. `None` once nothing remains, or once
 	/// the client closed the stream. An error ends the connection.
 	pub(super) fn poll(&mut self, now: Duration) -> Result<Option<Event>, Error> {
-		if self.closed() {
-			return Ok(None);
-		}
-		let result = self.advance(now);
+		let result = self.advance(RtmpTimestamp::from_elapsed(now).value);
 		if result.is_err() {
 			self.io.end();
 		}
 		result
 	}
 
-	fn advance(&mut self, now: Duration) -> Result<Option<Event>, Error> {
-		if !self.io.poll_handshake()? {
-			return Ok(None);
-		}
-		self.io.respond(|link, _| self.core.open(link))?;
-		let timestamp = RtmpTimestamp::from_elapsed(now);
-		while let Some(payload) = self.io.next(now)? {
-			if let Some(event) = self.handle(payload, timestamp)? {
-				return Ok(Some(event));
-			}
-		}
-		Ok(None)
+	pub(super) fn decide(&mut self, decision: Decision<'_>, now: Duration) -> Result<(), Error> {
+		self.io
+			.core
+			.decide(&mut self.core, decision, RtmpTimestamp::from_elapsed(now).value)
+			.map_err(|fault| self.io.error(fault))
 	}
 
-	/// Refuses the request the role holds and ends the connection, saying nothing to a client
-	/// that already withdrew it.
 	pub(super) fn reject(mut self, code: &str, description: &str, now: Duration) -> Result<Io, Error> {
-		if !self.closed() {
-			let now = RtmpTimestamp::from_elapsed(now).value;
-			self.io.respond(|link, _| api::refuse(link, code, description, now))?;
-			self.io.end();
-		}
+		self.decide(Decision::Reject(code, description), now)?;
 		Ok(self.io)
 	}
 
-	fn handle(&mut self, payload: MessagePayload, now: RtmpTimestamp) -> Result<Option<Event>, Error> {
-		let MessagePayload {
-			timestamp,
-			type_id,
-			message_stream_id,
-			data,
-		} = payload;
-		let event = self.io.answer(&data, |link, input| {
-			self.core
-				.receive(link, input, type_id, message_stream_id, &data, now.value)
-		})?;
-		let (key, kind) = match event {
-			ServerEvent::Nothing => return Ok(None),
-			ServerEvent::Connect(id, object) => {
-				self.connect(id, object, now)?;
-				return Ok(None);
-			}
-			ServerEvent::Audio => return Ok(Some(Event::Message(Message::Audio { data, timestamp }))),
-			ServerEvent::Video => return Ok(Some(Event::Message(Message::Video { data, timestamp }))),
-			ServerEvent::Data => return Ok(Some(Event::Message(Message::Data { data, timestamp }))),
-			ServerEvent::End => {
-				self.io.end();
-				return Ok(Some(Event::Message(Message::End)));
-			}
-			ServerEvent::Publish(key, mode) => (
-				key,
-				Kind::Publish(match mode {
-					api::Mode::Live => PublishMode::Live,
-					api::Mode::Append => PublishMode::Append,
-					api::Mode::Record => PublishMode::Record,
-				}),
-			),
-			ServerEvent::Play(key, start, duration, reset) => {
-				let seconds = |n: u32| Duration::from_secs(n.into());
-				(
+	fn advance(&mut self, now: u32) -> Result<Option<Event>, Error> {
+		while let Some(event) = self
+			.io
+			.core
+			.poll_server(&mut self.core, now)
+			.map_err(|fault| self.io.error(fault))?
+		{
+			let (key, kind) = match event {
+				ServerEvent::Nothing => unreachable!("the core skips ignored messages"),
+				ServerEvent::Connect(id, info) => {
+					let map = &self.config.connect_properties;
+					let writer = api::begin_result(
+						id,
+						map.len(),
+						!map.contains_key("fmsVer"),
+						!map.contains_key("capabilities"),
+					);
+					let data = connect_object(writer, map)?;
+					self.io
+						.core
+						.result(&mut self.core, data, info.encoding, now)
+						.map_err(|fault| self.io.error(fault))?;
+					self.config.connect_properties = Default::default();
+					self.connect = Some(Connect::from_info(info));
+					continue;
+				}
+				ServerEvent::Media(frame, time) => {
+					let timestamp = RtmpTimestamp::new(time);
+					let data = self.io.payload()?;
+					return Ok(Some(Event::Message(match frame {
+						api::Frame::Audio => Message::Audio { data, timestamp },
+						api::Frame::Video => Message::Video { data, timestamp },
+						api::Frame::Data => Message::Data { data, timestamp },
+					})));
+				}
+				ServerEvent::End => return Ok(Some(Event::Message(Message::End))),
+				ServerEvent::Publish(key, mode) => (
 					key,
-					Kind::Play(PlayOptions {
-						start: match start {
-							api::Start::Either => PlayStart::LiveOrRecorded,
-							api::Start::Live => PlayStart::Live,
-							api::Start::Recorded(n) => PlayStart::Recorded(seconds(n)),
-						},
-						duration: duration.map(seconds),
-						reset,
+					Kind::Publish(match mode {
+						api::Mode::Live => PublishMode::Live,
+						api::Mode::Append => PublishMode::Append,
+						api::Mode::Record => PublishMode::Record,
 					}),
-				)
-			}
-		};
-		let connect = self.connect.take().expect("one request follows a successful connect");
-		Ok(Some(Event::Requested(Requested {
-			connect,
-			stream_key: key.to_owned(),
-			kind,
-		})))
-	}
-
-	/// Accepts `connect` with the application's own properties.
-	fn connect(&mut self, id: u64, object: api::Value<'_>, now: RtmpTimestamp) -> Result<(), Error> {
-		let connect = Connect::parse(object)
-			.map_err(|error| Error::fault(api::Fault::Amf0(error), &[]))?
-			.ok_or(Error::NoAppName)?;
-		let mut data = connect_object(
-			api::begin_result(id),
-			[
-				("fmsVer", Some(Item::Utf8String("FMS/3,0,1,1233"))),
-				("capabilities", Some(Item::Number(31f64.to_bits()))),
-			],
-			&self.config.connect_properties,
-		)?;
-		api::connect_status(connect.object_encoding.to_bits(), &mut data).map_err(Amf0SerializationError::encode)?;
-		self.io.respond(|link, _| link.command(&data, now.value))?;
-		self.config.connect_properties = Default::default();
-		self.connect = Some(connect);
-		Ok(())
+				),
+				ServerEvent::Play(key, start, duration, reset) => {
+					let seconds = |n: u32| Duration::from_secs(n.into());
+					(
+						key,
+						Kind::Play(PlayOptions {
+							start: match start {
+								api::Start::Either => PlayStart::LiveOrRecorded,
+								api::Start::Live => PlayStart::Live,
+								api::Start::Recorded(n) => PlayStart::Recorded(seconds(n)),
+							},
+							duration: duration.map(seconds),
+							reset,
+						}),
+					)
+				}
+			};
+			let connect = self.connect.take().expect("one request follows a successful connect");
+			return Ok(Some(Event::Requested(Requested {
+				connect,
+				stream_key: key,
+				kind,
+			})));
+		}
+		Ok(None)
 	}
 }

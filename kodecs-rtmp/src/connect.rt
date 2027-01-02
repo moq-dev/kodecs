@@ -6,9 +6,9 @@ const CAN_DECODE: u32 = 1;
 const CAN_FORWARD: u32 = 4;
 
 #[derive(Drop)]
-pub struct ConnectInfo<'a> {
-    pub app: &'a str,
-    pub tc_url: Option<&'a str>,
+pub struct ConnectInfo {
+    pub app: String,
+    pub tc_url: Option<String>,
     /// The bits of the number that the result echoes.
     pub encoding: u64,
     pub caps: u32,
@@ -42,7 +42,7 @@ fn decodable(listed: &Codecs, props: Properties<'_>, map: &str) -> Result<Codecs
 }
 
 /// Reads the object of `connect`. `None` if it names no application.
-pub fn connect_info<'a>(object: Value<'a>) -> Result<Option<ConnectInfo<'a>>, Amf0Error> {
+pub fn connect_info(object: Value<'_>) -> Result<Option<ConnectInfo>, Amf0Error> {
     let Value::Object(props) = object else { return Ok(None) };
     let Some(app) = named(props, "app") else { return Ok(None) };
     let encoding = match props.get("objectEncoding") {
@@ -54,9 +54,9 @@ pub fn connect_info<'a>(object: Value<'a>) -> Result<Option<ConnectInfo<'a>>, Am
         None => Codecs { any: false, list: Vec::new() },
     };
     Ok(Some(ConnectInfo {
-        app,
+        app: owned(app)?,
         // Only this has the name of the host in plain RTMP, for servers that route by it.
-        tc_url: named(props, "tcUrl"),
+        tc_url: match named(props, "tcUrl") { Some(url) => Some(owned(url)?), None => None },
         encoding,
         caps: mask(props.get("capsEx")),
         video: decodable(&listed, props, "videoFourCcInfoMap")?,
@@ -89,4 +89,11 @@ pub fn connected_info(object: Value<'_>) -> Result<ConnectedInfo, Amf0Error> {
         },
     };
     Ok(ConnectedInfo { caps: mask(props.get("capsEx")), video, audio: accepted(props, "audioFourCcInfoMap")? })
+}
+
+/// Copy only the bounded strings that the caller will keep.
+pub fn owned(text: &str) -> Result<String, Amf0Error> {
+    let mut result = String::new();
+    result.try_push_str(text).map_err(|_| Amf0Error::OutOfMemory)?;
+    Ok(result)
 }

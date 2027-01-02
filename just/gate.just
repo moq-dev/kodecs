@@ -465,6 +465,12 @@ test-sandboxed *crates:
 		if [[ " ${crates[*]} " == *" kodecs-yuv "* ]]; then
 			just parity kodecs-yuv
 		fi
+		if [[ " ${crates[*]} " == *" kodecs-mp4 "* ]]; then
+			just parity kodecs-mp4
+		fi
+		if [[ " ${crates[*]} " == *" kodecs-webrtc "* ]]; then
+			just parity kodecs-webrtc
+		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
 		fi

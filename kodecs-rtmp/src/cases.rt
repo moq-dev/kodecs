@@ -1,12 +1,11 @@
 //! Interpreter traces for the permanent wire vectors, including network read boundaries.
 
 use crate::amf0::{self, Amf0Error, Properties, Value, Values, MAX_DEPTH};
-use crate::assembler::{Assembler, Slab};
+use crate::assembler::Assembler;
 use crate::chunk::{ChunkError, Run};
 use crate::handshake::{Handshake, HandshakeError, RANDOM};
 use crate::link::frame;
 use crate::serializer::{Encoder, Headers};
-use core::mem;
 
 /// What a part answered.
 #[derive(Drop)]
@@ -209,8 +208,6 @@ pub fn chunks(bytes: &[u8]) -> Trace {
 fn decode_chunks(bytes: &[u8], seed: u8, out: &mut Vec<u8>) {
     let mut input = Assembler::new();
     let mut pending = Vec::new();
-    // The buffer of the last message that nobody reads any more.
-    let mut released = Vec::new();
     let mut pieces = Pieces { rest: bytes, seed: seed as u32 };
     'pieces: loop {
         let _ = pending.try_extend_from_slice(pieces.next());
@@ -224,16 +221,10 @@ fn decode_chunks(bytes: &[u8], seed: u8, out: &mut Vec<u8>) {
                         put_run(&run, data, out);
                         follow(&mut input, run.kind(), data, out);
                     } else {
-                        let spare = match input.slab(&run) {
-                            Ok(Slab::Reuse(_)) => mem::take(&mut released),
-                            Ok(Slab::Keep | Slab::Clear) => Vec::new(),
-                            Err(error) => return put_chunk_error(error, out),
-                        };
-                        match input.append(&run, data, spare) {
+                        match input.collect(&run, data) {
                             Ok(Some(whole)) => {
-                                put_run(&run, &whole.data, out);
-                                follow(&mut input, run.kind(), &whole.data, out);
-                                if whole.slab.is_some() { released = whole.data; }
+                                put_run(&run, &whole, out);
+                                follow(&mut input, run.kind(), &whole, out);
                             }
                             Ok(None) => {}
                             Err(error) => return put_chunk_error(error, out),

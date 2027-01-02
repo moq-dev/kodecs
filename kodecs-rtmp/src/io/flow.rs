@@ -2,21 +2,37 @@
 
 use super::*;
 use crate::api::Control;
-use crate::chunk_io::ChunkSerializer;
-use crate::drive::{Replies, flush};
-use crate::messages::RtmpMessage;
+use crate::chunk_io::{ChunkDeserializer, ChunkSerializer};
+use crate::drive::Replies;
+use crate::messages::{MessagePayload, RtmpMessage};
 
 const NOW: u32 = 3;
 
-/// Applies a control message, and returns what it was answered with.
-fn control(io: &mut Io, message: Control) -> Vec<u8> {
-	io.respond(|link, input| link.control(input, message, NOW)).unwrap();
+/// Drive the native link directly to simulate a full 32-bit window without
+/// allocating the corresponding gigabytes of peer input.
+struct Peer {
+	link: api::Link,
+	deserializer: ChunkDeserializer,
+}
+
+fn connection() -> Peer {
+	Peer {
+		link: api::Link::new(),
+		deserializer: ChunkDeserializer::new(),
+	}
+}
+
+fn flush(io: &mut Peer) -> Vec<u8> {
+	io.link.take().unwrap_or_default()
+}
+
+fn control(io: &mut Peer, message: Control) -> Vec<u8> {
+	io.link.control(&mut io.deserializer.assembler, message, NOW).unwrap();
 	flush(io)
 }
 
-/// The counts that `io` acknowledges now, which `replies` decodes.
-fn acknowledged(io: &mut Io, replies: &mut Replies) -> Vec<u32> {
-	io.respond(|link, _| link.acknowledge(NOW)).unwrap();
+fn acknowledged(io: &mut Peer, replies: &mut Replies) -> Vec<u32> {
+	io.link.acknowledge(NOW).unwrap();
 	replies.receive(&flush(io));
 	std::mem::take(&mut replies.acks)
 }
@@ -32,9 +48,10 @@ fn sent(replies: &mut Replies, bytes: &[u8]) -> Vec<RtmpMessage> {
 #[test]
 fn a_bandwidth_limit_announces_changed_windows() {
 	use crate::messages::PeerBandwidthLimitType::{Dynamic, Hard, Soft};
-	let mut io = Io::greeted();
+	let mut io = connection();
 	let mut replies = Replies::default();
-	io.respond(|link, _| link.send(api::Reply::Control(Control::Window(2500)), NOW, 0, false))
+	io.link
+		.send(api::Reply::Control(Control::Window(2500)), NOW, 0, false)
 		.unwrap();
 	sent(&mut replies, &flush(&mut io));
 	// Each limit and the window it announces.
@@ -64,7 +81,7 @@ fn a_bandwidth_limit_announces_changed_windows() {
 /// the cumulative count modulo 2^32.
 #[test]
 fn a_maximal_window_acknowledges_the_cumulative_count() {
-	let mut io = Io::greeted();
+	let mut io = connection();
 	let mut replies = Replies::default();
 	assert!(control(&mut io, Control::Window(8)).is_empty());
 	io.link.receive(8);
@@ -80,7 +97,7 @@ fn a_maximal_window_acknowledges_the_cumulative_count() {
 /// A zero window would acknowledge every read, so it disables them.
 #[test]
 fn a_zero_window_acknowledges_nothing() {
-	let mut io = Io::greeted();
+	let mut io = connection();
 	let mut replies = Replies::default();
 	for (size, due) in [(1, true), (0, false)] {
 		control(&mut io, Control::Window(size));
@@ -108,7 +125,7 @@ fn an_abort_drops_only_the_named_message() {
 	// Each message's full header and first 128-byte chunk.
 	let first = 12 + 128;
 
-	let mut io = Io::greeted();
+	let mut io = connection();
 	for bytes in [&dropped[..first], &kept[..first]] {
 		assert_eq!(io.deserializer.get_next_message(bytes).unwrap(), None);
 	}

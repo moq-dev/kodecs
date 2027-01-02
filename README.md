@@ -135,7 +135,8 @@ In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `
 without `+simd128`), and for `kodecs-flv`, `kodecs-mp4`, `kodecs-mpegts`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`,
 and `kodecs-webrtc`. `kodecs-h264` is also checked as syntax only (`--no-default-features`) and
 decode only (`--no-default-features --features decode`).
-`just test` runs the first six in Node too, scalar and `+simd128`, and checks that each gives the same
+`just test` runs `kodecs-aac`, `kodecs-aec`, `kodecs-h264`, `kodecs-h265`, `kodecs-opus`, `kodecs-yuv`,
+`kodecs-mp4` and `kodecs-webrtc` in Node too, scalar and `+simd128`, and checks that each gives the same
 answers as native Rust.
 The [lab's](demo/wasm/src/lib.rs) and [logo's](site/wasm/src/lib.rs) Rust bindings each live in a separate Cargo workspace.
 
@@ -152,8 +153,8 @@ python3 -m http.server --bind 127.0.0.1 --directory site/dist
 
 [`BENCHMARKS.md`](BENCHMARKS.md) compares H.264 Baseline and Main compression quality and
 encode speed on 1, 2, 4, and 8 threads. It also reports H.264 decode times, Opus speed and
-RFC 8251 results, stripped native and WebAssembly sizes for H.264, Opus, AAC, and AEC, and
-the YUV WebAssembly size. Regenerate it on Linux with `nix develop --command just bench-report`.
+RFC 8251 results, stripped native and WebAssembly sizes for H.264, Opus, AAC, AEC,
+MP4, and WebRTC, and the YUV WebAssembly size. Regenerate it on Linux with `nix develop --command just bench-report`.
 Nightly holds native and WebAssembly sizes to [`scripts/size-budgets.json`](scripts/size-budgets.json).
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.

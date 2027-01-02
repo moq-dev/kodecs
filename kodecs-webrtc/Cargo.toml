@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 edition.workspace = true
 include = [
+	"/examples/**",
     "/build.rs",
     "/benches/**",
     "/src/**",
@@ -47,7 +48,7 @@ sha2 = { version = "0.11", default-features = false, optional = true }
 x509-cert = { version = "0.3", default-features = false, features = ["builder"], optional = true }
 zeroize = "1.9.2"
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 klaw = "0.8"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # Must speak the wire protocol of the swole CLI flake.nix pins.
