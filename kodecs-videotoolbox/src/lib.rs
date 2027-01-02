@@ -2,6 +2,8 @@
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
 
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
 mod config;
 mod framing;
 #[cfg(any(test, feature = "fuzz"))]
@@ -63,4 +65,7 @@ pub enum Error {
 	/// An error closed the encoder, which must be reopened.
 	#[error("reopen the session after an error")]
 	Closed,
+	/// A portable buffer or the codec parser could not allocate memory.
+	#[error("out of memory")]
+	OutOfMemory,
 }

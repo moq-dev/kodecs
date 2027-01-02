@@ -1,50 +1,60 @@
-// Each output owns one reference to a hardware surface. Never keep more
-// than the SPS reorder depth between calls, even when the caller is slow.
+//! Only the Rust session can own surfaces. The core keeps the timestamps
+//! in the same order and tells us exactly which handles to move.
+use crate::{Error, api};
+
 pub(crate) struct Order<T> {
-	held: Vec<(u64, T)>,
-	last: Option<u64>,
+	held: Vec<T>,
+	timeline: api::Timeline,
 }
 
 impl<T> Order<T> {
 	pub fn new() -> Self {
 		Self {
 			held: Vec::new(),
-			last: None,
+			timeline: api::Timeline::new(),
 		}
 	}
 
-	/// Hold a picture and release those past the reorder depth. One that arrives
-	/// after a later picture was released leaves at once: its place is gone, but
-	/// the pictures that reference it still decode.
-	pub fn push(&mut self, time: u64, frame: T, depth: usize) -> Vec<T> {
-		if self.last.is_some_and(|last| time < last) {
-			return vec![frame];
-		}
-		let at = self.held.partition_point(|(pts, _)| *pts <= time);
-		self.held.insert(at, (time, frame));
-		let ready = self.held.len().saturating_sub(depth);
-		if ready > 0 {
-			self.last = Some(self.held[ready - 1].0);
-		}
-		self.held.drain(..ready).map(|(_, frame)| frame).collect()
-	}
-
-	/// Whether a random access picture at this time starts a new timeline. Every picture decoded
-	/// before an AVC IDR or HEVC IRAP (H.265 7.4.2.2) is presented before it, whether already released
-	/// or still held.
 	pub fn restarts(&self, time: u64) -> bool {
-		// Every held picture is at or after the last one released.
-		let latest = self.held.last().map(|&(pts, _)| pts).or(self.last);
-		latest.is_some_and(|latest| time < latest)
+		self.timeline.restarts(time)
 	}
 
-	/// Release every held picture and start a new timeline.
-	pub fn restart(&mut self) -> Vec<T> {
-		self.last = None;
-		self.held.drain(..).map(|(_, frame)| frame).collect()
+	/// Reserve for the largest possible release before submitting the picture.
+	/// No allocation may fail once a callback has delivered a surface.
+	pub fn prepare(&mut self) -> Result<Vec<T>, Error> {
+		self.held.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+		let mut ready = Vec::new();
+		ready.try_reserve(self.held.len() + 1).map_err(|_| Error::OutOfMemory)?;
+		Ok(ready)
+	}
+
+	pub fn release(&mut self, ready: &mut Vec<T>, restart: bool, time: u64, frame: Option<T>, depth: usize) {
+		if restart {
+			self.timeline = api::Timeline::new();
+			ready.append(&mut self.held);
+		}
+		if let Some(frame) = frame {
+			let (at, count) = self.timeline.push(time, depth);
+			self.held.insert(at, frame);
+			ready.extend(self.held.drain(..count));
+		}
 	}
 
 	pub fn finish(self) -> Vec<T> {
-		self.held.into_iter().map(|(_, frame)| frame).collect()
+		self.held
+	}
+
+	#[cfg(test)]
+	pub fn push(&mut self, time: u64, frame: T, depth: usize) -> Vec<T> {
+		let mut ready = self.prepare().unwrap();
+		self.release(&mut ready, false, time, Some(frame), depth);
+		ready
+	}
+
+	#[cfg(test)]
+	pub fn restart(&mut self) -> Vec<T> {
+		let mut ready = self.prepare().unwrap();
+		self.release(&mut ready, true, 0, None, 0);
+		ready
 	}
 }

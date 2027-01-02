@@ -1,6 +1,6 @@
 //! The decoder's state over any session, which tests and the fuzzer drive without hardware.
 
-use crate::framing::Rasl;
+use crate::api::{self, Action, Rasl};
 use crate::order::Order;
 use crate::{AccessUnit, Codec, Error, ParameterSets, Range};
 
@@ -33,7 +33,10 @@ impl<S: Session> Stream<S> {
 			parameters: ParameterSets::new(codec),
 			session: None,
 			order: Order::new(),
-			rasl: Rasl::default(),
+			rasl: Rasl {
+				skip: false,
+				ended: false,
+			},
 		}
 	}
 
@@ -43,38 +46,48 @@ impl<S: Session> Stream<S> {
 		// Put back only on success, so an error or a panic drops the session.
 		let mut session = self.session.take();
 		let unit = AccessUnit::parse(self.codec, data)?;
-		// Refuse an unusable SPS before it replaces the current one.
-		if unit.parameters.has_sequence() {
-			unit.parameters.sequence()?;
-		}
-		if self.parameters.update(unit.parameters.clone())? {
+		// Validate before replacement. A hardware refusal, unlike an allocation
+		// failure, still commits the new parameter sets.
+		let description = unit.parameters.describe(self.low_delay)?;
+		let previous = self.parameters.replace(unit.parameters)?;
+		if previous.is_some() {
 			session = None;
 		}
 		let restart = unit.keyframe && self.order.restarts(timestamp);
-		let skip = self.rasl.skips(&unit, session.is_none() || restart);
-		let mut ready = Vec::new();
-		if unit.has_picture && !skip {
-			let (mut active, depth) = match session {
-				Some(session) => session,
-				None if unit.keyframe => {
-					let (depth, range) = self.parameters.sequence()?;
-					let depth = if self.low_delay { 0 } else { depth };
+		let before = self.rasl;
+		let action = api::advance(&mut self.rasl, unit.picture, session.is_some(), restart);
+		let result = (|| {
+			let (mut active, depth) = match action {
+				Action::Ignore => {
+					self.session = session;
+					return Ok(Vec::new());
+				}
+				Action::NeedKey => return Err(Error::Bitstream("expected random access at sequence start")),
+				Action::Open => {
+					let (depth, range) = match description {
+						Some(info) => info,
+						None => self
+							.parameters
+							.describe(self.low_delay)?
+							.ok_or(Error::Bitstream("missing SPS"))?,
+					};
 					(S::open(self.codec, &self.parameters, range)?, depth)
 				}
-				None => return Err(Error::Bitstream("expected random access at sequence start")),
+				Action::Submit => session.ok_or(Error::Closed)?,
 			};
+			let mut ready = self.order.prepare()?;
 			let picture = active.submit(&unit.sample, timestamp)?;
-			// Nothing below can fail, so pictures may leave the order.
-			if restart {
-				ready = self.order.restart();
+			self.order.release(&mut ready, restart, timestamp, picture, depth);
+			self.session = Some((active, depth));
+			Ok(ready)
+		})();
+		if matches!(result, Err(Error::OutOfMemory)) {
+			self.rasl = before;
+			if let Some(previous) = previous {
+				self.parameters = previous;
 			}
-			if let Some(picture) = picture {
-				ready.extend(self.order.push(timestamp, picture, depth));
-			}
-			session = Some((active, depth));
 		}
-		self.session = session;
-		Ok(ready)
+		result
 	}
 
 	pub fn finish(self) -> Vec<S::Picture> {

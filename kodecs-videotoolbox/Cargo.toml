@@ -3,11 +3,18 @@ name = "kodecs-videotoolbox"
 version = "0.1.0"
 description = "Hardware H.264 and H.265 encoding and decoding with Apple VideoToolbox"
 edition.workspace = true
-license.workspace = true
+# The materialized H.265 parser and RBSP library carry the ChromiumOS notice.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 repository.workspace = true
 rust-version.workspace = true
 keywords = ["videotoolbox", "h264", "h265", "macos", "ios"]
 categories = ["multimedia::video", "hardware-support"]
+include = [
+    "/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**",
+    "/examples/**", "/tests/**", "/fuzz/regressions/**", "/README.md", "/CHANGELOG.md", "/LICENSE*",
+    # Cargo omits the unpublished H.264 harness from the archive's dev-dependencies.
+    "!/tests/hardware.rs",
+]
 
 [package.metadata.docs.rs]
 default-target = "aarch64-apple-darwin"

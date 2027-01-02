@@ -4,13 +4,20 @@
 Apple's VideoToolbox framework on macOS and iOS. It uses the `objc2` bindings,
 with no C headers or `bindgen` step.
 
-The portable core validates even 4:2:0 dimensions, frame rates, bitrates and
+The portable Rattle core validates even 4:2:0 dimensions, frame rates, bitrates and
 quantizer bounds. It converts strict Annex-B access units to four-byte AVCC or
 HVCC samples, extracts VPS/SPS/PPS parameter sets, checks for 8-bit 4:2:0, reads the
 presentation reorder depth, then reconstructs self-contained Annex-B keyframes
 from VideoToolbox samples. These helpers, the decoder's sequence and reorder state
 and the callback context run on Linux, under unit tests, Miri and a
 [fuzz target](fuzz/README.md).
+
+The proofs cover 64-bit MIR, including the reorder bound and atomic parameter
+updates. The Rust shell adapts the H.264 sequence parser and its DPB limits,
+owns hardware surfaces, and synchronizes callbacks. Tests compare the generated
+Rust with Rust oracles on 32- and 64-bit targets. Git builds use the workspace
+Nix shell and `just rattle-check`. Published archives include the translation
+and build with plain Cargo.
 
 On Apple targets the synchronous encoder requires hardware acceleration,
 requests no frame reordering, reports the QP and rate controls that the session

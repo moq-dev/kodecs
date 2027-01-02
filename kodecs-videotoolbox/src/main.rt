@@ -1,0 +1,8 @@
+#![total]
+#![never_panics]
+
+pub mod config;
+pub mod state;
+pub mod framing;
+
+fn main() -> u8 { 0 }

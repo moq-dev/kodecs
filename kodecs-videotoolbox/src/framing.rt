@@ -1,0 +1,376 @@
+//! Strict Annex B and Core Media sample framing over the shared codec parsers.
+
+use kodecs_h264::nal::{self, NaluType};
+use kodecs_h265::nal::Nalu;
+use kodecs_h265::sps::{Sps, SpsMetadata};
+use kodecs_h265::error::ParseError;
+use crate::state::{Picture, Source, SequenceError, admit};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Fault {
+    Header, Payload, Partition, Pps, Conflict, ExpectedSet, Codec, Incomplete,
+    AnnexB, StartCode, LateSet, TooLong, MixedAccess, MixedPicture,
+    Width, ShortLength, ShortNal, InlineSet, NoPicture, OutOfMemory,
+}
+
+fn copy(bytes: &[u8]) -> Result<Vec<u8>, Fault>
+    ensures { (it : _) → result ≡ Ok it → it ≡ bytes.now }
+{
+    let mut out = Vec::new();
+    out.try_extend_from_copies(bytes).map_err(|_| Fault::OutOfMemory)?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Kind { Vps, Sps, Pps, Delta, Idr, Rasl, Cra, Bla, Sei, Delimiter, End, Other, Skip }
+
+fn avc(raw: &[u8]) -> Result<Kind, Fault> {
+    let n = nal::Nalu::new(raw, raw.len()).map_err(|_| Fault::Header)?;
+    Ok(match n.header.type_ {
+        NaluType::Sps => Kind::Sps,
+        NaluType::Pps => Kind::Pps,
+        NaluType::SliceIdr => Kind::Idr,
+        NaluType::Slice => Kind::Delta,
+        NaluType::Sei => Kind::Sei,
+        NaluType::AuDelimiter => Kind::Delimiter,
+        NaluType::SeqEnd | NaluType::StreamEnd | NaluType::FillerData => Kind::Other,
+        NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => return Err(Fault::Partition),
+        _ => Kind::Skip,
+    })
+}
+
+fn hevc(n: Nalu<'_>) -> Kind {
+    if n.layer() != 0 { return Kind::Skip; }
+    match n.kind() {
+        32 => Kind::Vps,
+        33 => Kind::Sps,
+        34 => Kind::Pps,
+        35 => Kind::Delimiter,
+        36 | 37 => Kind::End,
+        38 => Kind::Other,
+        39 | 40 => Kind::Sei,
+        8 | 9 => Kind::Rasl,
+        16..=18 => Kind::Bla,
+        21 => Kind::Cra,
+        _ if n.is_slice() => if n.is_irap() { Kind::Idr } else { Kind::Delta },
+        _ => Kind::Skip,
+    }
+}
+
+fn classify(is_hevc: bool, raw: &[u8], annex: bool) -> Result<(Kind, &[u8]), Fault> {
+    let (kind, bytes, header) = if is_hevc {
+        let n = Nalu::new(raw, raw.len()).map_err(|_| if annex { Fault::AnnexB } else { Fault::Header })?;
+        // The HEVC splitter returns only the header for EOS/EOB.
+        (hevc(n), if annex { n.data() } else { raw }, 2)
+    } else { (avc(raw)?, raw, 1) };
+    if bytes.len() <= header && !matches!(kind, Kind::Sei | Kind::Delimiter | Kind::End | Kind::Other | Kind::Skip) {
+        return Err(Fault::Payload);
+    }
+    Ok((kind, bytes))
+}
+
+fn pps_id(is_hevc: bool, raw: &[u8]) -> Result<u8, Fault> {
+    if is_hevc {
+        let n = Nalu::new(raw, raw.len()).map_err(|_| Fault::Pps)?;
+        kodecs_h265::pps::Pps::peek_id(&n).map_err(|e| match e {
+            kodecs_h265::error::ParseError::OutOfMemory => Fault::OutOfMemory,
+            _ => Fault::Pps,
+        })
+    } else {
+        let n = nal::Nalu::new(raw, raw.len()).map_err(|_| Fault::Pps)?;
+        let rbsp = nal::unescape(n.payload, raw.len()).map_err(|e| match e {
+            kodecs_h264::error::Error::OutOfMemory => Fault::OutOfMemory,
+            _ => Fault::Pps,
+        })?;
+        let (id, _) = kodecs_h264::pps::Pps::ids(&rbsp).map_err(|_| Fault::Pps)?;
+        Ok(id)
+    }
+}
+
+fn invalid_sps(error: ParseError) -> SequenceError {
+    match error {
+        ParseError::OutOfMemory => SequenceError::OutOfMemory,
+        _ => SequenceError::HevcSps,
+    }
+}
+
+// A damaged VUI cannot erase the HEVC reorder depth, which precedes it.
+// Only syntax damage may use the metadata path, never allocation failure.
+pub fn hevc_sequence(raw: &[u8], low_delay: bool) -> Result<(usize, bool), SequenceError>
+    ensures bound { (it : _) → result ≡ Ok it → it.0 < 16 }
+    ensures immediate { (it : _) → result ≡ Ok it → low_delay ≡ true → it.0 ≡ 0 }
+{
+    let n = Nalu::new(raw, raw.len()).map_err(invalid_sps)?;
+    let (format, depths, layer, vui) = match Sps::parse(&n) {
+        Ok(s) => (
+            [s.chroma_format_idc, s.bit_depth_luma_minus8, s.bit_depth_chroma_minus8],
+            s.max_num_reorder_pics, s.max_sub_layers_minus1, Ok(s.vui)
+        ),
+        Err(ParseError::OutOfMemory) => return Err(SequenceError::OutOfMemory),
+        Err(_) => {
+            let s = SpsMetadata::parse(&n).map_err(invalid_sps)?;
+            (
+                [s.chroma_format_idc, s.bit_depth_luma_minus8, s.bit_depth_chroma_minus8],
+                s.max_num_reorder_pics, s.max_sub_layers_minus1, s.vui
+            )
+        }
+    };
+    if layer as usize >= depths.len() { return Err(SequenceError::HevcSps); }
+    let full = match vui {
+        Ok(Some(v)) => Some(v.video_signal.is_some_and(|s| s.video_full_range_flag)),
+        Ok(None) => Some(false),
+        Err(ParseError::OutOfMemory) => return Err(SequenceError::OutOfMemory),
+        Err(_) => None,
+    };
+    admit(Source::Hevc(depths[layer as usize]), format, full, low_delay)
+}
+
+// Keep the PPSs sorted by ID. At most 256 AVC or 64 HEVC IDs can parse.
+#[derive(Drop, PartialEq, Eq)]
+pub struct Sets {
+    hevc: bool,
+    vps: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<(u8, Vec<u8>)>,
+    sei: Vec<Vec<u8>>,
+}
+
+fn unique(slot: &mut Vec<u8>, raw: &[u8]) -> Result<(), Fault>
+    ensures { slot.old ≡ [] → result ≡ Ok tt → slot.new ≡ raw.now }
+    ensures atomic { (e : _) → result ≡ Err e → slot.new ≡ slot.old }
+{
+    if slot.is_empty() { *slot = copy(raw)?; }
+    else if slot.as_slice() != raw { return Err(Fault::Conflict); }
+    Ok(())
+}
+
+impl Sets {
+    pub fn new(hevc: bool) -> Self
+        ensures { result.hevc ≡ hevc }
+    {
+        Self { hevc, vps: Vec::new(), sps: Vec::new(), pps: Vec::new(), sei: Vec::new() }
+    }
+
+    pub fn sequence(&self) -> (bool, &[u8]) { (self.hevc, self.sps.as_slice()) }
+
+    pub fn same(&self, other: &Self) -> bool { self == other }
+
+    pub fn duplicate(&self) -> Result<Self, Fault> {
+        let mut out = Self::new(self.hevc);
+        out.vps = copy(&self.vps)?;
+        out.sps = copy(&self.sps)?;
+        for pair in &self.pps {
+            out.pps.try_push((pair.0, copy(&pair.1)?)).map_err(|_| Fault::OutOfMemory)?;
+        }
+        for nal in &self.sei { out.sei.try_push(copy(nal)?).map_err(|_| Fault::OutOfMemory)?; }
+        Ok(out)
+    }
+
+    fn put(&mut self, id: u8, raw: &[u8], replace: bool) -> Result<(), Fault>
+        ensures { self.new.hevc ≡ self.old.hevc }
+    {
+        let mut at = 0usize;
+        for pair in &mut self.pps {
+            if pair.0 == id {
+                if replace { pair.1 = copy(raw)?; return Ok(()); }
+                return unique(&mut pair.1, raw);
+            }
+            if pair.0 > id { break; }
+            at = at.saturating_add(1);
+        }
+        self.pps.try_insert(at.min(self.pps.len()), (id, copy(raw)?)).map_err(|_| Fault::OutOfMemory)
+    }
+
+    fn add(&mut self, kind: Kind, raw: &[u8]) -> Result<(), Fault>
+        ensures { self.new.hevc ≡ self.old.hevc }
+    {
+        match kind {
+            Kind::Vps => unique(&mut self.vps, raw),
+            Kind::Sps => unique(&mut self.sps, raw),
+            Kind::Pps => self.put(pps_id(self.hevc, raw)?, raw, false),
+            Kind::Sei => self.sei.try_push(copy(raw)?).map_err(|_| Fault::OutOfMemory),
+            Kind::Skip => Ok(()),
+            _ => Err(Fault::ExpectedSet),
+        }
+    }
+
+    pub fn parameter(&mut self, raw: &[u8]) -> Result<(), Fault>
+        ensures { self.new.hevc ≡ self.old.hevc }
+    {
+        let (kind, _) = classify(self.hevc, raw, false)?;
+        self.add(kind, raw)
+    }
+
+    // Prepare the full replacement before committing anything. In particular a
+    // failed PPS insertion cannot discard an earlier SPS or its PPSs.
+    pub fn update(&mut self, newer: Self) -> Result<Option<Self>, Fault>
+        ensures atomic { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures same { result ≡ Ok None → self.new ≡ self.old }
+        ensures rollback { (old : _) → result ≡ Ok (Some old) → old ≡ self.old }
+    {
+        if self.hevc != newer.hevc { return Err(Fault::Codec); }
+        if newer.vps.is_empty() && newer.sps.is_empty() && newer.pps.is_empty() { return Ok(None); }
+        let mut next = self.duplicate()?;
+        if !newer.sps.is_empty() && self.sps != newer.sps && !newer.pps.is_empty() {
+            next.pps.clear();
+        }
+        if !newer.vps.is_empty() { next.vps = newer.vps; }
+        if !newer.sps.is_empty() { next.sps = newer.sps; }
+        for pair in &newer.pps { next.put(pair.0, &pair.1, true)?; }
+        if self.same(&next) { return Ok(None); }
+        Ok(Some(core::mem::replace(self, next)))
+    }
+
+    pub fn ordered(&self) -> Result<Vec<&[u8]>, Fault>
+        ensures { (nals : _) → result ≡ Ok nals → (0 < length self.now.sps) × (0 < length self.now.pps) }
+    {
+        if self.sps.is_empty() || self.pps.is_empty() || (self.hevc && self.vps.is_empty()) {
+            return Err(Fault::Incomplete);
+        }
+        let mut out = Vec::new();
+        if self.hevc { out.try_push(self.vps.as_slice()).map_err(|_| Fault::OutOfMemory)?; }
+        out.try_push(self.sps.as_slice()).map_err(|_| Fault::OutOfMemory)?;
+        for pair in &self.pps { out.try_push(pair.1.as_slice()).map_err(|_| Fault::OutOfMemory)?; }
+        Ok(out)
+    }
+}
+
+fn empty() -> Picture
+    ensures { result.present ≡ false }
+{
+    Picture { present: false, keyframe: false, rasl: false, cra: false, bla: false, before: false, after: false }
+}
+
+fn record(pic: &mut Picture, hevc: bool, kind: Kind) -> Result<(), Fault>
+    ensures { result ≡ Ok tt → pic.old.present ≡ true → pic.new.present ≡ true }
+{
+    match kind {
+        Kind::Idr | Kind::Delta | Kind::Rasl | Kind::Bla | Kind::Cra => {}
+        Kind::End => {
+            if pic.present { pic.after = true; } else { pic.before = true; }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    }
+    let key = matches!(kind, Kind::Idr | Kind::Bla | Kind::Cra);
+    let (rasl, cra, bla) = (kind == Kind::Rasl, kind == Kind::Cra, kind == Kind::Bla);
+    if pic.present {
+        // The second field of an AVC IDR may be a P field (7.4.1.2.4).
+        if !hevc && pic.keyframe && !key { return Ok(()); }
+        if pic.keyframe != key { return Err(Fault::MixedAccess); }
+        if pic.rasl != rasl || pic.cra != cra || pic.bla != bla { return Err(Fault::MixedPicture); }
+    }
+    pic.present = true;
+    pic.keyframe = key;
+    pic.rasl = rasl;
+    pic.cra = cra;
+    pic.bla = bla;
+    Ok(())
+}
+
+fn prefix(bytes: &[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 { return i >= 2 && bytes[i] == 1; }
+    }
+    false
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Fault>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ bytes.now }
+{
+    out.try_extend_from_copies(bytes).map_err(|_| Fault::OutOfMemory)
+}
+
+// Split first, then check each HEVC header. Units::next skips malformed NALs,
+// which would allow damaged parameter sets through to the hardware.
+pub fn parse(hevc: bool, input: &[u8]) -> Result<(Sets, Vec<u8>, Picture), Fault>
+    ensures { (unit : _) → result ≡ Ok unit → unit.0.hevc ≡ hevc }
+    ensures payload { (unit : _) → result ≡ Ok unit → unit.2.present ≡ true → 0 < length unit.1 }
+{
+    if !prefix(input) { return Err(Fault::StartCode); }
+    let mut sets = Sets::new(hevc);
+    let mut sample = Vec::new();
+    let mut pic = empty();
+    let mut rest = input;
+    while let Some((raw, next)) = nal::split_annex_b(rest, input.len()).map_err(|_| Fault::AnnexB)? {
+        rest = next;
+        let (kind, bytes) = classify(hevc, raw, true)?;
+        match kind {
+            Kind::Skip => continue,
+            Kind::Vps | Kind::Sps | Kind::Pps => {
+                if pic.present { return Err(Fault::LateSet); }
+                sets.add(kind, bytes)?;
+            }
+            _ => {
+                record(&mut pic, hevc, kind)?;
+                let len = u32::try_from(bytes.len()).map_err(|_| Fault::TooLong)?;
+                append(&mut sample, &len.to_be_bytes())?;
+                append(&mut sample, bytes)?;
+            }
+        }
+    }
+    Ok((sets, sample, pic))
+}
+
+fn take(bytes: &[u8], width: usize) -> Result<(&[u8], &[u8]), Fault>
+    ensures { (pair : _) → result ≡ Ok pair → length pair.0.now + length pair.1.now + width ≡ length bytes.now }
+{
+    let (size, rest) = bytes.split_at_checked(width).ok_or(Fault::ShortLength)?;
+    let len = match size {
+        &[a] => a as usize,
+        &[a, b] => u16::from_be_bytes([a, b]) as usize,
+        &[a, b, c, d] => u32::from_be_bytes([a, b, c, d]) as usize,
+        _ => return Err(Fault::Width),
+    };
+    rest.split_at_checked(len).ok_or(Fault::ShortNal)
+}
+
+fn write(data: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Fault>
+    ensures { result ≡ Ok tt → data.new ≡ (data.old ++ [ 0, 0, 0, 1 ]) ++ bytes.now }
+{
+    append(data, &[0, 0, 0, 1])?;
+    append(data, bytes)
+}
+
+pub fn annex_b(sets: &Sets, sample: &[u8], width: usize) -> Result<(Vec<u8>, bool), Fault>
+    ensures { (it : _) → result ≡ Ok it → (width ≡ 1) ⊎ (width ≡ 2) ⊎ (width ≡ 4) }
+    ensures headers { (it : _) → result ≡ Ok it → it.1 ≡ true → (0 < length sets.now.sps) × (0 < length sets.now.pps) }
+{
+    if width != 1 && width != 2 && width != 4 { return Err(Fault::Width); }
+    let mut rest = sample;
+    let mut pic = empty();
+    let mut nals = Vec::new();
+    let mut headers_at = 0;
+    let mut size = 0usize;
+    while !rest.is_empty() {
+        let (raw, next) = take(rest, width)?;
+        rest = next;
+        let (kind, _) = classify(sets.hevc, raw, false)?;
+        match kind {
+            Kind::Skip => continue,
+            Kind::Vps | Kind::Sps | Kind::Pps => return Err(Fault::InlineSet),
+            _ => record(&mut pic, sets.hevc, kind)?,
+        }
+        let leading = kind == Kind::Delimiter && nals.len() == headers_at;
+        nals.try_push(raw).map_err(|_| Fault::OutOfMemory)?;
+        size = size.saturating_add(4).saturating_add(raw.len());
+        if leading { headers_at = nals.len(); }
+    }
+    if !pic.present { return Err(Fault::NoPicture); }
+    // Parameter sets follow leading delimiters (H.264 7.4.1.2.3, H.265 7.4.2.4.4).
+    let (head, tail) = nals.split_at_checked(headers_at).ok_or(Fault::ShortNal)?;
+    let mut headers = Vec::new();
+    if pic.keyframe {
+        headers = sets.ordered()?;
+        for nal in &sets.sei { headers.try_push(nal.as_slice()).map_err(|_| Fault::OutOfMemory)?; }
+    }
+    for nal in &headers { size = size.saturating_add(4).saturating_add(nal.len()); }
+    // One exactly sized allocation for the payload, including repeated headers.
+    // Bytes can then take the block without allocating a separate shared owner.
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| Fault::OutOfMemory)?;
+    for nal in head { write(&mut out, nal)?; }
+    for nal in headers { write(&mut out, nal)?; }
+    for nal in tail { write(&mut out, nal)?; }
+    Ok((out, pic.keyframe))
+}

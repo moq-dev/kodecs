@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, api};
 use std::num::NonZeroU32;
 
 /// Bitstream syntax.
@@ -192,34 +192,36 @@ impl Config {
 
 	/// Validate dimensions, CMTime scale, bitrate and QP bounds before opening.
 	pub fn validate(&self) -> Result<(), Error> {
-		frame_len(self.width.get() as usize, self.height.get() as usize)?;
-		if self.framerate.numerator.get() > i32::MAX as u32 {
-			return Err(Error::FrameRate);
-		}
-		if self.rate.bitrate.get() > i32::MAX as u32 {
-			return Err(Error::Bitrate);
-		}
-		let min = self.rate.min_qp.unwrap_or(0);
-		let max = self.rate.max_qp.unwrap_or(51);
-		if max > 51 || min > max {
-			return Err(Error::Quantizer);
-		}
-		Ok(())
+		api::validate(
+			self.width.get(),
+			self.height.get(),
+			isize::MAX as u64,
+			self.framerate.numerator.get(),
+			self.rate.bitrate.get(),
+			self.rate.min_qp,
+			self.rate.max_qp,
+		)
+		.map_err(|error| match error {
+			api::Invalid::Dimensions => Error::Dimensions,
+			api::Invalid::FrameRate => Error::FrameRate,
+			api::Invalid::Bitrate => Error::Bitrate,
+			api::Invalid::Quantizer => Error::Quantizer,
+		})
 	}
 
 	/// Resolve supported controls. An unsupported ceiling cannot lower the floor.
 	pub fn resolve(&self, supports_min: bool, supports_max: bool) -> Result<Applied, Error> {
 		self.validate()?;
-		let max_qp = self.rate.max_qp.filter(|_| supports_max);
-		// moq-video's M4 720p30 talking-head tests: coarsest floor at VMAF >= 95.
-		let tuned = match self.profile.codec() {
-			Codec::H264 => 25,
-			Codec::H265 => 23,
-		};
-		let floor = self.rate.min_qp.unwrap_or(tuned.min(max_qp.unwrap_or(51)));
+		let (min_qp, max_qp) = api::resolve(
+			self.profile.codec() == Codec::H265,
+			self.rate.min_qp,
+			self.rate.max_qp,
+			supports_min,
+			supports_max,
+		);
 		Ok(Applied {
 			rate: RateControl {
-				min_qp: supports_min.then_some(floor),
+				min_qp,
 				max_qp,
 				..self.rate
 			},
@@ -240,27 +242,18 @@ pub struct Applied {
 impl Applied {
 	/// DataRateLimits as (bytes, seconds) pairs, omitted for FrameDrops::Never.
 	pub fn limits(&self) -> Option<[(f64, f64); 2]> {
-		if self.rate.frame_drops == FrameDrops::Never {
-			return None;
-		}
-		// In moq-video's M4 cut test the one-second window alone dropped 20 HEVC
-		// frames after a still scene. Adding a five-frame window kept every frame.
-		let FrameRate { numerator, denominator } = self.framerate;
-		let burst = 5.0 * f64::from(denominator.get()) / f64::from(numerator.get());
-		Some([burst, 1.0].map(|seconds| (f64::from(self.rate.bitrate.get()) * seconds / 8.0, seconds)))
+		api::limits(
+			self.rate.frame_drops == FrameDrops::Allowed,
+			self.framerate.numerator.get(),
+			self.framerate.denominator.get(),
+			self.rate.bitrate.get(),
+		)
 	}
 }
 
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) fn frame_len(width: usize, height: usize) -> Result<usize, Error> {
-	if [width, height]
-		.into_iter()
-		.any(|n| n == 0 || n > i32::MAX as usize || n % 2 != 0)
-	{
-		return Err(Error::Dimensions);
-	}
-	width
-		.checked_mul(height)
-		.and_then(|y| y.checked_add(y / 2))
-		.filter(|&len| len <= isize::MAX as usize)
+	api::frame_len(width as u64, height as u64, isize::MAX as u64)
+		.map(|size| size as usize)
 		.ok_or(Error::Dimensions)
 }

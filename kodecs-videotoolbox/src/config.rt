@@ -1,0 +1,57 @@
+//! VideoToolbox uses signed 32-bit dimensions, bitrate and CMTime scale.
+use core::num::{MaybeNan, casts::FloatCast};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Invalid { Dimensions, FrameRate, Bitrate, Quantizer }
+
+// Widen before multiplying. The Rust shell passes the target's isize::MAX,
+// which also bounds a single plane on 32-bit hosts.
+pub fn frame_len(width: u64, height: u64, limit: u64) -> Option<u64>
+    ensures { (n : _) → result ≡ Some n → specs.Frame width height limit n }
+{
+    if width == 0 || width > 2147483647 || width % 2 != 0 ||
+       height == 0 || height > 2147483647 || height % 2 != 0 { return None; }
+    let y = width * height;
+    let size = y + y / 2;
+    if size > limit { None } else { Some(size) }
+}
+
+pub fn validate(width: u32, height: u32, limit: u64, scale: u32, bitrate: u32, min: Option<u8>, max: Option<u8>)
+    -> Result<(), Invalid>
+    ensures { result ≡ Ok tt → (scale ≤ 2147483647) × (bitrate ≤ 2147483647) }
+{
+    if frame_len(width as u64, height as u64, limit).is_none() { return Err(Invalid::Dimensions); }
+    if scale == 0 || scale > 2147483647 { return Err(Invalid::FrameRate); }
+    if bitrate == 0 || bitrate > 2147483647 { return Err(Invalid::Bitrate); }
+    let ceiling = max.unwrap_or(51);
+    if ceiling > 51 || min.unwrap_or(0) > ceiling { return Err(Invalid::Quantizer); }
+    Ok(())
+}
+
+// moq-video's M4 720p30 talking-head tests: coarsest floor at VMAF >= 95.
+// Only a ceiling the hardware can enforce can lower the tuned floor.
+pub fn resolve(hevc: bool, min: Option<u8>, max: Option<u8>, supports_min: bool, supports_max: bool)
+    -> (Option<u8>, Option<u8>)
+    ensures floor { supports_min ≡ false → result.0 ≡ None }
+    ensures ceiling { result.1 ≡ cond supports_max max None }
+{
+    let ceiling = if supports_max { max } else { None };
+    let tuned: u8 = if hevc { 23 } else { 25 };
+    let floor = min.unwrap_or(tuned.min(ceiling.unwrap_or(51)));
+    (if supports_min { Some(floor) } else { None }, ceiling)
+}
+
+// Adding a five-frame window to the one-second limit avoided drops after
+// a still scene in moq-video's M4 cut test. Preserve the order of rounding.
+pub fn limits(drops: bool, numerator: u32, denominator: u32, bitrate: u32)
+    -> Option<[(MaybeNan<f64>, MaybeNan<f64>); 2]>
+    ensures { drops ≡ false → result ≡ None }
+{
+    if !drops { return None; }
+    let frames: MaybeNan<f64> = numerator.cast();
+    let seconds: MaybeNan<f64> = denominator.cast();
+    let bits: MaybeNan<f64> = bitrate.cast();
+    let burst = MaybeNan::new(5.0) * seconds / frames;
+    let byte = MaybeNan::new(8.0);
+    Some([(bits * burst / byte, burst), (bits / byte, MaybeNan::new(1.0))])
+}

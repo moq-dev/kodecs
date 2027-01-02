@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::Error;
+use crate::{Error, api};
 
 /// A callback's fixed state, and the one result it may leave between two takes.
 ///
@@ -46,16 +46,15 @@ impl<S: Sync, T: Send> Sink<S, T> {
 		let Some(sink) = (unsafe { context.cast::<Self>().as_ref() }) else {
 			return;
 		};
-		let result = catch_unwind(AssertUnwindSafe(|| read(&sink.state))).unwrap_or_else(|payload| {
+		let result = catch_unwind(AssertUnwindSafe(|| read(&sink.state))).map_err(|payload| {
 			// Dropping the payload could panic again, so leak it.
 			std::mem::forget(payload);
-			Err(Error::Output("panicking callback"))
 		});
 		let mut output = sink.output.lock().unwrap_or_else(PoisonError::into_inner);
-		*output = Some(if output.is_some() {
-			Err(Error::Output("multiple callbacks"))
-		} else {
-			result
+		*output = Some(match (api::report(output.is_some(), result.is_err()), result) {
+			(api::Callback::Multiple, _) => Err(Error::Output("multiple callbacks")),
+			(api::Callback::Panicked, _) | (_, Err(())) => Err(Error::Output("panicking callback")),
+			(api::Callback::Accept, Ok(result)) => result,
 		});
 	}
 }

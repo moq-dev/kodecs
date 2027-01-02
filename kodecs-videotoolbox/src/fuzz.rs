@@ -8,9 +8,9 @@
 
 use std::cell::Cell;
 
-use crate::framing::h265_units;
 use crate::stream::{Session, Stream};
 use crate::{AccessUnit, Codec, EncodedFrame, Error, ParameterSets, Range};
+use kodecs_h265::{Nalu, Units};
 
 /// One fuzz target body. It returns how many pictures came out.
 pub type Target = fn(&[u8]) -> usize;
@@ -28,17 +28,9 @@ pub struct Seed {
 	pub data: Vec<u8>,
 }
 
-/// An AVC Baseline SPS from kodecs-h264's crate example, which allows no reordering.
-pub(crate) const AVC_SPS: &[u8] = &[
-	0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xf0, 0x3c, 0x48, 0x99, 0x20,
-];
-
-/// An HEVC Main SPS from moq-video's presentation-order fixtures, which reorders by two.
-pub(crate) const HEVC_SPS: &[u8] = &[
-	0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0xa0, 0x20, 0x81, 5, 0x96, 0x56, 0x59, 0x24,
-	0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x0c, 0xb0, 0x0a, 0x48, 0x2f, 0, 7, 0xa1, 0x20, 0, 0xf4,
-	0x24, 0x40,
-];
+#[path = "../tests/data/sps.rs"]
+mod sps;
+pub(crate) use sps::{AVC_SPS, HEVC_SPS};
 
 /// The last byte of a sample that [`Scripted`] refuses or drops.
 pub(crate) const REFUSED: u8 = 0xfe;
@@ -147,6 +139,9 @@ fn framing(codec: Codec, data: &[u8], width: usize) {
 	let Ok(unit) = AccessUnit::parse(codec, data) else {
 		return;
 	};
+	if codec == Codec::H265 {
+		assert!(units.is_some(), "accepted damaged HEVC");
+	}
 	if let Ok((depth, _)) = unit.parameters.sequence() {
 		assert!(depth <= 16, "reorder depth {depth}");
 	}
@@ -164,6 +159,26 @@ fn framing(codec: Codec, data: &[u8], width: usize) {
 		again.parameters = unit.parameters.clone();
 	}
 	assert_eq!(again, unit);
+}
+
+/// The units of an H.265 access unit. [`Units`] skips those with a damaged header, so this fails
+/// unless each start code leads to the unit it returns and only zeros follow the last.
+fn h265_units(stream: &[u8]) -> Result<Vec<Nalu<'_>>, Error> {
+	const INVALID: Error = Error::Bitstream("invalid Annex B");
+	let mut units = Units::new(stream);
+	let mut found = Vec::new();
+	loop {
+		let start = stream.len() - units.left();
+		let unit = units.next(stream.len()).map_err(|_| INVALID)?;
+		let read = &stream[start..stream.len() - units.left()];
+		match (unit, read.iter().position(|&byte| byte != 0)) {
+			(None, None) => return Ok(found),
+			(Some(unit), Some(zeros @ 2..)) if read[zeros] == 1 && read[zeros + 1..].starts_with(unit.data()) => {
+				found.push(unit);
+			}
+			_ => return Err(INVALID),
+		}
+	}
 }
 
 /// The H.265 units of a stream, or `None` if any is damaged, by splitting first.

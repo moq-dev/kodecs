@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget, ⊤, true, ◌<◌, ◌≤◌, ◌≡◌, length
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_videotoolbox.crate.given use state-impl-Timeline-push-given, framing-parse-given, framing-annex_b-given
+abbrev pub state-impl-Timeline-push {𝓁} : state-impl-Timeline-push-given {𝓁, _}
+state-impl-Timeline-push = record {
+  loop-at = λ now. now.at ≤ now.self.old.held;
+  loop-at-measure = λ now. now.at;
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub framing-parse {𝓁} : framing-parse-given {𝓁, _}
+framing-parse = record {
+  loop-rest = λ now. (now.sets.hevc ≡ now.hevc) × (now.pic.present ≡ true → 0 < length now.sample);
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub framing-annex_b {𝓁} : framing-annex_b-given {𝓁, _}
+framing-annex_b = record {
+  loop-rest = λ _. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+  loop-nal = λ _. ⊤;
+  loop-nal-2 = λ _. ⊤;
+  loop-nal-3 = λ _. ⊤;
+  loop-nal-4 = λ _. ⊤;
+  loop-nal-5 = λ _. ⊤;
+}

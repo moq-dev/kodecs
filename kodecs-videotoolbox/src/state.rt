@@ -1,0 +1,141 @@
+//! Decisions about decoder sessions and surface lifetimes. Rust owns the handles.
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Picture {
+    pub present: bool,
+    pub keyframe: bool,
+    pub rasl: bool,
+    pub cra: bool,
+    pub bla: bool,
+    pub before: bool,
+    pub after: bool,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Rasl {
+    pub skip: bool,
+    pub ended: bool,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Action { Ignore, NeedKey, Open, Submit }
+
+// H.265 8.1.3 NoRaslOutputFlag. Track both sides of a picture, including a
+// standalone end of sequence, even if this submission delivers no picture.
+pub fn advance(state: &mut Rasl, unit: Picture, active: bool, restart: bool) -> Action
+    ensures skipped { unit.present ≡ false → result ≡ types.Ignore }
+    ensures ended { unit.present ≡ true → state.new.ended ≡ unit.after }
+    ensures leading { unit.bla ≡ true → unit.keyframe ≡ true → state.new.skip ≡ true }
+    ensures random_access { result ≡ types.Open → (unit.keyframe ≡ true) × (active ≡ false) }
+{
+    state.ended |= unit.before;
+    if unit.keyframe {
+        state.skip = unit.bla || (unit.cra && (!active || restart || state.ended));
+    }
+    if unit.present { state.ended = false; }
+    state.ended |= unit.after;
+    if !unit.present || (unit.rasl && state.skip) { Action::Ignore }
+    else if active { Action::Submit }
+    else if unit.keyframe { Action::Open }
+    else { Action::NeedKey }
+}
+
+// H.264 A.3.1 and H.265 A.4.2 allow at most sixteen held pictures. The
+// seventeenth slot is the new arrival, before we release the ready prefix.
+#[derive(Drop)]
+pub struct Timeline {
+    times: [u64; 17],
+    held: usize,
+    last: Option<u64>,
+    ghost bounded: { held ≤ 16 },
+}
+
+impl Timeline {
+    pub fn new() -> Self
+        ensures { (result.held ≡ 0) × (result.last ≡ None) }
+    {
+        Self { times: [0; 17], held: 0, last: None }
+    }
+
+    // Every held PTS is at or after the last one released.
+    pub fn restarts(&self, time: u64) -> bool
+        ensures { self.now.held ≡ 0 → self.now.last ≡ None → result ≡ false }
+    {
+        if self.held != 0 { time < self.times[self.held - 1] }
+        else { self.last.is_some_and(|last| time < last) }
+    }
+
+    // Insert after equal timestamps, then release a prefix. Inserting a late
+    // frame at zero and releasing just it leaves the timeline untouched.
+    pub fn push(&mut self, time: u64, depth: usize) -> (usize, usize)
+        ensures moves { (result.0 ≤ self.old.held) × (self.new.held + result.1 ≡ self.old.held + 1) }
+        ensures bound { self.new.held ≤ 16 }
+        ensures late { (t : _) → self.old.last ≡ Some t → time < t → (self.new ≡ self.old) × (result.1 ≡ 1) }
+    {
+        if self.last.is_some_and(|last| time < last) { return (0, 1); }
+        let mut at = self.held;
+        while at > 0 && self.times[at - 1] > time {
+            self.times[at] = self.times[at - 1];
+            at -= 1;
+        }
+        self.times[at] = time;
+        let count = self.held + 1;
+        let keep = count.min(depth).min(16);
+        let ready = count - keep;
+        if ready > 0 {
+            self.last = Some(self.times[ready - 1]);
+            for i in 0..keep { self.times[i] = self.times[i + ready]; }
+        }
+        self.held = keep;
+        (at, ready)
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Callback { Accept, Panicked, Multiple }
+
+// A duplicate always wins, including when the second callback panicked.
+pub fn report(occupied: bool, panicked: bool) -> Callback
+    ensures { result ≡ cond occupied types.Multiple (cond panicked types.Panicked types.Accept) }
+{
+    if occupied { Callback::Multiple }
+    else if panicked { Callback::Panicked }
+    else { Callback::Accept }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SequenceError { AvcFormat, HevcFormat, Depth, Dpb, AvcSps, HevcSps, OutOfMemory }
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Source { Avc(Option<usize>), AvcMetadata, Hevc(u8) }
+
+// For AVC a damaged VUI leaves no usable reorder or range declaration. HEVC
+// carries the depth before the VUI. The two formats express bit depth directly
+// and as a difference from eight, respectively. None means damaged VUI.
+pub fn admit(source: Source, format: [u8; 3], full: Option<bool>, low_delay: bool)
+    -> Result<(usize, bool), SequenceError>
+    ensures bound { (it : _) → result ≡ Ok it → it.0 ≤ 16 }
+    ensures hevc { (d : _) (it : _) → source ≡ types.Hevc d → result ≡ Ok it → it.0 < 16 }
+    ensures immediate { (it : _) → result ≡ Ok it → low_delay ≡ true → it.0 ≡ 0 }
+    ensures range { (it : _) → result ≡ Ok it → full ≡ None → it.1 ≡ false }
+{
+    let depth = match source {
+        Source::Hevc(depth) => {
+            if format != [1, 0, 0] { return Err(SequenceError::HevcFormat); }
+            if depth >= 16 { return Err(SequenceError::Depth); }
+            depth as usize
+        }
+        Source::AvcMetadata => {
+            if full.is_some() { return Err(SequenceError::AvcSps); }
+            if format != [1, 8, 8] { return Err(SequenceError::AvcFormat); }
+            16
+        }
+        Source::Avc(reorder) => {
+            if format != [1, 8, 8] { return Err(SequenceError::AvcFormat); }
+            let depth = reorder.ok_or(SequenceError::Dpb)?;
+            if depth > 16 { return Err(SequenceError::Dpb); }
+            depth
+        }
+    };
+    Ok((if low_delay { 0 } else { depth }, full.unwrap_or(false)))
+}

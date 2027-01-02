@@ -1,3 +1,5 @@
+mod framing_oracle;
+mod oracle;
 use super::*;
 use crate::fuzz::{AVC_SPS, HEVC_SPS};
 use std::num::NonZeroU32;
@@ -84,7 +86,7 @@ fn framing_drops_extension_and_leading_nals() {
 	assert!(parsed.keyframe);
 	assert_eq!(parsed.sample, [0, 0, 0, 3, 0x26, 1, 6]);
 	let rasl = AccessUnit::parse(Codec::H265, &[0, 0, 1, 0x10, 1, 4]).unwrap();
-	assert!(rasl.has_picture && !rasl.keyframe && rasl.rasl);
+	assert!(rasl.has_picture && !rasl.keyframe && rasl.picture.rasl);
 	assert_eq!(rasl.sample, [0, 0, 0, 3, 0x10, 1, 4]);
 }
 
@@ -101,7 +103,14 @@ fn skips_rasl_only_without_the_previous_gop() {
 	let end = unit(&[0, 0, 1, 0x48, 1]);
 	let led = unit(&[0, 0, 1, 0x4a, 1, 0, 0, 1, 0x2a, 1, 4]);
 	assert!(!end.has_picture);
-	let mut state = framing::Rasl::default();
+	let mut state = api::Rasl {
+		skip: false,
+		ended: false,
+	};
+	let mut skips = |unit: &AccessUnit, restart| {
+		let action = api::advance(&mut state, unit.picture, true, restart);
+		unit.has_picture && action == api::Action::Ignore
+	};
 	for (unit, restart, expected) in [
 		(&cra, true, true),
 		(&cra, false, false),
@@ -112,16 +121,16 @@ fn skips_rasl_only_without_the_previous_gop() {
 		(&led, false, true),
 		(&cra, false, false),
 	] {
-		assert!(!state.skips(unit, restart));
-		assert_eq!(state.skips(&rasl, false), expected);
-		assert!(!state.skips(&delta, false));
+		assert!(!skips(unit, restart));
+		assert_eq!(skips(&rasl, false), expected);
+		assert!(!skips(&delta, false));
 	}
 	for ending in [&last, &end] {
-		assert!(!state.skips(ending, false));
-		assert!(!state.skips(&cra, false));
-		assert!(state.skips(&rasl, false));
-		assert!(!state.skips(&cra, false));
-		assert!(!state.skips(&rasl, false));
+		assert!(!skips(ending, false));
+		assert!(!skips(&cra, false));
+		assert!(skips(&rasl, false));
+		assert!(!skips(&cra, false));
+		assert!(!skips(&rasl, false));
 	}
 }
 
@@ -502,4 +511,15 @@ fn restarts_before_any_picture_is_released() {
 	assert_eq!(order.restart(), [100, 101]);
 	assert!(!order.restarts(0));
 	assert_eq!(order.push(0, 0, 0), [0]);
+}
+
+#[test]
+fn unwind_safe() {
+	fn check<T: std::panic::RefUnwindSafe + Send + Sync>() {}
+	check::<ParameterSets>();
+	check::<AccessUnit>();
+	check::<EncodedFrame>();
+	check::<Config>();
+	check::<Applied>();
+	check::<Error>();
 }

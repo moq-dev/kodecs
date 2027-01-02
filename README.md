@@ -117,7 +117,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-vkvideo](kodecs-vkvideo) | Encode AVC with Vulkan Video, import Vulkan images and DMA-BUF | Linux, Windows (Vulkan 1.3). HEVC encoding requires AMD RX 9070 with Mesa RADV 26.3.2 or later | Mock driver, Miri, fuzz replay, GPU round trips against kodecs-h264 and FFmpeg, Vulkan validation | MIT or Apache-2.0 |
 | [kodecs-mediacodec](kodecs-mediacodec) [↗](https://crates.io/crates/kodecs-mediacodec "crates.io") | Android MediaCodec H.264/H.265 encode and decode, with AHardwareBuffer-backed output | Android API 28+ | Unconditional sans-IO state tests, Android device tests | MIT OR Apache-2.0 |
 | [kodecs-mediafoundation](kodecs-mediafoundation) [↗](https://crates.io/crates/kodecs-mediafoundation "crates.io") | Encode and decode AVC/HEVC from memory or Direct3D 11 textures | Windows | Rattle proofs, Miri, fuzzed portable policy, live hardware tests | MIT or Apache-2.0 |
-| [kodecs-videotoolbox](kodecs-videotoolbox) [↗](https://crates.io/crates/kodecs-videotoolbox "crates.io") | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing, decoder state and config tests, Miri, fuzz replay, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
+| [kodecs-videotoolbox](kodecs-videotoolbox) [↗](https://crates.io/crates/kodecs-videotoolbox "crates.io") | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Rattle MIR proofs, Rust oracles, Miri, fuzz replay, Apple Silicon hardware round trips | (MIT or Apache-2.0) and BSD-3-Clause |
 
 ## Browser lab
 

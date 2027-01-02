@@ -1,0 +1,9 @@
+pub mod Allows
+from RattleGenerated.Prelude use ℕ, ◌%◌, ◌/◌, ◌≡◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+
+-- Both NV12 and I420 have one chroma sample per two luma samples.
+abbrev pub Frame : (width height limit size : ℕ) → Type 0
+Frame w h limit size =
+    (0 < w) × (w ≤ 2147483647) × (w % 2 ≡ 0) ×
+    (0 < h) × (h ≤ 2147483647) × (h % 2 ≡ 0) ×
+    (size ≡ w * h + (w * h) / 2) × (size ≤ limit)

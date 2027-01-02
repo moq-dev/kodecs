@@ -51,10 +51,6 @@ zero-dependency opaque/raw `CVPixelBufferRef` interop handle is an intentional
 - linux - run `just rattle-prove`, `just ci`, and `just rattle-package kodecs-videotoolbox`.
 - macos - run `just videotoolbox --include-ignored` on Apple Silicon to verify live hardware H.264/H.265 round trips and framework linking.
 
-## Required
-
-- [kodecs-videotoolbox-core](/quest/m2/hw-portable-cores/kodecs-videotoolbox-core.md) - extracts portable framing/config/stream/order/sink logic into `.rt` first
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`#[link]` + indirect C fn-ptr/callback FFI) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (multi-OS `#![targets(...)]` / `#[cfg(target_vendor = "apple")]`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`

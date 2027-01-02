@@ -54,14 +54,10 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      `.github/workflows/release.yml`, `just/nightly.just`, and `just/gate.just`
      untouched throughout Stage 1.
    - Verify `snek release` loads the full Cargo workspace via `cargo metadata`
-     and skips Rattle checks for the 9 non-Rattle hardware FFI crates
-     (`kodecs-alsa`, `kodecs-nvenc`, `kodecs-pipewire`, `kodecs-v4l`,
-     `kodecs-vaapi`, `kodecs-mediacodec`, `kodecs-mediafoundation`,
-     `kodecs-videotoolbox`, `kodecs-vkvideo`), so `[release]` covers all 22 publishable crates
-     alongside the 13 published Rattle crates (`kodecs-aac`, `kodecs-aec`,
-     `kodecs-flv`, `kodecs-h264`, `kodecs-h265`, `kodecs-mp4`, `kodecs-mpegts`,
-     `kodecs-opus`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`, `kodecs-webrtc`,
-     `kodecs-yuv`) while skipping the 6 `publish = false` harness/reference
+     and applies Rattle checks to every publishable crate with a `snek.toml`,
+     including hardware ports such as `kodecs-alsa` and `kodecs-videotoolbox`.
+     Cover all publishable crates, skipping Rattle checks only for crates
+     without a Rattle core and skipping `publish = false` harness/reference
      crates automatically.
    - Add `[release]` to root `snek.toml` using `kixel-ai/snek#819`'s schema:
      - Exclude exactly the crates `.release-plz.toml` sets to

@@ -1,0 +1,28 @@
+deps = ["kodecs_h264", "kodecs_h265"]
+
+[rs]
+no-interp-reason = "Cargo and two-width Miri compare the typed API against Rust framing and state machine oracles."
+test-32bit = true
+targets = ["host", "asan", "armv7"]
+exports = [
+  "kodecs_videotoolbox::config::frame_len",
+  "kodecs_videotoolbox::config::validate",
+  "kodecs_videotoolbox::config::resolve",
+  "kodecs_videotoolbox::config::limits",
+  "kodecs_videotoolbox::state::advance",
+  "kodecs_videotoolbox::state::admit",
+  "kodecs_videotoolbox::state::report",
+  "kodecs_videotoolbox::state::impl-Timeline::new",
+  "kodecs_videotoolbox::state::impl-Timeline::push",
+  "kodecs_videotoolbox::state::impl-Timeline::restarts",
+  "kodecs_videotoolbox::framing::impl-Sets::new",
+  "kodecs_videotoolbox::framing::impl-Sets::sequence",
+  "kodecs_videotoolbox::framing::impl-Sets::same",
+  "kodecs_videotoolbox::framing::impl-Sets::duplicate",
+  "kodecs_videotoolbox::framing::impl-Sets::parameter",
+  "kodecs_videotoolbox::framing::impl-Sets::update",
+  "kodecs_videotoolbox::framing::impl-Sets::ordered",
+  "kodecs_videotoolbox::framing::hevc_sequence",
+  "kodecs_videotoolbox::framing::parse",
+  "kodecs_videotoolbox::framing::annex_b",
+]

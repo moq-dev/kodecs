@@ -740,9 +740,9 @@ miri-crates *crates:
 		case $crate in
 			kodecs-alsa) targets+=("${widths[@]}") ;;
 			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
-				kodecs-videotoolbox | kodecs-vkvideo) ;;
+				kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
-				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-webrtc | kodecs-yuv)
+				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
@@ -985,8 +985,9 @@ miri-crates *crates:
 			# The fuzz regression replay reads its inputs from disk, which isolation refuses.
 			kodecs-videotoolbox)
 				# Miri runs a binary's tests one at a time, so split off the slow PPS ID sweep.
-				miri kodecs-videotoolbox --lib -- pps_id
-				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-videotoolbox --lib -- --skip pps_id
+				rattle kodecs-videotoolbox --lib -- pps_id
+				rattle kodecs-videotoolbox --test out_of_memory
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-videotoolbox --lib -- --skip pps_id
 				;;
 			kodecs-nvenc)
 				# Only tests named leaks_* intentionally keep driver-visible memory alive. Among them is

@@ -11,8 +11,8 @@ Bump `kodecs`'s pinned `snek` toolchain from `snek-v0.3.0` to `snek-v0.4.0`
 [kixel-ai/snek#819](https://github.com/kixel-ai/snek/issues/819)), migrate
 root `snek.toml` from `crates-dir = "rattle"` to multi-root
 `crates = ["rattle/*", "kodecs-*"]`, retire `just/rattle.py`'s temporary-Git
-staging layer and `build.rs` Python indirection across all 14 Rattle crates,
-and re-prove all 14 Rattle crates on real repository-relative checkout paths.
+staging layer and `build.rs` Python indirection across all Rattle crates,
+and re-prove all Rattle crates on real repository-relative checkout paths.
 
 Non-goals: configuring `[release]` or Nightly shadow CI (owned by
 [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md));
@@ -88,12 +88,9 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      from a partial proof failure by fixing the failing crate and re-running
      `just rattle-prove`, or `git checkout -- */mir/`) rather than keeping a
      staging copy layer just for rollback.
-   - Replace `python just/rattle.py emit <crate>` across all 14 `build.rs`
-     files (`kodecs-aac/build.rs`, `kodecs-aec/build.rs`, `kodecs-flv/build.rs`,
-     `kodecs-h264/build.rs`, `kodecs-h265/build.rs`, `kodecs-mp4/build.rs`,
-     `kodecs-mpegts/build.rs`, `kodecs-opus/build.rs`, `kodecs-rtmp/build.rs`,
-     `kodecs-rtsp/build.rs`, `kodecs-srt/build.rs`, `kodecs-webrtc/build.rs`,
-     `kodecs-yuv/build.rs`, and `kodecs-rbsp-harness/build.rs`) with direct
+   - Find all `kodecs-*/build.rs` scripts calling `python just/rattle.py emit`
+     (including `kodecs-videotoolbox` and `kodecs-rbsp-harness`). Replace every
+     invocation with direct
      `snek fetch` + `snek rs emit` calls run from the repository root
      (`.current_dir("..")`) with `.env_remove("CARGO_MANIFEST_DIR")` (matching
      `just/rattle.py:645-646`, unless verified that `snek-v0.4.0` no longer
@@ -103,7 +100,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
    - Update `just/rattle.py`'s `mir/sources.sha256` prefix stripping
      from `rattle/<crate_name>/` to `<crate_dir>/` (e.g., `kodecs-aac/`).
 4. **Re-prove and verify**:
-   - Run `just rattle-prove` on Linux to rewrite all 14 crates'
+   - Run `just rattle-prove` on Linux to rewrite every Rattle crate's
      `mir/sources.sha256` and `mir/rpkg.sha256` on real repo-relative paths
      (`kodecs-aac/src/adts.rt`, etc.; never `--upload` from a PR — protected
      `main` `.github/workflows/release.yml:64-109` uploads and verifies MIR).

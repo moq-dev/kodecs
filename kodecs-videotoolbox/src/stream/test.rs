@@ -101,3 +101,27 @@ fn low_delay_holds_nothing() {
 	assert_eq!(decode(&mut stream, &[CRA], 0), Ok(vec![0]));
 	assert_eq!(decode(&mut stream, &[DELTA], 1), Ok(vec![1]));
 }
+
+#[test]
+fn allocation_failure_after_replacement_restores_the_old_sequence() {
+	struct NoMemory;
+	impl Session for NoMemory {
+		type Picture = ();
+
+		fn open(_: Codec, _: &ParameterSets, _: Range) -> Result<Self, Error> {
+			Ok(Self)
+		}
+
+		fn submit(&mut self, _: &[u8], _: u64) -> Result<Option<()>, Error> {
+			Err(Error::OutOfMemory)
+		}
+	}
+	let mut stream = Stream::<NoMemory>::new(Codec::H265, false);
+	stream.decode(&annex_b(&[VPS, HEVC_SPS, HEVC_PPS]), 1).unwrap();
+	let before = stream.parameters.clone();
+	let changed = &[0x44, 1, 0xc1];
+	assert_eq!(stream.decode(&annex_b(&[changed, CRA]), 0), Err(Error::OutOfMemory));
+	assert_eq!(stream.parameters, before);
+	assert!(!stream.rasl.skip);
+	assert!(stream.session.is_none());
+}
