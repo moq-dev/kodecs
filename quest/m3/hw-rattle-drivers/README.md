@@ -25,7 +25,7 @@ step); weakening GPU/DMA/callback fencing on error paths and `Drop`
 Decided 2027-01-01 (maintainer, `/quest-plan` full Rattle/snek rewrite):
 
 - ✅ Gate Phase-2 hardware driver rewrites cleanly on Phase-1 portable cores
-  ([hw-portable-cores](/quest/m2/hw-portable-cores/README.md)) and the four
+  (all nine landed) and the four
   verified upstream FFI/platform issues:
   - [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240)
     (`union`, `extern "system"`, `#[link]`, C fn-ptr/variadic FFI, volatile ops)

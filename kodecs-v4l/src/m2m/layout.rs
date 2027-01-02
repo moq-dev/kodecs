@@ -6,8 +6,8 @@ use super::{Format, Rect};
 ///
 /// A driver picks its own format, stride, and height. Chroma in the same plane as
 /// luma starts after all of [`Format::height`], commonly 1088 rows for a picture of
-/// 1080. Nothing is read into [`Plane::size`](super::Plane::size), as `venus` and
-/// others make a plane larger than its rows need.
+/// 1080. A nonzero [`Plane::size`](super::Plane::size) bounds the visible bytes.
+/// Extra padding at the end of a plane, as on `venus`, does not move chroma.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
 	/// Luma
@@ -37,106 +37,31 @@ impl Layout {
 	/// Another format fails with [`io::ErrorKind::Unsupported`], and a `visible`
 	/// that extends past the picture or starts between chroma samples (odd
 	/// `left` or `top`) with [`io::ErrorKind::InvalidInput`].
-	/// An odd stride shared by luma and interleaved UV fails with
-	/// [`io::ErrorKind::InvalidData`] because each UV pair takes two bytes.
+	/// [`io::ErrorKind::InvalidData`] indicates an invalid plane count, an odd
+	/// interleaved UV stride, an unrepresentable layout, or a reported plane
+	/// size too small for the visible samples. The final row needs no trailing
+	/// padding. A size of zero means the driver did not report a size.
 	pub fn new(format: &Format, visible: Rect) -> io::Result<Self> {
-		let fits = |start: u32, len: u32, limit| start.checked_add(len).is_some_and(|end| end <= limit);
-		if !fits(visible.left, visible.width, format.width) || !fits(visible.top, visible.height, format.height) {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				format!("{visible:?} is not inside a {}x{} picture", format.width, format.height),
-			));
-		}
-
-		let (interleaved, separate) = match &format.fourcc.repr {
-			b"NV12" | b"NM12" => (true, 2),
-			b"YU12" | b"YM12" => (false, 3),
-			_ => {
-				return Err(io::Error::new(
-					io::ErrorKind::Unsupported,
-					format!("{} is not a known 4:2:0 format", format.fourcc),
-				))
-			}
+		let planes = [0, 1, 2].map(|index| format.planes.get(index));
+		let (y, u, v, has_v) = crate::rattle::layout(
+			u32::from_le_bytes(format.fourcc.repr),
+			format.width,
+			format.height,
+			format.planes.len().try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+			planes.map(|plane| plane.map_or(0, |p| p.stride)),
+			planes.map(|plane| plane.map_or(0, |p| p.size)),
+			[visible.left, visible.top, visible.width, visible.height],
+		)?;
+		let component = |values: [usize; 3]| Component {
+			plane: values[0],
+			offset: values[1],
+			stride: values[2],
 		};
-		if !visible.left.is_multiple_of(2) || !visible.top.is_multiple_of(2) {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				format!("4:2:0 crop origins must be even: {visible:?}"),
-			));
-		}
-		// Keyed on the planes rather than the fourcc, as a driver may answer a
-		// contiguous request with the format that splits them, or the reverse.
-		let contiguous = match format.planes.len() {
-			1 => true,
-			planes if planes == separate => false,
-			planes => {
-				return Err(io::Error::new(
-					io::ErrorKind::InvalidData,
-					format!("the driver put {} in {planes} planes", format.fourcc),
-				))
-			}
-		};
-
-		// In 128 bits, which nothing made of a driver's 32-bit numbers here overflows.
-		let [left, top, width, height] = [visible.left, visible.top, format.width, format.height].map(u128::from);
-		// A driver that pads no row may leave the stride at zero.
-		let stride = |plane: usize, width: u128| u128::from(format.planes[plane].stride).max(width);
-		let at = |plane: usize, start: u128, left: u128, top: u128, stride: u128| {
-			let offset = usize::try_from(start + top * stride + left);
-			let stride = usize::try_from(stride);
-			match (offset, stride) {
-				(Ok(offset), Ok(stride)) => Ok(Component { plane, offset, stride }),
-				_ => Err(io::Error::new(
-					io::ErrorKind::InvalidData,
-					format!("the driver's format is past the address space: {format:?}"),
-				)),
-			}
-		};
-
-		let luma = stride(0, width);
-		let y = at(0, 0, left, top, luma)?;
-		// Contiguous planes "follow each other immediately in memory", says the UAPI.
-		let chroma_start = luma * height;
-
-		// Chroma has half the samples in each direction, and two bytes a sample
-		// when interleaved, so a pixel column is then a byte column.
-		let (u, v) = match (interleaved, contiguous) {
-			(true, true) => {
-				if !luma.is_multiple_of(2) {
-					return Err(io::Error::new(
-						io::ErrorKind::InvalidData,
-						format!("the contiguous {} stride must be even: {luma}", format.fourcc),
-					));
-				}
-				(at(0, chroma_start, left, top / 2, luma)?, None)
-			}
-			(true, false) => {
-				let explicit = format.planes[1].stride;
-				if !explicit.is_multiple_of(2) {
-					return Err(io::Error::new(
-						io::ErrorKind::InvalidData,
-						format!(
-							"the non-contiguous {} chroma stride must be even: {explicit}",
-							format.fourcc
-						),
-					));
-				}
-				(at(1, 0, left, top / 2, stride(1, width.div_ceil(2) * 2))?, None)
-			}
-			(false, true) => {
-				let chroma = luma.div_ceil(2);
-				let v_start = chroma_start + chroma * height.div_ceil(2);
-				(
-					at(0, chroma_start, left / 2, top / 2, chroma)?,
-					Some(at(0, v_start, left / 2, top / 2, chroma)?),
-				)
-			}
-			(false, false) => (
-				at(1, 0, left / 2, top / 2, stride(1, width.div_ceil(2)))?,
-				Some(at(2, 0, left / 2, top / 2, stride(2, width.div_ceil(2)))?),
-			),
-		};
-		Ok(Self { y, u, v })
+		Ok(Self {
+			y: component(y),
+			u: component(u),
+			v: has_v.then(|| component(v)),
+		})
 	}
 }
 

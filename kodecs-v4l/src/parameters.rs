@@ -97,7 +97,7 @@ impl Parameters {
 		Self {
 			capabilities: Capabilities::from(params.capability),
 			modes: Modes::from(params.capturemode),
-			interval: Fraction::from_raw(params.timeperframe),
+			interval: Fraction::new(params.timeperframe.numerator, params.timeperframe.denominator),
 		}
 	}
 
@@ -105,7 +105,10 @@ impl Parameters {
 		v4l2_captureparm {
 			capability: self.capabilities.into(),
 			capturemode: self.modes.into(),
-			timeperframe: self.interval.to_raw(),
+			timeperframe: v4l2_fract {
+				numerator: self.interval.numerator,
+				denominator: self.interval.denominator,
+			},
 			// SAFETY: `v4l2_captureparm` is integers, valid as zeros.
 			..unsafe { mem::zeroed() }
 		}

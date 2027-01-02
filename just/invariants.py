@@ -18,7 +18,7 @@ UNCERTIFIED = {
 }
 
 # Rattle crates that never allocate, so their specs/Allows.antt may only say no_more.
-ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-mediafoundation", "kodecs-nvenc", "kodecs-vaapi"}
+ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-mediafoundation", "kodecs-nvenc", "kodecs-v4l", "kodecs-vaapi"}
 
 # Rattle crates that allocate only in the items they name, so their root entry stays no_more.
 ROOT_NO_MORE = {"kodecs-opus", "kodecs-pipewire", "kodecs-videotoolbox", "kodecs-vkvideo", "kodecs-yuv", "rattle/rbsp"}

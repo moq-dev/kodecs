@@ -21,6 +21,13 @@ where upstream returns the whole buffer and the end of an older frame with it.
 Each mapped buffer unmaps itself, and dropping a stream or device never panics, even after
 the device is unplugged.
 
+## Building
+
+The published crate includes generated Rust and builds offline with plain Cargo
+once dependencies are cached. Git builds use Python 3.11+ and the workspace's
+pinned `snek` to fetch verified MIR or use a locally proven copy. Run
+`nix develop --command just rattle-check` before building from Git.
+
 ## Hardware codecs
 
 The `m2m` module, which upstream lacks, drives stateful memory-to-memory encoders

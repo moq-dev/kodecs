@@ -47,15 +47,14 @@ impl FrameSizeEnum {
 		// SAFETY: `type_` names the union member the driver filled, and every
 		// member is plain integers, valid for any bits.
 		unsafe {
-			#[expect(non_upper_case_globals, reason = "the arms match bindgen's C constant names")]
-			match desc.type_ {
-				v4l2_frmsizetypes_V4L2_FRMSIZE_TYPE_DISCRETE => Ok({
+			match crate::rattle::frame_size_kind(desc.type_) {
+				Some(true) => Ok({
 					FrameSizeEnum::Discrete(Discrete {
 						width: desc.__bindgen_anon_1.discrete.width,
 						height: desc.__bindgen_anon_1.discrete.height,
 					})
 				}),
-				v4l2_frmsizetypes_V4L2_FRMSIZE_TYPE_STEPWISE | v4l2_frmsizetypes_V4L2_FRMSIZE_TYPE_CONTINUOUS => Ok({
+				Some(false) => Ok({
 					FrameSizeEnum::Stepwise(Stepwise {
 						min_width: desc.__bindgen_anon_1.stepwise.min_width,
 						max_width: desc.__bindgen_anon_1.stepwise.max_width,
@@ -65,9 +64,9 @@ impl FrameSizeEnum {
 						step_height: desc.__bindgen_anon_1.stepwise.step_height,
 					})
 				}),
-				typ => Err(io::Error::new(
+				None => Err(io::Error::new(
 					io::ErrorKind::InvalidData,
-					format!("unknown frame size type: {typ}"),
+					format!("unknown frame size type: {}", desc.type_),
 				)),
 			}
 		}

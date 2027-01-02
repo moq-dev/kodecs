@@ -2,6 +2,7 @@ use std::{io, mem, num::NonZeroU32, ops::Range, ptr::NonNull, slice, sync::Arc};
 
 use crate::buffer::{self, Metadata};
 use crate::device::{Claim, Handle};
+use crate::rattle::{queue_slot_transition, SlotOperation};
 use crate::sys::*;
 use crate::timestamp::Timestamp;
 use crate::v4l2;
@@ -137,7 +138,9 @@ impl Arena {
 
 	/// A buffer the driver doesn't hold.
 	pub(crate) fn free(&self) -> Option<u32> {
-		self.bufs.iter().position(|buf| !buf.queued).map(|index| index as u32)
+		self.bufs.iter().enumerate().find_map(|(index, buf)| {
+			queue_slot_transition(index, self.bufs.len(), buf.queued, SlotOperation::Inspect).map(|_| index as u32)
+		})
 	}
 
 	/// How many planes buffer `index` has.
@@ -147,7 +150,10 @@ impl Arena {
 
 	/// One plane of a buffer the driver doesn't hold.
 	pub(crate) fn plane(&self, index: u32, plane: usize) -> Option<&[u8]> {
-		let buf = self.bufs.get(index as usize).filter(|buf| !buf.queued)?;
+		let index = usize::try_from(index).ok()?;
+		let buf = self.bufs.get(index).filter(|buf| {
+			queue_slot_transition(index, self.bufs.len(), buf.queued, SlotOperation::Inspect).is_some()
+		})?;
 		// SAFETY: the driver doesn't hold the buffer, and queueing it takes
 		// `&mut self`, which this slice's borrow excludes. A decoder may still read
 		// a picture it gave back, as a reference, but the UAPI has it write none.
@@ -158,7 +164,12 @@ impl Arena {
 	pub(crate) fn plane_mut(&mut self, index: u32, plane: usize) -> Option<&mut [u8]> {
 		// A decoder still reads the capture buffers it gave back.
 		debug_assert_eq!(self.buf_type, buffer::Type::OutputMplane);
-		let buf = self.bufs.get_mut(index as usize).filter(|buf| !buf.queued)?;
+		let index = usize::try_from(index).ok()?;
+		let count = self.bufs.len();
+		let buf = self
+			.bufs
+			.get_mut(index)
+			.filter(|buf| queue_slot_transition(index, count, buf.queued, SlotOperation::Inspect).is_some())?;
 		// SAFETY: the driver doesn't hold the buffer, and queueing it takes
 		// `&mut self`, which this slice's borrow excludes. A driver is done reading
 		// an output buffer when it gives it back.
@@ -221,13 +232,27 @@ impl Arena {
 	///
 	/// On failure the buffer stays with userspace.
 	pub(crate) fn queue(&mut self, index: u32, used: &[u32], timestamp: Timestamp) -> io::Result<()> {
-		let lens: Vec<_> = match self.bufs.get(index as usize) {
-			Some(buf) if !buf.queued => buf.planes.iter().map(|plane| plane.len as u32).collect(),
-			_ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+		let index = usize::try_from(index).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+		let (next, lens): (bool, Vec<_>) = match self.bufs.get(index) {
+			Some(buf) => {
+				let next = queue_slot_transition(index, self.bufs.len(), buf.queued, SlotOperation::Queue)
+					.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+				let lens = buf
+					.planes
+					.iter()
+					.map(|plane| {
+						u32::try_from(plane.len).map_err(|_| {
+							io::Error::new(io::ErrorKind::InvalidData, "the driver's plane is too large for V4L2")
+						})
+					})
+					.collect::<io::Result<_>>()?;
+				(next, lens)
+			}
+			None => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
 		};
 		// `&mut self` rules out a slice of the buffer, which `queued` forbids from
 		// here on.
-		self.ioctl(v4l2::vidioc::VIDIOC_QBUF, index, |desc, planes| {
+		self.ioctl(v4l2::vidioc::VIDIOC_QBUF, index as u32, |desc, planes| {
 			desc.timestamp.tv_sec = timestamp.sec;
 			desc.timestamp.tv_usec = timestamp.usec as _;
 			for (plane, len) in planes.iter_mut().zip(lens) {
@@ -237,7 +262,7 @@ impl Arena {
 				plane.bytesused = *used;
 			}
 		})?;
-		self.bufs[index as usize].queued = true;
+		self.bufs[index].queued = next;
 		Ok(())
 	}
 
@@ -248,25 +273,39 @@ impl Arena {
 	pub(crate) fn dequeue(&mut self) -> io::Result<Dequeued> {
 		let (desc, planes) = self.ioctl(v4l2::vidioc::VIDIOC_DQBUF, 0, |_, _| {})?;
 		let count = self.bufs.len();
-		let buf = self
-			.bufs
-			.get_mut(desc.index as usize)
-			.filter(|buf| buf.queued)
-			.ok_or_else(|| {
-				io::Error::new(
+		let index = match usize::try_from(desc.index) {
+			Ok(index) => index,
+			Err(_) => {
+				return Err(io::Error::new(
 					io::ErrorKind::InvalidData,
 					format!(
 						"the driver returned buffer {} of {count}, which it does not hold",
 						desc.index
 					),
-				)
-			})?;
-		buf.queued = false;
+				))
+			}
+		};
+		let held = self.bufs.get(index).is_some_and(|buf| buf.queued);
+		let next = queue_slot_transition(index, count, held, SlotOperation::Dequeue).ok_or_else(|| {
+			io::Error::new(
+				io::ErrorKind::InvalidData,
+				format!(
+					"the driver returned buffer {} of {count}, which it does not hold",
+					desc.index
+				),
+			)
+		})?;
+		let buf = &mut self.bufs[index];
+		buf.queued = next;
+		let payload = planes.map(|plane| {
+			let (start, end) = crate::rattle::payload_range(plane.data_offset, plane.bytesused);
+			start..end
+		});
 		Ok(Dequeued {
 			index: desc.index,
 			metadata: Metadata::from_raw(&desc),
 			// `bytesused` counts the header that `data_offset` skips.
-			payload: planes.map(|plane| plane.data_offset.min(plane.bytesused)..plane.bytesused),
+			payload,
 		})
 	}
 
@@ -282,8 +321,11 @@ impl Arena {
 	pub(crate) fn stop(&mut self) -> io::Result<()> {
 		self.stream(v4l2::vidioc::VIDIOC_STREAMOFF)?;
 		self.streaming = false;
-		for buf in &mut self.bufs {
-			buf.queued = false;
+		let count = self.bufs.len();
+		for (index, buf) in self.bufs.iter_mut().enumerate() {
+			if let Some(next) = queue_slot_transition(index, count, buf.queued, SlotOperation::StreamOff) {
+				buf.queued = next;
+			}
 		}
 		Ok(())
 	}

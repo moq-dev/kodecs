@@ -19,3 +19,18 @@ fn kernel_flags_survive_conversion() {
 		assert_eq!(u32::from(parameters::Modes::from(raw)), raw);
 	}
 }
+
+#[test]
+fn public_types_are_unwind_safe() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<crate::Capabilities>();
+	check::<crate::Device>();
+	check::<crate::Format>();
+	check::<crate::FourCC>();
+	check::<crate::Fraction>();
+	check::<crate::Timestamp>();
+	check::<crate::m2m::Format>();
+	check::<crate::m2m::Layout>();
+	check::<crate::m2m::Rect>();
+	check::<crate::m2m::Request>();
+}

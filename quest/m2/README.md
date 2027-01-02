@@ -8,9 +8,7 @@ Complete advanced Rattle and AnTT adoption (`rattle-advanced-features/` —
 proofs, and `kodecs-h265` method exports), move all remaining production Rust
 logic in the 13 pure crates into cohesive native Rattle cores
 (`shrink-rust-shells/`, including H.264 encoder heuristics/rate control/ME/rows,
-H.265, MPEG-TS, RTMP, SRT, WebRTC, MP4, RTSP, and AEC), extract all portable
-state/framing/codec/pod/layout cores out of the 9 hardware crates into native
-Rattle (`hw-portable-cores/`), close near-term codec/WASM vision gaps
+H.265, MPEG-TS, RTMP, SRT, WebRTC, MP4, RTSP, and AEC), close near-term codec/WASM vision gaps
 (`opus-perf-parity/`, `physics-limits/` across `rbsp`/H.264/H.265/YUV/AEC/AAC/
 WebRTC/containers/hardware pipelines, `kodecs-yuv` Mitchell/Lanczos3 filters,
 `kodecs-h265` decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution

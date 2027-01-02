@@ -114,21 +114,14 @@ pub struct Capabilities {
 
 impl Capabilities {
 	pub(crate) fn from_raw(cap: v4l2_capability) -> Self {
+		let version = crate::rattle::version_parts(cap.version);
 		Self {
 			driver: crate::c_string(&cap.driver),
 			card: crate::c_string(&cap.card),
 			bus: crate::c_string(&cap.bus_info),
-			version: (
-				((cap.version >> 16) & 0xff) as u8,
-				((cap.version >> 8) & 0xff) as u8,
-				(cap.version & 0xff) as u8,
-			),
+			version,
 			// `device_caps` is valid only when the driver sets DEVICE_CAPS.
-			capabilities: Flags::from(if Flags::from(cap.capabilities).contains(Flags::DEVICE_CAPS) {
-				cap.device_caps
-			} else {
-				cap.capabilities
-			}),
+			capabilities: Flags::from(crate::rattle::device_capabilities(cap.capabilities, cap.device_caps)),
 		}
 	}
 }

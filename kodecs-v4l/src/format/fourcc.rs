@@ -25,12 +25,12 @@ impl fmt::Display for FourCC {
 
 impl From<u32> for FourCC {
 	fn from(code: u32) -> Self {
-		FourCC::new(&code.to_le_bytes())
+		FourCC::new(&crate::rattle::fourcc_bytes(code))
 	}
 }
 
 impl From<FourCC> for u32 {
 	fn from(fourcc: FourCC) -> Self {
-		Self::from_le_bytes(fourcc.repr)
+		crate::rattle::fourcc_code(fourcc.repr)
 	}
 }

@@ -23,7 +23,7 @@ pub(crate) enum Type {
 impl Type {
 	/// Whether a `v4l2_buffer` of this type points at an array of planes.
 	pub(crate) fn is_multiplanar(self) -> bool {
-		matches!(self, Type::CaptureMplane | Type::OutputMplane)
+		crate::rattle::buffer_type_is_multiplanar(self as u32)
 	}
 }
 

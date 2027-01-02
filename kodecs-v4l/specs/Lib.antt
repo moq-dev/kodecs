@@ -1,0 +1,23 @@
+pub mod Allows
+
+from RattleGenerated.Prelude use ℕ, ◌≤◌, ◌<◌, ◌+◌, ◌-◌, ◌*◌, ◌≡◌, ◌⊎◌, bit_and, bit_or, cond, eqb
+
+-- Successful layout components always name one of the reported planes.
+abbrev pub InPlane : ℕ → ℕ → Type 0
+InPlane plane count = plane < count
+
+-- A successful payload check never accepts bytes past the mapped plane.
+abbrev pub Payload : ℕ → ℕ → Type 0
+Payload used length = used ≤ length
+
+-- The last visible row ends in the plane. No bytes are needed for an
+-- empty rectangle, and size zero means the driver gave no bound.
+abbrev pub Visible : (offset stride bytes rows size : ℕ) → Type 0
+Visible offset stride bytes rows size =
+    size ≡ 0 ⊎ rows ≡ 0 ⊎ bytes ≡ 0 ⊎ offset + (rows - 1) * stride + bytes ≤ size
+
+-- Linux POLLIN, POLLOUT and POLLPRI map to the three public readiness bits.
+abbrev pub ready : ℕ → ℕ
+ready events =
+    let flag : ℕ → ℕ → ℕ = λ mask bit. cond (eqb (bit_and events mask) 0) 0 bit in
+    bit_or (bit_or (flag 1 1) (flag 4 2)) (flag 2 4)

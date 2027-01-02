@@ -53,21 +53,20 @@ impl FrameIntervalEnum {
 		// SAFETY: `type_` names the union member the driver filled, and every
 		// member is plain integers, valid for any bits.
 		unsafe {
-			#[expect(non_upper_case_globals, reason = "the arms match bindgen's C constant names")]
-			match desc.type_ {
-				v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_DISCRETE => Ok(FrameIntervalEnum::Discrete(Fraction::from_raw(
+			match crate::rattle::frame_interval_kind(desc.type_) {
+				Some(true) => Ok(FrameIntervalEnum::Discrete(Fraction::from_raw(
 					desc.__bindgen_anon_1.discrete,
 				))),
-				v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_CONTINUOUS | v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_STEPWISE => Ok({
+				Some(false) => Ok({
 					FrameIntervalEnum::Stepwise(Stepwise {
 						min: Fraction::from_raw(desc.__bindgen_anon_1.stepwise.min),
 						max: Fraction::from_raw(desc.__bindgen_anon_1.stepwise.max),
 						step: Fraction::from_raw(desc.__bindgen_anon_1.stepwise.step),
 					})
 				}),
-				typ => Err(io::Error::new(
+				None => Err(io::Error::new(
 					io::ErrorKind::InvalidData,
-					format!("unknown frame interval type: {typ}"),
+					format!("unknown frame interval type: {}", desc.type_),
 				)),
 			}
 		}

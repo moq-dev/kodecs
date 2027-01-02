@@ -1,0 +1,356 @@
+ghost { use Rattle.kodecs_v4l.specs as specs };
+
+/// Errors returned by portable V4L2 calculations.  The Linux shell maps these
+/// to its existing `io::ErrorKind` values.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput,
+    InvalidData,
+    Unsupported,
+}
+
+/// A component's location in a V4L2 plane.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Component {
+    pub plane: u64,
+    pub offset: u64,
+    pub stride: u64,
+}
+
+/// Layout of the luma and 4:2:0 chroma components.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Layout {
+    pub y: Component,
+    pub u: Component,
+    pub v: Option<Component>,
+}
+
+// Only the last row's visible bytes need to fit, not its trailing padding.
+fn fits(c: Component, bytes: u64, rows: u64, size: u64) -> bool
+    ensures { result ≡ true → specs.Visible c.offset c.stride bytes rows size }
+{
+    if size == 0 || rows == 0 || bytes == 0 { return true; }
+    let last = rows.saturating_sub(1).checked_mul(c.stride);
+    match last.and_then(|n| c.offset.checked_add(n)).and_then(|n| n.checked_add(bytes)) {
+        Some(end) => end <= size,
+        None => false,
+    }
+}
+
+/// Calculate the visible 8-bit 4:2:0 layout from untrusted driver values.
+///
+/// The arithmetic is checked before converting to `usize`, so the result is
+/// identical on 32- and 64-bit targets and malformed driver responses fail
+/// closed.
+pub fn layout(
+    fourcc: u64,
+    width: u64,
+    height: u64,
+    plane_count: u64,
+    stride0: u64,
+    stride1: u64,
+    stride2: u64,
+    size0: u64,
+    size1: u64,
+    size2: u64,
+    left: u64,
+    top: u64,
+    visible_width: u64,
+    visible_height: u64,
+) -> Result<Layout, Error>
+    ensures {
+        (it : _) → result ≡ Ok it →
+        (left + visible_width ≤ width) ×
+        (top + visible_height ≤ height) ×
+        (left % 2 ≡ 0) ×
+        (top % 2 ≡ 0) ×
+        (specs.InPlane it.y.plane plane_count) ×
+        (specs.InPlane it.u.plane plane_count) ×
+        (it.u.plane ≤ 1) ×
+        (specs.Visible it.y.offset it.y.stride visible_width visible_height size0) ×
+        (it.v ≡ None →
+            specs.Visible it.u.offset it.u.stride (((visible_width + 1) / 2) * 2) ((visible_height + 1) / 2)
+                (cond (eqb it.u.plane 0) size0 size1)) ×
+        ((v : _) → it.v ≡ Some v →
+            (specs.InPlane v.plane plane_count) ×
+            (v.plane ≡ 0 ⊎ v.plane ≡ 2) ×
+            (specs.Visible it.u.offset it.u.stride ((visible_width + 1) / 2) ((visible_height + 1) / 2)
+                (cond (eqb it.u.plane 0) size0 size1)) ×
+            (specs.Visible v.offset v.stride ((visible_width + 1) / 2) ((visible_height + 1) / 2)
+                (cond (eqb v.plane 0) size0 size2))) ×
+        (it.y.plane ≡ 0) ×
+        (it.y.offset ≡ top * max stride0 width + left) ×
+        (it.y.stride ≡ max stride0 width) ×
+        (((fourcc ≡ 0x3231564e ⊎ fourcc ≡ 0x32314d4e) × (plane_count ≡ 1)) →
+            (it.u.plane ≡ 0) ×
+            (it.u.offset ≡ max stride0 width * height + (top / 2) * max stride0 width + left) ×
+            (it.u.stride ≡ max stride0 width) ×
+            (it.v ≡ None)) ×
+        (((fourcc ≡ 0x3231564e ⊎ fourcc ≡ 0x32314d4e) × (plane_count ≡ 2)) →
+            (it.u.plane ≡ 1) ×
+            (it.u.offset ≡ (top / 2) * max stride1 (((width + 1) / 2) * 2) + left) ×
+            (it.u.stride ≡ max stride1 (((width + 1) / 2) * 2)) ×
+            (it.v ≡ None)) ×
+        (((fourcc ≡ 0x32315559 ⊎ fourcc ≡ 0x32314d59) × (plane_count ≡ 1)) →
+            (it.u.plane ≡ 0) ×
+            (it.u.offset ≡ max stride0 width * height + (top / 2) * ((max stride0 width + 1) / 2) + left / 2) ×
+            (it.u.stride ≡ (max stride0 width + 1) / 2) ×
+            (it.v ≢ None) ×
+            ((v : _) → it.v ≡ Some v →
+                (v.plane ≡ 0) ×
+                (v.offset ≡ max stride0 width * height + ((max stride0 width + 1) / 2) * ((height + 1) / 2) + (top / 2) * ((max stride0 width + 1) / 2) + left / 2) ×
+                (v.stride ≡ (max stride0 width + 1) / 2))) ×
+        (((fourcc ≡ 0x32315559 ⊎ fourcc ≡ 0x32314d59) × (plane_count ≡ 3)) →
+            (it.u.plane ≡ 1) ×
+            (it.u.offset ≡ (top / 2) * max stride1 ((width + 1) / 2) + left / 2) ×
+            (it.u.stride ≡ max stride1 ((width + 1) / 2)) ×
+            (it.v ≢ None) ×
+            ((v : _) → it.v ≡ Some v →
+                (v.plane ≡ 2) ×
+                (v.offset ≡ (top / 2) * max stride2 ((width + 1) / 2) + left / 2) ×
+                (v.stride ≡ max stride2 ((width + 1) / 2))))
+    }
+{
+    let interleaved = fourcc == 0x3231564e || fourcc == 0x32314d4e;
+    let planar = fourcc == 0x32315559 || fourcc == 0x32314d59;
+    if !interleaved && !planar { return Err(Error::Unsupported); }
+    let end_left = match left.checked_add(visible_width) { Some(value) => value, None => return Err(Error::InvalidInput) };
+    let end_top = match top.checked_add(visible_height) { Some(value) => value, None => return Err(Error::InvalidInput) };
+    if end_left > width || end_top > height { return Err(Error::InvalidInput); }
+    if left % 2 != 0 || top % 2 != 0 { return Err(Error::InvalidInput); }
+    let separate = if interleaved { 2 } else { 3 };
+    let contiguous = plane_count == 1;
+    if !contiguous && plane_count != separate { return Err(Error::InvalidData); }
+
+    let cols = visible_width.checked_add(1).ok_or(Error::InvalidData)? / 2;
+    let rows = visible_height.checked_add(1).ok_or(Error::InvalidData)? / 2;
+    let luma = stride0.max(width);
+    let chroma_start = match luma.checked_mul(height) { Some(value) => value, None => return Err(Error::InvalidData) };
+    let at = |plane: u64, start: u64, x: u64, y: u64, stride: u64, bytes: u64, rows: u64| -> Result<Component, Error> {
+        let row = match y.checked_mul(stride) { Some(value) => value, None => return Err(Error::InvalidData) };
+        let offset = match start.checked_add(row).and_then(|value| value.checked_add(x)) { Some(value) => value, None => return Err(Error::InvalidData) };
+        let component = Component { plane, offset, stride };
+        let size = if plane == 0 { size0 } else if plane == 1 { size1 } else { size2 };
+        if !fits(component, bytes, rows, size) { return Err(Error::InvalidData); }
+        Ok(component)
+    };
+    let y = at(0, 0, left, top, luma, visible_width, visible_height)?;
+
+    let uv_bytes = if interleaved { cols.checked_mul(2).ok_or(Error::InvalidData)? } else { cols };
+    let (u, v) = if interleaved && contiguous {
+        if luma % 2 != 0 { return Err(Error::InvalidData); }
+        (at(0, chroma_start, left, top / 2, luma, uv_bytes, rows)?, None)
+    } else if interleaved {
+        if stride1 % 2 != 0 { return Err(Error::InvalidData); }
+        let chroma_width = match width.checked_add(1) { Some(value) => value / 2, None => return Err(Error::InvalidData) };
+        let chroma_bytes = match chroma_width.checked_mul(2) { Some(value) => value, None => return Err(Error::InvalidData) };
+        let chroma = stride1.max(chroma_bytes);
+        (at(1, 0, left, top / 2, chroma, uv_bytes, rows)?, None)
+    } else if contiguous {
+        let chroma = match luma.checked_add(1) { Some(value) => value / 2, None => return Err(Error::InvalidData) };
+        let chroma_rows = match height.checked_add(1) { Some(value) => value / 2, None => return Err(Error::InvalidData) };
+        let chroma_bytes = match chroma.checked_mul(chroma_rows) { Some(value) => value, None => return Err(Error::InvalidData) };
+        let v_start = match chroma_start.checked_add(chroma_bytes) {
+            Some(value) => value,
+            None => return Err(Error::InvalidData),
+        };
+        (at(0, chroma_start, left / 2, top / 2, chroma, cols, rows)?, Some(at(0, v_start, left / 2, top / 2, chroma, cols, rows)?))
+    } else {
+        let chroma_width = match width.checked_add(1) { Some(value) => value / 2, None => return Err(Error::InvalidData) };
+        let u_stride = stride1.max(chroma_width);
+        let v_stride = stride2.max(chroma_width);
+        (at(1, 0, left / 2, top / 2, u_stride, cols, rows)?, Some(at(2, 0, left / 2, top / 2, v_stride, cols, rows)?))
+    };
+    Ok(Layout { y, u, v })
+}
+
+/// Validate one untrusted `bytesused` value returned by `DQBUF`.
+pub fn valid_payload(used: u32, length: u32) -> bool
+    ensures { result ≡ true → specs.Payload used length }
+{ used <= length }
+
+/// Validate every plane length before handing a buffer to `QBUF`.
+pub fn valid_used(
+    planes: u32,
+    used0: u32, used1: u32, used2: u32, used3: u32,
+    used4: u32, used5: u32, used6: u32, used7: u32,
+    len0: u32, len1: u32, len2: u32, len3: u32,
+    len4: u32, len5: u32, len6: u32, len7: u32,
+) -> bool
+    ensures {
+        result ≡ true →
+        (0 < planes) ×
+        (planes ≤ 8) ×
+        (0 < planes → (0 < used0) × specs.Payload used0 len0) ×
+        (1 < planes → (0 < used1) × specs.Payload used1 len1) ×
+        (2 < planes → (0 < used2) × specs.Payload used2 len2) ×
+        (3 < planes → (0 < used3) × specs.Payload used3 len3) ×
+        (4 < planes → (0 < used4) × specs.Payload used4 len4) ×
+        (5 < planes → (0 < used5) × specs.Payload used5 len5) ×
+        (6 < planes → (0 < used6) × specs.Payload used6 len6) ×
+        (7 < planes → (0 < used7) × specs.Payload used7 len7)
+    }
+{
+    if planes == 0 || planes > 8 { return false; }
+    if used0 == 0 || used0 > len0 { return false; }
+    if planes == 1 { return true; }
+    if used1 == 0 || used1 > len1 { return false; }
+    if planes == 2 { return true; }
+    if used2 == 0 || used2 > len2 { return false; }
+    if planes == 3 { return true; }
+    if used3 == 0 || used3 > len3 { return false; }
+    if planes == 4 { return true; }
+    if used4 == 0 || used4 > len4 { return false; }
+    if planes == 5 { return true; }
+    if used5 == 0 || used5 > len5 { return false; }
+    if planes == 6 { return true; }
+    if used6 == 0 || used6 > len6 { return false; }
+    if planes == 7 { return true; }
+    used7 != 0 && used7 <= len7
+}
+
+/// Select per-node capabilities when the driver advertises `DEVICE_CAPS`.
+pub fn device_capabilities(capabilities: u32, device_capabilities: u32) -> u32
+    ensures {
+        ((0x8000_0000 ≤ capabilities → result ≡ device_capabilities) ×
+        (capabilities < 0x8000_0000 → result ≡ capabilities))
+    }
+{
+    // For a u32, the DEVICE_CAPS high bit is set exactly at this threshold.
+    if capabilities >= 0x8000_0000 { device_capabilities } else { capabilities }
+}
+
+/// Recognize V4L2 frame-size enumeration kinds.  `true` means a discrete size.
+pub fn frame_size_kind(kind: u32) -> Option<bool>
+    ensures discrete { kind ≡ 1 → result ≡ Some true }
+    ensures continuous { kind ≡ 2 → result ≡ Some false }
+    ensures stepwise { kind ≡ 3 → result ≡ Some false }
+{
+    if kind == 1 { Some(true) }
+    else if kind == 2 || kind == 3 { Some(false) }
+    else { None }
+}
+
+/// Recognize V4L2 frame-interval enumeration kinds. `true` means discrete.
+pub fn frame_interval_kind(kind: u64) -> Option<bool>
+    ensures discrete { kind ≡ 1 → result ≡ Some true }
+    ensures continuous { kind ≡ 2 → result ≡ Some false }
+    ensures stepwise { kind ≡ 3 → result ≡ Some false }
+{ if kind == 1 { Some(true) } else if kind == 2 || kind == 3 { Some(false) } else { None } }
+
+/// Split a little-endian FourCC into its four display bytes.
+pub fn fourcc_bytes(code: u64) -> [u64; 4]
+    ensures {
+        result ≡ [ bit_and code 255, bit_and (code / 256) 255, bit_and (code / 65536) 255, bit_and (code / 16777216) 255 ]
+    }
+{ [code & 0xff, (code >> 8) & 0xff, (code >> 16) & 0xff, (code >> 24) & 0xff] }
+
+/// Pack the four display bytes of a FourCC in little-endian order.
+pub fn fourcc_code(first: u64, second: u64, third: u64, fourth: u64) -> u64
+    ensures {
+        result ≡ bit_or (bit_or (bit_or first (second * 256 % 2 ^ 64))
+            (third * 65536 % 2 ^ 64)) (fourth * 16777216 % 2 ^ 64)
+    }
+{ first | (second << 8) | (third << 16) | (fourth << 24) }
+
+/// Split the packed V4L2 version into major, minor, and patch components.
+pub fn version_parts(version: u64) -> [u64; 3]
+    ensures { result ≡ [ bit_and (version / 65536) 255, bit_and (version / 256) 255, bit_and version 255 ] }
+{ [(version >> 16) & 0xff, (version >> 8) & 0xff, version & 0xff] }
+
+/// Whether a V4L2 buffer type carries a plane array.
+pub fn buffer_type_is_multiplanar(kind: u64) -> bool
+    ensures { (result ≡ true → kind ≡ 9 ⊎ kind ≡ 10) × (kind ≡ 9 ⊎ kind ≡ 10 → result ≡ true) }
+{ kind == 9 || kind == 10 }
+
+/// Validate a multi-planar format's plane count.
+pub fn plane_count(count: u64) -> Option<u64>
+    ensures { result ≡ None → (count ≡ 0 ⊎ count > 8) }
+    ensures { result ≡ Some count → (0 < count) × (count ≤ 8) }
+{ if count == 0 || count > 8 { None } else { Some(count) } }
+
+/// Convert a checked V4L2 rectangle origin into a public unsigned coordinate.
+pub fn rect_origin(value: i64) -> Option<u64>
+    ensures { (value <ℤ pos 0 → result ≡ None) × ((n : ℕ) → value ≡ pos n → result ≡ Some n) }
+{ u64::try_from(value).ok() }
+
+/// Select the multi-planar buffer type for the public queue ordinal.
+pub fn queue_buffer_type(queue: u64) -> u64
+    ensures { (queue ≡ 0 → result ≡ 10) × (queue ≢ 0 → result ≡ 9) }
+{ if queue == 0 { 10 } else { 9 } }
+
+/// Select the legacy single-planar type used by `S_SELECTION`.
+pub fn selection_buffer_type(queue: u64) -> u64
+    ensures { (queue ≡ 0 → result ≡ 2) × (queue ≢ 0 → result ≡ 1) }
+{ if queue == 0 { 2 } else { 1 } }
+
+/// Convert the public readiness mask into the Linux poll mask.
+pub fn ready_to_poll(interest: u64) -> u64
+    ensures { result ≤ 7 }
+{ (if interest & 1 != 0 { 1 } else { 0 }) |
+  (if interest & 2 != 0 { 4 } else { 0 }) |
+  (if interest & 4 != 0 { 2 } else { 0 }) }
+
+/// Convert the Linux poll result into the public readiness mask.
+pub fn ready_from_poll(revents: u64) -> u64
+    ensures { (result ≤ 7) × (result ≡ specs.ready revents) }
+{ (if revents & 1 != 0 { 1 } else { 0 }) |
+  (if revents & 4 != 0 { 2 } else { 0 }) |
+  (if revents & 2 != 0 { 4 } else { 0 }) }
+
+/// An operation on a slot in a streaming queue.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SlotOperation { Inspect, Queue, Dequeue, StreamOff }
+
+/// Check one queue-slot transition without changing the caller's state.
+pub fn queue_slot_transition(index: u64, count: u64, held: u64, operation: SlotOperation) -> Option<u64>
+    ensures {
+        (n : _) → result ≡ Some n →
+        (index < count) ×
+        ((operation ≡ types.core-SlotOperation.Inspect × held ≡ 0 × n ≡ 0) ⊎
+         (operation ≡ types.core-SlotOperation.Queue × held ≡ 0 × n ≡ 1) ⊎
+         (operation ≡ types.core-SlotOperation.Dequeue × held ≡ 1 × n ≡ 0) ⊎
+         (operation ≡ types.core-SlotOperation.StreamOff × n ≡ 0))
+    }
+{
+    if index >= count || held > 1 { return None; }
+    match operation {
+        SlotOperation::Inspect if held == 0 => Some(0),
+        SlotOperation::Queue if held == 0 => Some(1),
+        SlotOperation::Dequeue if held == 1 => Some(0),
+        SlotOperation::StreamOff => Some(0),
+        _ => None,
+    }
+}
+
+/// Classify a dequeued capture buffer. Zero is a frame and two is the end
+/// marker that carries no frame.
+pub fn dequeue_kind(empty: u64, last: u64) -> u64
+    ensures {
+        (empty ≢ 0 × last ≢ 0 → result ≡ 2) ×
+        (empty ≡ 0 ⊎ last ≡ 0 → result ≡ 0)
+    }
+{ if empty != 0 && last != 0 { 2 } else { 0 } }
+
+/// Decide what one `poll` answer means for the requested readiness mask.  Eight
+/// means poll again, and sixteen means the device disappeared.
+pub fn poll_decision(revents: u64, interest: u64) -> u64
+    ensures {
+        let ready = bit_and (specs.ready revents) interest in
+        (bit_and revents 48 ≢ 0 → result ≡ 16) ×
+        (bit_and revents 48 ≡ 0 →
+            (revents ≡ 0 ⊎ ready ≢ 0 → result ≡ ready) ×
+            (revents ≢ 0 × ready ≡ 0 → result ≡ 8))
+    }
+{
+    if revents & 0x30 != 0 { 16 }
+    else {
+        let ready = ready_from_poll(revents) & interest;
+        if revents == 0 || ready != 0 { ready } else { 8 }
+    }
+}
+
+/// Remove a driver's data offset from a bytes-used range without underflow.
+pub fn payload_range(offset: u64, used: u64) -> (u64, u64)
+    ensures { (result.0 ≤ result.1) × (result.1 ≡ used) }
+{ (if offset < used { offset } else { used }, used) }

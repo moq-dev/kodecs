@@ -102,17 +102,39 @@ impl OutputBuffer<'_> {
 	/// holds fails with [`io::ErrorKind::InvalidInput`]: the kernel takes zero as
 	/// the whole plane. The buffer stays free on any failure.
 	pub fn queue(self, used: &[usize], timestamp: Timestamp) -> io::Result<()> {
-		let lens = (0..self.planes()).map(|plane| self.arena.plane(self.index, plane).map_or(0, <[u8]>::len));
-		let lens: Vec<_> = lens.collect();
-		if used.len() != lens.len() || used.iter().zip(&lens).any(|(used, len)| *used == 0 || used > len) {
+		let planes = self.planes();
+		if planes == 0 || planes > 8 {
 			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				format!("cannot queue {used:?} bytes of planes that hold {lens:?}"),
+				io::ErrorKind::InvalidData,
+				if planes == 0 {
+					"the driver reported no planes"
+				} else {
+					"the driver reported too many planes"
+				},
 			));
 		}
-		// A plane's length came from 32 bits.
-		let used: Vec<_> = used.iter().map(|used| *used as u32).collect();
-		self.arena.queue(self.index, &used, timestamp)
+		let lengths: [u32; 8] = std::array::from_fn(|plane| {
+			self.arena
+				.plane(self.index, plane)
+				.map_or(0, |bytes| bytes.len() as u32)
+		});
+		let mut values = [0u32; 8];
+		for (index, value) in used.iter().copied().enumerate().take(8) {
+			values[index] = u32::try_from(value).unwrap_or(0);
+		}
+		if used.len() != planes
+			|| used.iter().copied().any(|value| u32::try_from(value).is_err())
+			|| !crate::rattle::valid_used(planes as u32, values, lengths)
+		{
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				format!(
+					"cannot queue {used:?} bytes of planes that hold {:?}",
+					&lengths[..planes]
+				),
+			));
+		}
+		self.arena.queue(self.index, &values[..planes], timestamp)
 	}
 }
 
@@ -185,8 +207,12 @@ impl Capture {
 		let mut empty = true;
 		for plane in 0..frame.planes() {
 			let used = frame.dequeued.payload(plane).end;
-			let len = frame.arena.plane(frame.dequeued.index, plane).map_or(0, <[u8]>::len);
-			if used > len {
+			let used_u32 = used as u32;
+			let len = frame
+				.arena
+				.plane(frame.dequeued.index, plane)
+				.map_or(0, |bytes| bytes.len() as u32);
+			if !crate::rattle::valid_payload(used_u32, len) {
 				return Err(io::Error::new(
 					io::ErrorKind::InvalidData,
 					format!("the driver returned {used} bytes in plane {plane}, which holds {len}"),
@@ -195,7 +221,7 @@ impl Capture {
 			empty &= frame.dequeued.payload(plane).is_empty();
 		}
 		// A driver with nothing left to flag LAST flags a buffer without a frame.
-		if empty && frame.dequeued.metadata.flags.contains(Flags::LAST) {
+		if crate::rattle::dequeue_kind(empty, frame.dequeued.metadata.flags.contains(Flags::LAST)) == 2 {
 			return Ok(Dequeue::Ended);
 		}
 		Ok(Dequeue::Frame(frame))

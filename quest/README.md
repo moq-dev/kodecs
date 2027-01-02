@@ -19,8 +19,7 @@ m2 holds adopting advanced Rattle and AnTT capabilities
 H.265 method exports), moving all remaining non-trivial Rust logic across the
 13 pure crates into native Rattle (`shrink-rust-shells/`, including H.264
 decoder/encoder heuristics, H.265, MPEG-TS, RTMP, SRT, WebRTC, MP4, RTSP, and
-AEC), extracting all portable state/framing/codec logic out of the 9 hardware
-crates into proven `.rt` cores (`hw-portable-cores/`), pushing codec
+AEC), pushing codec
 quality/WASM/perf frontiers (`opus-perf-parity/`, `kodecs-yuv` filters,
 `kodecs-h265` decode graduation, `mp4`/`webrtc` WASM budgets), remaining
 hardware `0.1.0` publishes, and recurring upstream syncs.

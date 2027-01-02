@@ -824,9 +824,8 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa | kodecs-mediacodec) targets+=("${widths[@]}") ;;
-			kodecs-v4l) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
-				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-vaapi | kodecs-videotoolbox | kodecs-vkvideo | kodecs-webrtc | kodecs-yuv)
+				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-v4l | kodecs-vaapi | kodecs-videotoolbox | kodecs-vkvideo | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
@@ -1088,8 +1087,11 @@ miri-crates *crates:
 				}
 				spawn "$crate" miri_leaks_vaapi
 				;;
-			# As for kodecs-pipewire.
-			kodecs-v4l) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-v4l ;;
+			# The mock driver opens descriptors, and the portable core also runs at both widths.
+			kodecs-v4l)
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-v4l
+				rattle kodecs-v4l --lib -- rattle_core
+				;;
 			# The scripted driver takes descriptors of real files, which isolation refuses. ash 0.38's
 			# `push_next` keeps a pointer across a mutable reborrow of what it points to, which Stacked
 			# Borrows refuses in every chained call, and Tree Borrows allows.

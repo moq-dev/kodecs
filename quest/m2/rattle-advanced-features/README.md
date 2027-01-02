@@ -17,8 +17,7 @@ Non-goals: adopting Linux-only `std::os::linux` / `std::thread` / `async` /
 `core::algebra` / `KeyedMutex` / `extern "C"` Rattle features inside this
 specific `m2` feature-adoption epic (those capabilities are now tracked
 separately for `kodecs-h264`'s threaded encoder and the 9 hardware/OS driver
-rewrites in [shrink-rust-shells](/quest/m2/shrink-rust-shells/README.md),
-[hw-portable-cores](/quest/m2/hw-portable-cores/README.md), and
+rewrites in [shrink-rust-shells](/quest/m2/shrink-rust-shells/README.md) and
 [hw-rattle-drivers](/quest/m3/hw-rattle-drivers/README.md), gated on
 [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240),
 [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241),

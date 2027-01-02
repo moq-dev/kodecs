@@ -50,10 +50,6 @@ types matching identical bit layouts.)
 
 - linux - run `just rattle-prove`, `just ci`, `just test-host`, `just v4l2`, `just sanitize`, `just semver`, and `just rattle-package`.
 
-## Required
-
-- [kodecs-v4l-core](/quest/m2/hw-portable-cores/kodecs-v4l-core.md) - extracts portable V4L2 format/layout/M2M queue logic into `.rt` first
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`union` / indirect C fn-ptr FFI) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (`#[cfg(target_os = ...)]`, Linux `ioctl`/`mmap`/`poll`, `dlopen`/`dlsym`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`

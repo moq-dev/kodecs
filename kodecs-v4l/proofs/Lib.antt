@@ -1,0 +1,215 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_v4l.crate.needs use
+    core-fits-returns-then-bytes-eq0-goal,
+    core-fits-returns-goal,
+    core-layout-returns-then-not-planar-goal,
+    core-layout-returns-in-None-goal,
+    core-layout-returns-in-None-2-goal,
+    core-layout-returns-then-end_top-height-goal,
+    core-layout-returns-then-top-ne0-goal,
+    core-layout-returns-then-plane_count-separate-goal,
+    core-layout-returns-in_err-ok_or-goal,
+    core-layout-returns-in_err-ok_or-2-goal,
+    core-layout-returns-in-None-3-goal,
+    core-layout-returns-in_err-y-goal,
+    core-layout-returns-in_err-uv_bytes-goal,
+    core-layout-returns-then-luma-ne0-goal,
+    core-layout-returns-in_err-at-goal,
+    core-layout-returns-then-stride1-ne0-goal,
+    core-layout-returns-in-None-4-goal,
+    core-layout-returns-in-None-5-goal,
+    core-layout-returns-in_err-at-2-goal,
+    core-layout-returns-in-None-6-goal,
+    core-layout-returns-in-None-7-goal,
+    core-layout-returns-in-None-8-goal,
+    core-layout-returns-in-None-9-goal,
+    core-layout-returns-in_err-at-3-goal,
+    core-layout-returns-in_err-at-4-goal,
+    core-layout-returns-in-None-10-goal,
+    core-layout-returns-in_err-at-5-goal,
+    core-layout-returns-in_err-at-6-goal,
+    core-layout-returns-goal,
+    core-valid_payload-returns-goal,
+    core-valid_used-returns-then-planes-gt8-goal,
+    core-valid_used-returns-then-used0-len0-goal,
+    core-valid_used-returns-then-planes-eq1-goal,
+    core-valid_used-returns-then-used1-len1-goal,
+    core-valid_used-returns-then-planes-eq2-goal,
+    core-valid_used-returns-then-used2-len2-goal,
+    core-valid_used-returns-then-planes-eq3-goal,
+    core-valid_used-returns-then-used3-len3-goal,
+    core-valid_used-returns-then-planes-eq4-goal,
+    core-valid_used-returns-then-used4-len4-goal,
+    core-valid_used-returns-then-planes-eq5-goal,
+    core-valid_used-returns-then-used5-len5-goal,
+    core-valid_used-returns-then-planes-eq6-goal,
+    core-valid_used-returns-then-used6-len6-goal,
+    core-valid_used-returns-then-planes-eq7-goal,
+    core-valid_used-returns-goal,
+    core-device_capabilities-returns-goal,
+    core-frame_size_kind-returns-clause-discrete-goal,
+    core-frame_size_kind-returns-clause-stepwise-goal,
+    core-frame_size_kind-returns-clause-continuous-goal,
+    core-frame_interval_kind-returns-clause-discrete-goal,
+    core-frame_interval_kind-returns-clause-stepwise-goal,
+    core-frame_interval_kind-returns-clause-continuous-goal,
+    core-fourcc_bytes-returns-goal,
+    core-fourcc_code-returns-goal,
+    core-version_parts-returns-goal,
+    core-buffer_type_is_multiplanar-returns-goal,
+    core-rect_origin-returns-goal,
+    core-queue_buffer_type-returns-goal,
+    core-selection_buffer_type-returns-goal,
+    core-plane_count-returns-goal,
+    core-plane_count-returns-clause-unnamed-2-goal,
+    core-ready_to_poll-returns-goal,
+    core-ready_from_poll-returns-goal,
+    core-queue_slot_transition-returns-goal,
+    core-queue_slot_transition-returns-then-held-gt1-goal,
+    core-dequeue_kind-returns-goal,
+    core-poll_decision-returns-goal,
+    core-payload_range-returns-goal
+
+pub core-fits-returns-then-bytes-eq0 {𝓁} : core-fits-returns-then-bytes-eq0-goal {𝓁}
+core-fits-returns-then-bytes-eq0 known = grind_qf
+pub core-fits-returns {𝓁} : core-fits-returns-goal {𝓁}
+core-fits-returns known = grind_qf
+pub core-layout-returns-then-not-planar {𝓁} : core-layout-returns-then-not-planar-goal {𝓁}
+core-layout-returns-then-not-planar known = grind_qf
+pub core-layout-returns-in-None {𝓁} : core-layout-returns-in-None-goal {𝓁}
+core-layout-returns-in-None known = grind_qf
+pub core-layout-returns-in-None-2 {𝓁} : core-layout-returns-in-None-2-goal {𝓁}
+core-layout-returns-in-None-2 known = grind_qf
+pub core-layout-returns-then-end_top-height {𝓁} : core-layout-returns-then-end_top-height-goal {𝓁}
+core-layout-returns-then-end_top-height known = grind_qf
+pub core-layout-returns-then-top-ne0 {𝓁} : core-layout-returns-then-top-ne0-goal {𝓁}
+core-layout-returns-then-top-ne0 known = grind_qf
+pub core-layout-returns-then-plane_count-separate {𝓁} : core-layout-returns-then-plane_count-separate-goal {𝓁}
+core-layout-returns-then-plane_count-separate known = grind_qf
+pub core-layout-returns-in_err-ok_or {𝓁} : core-layout-returns-in_err-ok_or-goal {𝓁}
+core-layout-returns-in_err-ok_or known = grind_qf
+pub core-layout-returns-in_err-ok_or-2 {𝓁} : core-layout-returns-in_err-ok_or-2-goal {𝓁}
+core-layout-returns-in_err-ok_or-2 known = grind_qf
+pub core-layout-returns-in-None-3 {𝓁} : core-layout-returns-in-None-3-goal {𝓁}
+core-layout-returns-in-None-3 known = grind_qf
+pub core-layout-returns-in_err-y {𝓁} : core-layout-returns-in_err-y-goal {𝓁}
+core-layout-returns-in_err-y known = grind_qf
+pub core-layout-returns-in_err-uv_bytes {𝓁} : core-layout-returns-in_err-uv_bytes-goal {𝓁}
+core-layout-returns-in_err-uv_bytes known = grind_qf
+pub core-layout-returns-then-luma-ne0 {𝓁} : core-layout-returns-then-luma-ne0-goal {𝓁}
+core-layout-returns-then-luma-ne0 known = grind_qf
+pub core-layout-returns-in_err-at {𝓁} : core-layout-returns-in_err-at-goal {𝓁}
+core-layout-returns-in_err-at known = grind_qf
+pub core-layout-returns-then-stride1-ne0 {𝓁} : core-layout-returns-then-stride1-ne0-goal {𝓁}
+core-layout-returns-then-stride1-ne0 known = grind_qf
+pub core-layout-returns-in-None-4 {𝓁} : core-layout-returns-in-None-4-goal {𝓁}
+core-layout-returns-in-None-4 known = grind_qf
+pub core-layout-returns-in-None-5 {𝓁} : core-layout-returns-in-None-5-goal {𝓁}
+core-layout-returns-in-None-5 known = grind_qf
+pub core-layout-returns-in_err-at-2 {𝓁} : core-layout-returns-in_err-at-2-goal {𝓁}
+core-layout-returns-in_err-at-2 known = grind_qf
+pub core-layout-returns-in-None-6 {𝓁} : core-layout-returns-in-None-6-goal {𝓁}
+core-layout-returns-in-None-6 known = grind_qf
+pub core-layout-returns-in-None-7 {𝓁} : core-layout-returns-in-None-7-goal {𝓁}
+core-layout-returns-in-None-7 known = grind_qf
+pub core-layout-returns-in-None-8 {𝓁} : core-layout-returns-in-None-8-goal {𝓁}
+core-layout-returns-in-None-8 known = grind_qf
+pub core-layout-returns-in-None-9 {𝓁} : core-layout-returns-in-None-9-goal {𝓁}
+core-layout-returns-in-None-9 known = grind_qf
+pub core-layout-returns-in_err-at-3 {𝓁} : core-layout-returns-in_err-at-3-goal {𝓁}
+core-layout-returns-in_err-at-3 known = grind_qf
+pub core-layout-returns-in_err-at-4 {𝓁} : core-layout-returns-in_err-at-4-goal {𝓁}
+core-layout-returns-in_err-at-4 known = grind_qf
+pub core-layout-returns-in-None-10 {𝓁} : core-layout-returns-in-None-10-goal {𝓁}
+core-layout-returns-in-None-10 known = grind_qf
+pub core-layout-returns-in_err-at-5 {𝓁} : core-layout-returns-in_err-at-5-goal {𝓁}
+core-layout-returns-in_err-at-5 known = grind_qf
+pub core-layout-returns-in_err-at-6 {𝓁} : core-layout-returns-in_err-at-6-goal {𝓁}
+core-layout-returns-in_err-at-6 known = grind_qf
+pub core-layout-returns {𝓁} : core-layout-returns-goal {𝓁}
+core-layout-returns known = grind_qf
+
+pub core-valid_payload-returns {𝓁} : core-valid_payload-returns-goal {𝓁}
+core-valid_payload-returns known = grind_qf
+pub core-valid_used-returns-then-planes-gt8 {𝓁} : core-valid_used-returns-then-planes-gt8-goal {𝓁}
+core-valid_used-returns-then-planes-gt8 known = grind_qf
+pub core-valid_used-returns-then-used0-len0 {𝓁} : core-valid_used-returns-then-used0-len0-goal {𝓁}
+core-valid_used-returns-then-used0-len0 known = grind_qf
+pub core-valid_used-returns-then-planes-eq1 {𝓁} : core-valid_used-returns-then-planes-eq1-goal {𝓁}
+core-valid_used-returns-then-planes-eq1 known = grind_qf
+pub core-valid_used-returns-then-used1-len1 {𝓁} : core-valid_used-returns-then-used1-len1-goal {𝓁}
+core-valid_used-returns-then-used1-len1 known = grind_qf
+pub core-valid_used-returns-then-planes-eq2 {𝓁} : core-valid_used-returns-then-planes-eq2-goal {𝓁}
+core-valid_used-returns-then-planes-eq2 known = grind_qf
+pub core-valid_used-returns-then-used2-len2 {𝓁} : core-valid_used-returns-then-used2-len2-goal {𝓁}
+core-valid_used-returns-then-used2-len2 known = grind_qf
+pub core-valid_used-returns-then-planes-eq3 {𝓁} : core-valid_used-returns-then-planes-eq3-goal {𝓁}
+core-valid_used-returns-then-planes-eq3 known = grind_qf
+pub core-valid_used-returns-then-used3-len3 {𝓁} : core-valid_used-returns-then-used3-len3-goal {𝓁}
+core-valid_used-returns-then-used3-len3 known = grind_qf
+pub core-valid_used-returns-then-planes-eq4 {𝓁} : core-valid_used-returns-then-planes-eq4-goal {𝓁}
+core-valid_used-returns-then-planes-eq4 known = grind_qf
+pub core-valid_used-returns-then-used4-len4 {𝓁} : core-valid_used-returns-then-used4-len4-goal {𝓁}
+core-valid_used-returns-then-used4-len4 known = grind_qf
+pub core-valid_used-returns-then-planes-eq5 {𝓁} : core-valid_used-returns-then-planes-eq5-goal {𝓁}
+core-valid_used-returns-then-planes-eq5 known = grind_qf
+pub core-valid_used-returns-then-used5-len5 {𝓁} : core-valid_used-returns-then-used5-len5-goal {𝓁}
+core-valid_used-returns-then-used5-len5 known = grind_qf
+pub core-valid_used-returns-then-planes-eq6 {𝓁} : core-valid_used-returns-then-planes-eq6-goal {𝓁}
+core-valid_used-returns-then-planes-eq6 known = grind_qf
+pub core-valid_used-returns-then-used6-len6 {𝓁} : core-valid_used-returns-then-used6-len6-goal {𝓁}
+core-valid_used-returns-then-used6-len6 known = grind_qf
+pub core-valid_used-returns-then-planes-eq7 {𝓁} : core-valid_used-returns-then-planes-eq7-goal {𝓁}
+core-valid_used-returns-then-planes-eq7 known = grind_qf
+pub core-valid_used-returns {𝓁} : core-valid_used-returns-goal {𝓁}
+core-valid_used-returns known = grind_qf
+
+pub core-device_capabilities-returns {𝓁} : core-device_capabilities-returns-goal {𝓁}
+core-device_capabilities-returns known = grind_qf
+pub core-frame_size_kind-returns-clause-discrete {𝓁} : core-frame_size_kind-returns-clause-discrete-goal {𝓁}
+core-frame_size_kind-returns-clause-discrete known = grind_qf
+pub core-frame_size_kind-returns-clause-stepwise {𝓁} : core-frame_size_kind-returns-clause-stepwise-goal {𝓁}
+core-frame_size_kind-returns-clause-stepwise known = grind_qf
+pub core-frame_size_kind-returns-clause-continuous {𝓁} : core-frame_size_kind-returns-clause-continuous-goal {𝓁}
+core-frame_size_kind-returns-clause-continuous known = grind_qf
+pub core-frame_interval_kind-returns-clause-discrete {𝓁} : core-frame_interval_kind-returns-clause-discrete-goal {𝓁}
+core-frame_interval_kind-returns-clause-discrete known = grind_qf
+pub core-frame_interval_kind-returns-clause-stepwise {𝓁} : core-frame_interval_kind-returns-clause-stepwise-goal {𝓁}
+core-frame_interval_kind-returns-clause-stepwise known = grind_qf
+pub core-frame_interval_kind-returns-clause-continuous {𝓁} : core-frame_interval_kind-returns-clause-continuous-goal {𝓁}
+core-frame_interval_kind-returns-clause-continuous known = grind_qf
+pub core-fourcc_bytes-returns {𝓁} : core-fourcc_bytes-returns-goal {𝓁}
+core-fourcc_bytes-returns known = grind_qf
+pub core-fourcc_code-returns {𝓁} : core-fourcc_code-returns-goal {𝓁}
+core-fourcc_code-returns known = grind_qf
+pub core-version_parts-returns {𝓁} : core-version_parts-returns-goal {𝓁}
+core-version_parts-returns known = grind_qf
+pub core-buffer_type_is_multiplanar-returns {𝓁} : core-buffer_type_is_multiplanar-returns-goal {𝓁}
+core-buffer_type_is_multiplanar-returns known = grind_qf
+pub core-rect_origin-returns {𝓁} : core-rect_origin-returns-goal {𝓁}
+core-rect_origin-returns known = grind_qf
+pub core-queue_buffer_type-returns {𝓁} : core-queue_buffer_type-returns-goal {𝓁}
+core-queue_buffer_type-returns known = grind_qf
+pub core-selection_buffer_type-returns {𝓁} : core-selection_buffer_type-returns-goal {𝓁}
+core-selection_buffer_type-returns known = grind_qf
+
+pub core-plane_count-returns {𝓁} : core-plane_count-returns-goal {𝓁}
+core-plane_count-returns known = grind_qf
+pub core-plane_count-returns-clause-unnamed-2 {𝓁} : core-plane_count-returns-clause-unnamed-2-goal {𝓁}
+core-plane_count-returns-clause-unnamed-2 known = grind_qf
+pub core-ready_to_poll-returns {𝓁} : core-ready_to_poll-returns-goal {𝓁}
+core-ready_to_poll-returns known = grind_qf
+pub core-ready_from_poll-returns {𝓁} : core-ready_from_poll-returns-goal {𝓁}
+core-ready_from_poll-returns known = grind_qf
+pub core-queue_slot_transition-returns-then-held-gt1 {𝓁} : core-queue_slot_transition-returns-then-held-gt1-goal {𝓁}
+core-queue_slot_transition-returns-then-held-gt1 known = grind
+pub core-queue_slot_transition-returns {𝓁} : core-queue_slot_transition-returns-goal {𝓁}
+core-queue_slot_transition-returns known = grind
+pub core-dequeue_kind-returns {𝓁} : core-dequeue_kind-returns-goal {𝓁}
+core-dequeue_kind-returns known = grind_qf
+pub core-poll_decision-returns {𝓁} : core-poll_decision-returns-goal {𝓁}
+core-poll_decision-returns known = grind_qf
+pub core-payload_range-returns {𝓁} : core-payload_range-returns-goal {𝓁}
+core-payload_range-returns known = grind_qf

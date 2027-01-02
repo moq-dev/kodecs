@@ -1,0 +1,26 @@
+[rs]
+no-interp-reason = "The core is exercised through the existing V4L2 mock drivers and oracle-backed Rust tests."
+test-32bit = true
+targets = ["host", "asan", "wasm32", "armv7"]
+exports = [
+  "kodecs_v4l::core::layout",
+  "kodecs_v4l::core::valid_payload",
+  "kodecs_v4l::core::valid_used",
+  "kodecs_v4l::core::device_capabilities",
+  "kodecs_v4l::core::frame_size_kind",
+  "kodecs_v4l::core::frame_interval_kind",
+  "kodecs_v4l::core::fourcc_bytes",
+  "kodecs_v4l::core::fourcc_code",
+  "kodecs_v4l::core::version_parts",
+  "kodecs_v4l::core::buffer_type_is_multiplanar",
+  "kodecs_v4l::core::rect_origin",
+  "kodecs_v4l::core::plane_count",
+  "kodecs_v4l::core::queue_buffer_type",
+  "kodecs_v4l::core::selection_buffer_type",
+  "kodecs_v4l::core::ready_to_poll",
+  "kodecs_v4l::core::ready_from_poll",
+  "kodecs_v4l::core::queue_slot_transition",
+  "kodecs_v4l::core::dequeue_kind",
+  "kodecs_v4l::core::poll_decision",
+  "kodecs_v4l::core::payload_range",
+]

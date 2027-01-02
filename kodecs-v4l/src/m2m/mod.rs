@@ -125,9 +125,10 @@ pub enum Queue {
 
 impl Queue {
 	fn buf_type(self) -> Type {
-		match self {
-			Queue::Output => Type::OutputMplane,
-			Queue::Capture => Type::CaptureMplane,
+		#[expect(non_upper_case_globals, reason = "the arm matches the checked-in V4L2 constant")]
+		match crate::rattle::queue_buffer_type(self as u32) {
+			v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE => Type::OutputMplane,
+			_ => Type::CaptureMplane,
 		}
 	}
 }
@@ -146,25 +147,8 @@ bitflags! {
 }
 
 impl Ready {
-	const POLL: [(Ready, i16); 3] = [
-		(Ready::CAPTURE, libc::POLLIN),
-		(Ready::OUTPUT, libc::POLLOUT),
-		(Ready::SOURCE_CHANGE, libc::POLLPRI),
-	];
-
 	fn to_poll(self) -> i16 {
-		Self::POLL
-			.into_iter()
-			.filter(|(ready, _)| self.contains(*ready))
-			.fold(0, |events, (_, event)| events | event)
-	}
-
-	fn from_poll(revents: i16) -> Self {
-		Self::POLL
-			.into_iter()
-			.filter(|(_, event)| revents & event != 0)
-			.map(|(ready, _)| ready)
-			.collect()
+		crate::rattle::ready_to_poll(self.bits())
 	}
 }
 
@@ -496,13 +480,10 @@ fn wait(interest: Ready, mut poll: impl FnMut(i16) -> io::Result<i16>, sleep: im
 	// only when asked about them; sleep when one answers POLLERR even so.
 	for events in [events, events & libc::POLLPRI] {
 		let revents = poll(events)?;
-		// How the kernel reports a node that was unregistered.
-		if revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
-			return Err(io::Error::from_raw_os_error(libc::ENODEV));
-		}
-		let ready = Ready::from_poll(revents) & interest;
-		if revents == 0 || !ready.is_empty() {
-			return Ok(ready);
+		match crate::rattle::poll_decision(revents, interest.bits()) {
+			16 => return Err(io::Error::from_raw_os_error(libc::ENODEV)),
+			8 => {}
+			ready => return Ok(Ready::from_bits_retain(ready)),
 		}
 	}
 	sleep();
@@ -515,10 +496,7 @@ fn wait(interest: Ready, mut poll: impl FnMut(i16) -> io::Result<i16>, sleep: im
 /// takes on multi-planar queues since.
 fn selection(queue: Queue, target: u32) -> v4l2_selection {
 	v4l2_selection {
-		type_: match queue {
-			Queue::Output => v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT,
-			Queue::Capture => v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE,
-		},
+		type_: crate::rattle::selection_buffer_type(queue as u32),
 		target,
 		// SAFETY: `v4l2_selection` is integers, valid as zeros.
 		..unsafe { mem::zeroed() }

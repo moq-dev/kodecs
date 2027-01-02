@@ -106,8 +106,8 @@ impl Rect {
 
 	pub(super) fn from_raw(rect: v4l2_rect) -> io::Result<Self> {
 		let origin = |at: i32| {
-			u32::try_from(at)
-				.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("the driver's rectangle is at {at}")))
+			crate::rattle::rect_origin(at)
+				.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("the driver's rectangle is at {at}")))
 		};
 		Ok(Self {
 			left: origin(rect.left)?,
@@ -118,7 +118,10 @@ impl Rect {
 	}
 
 	pub(super) fn to_raw(self) -> io::Result<v4l2_rect> {
-		let origin = |at: u32| i32::try_from(at).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err));
+		let origin = |at: u32| {
+			i32::try_from(at)
+				.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rectangle origin does not fit V4L2"))
+		};
 		Ok(v4l2_rect {
 			left: origin(self.left)?,
 			top: origin(self.top)?,
@@ -133,6 +136,14 @@ impl Request {
 	/// request leaves out stays as it was: `bcm2835-codec` rejects a format built
 	/// from zeros.
 	pub(super) fn apply(&self, pix: &mut v4l2_pix_format_mplane) {
+		let color = self.color.map(|color| {
+			[
+				color.space as u32,
+				color.encoding as u32,
+				color.transfer as u32,
+				color.quantization as u32,
+			]
+		});
 		pix.width = self.width;
 		pix.height = self.height;
 		pix.pixelformat = self.fourcc.into();
@@ -144,12 +155,12 @@ impl Request {
 		// SAFETY: `v4l2_plane_pix_format` is integers, valid as zeros.
 		pix.plane_fmt = unsafe { mem::zeroed() };
 		pix.plane_fmt[0].sizeimage = self.size.unwrap_or(0);
-		if let Some(color) = self.color {
-			pix.colorspace = color.space as u32;
+		if let Some([space, encoding, transfer, quantization]) = color {
+			pix.colorspace = space;
 			// Each of these enums has fewer than 256 values.
-			pix.__bindgen_anon_1.ycbcr_enc = color.encoding as u8;
-			pix.xfer_func = color.transfer as u8;
-			pix.quantization = color.quantization as u8;
+			pix.__bindgen_anon_1.ycbcr_enc = encoding as u8;
+			pix.xfer_func = transfer as u8;
+			pix.quantization = quantization as u8;
 		}
 	}
 }
@@ -158,15 +169,14 @@ impl Format {
 	pub(super) fn from_raw(pix: &v4l2_pix_format_mplane) -> io::Result<Self> {
 		// The struct is packed, so copy the array out before slicing it.
 		let planes = pix.plane_fmt;
-		let planes = match planes.get(..pix.num_planes.into()) {
-			Some(planes) if !planes.is_empty() => planes,
-			_ => {
-				return Err(io::Error::new(
-					io::ErrorKind::InvalidData,
-					format!("the driver's format has {} planes", pix.num_planes),
-				))
-			}
-		};
+		let strides = planes.map(|plane| plane.bytesperline);
+		let sizes = planes.map(|plane| plane.sizeimage);
+		let count = crate::rattle::plane_count(pix.num_planes.into()).ok_or_else(|| {
+			io::Error::new(
+				io::ErrorKind::InvalidData,
+				format!("the driver's format has {} planes", pix.num_planes),
+			)
+		})?;
 		Ok(Self {
 			fourcc: FourCC::from(pix.pixelformat),
 			width: pix.width,
@@ -179,12 +189,10 @@ impl Format {
 				pix.quantization.into(),
 			),
 			field: Field::from_raw(pix.field),
-			planes: planes
+			planes: strides[..count]
 				.iter()
-				.map(|plane| Plane {
-					stride: plane.bytesperline,
-					size: plane.sizeimage,
-				})
+				.zip(&sizes[..count])
+				.map(|(&stride, &size)| Plane { stride, size })
 				.collect(),
 		})
 	}

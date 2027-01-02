@@ -1,0 +1,7 @@
+#![total]
+#![never_panics]
+
+/// Portable V4L2 policy and memory-layout calculations.
+pub mod core;
+
+fn main() -> u8 { 0 }

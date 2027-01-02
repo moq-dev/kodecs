@@ -174,19 +174,87 @@ fn an_unknown_format_is_refused() {
 #[test]
 fn extreme_numbers_never_overflow() {
 	const MAX: u32 = u32::MAX;
-	let edge = Rect {
-		left: MAX - 1,
-		top: MAX - 1,
-		width: 1,
-		height: 1,
+	let width = MAX - 1;
+	let stride = MAX - 1;
+	let visible = Rect {
+		left: width - 14,
+		top: MAX - 15,
+		width: 14,
+		height: 14,
 	};
-	for (fourcc, planes) in [(b"NV12", 1), (b"YU12", 1), (b"NM12", 2), (b"YM12", 3)] {
-		for (stride, size) in [(MAX, MAX), (0, MAX), (1, MAX)] {
-			let planes = vec![(stride, size); planes];
-			// An offset past the address space fails; it must not wrap.
-			if let Ok(layout) = Layout::new(&format(fourcc, MAX, MAX, &planes), edge) {
-				assert!(layout.y.offset as u128 >= u128::from(MAX - 1) * u128::from(MAX));
+	let format = format(b"YU12", width, MAX, &[(stride, MAX)]);
+	let err = Layout::new(&format, visible).unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn rattle_core_visible_plane_boundaries() {
+	let nv12 = format(b"NV12", 640, 480, &[(640, 307_200)]);
+	let err = Layout::new(&nv12, Rect::new(640, 480)).unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+	for empty in [Rect::new(0, 480), Rect::new(640, 0)] {
+		assert!(Layout::new(&nv12, empty).is_ok());
+	}
+
+	// Independently locate the bottom-right sample in each physical plane.
+	// The coded height is odd and each stride includes row padding.
+	for (width, height) in [(1, 1), (11, 7), (12, 8), (15, 9)] {
+		let crop = Rect {
+			left: 4,
+			top: 2,
+			width,
+			height,
+		};
+		let right = u128::from(crop.left) + u128::from(width);
+		let bottom = u128::from(crop.top) + u128::from(height);
+		let y = (bottom - 1) * 24 + right;
+		let chroma = |stride: u128, bytes: u128| (bottom.div_ceil(2) - 1) * stride + right.div_ceil(2) * bytes;
+		let coded_y = 24u128 * 11;
+		let coded_u = 12u128 * 6;
+		for (code, strides, ends) in [
+			(b"NV12", [24, 0, 0], [coded_y + chroma(24, 2), 0, 0]),
+			(b"NM12", [24, 22, 0], [y, chroma(22, 2), 0]),
+			(b"YU12", [24, 0, 0], [coded_y + coded_u + chroma(12, 1), 0, 0]),
+			(b"YM12", [24, 13, 17], [y, chroma(13, 1), chroma(17, 1)]),
+		] {
+			let mut fmt = format(code, 19, 11, &[]);
+			for (stride, end) in strides.into_iter().zip(ends).filter(|(_, end)| *end > 0) {
+				fmt.planes.push(Plane {
+					stride,
+					size: u32::try_from(end).unwrap(),
+				});
+			}
+			let tight = Layout::new(&fmt, crop).unwrap();
+			for i in 0..fmt.planes.len() {
+				let exact = fmt.planes[i].size;
+				fmt.planes[i].size = exact - 1;
+				let err = Layout::new(&fmt, crop).unwrap_err();
+				assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{fmt:?} {crop:?}");
+				for size in [0, exact + 12_288] {
+					fmt.planes[i].size = size;
+					assert_eq!(Layout::new(&fmt, crop).unwrap(), tight);
+				}
+				fmt.planes[i].size = exact;
 			}
 		}
 	}
+}
+
+#[test]
+fn rattle_core_visible_extent_cannot_wrap() {
+	// One more byte past u32::MAX, even though the final row begins in range.
+	let nm12 = format(b"NM12", 2, 2, &[(u32::MAX - 1, u32::MAX), (2, 2)]);
+	assert_eq!(Layout::new(&nm12, Rect::new(1, 2)).unwrap().y.offset, 0);
+	let err = Layout::new(&nm12, Rect::new(2, 2)).unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+	// The end of contiguous chroma exceeds even u64. A zero size still
+	// permits a layout when the component offsets themselves fit.
+	let stride = u32::MAX - 1;
+	let mut nv12 = format(b"NV12", stride, u32::MAX, &[(stride, u32::MAX)]);
+	let visible = Rect::new(stride, u32::MAX);
+	let err = Layout::new(&nv12, visible).unwrap_err();
+	assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+	nv12.planes[0].size = 0;
+	assert_eq!(Layout::new(&nv12, visible).is_ok(), usize::BITS == 64);
 }
