@@ -21,3 +21,27 @@ where
     }
     out
 }
+
+/// Interleaves within each 128-bit half so two 8x8 tiles transpose in parallel without cross-lane shuffles.
+#[inline(always)]
+fn interleave_pair(a: i16x16, b: i16x16) -> (i16x16, i16x16) {
+    (
+        a.shuffle(b, [0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27]),
+        a.shuffle(b, [4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31]),
+    )
+}
+
+#[inline(always)]
+fn weave_pair(s: [i16x16; 8]) -> [i16x16; 8] {
+    let (a, b) = interleave_pair(s[0], s[4]);
+    let (c, d) = interleave_pair(s[1], s[5]);
+    let (e, f) = interleave_pair(s[2], s[6]);
+    let (g, h) = interleave_pair(s[3], s[7]);
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Transposes two 8x8 i16 tiles packed into the low and high 128-bit halves of eight i16x16 vectors.
+#[inline(always)]
+pub(crate) fn transpose_pair(s: [i16x16; 8]) -> [i16x16; 8] {
+    weave_pair(weave_pair(weave_pair(s)))
+}

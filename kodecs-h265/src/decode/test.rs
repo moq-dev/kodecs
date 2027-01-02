@@ -850,13 +850,27 @@ fn filters_match_scalar() {
 		for index in 0..200_000_u32 {
 			let (base, spread, step) = (random.below(256), 1 + random.below(1 << (index % 9)), random.below(24));
 			let mut data: Vec<u8> = (0..crate::fuzz::FILTER_BYTES).map(|_| random.next() as u8).collect();
-			for (at, sample) in data[..48].iter_mut().enumerate() {
-				let side = if at < 16 { 0 } else { step };
+			for (at, sample) in data[..128].iter_mut().enumerate() {
+				let side = if at < 64 { 0 } else { step };
 				*sample = (base + side + random.below(spread)).min(255) as u8;
 			}
 			crate::fuzz::filter_kernels(&data);
 		}
 	});
+}
+
+/// Calling `Kind::Sine` on a block larger than 4x4 does not shrink the dirty-row high-water mark.
+#[test]
+fn idst4_preserves_dirty_rows() {
+	let mut residual = Residual::new();
+	residual.start(4);
+	residual.set((8 << 5) | 3, 500);
+	residual.invert(Kind::Sine);
+	residual.start(4);
+	residual.invert(Kind::Skip);
+	let mut samples = [120u8; 16 * 16];
+	assert!(residual.add(&mut samples, 16));
+	assert_eq!(samples, [120u8; 16 * 16]);
 }
 
 #[test]

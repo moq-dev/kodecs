@@ -2,19 +2,20 @@
 //! first, each leaving the strengths of the edges at its left and top (8.7.2.3 to 8.7.2.5). What those depend on always came before.
 
 use core::slice::{chunk_at_mut, copy_chunk_at};
-use std::simd::prelude::*;
+use std::simd::{num::*, prelude::*};
 
 use crate::error::{ensure, ParseError};
 
 use super::ctu::{Ctu, Mode, Sao};
 use super::inter::{Inter, InterFrame, InterSlice};
+use super::lanes::transpose_pair;
 use super::layout::{zeros, Grid, Layout, Planes};
-use super::loop_filter::{deblock_edge, deblock_limits, sao_samples};
+use super::loop_filter::{deblock_chroma_16, deblock_limits, deblock_luma_16, sao_samples};
 use super::mvp::{Prediction, Vector};
 use super::slice::Picture;
 use super::transform::chroma_qp;
 
-/// What `Cell::flags` has: whether it is predicted from its own picture, whether its transform block of luma has levels, and whether the
+/// What `EdgeCell::flags` has: whether it is predicted from its own picture, whether its transform block of luma has levels, and whether the
 /// filters leave its samples as they are.
 const INTRA: u8 = 1;
 const CODED: u8 = 2;
@@ -28,15 +29,21 @@ const TRANSFORM: u8 = 2;
 /// The edges of a coding tree unit's blocks of 4x4 luma samples, by row.
 type Edges = [u8; 256];
 
-/// What deblocking needs of 4x4 luma samples.
+/// Compact per-4x4-block deblocking state (4 bytes vs 16 bytes) so `deblock`
+/// streams a 4x smaller working set without loading motion vectors.
 #[derive(Clone, Copy, Default, Drop)]
-struct Cell {
+struct EdgeCell {
     flags: u8,
     /// `QpY`.
     qp: u8,
     /// `bS` of the edges at its left and top.
     left: u8,
     top: u8,
+}
+
+/// Inter motion metadata for boundary strength derivation in `Filter::unit`.
+#[derive(Clone, Copy, Default, Drop)]
+struct MotionCell {
     /// The pictures that it is predicted from, by their number in `Filter::orders` from 1 on, and the vectors to them.
     pictures: [u8; 2],
     vectors: [Vector; 2],
@@ -64,8 +71,10 @@ struct Tree {
 #[derive(Drop)]
 pub struct Filter {
     grid: Grid,
-    /// By row, for each 4x4 luma samples.
-    cells: Vec<Cell>,
+    /// By row, for each 4x4 luma samples: compact deblocking state read by `deblock` and `keep`.
+    edges: Vec<EdgeCell>,
+    /// By row, for each 4x4 luma samples: motion vectors read only during `measure`.
+    motion: Vec<MotionCell>,
     /// By row.
     trees: Vec<Tree>,
     /// How many units there were.
@@ -113,88 +122,143 @@ fn near(a: Vector, b: Vector) -> bool {
 }
 
 /// Whether blocks are predicted from the same pictures by vectors near each other, whichever lists those are in.
-fn alike(p: &Cell, q: &Cell) -> bool {
+fn alike(p: &MotionCell, q: &MotionCell) -> bool {
     let (a, b) = (p.pictures, q.pictures);
     let same = a[0] == b[0] && a[1] == b[1] && near(p.vectors[0], q.vectors[0]) && near(p.vectors[1], q.vectors[1]);
     same || a[0] == b[1] && a[1] == b[0] && near(p.vectors[0], q.vectors[1]) && near(p.vectors[1], q.vectors[0])
 }
 
 /// `bS` of the edge between two blocks (8.7.2.4).
-fn strength(p: &Cell, q: &Cell, what: u8) -> u8 {
+fn strength(p_flags: u8, q_flags: u8, p: &MotionCell, q: &MotionCell, what: u8) -> u8 {
     if what == INSIDE {
         0
-    } else if (p.flags | q.flags) & INTRA != 0 {
+    } else if (p_flags | q_flags) & INTRA != 0 {
         2
-    } else if what == TRANSFORM && (p.flags | q.flags) & CODED != 0 || !alike(p, q) {
+    } else if what == TRANSFORM && (p_flags | q_flags) & CODED != 0 || !alike(p, q) {
         1
     } else {
         0
     }
 }
 
-/// The samples across an edge, from `p3` to `q3`, each with the 4 lines along it.
-type Samples = [[u8; 4]; 8];
-
-/// Turns the lines across a vertical edge into its samples.
 #[inline(always)]
-fn gathered(lines: [[u8; 8]; 4]) -> Samples {
-    let mut out = [[0u8; 4]; 8];
-    'samples: for i in 0..8usize {
-        out[i] = [lines[0][i], lines[1][i], lines[2][i], lines[3][i]];
-    }
-    out
+fn join_u8x8(a: [u8; 8], b: [u8; 8]) -> i16x16 {
+    let mut both = [0u8; 16];
+    *chunk_at_mut(&mut both, 0) = a;
+    *chunk_at_mut(&mut both, 8) = b;
+    u8x16::from_array(both).cast()
 }
 
-/// Which side of an edge stays as it is.
-#[derive(Clone, Copy, Drop)]
-struct Keep {
-    p: bool,
-    q: bool,
+#[inline(always)]
+fn clipped16(v: i16x16) -> [u8; 16] {
+    v.simd_max(i16x16::splat(0)).simd_min(i16x16::splat(255)).cast::<u8>().to_array()
 }
 
-/// Filters 4 lines across an edge at `at`, whose samples are `step` apart, and its lines `along`.
-fn edge(plane: &mut [u8], at: usize, vertical: bool, stride: usize, beta: u8, tc: u8, chroma: bool, keep: Keep) -> bool
+/// Filters up to 16 vertical luma lines across an edge at `at` using two 8x8 SIMD tiles.
+fn luma_vertical_16(plane: &mut [u8], at: usize, stride: usize, valid_rows: usize, betas: [u8; 4], tcs: [u8; 4], keep_p: u8, keep_q: u8) -> bool
+    requires { valid_rows ≤ 16 }
     ensures { length plane.new ≡ length plane.old }
 {
-    if stride > 65536 || at < 4 * stride + 4 || plane.len() < 4 * stride + 8 || at > plane.len() - 4 * stride - 8 {
+    if valid_rows == 0 || stride > 65536 || at < 4 || plane.len() < 15 * stride + 8 || at - 4 > plane.len() - 15 * stride - 8 {
         return false;
     }
-    let from = if vertical { at - 4 } else { at - 4 * stride };
-    let samples = if vertical {
-        gathered([
-            copy_chunk_at::<u8, 8>(plane, from),
-            copy_chunk_at::<u8, 8>(plane, from + stride),
-            copy_chunk_at::<u8, 8>(plane, from + 2 * stride),
-            copy_chunk_at::<u8, 8>(plane, from + 3 * stride),
-        ])
-    } else {
-        let mut rows = [[0u8; 4]; 8];
-        'rows: for i in 0..8usize {
-            rows[i] = copy_chunk_at::<u8, 4>(plane, from + i * stride);
+    let from = at - 4;
+    let mut rows = [i16x16::splat(0); 8];
+    'load: for i in 0..8usize {
+        let top = if i < valid_rows { copy_chunk_at::<u8, 8>(plane, from + i * stride) } else { [0; 8] };
+        let bot = if 8 + i < valid_rows { copy_chunk_at::<u8, 8>(plane, from + (8 + i) * stride) } else { [0; 8] };
+        rows[i] = join_u8x8(top, bot);
+    }
+    let (out, changed) = deblock_luma_16(transpose_pair(rows), betas, tcs, keep_p, keep_q);
+    if changed == 0 {
+        return true;
+    }
+    let lines = transpose_pair(out);
+    'store: for i in 0..8usize {
+        let row = clipped16(lines[i]);
+        if i < valid_rows {
+            *chunk_at_mut::<u8, 8>(plane, from + i * stride) = copy_chunk_at(&row, 0);
         }
-        rows
-    };
-    let mut out = deblock_edge(samples, beta, tc, chroma);
-    'kept: for i in 0..4usize {
-        if keep.p {
-            out[i] = samples[i];
-        }
-        if keep.q {
-            out[4 + i] = samples[4 + i];
+        if 8 + i < valid_rows {
+            *chunk_at_mut::<u8, 8>(plane, from + (8 + i) * stride) = copy_chunk_at(&row, 8);
         }
     }
-    if vertical {
-        'lines: for i in 0..4usize {
-            let line: &mut [u8; 8] = chunk_at_mut(plane, from + i * stride);
-            *line = [out[0][i], out[1][i], out[2][i], out[3][i], out[4][i], out[5][i], out[6][i], out[7][i]];
+    true
+}
+
+/// Filters 16 horizontal luma samples across an edge at `at` (inactive tail segments have tc == 0).
+fn luma_horizontal_16(plane: &mut [u8], at: usize, stride: usize, betas: [u8; 4], tcs: [u8; 4], keep_p: u8, keep_q: u8) -> bool
+    ensures { length plane.new ≡ length plane.old }
+{
+    if stride > 65536 || at < 4 * stride || plane.len() < 7 * stride + 16 || at - 4 * stride > plane.len() - 7 * stride - 16 {
+        return false;
+    }
+    let from = at - 4 * stride;
+    let mut rows = [i16x16::splat(0); 8];
+    'load: for i in 0..8usize {
+        rows[i] = u8x16::from_array(copy_chunk_at::<u8, 16>(plane, from + i * stride)).cast();
+    }
+    let (out, changed) = deblock_luma_16(rows, betas, tcs, keep_p, keep_q);
+    if changed == 0 {
+        return true;
+    }
+    if changed == 1 {
+        'weak: for i in 2..6usize {
+            *chunk_at_mut::<u8, 16>(plane, from + i * stride) = clipped16(out[i]);
         }
     } else {
-        // `p3` and `q3` never change.
-        'rows: for i in 1..7usize {
-            let row: &mut [u8; 4] = chunk_at_mut(plane, from + i * stride);
-            *row = out[i];
+        'strong: for i in 1..7usize {
+            *chunk_at_mut::<u8, 16>(plane, from + i * stride) = clipped16(out[i]);
         }
     }
+    true
+}
+
+/// Filters up to 8 vertical chroma lines of both Cb and Cr across an edge at `at`.
+fn chroma_vertical_16(cb: &mut [u8], cr: &mut [u8], at: usize, stride: usize, valid_rows: usize, tcs: [u8; 4], keep_p: u8, keep_q: u8) -> bool
+    requires { valid_rows ≤ 8 }
+    ensures { (length cb.new ≡ length cb.old) × (length cr.new ≡ length cr.old) }
+{
+    if valid_rows == 0 || stride > 65536 || at < 4 || cb.len() < 7 * stride + 8 || cr.len() < 7 * stride + 8 || at - 4 > cb.len() - 7 * stride - 8 || at - 4 > cr.len() - 7 * stride - 8 {
+        return false;
+    }
+    let from = at - 4;
+    let mut rows = [i16x16::splat(0); 8];
+    'load: for i in 0..8usize {
+        if i < valid_rows {
+            rows[i] = join_u8x8(copy_chunk_at(cb, from + i * stride), copy_chunk_at(cr, from + i * stride));
+        }
+    }
+    let cols = transpose_pair(rows);
+    let (out_p0, out_q0) = deblock_chroma_16(cols[2], cols[3], cols[4], cols[5], tcs, keep_p, keep_q);
+    let byte = |v: i16x16| v.simd_max(i16x16::splat(0)).simd_min(i16x16::splat(255));
+    let pairs = (byte(out_p0) | (byte(out_q0) << i16x16::splat(8))).to_array();
+    'store: for i in 0..valid_rows {
+        *chunk_at_mut::<u8, 2>(cb, from + i * stride + 3) = pairs[i].to_le_bytes();
+        *chunk_at_mut::<u8, 2>(cr, from + i * stride + 3) = pairs[8 + i].to_le_bytes();
+    }
+    true
+}
+
+/// Filters 8 horizontal chroma samples of both Cb and Cr across an edge at `at`.
+fn chroma_horizontal_16(cb: &mut [u8], cr: &mut [u8], at: usize, stride: usize, tcs: [u8; 4], keep_p: u8, keep_q: u8) -> bool
+    ensures { (length cb.new ≡ length cb.old) × (length cr.new ≡ length cr.old) }
+{
+    if stride > 65536 || at < 2 * stride || cb.len() < 3 * stride + 8 || cr.len() < 3 * stride + 8 || at - 2 * stride > cb.len() - 3 * stride - 8 || at - 2 * stride > cr.len() - 3 * stride - 8 {
+        return false;
+    }
+    let from = at - 2 * stride;
+    let p1 = join_u8x8(copy_chunk_at(cb, from), copy_chunk_at(cr, from));
+    let p0 = join_u8x8(copy_chunk_at(cb, from + stride), copy_chunk_at(cr, from + stride));
+    let q0 = join_u8x8(copy_chunk_at(cb, from + 2 * stride), copy_chunk_at(cr, from + 2 * stride));
+    let q1 = join_u8x8(copy_chunk_at(cb, from + 3 * stride), copy_chunk_at(cr, from + 3 * stride));
+    let (out_p0, out_q0) = deblock_chroma_16(p1, p0, q0, q1, tcs, keep_p, keep_q);
+    let r_p0 = clipped16(out_p0);
+    let r_q0 = clipped16(out_q0);
+    *chunk_at_mut::<u8, 8>(cb, from + stride) = copy_chunk_at(&r_p0, 0);
+    *chunk_at_mut::<u8, 8>(cr, from + stride) = copy_chunk_at(&r_p0, 8);
+    *chunk_at_mut::<u8, 8>(cb, from + 2 * stride) = copy_chunk_at(&r_q0, 0);
+    *chunk_at_mut::<u8, 8>(cr, from + 2 * stride) = copy_chunk_at(&r_q0, 8);
     true
 }
 
@@ -209,7 +273,6 @@ struct Offsets {
 }
 
 /// Offsets the samples of a part of a row.
-#[inline(always)]
 fn offset_row(out: &mut [u8], src: &[u8], at: usize, count: usize, by: Offsets) -> bool
     ensures { length out.new ≡ length out.old }
 {
@@ -232,17 +295,20 @@ fn offset_lanes(out: &mut [u8], src: &[u8], at: usize, count: usize, by: Offsets
         }
         let i = at + x;
         let center = copy_chunk_at::<u8, 16>(src, i);
-        let (a, b) = (copy_chunk_at::<u8, 16>(src, i - by.away), copy_chunk_at::<u8, 16>(src, i + by.away));
-        let new = sao_samples(center, a, b, by.band, by.values);
-        let old = copy_chunk_at::<u8, 16>(out, i);
-        let row: &mut [u8; 16] = chunk_at_mut(out, i);
-        *row = if count - x >= 16 {
-            new
+        let (a, b) = if by.band.is_some() {
+            ([0u8; 16], [0u8; 16])
         } else {
-            // The samples after the last one stay.
-            let lanes = Simd::from_array([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-            lanes.simd_lt(Simd::splat((count - x) as u8)).select(Simd::from_array(new), Simd::from_array(old)).to_array()
+            (copy_chunk_at::<u8, 16>(src, i - by.away), copy_chunk_at::<u8, 16>(src, i + by.away))
         };
+        let new = sao_samples(center, a, b, by.band, by.values);
+        if count - x >= 16 {
+            *chunk_at_mut::<u8, 16>(out, i) = new;
+        } else {
+            let old = copy_chunk_at::<u8, 16>(out, i);
+            let lanes = Simd::from_array([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            *chunk_at_mut::<u8, 16>(out, i) =
+                lanes.simd_lt(Simd::splat((count - x) as u8)).select(Simd::from_array(new), Simd::from_array(old)).to_array();
+        }
     }
 }
 
@@ -253,7 +319,8 @@ impl Filter {
         let cells = grid.width().div_ceil(4) as usize * grid.height().div_ceil(4) as usize;
         Ok(Filter {
             grid,
-            cells: zeros(cells)?,
+            edges: zeros(cells)?,
+            motion: zeros(cells)?,
             trees: zeros(grid.len() as usize)?,
             count: 0,
             orders: [0; 16],
@@ -351,14 +418,14 @@ impl Filter {
             let flags = if is_intra { INTRA } else { 0 } | if kept { KEPT } else { 0 };
             some_kept |= kept;
             let (x, y, size) = (unit.x as usize / 4, unit.y as usize / 4, (1usize << unit.log2_size.min(6)) / 4);
-            let cell = Cell { flags, qp: unit.qp.max(0) as u8, ..Cell::default() };
-            self.fill(left + x, top + y, size, size, cell);
+            let cell = EdgeCell { flags, qp: unit.qp.max(0) as u8, left: 0, top: 0 };
+            self.fill_edges(left + x, top + y, size, size, cell);
             mark(&mut lefts, &mut tops, x, y, size, size, TRANSFORM);
             let end = if i + 1 < units.len() { units[i + 1].prediction_units as usize } else { ctu.prediction_units().len() };
             'parts: for part in unit.prediction_units as usize..end {
                 let Some(it) = ctu.prediction_unit(part) else { break };
                 let (x, y, width, height) = (it.x as usize / 4, it.y as usize / 4, it.width as usize / 4, it.height as usize / 4);
-                self.fill(left + x, top + y, width, height, self.moved(cell, inter.prediction(left + x, top + y)));
+                self.fill_motion(left + x, top + y, width, height, self.moved(inter.prediction(left + x, top + y)));
                 mark(&mut lefts, &mut tops, x, y, width, height, PREDICTION);
             }
             let end = if i + 1 < units.len() { units[i + 1].transform_units as usize } else { ctu.transform_units().len() };
@@ -392,8 +459,8 @@ impl Filter {
     }
 
     /// Gives a cell what its samples are predicted from.
-    fn moved(&self, cell: Cell, it: Prediction) -> Cell {
-        let mut out = cell;
+    fn moved(&self, it: Prediction) -> MotionCell {
+        let mut out = MotionCell::default();
         'lists: for list in 0..2usize {
             if let Some(source) = it.sources[list] {
                 out.pictures[list] = self.numbers[list][(source.index & 15) as usize];
@@ -403,14 +470,27 @@ impl Filter {
         out
     }
 
-    /// Sets the cells of a block.
-    fn fill(&mut self, x: usize, y: usize, width: usize, height: usize, cell: Cell)
+    /// Sets the edge state of a block.
+    fn fill_edges(&mut self, x: usize, y: usize, width: usize, height: usize, cell: EdgeCell)
         requires { (x ≤ 20000) × (y ≤ 20000) × (width ≤ 64) × (height ≤ 64) }
     {
         let columns = self.columns();
         'rows: for row in y..y + height {
             let from = row * columns + x;
-            if let Some(cells) = self.cells.get_mut(from..from + width) {
+            if let Some(cells) = self.edges.get_mut(from..from + width) {
+                cells.fill(cell);
+            }
+        }
+    }
+
+    /// Sets the motion metadata of a prediction block.
+    fn fill_motion(&mut self, x: usize, y: usize, width: usize, height: usize, cell: MotionCell)
+        requires { (x ≤ 20000) × (y ≤ 20000) × (width ≤ 64) × (height ≤ 64) }
+    {
+        let columns = self.columns();
+        'rows: for row in y..y + height {
+            let from = row * columns + x;
+            if let Some(cells) = self.motion.get_mut(from..from + width) {
                 cells.fill(cell);
             }
         }
@@ -423,7 +503,7 @@ impl Filter {
         let columns = self.columns();
         'rows: for row in y..y + size {
             'columns: for column in x..x + size {
-                if let Some(cell) = self.cells.get_mut(row * columns + column) {
+                if let Some(cell) = self.edges.get_mut(row * columns + column) {
                     cell.flags |= CODED;
                 }
             }
@@ -439,15 +519,15 @@ impl Filter {
             'columns: for x in 0..16usize {
                 let at = (top + y) * columns + left + x;
                 let (one, other) = (lefts[y * 16 + x], tops[y * 16 + x]);
-                if at >= self.cells.len() || one | other == INSIDE {
+                if at >= self.edges.len() || at >= self.motion.len() || one | other == INSIDE {
                     continue;
                 }
-                let q = self.cells[at];
+                let q_flags = self.edges[at].flags;
                 if x % 2 == 0 && (x > 0 || has_left) && at >= 1 {
-                    self.cells[at].left = strength(&self.cells[at - 1], &q, one);
+                    self.edges[at].left = strength(self.edges[at - 1].flags, q_flags, &self.motion[at - 1], &self.motion[at], one);
                 }
                 if y % 2 == 0 && (y > 0 || has_top) && at >= columns {
-                    self.cells[at].top = strength(&self.cells[at - columns], &q, other);
+                    self.edges[at].top = strength(self.edges[at - columns].flags, q_flags, &self.motion[at - columns], &self.motion[at], other);
                 }
             }
         }
@@ -464,55 +544,138 @@ impl Filter {
         Ok(())
     }
 
-    /// Filters the vertical edges of the picture, or then the horizontal ones (8.7.2.5).
+    /// Collects luma and paired Cb/Cr deblocking limits for up to 4 adjacent 4-line segments.
+    fn strip_limits(
+        &self, start: usize, step: usize, back: usize, count: usize,
+        beta_offset: i8, tc_offset: i8, do_chroma: bool, vertical: bool,
+    ) -> ([u8; 4], [u8; 4], u8, u8, bool, [u8; 4], u8, u8, bool)
+        requires { (count ≤ 4) × (step ≤ 4222) × (back ≤ 4222) × (start ≤ 18000000) }
+    {
+        let (cb_off, cr_off) = (self.qp_offsets[0] as i32, self.qp_offsets[1] as i32);
+        let mut betas = [0u8; 4];
+        let mut tcs = [0u8; 4];
+        let mut keep_p = 0u8;
+        let mut keep_q = 0u8;
+        let mut any_luma = false;
+        let mut chroma_tcs = [0u8; 4];
+        let mut chroma_kp = 0u8;
+        let mut chroma_kq = 0u8;
+        let mut any_chroma = false;
+        'seg: for k in 0..count {
+            let at = start + k * step;
+            if at >= self.edges.len() || at < back {
+                break;
+            }
+            let q = &self.edges[at];
+            let strength = if vertical { q.left } else { q.top };
+            if strength == 0 {
+                continue;
+            }
+            let p = &self.edges[at - back];
+            let qp = ((p.qp as u32 + q.qp as u32 + 1) / 2).min(51);
+            let kp = p.flags & KEPT != 0;
+            let kq = q.flags & KEPT != 0;
+            if kp { keep_p |= 1u8 << k as u32; }
+            if kq { keep_q |= 1u8 << k as u32; }
+            let (beta, tc) = deblock_limits(qp as u8, beta_offset, tc_offset, strength);
+            if beta > 0 && tc > 0 {
+                betas[k] = beta;
+                tcs[k] = tc;
+                any_luma = true;
+            }
+            if do_chroma && k % 2 == 0 && strength >= 2 {
+                let half = k / 2;
+                let (_, tc_cb) = deblock_limits(chroma_qp(qp as i32 + cb_off), 0, tc_offset, strength);
+                let (_, tc_cr) = deblock_limits(chroma_qp(qp as i32 + cr_off), 0, tc_offset, strength);
+                if tc_cb > 0 || tc_cr > 0 {
+                    chroma_tcs[half] = tc_cb;
+                    chroma_tcs[2 + half] = tc_cr;
+                    if kp { chroma_kp |= 0x05u8 << half as u32; }
+                    if kq { chroma_kq |= 0x05u8 << half as u32; }
+                    any_chroma = true;
+                }
+            }
+        }
+        (betas, tcs, keep_p, keep_q, any_luma, chroma_tcs, chroma_kp, chroma_kq, any_chroma)
+    }
+
+    /// Filters the vertical edges of the picture, or then the horizontal ones (8.7.2.5),
+    /// four 4-line luma segments and two paired Cb/Cr segments at a time.
     fn deblock(&self, planes: &mut Planes, vertical: bool) -> Result<(), ParseError> {
         let columns = self.columns();
         let rows = self.grid.height().div_ceil(4) as usize;
         let shift = self.grid.log2_size() - 2;
+        let grid_cols = self.grid.columns() as usize;
         let layouts = [planes.layout(false), planes.layout(true)];
-        'rows: for y in 0..rows {
-            if !vertical && y % 2 != 0 {
-                continue;
-            }
-            'columns: for x in 0..columns {
-                let at = y * columns + x;
-                if at >= self.cells.len() {
-                    break;
-                }
-                let q = &self.cells[at];
-                let strength = if vertical { q.left } else { q.top };
-                if strength == 0 {
-                    continue;
-                }
-                let before = if vertical { 1 } else { columns };
-                if at < before {
-                    continue;
-                }
-                let p = &self.cells[at - before];
-                let tree = (y >> shift) * self.grid.columns() as usize + (x >> shift);
-                ensure(tree < self.trees.len(), "slice_segment_address")?;
-                let (beta_offset, tc_offset) = (self.trees[tree].beta, self.trees[tree].tc);
-                let qp = (p.qp as u32 + q.qp as u32 + 1) / 2;
-                let keep = Keep { p: p.flags & KEPT != 0, q: q.flags & KEPT != 0 };
-                let (beta, tc) = deblock_limits(qp.min(51) as u8, beta_offset, tc_offset, strength);
-                if beta > 0 && tc > 0 {
-                    let Some(place) = layouts[0].at(x as i32 * 4, y as i32 * 4) else { return Err(ParseError::Budget) };
-                    ensure(edge(planes.plane_mut(0), place, vertical, layouts[0].stride() as usize, beta, tc, false, keep), "coding_unit")?;
-                }
-                // Those of chroma are 8 samples of it apart. A coding unit has at least 4 lines of it, and is all intra or not, so that
-                // the first of two cells says what both do.
-                let (across, along) = if vertical { (x, y) } else { (y, x) };
-                if strength < 2 || across % 4 != 0 || along % 2 != 0 {
-                    continue;
-                }
-                'chroma: for component in 1..3u8 {
-                    let offset = self.qp_offsets[(component - 1) as usize & 1] as i32;
-                    let (_, tc) = deblock_limits(chroma_qp(qp.min(51) as i32 + offset), 0, tc_offset, strength);
-                    if tc == 0 {
+        let (luma_stride, chroma_stride) = (layouts[0].stride() as usize, layouts[1].stride() as usize);
+        if vertical {
+            'vrows: for vy in 0..rows.div_ceil(4) {
+                let y = 4 * vy;
+                let count = (rows - y).min(4);
+                'vcols: for vx in 1..columns.div_ceil(2) {
+                    let x = 2 * vx;
+                    let base = y * columns + x;
+                    let mut any = false;
+                    'vpeek: for k in 0..count {
+                        let at = base + k * columns;
+                        if at < self.edges.len() && self.edges[at].left != 0 {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
                         continue;
                     }
-                    let Some(place) = layouts[1].at(x as i32 * 2, y as i32 * 2) else { return Err(ParseError::Budget) };
-                    ensure(edge(planes.plane_mut(component), place, vertical, layouts[1].stride() as usize, 0, tc, true, keep), "coding_unit")?;
+                    let tree = (y >> shift) * grid_cols + (x >> shift);
+                    ensure(tree < self.trees.len(), "slice_segment_address")?;
+                    let (beta_offset, tc_offset) = (self.trees[tree].beta, self.trees[tree].tc);
+                    let (betas, tcs, keep_p, keep_q, any_luma, chroma_tcs, chroma_kp, chroma_kq, any_chroma) =
+                        self.strip_limits(base, columns, 1, count, beta_offset, tc_offset, x % 4 == 0, true);
+                    if any_luma {
+                        let Some(place) = layouts[0].at(x as i32 * 4, y as i32 * 4) else { return Err(ParseError::Budget) };
+                        ensure(luma_vertical_16(planes.plane_mut(0), place, luma_stride, count * 4, betas, tcs, keep_p, keep_q), "coding_unit")?;
+                    }
+                    if any_chroma {
+                        let Some(place) = layouts[1].at(x as i32 * 2, y as i32 * 2) else { return Err(ParseError::Budget) };
+                        let (cb, cr) = planes.chroma_mut();
+                        let valid_chroma = ((count + 1) / 2) * 4;
+                        ensure(chroma_vertical_16(cb, cr, place, chroma_stride, valid_chroma, chroma_tcs, chroma_kp, chroma_kq), "coding_unit")?;
+                    }
+                }
+            }
+        } else {
+            'hrows: for hy in 1..rows.div_ceil(2) {
+                let y = 2 * hy;
+                let do_chroma = y % 4 == 0;
+                'hcols: for hx in 0..columns.div_ceil(4) {
+                    let x = 4 * hx;
+                    let count = (columns - x).min(4);
+                    let base = y * columns + x;
+                    let mut any = false;
+                    'hpeek: for k in 0..count {
+                        let at = base + k;
+                        if at < self.edges.len() && self.edges[at].top != 0 {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
+                        continue;
+                    }
+                    let tree = (y >> shift) * grid_cols + (x >> shift);
+                    ensure(tree < self.trees.len(), "slice_segment_address")?;
+                    let (beta_offset, tc_offset) = (self.trees[tree].beta, self.trees[tree].tc);
+                    let (betas, tcs, keep_p, keep_q, any_luma, chroma_tcs, chroma_kp, chroma_kq, any_chroma) =
+                        self.strip_limits(base, 1, columns, count, beta_offset, tc_offset, do_chroma, false);
+                    if any_luma {
+                        let Some(place) = layouts[0].at(x as i32 * 4, y as i32 * 4) else { return Err(ParseError::Budget) };
+                        ensure(luma_horizontal_16(planes.plane_mut(0), place, luma_stride, betas, tcs, keep_p, keep_q), "coding_unit")?;
+                    }
+                    if any_chroma {
+                        let Some(place) = layouts[1].at(x as i32 * 2, y as i32 * 2) else { return Err(ParseError::Budget) };
+                        let (cb, cr) = planes.chroma_mut();
+                        ensure(chroma_horizontal_16(cb, cr, place, chroma_stride, chroma_tcs, chroma_kp, chroma_kq), "coding_unit")?;
+                    }
                 }
             }
         }
@@ -587,7 +750,8 @@ impl Filter {
         let src = &self.before[..plane.len()];
         let tree = &self.trees[at];
         let kind = tree.sao.kind[component];
-        if kind == 0 {
+        let values = tree.sao.offsets[component];
+        if kind == 0 || (values[0] | values[1] | values[2] | values[3]) == 0 {
             return Ok(());
         }
         let log2_size = self.grid.log2_size() - (component != 0) as u32;
@@ -655,7 +819,7 @@ impl Filter {
                 if left + x >= self.columns() {
                     break;
                 }
-                let Some(cell) = self.cells.get((top + y) * self.columns() + left + x).copied() else { break };
+                let Some(cell) = self.edges.get((top + y) * self.columns() + left + x).copied() else { break };
                 if cell.flags & KEPT == 0 {
                     continue;
                 }

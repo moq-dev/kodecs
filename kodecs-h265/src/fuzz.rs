@@ -498,30 +498,81 @@ impl Account {
 
 /// How many bytes [`filter_kernels`] takes.
 #[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
-pub(crate) const FILTER_BYTES: usize = 48 + 7;
+pub(crate) const FILTER_BYTES: usize = 128 + 14;
 
-/// Deblocks an edge and offsets some samples with the kernels, checking both against their scalar twins.
+/// Deblocks a 16-lane luma/chroma strip and offsets some samples with the shipped kernels, checking all against their scalar twins.
 ///
-/// The first bytes are samples, and the others the limits and the offsets.
+/// The first 128 bytes are the 8x16 strip samples (the first 48 also feed SAO), followed by four betas, four tcs, keep masks, band and offsets.
 #[cfg(all(feature = "decode", any(test, mir2rs_test_sets)))]
 pub(crate) fn filter_kernels(data: &[u8]) {
-	use crate::decode::{deblock_edge, sao_samples, scalar};
+	use crate::decode::{deblock_chroma_strip, deblock_luma_strip, sao_samples, scalar};
 
 	let Some((data, _)) = data.split_first_chunk::<FILTER_BYTES>() else {
 		return;
 	};
-	let edge: [[u8; 4]; 8] = std::array::from_fn(|row| std::array::from_fn(|lane| data[4 * row + lane]));
-	let [beta, tc, band, offsets @ ..] = std::array::from_fn::<_, 7, _>(|at| data[48 + at]);
-	let (beta, tc) = (beta % 65, tc % 25);
-	for chroma in [false, true] {
-		assert_eq!(
-			deblock_edge(edge, beta, tc, chroma),
-			scalar::deblock_edge(edge, beta, tc, chroma),
-			"{edge:?}, beta {beta}, tc {tc}, chroma {chroma}"
-		);
+	let strip: [[u8; 16]; 8] = std::array::from_fn(|row| std::array::from_fn(|lane| data[16 * row + lane]));
+	let betas: [u8; 4] = std::array::from_fn(|k| data[128 + k] % 65);
+	let tcs: [u8; 4] = std::array::from_fn(|k| data[132 + k] % 25);
+	let keep = data[136];
+	let (keep_p, keep_q) = (keep & 0x0f, keep >> 4);
+	let band = data[137];
+	let offsets: [i8; 4] = std::array::from_fn(|k| data[138 + k] as i8);
+
+	let (got_luma, changed) = deblock_luma_strip(strip, betas, tcs, keep_p, keep_q);
+	let mut want_luma = strip;
+	for k in 0..4 {
+		if betas[k] == 0 || tcs[k] == 0 {
+			continue;
+		}
+		let seg: [[u8; 4]; 8] = std::array::from_fn(|row| std::array::from_fn(|lane| strip[row][4 * k + lane]));
+		let mut out = scalar::deblock_edge(seg, betas[k], tcs[k], false);
+		if keep_p & (1 << k) != 0 {
+			out[1..=3].copy_from_slice(&seg[1..=3]);
+		}
+		if keep_q & (1 << k) != 0 {
+			out[4..=6].copy_from_slice(&seg[4..=6]);
+		}
+		for row in 0..8 {
+			want_luma[row][4 * k..4 * k + 4].copy_from_slice(&out[row]);
+		}
 	}
+	assert_eq!(
+		got_luma, want_luma,
+		"{strip:?}, betas {betas:?}, tcs {tcs:?}, keep ({keep_p:#x}, {keep_q:#x})"
+	);
+	assert!(changed <= 2);
+	if changed == 0 {
+		assert_eq!(got_luma, strip);
+	} else if changed == 1 {
+		assert_eq!(got_luma[1], strip[1]);
+		assert_eq!(got_luma[6], strip[6]);
+	}
+
+	let chroma_in = [strip[2], strip[3], strip[4], strip[5]];
+	let got_chroma = deblock_chroma_strip(chroma_in, tcs, keep_p, keep_q);
+	let mut want_chroma = [chroma_in[1], chroma_in[2]];
+	for k in 0..4 {
+		if tcs[k] == 0 {
+			continue;
+		}
+		let mut seg = [[0u8; 4]; 8];
+		for r in 0..4 {
+			seg[2 + r].copy_from_slice(&chroma_in[r][4 * k..4 * k + 4]);
+		}
+		let out = scalar::deblock_edge(seg, 0, tcs[k], true);
+		if keep_p & (1 << k) == 0 {
+			want_chroma[0][4 * k..4 * k + 4].copy_from_slice(&out[3]);
+		}
+		if keep_q & (1 << k) == 0 {
+			want_chroma[1][4 * k..4 * k + 4].copy_from_slice(&out[4]);
+		}
+	}
+	assert_eq!(
+		got_chroma, want_chroma,
+		"chroma {chroma_in:?}, tcs {tcs:?}, keep ({keep_p:#x}, {keep_q:#x})"
+	);
+
 	let [center, a, b] = std::array::from_fn(|row| std::array::from_fn(|lane| data[16 * row + lane]));
-	let offsets = offsets.map(|offset| offset as i8);
 	for band in [None, Some(band % 32)] {
 		assert_eq!(
 			sao_samples(center, a, b, band, offsets),
@@ -598,22 +649,23 @@ pub(crate) fn intra_kernels(data: &[u8]) {
 	residual.set(33, 1000);
 	residual.start(log2_size);
 	let mut coefficients = vec![0; n * n];
+	let mut coeffs = Vec::new();
 	for level in levels.as_chunks::<4>().0 {
 		let (x, y) = (usize::from(level[0]) % n, usize::from(level[1]) % n);
 		let at = (y << 5 | x) as u16;
 		let value = i16::from_le_bytes([level[2], level[3]]);
+		coeffs.push(Coefficient { at, value });
 		coefficients[y * n + x] = if kind == Kind::Bypass {
-			residual.set(at, value);
 			value
 		} else {
 			let factor = if listed { factors.at(log2_size, matrix, at) } else { 16 };
 			if listed {
 				assert_eq!(factor, scalar::factor(&lists, n, matrix, x, y));
 			}
-			residual.scale(Coefficient { at, value }, factor, qp);
 			scalar::scaled(value, factor, qp, log2_size)
 		};
 	}
+	residual.fill(&coeffs, listed.then_some(&factors), matrix, qp, kind == Kind::Bypass);
 	residual.invert(kind);
 	assert!(residual.add(&mut samples, stride));
 	for (sample, residual) in expected.iter_mut().zip(scalar::residual(&coefficients, n, kind)) {

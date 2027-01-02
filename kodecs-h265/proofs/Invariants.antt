@@ -265,42 +265,6 @@ cases-decode_cases = record { units = λ now. ⊤; units-measure = λ now. lengt
 
 -- ---- Inter prediction
 
-abbrev pub decode-mc-once {𝓁} : (g : _) → given.decode-mc-once-given {𝓁, _} g
-decode-mc-once g = record {
-  rows = λ now. (now.from + now.left * now.stride + g.S + g.R * now.step ≤ length now.src.now)
-    × (now.to + now.left * 64 ≤ length now.out.old) × (length now.out.old ≡ length now.args.out.old);
-  rows-measure = λ now. now.left;
-  columns = λ now. length now.out.old ≡ length now.args.out.old;
-  columns-measure = λ now. now.width - now.x;
-}
-
-abbrev pub decode-mc-whole {𝓁} : (g : _) → given.decode-mc-whole-given {𝓁, _} g
-decode-mc-whole g = record {
-  rows = λ now. (now.from + now.left * now.stride + g.S ≤ length now.src.now)
-    × (now.to + now.left * 64 ≤ length now.out.old) × (length now.out.old ≡ length now.args.out.old);
-  rows-measure = λ now. now.left;
-  columns = λ now. length now.out.old ≡ length now.args.out.old;
-  columns-measure = λ now. now.width - now.x;
-}
-
-abbrev pub decode-mc-again {𝓁} : (g : _) → given.decode-mc-again-given {𝓁, _} g
-decode-mc-again g = record {
-  rows = λ now. (now.to + now.left * 64 ≤ length now.out.old) × (now.to + (now.left + g.R) * 64 ≤ length now.rows.now)
-    × (length now.out.old ≡ length now.args.out.old);
-  rows-measure = λ now. now.left;
-  columns = λ now. length now.out.old ≡ length now.args.out.old;
-  columns-measure = λ now. now.width - now.x;
-}
-
-abbrev pub decode-mc-blend_rows {𝓁} : given.decode-mc-blend_rows-given {𝓁, _}
-decode-mc-blend_rows = record {
-  rows = λ now. (now.to + now.left * now.stride + now.width ≤ length now.dst.old + now.stride) × (now.from + now.left * 64 ≤ 4096)
-    × (length now.dst.old ≡ length now.args.dst.old);
-  rows-measure = λ now. now.left;
-  columns = λ now. length now.dst.old ≡ length now.args.dst.old;
-  columns-measure = λ now. now.width - now.x;
-}
-
 abbrev pub decode-mc-scalar {𝓁} : given.decode-mc-scalar-given {𝓁, _}
 decode-mc-scalar = record {
   rows = λ now. length now.out.old ≡ length now.args.out.old;

@@ -284,19 +284,12 @@ impl Reconstruction {
         ensure(from <= levels.len() && count <= levels.len() - from, "coeff_abs_level_remaining")?;
         let block = &mut self.block;
         block.start(log2_size);
-        'levels: for i in 0..count {
-            let level = levels[from + i];
-            if kind == Kind::Bypass {
-                block.set(level.at, level.value);
-                continue;
-            }
-            let factor = match &self.factors {
-                // Larger blocks that skip the transform have none.
-                Some(factors) if kind != Kind::Skip || log2_size == 2 => factors.at(log2_size, matrix, level.at),
-                _ => 16,
-            };
-            block.scale(level.at, level.value, factor, qp);
-        }
+        let factors = match &self.factors {
+            // Larger blocks that skip the transform have none.
+            Some(factors) if kind != Kind::Skip || log2_size == 2 => Some(factors),
+            _ => None,
+        };
+        block.fill(&levels[from..from + count], factors, matrix, qp, kind == Kind::Bypass);
         block.invert(kind);
         let layout = planes.layout(component != 0);
         let Some(start) = layout.at(x as i32, y as i32) else { return Err(ParseError::Budget) };

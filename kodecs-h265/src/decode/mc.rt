@@ -4,7 +4,9 @@
 //! whole vectors, so the rows of a buffer have more after their block, which means nothing.
 //!
 //! A sum wraps in 16 bits. None of those that a filter gives of 8-bit samples needs more: the positive taps add up to 88 at most and
-//! the negative ones to -24, so it is from -6120 to 22440. Filtering those again gives -16830 to 33150, which fits only with the bias.
+//! the negative ones to -24, so it is from -6120 to 22440. Subtracting `BIAS` centers the horizontal intermediate in [-14312, 14248],
+//! allowing the 2D vertical pass to split each sample into exact quotient `y >> 6` and remainder `y & 63` in 16-bit SIMD lanes without
+//! widening to 32 bits: `((sum taps[k] * y_k) >> 6) == (sum taps[k] * q_k) + ((sum taps[k] * r_k) >> 6)`.
 
 use core::slice::{chunk_at_mut, copy_chunk_at};
 use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
@@ -74,6 +76,17 @@ fn fits(src: &[u8], area: &Area, size: usize, reach: usize) -> bool
     area.at as u64 + (area.height + reach) as u64 * area.stride as u64 + (size + reach) as u64 <= src.len() as u64
 }
 
+/// Whether a plane can hold a `width` by `height` block at `at`.
+#[inline(always)]
+fn plane_fits(buf: &[u8], at: usize, stride: usize, width: usize, height: usize) -> bool
+    ensures { result ≡ true → (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length buf.now + stride) }
+{
+    if width > 64 || width & 1 != 0 || height > 64 || stride >> 30 != 0 || at >> 30 != 0 {
+        return false;
+    }
+    at as u64 + height as u64 * stride as u64 + width as u64 <= buf.len() as u64 + stride as u64
+}
+
 /// `W` samples from `at` on.
 #[inline(always)]
 fn widened<const W: usize>(src: &[u8], at: usize) -> Simd<i16, W>
@@ -84,128 +97,598 @@ where
     Simd::from_array(copy_chunk_at::<u8, W>(src, at)).cast()
 }
 
-/// The sums of the taps from `at` on, each `step` after the last. `R` is one less than how many there are.
+/// `W` samples of an intermediate buffer.
 #[inline(always)]
-fn filtered<const W: usize, const R: usize>(src: &[u8], at: usize, step: usize, taps: [i16; 8]) -> Simd<i16, W>
+fn loaded<const W: usize>(from: &[i16], at: usize) -> Simd<i16, W>
 where
     LaneCount<W>: SupportedLaneCount,
-    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (at + R * step + W ≤ length src.now) }
+    requires { at + W ≤ length from.now }
 {
-    let four = widened::<W>(src, at) * Simd::splat(taps[0])
-        + widened(src, at + step) * Simd::splat(taps[1])
-        + widened(src, at + 2 * step) * Simd::splat(taps[2])
-        + widened(src, at + 3 * step) * Simd::splat(taps[3]);
-    if R == 3 {
-        return four;
-    }
-    four + widened(src, at + 4 * step) * Simd::splat(taps[4])
-        + widened(src, at + 5 * step) * Simd::splat(taps[5])
-        + widened(src, at + 6 * step) * Simd::splat(taps[6])
-        + widened(src, at + 7 * step) * Simd::splat(taps[7])
+    Simd::from_array(copy_chunk_at::<i16, W>(from, at))
 }
 
-/// Filters each row or, with the stride for `step`, each column. It takes `bias` from each sum.
+/// Clips 16-bit signed values into 8-bit unsigned samples.
 #[inline(always)]
-fn once<const W: usize, const S: usize, const R: usize>(out: &mut [i16], src: &[u8], at: usize, stride: usize, step: usize, width: usize, height: usize, taps: [i16; 8], bias: i16)
+fn clip_u8<const W: usize>(v: Simd<i16, W>) -> [u8; W]
 where
     LaneCount<W>: SupportedLaneCount,
-    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (width ≤ 64) }
-    requires { (at + height * stride + S + R * step ≤ length src.now) × (height * 64 ≤ length out.old) }
+{
+    v.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast::<u8>().to_array()
+}
+
+/// Writes `count` (< 8, even) bytes from an 8-byte vector into `dst` (cold tail path).
+fn store8_tail(dst: &mut [u8], at: usize, samples: [u8; 8], count: usize)
+    requires { at + count ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let mut done = 0;
+    if count >= 4 {
+        *chunk_at_mut::<u8, 4>(dst, at) = [samples[0], samples[1], samples[2], samples[3]];
+        done = 4;
+    }
+    if count & 2 != 0 && done + 2 <= count {
+        *chunk_at_mut::<u8, 2>(dst, at + done) = [samples[done], samples[done + 1]];
+    }
+}
+
+/// Writes `count` (even, up to 8) bytes from an 8-byte vector into `dst` at `at`.
+#[inline(always)]
+fn store8(dst: &mut [u8], at: usize, samples: [u8; 8], count: usize)
+    requires { at + count ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    if count >= 8 {
+        *chunk_at_mut::<u8, 8>(dst, at) = samples;
+    } else {
+        store8_tail(dst, at, samples, count);
+    }
+}
+
+/// Writes `count` (< 16, even) bytes from a 16-byte vector into `dst` (cold tail path).
+fn store16_tail(dst: &mut [u8], at: usize, samples: [u8; 16], count: usize)
+    requires { at + count ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let mut done = 0;
+    if count >= 8 {
+        *chunk_at_mut::<u8, 8>(dst, at) = copy_chunk_at(&samples, 0);
+        done = 8;
+    }
+    if count - done >= 4 {
+        *chunk_at_mut::<u8, 4>(dst, at + done) = copy_chunk_at(&samples, done);
+        done += 4;
+    }
+    if count & 2 != 0 && done + 2 <= count {
+        *chunk_at_mut::<u8, 2>(dst, at + done) = copy_chunk_at(&samples, done);
+    }
+}
+
+/// Writes `count` (even) bytes from a 16-byte vector into `dst`.
+#[inline(always)]
+fn store16(dst: &mut [u8], at: usize, samples: [u8; 16], count: usize)
+    requires { at + count ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    if count >= 16 {
+        *chunk_at_mut::<u8, 16>(dst, at) = samples;
+    } else {
+        store16_tail(dst, at, samples, count);
+    }
+}
+
+// ---- Specialized luma taps (16-lane AVX2 / 2x simd128)
+
+/// 7-tap quarter-pel luma filter for frac == 1: [-1, 4, -10, 58, 17, -5, 1].
+#[inline(always)]
+fn luma_taps_1(
+    s0: i16x16, s1: i16x16, s2: i16x16, s3: i16x16,
+    s4: i16x16, s5: i16x16, s6: i16x16,
+) -> i16x16 {
+    (s6 - s0) + (s1 << i16x16::splat(2)) + s3 * i16x16::splat(58) + s4 * i16x16::splat(17)
+        - s2 * i16x16::splat(10) - s5 * i16x16::splat(5)
+}
+
+/// Symmetric 8-tap half-pel luma filter for frac == 2: [-1, 4, -11, 40, 40, -11, 4, -1].
+#[inline(always)]
+fn luma_taps_2(
+    s0: i16x16, s1: i16x16, s2: i16x16, s3: i16x16,
+    s4: i16x16, s5: i16x16, s6: i16x16, s7: i16x16,
+) -> i16x16 {
+    let p0 = s0 + s7;
+    let p1 = s1 + s6;
+    let p2 = s2 + s5;
+    let p3 = s3 + s4;
+    p3 * i16x16::splat(40) + (p1 << i16x16::splat(2)) - p2 * i16x16::splat(11) - p0
+}
+
+/// Specialized 1D horizontal luma filter writing biased i16 rows (`sum - BIAS`).
+fn luma_horiz_i16(
+    out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize, frac: u8,
+)
+    requires { (width ≤ 64) × (height ≤ 71) }
+    requires { (at + height * stride + 71 ≤ length src.now) × (height * 64 ≤ length out.old) }
     ensures { length out.new ≡ length out.old }
 {
-    let (mut from, mut to, mut left) = (at, 0, height);
-    'rows: while left > 0 {
-        let mut x = 0;
-        'columns: while x < width && x + W <= S {
-            let row: &mut [i16; W] = chunk_at_mut(out, to + x);
-            *row = (filtered::<W, R>(src, from + x, step, taps) - Simd::splat(bias)).to_array();
-            x += W;
+    let bias = i16x16::splat(BIAS);
+    let chunks = width.div_ceil(16);
+    if frac == 1 {
+        'r1: for y in 0..height {
+            let from = at + y * stride;
+            let to = y * PITCH;
+            'c1: for c in 0..chunks {
+                let x = c * 16;
+                let p = from + x;
+                let sum = luma_taps_1(
+                    widened(src, p), widened(src, p + 1), widened(src, p + 2), widened(src, p + 3),
+                    widened(src, p + 4), widened(src, p + 5), widened(src, p + 6),
+                );
+                *chunk_at_mut::<i16, 16>(out, to + x) = (sum - bias).to_array();
+            }
         }
-        from += stride;
-        to += PITCH;
-        left -= 1;
+    } else if frac == 2 {
+        'r2: for y in 0..height {
+            let from = at + y * stride;
+            let to = y * PITCH;
+            'c2: for c in 0..chunks {
+                let x = c * 16;
+                let p = from + x;
+                let sum = luma_taps_2(
+                    widened(src, p), widened(src, p + 1), widened(src, p + 2), widened(src, p + 3),
+                    widened(src, p + 4), widened(src, p + 5), widened(src, p + 6), widened(src, p + 7),
+                );
+                *chunk_at_mut::<i16, 16>(out, to + x) = (sum - bias).to_array();
+            }
+        }
+    } else {
+        'r3: for y in 0..height {
+            let from = at + y * stride;
+            let to = y * PITCH;
+            'c3: for c in 0..chunks {
+                let x = c * 16;
+                let p = from + x;
+                let sum = luma_taps_1(
+                    widened(src, p + 7), widened(src, p + 6), widened(src, p + 5), widened(src, p + 4),
+                    widened(src, p + 3), widened(src, p + 2), widened(src, p + 1),
+                );
+                *chunk_at_mut::<i16, 16>(out, to + x) = (sum - bias).to_array();
+            }
+        }
+    }
+}
+
+/// Specialized 1D horizontal luma filter writing clipped u8 samples directly to `dst`.
+fn luma_horiz_u8(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    src: &[u8], at: usize, stride: usize, width: usize, height: usize, frac: u8,
+)
+    requires { (width ≤ 64) × (height ≤ 64) }
+    requires { (at + height * stride + 71 ≤ length src.now) × (dst_at + height * dst_stride + width ≤ length dst.old + dst_stride) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let round = i16x16::splat(32);
+    let sh = i16x16::splat(6);
+    let chunks = width.div_ceil(16);
+    if frac == 1 {
+        'r1: for y in 0..height {
+            let from = at + y * stride;
+            let to = dst_at + y * dst_stride;
+            'c1: for c in 0..chunks {
+                let x = c * 16;
+                let p = from + x;
+                let sum = luma_taps_1(
+                    widened(src, p), widened(src, p + 1), widened(src, p + 2), widened(src, p + 3),
+                    widened(src, p + 4), widened(src, p + 5), widened(src, p + 6),
+                );
+                store16(dst, to + x, clip_u8((sum + round) >> sh), width - x);
+            }
+        }
+    } else if frac == 2 {
+        'r2: for y in 0..height {
+            let from = at + y * stride;
+            let to = dst_at + y * dst_stride;
+            'c2: for c in 0..chunks {
+                let x = c * 16;
+                let p = from + x;
+                let sum = luma_taps_2(
+                    widened(src, p), widened(src, p + 1), widened(src, p + 2), widened(src, p + 3),
+                    widened(src, p + 4), widened(src, p + 5), widened(src, p + 6), widened(src, p + 7),
+                );
+                store16(dst, to + x, clip_u8((sum + round) >> sh), width - x);
+            }
+        }
+    } else {
+        'r3: for y in 0..height {
+            let from = at + y * stride;
+            let to = dst_at + y * dst_stride;
+            'c3: for c in 0..chunks {
+                let x = c * 16;
+                let p = from + x;
+                let sum = luma_taps_1(
+                    widened(src, p + 7), widened(src, p + 6), widened(src, p + 5), widened(src, p + 4),
+                    widened(src, p + 3), widened(src, p + 2), widened(src, p + 1),
+                );
+                store16(dst, to + x, clip_u8((sum + round) >> sh), width - x);
+            }
+        }
+    }
+}
+
+/// Sliding-window 1D vertical luma filter writing biased i16 rows (`sum - BIAS`).
+fn luma_vert_i16(
+    out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize, frac: u8,
+)
+    requires { (width ≤ 64) × (height ≤ 64) }
+    requires { (at + (height + 7) * stride + 64 ≤ length src.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let bias = i16x16::splat(BIAS);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let base = at + x;
+        let mut s0 = widened::<16>(src, base);
+        let mut s1 = widened::<16>(src, base + stride);
+        let mut s2 = widened::<16>(src, base + 2 * stride);
+        let mut s3 = widened::<16>(src, base + 3 * stride);
+        let mut s4 = widened::<16>(src, base + 4 * stride);
+        let mut s5 = widened::<16>(src, base + 5 * stride);
+        let mut s6 = widened::<16>(src, base + 6 * stride);
+        if frac == 1 {
+            'r1: for y in 0..height {
+                *chunk_at_mut::<i16, 16>(out, y * PITCH + x) = (luma_taps_1(s0, s1, s2, s3, s4, s5, s6) - bias).to_array();
+                let s7 = widened::<16>(src, base + (y + 7) * stride);
+                s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7;
+            }
+        } else if frac == 2 {
+            'r2: for y in 0..height {
+                let s7 = widened::<16>(src, base + (y + 7) * stride);
+                *chunk_at_mut::<i16, 16>(out, y * PITCH + x) = (luma_taps_2(s0, s1, s2, s3, s4, s5, s6, s7) - bias).to_array();
+                s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7;
+            }
+        } else {
+            'r3: for y in 0..height {
+                let s7 = widened::<16>(src, base + (y + 7) * stride);
+                *chunk_at_mut::<i16, 16>(out, y * PITCH + x) = (luma_taps_1(s7, s6, s5, s4, s3, s2, s1) - bias).to_array();
+                s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7;
+            }
+        }
+    }
+}
+
+/// Sliding-window 1D vertical luma filter writing clipped u8 samples directly to `dst`.
+fn luma_vert_u8(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    src: &[u8], at: usize, stride: usize, width: usize, height: usize, frac: u8,
+)
+    requires { (width ≤ 64) × (height ≤ 64) }
+    requires { (at + (height + 7) * stride + 64 ≤ length src.now) × (dst_at + height * dst_stride + width ≤ length dst.old + dst_stride) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let round = i16x16::splat(32);
+    let sh = i16x16::splat(6);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let base = at + x;
+        let rem = width - x;
+        let mut s0 = widened::<16>(src, base);
+        let mut s1 = widened::<16>(src, base + stride);
+        let mut s2 = widened::<16>(src, base + 2 * stride);
+        let mut s3 = widened::<16>(src, base + 3 * stride);
+        let mut s4 = widened::<16>(src, base + 4 * stride);
+        let mut s5 = widened::<16>(src, base + 5 * stride);
+        let mut s6 = widened::<16>(src, base + 6 * stride);
+        if frac == 1 {
+            'r1: for y in 0..height {
+                let sum = luma_taps_1(s0, s1, s2, s3, s4, s5, s6);
+                store16(dst, dst_at + y * dst_stride + x, clip_u8((sum + round) >> sh), rem);
+                let s7 = widened::<16>(src, base + (y + 7) * stride);
+                s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7;
+            }
+        } else if frac == 2 {
+            'r2: for y in 0..height {
+                let s7 = widened::<16>(src, base + (y + 7) * stride);
+                let sum = luma_taps_2(s0, s1, s2, s3, s4, s5, s6, s7);
+                store16(dst, dst_at + y * dst_stride + x, clip_u8((sum + round) >> sh), rem);
+                s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7;
+            }
+        } else {
+            'r3: for y in 0..height {
+                let s7 = widened::<16>(src, base + (y + 7) * stride);
+                let sum = luma_taps_1(s7, s6, s5, s4, s3, s2, s1);
+                store16(dst, dst_at + y * dst_stride + x, clip_u8((sum + round) >> sh), rem);
+                s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7;
+            }
+        }
+    }
+}
+
+/// Exact 16-bit split-arithmetic 8-tap vertical evaluation for biased intermediate rows `y_k = x_k - BIAS`.
+/// Since `y = 64 * (y >> 6) + (y & 63)` and `sum(taps) == 64`, `sq + (sr >> 6)` equals
+/// `((sum taps[k] * x_k) >> 6) - BIAS` bit-for-bit without 32-bit widening.
+#[inline(always)]
+fn split_luma_taps(
+    y0: i16x16, y1: i16x16, y2: i16x16, y3: i16x16,
+    y4: i16x16, y5: i16x16, y6: i16x16, y7: i16x16,
+    taps: [i16; 8],
+) -> i16x16 {
+    let sh = i16x16::splat(6);
+    let mask = i16x16::splat(63);
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let (t4, t5, t6, t7) = (i16x16::splat(taps[4]), i16x16::splat(taps[5]), i16x16::splat(taps[6]), i16x16::splat(taps[7]));
+    let sq = (y0 >> sh) * t0 + (y1 >> sh) * t1 + (y2 >> sh) * t2 + (y3 >> sh) * t3
+        + (y4 >> sh) * t4 + (y5 >> sh) * t5 + (y6 >> sh) * t6 + (y7 >> sh) * t7;
+    let sr = (y0 & mask) * t0 + (y1 & mask) * t1 + (y2 & mask) * t2 + (y3 & mask) * t3
+        + (y4 & mask) * t4 + (y5 & mask) * t5 + (y6 & mask) * t6 + (y7 & mask) * t7;
+    sq + (sr >> sh)
+}
+
+/// 2D vertical luma filter over biased horizontal rows, writing biased i16 output.
+fn luma_again_i16(
+    out: &mut [i16], rows: &[i16], width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 64) × (height ≤ 64) }
+    requires { ((height + 7) * 64 ≤ length rows.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let mut y0 = loaded::<16>(rows, x);
+        let mut y1 = loaded::<16>(rows, 64 + x);
+        let mut y2 = loaded::<16>(rows, 128 + x);
+        let mut y3 = loaded::<16>(rows, 192 + x);
+        let mut y4 = loaded::<16>(rows, 256 + x);
+        let mut y5 = loaded::<16>(rows, 320 + x);
+        let mut y6 = loaded::<16>(rows, 384 + x);
+        'rows: for y in 0..height {
+            let y7 = loaded::<16>(rows, (y + 7) * 64 + x);
+            *chunk_at_mut::<i16, 16>(out, y * PITCH + x) = split_luma_taps(y0, y1, y2, y3, y4, y5, y6, y7, taps).to_array();
+            y0 = y1; y1 = y2; y2 = y3; y3 = y4; y4 = y5; y5 = y6; y6 = y7;
+        }
+    }
+}
+
+/// 2D vertical luma filter over biased horizontal rows, writing clipped u8 samples directly to `dst`.
+fn luma_again_u8(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    rows: &[i16], width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 64) × (height ≤ 64) }
+    requires { ((height + 7) * 64 ≤ length rows.now) × (dst_at + height * dst_stride + width ≤ length dst.old + dst_stride) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let round = i16x16::splat(32);
+    let sh = i16x16::splat(6);
+    let unbias = i16x16::splat(BIAS >> 6);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let rem = width - x;
+        let mut y0 = loaded::<16>(rows, x);
+        let mut y1 = loaded::<16>(rows, 64 + x);
+        let mut y2 = loaded::<16>(rows, 128 + x);
+        let mut y3 = loaded::<16>(rows, 192 + x);
+        let mut y4 = loaded::<16>(rows, 256 + x);
+        let mut y5 = loaded::<16>(rows, 320 + x);
+        let mut y6 = loaded::<16>(rows, 384 + x);
+        'rows: for y in 0..height {
+            let y7 = loaded::<16>(rows, (y + 7) * 64 + x);
+            let val = split_luma_taps(y0, y1, y2, y3, y4, y5, y6, y7, taps);
+            store16(dst, dst_at + y * dst_stride + x, clip_u8(((val + round) >> sh) + unbias), rem);
+            y0 = y1; y1 = y2; y2 = y3; y3 = y4; y4 = y5; y5 = y6; y6 = y7;
+        }
+    }
+}
+
+// ---- Chroma filters (4-tap, 16-bit split vertical, 16-lane AVX2)
+
+fn chroma_horiz_i16(
+    out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 32) × (height ≤ 67) }
+    requires { (at + height * stride + 35 ≤ length src.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let bias = i16x16::splat(BIAS);
+    let chunks = width.div_ceil(16);
+    'rows: for y in 0..height {
+        let from = at + y * stride;
+        let to = y * PITCH;
+        'cols: for c in 0..chunks {
+            let x = c * 16;
+            let p = from + x;
+            let sum = widened::<16>(src, p) * t0 + widened(src, p + 1) * t1 + widened(src, p + 2) * t2 + widened(src, p + 3) * t3;
+            *chunk_at_mut::<i16, 16>(out, to + x) = (sum - bias).to_array();
+        }
+    }
+}
+
+fn chroma_horiz_u8(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    src: &[u8], at: usize, stride: usize, width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 32) × (height ≤ 64) }
+    requires { (at + height * stride + 35 ≤ length src.now) × (dst_at + height * dst_stride + width ≤ length dst.old + dst_stride) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let round = i16x16::splat(32);
+    let sh = i16x16::splat(6);
+    let chunks = width.div_ceil(16);
+    'rows: for y in 0..height {
+        let from = at + y * stride;
+        let to = dst_at + y * dst_stride;
+        'cols: for c in 0..chunks {
+            let x = c * 16;
+            let p = from + x;
+            let sum = widened::<16>(src, p) * t0 + widened(src, p + 1) * t1 + widened(src, p + 2) * t2 + widened(src, p + 3) * t3;
+            store16(dst, to + x, clip_u8((sum + round) >> sh), width - x);
+        }
+    }
+}
+
+fn chroma_vert_i16(
+    out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 32) × (height ≤ 64) }
+    requires { (at + (height + 3) * stride + 32 ≤ length src.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let bias = i16x16::splat(BIAS);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let base = at + x;
+        let mut s0 = widened::<16>(src, base);
+        let mut s1 = widened::<16>(src, base + stride);
+        let mut s2 = widened::<16>(src, base + 2 * stride);
+        'rows: for y in 0..height {
+            let s3 = widened::<16>(src, base + (y + 3) * stride);
+            *chunk_at_mut::<i16, 16>(out, y * PITCH + x) = (s0 * t0 + s1 * t1 + s2 * t2 + s3 * t3 - bias).to_array();
+            s0 = s1; s1 = s2; s2 = s3;
+        }
+    }
+}
+
+fn chroma_vert_u8(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    src: &[u8], at: usize, stride: usize, width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 32) × (height ≤ 64) }
+    requires { (at + (height + 3) * stride + 32 ≤ length src.now) × (dst_at + height * dst_stride + width ≤ length dst.old + dst_stride) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let round = i16x16::splat(32);
+    let sh = i16x16::splat(6);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let base = at + x;
+        let rem = width - x;
+        let mut s0 = widened::<16>(src, base);
+        let mut s1 = widened::<16>(src, base + stride);
+        let mut s2 = widened::<16>(src, base + 2 * stride);
+        'rows: for y in 0..height {
+            let s3 = widened::<16>(src, base + (y + 3) * stride);
+            let sum = s0 * t0 + s1 * t1 + s2 * t2 + s3 * t3;
+            store16(dst, dst_at + y * dst_stride + x, clip_u8((sum + round) >> sh), rem);
+            s0 = s1; s1 = s2; s2 = s3;
+        }
+    }
+}
+
+/// 2D vertical chroma filter in 16-bit split arithmetic with a 3-row (q, r) sliding window.
+fn chroma_again_i16(
+    out: &mut [i16], rows: &[i16], width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 32) × (height ≤ 64) }
+    requires { ((height + 3) * 64 ≤ length rows.now) × (height * 64 ≤ length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let sh = i16x16::splat(6);
+    let mask = i16x16::splat(63);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let r0v = loaded::<16>(rows, x);
+        let r1v = loaded::<16>(rows, 64 + x);
+        let r2v = loaded::<16>(rows, 128 + x);
+        let (mut q0, mut r0) = (r0v >> sh, r0v & mask);
+        let (mut q1, mut r1) = (r1v >> sh, r1v & mask);
+        let (mut q2, mut r2) = (r2v >> sh, r2v & mask);
+        'rows: for y in 0..height {
+            let r3v = loaded::<16>(rows, (y + 3) * 64 + x);
+            let (q3, r3) = (r3v >> sh, r3v & mask);
+            let sq = q0 * t0 + q1 * t1 + q2 * t2 + q3 * t3;
+            let sr = r0 * t0 + r1 * t1 + r2 * t2 + r3 * t3;
+            *chunk_at_mut::<i16, 16>(out, y * PITCH + x) = (sq + (sr >> sh)).to_array();
+            q0 = q1; r0 = r1; q1 = q2; r1 = r2; q2 = q3; r2 = r3;
+        }
+    }
+}
+
+fn chroma_again_u8(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    rows: &[i16], width: usize, height: usize, taps: [i16; 8],
+)
+    requires { (width ≤ 32) × (height ≤ 64) }
+    requires { ((height + 3) * 64 ≤ length rows.now) × (dst_at + height * dst_stride + width ≤ length dst.old + dst_stride) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let (t0, t1, t2, t3) = (i16x16::splat(taps[0]), i16x16::splat(taps[1]), i16x16::splat(taps[2]), i16x16::splat(taps[3]));
+    let sh = i16x16::splat(6);
+    let mask = i16x16::splat(63);
+    let round = i16x16::splat(32);
+    let unbias = i16x16::splat(BIAS >> 6);
+    let chunks = width.div_ceil(16);
+    'cols: for c in 0..chunks {
+        let x = c * 16;
+        let rem = width - x;
+        let r0v = loaded::<16>(rows, x);
+        let r1v = loaded::<16>(rows, 64 + x);
+        let r2v = loaded::<16>(rows, 128 + x);
+        let (mut q0, mut r0) = (r0v >> sh, r0v & mask);
+        let (mut q1, mut r1) = (r1v >> sh, r1v & mask);
+        let (mut q2, mut r2) = (r2v >> sh, r2v & mask);
+        'rows: for y in 0..height {
+            let r3v = loaded::<16>(rows, (y + 3) * 64 + x);
+            let (q3, r3) = (r3v >> sh, r3v & mask);
+            let val = q0 * t0 + q1 * t1 + q2 * t2 + q3 * t3 + ((r0 * t0 + r1 * t1 + r2 * t2 + r3 * t3) >> sh);
+            store16(dst, dst_at + y * dst_stride + x, clip_u8(((val + round) >> sh) + unbias), rem);
+            q0 = q1; r0 = r1; q1 = q2; r1 = r2; q2 = q3; r2 = r3;
+        }
     }
 }
 
 /// The integer samples, in 14 bits less the bias.
-#[inline(always)]
-fn whole<const W: usize, const S: usize>(out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize)
-where
-    LaneCount<W>: SupportedLaneCount,
-    requires { (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (width ≤ 64) }
-    requires { (at + height * stride + S ≤ length src.now) × (height * 64 ≤ length out.old) }
+fn whole(out: &mut [i16], src: &[u8], at: usize, stride: usize, width: usize, height: usize, limit: usize)
+    requires { ((limit ≡ 32) ⊎ (limit ≡ 64)) × (width ≤ limit) × (height ≤ 64) }
+    requires { (at + height * stride + limit ≤ length src.now) × (height * 64 ≤ length out.old) }
     ensures { length out.new ≡ length out.old }
 {
-    let (mut from, mut to, mut left) = (at, 0, height);
-    'rows: while left > 0 {
-        let mut x = 0;
-        'columns: while x < width && x + W <= S {
-            let row: &mut [i16; W] = chunk_at_mut(out, to + x);
-            *row = ((widened::<W>(src, from + x) << Simd::splat(6)) - Simd::splat(BIAS)).to_array();
-            x += W;
+    let sh = i16x16::splat(6);
+    let bias = i16x16::splat(BIAS);
+    let chunks = width.div_ceil(16);
+    'rows: for y in 0..height {
+        let from = at + y * stride;
+        let to = y * PITCH;
+        'cols: for c in 0..chunks {
+            let x = c * 16;
+            *chunk_at_mut::<i16, 16>(out, to + x) = ((widened::<16>(src, from + x) << sh) - bias).to_array();
         }
-        from += stride;
-        to += PITCH;
-        left -= 1;
     }
 }
 
-/// `W` sums of the first pass, in 32 bits and multiplied by a tap.
-#[inline(always)]
-fn tapped<const W: usize>(rows: &[i16], at: usize, tap: i16) -> Simd<i32, W>
-where
-    LaneCount<W>: SupportedLaneCount,
-    requires { at + W ≤ length rows.now }
+/// Direct integer-pel copy from `src` to `dst` without 16-bit intermediate round-trip.
+fn copy_block(dst: &mut [u8], dst_at: usize, dst_stride: usize, src: &[u8], at: usize, stride: usize, width: usize, height: usize)
+    requires { (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length src.now + stride) }
+    requires { dst_at + height * dst_stride + width ≤ length dst.old + dst_stride }
+    ensures { length dst.new ≡ length dst.old }
 {
-    Simd::from_array(copy_chunk_at::<i16, W>(rows, at)).cast::<i32>() * Simd::splat(tap as i32)
-}
-
-/// Filters each column of the first pass's rows.
-#[inline(always)]
-fn again<const W: usize, const S: usize, const R: usize>(out: &mut [i16], rows: &[i16], width: usize, height: usize, taps: [i16; 8])
-where
-    LaneCount<W>: SupportedLaneCount,
-    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (width ≤ 64) }
-    requires { ((height + R) * 64 ≤ length rows.now) × (height * 64 ≤ length out.old) }
-    ensures { length out.new ≡ length out.old }
-{
-    let (mut to, mut left) = (0, height);
-    'rows: while left > 0 {
-        let mut x = 0;
-        'columns: while x < width && x + W <= S {
-            let at = to + x;
-            let mut sums = tapped::<W>(rows, at, taps[0]) + tapped(rows, at + 64, taps[1]) + tapped(rows, at + 128, taps[2]) + tapped(rows, at + 192, taps[3]);
-            if R == 7 {
-                sums = sums + tapped(rows, at + 256, taps[4]) + tapped(rows, at + 320, taps[5]) + tapped(rows, at + 384, taps[6]) + tapped(rows, at + 448, taps[7]);
-            }
-            let row: &mut [i16; W] = chunk_at_mut(out, at);
-            *row = ((sums >> Simd::splat(6)) - Simd::splat(BIAS as i32)).cast::<i16>().to_array();
-            x += W;
+    'rows: for y in 0..height {
+        let from = at + y * stride;
+        let to = dst_at + y * dst_stride;
+        let full = width / 16;
+        'wide: for c in 0..full {
+            let x = c * 16;
+            *chunk_at_mut::<u8, 16>(dst, to + x) = copy_chunk_at::<u8, 16>(src, from + x);
         }
-        to += PITCH;
-        left -= 1;
-    }
-}
-
-/// A block at a fraction of a sample, whose taps it takes. Without a fraction `None` stands for them.
-#[inline(always)]
-fn interpolated<const W: usize, const S: usize, const R: usize>(out: &mut [i16], rows: &mut [i16], src: &[u8], area: Area, across: Option<[i16; 8]>, down: Option<[i16; 8]>)
-where
-    LaneCount<W>: SupportedLaneCount,
-    requires { ((R ≡ 3) ⊎ (R ≡ 7)) × (1 ≤ W) × (W ≤ 16) × (S ≤ 64) × (area.width ≤ S) × (area.height ≤ 64) }
-    requires { area.at + (area.height + R) * area.stride + S + R ≤ length src.now }
-    requires { (length out.old ≡ 4096) × (length rows.old ≡ 4544) }
-    ensures { (length out.new ≡ 4096) × (length rows.new ≡ 4544) }
-{
-    let Area { stride, at, width, height } = area;
-    let before = R / 2;
-    match (across, down) {
-        (None, None) => whole::<W, S>(out, src, at + before * stride + before, stride, width, height),
-        (Some(across), None) => once::<W, S, R>(out, src, at + before * stride, stride, 1, width, height, across, BIAS),
-        (None, Some(down)) => once::<W, S, R>(out, src, at + before, stride, stride, width, height, down, BIAS),
-        (Some(across), Some(down)) => {
-            once::<W, S, R>(rows, src, at, stride, 1, width, height + R, across, 0);
-            again::<W, S, R>(out, rows, width, height, down);
+        let mut x = full * 16;
+        if width - x >= 8 {
+            *chunk_at_mut::<u8, 8>(dst, to + x) = copy_chunk_at::<u8, 8>(src, from + x);
+            x += 8;
+        }
+        if width - x >= 4 {
+            *chunk_at_mut::<u8, 4>(dst, to + x) = copy_chunk_at::<u8, 4>(src, from + x);
+            x += 4;
+        }
+        if width - x >= 2 {
+            *chunk_at_mut::<u8, 2>(dst, to + x) = copy_chunk_at::<u8, 2>(src, from + x);
         }
     }
 }
@@ -226,12 +709,40 @@ pub fn luma(out: &mut [i16], rows: &mut [i16], src: &[u8], area: Area, across: u
     if across > 3 || down > 3 || !are_buffers(out, rows) || !fits(src, &area, 64, 7) {
         return false;
     }
-    let across = if across == 0 { None } else { Some(LUMA[across as usize]) };
-    let down = if down == 0 { None } else { Some(LUMA[down as usize]) };
-    if area.width > 8 {
-        interpolated::<16, 64, 7>(out, rows, src, area, across, down);
+    let Area { stride, at, width, height } = area;
+    if across == 0 && down == 0 {
+        whole(out, src, at + 3 * stride + 3, stride, width, height, 64);
+    } else if down == 0 {
+        luma_horiz_i16(out, src, at + 3 * stride, stride, width, height, across);
+    } else if across == 0 {
+        luma_vert_i16(out, src, at + 3, stride, width, height, down);
     } else {
-        interpolated::<8, 64, 7>(out, rows, src, area, across, down);
+        luma_horiz_i16(rows, src, at, stride, width, height + 7, across);
+        luma_again_i16(out, rows, width, height, LUMA[down as usize]);
+    }
+    true
+}
+
+/// Direct uni-prediction luma interpolation directly into `dst`, skipping the `AREA` scratch buffer and `average`.
+pub fn luma_direct(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    rows: &mut [i16], src: &[u8], area: Area, across: u8, down: u8,
+) -> bool
+    ensures { (length dst.new ≡ length dst.old) × (length rows.new ≡ length rows.old) }
+{
+    if across > 3 || down > 3 || rows.len() != TALL_AREA || !fits(src, &area, 64, 7) || !plane_fits(dst, dst_at, dst_stride, area.width, area.height) {
+        return false;
+    }
+    let Area { stride, at, width, height } = area;
+    if across == 0 && down == 0 {
+        copy_block(dst, dst_at, dst_stride, src, at + 3 * stride + 3, stride, width, height);
+    } else if down == 0 {
+        luma_horiz_u8(dst, dst_at, dst_stride, src, at + 3 * stride, stride, width, height, across);
+    } else if across == 0 {
+        luma_vert_u8(dst, dst_at, dst_stride, src, at + 3, stride, width, height, down);
+    } else {
+        luma_horiz_i16(rows, src, at, stride, width, height + 7, across);
+        luma_again_u8(dst, dst_at, dst_stride, rows, width, height, LUMA[down as usize]);
     }
     true
 }
@@ -243,33 +754,47 @@ pub fn chroma(out: &mut [i16], rows: &mut [i16], src: &[u8], area: Area, across:
     if across > 7 || down > 7 || !are_buffers(out, rows) || !fits(src, &area, 32, 3) {
         return false;
     }
-    let across = if across == 0 { None } else { Some(CHROMA[across as usize]) };
-    let down = if down == 0 { None } else { Some(CHROMA[down as usize]) };
-    if area.width > 8 {
-        interpolated::<16, 32, 3>(out, rows, src, area, across, down);
+    let Area { stride, at, width, height } = area;
+    if across == 0 && down == 0 {
+        whole(out, src, at + stride + 1, stride, width, height, 32);
+    } else if down == 0 {
+        chroma_horiz_i16(out, src, at + stride, stride, width, height, CHROMA[across as usize]);
+    } else if across == 0 {
+        chroma_vert_i16(out, src, at + 1, stride, width, height, CHROMA[down as usize]);
     } else {
-        interpolated::<8, 32, 3>(out, rows, src, area, across, down);
+        chroma_horiz_i16(rows, src, at, stride, width, height + 3, CHROMA[across as usize]);
+        chroma_again_i16(out, rows, width, height, CHROMA[down as usize]);
     }
     true
 }
 
-/// `W` samples of a buffer.
-#[inline(always)]
-fn loaded<const W: usize>(from: &[i16], at: usize) -> Simd<i16, W>
-where
-    LaneCount<W>: SupportedLaneCount,
-    requires { at + W ≤ length from.now }
+/// Direct uni-prediction chroma interpolation directly into `dst`, skipping the `AREA` scratch buffer and `average`.
+pub fn chroma_direct(
+    dst: &mut [u8], dst_at: usize, dst_stride: usize,
+    rows: &mut [i16], src: &[u8], area: Area, across: u8, down: u8,
+) -> bool
+    ensures { (length dst.new ≡ length dst.old) × (length rows.new ≡ length rows.old) }
 {
-    Simd::from_array(copy_chunk_at::<i16, W>(from, at))
+    if across > 7 || down > 7 || rows.len() != TALL_AREA || !fits(src, &area, 32, 3) || !plane_fits(dst, dst_at, dst_stride, area.width, area.height) {
+        return false;
+    }
+    let Area { stride, at, width, height } = area;
+    if across == 0 && down == 0 {
+        copy_block(dst, dst_at, dst_stride, src, at + stride + 1, stride, width, height);
+    } else if down == 0 {
+        chroma_horiz_u8(dst, dst_at, dst_stride, src, at + stride, stride, width, height, CHROMA[across as usize]);
+    } else if across == 0 {
+        chroma_vert_u8(dst, dst_at, dst_stride, src, at + 1, stride, width, height, CHROMA[down as usize]);
+    } else {
+        chroma_horiz_i16(rows, src, at, stride, width, height + 3, CHROMA[across as usize]);
+        chroma_again_u8(dst, dst_at, dst_stride, rows, width, height, CHROMA[down as usize]);
+    }
+    true
 }
 
-/// What a row of a block's samples is made of.
+/// What a row of a weighted block's samples is made of.
 #[derive(Clone, Copy, Drop)]
 enum Blend {
-    /// The samples of one picture, rounded (8-262).
-    One,
-    /// The means of two (8-264).
-    Mean,
     /// Those of one with a weight (8-265).
     Weighted(Weight, u32),
     /// Those of two (8-268).
@@ -282,15 +807,31 @@ fn unbiased(samples: i16x8) -> i32x8 {
     samples.cast::<i32>() + Simd::splat(BIAS as i32)
 }
 
-/// 8 samples. The sum of two saturates only where the sample is 0 or 255 either way. The means add the bias after their shift, as 128.
+/// Lanes of 32 bits as samples, in lanes that fit them.
 #[inline(always)]
-fn blended(first: &[i16], second: &[i16], at: usize, blend: Blend) -> [u8; 8]
+fn clipped(sums: i32x8) -> i16x8 {
+    sums.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast()
+}
+
+/// `W` samples of bi-prediction mean (8-264). The sum saturates only where the sample is 0 or 255 either way.
+#[inline(always)]
+fn mean_w<const W: usize>(first: &[i16], second: &[i16], at: usize) -> [u8; W]
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (at + W ≤ length first.now) × (at + W ≤ length second.now) }
+{
+    let a = loaded::<W>(first, at);
+    let b = loaded::<W>(second, at);
+    clip_u8((a.saturating_add(b).saturating_add(Simd::splat(64)) >> Simd::splat(7)) + Simd::splat(BIAS >> 6))
+}
+
+/// 8 samples of explicit weighted prediction.
+#[inline(always)]
+fn weighted8(first: &[i16], second: &[i16], at: usize, blend: Blend) -> [u8; 8]
     requires { (at + 8 ≤ length first.now) × (at + 8 ≤ length second.now) }
 {
     let a = loaded::<8>(first, at);
     let samples = match blend {
-        Blend::One => ((a + Simd::splat(32)) >> Simd::splat(6)) + Simd::splat(BIAS >> 6),
-        Blend::Mean => (a.saturating_add(loaded(second, at)).saturating_add(Simd::splat(64)) >> Simd::splat(7)) + Simd::splat(BIAS >> 6),
         Blend::Weighted(by, denominator) => {
             let round = Simd::splat(1i32 << denominator.min(15) >> 1);
             let sums = (unbiased(a) * Simd::splat(by.weight as i32) + round) >> Simd::splat(denominator.min(15) as i32);
@@ -302,55 +843,56 @@ fn blended(first: &[i16], second: &[i16], at: usize, blend: Blend) -> [u8; 8]
             clipped((sums + offsets) >> Simd::splat(denominator.min(14) as i32 + 1))
         }
     };
-    samples.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast::<u8>().to_array()
-}
-
-/// Lanes of 32 bits as samples, in lanes that fit them.
-#[inline(always)]
-fn clipped(sums: i32x8) -> i16x8 {
-    sums.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast()
-}
-
-/// Writes the first samples of a vector, which are an even number.
-#[inline(always)]
-fn store(dst: &mut [u8], at: usize, samples: [u8; 8], count: usize)
-    requires { at + count ≤ length dst.old }
-    ensures { length dst.new ≡ length dst.old }
-{
-    if count >= 8 {
-        let all: &mut [u8; 8] = chunk_at_mut(dst, at);
-        *all = samples;
-        return;
-    }
-    let mut done = 0;
-    if count >= 4 {
-        let four: &mut [u8; 4] = chunk_at_mut(dst, at);
-        *four = [samples[0], samples[1], samples[2], samples[3]];
-        done = 4;
-    }
-    if count & 2 != 0 && done + 2 <= count {
-        let two: &mut [u8; 2] = chunk_at_mut(dst, at + done);
-        *two = [samples[done], samples[done + 1]];
-    }
+    clip_u8(samples)
 }
 
 #[inline(always)]
-fn blend_rows(dst: &mut [u8], at: usize, stride: usize, first: &[i16], second: &[i16], width: usize, height: usize, blend: Blend)
+fn average_mean(dst: &mut [u8], at: usize, stride: usize, first: &[i16], second: &[i16], width: usize, height: usize)
     requires { (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length dst.old + stride) }
     requires { (length first.now ≡ 4096) × (length second.now ≡ 4096) }
     ensures { length dst.new ≡ length dst.old }
 {
-    let (mut from, mut to, mut left) = (0, at, height);
-    'rows: while left > 0 {
-        let mut x = 0;
-        'columns: while x < width && x + 8 <= PITCH {
-            store(dst, to + x, blended(first, second, from + x, blend), width - x);
-            x += 8;
+    let chunks = width.div_ceil(16);
+    'rows: for y in 0..height {
+        let from = y * PITCH;
+        let to = at + y * stride;
+        'wide: for c in 0..chunks {
+            let x = c * 16;
+            store16(dst, to + x, mean_w::<16>(first, second, from + x), width - x);
         }
-        left -= 1;
-        if left > 0 {
-            to += stride;
-            from += PITCH;
+    }
+}
+
+fn average_one(dst: &mut [u8], at: usize, stride: usize, first: &[i16], width: usize, height: usize)
+    requires { (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length dst.old + stride) }
+    requires { length first.now ≡ 4096 }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let chunks = width.div_ceil(8);
+    'rows: for y in 0..height {
+        let from = y * PITCH;
+        let to = at + y * stride;
+        'cols: for c in 0..chunks {
+            let x = c * 8;
+            let a = loaded::<8>(first, from + x);
+            let samples = ((a + i16x8::splat(32)) >> i16x8::splat(6)) + i16x8::splat(BIAS >> 6);
+            store8(dst, to + x, clip_u8(samples), width - x);
+        }
+    }
+}
+
+fn weigh_rows(dst: &mut [u8], at: usize, stride: usize, first: &[i16], second: &[i16], width: usize, height: usize, blend: Blend)
+    requires { (width ≤ 64) × (height ≤ 64) × (at + height * stride + width ≤ length dst.old + stride) }
+    requires { (length first.now ≡ 4096) × (length second.now ≡ 4096) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let chunks = width.div_ceil(8);
+    'rows: for y in 0..height {
+        let from = y * PITCH;
+        let to = at + y * stride;
+        'cols: for c in 0..chunks {
+            let x = c * 8;
+            store8(dst, to + x, weighted8(first, second, from + x, blend), width - x);
         }
     }
 }
@@ -373,9 +915,9 @@ pub fn average(dst: &mut [u8], at: usize, stride: usize, width: usize, height: u
         return false;
     }
     if bi {
-        blend_rows(dst, at, stride, first, second, width, height, Blend::Mean);
+        average_mean(dst, at, stride, first, second, width, height);
     } else {
-        blend_rows(dst, at, stride, first, second, width, height, Blend::One);
+        average_one(dst, at, stride, first, width, height);
     }
     true
 }
@@ -386,9 +928,9 @@ pub fn weigh(dst: &mut [u8], at: usize, stride: usize, width: usize, height: usi
         return false;
     }
     if bi {
-        blend_rows(dst, at, stride, first, second, width, height, Blend::Both(weights[0], weights[1], denominator));
+        weigh_rows(dst, at, stride, first, second, width, height, Blend::Both(weights[0], weights[1], denominator));
     } else {
-        blend_rows(dst, at, stride, first, second, width, height, Blend::Weighted(weights[0], denominator));
+        weigh_rows(dst, at, stride, first, second, width, height, Blend::Weighted(weights[0], denominator));
     }
     true
 }

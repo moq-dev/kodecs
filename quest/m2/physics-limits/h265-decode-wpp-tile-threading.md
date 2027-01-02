@@ -16,8 +16,8 @@ threads and compiling cleanly on `wasm32`.
 Non-goals: lifting `#![forbid(unsafe_code)]` or pulling `decode/decoder.rs`
 back out of `.rt` into Rust; frame-level speculative reordering that adds
 output latency on live streams; spawning OS threads per picture; or duplicating
-single-thread SIMD kernel work (owned by
-[h265-decode-simd-kernels](/quest/m2/physics-limits/h265-decode-simd-kernels.md)).
+single-thread SIMD kernel work (landed in
+[#1083](https://github.com/moq-dev/kodecs/pull/1083)).
 
 ## Plan
 
@@ -67,7 +67,3 @@ single-thread SIMD kernel work (owned by
 ## Waiting
 
 - kixel-ai/snek: [kixel-ai/snek#933](https://github.com/kixel-ai/snek/issues/933) (`mir2rs` support for `std::thread` / lifting `intrinsic spawn` refusal) shipped in a `snek` release pinned in root `snek.toml`; verify with `gh issue view 933 -R kixel-ai/snek --json state` and `snek.toml`
-
-## Related
-
-- [h265-decode-simd-kernels](/quest/m2/physics-limits/h265-decode-simd-kernels.md) - single-threaded IDCT/deblock/MC SIMD speedup

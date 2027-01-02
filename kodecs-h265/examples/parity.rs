@@ -10,8 +10,8 @@ use kodecs_h265::internals::mc::*;
 mod check;
 
 /// FNV-1a of the samples of every block, and of every filtered edge.
-const DIGEST: u64 = 220_855_343_955_354_024;
-const FILTER_DIGEST: u64 = 1_694_397_648_117_091_083;
+const DIGEST: u64 = 15_919_943_093_234_437_483;
+const FILTER_DIGEST: u64 = 15_893_822_574_702_175_718;
 
 /// Streams, and FNV-1a of the pictures that the decoder outputs of each. kodecs-h264-reference compares those with FFmpeg's.
 const STREAMS: [(&[u8], u64); 3] = [
@@ -94,21 +94,27 @@ fn intra() {
 		let mut samples = vec![0; n * n];
 		assert!(predict(&mut samples, n, &line, available, log2_size, mode, luma, true));
 		residual.start(log2_size);
-		for _ in 0..random() % 40 {
-			let at = ((random() as usize % n) << 5) | (random() as usize % n);
-			let level = Coefficient {
-				at: at as u16,
-				value: random() as i16 >> (random() % 16),
-			};
-			let factor = factors.at(log2_size, random() as usize % 6, level.at);
-			residual.scale(level, factor, (random() % 52) as u8);
-		}
-		residual.invert(match random() % 4 {
+		let kind = match random() % 4 {
 			0 if n == 4 => Kind::Sine,
 			1 => Kind::Skip,
 			2 => Kind::Bypass,
 			_ => Kind::Cosine,
-		});
+		};
+		let matrix = random() as usize % 6;
+		let qp = (random() % 52) as u8;
+		let listed = random() % 2 == 0;
+		let count = (random() % 40) as usize;
+		let levels: Vec<Coefficient> = (0..count)
+			.map(|_| {
+				let at = ((random() as usize % n) << 5) | (random() as usize % n);
+				Coefficient {
+					at: at as u16,
+					value: random() as i16 >> (random() % 16),
+				}
+			})
+			.collect();
+		residual.fill(&levels, listed.then_some(&factors), matrix, qp, kind == Kind::Bypass);
+		residual.invert(kind);
 		assert!(residual.add(&mut samples, n));
 		for sample in samples {
 			digest = (digest ^ u64::from(sample)).wrapping_mul(0x100_0000_01b3);
@@ -119,7 +125,7 @@ fn intra() {
 
 /// Edges from flat to steep with every pair of limits, and samples with every kind of offset.
 fn filters() {
-	use kodecs_h265::internals::{deblock_edge, deblock_limits, sao_samples};
+	use kodecs_h265::internals::{deblock_chroma_strip, deblock_limits, deblock_luma_strip, sao_samples};
 
 	let mut digest = 0xcbf2_9ce4_8422_2325_u64;
 	let mut state = 872_u64;
@@ -131,25 +137,35 @@ fn filters() {
 	};
 	for index in 0..52 * 200_u64 {
 		let (base, spread, step) = (random() % 256, 1 + random() % (1 << (index % 9)), random() % 24);
-		let mut samples = [0_u8; 48];
+		let mut samples = [0_u8; 128];
 		for (at, sample) in samples.iter_mut().enumerate() {
-			let side = if at < 16 { 0 } else { step };
+			let side = if at < 64 { 0 } else { step };
 			*sample = (base + side + random() % spread).min(255) as u8;
 		}
-		let edge = std::array::from_fn(|row| std::array::from_fn(|lane| samples[4 * row + lane]));
+		let strip: [[u8; 16]; 8] = std::array::from_fn(|row| std::array::from_fn(|lane| samples[16 * row + lane]));
 		let offset = |value: u64| (value % 13) as i8 - 6;
-		let (beta, tc) = deblock_limits(
-			(index % 52) as u8,
-			offset(random()),
-			offset(random()),
-			1 + (index / 52 % 2) as u8,
-		);
+		let mut betas = [0u8; 4];
+		let mut tcs = [0u8; 4];
+		for k in 0..4 {
+			let (beta, tc) = deblock_limits(
+				((index + k as u64 * 13) % 52) as u8,
+				offset(random()),
+				offset(random()),
+				1 + ((index / 52 + k as u64) % 2) as u8,
+			);
+			betas[k] = beta;
+			tcs[k] = tc;
+		}
+		let keep = random() as u8;
+		let (keep_p, keep_q) = (keep & 0x0f, keep >> 4);
+		let (luma, changed) = deblock_luma_strip(strip, betas, tcs, keep_p, keep_q);
+		let chroma = deblock_chroma_strip([strip[2], strip[3], strip[4], strip[5]], tcs, keep_p, keep_q);
 		let [center, a, b] = std::array::from_fn(|row| std::array::from_fn(|lane| samples[16 * row + lane]));
 		let offsets = std::array::from_fn(|_| (random() % 15) as i8 - 7);
 		let band = (index % 2 == 0).then_some((random() % 32) as u8);
-		let filtered = [false, true].map(|chroma| deblock_edge(edge, beta, tc, chroma));
 		let offset = sao_samples(center, a, b, band, offsets);
-		for sample in filtered.iter().flatten().flatten().chain(&offset) {
+		digest = (digest ^ u64::from(changed)).wrapping_mul(0x100_0000_01b3);
+		for sample in luma.iter().flatten().chain(chroma.iter().flatten()).chain(&offset) {
 			digest = (digest ^ u64::from(*sample)).wrapping_mul(0x100_0000_01b3);
 		}
 	}

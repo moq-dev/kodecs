@@ -81,8 +81,12 @@ pub fn block<M: Memory>(case: Case, samples: &[u8], memory: &mut [M; 2]) {
 			height,
 		};
 		let mut given = wanted.clone();
+		let mut src0 = Vec::new();
 		for (index, (wanted, given)) in wanted.iter_mut().zip(&mut given).enumerate() {
 			let src: Vec<u8> = samples.iter().copied().cycle().skip(index * 5).take(len).collect();
+			if index == 0 {
+				src0 = src.clone();
+			}
 			let run = if chroma_block { scalar_chroma } else { scalar_luma };
 			assert!(run(wanted, &src, area, across, down), "{case:?}");
 			for start in [false, true] {
@@ -136,6 +140,17 @@ pub fn block<M: Memory>(case: Case, samples: &[u8], memory: &mut [M; 2]) {
 					};
 					assert!(done, "{case:?}");
 					assert_eq!(dst, want, "{case:?}, chroma {chroma_block}, bi {bi}, {weights:?}");
+					if !bi && weights.is_none() {
+						let dst = dst_memory.place(&blank, start);
+						let src = src_memory.place(&src0, start);
+						let done = if chroma_block {
+							chroma_direct(dst, 0, stride, &mut rows, src, area, across, down)
+						} else {
+							luma_direct(dst, 0, stride, &mut rows, src, area, across, down)
+						};
+						assert!(done, "direct {case:?}");
+						assert_eq!(dst, want, "direct {case:?}, chroma {chroma_block}");
+					}
 				}
 			}
 		}

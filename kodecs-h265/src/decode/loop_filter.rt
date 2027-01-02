@@ -14,9 +14,6 @@ pub(crate) const TC: [u8; 54] = [
     3,3,3,3,4,4,4,5,5,6,6,7,8,9,10,11,13,14,16,18,20,22,24,
 ];
 
-type Samples = [[u8; 4]; 8];
-type V = Simd<i16, 4>;
-
 /// Returns the luma beta and tc limits from table 8-12 and table 8-13.
 /// The offsets are the signed `beta_offset_div2` and `tc_offset_div2` values
 /// carried by the PPS or slice. Chroma uses the same tc limit.
@@ -28,81 +25,200 @@ pub fn deblock_limits(qp: u8, beta_offset: i8, tc_offset: i8, boundary_strength:
 }
 
 #[inline(always)]
-fn clip(v: V, limit: V) -> V {
-    v.simd_min(limit).simd_max(-limit)
+fn clamp_u8(v: i16x16) -> [u8; 16] {
+    v.simd_max(i16x16::splat(0)).simd_min(i16x16::splat(255)).cast::<u8>().to_array()
 }
 
-#[inline(always)]
-fn bytes(v: V) -> [u8; 4] {
-    v.simd_min(V::splat(255)).simd_max(V::splat(0)).cast::<u8>().to_array()
-}
-
-#[inline(always)]
-fn curvature(p2: u8, p1: u8, p0: u8) -> i32
-    ensures { specs.Within 0 510 result }
-{
-    (p2 as i32 - 2 * p1 as i32 + p0 as i32).abs()
-}
-
-#[inline(always)]
-fn strong(s: &Samples, at: usize, beta: u8, tc: u8) -> bool
-    requires { at < 4 }
-{
-    let d = curvature(s[1][at], s[2][at], s[3][at]) + curvature(s[6][at], s[5][at], s[4][at]);
-    let (p, q) = (s[3][at] as i32, s[4][at] as i32);
-    2 * d < (beta as i32 >> 2)
-        && (s[0][at] as i32 - p).abs() + (s[7][at] as i32 - q).abs() < (beta as i32 >> 3)
-        && (p - q).abs() < ((5 * tc as i32 + 1) >> 1)
-}
-
-/// Sample order p3 to q3, each with the four lines along the edge.
-pub fn deblock_edge(s: Samples, beta: u8, tc: u8, chroma: bool) -> Samples {
-    let mut out = s;
-    let (p1, p0) = (u8x4::from_array(s[2]).cast::<i16>(), u8x4::from_array(s[3]).cast::<i16>());
-    let (q0, q1) = (u8x4::from_array(s[4]).cast::<i16>(), u8x4::from_array(s[5]).cast::<i16>());
-    let limit = V::splat(tc as i16);
-    let (one, two, three, four) = (V::splat(1), V::splat(2), V::splat(3), V::splat(4));
-    if chroma {
-        let delta = clip(((q0 - p0) * four + p1 - q1 + four) >> three, limit);
-        out[3] = bytes(p0 + delta);
-        out[4] = bytes(q0 - delta);
-        return out;
+/// Deblocks four adjacent 4-line luma segments (sample order p3..q3, 16 lanes along the edge).
+/// Returns the filtered 8x16 strip and the change level (`0` = none, `1` = weak, `2` = includes strong).
+pub fn deblock_luma_strip(s: [[u8; 16]; 8], betas: [u8; 4], tcs: [u8; 4], keep_p: u8, keep_q: u8) -> ([[u8; 16]; 8], u8) {
+    let mut wide = [i16x16::splat(0); 8];
+    'load: for r in 0..8usize {
+        wide[r] = u8x16::from_array(s[r]).cast();
     }
-    let dp = curvature(s[1][0], s[2][0], s[3][0]) + curvature(s[1][3], s[2][3], s[3][3]);
-    let dq = curvature(s[6][0], s[5][0], s[4][0]) + curvature(s[6][3], s[5][3], s[4][3]);
-    if dp + dq >= beta as i32 {
-        return s;
+    let (out, changed) = deblock_luma_16(wide, betas, tcs, keep_p, keep_q);
+    let mut result = [[0u8; 16]; 8];
+    'store: for r in 0..8usize {
+        result[r] = clamp_u8(out[r]);
     }
-    let (p2, q2) = (u8x4::from_array(s[1]).cast::<i16>(), u8x4::from_array(s[6]).cast::<i16>());
-    if strong(&s, 0, beta, tc) && strong(&s, 3, beta, tc) {
-        let (p3, q3) = (u8x4::from_array(s[0]).cast::<i16>(), u8x4::from_array(s[7]).cast::<i16>());
-        let change = |v: V, target: V| bytes(v + clip(target - v, limit * two));
-        let middle = p1 + p0 + q0 + q1;
-        let a = p2 + p1 + p0 + q0;
-        let b = p0 + q0 + q1 + q2;
-        out[1] = change(p2, ((p3 + p2) * two + a + four) >> three);
-        out[2] = change(p1, (a + two) >> two);
-        out[3] = change(p0, (a + middle + four) >> three);
-        out[4] = change(q0, (b + middle + four) >> three);
-        out[5] = change(q1, (b + two) >> two);
-        out[6] = change(q2, ((q3 + q2) * two + b + four) >> three);
-    } else {
-        let raw = ((q0 - p0) * V::splat(9) - (q1 - p1) * three + V::splat(8)) >> four;
-        let on = raw.abs().simd_lt(limit * V::splat(10));
-        let delta = on.select(clip(raw, limit), V::splat(0));
-        out[3] = bytes(p0 + delta);
-        out[4] = bytes(q0 - delta);
-        let side = (beta as i32 + (beta as i32 >> 1)) >> 3;
-        if dp < side {
-            let d = clip((((p2 + p0 + one) >> one) - p1 + delta) >> one, limit >> one);
-            out[2] = bytes(p1 + on.select(d, V::splat(0)));
+    (result, changed)
+}
+
+/// Deblocks two 4-line Cb segments (lanes 0..8) and two 4-line Cr segments (lanes 8..16),
+/// taking `(p1, p0, q0, q1)` and returning filtered `(p0, q0)`.
+pub fn deblock_chroma_strip(s: [[u8; 16]; 4], tcs: [u8; 4], keep_p: u8, keep_q: u8) -> [[u8; 16]; 2] {
+    let (p0, q0) = deblock_chroma_16(
+        u8x16::from_array(s[0]).cast(),
+        u8x16::from_array(s[1]).cast(),
+        u8x16::from_array(s[2]).cast(),
+        u8x16::from_array(s[3]).cast(),
+        tcs,
+        keep_p,
+        keep_q,
+    );
+    [clamp_u8(p0), clamp_u8(q0)]
+}
+
+#[inline(always)]
+fn clip16(v: i16x16, limit: i16x16) -> i16x16 {
+    v.simd_min(limit).simd_max(i16x16::splat(0) - limit)
+}
+
+#[inline(always)]
+fn expand4(v: [u8; 4]) -> i16x16 {
+    let [a, b, c, d] = v;
+    u8x16::from_array([a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d]).cast()
+}
+
+#[inline(always)]
+fn strong_16(s: [i16x16; 8], tcs: [u8; 4]) -> [i16x16; 8] {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+    let limit2 = expand4(tcs) << i16x16::splat(1);
+    let (two, three, four) = (i16x16::splat(2), i16x16::splat(3), i16x16::splat(4));
+    let change = |v: i16x16, target: i16x16| v + clip16(target - v, limit2);
+    let middle = p1 + p0 + q0 + q1;
+    let a = p2 + p1 + p0 + q0;
+    let b = p0 + q0 + q1 + q2;
+    [
+        p3,
+        change(p2, ((p3 + p2) * two + a + four) >> three),
+        change(p1, (a + two) >> two),
+        change(p0, (a + middle + four) >> three),
+        change(q0, (b + middle + four) >> three),
+        change(q1, (b + two) >> two),
+        change(q2, ((q3 + q2) * two + b + four) >> three),
+        q3,
+    ]
+}
+
+#[inline(always)]
+fn weak_16(s: [i16x16; 8], tcs: [u8; 4], mask_dp: [u8; 4], mask_dq: [u8; 4]) -> [i16x16; 8] {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+    let limit = expand4(tcs);
+    let zero = i16x16::splat(0);
+    let one = i16x16::splat(1);
+    let raw = ((q0 - p0) * i16x16::splat(9) - (q1 - p1) * i16x16::splat(3) + i16x16::splat(8)) >> i16x16::splat(4);
+    let on = raw.abs().simd_lt(limit * i16x16::splat(10));
+    let delta = on.select(clip16(raw, limit), zero);
+    let dp_on = on & expand4(mask_dp).simd_ne(zero);
+    let dq_on = on & expand4(mask_dq).simd_ne(zero);
+    let half_lim = limit >> one;
+    let dp1 = clip16((((p2 + p0 + one) >> one) - p1 + delta) >> one, half_lim);
+    let dq1 = clip16((((q2 + q0 + one) >> one) - q1 - delta) >> one, half_lim);
+    [
+        p3,
+        p2,
+        p1 + dp_on.select(dp1, zero),
+        p0 + delta,
+        q0 - delta,
+        q1 + dq_on.select(dq1, zero),
+        q2,
+        q3,
+    ]
+}
+
+/// Filters four adjacent 4-line luma segments in 16-lane SIMD. Returns the filtered rows
+/// (unclamped i16, clipped to [0, 255] on byte pack) and a change level:
+/// 0 = unchanged, 1 = weak only (p1..q1), 2 = includes strong (p2..q2).
+pub(crate) fn deblock_luma_16(s: [i16x16; 8], betas: [u8; 4], tcs: [u8; 4], keep_p: u8, keep_q: u8) -> ([i16x16; 8], u8) {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+    let cp = (p2 - p1 - p1 + p0).abs().to_array();
+    let cq = (q2 - q1 - q1 + q0).abs().to_array();
+    let pq = (p0 - q0).abs().to_array();
+    let out_d = ((p3 - p0).abs() + (q3 - q0).abs()).to_array();
+    let mut any_strong = false;
+    let mut any_weak = false;
+    let mut tc_strong = [0u8; 4];
+    let mut tc_weak = [0u8; 4];
+    let mut mask_strong = [0u8; 4];
+    let mut mask_dp = [0u8; 4];
+    let mut mask_dq = [0u8; 4];
+    'segments: for k in 0..4usize {
+        let tc = tcs[k];
+        let beta = betas[k] as i32;
+        if tc == 0 || beta == 0 {
+            continue;
         }
-        if dq < side {
-            let d = clip((((q2 + q0 + one) >> one) - q1 - delta) >> one, limit >> one);
-            out[5] = bytes(q1 + on.select(d, V::splat(0)));
+        let (a, b) = (4 * k, 4 * k + 3);
+        let dp = cp[a] as i32 + cp[b] as i32;
+        let dq = cq[a] as i32 + cq[b] as i32;
+        if dp + dq >= beta {
+            continue;
+        }
+        let tc32 = tc as i32;
+        let beta4 = beta >> 2;
+        let beta8 = beta >> 3;
+        let pq_lim = (5 * tc32 + 1) >> 1;
+        let s_a = 2 * (cp[a] as i32 + cq[a] as i32) < beta4 && (out_d[a] as i32) < beta8 && (pq[a] as i32) < pq_lim;
+        let s_b = 2 * (cp[b] as i32 + cq[b] as i32) < beta4 && (out_d[b] as i32) < beta8 && (pq[b] as i32) < pq_lim;
+        if s_a && s_b {
+            any_strong = true;
+            tc_strong[k] = tc;
+            mask_strong[k] = 1;
+        } else {
+            any_weak = true;
+            tc_weak[k] = tc;
+            let side = (beta + (beta >> 1)) >> 3;
+            if dp < side {
+                mask_dp[k] = 1;
+            }
+            if dq < side {
+                mask_dq[k] = 1;
+            }
         }
     }
-    out
+    if !any_strong && !any_weak {
+        return (s, 0);
+    }
+    let mut out = if any_weak { weak_16(s, tc_weak, mask_dp, mask_dq) } else { s };
+    if any_strong {
+        let st = strong_16(s, tc_strong);
+        out = if !any_weak {
+            st
+        } else {
+            let m = expand4(mask_strong).simd_ne(i16x16::splat(0));
+            [
+                p3,
+                m.select(st[1], out[1]),
+                m.select(st[2], out[2]),
+                m.select(st[3], out[3]),
+                m.select(st[4], out[4]),
+                m.select(st[5], out[5]),
+                m.select(st[6], out[6]),
+                q3,
+            ]
+        };
+    }
+    if keep_p != 0 {
+        let kp = expand4([keep_p & 1, keep_p >> 1 & 1, keep_p >> 2 & 1, keep_p >> 3 & 1]).simd_ne(i16x16::splat(0));
+        out[1] = kp.select(s[1], out[1]);
+        out[2] = kp.select(s[2], out[2]);
+        out[3] = kp.select(s[3], out[3]);
+    }
+    if keep_q != 0 {
+        let kq = expand4([keep_q & 1, keep_q >> 1 & 1, keep_q >> 2 & 1, keep_q >> 3 & 1]).simd_ne(i16x16::splat(0));
+        out[4] = kq.select(s[4], out[4]);
+        out[5] = kq.select(s[5], out[5]);
+        out[6] = kq.select(s[6], out[6]);
+    }
+    (out, if any_strong { 2 } else { 1 })
+}
+
+/// Filters two 4-line Cb segments (lanes 0..8) and two 4-line Cr segments (lanes 8..16) in 16-lane SIMD.
+pub(crate) fn deblock_chroma_16(p1: i16x16, p0: i16x16, q0: i16x16, q1: i16x16, tcs: [u8; 4], keep_p: u8, keep_q: u8) -> (i16x16, i16x16) {
+    let limit = expand4(tcs);
+    let delta = clip16(((q0 - p0) * i16x16::splat(4) + p1 - q1 + i16x16::splat(4)) >> i16x16::splat(3), limit);
+    let mut out_p0 = p0 + delta;
+    let mut out_q0 = q0 - delta;
+    if keep_p != 0 {
+        let kp = expand4([keep_p & 1, keep_p >> 1 & 1, keep_p >> 2 & 1, keep_p >> 3 & 1]).simd_ne(i16x16::splat(0));
+        out_p0 = kp.select(p0, out_p0);
+    }
+    if keep_q != 0 {
+        let kq = expand4([keep_q & 1, keep_q >> 1 & 1, keep_q >> 2 & 1, keep_q >> 3 & 1]).simd_ne(i16x16::splat(0));
+        out_q0 = kq.select(q0, out_q0);
+    }
+    (out_p0, out_q0)
 }
 
 /// Band position wraps at 32. Band offsets use four consecutive classes, while

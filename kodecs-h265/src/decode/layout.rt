@@ -165,14 +165,16 @@ impl Layout {
 #[derive(Drop)]
 pub struct Planes {
     layouts: [Layout; 2],
-    samples: [Vec<u8>; 3],
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
 }
 
 impl Planes {
     /// Those of a picture, all 0. It fails if there is no memory for them.
     pub fn new(grid: &Grid) -> Result<Planes, ParseError> {
         let (luma, chroma) = (Layout::luma(grid), Layout::chroma(grid));
-        Ok(Planes { layouts: [luma, chroma], samples: [zeros(luma.len())?, zeros(chroma.len())?, zeros(chroma.len())?] })
+        Ok(Planes { layouts: [luma, chroma], y: zeros(luma.len())?, cb: zeros(chroma.len())?, cr: zeros(chroma.len())? })
     }
 
     /// The layout of luma, or of each plane of chroma.
@@ -182,19 +184,33 @@ impl Planes {
 
     /// The bytes of a plane: luma, Cb and then Cr. No others have any.
     pub fn plane(&self, component: u8) -> &[u8] {
-        if component < 3 { &self.samples[component as usize] } else { &[] }
+        match component {
+            0 => self.y.as_slice(),
+            1 => self.cb.as_slice(),
+            2 => self.cr.as_slice(),
+            _ => &[],
+        }
     }
 
     /// Fills the padding with the samples at the edge, as (8-228) and the like clip positions. Other pictures can predict from it then.
     pub(crate) fn extend(&mut self) {
-        extend_plane(self.samples[0].as_mut_slice(), self.layouts[0]);
-        extend_plane(self.samples[1].as_mut_slice(), self.layouts[1]);
-        extend_plane(self.samples[2].as_mut_slice(), self.layouts[1]);
+        extend_plane(self.y.as_mut_slice(), self.layouts[0]);
+        extend_plane(self.cb.as_mut_slice(), self.layouts[1]);
+        extend_plane(self.cr.as_mut_slice(), self.layouts[1]);
     }
 
     /// The same, to write.
     pub fn plane_mut(&mut self, component: u8) -> &mut [u8] {
-        self.samples[(component % 3) as usize].as_mut_slice()
+        match component % 3 {
+            0 => self.y.as_mut_slice(),
+            1 => self.cb.as_mut_slice(),
+            _ => self.cr.as_mut_slice(),
+        }
+    }
+
+    /// Both chroma planes at once, to filter them in parallel.
+    pub(crate) fn chroma_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        (self.cb.as_mut_slice(), self.cr.as_mut_slice())
     }
 }
 

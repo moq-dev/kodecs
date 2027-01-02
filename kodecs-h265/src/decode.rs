@@ -18,7 +18,7 @@ use crate::{Nalu, ParseError, Pps, SliceHeader, Sps, api};
 
 pub(crate) use api::CodingUnit;
 #[cfg(any(test, fuzzing, feature = "internals"))]
-pub use api::{Coefficient, Kind, deblock_edge, deblock_limits, sao_samples};
+pub use api::{Coefficient, Kind, deblock_chroma_strip, deblock_limits, deblock_luma_strip, sao_samples};
 #[cfg(test)]
 pub(crate) use api::{ListMotion, Motion, Mvd, Partition, chroma_qp};
 #[cfg(any(test, fuzzing))]
@@ -242,9 +242,10 @@ impl Residual {
 		self.0.set(at, value);
 	}
 
-	/// Scales a level into its coefficient (8.6.3). `factor` is 16 without scaling lists.
-	pub fn scale(&mut self, level: Coefficient, factor: u8, qp: u8) {
-		self.0.scale(level.at, level.value, factor, qp);
+	/// Scales and places a slice of levels with loop-invariant QP scaling.
+	pub fn fill(&mut self, levels: &[Coefficient], factors: Option<&Factors>, matrix: usize, qp: u8, bypass: bool) {
+		self.0
+			.fill(levels, factors.map(|factors| &factors.0), matrix, qp, bypass);
 	}
 
 	/// Makes the residual of the coefficients (8.6.4).

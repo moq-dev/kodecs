@@ -313,6 +313,29 @@ impl Inter {
             let shift = chroma as u32;
             let (x, y) = if chroma { (located.x as i32 / 2, located.y as i32 / 2) } else { (located.x as i32, located.y as i32) };
             let (width, height) = ((located.width >> shift) as usize, (located.height >> shift) as usize);
+            if !bi && !slice.weighted {
+                let (source, from) = match (sources[0], sources[1]) {
+                    (Some(source), _) => {
+                        let Some(from) = first else { return Err(ParseError::Invalid("ref_idx")) };
+                        (source, from)
+                    }
+                    (None, Some(source)) => {
+                        let Some(from) = second else { return Err(ParseError::Invalid("ref_idx")) };
+                        (source, from)
+                    }
+                    (None, None) => return Err(ParseError::Invalid("inter_pred_idc")),
+                };
+                let src_layout = from.planes.layout(chroma);
+                let dst_layout = frame.planes.layout(chroma);
+                let same = src_layout.width() == dst_layout.width() && src_layout.height() == dst_layout.height();
+                ensure(from.extended && same, "RefPicList")?;
+                let Some(dst_at) = dst_layout.at(x, y) else { return Err(ParseError::Invalid("coding_unit")) };
+                let dst_stride = dst_layout.stride() as usize;
+                let dst = frame.planes.plane_mut(component);
+                let done = interpolate_direct(dst, dst_at, dst_stride, self.rows.as_mut_slice(), from.planes.plane(component), src_layout, chroma, (x, y), (width, height), source.vector);
+                ensure(done, "MvLX")?;
+                continue;
+            }
             let mut by = [Weight { weight: 0, offset: 0 }; 2];
             let mut used = 0usize;
             'lists: for list in 0..2usize {
@@ -352,6 +375,19 @@ impl Inter {
 /// A vector with a difference, which wraps (8-94 to 8-97).
 fn sum(vector: Vector, by: Mvd) -> Vector {
     Vector { x: vector.x.wrapping_add(by.x), y: vector.y.wrapping_add(by.y) }
+}
+
+/// Direct uni-prediction interpolation into `dst`.
+fn interpolate_direct(dst: &mut [u8], dst_at: usize, dst_stride: usize, rows: &mut [i16], src: &[u8], layout: Layout, chroma: bool, at: (i32, i32), size: (usize, usize), vector: Vector) -> bool
+    requires { specs.Within 0 32767 at.0 × specs.Within 0 32767 at.1 }
+{
+    let (whole, part, before, furthest) = if chroma { (3u32, 7i16, 1, 36) } else { (2, 3, 3, 72) };
+    let x = (at.0 + (vector.x as i32 >> whole)).max(-furthest).min(layout.width() as i32 + 2);
+    let y = (at.1 + (vector.y as i32 >> whole)).max(-furthest).min(layout.height() as i32 + 2);
+    let Some(from) = layout.at(x - before, y - before) else { return false };
+    let area = Area { stride: layout.stride() as usize, at: from, width: size.0, height: size.1 };
+    let (across, down) = ((vector.x & part) as u8, (vector.y & part) as u8);
+    if chroma { mc::chroma_direct(dst, dst_at, dst_stride, rows, src, area, across, down) } else { mc::luma_direct(dst, dst_at, dst_stride, rows, src, area, across, down) }
 }
 
 /// The samples of a block at `(x, y)` that moves by a vector. Beyond the picture they are those at its edge, so a block that is all out

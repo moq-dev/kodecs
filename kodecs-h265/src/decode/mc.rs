@@ -1,6 +1,8 @@
 //! The kernels of inter prediction, for tests to compare with their scalar twins.
 
-pub use crate::api::{Area, Weight, average, chroma, luma, scalar_blend, scalar_chroma, scalar_luma, weigh};
+pub use crate::api::{
+	Area, Weight, average, chroma, chroma_direct, luma, luma_direct, scalar_blend, scalar_chroma, scalar_luma, weigh,
+};
 
 #[cfg(any(test, all(fuzzing, mir2rs_test_sets)))]
 pub(crate) mod check;

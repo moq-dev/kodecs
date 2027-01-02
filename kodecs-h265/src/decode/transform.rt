@@ -5,7 +5,8 @@ use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
 
 use crate::scaling::ScalingLists;
 
-use super::lanes::transposed;
+use super::ctu::Coefficient;
+use super::lanes::transpose_pair;
 use super::scans;
 
 /// The left half of `transMatrix` (8.6.4.2). The right half mirrors it, with the signs of the odd rows changed. A smaller transform
@@ -44,9 +45,6 @@ const COSINES: [[i32; 16]; 32] = [
     [9, -25, 43, -57, 70, -80, 87, -90, 90, -87, 80, -70, 57, -43, 25, -9],
     [4, -13, 22, -31, 38, -46, 54, -61, 67, -73, 78, -82, 85, -88, 90, -90],
 ];
-
-/// The matrix of (8-314).
-const SINES: [[i32; 4]; 4] = [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]];
 
 /// `levelScale`.
 const LEVELS: [i64; 6] = [40, 45, 51, 57, 64, 72];
@@ -137,22 +135,32 @@ pub struct Block {
     /// Where the coefficients end.
     across: usize,
     down: usize,
-    ghost sized: { (2 ≤ log2_size) × (log2_size ≤ 5) },
+    /// How many rows of `rows` may hold non-zero values.
+    dirty: usize,
+    /// Uniform residual for a DC-only cosine block.
+    dc: Option<i16>,
+    ghost sized: { (2 ≤ log2_size) × (log2_size ≤ 5) × (down ≤ 32) × (dirty ≤ 32) },
 }
 
 impl Block {
     pub fn new() -> Block {
-        Block { rows: [[0; 32]; 32], log2_size: 2, across: 0, down: 0 }
+        Block { rows: [[0; 32]; 32], log2_size: 2, across: 0, down: 0, dirty: 0, dc: None }
     }
 
     /// Starts a block of `2^log2_size` samples, from 4 to 32, without coefficients.
     pub fn start(&mut self, log2_size: u32) {
-        'rows: for y in 0..1usize << self.log2_size {
-            self.rows[y] = [0; 32];
+        if self.dirty == 1 && self.across <= 1 {
+            self.rows[0][0] = 0;
+        } else {
+            'rows: for y in 0..self.dirty {
+                self.rows[y] = [0; 32];
+            }
         }
         self.log2_size = log2_size.max(2).min(5);
         self.across = 0;
         self.down = 0;
+        self.dirty = 0;
+        self.dc = None;
     }
 
     /// Sets the coefficient at `y << 5 | x`, or the residual of a bypassed unit.
@@ -166,6 +174,8 @@ impl Block {
         self.rows[y][x] = value;
         self.across = self.across.max(x + 1);
         self.down = self.down.max(y + 1);
+        self.dirty = self.dirty.max(y + 1);
+        self.dc = None;
     }
 
     /// Scales a level (8-309) and sets its coefficient. `qp` is `qP`, and `factor` is 16 without scaling lists.
@@ -178,18 +188,93 @@ impl Block {
         self.set(at, scaled.max(-32768).min(32767) as i16);
     }
 
+    /// Scales and places a slice of levels with loop-invariant QP scaling.
+    #[inline]
+    pub fn fill(&mut self, levels: &[Coefficient], factors: Option<&Factors>, matrix: usize, qp: u8, bypass: bool) {
+        let log2_size = self.log2_size;
+        let mut across = self.across;
+        let mut down = self.down;
+        if bypass {
+            'bypass: for i in 0..levels.len() {
+                let level = levels[i];
+                let (x, y) = ((level.at & 31) as usize, (level.at >> 5 & 31) as usize);
+                if x >> log2_size != 0 || y >> log2_size != 0 {
+                    continue;
+                }
+                self.rows[y][x] = level.value;
+                across = across.max(x + 1);
+                down = down.max(y + 1);
+            }
+        } else {
+            let qp = qp.min(51);
+            let scale = LEVELS[(qp % 6) as usize] << (qp / 6) as u32;
+            match factors {
+                None => {
+                    // With factor == 16, 16 * scale / 2^(log2_size + 3) == scale / 2^(log2_size - 1).
+                    // Max |level * scale| = 32768 * 14592 < 2^29, fitting in i32.
+                    let scale = scale as i32;
+                    let shift = log2_size - 1;
+                    let round = 1i32 << (shift - 1);
+                    'flat: for i in 0..levels.len() {
+                        let level = levels[i];
+                        let (x, y) = ((level.at & 31) as usize, (level.at >> 5 & 31) as usize);
+                        if x >> log2_size != 0 || y >> log2_size != 0 {
+                            continue;
+                        }
+                        let scaled = ((level.value as i32).wrapping_mul(scale).wrapping_add(round)) >> shift;
+                        self.rows[y][x] = scaled.max(-32768).min(32767) as i16;
+                        across = across.max(x + 1);
+                        down = down.max(y + 1);
+                    }
+                }
+                Some(factors) => {
+                    let shift = log2_size + 3;
+                    let round = 1i64 << (shift - 1);
+                    'scaled: for i in 0..levels.len() {
+                        let level = levels[i];
+                        let (x, y) = ((level.at & 31) as usize, (level.at >> 5 & 31) as usize);
+                        if x >> log2_size != 0 || y >> log2_size != 0 {
+                            continue;
+                        }
+                        let factor = factors.at(log2_size, matrix, level.at) as i64;
+                        let scaled = (level.value as i64).wrapping_mul(factor).wrapping_mul(scale).wrapping_add(round) >> shift;
+                        self.rows[y][x] = scaled.max(-32768).min(32767) as i16;
+                        across = across.max(x + 1);
+                        down = down.max(y + 1);
+                    }
+                }
+            }
+        }
+        self.across = across;
+        self.down = down.min(32);
+        self.dirty = self.dirty.max(self.down);
+        self.dc = None;
+    }
+
     /// Makes the residual of the coefficients.
     pub fn invert(&mut self, kind: Kind) {
+        self.dc = None;
         match kind {
             Kind::Bypass => {}
             Kind::Skip => self.skip(),
-            Kind::Sine => self.transform::<4, 4>(true),
-            Kind::Cosine => match self.log2_size {
-                2 => self.transform::<4, 4>(false),
-                3 => self.transform::<8, 8>(false),
-                4 => self.transform::<16, 8>(false),
-                _ => self.transform::<32, 8>(false),
-            },
+            Kind::Sine => self.idst4(),
+            Kind::Cosine => {
+                if self.across <= 1 && self.down <= 1 {
+                    if self.across == 0 || self.down == 0 {
+                        self.dc = Some(0);
+                    } else {
+                        let col = ((self.rows[0][0] as i32 * 64 + 64) >> 7).max(-32768).min(32767);
+                        self.dc = Some(((col * 64 + 2048) >> 12) as i16);
+                    }
+                    return;
+                }
+                match self.log2_size {
+                    2 => self.idct4(),
+                    3 => self.idct8(),
+                    4 => self.idct16(),
+                    _ => self.idct32(),
+                }
+            }
         }
     }
 
@@ -201,24 +286,110 @@ impl Block {
         }
     }
 
-    #[inline(always)]
-    fn transform<const N: usize, const L: usize>(&mut self, sine: bool)
-    where
-        LaneCount<N>: SupportedLaneCount,
-        LaneCount<L>: SupportedLaneCount,
-        requires { ((N ≡ 4) × (L ≡ 4)) ⊎ (((N ≡ 8) × (L ≡ 8)) ⊎ (((N ≡ 16) × (L ≡ 8)) ⊎ ((N ≡ 32) × (L ≡ 8)))) }
-    {
-        let mut rows = [[0i16; N]; N];
-        'load: for y in 0..N {
-            rows[y] = copy_chunk_at::<i16, N>(&self.rows[y], 0);
+    fn idst4(&mut self) {
+        let mut r = [i32x4::splat(0); 4];
+        'load: for y in 0..4usize {
+            r[y] = i16x4::from_array(copy_chunk_at(&self.rows[y], 0)).cast();
         }
-        let columns = pass::<N, L>(&rows, self.across, self.down, sine, 7);
-        // The second transform is of the rows, of which a column was 0 if it had no coefficient.
-        let turned = pass::<N, L>(&transposed(&columns), N, self.across, sine, 12);
-        let rows = transposed(&turned);
-        'store: for y in 0..N {
-            *chunk_at_mut::<i16, N>(&mut self.rows[y], 0) = rows[y];
+        'pass: for p in 0..2usize {
+            r = transpose4(dst4_pass(r, if p == 0 { 7 } else { 12 }));
         }
+        'store: for y in 0..4usize {
+            *chunk_at_mut::<i16, 4>(&mut self.rows[y], 0) = r[y].cast::<i16>().to_array();
+        }
+        self.dirty = self.dirty.max(4);
+        self.across = self.across.max(4);
+    }
+
+    fn idct4(&mut self) {
+        let mut r = [i32x4::splat(0); 4];
+        'load: for y in 0..4usize {
+            r[y] = i16x4::from_array(copy_chunk_at(&self.rows[y], 0)).cast();
+        }
+        'pass: for p in 0..2usize {
+            r = transpose4(dct4_pass(r, if p == 0 { 7 } else { 12 }));
+        }
+        'store: for y in 0..4usize {
+            *chunk_at_mut::<i16, 4>(&mut self.rows[y], 0) = r[y].cast::<i16>().to_array();
+        }
+        self.dirty = 4;
+        self.across = 4;
+    }
+
+    fn idct8(&mut self) {
+        let mut r = [i16x8::splat(0); 8];
+        'load: for y in 0..self.down.min(8) {
+            r[y] = i16x8::from_array(copy_chunk_at(&self.rows[y], 0));
+        }
+        'pass: for p in 0..2usize {
+            let (limit, shift) = if p == 0 { (self.down, 7) } else { (self.across, 12) };
+            r = transpose8(dct8_pass(r, limit, shift));
+        }
+        'store: for y in 0..8usize {
+            *chunk_at_mut::<i16, 8>(&mut self.rows[y], 0) = r[y].to_array();
+        }
+        self.dirty = 8;
+        self.across = 8;
+    }
+
+    fn idct16(&mut self) {
+        let mut mid = [[0i16; 16]; 16];
+        let down = self.down.min(16);
+        let across = self.across.min(16);
+        'pass1: for group in 0..2usize {
+            let at = group * 8;
+            if at >= across {
+                break;
+            }
+            let mut r = [i16x8::splat(0); 16];
+            'load: for y in 0..down {
+                r[y] = i16x8::from_array(copy_chunk_at(&self.rows[y], at));
+            }
+            let rows = dct16_pass_transposed(&r, down, 7);
+            'store: for c in 0..8usize {
+                mid[at + c] = rows[c].to_array();
+            }
+        }
+        'pass2: for group in 0..2usize {
+            let at = group * 8;
+            let mut r = [i16x8::splat(0); 16];
+            'load: for y in 0..across {
+                r[y] = i16x8::from_array(copy_chunk_at(&mid[y], at));
+            }
+            let rows = dct16_pass_transposed(&r, across, 12);
+            'store: for c in 0..8usize {
+                *chunk_at_mut::<i16, 16>(&mut self.rows[at + c], 0) = rows[c].to_array();
+            }
+        }
+        self.dirty = 16;
+        self.across = 16;
+    }
+
+    fn idct32(&mut self) {
+        let mut mid = [[0i16; 32]; 32];
+        let down = self.down.min(32);
+        let across = self.across.min(32);
+        'pass1: for group in 0..4usize {
+            let at = group * 8;
+            if at >= across {
+                break;
+            }
+            let (first, second) = dct32_pass_transposed(&self.rows, at, down, 7);
+            'store: for c in 0..8usize {
+                *chunk_at_mut::<i16, 16>(&mut mid[at + c], 0) = first[c].to_array();
+                *chunk_at_mut::<i16, 16>(&mut mid[at + c], 16) = second[c].to_array();
+            }
+        }
+        'pass2: for group in 0..4usize {
+            let at = group * 8;
+            let (first, second) = dct32_pass_transposed(&mid, at, across, 12);
+            'store: for c in 0..8usize {
+                *chunk_at_mut::<i16, 16>(&mut self.rows[at + c], 0) = first[c].to_array();
+                *chunk_at_mut::<i16, 16>(&mut self.rows[at + c], 16) = second[c].to_array();
+            }
+        }
+        self.dirty = 32;
+        self.across = 32;
     }
 
     /// Adds the residual to the prediction, which the first row of `samples` starts (8.6.7). It is `false` if they don't have the block,
@@ -244,6 +415,18 @@ impl Block {
         if stride < N || stride > 65535 || samples.len() < (N - 1) * stride + N {
             return false;
         }
+        if let Some(dc) = self.dc {
+            if dc == 0 {
+                return true;
+            }
+            let residual = Simd::<i16, N>::splat(dc);
+            'rows: for y in 0..N {
+                let predicted = Simd::<u8, N>::from_array(copy_chunk_at(samples, y * stride)).cast::<i16>();
+                let sum = predicted.saturating_add(residual).simd_max(Simd::splat(0)).simd_min(Simd::splat(255));
+                *chunk_at_mut::<u8, N>(samples, y * stride) = sum.cast::<u8>().to_array();
+            }
+            return true;
+        }
         'rows: for y in 0..N {
             let residual = Simd::<i16, N>::from_array(copy_chunk_at(&self.rows[y], 0));
             let predicted = Simd::<u8, N>::from_array(copy_chunk_at(samples, y * stride)).cast::<i16>();
@@ -254,84 +437,368 @@ impl Block {
     }
 }
 
-/// Transforms each column (8.6.4.2), rounds, and shifts to 16 bits. The coefficients are in the first `across` columns and `down` rows.
+/// 4x4 transpose in 128-bit registers.
 #[inline(always)]
-fn pass<const N: usize, const L: usize>(from: &[[i16; N]; N], across: usize, down: usize, sine: bool, shift: i32) -> [[i16; N]; N]
-where
-    LaneCount<L>: SupportedLaneCount,
-    requires { ((N ≡ 4) × (L ≡ 4)) ⊎ (((N ≡ 8) × (L ≡ 8)) ⊎ (((N ≡ 16) × (L ≡ 8)) ⊎ ((N ≡ 32) × (L ≡ 8)))) }
+fn transpose4(r: [i32x4; 4]) -> [i32x4; 4] {
+    let (a0, a1) = r[0].interleave(r[2]);
+    let (a2, a3) = r[1].interleave(r[3]);
+    let (b0, b1) = a0.interleave(a2);
+    let (b2, b3) = a1.interleave(a3);
+    [b0, b1, b2, b3]
+}
+
+/// 8x8 transpose in 128-bit registers.
+#[inline(always)]
+fn weave8(s: [i16x8; 8]) -> [i16x8; 8] {
+    let (a, b) = s[0].interleave(s[4]);
+    let (c, d) = s[1].interleave(s[5]);
+    let (e, f) = s[2].interleave(s[6]);
+    let (g, h) = s[3].interleave(s[7]);
+    [a, b, c, d, e, f, g, h]
+}
+
+#[inline(always)]
+fn transpose8(s: [i16x8; 8]) -> [i16x8; 8] { weave8(weave8(weave8(s))) }
+
+#[inline(always)]
+fn join_i16x8(lo: i16x8, hi: i16x8) -> i16x16 {
+    let mut both = [0i16; 16];
+    *chunk_at_mut(&mut both, 0) = lo.to_array();
+    *chunk_at_mut(&mut both, 8) = hi.to_array();
+    i16x16::from_array(both)
+}
+
+#[inline(always)]
+fn round_clamp8(v: i32x8, round: i32x8, sh: i32x8) -> i16x8 {
+    ((v + round) >> sh).simd_max(i32x8::splat(-32768)).simd_min(i32x8::splat(32767)).cast()
+}
+
+/// 4-point inverse DST-VII pass (8-314), rounded, shifted, and clamped to 16 bits in i32 lanes.
+#[inline(always)]
+fn dst4_pass(r: [i32x4; 4], shift: i32) -> [i32x4; 4]
     requires { (pos 1 ≤ℤ shift) × (shift ≤ℤ pos 12) }
 {
-    let mut out = [[0i16; N]; N];
-    let round = Simd::<i32, L>::splat(1i32 << (shift - 1));
-    let shift = Simd::<i32, L>::splat(shift);
-    'groups: for group in 0..N / L {
-        let at = group * L;
-        if at >= across {
-            break;
-        }
-        let mut rows = [Simd::<i32, L>::splat(0); N];
-        'load: for y in 0..down.min(N) {
-            rows[y] = Simd::from_array(copy_chunk_at::<i16, L>(&from[y], at)).cast();
-        }
-        let sums = if sine { sines(&rows) } else { cosines(&rows, down) };
-        'store: for y in 0..N {
-            // No sum leaves 32 bits: it has at most 32 products of 16 and 7 bits.
-            let value = (sums[y] + round) >> shift;
-            let value = value.simd_max(Simd::splat(-32768)).simd_min(Simd::splat(32767));
-            *chunk_at_mut::<i16, L>(&mut out[y], at) = value.cast::<i16>().to_array();
-        }
-    }
-    out
+    let round = i32x4::splat(1i32 << (shift - 1));
+    let sh = i32x4::splat(shift);
+    let (lo, hi) = (i32x4::splat(-32768), i32x4::splat(32767));
+    let (c29, c55, c74) = (i32x4::splat(29), i32x4::splat(55), i32x4::splat(74));
+    let s02 = r[0] + r[2];
+    let s23 = r[2] + r[3];
+    let d03 = r[0] - r[3];
+    let t1 = r[1] * c74;
+    let finish = |v: i32x4| ((v + round) >> sh).simd_max(lo).simd_min(hi);
+    [
+        finish(s02 * c29 + s23 * c55 + t1),
+        finish(d03 * c55 - s23 * c29 + t1),
+        finish((r[0] - r[2] + r[3]) * c74),
+        finish(s02 * c55 + d03 * c29 - t1),
+    ]
 }
 
-/// The inverse DST-VII of 4 rows.
+/// 4-point inverse DCT pass.
 #[inline(always)]
-fn sines<const N: usize, const L: usize>(rows: &[Simd<i32, L>; N]) -> [Simd<i32, L>; N]
-where
-    LaneCount<L>: SupportedLaneCount,
-    requires { 4 ≤ N }
+fn dct4_pass(r: [i32x4; 4], shift: i32) -> [i32x4; 4]
+    requires { (pos 1 ≤ℤ shift) × (shift ≤ℤ pos 12) }
 {
-    let mut out = [Simd::<i32, L>::splat(0); N];
-    'columns: for x in 0..4usize {
-        out[x] = rows[0] * Simd::splat(SINES[0][x])
-            + rows[1] * Simd::splat(SINES[1][x])
-            + rows[2] * Simd::splat(SINES[2][x])
-            + rows[3] * Simd::splat(SINES[3][x]);
-    }
-    out
+    let round = i32x4::splat(1i32 << (shift - 1));
+    let sh = i32x4::splat(shift);
+    let (lo, hi) = (i32x4::splat(-32768), i32x4::splat(32767));
+    let e0 = (r[0] + r[2]) << i32x4::splat(6);
+    let e1 = (r[0] - r[2]) << i32x4::splat(6);
+    let o0 = r[1] * i32x4::splat(83) + r[3] * i32x4::splat(36);
+    let o1 = r[1] * i32x4::splat(36) - r[3] * i32x4::splat(83);
+    let finish = |v: i32x4| ((v + round) >> sh).simd_max(lo).simd_min(hi);
+    [finish(e0 + o0), finish(e1 + o1), finish(e1 - o1), finish(e0 - o0)]
 }
 
-/// The inverse DCT of `N` rows, of which only the first `down` aren't 0. The even rows of a transform are one of half the size, which the
-/// odd ones add to on the left and subtract from on the right.
+/// 4-point even part on 8 columns at once.
 #[inline(always)]
-fn cosines<const N: usize, const L: usize>(rows: &[Simd<i32, L>; N], down: usize) -> [Simd<i32, L>; N]
-where
-    LaneCount<L>: SupportedLaneCount,
-    requires { ((N ≡ 4) ⊎ (N ≡ 8)) ⊎ ((N ≡ 16) ⊎ (N ≡ 32)) }
+fn dct4_even8(r0: i32x8, r1: i32x8, r2: i32x8, r3: i32x8) -> [i32x8; 4] {
+    let e0 = (r0 + r2) << i32x8::splat(6);
+    let e1 = (r0 - r2) << i32x8::splat(6);
+    let o0 = r1 * i32x8::splat(83) + r3 * i32x8::splat(36);
+    let o1 = r1 * i32x8::splat(36) - r3 * i32x8::splat(83);
+    [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+}
+
+/// 8-point even part on 8 columns at once.
+#[inline(always)]
+fn dct8_even8(r: [i32x8; 8]) -> [i32x8; 8] {
+    let e = dct4_even8(r[0], r[2], r[4], r[6]);
+    let (o1, o3, o5, o7) = (r[1], r[3], r[5], r[7]);
+    let w0 = o1 * i32x8::splat(89) + o3 * i32x8::splat(75) + o5 * i32x8::splat(50) + o7 * i32x8::splat(18);
+    let w1 = o1 * i32x8::splat(75) - o3 * i32x8::splat(18) - o5 * i32x8::splat(89) - o7 * i32x8::splat(50);
+    let w2 = o1 * i32x8::splat(50) - o3 * i32x8::splat(89) + o5 * i32x8::splat(18) + o7 * i32x8::splat(75);
+    let w3 = o1 * i32x8::splat(18) - o3 * i32x8::splat(50) + o5 * i32x8::splat(75) - o7 * i32x8::splat(89);
+    [e[0] + w0, e[1] + w1, e[2] + w2, e[3] + w3, e[3] - w3, e[2] - w2, e[1] - w1, e[0] - w0]
+}
+
+/// 8-point inverse DCT pass on 8 columns, returning 8 i16x8 rows.
+#[inline(always)]
+fn dct8_pass(r: [i16x8; 8], down: usize, shift: i32) -> [i16x8; 8]
+    requires { (pos 1 ≤ℤ shift) × (shift ≤ℤ pos 12) }
 {
-    let mut out = [Simd::<i32, L>::splat(0); N];
-    let (first, middle) = (rows[0] * Simd::splat(64), rows[N / 2] * Simd::splat(64));
-    out[0] = first + middle;
-    out[1] = first - middle;
-    'halves: for log2_half in 1..5u32 {
-        let half = 1usize << log2_half;
-        if half >= N {
-            break;
-        }
-        let even = out;
-        'columns: for x in 0..half {
-            let mut odd = Simd::<i32, L>::splat(0);
-            'rows: for i in 0..half {
-                let y = (2 * i + 1) * (N / 2 >> log2_half);
-                if y >= down || y >= N {
-                    break;
-                }
-                odd = odd + rows[y] * Simd::splat(COSINES[(2 * i + 1) * (16 >> log2_half) & 31][x & 15]);
-            }
-            out[x] = even[x] + odd;
-            out[2 * half - 1 - x] = even[x] - odd;
-        }
+    let round = i32x8::splat(1i32 << (shift - 1));
+    let sh = i32x8::splat(shift);
+    let e = dct4_even8(r[0].cast(), r[2].cast(), r[4].cast(), r[6].cast());
+    if down <= 1 {
+        return [
+            round_clamp8(e[0], round, sh),
+            round_clamp8(e[1], round, sh),
+            round_clamp8(e[2], round, sh),
+            round_clamp8(e[3], round, sh),
+            round_clamp8(e[3], round, sh),
+            round_clamp8(e[2], round, sh),
+            round_clamp8(e[1], round, sh),
+            round_clamp8(e[0], round, sh),
+        ];
     }
-    out
+    let (o1, o3, o5, o7): (i32x8, i32x8, i32x8, i32x8) = (r[1].cast(), r[3].cast(), r[5].cast(), r[7].cast());
+    let w0 = o1 * i32x8::splat(89) + o3 * i32x8::splat(75) + o5 * i32x8::splat(50) + o7 * i32x8::splat(18);
+    let w1 = o1 * i32x8::splat(75) - o3 * i32x8::splat(18) - o5 * i32x8::splat(89) - o7 * i32x8::splat(50);
+    let w2 = o1 * i32x8::splat(50) - o3 * i32x8::splat(89) + o5 * i32x8::splat(18) + o7 * i32x8::splat(75);
+    let w3 = o1 * i32x8::splat(18) - o3 * i32x8::splat(50) + o5 * i32x8::splat(75) - o7 * i32x8::splat(89);
+    [
+        round_clamp8(e[0] + w0, round, sh),
+        round_clamp8(e[1] + w1, round, sh),
+        round_clamp8(e[2] + w2, round, sh),
+        round_clamp8(e[3] + w3, round, sh),
+        round_clamp8(e[3] - w3, round, sh),
+        round_clamp8(e[2] - w2, round, sh),
+        round_clamp8(e[1] - w1, round, sh),
+        round_clamp8(e[0] - w0, round, sh),
+    ]
+}
+
+/// Loads row `y` at column offset `at` into `i32x8`, or zeros if `y >= down`.
+#[inline(always)]
+fn row32(from: &[[i16; 32]; 32], y: usize, at: usize, down: usize) -> i32x8
+    requires { (y < 32) × (at ≤ 24) }
+{
+    if y < down {
+        i16x8::from_array(copy_chunk_at(&from[y], at)).cast()
+    } else {
+        i32x8::splat(0)
+    }
+}
+
+/// 16-point inverse DCT pass on 8 columns, transposed into 8 contiguous 16-element rows.
+fn dct16_pass_transposed(r: &[i16x8; 16], down: usize, shift: i32) -> [i16x16; 8]
+    requires { (down ≤ 16) × (pos 1 ≤ℤ shift) × (shift ≤ℤ pos 12) }
+{
+    let round = i32x8::splat(1i32 << (shift - 1));
+    let sh = i32x8::splat(shift);
+    if down <= 1 {
+        let v = round_clamp8(r[0].cast::<i32>() << i32x8::splat(6), round, sh).to_array();
+        return [
+            i16x16::splat(v[0]), i16x16::splat(v[1]), i16x16::splat(v[2]), i16x16::splat(v[3]),
+            i16x16::splat(v[4]), i16x16::splat(v[5]), i16x16::splat(v[6]), i16x16::splat(v[7]),
+        ];
+    }
+    let e = dct8_even8([
+        r[0].cast(), r[2].cast(), r[4].cast(), r[6].cast(),
+        r[8].cast(), r[10].cast(), r[12].cast(), r[14].cast(),
+    ]);
+    let odd_count = down / 2;
+    let mut o0 = i32x8::splat(0);
+    let mut o1 = i32x8::splat(0);
+    let mut o2 = i32x8::splat(0);
+    let mut o3 = i32x8::splat(0);
+    let mut o4 = i32x8::splat(0);
+    let mut o5 = i32x8::splat(0);
+    let mut o6 = i32x8::splat(0);
+    let mut o7 = i32x8::splat(0);
+    'sum: for i in 0..odd_count {
+        let v: i32x8 = r[2 * i + 1].cast();
+        let c = &COSINES[(2 * i + 1) * 2];
+        o0 = o0 + v * i32x8::splat(c[0]);
+        o1 = o1 + v * i32x8::splat(c[1]);
+        o2 = o2 + v * i32x8::splat(c[2]);
+        o3 = o3 + v * i32x8::splat(c[3]);
+        o4 = o4 + v * i32x8::splat(c[4]);
+        o5 = o5 + v * i32x8::splat(c[5]);
+        o6 = o6 + v * i32x8::splat(c[6]);
+        o7 = o7 + v * i32x8::splat(c[7]);
+    }
+    let lo = [
+        round_clamp8(e[0] + o0, round, sh),
+        round_clamp8(e[1] + o1, round, sh),
+        round_clamp8(e[2] + o2, round, sh),
+        round_clamp8(e[3] + o3, round, sh),
+        round_clamp8(e[4] + o4, round, sh),
+        round_clamp8(e[5] + o5, round, sh),
+        round_clamp8(e[6] + o6, round, sh),
+        round_clamp8(e[7] + o7, round, sh),
+    ];
+    let hi = [
+        round_clamp8(e[7] - o7, round, sh),
+        round_clamp8(e[6] - o6, round, sh),
+        round_clamp8(e[5] - o5, round, sh),
+        round_clamp8(e[4] - o4, round, sh),
+        round_clamp8(e[3] - o3, round, sh),
+        round_clamp8(e[2] - o2, round, sh),
+        round_clamp8(e[1] - o1, round, sh),
+        round_clamp8(e[0] - o0, round, sh),
+    ];
+    transpose_pair([
+        join_i16x8(lo[0], hi[0]),
+        join_i16x8(lo[1], hi[1]),
+        join_i16x8(lo[2], hi[2]),
+        join_i16x8(lo[3], hi[3]),
+        join_i16x8(lo[4], hi[4]),
+        join_i16x8(lo[5], hi[5]),
+        join_i16x8(lo[6], hi[6]),
+        join_i16x8(lo[7], hi[7]),
+    ])
+}
+
+/// 32-point inverse DCT pass on 8 columns, transposed into two halves of 8 contiguous 16-element rows.
+fn dct32_pass_transposed(from: &[[i16; 32]; 32], at: usize, down: usize, shift: i32) -> ([i16x16; 8], [i16x16; 8])
+    requires { (at ≤ 24) × (down ≤ 32) × (pos 1 ≤ℤ shift) × (shift ≤ℤ pos 12) }
+{
+    let round = i32x8::splat(1i32 << (shift - 1));
+    let sh = i32x8::splat(shift);
+    if down <= 1 {
+        let v = round_clamp8(row32(from, 0, at, down) << i32x8::splat(6), round, sh).to_array();
+        let t = [
+            i16x16::splat(v[0]), i16x16::splat(v[1]), i16x16::splat(v[2]), i16x16::splat(v[3]),
+            i16x16::splat(v[4]), i16x16::splat(v[5]), i16x16::splat(v[6]), i16x16::splat(v[7]),
+        ];
+        return (t, t);
+    }
+    // 16-point even half from even rows 0, 2, ..., 30.
+    let e8 = dct8_even8([
+        row32(from, 0, at, down), row32(from, 4, at, down), row32(from, 8, at, down), row32(from, 12, at, down),
+        row32(from, 16, at, down), row32(from, 20, at, down), row32(from, 24, at, down), row32(from, 28, at, down),
+    ]);
+    let even_odd_count = ((down + 1) / 2) / 2;
+    let mut eo0 = i32x8::splat(0);
+    let mut eo1 = i32x8::splat(0);
+    let mut eo2 = i32x8::splat(0);
+    let mut eo3 = i32x8::splat(0);
+    let mut eo4 = i32x8::splat(0);
+    let mut eo5 = i32x8::splat(0);
+    let mut eo6 = i32x8::splat(0);
+    let mut eo7 = i32x8::splat(0);
+    'sum16: for i in 0..even_odd_count {
+        let v: i32x8 = i16x8::from_array(copy_chunk_at(&from[4 * i + 2], at)).cast();
+        let c = &COSINES[(2 * i + 1) * 2];
+        eo0 = eo0 + v * i32x8::splat(c[0]);
+        eo1 = eo1 + v * i32x8::splat(c[1]);
+        eo2 = eo2 + v * i32x8::splat(c[2]);
+        eo3 = eo3 + v * i32x8::splat(c[3]);
+        eo4 = eo4 + v * i32x8::splat(c[4]);
+        eo5 = eo5 + v * i32x8::splat(c[5]);
+        eo6 = eo6 + v * i32x8::splat(c[6]);
+        eo7 = eo7 + v * i32x8::splat(c[7]);
+    }
+    let e16 = [
+        e8[0] + eo0, e8[1] + eo1, e8[2] + eo2, e8[3] + eo3,
+        e8[4] + eo4, e8[5] + eo5, e8[6] + eo6, e8[7] + eo7,
+        e8[7] - eo7, e8[6] - eo6, e8[5] - eo5, e8[4] - eo4,
+        e8[3] - eo3, e8[2] - eo2, e8[1] - eo1, e8[0] - eo0,
+    ];
+    // 32-point odd half in two 8-accumulator sweeps so each odd row is loaded twice instead of 16 times.
+    let odd_count = down / 2;
+    let mut a0 = i32x8::splat(0);
+    let mut a1 = i32x8::splat(0);
+    let mut a2 = i32x8::splat(0);
+    let mut a3 = i32x8::splat(0);
+    let mut a4 = i32x8::splat(0);
+    let mut a5 = i32x8::splat(0);
+    let mut a6 = i32x8::splat(0);
+    let mut a7 = i32x8::splat(0);
+    'sum32_lo: for i in 0..odd_count {
+        let v: i32x8 = i16x8::from_array(copy_chunk_at(&from[2 * i + 1], at)).cast();
+        let c = &COSINES[2 * i + 1];
+        a0 = a0 + v * i32x8::splat(c[0]);
+        a1 = a1 + v * i32x8::splat(c[1]);
+        a2 = a2 + v * i32x8::splat(c[2]);
+        a3 = a3 + v * i32x8::splat(c[3]);
+        a4 = a4 + v * i32x8::splat(c[4]);
+        a5 = a5 + v * i32x8::splat(c[5]);
+        a6 = a6 + v * i32x8::splat(c[6]);
+        a7 = a7 + v * i32x8::splat(c[7]);
+    }
+    let q0 = [
+        round_clamp8(e16[0] + a0, round, sh),
+        round_clamp8(e16[1] + a1, round, sh),
+        round_clamp8(e16[2] + a2, round, sh),
+        round_clamp8(e16[3] + a3, round, sh),
+        round_clamp8(e16[4] + a4, round, sh),
+        round_clamp8(e16[5] + a5, round, sh),
+        round_clamp8(e16[6] + a6, round, sh),
+        round_clamp8(e16[7] + a7, round, sh),
+    ];
+    let q3 = [
+        round_clamp8(e16[7] - a7, round, sh),
+        round_clamp8(e16[6] - a6, round, sh),
+        round_clamp8(e16[5] - a5, round, sh),
+        round_clamp8(e16[4] - a4, round, sh),
+        round_clamp8(e16[3] - a3, round, sh),
+        round_clamp8(e16[2] - a2, round, sh),
+        round_clamp8(e16[1] - a1, round, sh),
+        round_clamp8(e16[0] - a0, round, sh),
+    ];
+    let mut b0 = i32x8::splat(0);
+    let mut b1 = i32x8::splat(0);
+    let mut b2 = i32x8::splat(0);
+    let mut b3 = i32x8::splat(0);
+    let mut b4 = i32x8::splat(0);
+    let mut b5 = i32x8::splat(0);
+    let mut b6 = i32x8::splat(0);
+    let mut b7 = i32x8::splat(0);
+    'sum32_hi: for i in 0..odd_count {
+        let v: i32x8 = i16x8::from_array(copy_chunk_at(&from[2 * i + 1], at)).cast();
+        let c = &COSINES[2 * i + 1];
+        b0 = b0 + v * i32x8::splat(c[8]);
+        b1 = b1 + v * i32x8::splat(c[9]);
+        b2 = b2 + v * i32x8::splat(c[10]);
+        b3 = b3 + v * i32x8::splat(c[11]);
+        b4 = b4 + v * i32x8::splat(c[12]);
+        b5 = b5 + v * i32x8::splat(c[13]);
+        b6 = b6 + v * i32x8::splat(c[14]);
+        b7 = b7 + v * i32x8::splat(c[15]);
+    }
+    let q1 = [
+        round_clamp8(e16[8] + b0, round, sh),
+        round_clamp8(e16[9] + b1, round, sh),
+        round_clamp8(e16[10] + b2, round, sh),
+        round_clamp8(e16[11] + b3, round, sh),
+        round_clamp8(e16[12] + b4, round, sh),
+        round_clamp8(e16[13] + b5, round, sh),
+        round_clamp8(e16[14] + b6, round, sh),
+        round_clamp8(e16[15] + b7, round, sh),
+    ];
+    let q2 = [
+        round_clamp8(e16[15] - b7, round, sh),
+        round_clamp8(e16[14] - b6, round, sh),
+        round_clamp8(e16[13] - b5, round, sh),
+        round_clamp8(e16[12] - b4, round, sh),
+        round_clamp8(e16[11] - b3, round, sh),
+        round_clamp8(e16[10] - b2, round, sh),
+        round_clamp8(e16[9] - b1, round, sh),
+        round_clamp8(e16[8] - b0, round, sh),
+    ];
+    let first = [
+        join_i16x8(q0[0], q1[0]),
+        join_i16x8(q0[1], q1[1]),
+        join_i16x8(q0[2], q1[2]),
+        join_i16x8(q0[3], q1[3]),
+        join_i16x8(q0[4], q1[4]),
+        join_i16x8(q0[5], q1[5]),
+        join_i16x8(q0[6], q1[6]),
+        join_i16x8(q0[7], q1[7]),
+    ];
+    let second = [
+        join_i16x8(q2[0], q3[0]),
+        join_i16x8(q2[1], q3[1]),
+        join_i16x8(q2[2], q3[2]),
+        join_i16x8(q2[3], q3[3]),
+        join_i16x8(q2[4], q3[4]),
+        join_i16x8(q2[5], q3[5]),
+        join_i16x8(q2[6], q3[6]),
+        join_i16x8(q2[7], q3[7]),
+    ];
+    (transpose_pair(first), transpose_pair(second))
 }

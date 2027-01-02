@@ -87,5 +87,4 @@ H.264/H.265 bit-exact conformance.
 ## Related
 
 - [h264-decode-past-ffmpeg](/quest/m2/physics-limits/h264-decode-past-ffmpeg.md) - consumes faster `rbsp` `BitReader` and CABAC `Engine`
-- [h265-decode-simd-kernels](/quest/m2/physics-limits/h265-decode-simd-kernels.md) - consumes faster `rbsp` CABAC `Engine` and zero-copy `unescape`
 - [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) - `mir2rs` `noalias`/`inbounds` metadata

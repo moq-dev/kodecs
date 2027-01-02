@@ -67,10 +67,13 @@ fn extremes_do_not_wrap() {
 	each_vectors(|vectors| {
 		let [mut high, mut low] = [vec![0_i16; 4096], vec![0; 4096]];
 		let mut rows = vec![0_i16; 71 * 64];
-		for (out, is_high, sum) in [(&mut high, true, 33150), (&mut low, false, -16830)] {
+		for (out, is_high, sum, expected_u8) in [(&mut high, true, 33150, 255u8), (&mut low, false, -16830, 0u8)] {
 			let src = check::extreme(area.stride, 71 * 16, is_high);
 			assert!(luma(out, &mut rows, &src, area, 2, 2));
 			assert_eq!(i32::from(out[0]) + 8192, sum, "{vectors:?}");
+			let mut dst = [7_u8; 64];
+			assert!(luma_direct(&mut dst, 0, 8, &mut rows, &src, area, 2, 2));
+			assert_eq!(dst[0], expected_u8, "direct {vectors:?}");
 		}
 		let weights = [Weight { weight: 64, offset: 0 }; 2];
 		for (first, second, bi, wanted) in [
@@ -138,5 +141,28 @@ fn refuses_what_does_not_fit() {
 	assert!(!average(&mut dst, 0, 20, 16, 16, &buffer[1..], &buffer, true));
 	let weights = [Weight { weight: 1, offset: 0 }; 2];
 	assert!(!weigh(&mut dst, 0, 20, 16, 16, &buffer, &buffer, weights, true, 14));
+	let small_area = Area {
+		width: 16,
+		height: 16,
+		..area
+	};
+	assert!(!luma_direct(&mut dst, 1, 20, &mut rows, &src, small_area, 1, 1));
+	assert!(!luma_direct(&mut dst, 0, 20, &mut rows, &src, small_area, 4, 0));
+	assert!(!luma_direct(&mut dst, 0, 20, &mut rows[1..], &src, small_area, 1, 1));
+	assert!(!luma_direct(
+		&mut dst,
+		0,
+		20,
+		&mut rows,
+		&src,
+		Area {
+			width: 15,
+			..small_area
+		},
+		1,
+		1
+	));
+	assert!(!chroma_direct(&mut dst, 0, 20, &mut rows, &src, area, 1, 1));
+	assert!(!chroma_direct(&mut dst, 0, 20, &mut rows, &src, small_area, 8, 0));
 	assert!(dst.iter().all(|&it| it == 9));
 }
