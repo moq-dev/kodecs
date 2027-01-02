@@ -67,14 +67,17 @@ renewal are out of scope.
 
 ## Trust
 
-The wire formats, ring arithmetic, ICE state machine, mux policy, SDP grammar, packet
-demultiplexing, SRTP layout, packet index, nonce and replay window, and the order in which
-a session may connect are native Rattle with checked MIR records, proven to end and never
-panic. STUN, RTP and RTCP never allocate. SRTP reports a failed allocation when a new source
-is first admitted, then has an allocation-free steady state. SDP reports a failed allocation.
+The wire formats, ring and viewer state, ICE credentials/agent/mux routing, SDP grammar,
+packet demultiplexing, codec packetizer/depacketizer state, SRTP layout, sender/receiver
+bookkeeping, packet index, nonce and replay window, and the ICE-to-SRTP session state
+machine are native Rattle with checked MIR records, proven to end and never panic. STUN,
+RTP, RTCP, codec state, ring state, and session transitions never allocate. SRTP reports a
+failed allocation when a new source is first admitted, then has an allocation-free steady
+state. SDP reports a failed allocation.
 
-The Rust shell has no `unsafe` code. It supplies owned buffers, codec-specific
-packetization, the `bytes::Bytes` reference-counted payload storage, and the mux's address index.
+The Rust shell has no `unsafe` code. It supplies owned buffers, the `bytes::Bytes`
+reference-counted payload storage, the mux's address index, and the narrow DTLS/cipher
+adapters.
 
 The cryptography is not proven here. AES, GCM and HMAC-SHA1 come from the pure-Rust
 RustCrypto crates, certificates from `p256` and `x509-cert`, and the DTLS 1.2 and 1.3

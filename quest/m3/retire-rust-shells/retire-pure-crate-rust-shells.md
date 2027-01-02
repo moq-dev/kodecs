@@ -51,7 +51,6 @@ any `specs/Allows.antt` proof or size budget.
 - [kodecs-h265-decoder-and-builders](/quest/m2/shrink-rust-shells/kodecs-h265-decoder-and-builders.md) - moves remaining H.265 logic into `.rt`
 - [kodecs-mpegts-schedule-and-clock](/quest/m2/shrink-rust-shells/kodecs-mpegts-schedule-and-clock.md) - finishes moving MPEG-TS logic into `.rt`
 - [kodecs-srt-remaining-protocol](/quest/m2/shrink-rust-shells/kodecs-srt-remaining-protocol.md) - moves remaining SRT protocol logic into `.rt`
-- [kodecs-webrtc-non-dtls-core](/quest/m2/shrink-rust-shells/kodecs-webrtc-non-dtls-core.md) - moves non-DTLS WebRTC logic into `.rt`
 - [crypto-rind-and-rattle-dtls](/quest/m3/retire-rust-shells/crypto-rind-and-rattle-dtls.md) - removes RustCrypto and `dimpl` shells from SRT and WebRTC
 
 ## Waiting

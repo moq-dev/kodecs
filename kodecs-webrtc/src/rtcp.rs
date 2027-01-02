@@ -54,17 +54,13 @@ fn entries<T>(data: &[u8], width: usize, read: fn(&[u8]) -> Result<T, Error>) ->
 	Ok(values)
 }
 
-const MISSING: i32 = 65536;
-
 /// Bound *aggregate* status expansion across every TWCC member. A short
 /// run-length chunk can describe thousands of missing packets.
 ///
 /// Skips well-framed members of other types (SDES, BYE, REMB, XR), so the result
 /// may be empty.
 pub fn parse_rtcp(mut data: &[u8], mut status_budget: usize) -> Result<Vec<RtcpPacket>, Error> {
-	if data.is_empty() || data.len() > u16::MAX as usize {
-		return Err(Error::Rtcp);
-	}
+	api::validate_compound(data.len())?;
 	let mut result = Vec::new();
 	while !data.is_empty() {
 		let api::Control {
@@ -102,7 +98,7 @@ pub fn parse_rtcp(mut data: &[u8], mut status_budget: usize) -> Result<Vec<RtcpP
 			Kind::Twcc => {
 				let fci = &body[12..];
 				let (timing, count) = api::timing(fci)?;
-				status_budget = status_budget.checked_sub(count as usize).ok_or(Error::Limit)?;
+				status_budget = api::consume_status_budget(status_budget, count)?;
 				let mut values = Vec::new();
 				values
 					.try_reserve_exact(count as usize)
@@ -111,7 +107,7 @@ pub fn parse_rtcp(mut data: &[u8], mut status_budget: usize) -> Result<Vec<RtcpP
 				api::read_deltas(fci, &mut values)?;
 				let mut deltas = Vec::new();
 				deltas.try_reserve_exact(values.len()).map_err(|_| Error::Allocation)?;
-				deltas.extend(values.into_iter().map(|v| (v != MISSING).then_some(v as i16)));
+				deltas.extend(values.into_iter().map(api::delta_from_wire));
 				RtcpPacket::TransportCc {
 					sender,
 					media,
@@ -131,9 +127,6 @@ fn write_entries<T: Copy>(
 	items: &[T],
 	write: fn(&mut [u8], T) -> Result<(), Error>,
 ) -> Result<(), Error> {
-	if items.len() > out.len() / size {
-		return Err(Error::Short);
-	}
 	for (dst, &item) in out.chunks_exact_mut(size).zip(items) {
 		write(dst, item)?;
 	}
@@ -143,43 +136,46 @@ fn write_entries<T: Copy>(
 impl RtcpPacket {
 	/// Write one packet to scratch storage. On error discard all scratch bytes.
 	pub fn write(&self, out: &mut [u8]) -> Result<usize, Error> {
-		if out.len() < 8 {
-			return Err(Error::Short);
-		}
 		let (kind, sender, media, size) = match self {
 			Self::SenderReport { sender, info, reports } => {
+				let size = api::packet_size(Kind::Sr, reports.len(), out.len())?;
 				api::write_sender(&mut out[8..], *info)?;
-				write_entries(&mut out[28..], 24, reports, api::write_report)?;
-				(Kind::Sr, *sender, 0, 28 + 24 * reports.len())
+				write_entries(&mut out[28..size], 24, reports, api::write_report)?;
+				(Kind::Sr, *sender, 0, size)
 			}
 			Self::ReceiverReport { sender, reports } => {
-				write_entries(&mut out[8..], 24, reports, api::write_report)?;
-				(Kind::Rr, *sender, 0, 8 + 24 * reports.len())
+				let size = api::packet_size(Kind::Rr, reports.len(), out.len())?;
+				write_entries(&mut out[8..size], 24, reports, api::write_report)?;
+				(Kind::Rr, *sender, 0, size)
 			}
 			Self::GenericNack { sender, media, lost } => {
-				write_entries(out.get_mut(12..).ok_or(Error::Short)?, 4, lost, api::write_nack)?;
-				(Kind::Nack, *sender, *media, 12 + 4 * lost.len())
+				let size = api::packet_size(Kind::Nack, lost.len(), out.len())?;
+				write_entries(&mut out[12..size], 4, lost, api::write_nack)?;
+				(Kind::Nack, *sender, *media, size)
 			}
-			Self::Pli { sender, media } => (Kind::Pli, *sender, *media, 12),
+			Self::Pli { sender, media } => {
+				let size = api::packet_size(Kind::Pli, 0, out.len())?;
+				(Kind::Pli, *sender, *media, size)
+			}
 			Self::Fir { sender, requests } => {
-				write_entries(out.get_mut(12..).ok_or(Error::Short)?, 8, requests, api::write_fir)?;
-				(Kind::Fir, *sender, 0, 12 + 8 * requests.len())
+				let size = api::packet_size(Kind::Fir, requests.len(), out.len())?;
+				write_entries(&mut out[12..size], 8, requests, api::write_fir)?;
+				(Kind::Fir, *sender, 0, size)
 			}
 			Self::TransportCc {
 				sender,
 				media,
 				feedback,
 			} => {
-				if feedback.deltas.len() > u16::MAX as usize {
-					return Err(Error::Limit);
-				}
+				api::validate_delta_count(feedback.deltas.len())?;
 				let mut values = Vec::new();
 				values
 					.try_reserve_exact(feedback.deltas.len())
 					.map_err(|_| Error::Allocation)?;
-				values.extend(feedback.deltas.iter().map(|v| v.map_or(MISSING, i32::from)));
+				values.extend(feedback.deltas.iter().copied().map(api::delta_to_wire));
 				let n = api::write_deltas(out.get_mut(12..).ok_or(Error::Short)?, feedback.timing, &values)?;
-				(Kind::Twcc, *sender, *media, 12 + n)
+				let size = api::packet_size(Kind::Twcc, n, out.len())?;
+				(Kind::Twcc, *sender, *media, size)
 			}
 		};
 		api::write_control(out, kind, sender, media, size)?;
@@ -188,15 +184,11 @@ impl RtcpPacket {
 }
 
 pub fn write_rtcp_compound(packets: &[RtcpPacket], out: &mut [u8]) -> Result<usize, Error> {
-	if packets.is_empty() {
-		return Err(Error::Rtcp);
-	}
+	api::validate_compound(packets.len())?;
 	let mut used = 0;
 	for packet in packets {
-		used += packet.write(&mut out[used..])?;
-		if used > u16::MAX as usize {
-			return Err(Error::Limit);
-		}
+		let added = packet.write(&mut out[used..])?;
+		used = api::compound_advance(used, added)?;
 	}
 	Ok(used)
 }

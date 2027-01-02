@@ -80,3 +80,16 @@ pub fn write_deltas(out: &mut [u8], t: Timing, deltas: &[i32]) -> Result<usize, 
     for _ in 0..((4 - at % 4) % 4) { put(out, &mut at, &[0])?; }
     Ok(at)
 }
+
+pub fn delta_from_wire(value: i32) -> Option<i16> {
+    if value < -32768 || value > 32767 { None } else { Some(value as i16) }
+}
+
+pub fn delta_to_wire(delta: Option<i16>) -> i32 {
+    match delta { Some(v) => v as i32, None => 65536 }
+}
+
+pub fn validate_delta_count(len: usize) -> Result<(), Error> {
+    if len > 65535 { return Err(Error::Limit); }
+    Ok(())
+}

@@ -1,6 +1,9 @@
 //! What one session may do. Media flows only over a path that the peer consents to, under keys
 //! from a finished handshake with the certificate that was signaled (RFC 8827 section 6.5).
+use crate::demux::{Protocol, demux};
 use crate::ice::IceState;
+use crate::sdp::Setup;
+use crate::wire::Error;
 
 /// Why a session ended. This is final.
 #[non_exhaustive]
@@ -86,5 +89,303 @@ impl Gate {
         if let Some(failure) = self.failure { return SessionState::Failed(failure); }
         if self.ice != IceState::Connected { return SessionState::Connecting; }
         if self.certified && self.keyed && self.finished { SessionState::Connected } else { SessionState::Securing }
+    }
+}
+
+/// Exact monotonic timestamp matching Rust's `Duration` (`secs` + `nanos < 1_000_000_000`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Time {
+    pub secs: u64,
+    pub nanos: u32,
+}
+
+impl Time {
+    fn le(self, other: Time) -> bool {
+        self.secs < other.secs || (self.secs == other.secs && self.nanos <= other.nanos)
+    }
+
+    fn max(self, other: Time) -> Time {
+        if self.le(other) { other } else { self }
+    }
+
+    fn min(self, other: Time) -> Time {
+        if self.le(other) { self } else { other }
+    }
+}
+
+/// How an incoming datagram should be routed by the session shell.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum InputAction {
+    Stun,
+    Dtls,
+    Rtp,
+    Rtcp,
+    Drop(Error),
+}
+
+/// Outcome of passing a DTLS datagram to the external DTLS transport.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DtlsInputOutcome {
+    TimeoutFailed,
+    Accepted,
+    UnrecognizedAuto,
+    Failed,
+}
+
+/// Next step during `Session::poll_transmit`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum TransmitAction {
+    SendReply,
+    PollIce,
+    DtlsTimeout,
+    PollDtls,
+    Done,
+}
+
+/// An event emitted by the narrow DTLS record boundary.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DtlsEvent {
+    Packet(bool),
+    OversizedTooLarge,
+    Timeout(Time),
+    Connected,
+    PeerCert(bool),
+    Keys(bool),
+    CloseNotify,
+    Other,
+}
+
+/// What the DTLS poll loop should do next after handling one event.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DtlsPollDecision {
+    EmitPacket,
+    Continue,
+    Done,
+}
+
+/// Error from `SessionCore::begin_poll`: either a non-fatal call error or terminal failure.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum PollError {
+    Packet(Error),
+    Failed(SessionFailure),
+}
+
+/// Peer-connection phase transitions, deadline selection, and input/transmit routing.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SessionCore {
+    gate: Gate,
+    active: bool,
+    mtu: usize,
+    dirty: bool,
+    closing: bool,
+    has_reply: bool,
+    has_srtp: bool,
+    dtls_deadline: Option<Time>,
+    now: Time,
+}
+
+/// The largest peer certificate allowed, far above any self-signed one.
+const MAX_CERTIFICATE: usize = 65536;
+
+pub fn certificate_room_allowed(needed: usize) -> bool {
+    needed <= MAX_CERTIFICATE
+}
+
+impl SessionCore {
+    pub fn new(now: Time, setup: Setup, mtu: usize) -> Result<SessionCore, Error> {
+        let active = match setup {
+            Setup::Active => true,
+            Setup::Passive => false,
+            Setup::ActPass => return Err(Error::Credentials),
+        };
+        if mtu < 592 || mtu > 65507 { return Err(Error::Limit); }
+        Ok(SessionCore {
+            gate: Gate::new(),
+            active,
+            mtu,
+            dirty: true,
+            closing: false,
+            has_reply: false,
+            has_srtp: false,
+            dtls_deadline: Some(now),
+            now,
+        })
+    }
+
+    pub fn is_active(&self) -> bool { self.active }
+
+    pub fn now(&self) -> Time { self.now }
+
+    pub fn state(&self) -> SessionState { self.gate.state() }
+
+    pub fn verdict(&self) -> Result<(), SessionFailure> {
+        match self.gate.state() {
+            SessionState::Failed(failure) => Err(failure),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check that the session is still alive and advance its monotonic clock.
+    pub fn begin_step(&mut self, now: Time) -> Result<Time, SessionFailure> {
+        self.verdict()?;
+        self.now = self.now.max(now);
+        Ok(self.now)
+    }
+
+    pub fn apply_ice(&mut self, ice_state: IceState) -> Result<(), SessionFailure> {
+        self.verdict()?;
+        self.gate.ice(ice_state);
+        self.verdict()
+    }
+
+    /// Demux and route an incoming datagram given the current ICE state and address status.
+    pub fn route_input(
+        &mut self,
+        ice_state: IceState,
+        data: &[u8],
+        proven: bool,
+        selected: bool,
+    ) -> Result<InputAction, SessionFailure> {
+        self.apply_ice(ice_state)?;
+        let Some(protocol) = demux(data) else { return Ok(InputAction::Drop(Error::Protocol)); };
+        if protocol == Protocol::Stun { return Ok(InputAction::Stun); }
+        if !proven { return Ok(InputAction::Drop(Error::Candidate)); }
+        if protocol == Protocol::Dtls {
+            if self.dirty || !selected { return Ok(InputAction::Drop(Error::NotReady)); }
+            return Ok(InputAction::Dtls);
+        }
+        if self.gate.state() != SessionState::Connected || self.closing || !self.has_srtp {
+            return Ok(InputAction::Drop(Error::NotReady));
+        }
+        if protocol == Protocol::Rtp { Ok(InputAction::Rtp) } else { Ok(InputAction::Rtcp) }
+    }
+
+    /// Record whether handling a STUN datagram produced a reply to transmit, and refresh ICE state.
+    pub fn on_stun_result(&mut self, ice_state: IceState, has_reply: bool) -> Result<(), SessionFailure> {
+        if has_reply { self.has_reply = true; }
+        self.apply_ice(ice_state)
+    }
+
+    /// Record the outcome of feeding a DTLS packet to the DTLS engine.
+    /// Returns `Ok(true)` for `Handled`, `Ok(false)` for `Dropped(Protocol)`, or terminal failure.
+    pub fn on_dtls_input(&mut self, outcome: DtlsInputOutcome) -> Result<bool, SessionFailure> {
+        match outcome {
+            DtlsInputOutcome::TimeoutFailed => {
+                self.gate.dtls(DtlsStep::Failed);
+                Err(SessionFailure::Dtls)
+            }
+            DtlsInputOutcome::Accepted => {
+                self.dirty = true;
+                Ok(true)
+            }
+            DtlsInputOutcome::UnrecognizedAuto => {
+                self.dirty = true;
+                Ok(false)
+            }
+            DtlsInputOutcome::Failed => {
+                self.dirty = true;
+                self.gate.dtls(DtlsStep::Failed);
+                Err(SessionFailure::Dtls)
+            }
+        }
+    }
+
+    /// Start `poll_transmit`: validate state, MTU, and prioritize pending STUN replies.
+    pub fn begin_poll(&mut self, ice_state: IceState, out_len: usize) -> Result<TransmitAction, PollError> {
+        if let Err(failure) = self.apply_ice(ice_state) { return Err(PollError::Failed(failure)); }
+        if out_len < self.mtu { return Err(PollError::Packet(Error::Short)); }
+        if self.has_reply {
+            self.has_reply = false;
+            return Ok(TransmitAction::SendReply);
+        }
+        Ok(TransmitAction::PollIce)
+    }
+
+    /// Continue `poll_transmit` when ICE had no check to send: decide DTLS timeout or output poll.
+    pub fn after_ice_poll(&mut self, ice_state: IceState, selected: bool) -> Result<TransmitAction, SessionFailure> {
+        self.apply_ice(ice_state)?;
+        if !selected { return Ok(TransmitAction::Done); }
+        if let Some(dl) = self.dtls_deadline {
+            if dl.le(self.now) {
+                self.dtls_deadline = None;
+                self.dirty = true;
+                return Ok(TransmitAction::DtlsTimeout);
+            }
+        }
+        if self.dirty { return Ok(TransmitAction::PollDtls); }
+        Ok(TransmitAction::Done)
+    }
+
+    pub fn on_dtls_timeout_failed(&mut self) -> SessionFailure {
+        self.gate.dtls(DtlsStep::Failed);
+        SessionFailure::Dtls
+    }
+
+    pub fn is_dirty(&self) -> bool { self.dirty }
+
+    /// Apply one event from the DTLS engine poll loop.
+    pub fn on_dtls_output(&mut self, event: DtlsEvent) -> Result<DtlsPollDecision, SessionFailure> {
+        match event {
+            DtlsEvent::Packet(oversized) => {
+                if !oversized { return Ok(DtlsPollDecision::EmitPacket); }
+                self.gate.dtls(DtlsStep::Failed);
+            }
+            DtlsEvent::OversizedTooLarge => {
+                self.gate.dtls(DtlsStep::Failed);
+                self.verdict()?;
+                return Ok(DtlsPollDecision::Done);
+            }
+            DtlsEvent::Timeout(deadline) => {
+                self.dtls_deadline = Some(deadline);
+                self.dirty = false;
+                self.gate.settle();
+                if self.closing { self.gate.dtls(DtlsStep::Closed); }
+            }
+            DtlsEvent::Connected => self.gate.dtls(DtlsStep::Finished),
+            DtlsEvent::PeerCert(signaled) => self.gate.dtls(DtlsStep::Certificate(signaled)),
+            DtlsEvent::Keys(valid) => {
+                if valid {
+                    self.has_srtp = true;
+                    self.gate.dtls(DtlsStep::Keys);
+                }
+            }
+            DtlsEvent::CloseNotify => self.gate.dtls(DtlsStep::Closed),
+            DtlsEvent::Other => {}
+        }
+        self.verdict()?;
+        if self.dirty { Ok(DtlsPollDecision::Continue) } else { Ok(DtlsPollDecision::Done) }
+    }
+
+    /// Next poll deadline, or `None` once failed.
+    pub fn deadline(&self, selected: bool, ice_deadline: Option<Time>) -> Option<Time> {
+        if self.verdict().is_err() { return None; }
+        if self.has_reply || (selected && self.dirty) { return Some(self.now); }
+        let dtls = if selected { self.dtls_deadline } else { None };
+        match (ice_deadline, dtls) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Start graceful close. Returns `true` if the shell should call `dtls.close()` and `finish_close`.
+    pub fn begin_close(&mut self) -> bool {
+        if self.verdict().is_err() || self.closing { return false; }
+        self.closing = true;
+        self.dirty = true;
+        true
+    }
+
+    pub fn finish_close(&mut self, dtls_close_ok: bool) {
+        if !dtls_close_ok || self.gate.state() != SessionState::Connected {
+            self.gate.dtls(DtlsStep::Closed);
+        }
+    }
+
+    /// Whether media/RTCP may currently be sent over the selected path.
+    pub fn can_send(&mut self, ice_state: IceState, selected: bool) -> Result<bool, SessionFailure> {
+        self.apply_ice(ice_state)?;
+        Ok(selected && self.gate.state() == SessionState::Connected && !self.closing && self.has_srtp)
     }
 }

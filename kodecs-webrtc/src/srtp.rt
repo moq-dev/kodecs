@@ -4,8 +4,9 @@
 //!
 //! An index names one packet of one source for the life of a key, so it never repeats when
 //! sending. Sealing two packets under one nonce would reveal both, and for GCM the key too.
-use crate::rtp::prefix;
-use crate::wire::{Error, short, word};
+use crate::ring::ViewerState;
+use crate::rtp::{one_byte, prefix, write_fixed_header};
+use crate::wire::{Error, put, short, word};
 
 /// How packets are sealed (RFC 5764 section 4.1.2, RFC 7714 section 14.2).
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -255,5 +256,290 @@ impl ReceiverState {
         self.sources.try_push(source).map_err(|_| Error::Allocation)
     }
 
+    pub fn prepare_open(&self, data: &[u8], profile: SrtpProfile, rtcp: bool, salt: [u8; 14], mki: &[u8]) -> Result<OpenPlan, Error> {
+        let at = open_layout(data, profile, rtcp, mki.len())?;
+        let actual_mki = data.get(at.mki..at.mki_end).ok_or(Error::Short)?;
+        if actual_mki != mki { return Err(Error::Authentication); }
+        let index_word = if rtcp {
+            read_word(data.get(at.word..at.mki).ok_or(Error::Short)?)?
+        } else {
+            0
+        };
+        let seq = if rtcp { 0 } else { sequence(data)? };
+        let index = self.prepare(at.ssrc, rtcp, seq, index_word)?;
+        Ok(OpenPlan {
+            sealed: at,
+            index,
+            iv: seal_iv(profile, salt, at.ssrc, index),
+            rollover: rollover(index),
+        })
+    }
+
     pub fn len(&self) -> usize { self.sources.len() }
+}
+
+/// Validate a master salt length for the chosen SRTP profile (12 for GCM, 14 for AES-CM).
+pub fn salt_len(profile: SrtpProfile) -> usize {
+    match profile { SrtpProfile::AeadAes128Gcm => 12, SrtpProfile::Aes128CmSha1_80 => 14 }
+}
+
+pub fn validate_salt(profile: SrtpProfile, len: usize) -> Result<usize, Error> {
+    let expected = salt_len(profile);
+    if len != expected { return Err(Error::Credentials); }
+    Ok(expected)
+}
+
+pub fn validate_mki(len: usize) -> Result<(), Error> {
+    if len > 255 { return Err(Error::Limit); }
+    Ok(())
+}
+
+/// Byte slices inside exported DTLS-SRTP keying material (RFC 5764 section 4.2).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct KeySplit {
+    pub local_key: (usize, usize),
+    pub local_salt: (usize, usize),
+    pub remote_key: (usize, usize),
+    pub remote_salt: (usize, usize),
+}
+
+pub fn split_keying_material(material_len: usize, profile: SrtpProfile, client: bool) -> Result<KeySplit, Error> {
+    let salt: usize = match profile { SrtpProfile::AeadAes128Gcm => 12, SrtpProfile::Aes128CmSha1_80 => 14 };
+    if material_len != 2 * (16 + salt) { return Err(Error::Credentials); }
+    let c_key = (0, 16);
+    let s_key = (16, 32);
+    let c_salt = (32, 32 + salt);
+    let s_salt = (32 + salt, 32 + 2 * salt);
+    if client {
+        Ok(KeySplit { local_key: c_key, local_salt: c_salt, remote_key: s_key, remote_salt: s_salt })
+    } else {
+        Ok(KeySplit { local_key: s_key, local_salt: s_salt, remote_key: c_key, remote_salt: c_salt })
+    }
+}
+
+fn seal_iv(profile: SrtpProfile, salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
+    match profile {
+        SrtpProfile::AeadAes128Gcm => {
+            let [a, b, c, d, e, f, g, h, i, j, k, l] = nonce(salt, ssrc, index);
+            [a, b, c, d, e, f, g, h, i, j, k, l, 0, 0, 0, 0]
+        }
+        SrtpProfile::Aes128CmSha1_80 => counter(salt, ssrc, index),
+    }
+}
+
+/// Everything the Rust cipher needs to open one packet, computed in one Rattle call.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct OpenPlan {
+    pub sealed: Sealed,
+    pub index: u64,
+    pub iv: [u8; 16],
+    pub rollover: [u8; 4],
+}
+
+/// Everything the Rust cipher needs to seal one packet, computed in one Rattle call.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SealPlan {
+    pub sealed: Sealed,
+    pub index: u64,
+    pub iv: [u8; 16],
+    pub rollover: [u8; 4],
+    pub previous: Option<u64>,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct SenderSource { ssrc: u32, index: u64 }
+
+#[derive(Drop)]
+pub struct SenderState {
+    sources: Vec<SenderSource>,
+    control: u32,
+}
+
+impl SenderState {
+    pub fn new() -> SenderState { SenderState { sources: Vec::new(), control: 0 } }
+
+    fn source(&self, ssrc: u32) -> Option<usize>
+        ensures some { (at : _) → result ≡ Some at → at < length self.now.sources }
+    {
+        for i in 0..self.sources.len() {
+            if self.sources[i].ssrc == ssrc { return Some(i); }
+        }
+        None
+    }
+
+    fn admit_rtp(&mut self, ssrc: u32, seq: u16) -> Result<(u64, Option<u64>), Error> {
+        let place = self.source(ssrc);
+        let prev = match place {
+            Some(i) => Some(self.sources[i].index),
+            None => None,
+        };
+        let index = follow(prev, seq)?;
+        if let Some(i) = place {
+            self.sources[i].index = index;
+            return Ok((index, prev));
+        }
+        if self.sources.try_reserve(1).is_err() { return Err(Error::Allocation); }
+        self.sources.try_push(SenderSource { ssrc, index }).map_err(|_| Error::Allocation)?;
+        Ok((index, None))
+    }
+
+    /// Roll back an RTP index admission if the external cipher fails.
+    pub fn rollback_rtp(&mut self, ssrc: u32, previous: Option<u64>) {
+        let Some(i) = self.source(ssrc) else { return };
+        match previous {
+            Some(prev) => self.sources[i].index = prev,
+            None => { self.sources.remove(i); }
+        }
+    }
+
+    /// Roll back an SRTCP control index if the external cipher fails.
+    pub fn rollback_rtcp(&mut self, previous: u32) { self.control = previous; }
+
+    /// Validate layout, sequence, source state, MKI write, and IV in one call.
+    pub fn prepare_rtp(
+        &mut self,
+        buffer: &mut [u8],
+        len: usize,
+        profile: SrtpProfile,
+        salt: [u8; 14],
+        mki: &[u8],
+    ) -> Result<SealPlan, Error> {
+        let clear = buffer.get(..len).ok_or(Error::Short)?;
+        let at = seal_layout(clear, buffer.len(), profile, false, mki.len())?;
+        let seq = sequence(clear)?;
+        let (index, previous) = self.admit_rtp(at.ssrc, seq)?;
+        let mut mki_at = at.mki;
+        if put(buffer, &mut mki_at, mki).is_err() {
+            self.rollback_rtp(at.ssrc, previous);
+            return Err(Error::Short);
+        }
+        Ok(SealPlan {
+            sealed: at,
+            index,
+            iv: seal_iv(profile, salt, at.ssrc, index),
+            rollover: rollover(index),
+            previous,
+        })
+    }
+
+    /// Validate SRTCP layout, advance control index, write SRTCP word + MKI, and compute IV in one call.
+    pub fn prepare_rtcp(
+        &mut self,
+        buffer: &mut [u8],
+        len: usize,
+        profile: SrtpProfile,
+        salt: [u8; 14],
+        mki: &[u8],
+    ) -> Result<SealPlan, Error> {
+        let clear = buffer.get(..len).ok_or(Error::Short)?;
+        let at = seal_layout(clear, buffer.len(), profile, true, mki.len())?;
+        let prev = self.control;
+        let (word_bytes, next) = write_word(prev)?;
+        let mut word_at = at.word;
+        put(buffer, &mut word_at, &word_bytes)?;
+        let mut mki_at = at.mki;
+        put(buffer, &mut mki_at, mki)?;
+        self.control = next;
+        Ok(SealPlan {
+            sealed: at,
+            index: prev as u64,
+            iv: seal_iv(profile, salt, at.ssrc, prev as u64),
+            rollover: [0; 4],
+            previous: Some(prev as u64),
+        })
+    }
+
+    /// One-call fanout send: stamp header, check layout, admit sequence, write MKI, compute IV,
+    /// and advance the viewer cursor. Caller copies payload into `out[sealed.start..sealed.end]`
+    /// (or encrypts directly out-of-place) and runs the cipher.
+    pub fn prepare_fanout_send(
+        &mut self,
+        viewer: &mut ViewerState,
+        profile: SrtpProfile,
+        salt: [u8; 14],
+        mki: &[u8],
+        rtp_profile: u16,
+        timestamp: u32,
+        marker: bool,
+        payload_len: usize,
+        out: &mut [u8],
+    ) -> Result<SealPlan, Error> {
+        if rtp_profile != 0 { one_byte(rtp_profile)?; }
+        let start: usize = if rtp_profile == 0 { 12 } else { 16 };
+        let header = viewer.send_header(timestamp, marker);
+        if header.payload_type > 127 { return Err(Error::Rtp); }
+        let end = start.checked_add(payload_len).ok_or(Error::Limit)?;
+        if end > out.len() { return Err(Error::Short); }
+        let at = sealed(profile, false, header.ssrc, start, end, mki.len())?;
+        if at.len > out.len() { return Err(Error::Short); }
+        let next_viewer = viewer.next_index()?;
+        let (index, previous) = self.admit_rtp(header.ssrc, header.sequence)?;
+        if write_fixed_header(out, header, rtp_profile).is_err() {
+            self.rollback_rtp(header.ssrc, previous);
+            return Err(Error::Short);
+        }
+        let mut mki_at = at.mki;
+        if put(out, &mut mki_at, mki).is_err() {
+            self.rollback_rtp(header.ssrc, previous);
+            return Err(Error::Short);
+        }
+        viewer.set_next(next_viewer);
+        Ok(SealPlan {
+            sealed: at,
+            index,
+            iv: seal_iv(profile, salt, header.ssrc, index),
+            rollover: rollover(index),
+            previous,
+        })
+    }
+
+    /// One-call fanout RTX retransmit: stamp RTX header + OSN, check layout, admit sequence,
+    /// write MKI, compute IV, and advance the RTX sequence. Caller copies payload into
+    /// `out[sealed.start + 2..sealed.end]` and runs the cipher over `out[sealed.start..sealed.end]`.
+    pub fn prepare_fanout_retransmit(
+        &mut self,
+        viewer: &mut ViewerState,
+        osn: u16,
+        profile: SrtpProfile,
+        salt: [u8; 14],
+        mki: &[u8],
+        rtp_profile: u16,
+        timestamp: u32,
+        marker: bool,
+        payload_len: usize,
+        out: &mut [u8],
+    ) -> Result<SealPlan, Error> {
+        if rtp_profile != 0 { one_byte(rtp_profile)?; }
+        let start: usize = if rtp_profile == 0 { 12 } else { 16 };
+        let header = viewer.retransmit_header(timestamp, marker);
+        if header.payload_type > 127 { return Err(Error::Rtp); }
+        let payload_start = start.checked_add(2).ok_or(Error::Limit)?;
+        let end = payload_start.checked_add(payload_len).ok_or(Error::Limit)?;
+        if end > out.len() { return Err(Error::Short); }
+        let at = sealed(profile, false, header.ssrc, start, end, mki.len())?;
+        if at.len > out.len() { return Err(Error::Short); }
+        let (index, previous) = self.admit_rtp(header.ssrc, header.sequence)?;
+        if write_fixed_header(out, header, rtp_profile).is_err() {
+            self.rollback_rtp(header.ssrc, previous);
+            return Err(Error::Short);
+        }
+        let mut osn_at = start;
+        if put(out, &mut osn_at, &osn.to_be_bytes()).is_err() {
+            self.rollback_rtp(header.ssrc, previous);
+            return Err(Error::Short);
+        }
+        let mut mki_at = at.mki;
+        if put(out, &mut mki_at, mki).is_err() {
+            self.rollback_rtp(header.ssrc, previous);
+            return Err(Error::Short);
+        }
+        viewer.advance_retransmit();
+        Ok(SealPlan {
+            sealed: at,
+            index,
+            iv: seal_iv(profile, salt, header.ssrc, index),
+            rollover: rollover(index),
+            previous,
+        })
+    }
 }

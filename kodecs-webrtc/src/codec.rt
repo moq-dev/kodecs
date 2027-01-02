@@ -166,6 +166,125 @@ pub fn packetize_validate(codec: Codec, units: usize, bytes: usize, max_bytes: u
     Ok(())
 }
 
+/// Initial STAP-A / AP aggregate header size for codecs that aggregate whole NAL units, else 0.
+pub fn aggregate_header(codec: Codec) -> usize {
+    if codec == Codec::H265 { 2 } else if codec == Codec::H264 { 1 } else { 0 }
+}
+
+/// Check whether another NAL of `unit_len` fits into an aggregate packet of `current_size` under `mtu`.
+pub fn aggregate_step(current_size: usize, unit_len: usize, mtu: u16) -> Option<usize> {
+    let next = current_size.saturating_add(2).saturating_add(unit_len);
+    if next > mtu as usize { None } else { Some(next) }
+}
+
+/// Buffer size for one fragmented or single-unit RTP payload.
+pub fn fragment_capacity(mtu: u16, unit_len: usize) -> usize {
+    let mtu = mtu as usize;
+    mtu.min(unit_len.saturating_add(3))
+}
+
+/// RTP marker bit for one packetized unit/fragment.
+pub fn packet_marker(codec: Codec, last_unit: bool, at_end: bool, talkspurt: bool) -> bool {
+    if codec == Codec::Opus { talkspurt } else { last_unit && at_end }
+}
+
+/// Stateful frame reassembly tracker across ordered RTP payloads of one frame.
+/// Owns sequence/timestamp/marker continuity, fragmented-unit state, and byte budget.
+#[derive(Clone, Copy, Drop)]
+pub struct Depacketizer {
+    codec: Codec,
+    expected: u16,
+    timestamp: u32,
+    remaining: usize,
+    active: Option<[u8; 2]>,
+    offset: usize,
+    ordinal: usize,
+    first: bool,
+    last: bool,
+    done: bool,
+}
+
+impl Depacketizer {
+    pub fn new(codec: Codec, first_sequence: u16, timestamp: u32, max_bytes: usize) -> Depacketizer {
+        Depacketizer {
+            codec,
+            expected: first_sequence,
+            timestamp,
+            remaining: max_bytes,
+            active: None,
+            offset: 0,
+            ordinal: 0,
+            first: false,
+            last: false,
+            done: true,
+        }
+    }
+
+    pub fn begin_packet(&mut self, sequence: u16, timestamp: u32, marker: bool, first: bool, last: bool) -> Result<(), Error> {
+        if timestamp != self.timestamp || sequence != self.expected || (self.codec != Codec::Opus && marker != last) {
+            return Err(Error::Sequence);
+        }
+        self.expected = next_sequence(self.expected);
+        self.offset = 0;
+        self.ordinal = 0;
+        self.first = first;
+        self.last = last;
+        self.done = false;
+        Ok(())
+    }
+
+    pub fn next_piece(&mut self, data: &[u8]) -> Result<Option<Piece>, Error> {
+        if self.done { return Ok(None); }
+        let piece = unpack(self.codec, data, self.offset, self.ordinal, self.first, self.last)?;
+        let mut remaining = self.remaining;
+        let mut active = self.active;
+        if piece.start {
+            if active.is_some() { return Err(Error::Sequence); }
+            active = Some(piece.prefix);
+            remaining = remaining.checked_sub(piece.len).ok_or(Error::Limit)?;
+        } else if active != Some(piece.prefix) {
+            return Err(Error::Sequence);
+        }
+        let body_len = piece.end.checked_sub(piece.from).ok_or(Error::Payload)?;
+        remaining = remaining.checked_sub(body_len).ok_or(Error::Limit)?;
+        self.remaining = remaining;
+        if piece.finish {
+            self.active = None;
+        } else {
+            self.active = active;
+        }
+        if piece.end == data.len() {
+            self.done = true;
+        } else {
+            self.ordinal = self.ordinal.saturating_add(1);
+            self.offset = piece.end;
+        }
+        Ok(Some(piece))
+    }
+
+    pub fn finish(&self) -> Result<(), Error> {
+        if self.active.is_some() { return Err(Error::Sequence); }
+        Ok(())
+    }
+}
+
+/// Strip an AV1 OBU size field in place (clearing `obu_has_size_field`) or drop TDs/tile lists.
+/// Returns `Ok(None)` when the unit should be dropped, or `Ok(Some(new_len))`.
+pub fn trim_in_place(codec: Codec, buf: &mut [u8]) -> Result<Option<usize>, Error> {
+    let Some((header, body)) = trim(codec, buf)? else { return Ok(None); };
+    let len = buf.len();
+    if body > header {
+        if body > len || header == 0 { return Err(Error::Payload); }
+        let tail = len - body;
+        for i in 0..tail {
+            buf[header + i] = buf[body + i];
+        }
+        buf[0] &= !2; // obu_has_size_field
+        return Ok(Some(header + tail));
+    }
+    Ok(Some(len))
+}
+
 // RFC 6716 sections 3.1 and 3.2. Validate framing without interpreting the coded audio.
 fn opus(payload: &[u8]) -> Result<(), Error> {
     let (&toc, mut data) = payload.split_first().ok_or(Error::Payload)?;

@@ -48,26 +48,26 @@ impl Packetizer {
 			total.checked_add(unit.len()).ok_or(Error::Limit)
 		})?;
 		api::packetize_validate(self.codec, units.len(), total, self.max_bytes.get())?;
-		let nal = matches!(self.codec, Codec::H264 | Codec::H265);
-		let mtu = usize::from(self.mtu.get());
+		let agg_header = api::aggregate_header(self.codec);
+		let mtu = self.mtu.get();
 		let mut packets = Vec::new();
 		let mut i = 0;
 		while i < units.len() {
 			let unit = units[i];
 			// Greedily combine whole NALs only. A fragmented NAL always
 			// occupies its own run of packets.
-			if nal {
-				let mut size = if self.codec == Codec::H265 { 2usize } else { 1 };
+			if agg_header != 0 {
+				let mut size = agg_header;
 				let mut end = i;
 				for n in &units[i..] {
-					size = size.saturating_add(2).saturating_add(n.len());
-					if size > mtu {
+					let Some(next) = api::aggregate_step(size, n.len(), mtu) else {
 						break;
-					}
+					};
+					size = next;
 					end += 1;
 				}
 				if end - i >= 2 {
-					let mut payload = buffer(mtu)?;
+					let mut payload = buffer(usize::from(mtu))?;
 					let mut used = 0;
 					for n in &units[i..end] {
 						used = api::aggregate(&mut payload, used, self.codec == Codec::H265, n)?;
@@ -77,7 +77,7 @@ impl Packetizer {
 						&mut packets,
 						CodecPacket {
 							payload: payload.into(),
-							marker: end == units.len(),
+							marker: api::packet_marker(self.codec, end == units.len(), true, talkspurt),
 							timestamp,
 						},
 					)?;
@@ -87,15 +87,11 @@ impl Packetizer {
 			}
 			let mut offset = 0;
 			while offset < unit.len() {
-				let mut payload = buffer(mtu.min(unit.len().saturating_add(3)))?;
+				let mut payload = buffer(api::fragment_capacity(mtu, unit.len()))?;
 				let (next, size) = api::fragment(self.codec, unit, offset, &mut payload, predicted)?;
 				payload.truncate(size);
 				offset = next;
-				let marker = if self.codec == Codec::Opus {
-					talkspurt
-				} else {
-					i + 1 == units.len() && offset == unit.len()
-				};
+				let marker = api::packet_marker(self.codec, i + 1 == units.len(), offset == unit.len(), talkspurt);
 				push(
 					&mut packets,
 					CodecPacket {
@@ -127,56 +123,29 @@ pub struct Payload<'a> {
 /// the whole VP8 frame or Opus packet. Drops AV1 temporal delimiters and tile lists.
 pub fn depacketize(codec: Codec, packets: &[Payload<'_>], max_bytes: NonZeroUsize) -> Result<Vec<Bytes>, Error> {
 	let initial = packets.first().ok_or(Error::Payload)?;
-	let mut expected = initial.sequence;
-	let mut remaining = max_bytes.get();
+	let mut state = api::Depacketizer::new(codec, initial.sequence, initial.timestamp, max_bytes.get());
 	let mut result = Vec::new();
 	let mut unit = Vec::new();
-	let mut active = None;
 	for (i, p) in packets.iter().enumerate() {
 		let last = i + 1 == packets.len();
-		if p.timestamp != initial.timestamp || p.sequence != expected || (codec != Codec::Opus && p.marker != last) {
-			return Err(Error::Sequence);
-		}
-		expected = api::next_sequence(expected);
-		let mut offset = 0;
-		let mut ordinal = 0;
-		loop {
-			let piece = api::unpack(codec, p.data, offset, ordinal, i == 0, last)?;
+		state.begin_packet(p.sequence, p.timestamp, p.marker, i == 0, last)?;
+		while let Some(piece) = state.next_piece(p.data)? {
 			if piece.start {
-				if active.is_some() {
-					return Err(Error::Sequence);
-				}
-				active = Some(piece.prefix);
-				remaining = remaining.checked_sub(piece.len).ok_or(Error::Limit)?;
 				unit.try_reserve(piece.len).map_err(|_| Error::Allocation)?;
 				unit.extend_from_slice(&piece.prefix[..piece.len]);
-			} else if active != Some(piece.prefix) {
-				return Err(Error::Sequence);
 			}
 			let body = &p.data[piece.from..piece.end];
-			remaining = remaining.checked_sub(body.len()).ok_or(Error::Limit)?;
 			unit.try_reserve(body.len()).map_err(|_| Error::Allocation)?;
 			unit.extend_from_slice(body);
 			if piece.finish {
 				let mut done = std::mem::take(&mut unit);
-				if let Some((header, body)) = api::trim(codec, &done)? {
-					if body > header {
-						done.drain(header..body);
-						done[0] &= !2; // obu_has_size_field
-					}
+				if let Some(trimmed) = api::trim_in_place(codec, &mut done)? {
+					done.truncate(trimmed);
 					push(&mut result, Bytes::from(done))?;
 				}
-				active = None;
 			}
-			if piece.end == p.data.len() {
-				break;
-			}
-			ordinal += 1;
-			offset = piece.end;
 		}
 	}
-	if active.is_some() {
-		return Err(Error::Sequence);
-	}
+	state.finish()?;
 	Ok(result)
 }

@@ -9,7 +9,8 @@
 //! request earns its source a check and one repeat. With the reply that is at most three
 //! datagrams for one, the limit RFC 9000 section 8.1 sets for an unproven address.
 use crate::address::{Address, Path, routable, usable};
-use crate::stun::Role;
+use crate::mux::IceSession;
+use crate::stun::{Binding, Class, IntegrityView, Role, integrity_view, parse_stun, write_stun_prepare};
 use crate::wire::Error;
 
 ghost { from native.List use get_elem? };
@@ -561,4 +562,164 @@ impl Agent {
         }
         false
     }
+
+    /// Apply a verified STUN Binding response (Success or Failure) to this agent.
+    pub fn handle_response(
+        &mut self,
+        now: u64,
+        path: Path,
+        binding: Binding,
+        unsupported: Option<u16>,
+        tie: u64,
+    ) -> Result<(), Error> {
+        if unsupported.is_some() { return Err(Error::Stun); }
+        match binding.error {
+            Some(code) => self.failure(now, path, binding.transaction, code, tie),
+            None => self.success(now, path, binding.transaction),
+        }
+    }
+
+    /// Apply a verified STUN Binding Request and build the reply `Binding`.
+    pub fn handle_request(
+        &mut self,
+        now: u64,
+        path: Path,
+        binding: Binding,
+        unsupported: Option<u16>,
+        reply_room: usize,
+    ) -> Result<Binding, Error> {
+        if reply_room < 76 { return Err(Error::Short); }
+        if unsupported.is_some() {
+            return Ok(Binding {
+                class: Class::Failure,
+                transaction: binding.transaction,
+                priority: None,
+                role: None,
+                use_candidate: false,
+                mapped: None,
+                error: Some(420),
+                unknown: unsupported,
+            });
+        }
+        let Some(priority) = binding.priority else {
+            return Ok(Binding {
+                class: Class::Failure,
+                transaction: binding.transaction,
+                priority: None,
+                role: None,
+                use_candidate: false,
+                mapped: None,
+                error: Some(400),
+                unknown: None,
+            });
+        };
+        let verdict = self.request(now, path, priority, binding.role, binding.use_candidate)?;
+        match verdict {
+            Verdict::Success => Ok(Binding {
+                class: Class::Success,
+                transaction: binding.transaction,
+                priority: None,
+                role: None,
+                use_candidate: false,
+                mapped: Some(path.remote),
+                error: None,
+                unknown: None,
+            }),
+            Verdict::Conflict => Ok(Binding {
+                class: Class::Failure,
+                transaction: binding.transaction,
+                priority: None,
+                role: None,
+                use_candidate: false,
+                mapped: None,
+                error: Some(487),
+                unknown: None,
+            }),
+        }
+    }
+
+    /// Apply a verified STUN Binding Request and write the unsigned reply body into `out`,
+    /// returning the byte offset to sign with MESSAGE-INTEGRITY.
+    pub fn handle_request_reply(
+        &mut self,
+        now: u64,
+        path: Path,
+        binding: Binding,
+        unsupported: Option<u16>,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let reply = self.handle_request(now, path, binding, unsupported, out.len())?;
+        write_stun_prepare(out, reply, &[], true)
+    }
+}
+
+/// How an incoming STUN message should be authenticated and dispatched.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum StunAction { Ignore, VerifyResponse, VerifyRequest }
+
+/// Parsed and classified incoming STUN message ready for HMAC verification.
+#[derive(Clone, Copy, Drop)]
+pub struct IncomingStun {
+    pub action: StunAction,
+    pub binding: Binding,
+    pub unsupported: Option<u16>,
+    pub integrity: Option<IntegrityView>,
+}
+
+pub fn classify_stun(class: Class, username: Option<&[u8]>, expected_incoming: &[u8]) -> Result<StunAction, Error> {
+    if class == Class::Indication { return Ok(StunAction::Ignore); }
+    if class != Class::Request { return Ok(StunAction::VerifyResponse); }
+    match username {
+        Some(actual) if actual == expected_incoming => Ok(StunAction::VerifyRequest),
+        _ => Err(Error::Credentials),
+    }
+}
+
+/// Parse, classify, and prepare integrity verification for an incoming STUN datagram in one call.
+pub fn parse_incoming_stun(data: &[u8], expected_incoming: &[u8]) -> Result<IncomingStun, Error> {
+    let layout = parse_stun(data)?;
+    let username = match layout.username {
+        Some((start, len)) => data.get(start..start.checked_add(len).ok_or(Error::Limit)?),
+        None => None,
+    };
+    let action = classify_stun(layout.binding.class, username, expected_incoming)?;
+    let integrity = match action {
+        StunAction::Ignore => None,
+        StunAction::VerifyResponse | StunAction::VerifyRequest => {
+            Some(integrity_view(data, layout.integrity)?)
+        }
+    };
+    Ok(IncomingStun {
+        action,
+        binding: layout.binding,
+        unsupported: layout.unsupported,
+        integrity,
+    })
+}
+
+/// Derive the transaction ID (prefixing the mux slot when present) and build the outgoing Binding Request.
+pub fn prepare_probe(probe: Probe, random_tx: [u8; 12], session: Option<IceSession>) -> ([u8; 12], Binding) {
+    let mut tx = random_tx;
+    if let Some(session) = session {
+        let [a, b, c, d] = session.slot.to_be_bytes();
+        tx[0] = a;
+        tx[1] = b;
+        tx[2] = c;
+        tx[3] = d;
+    }
+    let transaction = match probe.repeat {
+        Some(repeat) => repeat,
+        None => tx,
+    };
+    let binding = Binding {
+        class: Class::Request,
+        transaction,
+        priority: Some(probe.priority),
+        role: Some(probe.role),
+        use_candidate: probe.nominate,
+        mapped: None,
+        error: None,
+        unknown: None,
+    };
+    (transaction, binding)
 }

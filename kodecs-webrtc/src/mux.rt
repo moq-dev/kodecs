@@ -8,6 +8,7 @@
 //! The shell keeps the index from address to slot, since no map here can both grow fallibly and
 //! shrink without allocating. It holds exactly the addresses that live slots do.
 use crate::address::Address;
+use crate::stun::{Class, parse_stun};
 use crate::wire::Error;
 
 ghost { from native.List use get_elem? };
@@ -22,6 +23,14 @@ pub struct IceSession { pub slot: u32, pub generation: u64 }
 /// Whether the address is now the session's, and the one it gave up for that.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct Learned { pub taken: bool, pub evicted: Option<Address> }
+
+/// How a datagram on a shared port should be routed.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Route {
+    Session(IceSession),
+    Drop,
+    ByAddress,
+}
 
 #[derive(Clone, Copy, Drop)]
 struct Hold { address: Address, proven: bool }
@@ -162,6 +171,48 @@ impl Mux {
         self.place(u32::from_be_bytes([a, b, c, d]))
     }
 
+    /// Classify and route a STUN datagram on a shared port, or signal address-based routing.
+    pub fn route_packet(&self, data: &[u8]) -> Route {
+        let Some(&first) = data.first() else { return Route::ByAddress };
+        if first <= 3 {
+            let Ok(layout) = parse_stun(data) else { return Route::Drop };
+            return match layout.binding.class {
+                Class::Request => {
+                    let Some((start, len)) = layout.username else { return Route::Drop };
+                    let Some(end) = start.checked_add(len) else { return Route::Drop };
+                    let Some(username) = data.get(start..end) else { return Route::Drop };
+                    let mut colon = username.len();
+                    for i in 0..username.len() {
+                        if username[i] == b':' { colon = i; break; }
+                    }
+                    let Some(ours) = username.get(..colon) else { return Route::Drop };
+                    match self.by_fragment(ours) {
+                        Some(session) => Route::Session(session),
+                        None => Route::Drop,
+                    }
+                }
+                Class::Success | Class::Failure => match self.by_transaction(layout.binding.transaction) {
+                    Some(session) => Route::Session(session),
+                    None => Route::Drop,
+                },
+                Class::Indication => Route::ByAddress,
+            };
+        }
+        Route::ByAddress
+    }
+
+    /// Route a datagram in one call given any pre-looked-up address owner slot.
+    pub fn route_datagram(&self, data: &[u8], owner: Option<u32>) -> Option<IceSession> {
+        match self.route_packet(data) {
+            Route::Session(session) => Some(session),
+            Route::Drop => None,
+            Route::ByAddress => match owner {
+                Some(slot) => self.place(slot),
+                None => None,
+            },
+        }
+    }
+
     /// Replace the addresses of a slot, which ends no session.
     fn hold(&mut self, at: u32, held: [Option<Hold>; 16])
         ensures { (other : _) → specs.Holds self.old other → specs.Holds self.new other }
@@ -211,4 +262,52 @@ impl Mux {
         self.hold(session.slot, next);
         Ok(Learned { taken: true, evicted: drop.map(|h| h.address) })
     }
+}
+
+fn valid_ice_token(bytes: &[u8], least: usize) -> bool {
+    if bytes.len() < least || bytes.len() > 256 { return false; }
+    for &b in bytes {
+        if sextet(b).is_none() { return false; }
+    }
+    true
+}
+
+/// Validate RFC 8839 section 5.4 ICE credentials lengths and alphabet.
+pub fn validate_credentials(ufrag: &[u8], password: &[u8]) -> Result<(), Error> {
+    if !valid_ice_token(ufrag, 4) || !valid_ice_token(password, 22) {
+        return Err(Error::Credentials);
+    }
+    Ok(())
+}
+
+/// Validate RFC 5389 section 15.3 combined `ours:theirs` STUN username length.
+pub fn validate_username_pair(ours: &[u8], theirs: &[u8]) -> Result<(), Error> {
+    let total = ours.len().saturating_add(1).saturating_add(theirs.len());
+    if total > 512 { return Err(Error::Credentials); }
+    Ok(())
+}
+
+/// Encode 18 random bytes into a 24-character ICE password.
+pub fn encode_password(random: [u8; 18]) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    for chunk in 0..6 {
+        let base = chunk * 3;
+        let chars = ice_chars([random[base], random[base + 1], random[base + 2]]);
+        let dst = chunk * 4;
+        out[dst] = chars[0];
+        out[dst + 1] = chars[1];
+        out[dst + 2] = chars[2];
+        out[dst + 3] = chars[3];
+    }
+    out
+}
+
+/// Encode 24 random bytes into an 8-character username fragment and 24-character password.
+pub fn credentials_from_random(random: [u8; 24]) -> ([u8; 8], [u8; 24]) {
+    let [a0, a1, a2, b0, b1, b2, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17] = random;
+    let [u0, u1, u2, u3] = ice_chars([a0, a1, a2]);
+    let [u4, u5, u6, u7] = ice_chars([b0, b1, b2]);
+    let ufrag = [u0, u1, u2, u3, u4, u5, u6, u7];
+    let pwd = encode_password([p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17]);
+    (ufrag, pwd)
 }

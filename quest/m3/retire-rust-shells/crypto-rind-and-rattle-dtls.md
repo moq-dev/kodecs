@@ -60,7 +60,6 @@ verification (WebRTC verifies DTLS certificate fingerprints from SDP).
 ## Required
 
 - [kodecs-srt-remaining-protocol](/quest/m2/shrink-rust-shells/kodecs-srt-remaining-protocol.md) - moves SRT protocol orchestration into `.rt` first
-- [kodecs-webrtc-non-dtls-core](/quest/m2/shrink-rust-shells/kodecs-webrtc-non-dtls-core.md) - isolates DTLS/SRTP behind a narrow boundary first
 
 ## Waiting
 

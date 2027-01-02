@@ -2,14 +2,21 @@
 //! extended packet numbers to its independent RTP and RTX sequence spaces.
 use crate::{CodecPacket, Error, Extension, Nack, api, rtp::write_prefix};
 pub use api::Stream;
-use std::{num::NonZeroU16, sync::Arc};
+use std::{fmt, num::NonZeroU16, sync::Arc};
 
-#[derive(Debug)]
 pub struct SharedRing {
 	slots: Vec<Option<CodecPacket>>,
-	capacity: u16,
-	next: u64,
+	state: api::RingState,
 	identity: Arc<()>,
+}
+
+impl fmt::Debug for SharedRing {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SharedRing")
+			.field("capacity", &self.capacity())
+			.field("len", &self.len())
+			.finish_non_exhaustive()
+	}
 }
 
 /// A single logical datagram. Send the header, then the two OSN bytes when present
@@ -21,80 +28,54 @@ pub struct Transmission<'a, 'b> {
 	pub osn: Option<[u8; 2]>,
 }
 
-#[derive(Debug)]
 pub struct ViewerCursor {
 	identity: Arc<()>,
-	media: Stream,
-	rtx: Stream,
-	next: u64,
-	first: u64,
-	offset: u16,
-	time_offset: u32,
+	state: api::ViewerState,
+}
+
+impl fmt::Debug for ViewerCursor {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("ViewerCursor").finish_non_exhaustive()
+	}
 }
 
 impl SharedRing {
 	pub fn capacity(&self) -> usize {
-		self.capacity as usize
+		self.state.capacity()
 	}
 	pub fn len(&self) -> usize {
-		self.slots.iter().filter(|slot| slot.is_some()).count()
+		self.state.len()
 	}
 	pub fn is_empty(&self) -> bool {
-		self.next == 0
+		self.state.is_empty()
 	}
 	/// At most one half-cycle of 16-bit sequence numbers can be retained.
 	pub fn new(capacity: NonZeroU16) -> Result<Self, Error> {
-		let capacity = capacity.get();
-		api::slot(0, capacity)?;
+		let state = api::RingState::new(capacity.get())?;
 		let mut slots = Vec::new();
 		slots
-			.try_reserve_exact(capacity as usize)
+			.try_reserve_exact(state.capacity())
 			.map_err(|_| Error::Allocation)?;
-		slots.resize_with(capacity as usize, || None);
+		slots.resize_with(state.capacity(), || None);
 		Ok(Self {
-			capacity,
 			slots,
-			next: 0,
+			state,
 			identity: Arc::new(()),
 		})
 	}
 
 	pub fn push(&mut self, packet: CodecPacket) -> Result<(), Error> {
-		if packet.payload.is_empty() || packet.payload.len() > 65535 - 14 {
-			return Err(Error::Limit);
-		}
-		let next = api::advance(self.next)?;
-		self.slots[api::slot(self.next, self.capacity)?] = Some(packet);
-		self.next = next;
+		let at = self.state.push(packet.payload.len())?;
+		self.slots[at] = Some(packet);
 		Ok(())
-	}
-
-	fn get(&self, index: u64) -> Result<&CodecPacket, Error> {
-		if index < api::oldest(self.next, self.capacity) || index >= self.next {
-			return Err(Error::Sequence);
-		}
-		self.slots[api::slot(index, self.capacity)?]
-			.as_ref()
-			.ok_or(Error::Sequence)
 	}
 
 	/// Subscribe at the live edge, before publishing the first desired packet.
 	pub fn subscribe(&self, media: Stream, rtx: Stream, time_offset: u32) -> Result<ViewerCursor, Error> {
-		if media.ssrc == rtx.ssrc
-			|| media.payload_type == rtx.payload_type
-			|| media.payload_type > 127
-			|| rtx.payload_type > 127
-		{
-			return Err(Error::Rtp);
-		}
+		let state = self.state.subscribe(media, rtx, time_offset)?;
 		Ok(ViewerCursor {
 			identity: self.identity.clone(),
-			media,
-			rtx,
-			next: self.next,
-			first: self.next,
-			offset: api::offset(self.next, media.first_sequence),
-			time_offset,
+			state,
 		})
 	}
 }
@@ -120,15 +101,40 @@ impl ViewerCursor {
 		Ok(())
 	}
 
+	pub(crate) fn state(&self) -> api::ViewerState {
+		self.state
+	}
+
+	pub(crate) fn state_mut(&mut self) -> &mut api::ViewerState {
+		&mut self.state
+	}
+
+	pub(crate) fn peek_send<'b>(&self, ring: &'b SharedRing) -> Result<Option<&'b CodecPacket>, Error> {
+		self.check(ring)?;
+		let Some(at) = self.state.peek_send(ring.state)? else {
+			return Ok(None);
+		};
+		Ok(Some(ring.slots[at].as_ref().ok_or(Error::Sequence)?))
+	}
+
+	pub(crate) fn peek_retransmit<'b>(
+		&self,
+		ring: &'b SharedRing,
+		sequence: u16,
+	) -> Result<Option<&'b CodecPacket>, Error> {
+		self.check(ring)?;
+		let Some(at) = self.state.peek_retransmit(ring.state, sequence)? else {
+			return Ok(None);
+		};
+		Ok(Some(ring.slots[at].as_ref().ok_or(Error::Sequence)?))
+	}
+
 	/// Skip to the live edge, such as after lagging, before publishing the next desired
 	/// packet (usually a keyframe). Both sequence spaces continue, so no number repeats
 	/// on an SSRC. Packets sent before the skip can no longer be retransmitted.
 	pub fn resubscribe(&mut self, ring: &SharedRing) -> Result<(), Error> {
 		self.check(ring)?;
-		let sequence = api::stamp(self.media, self.offset, self.next, 0, 0, false).sequence;
-		self.offset = api::offset(ring.next, sequence);
-		self.next = ring.next;
-		self.first = ring.next;
+		self.state.resubscribe(ring.state);
 		Ok(())
 	}
 
@@ -140,27 +146,17 @@ impl ViewerCursor {
 		extensions: &[Extension<'_>],
 		out: &mut [u8],
 	) -> Result<Option<(usize, &'b bytes::Bytes)>, Error> {
-		self.check(ring)?;
-		if self.next == ring.next {
+		let Some(packet) = self.peek_send(ring)? else {
 			return Ok(None);
-		}
-		let packet = ring.get(self.next)?;
-		let header = api::stamp(
-			self.media,
-			self.offset,
-			self.next,
-			packet.timestamp,
-			self.time_offset,
-			packet.marker,
-		);
+		};
+		let header = self.state.send_header(packet.timestamp, packet.marker);
 		let n = stamp(out, header, profile, extensions)?;
 		Ok(Some((n, &packet.payload)))
 	}
 
 	/// The staged packet left.
 	pub(crate) fn advance(&mut self) -> Result<(), Error> {
-		self.next = api::advance(self.next)?;
-		Ok(())
+		self.state.advance_send()
 	}
 
 	/// Write the header to retransmit `sequence` with, without consuming its RTX sequence number.
@@ -172,31 +168,17 @@ impl ViewerCursor {
 		extensions: &[Extension<'_>],
 		out: &mut [u8],
 	) -> Result<Option<(usize, &'b bytes::Bytes)>, Error> {
-		self.check(ring)?;
-		let Some(index) = api::lookup(
-			self.next,
-			self.first.max(api::oldest(ring.next, ring.capacity)),
-			self.offset,
-			sequence,
-		) else {
+		let Some(packet) = self.peek_retransmit(ring, sequence)? else {
 			return Ok(None);
 		};
-		let packet = ring.get(index)?;
-		let header = api::stamp(
-			self.rtx,
-			self.rtx.first_sequence,
-			0,
-			packet.timestamp,
-			self.time_offset,
-			packet.marker,
-		);
+		let header = self.state.retransmit_header(packet.timestamp, packet.marker);
 		let n = stamp(out, header, profile, extensions)?;
 		Ok(Some((n, &packet.payload)))
 	}
 
 	/// The staged retransmission left.
 	pub(crate) fn advance_retransmit(&mut self) {
-		self.rtx.first_sequence = api::next_sequence(self.rtx.first_sequence);
+		self.state.advance_retransmit();
 	}
 
 	/// Stamp the next packet, with per-viewer header extensions as in `RtpPacket`
@@ -212,6 +194,19 @@ impl ViewerCursor {
 		extensions: &[Extension<'_>],
 		scratch: &'a mut [u8],
 	) -> Result<Option<Transmission<'a, 'b>>, Error> {
+		if extensions.is_empty() {
+			let Some(packet) = self.peek_send(ring)? else {
+				return Ok(None);
+			};
+			let n = self
+				.state
+				.send_simple(packet.timestamp, packet.marker, profile, scratch)?;
+			return Ok(Some(Transmission {
+				header: &scratch[..n],
+				payload: &packet.payload,
+				osn: None,
+			}));
+		}
 		let Some((n, payload)) = self.stage(ring, profile, extensions, scratch)? else {
 			return Ok(None);
 		};
@@ -233,6 +228,19 @@ impl ViewerCursor {
 		extensions: &[Extension<'_>],
 		scratch: &'a mut [u8],
 	) -> Result<Option<Transmission<'a, 'b>>, Error> {
+		if extensions.is_empty() {
+			let Some(packet) = self.peek_retransmit(ring, sequence)? else {
+				return Ok(None);
+			};
+			let n = self
+				.state
+				.retransmit_simple(packet.timestamp, packet.marker, profile, scratch)?;
+			return Ok(Some(Transmission {
+				header: &scratch[..n],
+				payload: &packet.payload,
+				osn: Some(api::write_osn(sequence)),
+			}));
+		}
 		let Some((n, payload)) = self.stage_retransmit(ring, sequence, profile, extensions, scratch)? else {
 			return Ok(None);
 		};

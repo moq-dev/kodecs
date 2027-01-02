@@ -37,13 +37,7 @@ impl fmt::Debug for SrtpKey {
 impl SrtpKey {
 	/// The salt is 12 bytes for AES-GCM and 14 for AES-CM. Never use a key for two senders.
 	pub fn new(profile: SrtpProfile, key: [u8; 16], salt: &[u8]) -> Result<Self, Error> {
-		let len = match profile {
-			SrtpProfile::AeadAes128Gcm => 12,
-			SrtpProfile::Aes128CmSha1_80 => 14,
-		};
-		if salt.len() != len {
-			return Err(Error::Credentials);
-		}
+		let len = api::validate_salt(profile, salt.len())?;
 		let mut padded = Zeroizing::new([0; 14]);
 		padded[..len].copy_from_slice(salt);
 		Ok(Self {
@@ -57,9 +51,7 @@ impl SrtpKey {
 	/// Send this master key identifier in each packet, and require it in each received. DTLS-SRTP
 	/// has at most 255 bytes (RFC 5764 section 4.1.1), and WebRTC has none.
 	pub fn with_identifier(mut self, identifier: &[u8]) -> Result<Self, Error> {
-		if identifier.len() > 255 {
-			return Err(Error::Limit);
-		}
+		api::validate_mki(identifier.len())?;
 		self.identifier = identifier.to_vec();
 		Ok(self)
 	}
@@ -109,11 +101,13 @@ impl Keys {
 		}
 	}
 
-	/// Encrypt and tag a packet whose SRTCP word, if any, is in place.
-	fn seal(&self, data: &mut [u8], at: &Sealed, index: u64) -> Result<(), Error> {
+	/// Encrypt and tag a packet whose SRTCP word, if any, is in place, using precomputed IV and rollover.
+	fn seal_with_iv(&self, data: &mut [u8], at: &Sealed, iv: [u8; 16], rollover: [u8; 4]) -> Result<(), Error> {
 		match &self.cipher {
 			Cipher::Gcm(cipher) => {
-				let nonce = api::nonce(*self.salt, at.ssrc, index);
+				let nonce: [u8; 12] = [
+					iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+				];
 				let word = word(data, at);
 				let (clear, rest) = data.split_at_mut(at.start);
 				let mut joined = [0; 12];
@@ -127,20 +121,21 @@ impl Keys {
 				data[at.tag..at.tag_end].copy_from_slice(&tag);
 			}
 			Cipher::Cm { cipher, mac } => {
-				let counter = api::counter(*self.salt, at.ssrc, index);
-				keystream(cipher, counter).apply_keystream(&mut data[at.start..at.end]);
-				let tag = authenticate(mac, data, at, index).finalize().into_bytes();
+				keystream(cipher, iv).apply_keystream(&mut data[at.start..at.end]);
+				let tag = authenticate(mac, data, at, rollover).finalize().into_bytes();
 				data[at.tag..at.tag_end].copy_from_slice(&tag[..at.tag_end - at.tag]);
 			}
 		}
 		Ok(())
 	}
 
-	/// Check the tag in constant time, and only then decrypt.
-	fn open(&self, data: &mut [u8], at: &Sealed, index: u64) -> Result<(), Error> {
+	/// Check the tag in constant time, and only then decrypt, using precomputed IV and rollover.
+	fn open_with_iv(&self, data: &mut [u8], at: &Sealed, iv: [u8; 16], rollover: [u8; 4]) -> Result<(), Error> {
 		match &self.cipher {
 			Cipher::Gcm(cipher) => {
-				let nonce = api::nonce(*self.salt, at.ssrc, index);
+				let nonce: [u8; 12] = [
+					iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+				];
 				let word = word(data, at);
 				let mut tag = [0; 16];
 				tag.copy_from_slice(&data[at.tag..at.tag_end]);
@@ -156,14 +151,41 @@ impl Keys {
 					.map_err(|_| Error::Authentication)?;
 			}
 			Cipher::Cm { cipher, mac } => {
-				authenticate(mac, data, at, index)
+				authenticate(mac, data, at, rollover)
 					.verify_truncated_left(&data[at.tag..at.tag_end])
 					.map_err(|_| Error::Authentication)?;
-				let counter = api::counter(*self.salt, at.ssrc, index);
-				keystream(cipher, counter).apply_keystream(&mut data[at.start..at.end]);
+				keystream(cipher, iv).apply_keystream(&mut data[at.start..at.end]);
 			}
 		}
 		Ok(())
+	}
+
+	#[cfg(test)]
+	fn seal(&self, data: &mut [u8], at: &Sealed, index: u64) -> Result<(), Error> {
+		let iv = match &self.cipher {
+			Cipher::Gcm(_) => {
+				let n = api::nonce(*self.salt, at.ssrc, index);
+				[
+					n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], 0, 0, 0, 0,
+				]
+			}
+			Cipher::Cm { .. } => api::counter(*self.salt, at.ssrc, index),
+		};
+		self.seal_with_iv(data, at, iv, api::rollover(index))
+	}
+
+	#[cfg(test)]
+	fn open(&self, data: &mut [u8], at: &Sealed, index: u64) -> Result<(), Error> {
+		let iv = match &self.cipher {
+			Cipher::Gcm(_) => {
+				let n = api::nonce(*self.salt, at.ssrc, index);
+				[
+					n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], 0, 0, 0, 0,
+				]
+			}
+			Cipher::Cm { .. } => api::counter(*self.salt, at.ssrc, index),
+		};
+		self.open_with_iv(data, at, iv, api::rollover(index))
 	}
 }
 
@@ -183,10 +205,10 @@ fn associated<'a>(clear: &'a [u8], word: Option<[u8; 4]>, joined: &'a mut [u8; 1
 }
 
 /// SRTCP covers its index in the packet. SRTP covers the rollover counter, which is not sent.
-fn authenticate(mac: &Hmac<Sha1>, data: &[u8], at: &Sealed, index: u64) -> Hmac<Sha1> {
+fn authenticate(mac: &Hmac<Sha1>, data: &[u8], at: &Sealed, rollover: [u8; 4]) -> Hmac<Sha1> {
 	let mac = mac.clone().chain_update(&data[..at.mki]);
 	if at.word == at.mki {
-		mac.chain_update(api::rollover(index))
+		mac.chain_update(rollover)
 	} else {
 		mac
 	}
@@ -203,10 +225,7 @@ pub struct SrtpSender {
 	rtp: Keys,
 	rtcp: Keys,
 	identifier: Vec<u8>,
-	/// The last index of each source.
-	sources: Vec<(u32, u64)>,
-	/// The next SRTCP index, which all sources share.
-	control: u32,
+	state: api::SenderState,
 }
 
 impl fmt::Debug for SrtpSender {
@@ -224,41 +243,36 @@ impl SrtpSender {
 			rtp: Keys::derive(&key, false),
 			rtcp: Keys::derive(&key, true),
 			identifier: key.identifier,
-			sources: Vec::new(),
-			control: 0,
+			state: api::SenderState::new(),
 		}
 	}
 
 	/// Seal the RTP packet in the first `len` bytes of `buffer`, and return its new length. An
 	/// error leaves the packet as it was and uses up nothing.
 	pub fn protect_rtp(&mut self, buffer: &mut [u8], len: usize) -> Result<usize, Error> {
-		let clear = buffer.get(..len).ok_or(Error::Short)?;
-		let at = api::seal_layout(clear, buffer.len(), self.profile, false, self.identifier.len())?;
-		let place = self.sources.iter().position(|source| source.0 == at.ssrc);
-		let index = api::follow(place.map(|i| self.sources[i].1), api::sequence(clear)?)?;
-		if place.is_none() {
-			self.sources.try_reserve(1).map_err(|_| Error::Allocation)?;
+		let plan = self
+			.state
+			.prepare_rtp(buffer, len, self.profile, *self.rtp.salt, &self.identifier)?;
+		if let Err(error) = self.rtp.seal_with_iv(buffer, &plan.sealed, plan.iv, plan.rollover) {
+			self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
+			return Err(error);
 		}
-		buffer[at.mki..at.mki_end].copy_from_slice(&self.identifier);
-		self.rtp.seal(buffer, &at, index)?;
-		match place {
-			Some(i) => self.sources[i].1 = index,
-			None => self.sources.push((at.ssrc, index)),
-		}
-		Ok(at.len)
+		Ok(plan.sealed.len)
 	}
 
 	/// Seal the compound RTCP packet in the first `len` bytes of `buffer`, and return its new
 	/// length. An error leaves the packet as it was and uses up nothing.
 	pub fn protect_rtcp(&mut self, buffer: &mut [u8], len: usize) -> Result<usize, Error> {
-		let clear = buffer.get(..len).ok_or(Error::Short)?;
-		let at = api::seal_layout(clear, buffer.len(), self.profile, true, self.identifier.len())?;
-		let (word, next) = api::write_word(self.control)?;
-		buffer[at.word..at.mki].copy_from_slice(&word);
-		buffer[at.mki..at.mki_end].copy_from_slice(&self.identifier);
-		self.rtcp.seal(buffer, &at, self.control.into())?;
-		self.control = next;
-		Ok(at.len)
+		let plan = self
+			.state
+			.prepare_rtcp(buffer, len, self.profile, *self.rtcp.salt, &self.identifier)?;
+		if let Err(error) = self.rtcp.seal_with_iv(buffer, &plan.sealed, plan.iv, plan.rollover) {
+			if let Some(prev) = plan.previous {
+				self.state.rollback_rtcp(prev as u32);
+			}
+			return Err(error);
+		}
+		Ok(plan.sealed.len)
 	}
 
 	/// Write a viewer's next packet from the shared history, sealed. The payload is copied once,
@@ -273,6 +287,30 @@ impl SrtpSender {
 		extensions: &[Extension<'_>],
 		out: &mut [u8],
 	) -> Result<Option<usize>, Error> {
+		if extensions.is_empty() {
+			let Some(packet) = viewer.peek_send(ring)? else {
+				return Ok(None);
+			};
+			let saved = viewer.state();
+			let plan = self.state.prepare_fanout_send(
+				viewer.state_mut(),
+				self.profile,
+				*self.rtp.salt,
+				&self.identifier,
+				profile,
+				packet.timestamp,
+				packet.marker,
+				packet.payload.len(),
+				out,
+			)?;
+			out[plan.sealed.start..plan.sealed.end].copy_from_slice(&packet.payload);
+			if let Err(error) = self.rtp.seal_with_iv(out, &plan.sealed, plan.iv, plan.rollover) {
+				*viewer.state_mut() = saved;
+				self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
+				return Err(error);
+			}
+			return Ok(Some(plan.sealed.len));
+		}
 		let Some((start, payload)) = viewer.stage(ring, profile, extensions, out)? else {
 			return Ok(None);
 		};
@@ -293,6 +331,31 @@ impl SrtpSender {
 		extensions: &[Extension<'_>],
 		out: &mut [u8],
 	) -> Result<Option<usize>, Error> {
+		if extensions.is_empty() {
+			let Some(packet) = viewer.peek_retransmit(ring, sequence)? else {
+				return Ok(None);
+			};
+			let saved = viewer.state();
+			let plan = self.state.prepare_fanout_retransmit(
+				viewer.state_mut(),
+				sequence,
+				self.profile,
+				*self.rtp.salt,
+				&self.identifier,
+				profile,
+				packet.timestamp,
+				packet.marker,
+				packet.payload.len(),
+				out,
+			)?;
+			out[plan.sealed.start + 2..plan.sealed.end].copy_from_slice(&packet.payload);
+			if let Err(error) = self.rtp.seal_with_iv(out, &plan.sealed, plan.iv, plan.rollover) {
+				*viewer.state_mut() = saved;
+				self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
+				return Err(error);
+			}
+			return Ok(Some(plan.sealed.len));
+		}
 		let Some((start, payload)) = viewer.stage_retransmit(ring, sequence, profile, extensions, out)? else {
 			return Ok(None);
 		};
@@ -354,21 +417,13 @@ impl SrtpReceiver {
 	}
 
 	fn unprotect<'a>(&mut self, data: &'a mut [u8], rtcp: bool) -> Result<&'a [u8], Error> {
-		let at = api::open_layout(data, self.profile, rtcp, self.identifier.len())?;
-		if data[at.mki..at.mki_end] != self.identifier {
-			return Err(Error::Authentication);
-		}
-		let index = if rtcp {
-			api::read_word(&data[at.word..at.mki])?
-		} else {
-			0
-		};
-		let sequence = if rtcp { 0 } else { api::sequence(data)? };
-		let index = self.state.prepare(at.ssrc, rtcp, sequence, index)?;
 		let keys = if rtcp { &self.rtcp } else { &self.rtp };
-		keys.open(data, &at, index)?;
-		self.state.commit(at.ssrc, rtcp, index)?;
-		Ok(&data[..at.end])
+		let plan = self
+			.state
+			.prepare_open(data, self.profile, rtcp, *keys.salt, &self.identifier)?;
+		keys.open_with_iv(data, &plan.sealed, plan.iv, plan.rollover)?;
+		self.state.commit(plan.sealed.ssrc, rtcp, plan.index)?;
+		Ok(&data[..plan.sealed.end])
 	}
 }
 

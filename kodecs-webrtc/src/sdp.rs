@@ -49,24 +49,12 @@ impl std::fmt::Debug for Description {
 impl Encoding {
 	/// The codec this crate packetizes, if it is one.
 	pub fn codec(&self) -> Option<Codec> {
-		let is = |name| self.name.eq_ignore_ascii_case(name);
-		match self.clock_rate {
-			48000 if is("opus") => Some(Codec::Opus),
-			90000 if is("H264") => Some(Codec::H264),
-			90000 if is("H265") => Some(Codec::H265),
-			90000 if is("VP8") => Some(Codec::Vp8),
-			90000 if is("VP9") => Some(Codec::Vp9),
-			90000 if is("AV1") => Some(Codec::Av1),
-			_ => None,
-		}
+		api::encoding_codec(&self.name, self.clock_rate)
 	}
 
 	/// The payload type that this `rtx` format retransmits (RFC 4588).
 	pub fn associated(&self) -> Option<u8> {
-		if !self.name.eq_ignore_ascii_case("rtx") {
-			return None;
-		}
-		api::associated(&self.parameters)
+		api::encoding_associated(&self.name, &self.parameters)
 	}
 }
 
@@ -91,8 +79,7 @@ pub fn write_offer(offer: &Description) -> Result<String, SdpError> {
 
 /// Check an answer against its offer and write it.
 pub fn write_answer(offer: &Description, answer: &Description) -> Result<String, SdpError> {
-	check_answer(offer, answer)?;
-	api::write_sdp(answer.clone(), true)
+	api::write_answer(offer.clone(), answer.clone())
 }
 
 /// Whether an answer keeps the offer's sections in order and takes only formats, extensions

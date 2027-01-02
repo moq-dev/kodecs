@@ -232,3 +232,42 @@ pub fn write_fingerprint(out: &mut [u8], end: usize) -> Result<usize, Error> {
     attribute(out, &mut at, 0x8028, &crc.to_be_bytes())?;
     Ok(at)
 }
+
+/// Patched header and byte bounds for verifying MESSAGE-INTEGRITY (RFC 5389 section 15.4).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct IntegrityView {
+    pub header: [u8; 20],
+    pub body_end: usize,
+    pub mac_start: usize,
+    pub mac_end: usize,
+}
+
+pub fn integrity_view(data: &[u8], integrity: Option<usize>) -> Result<IntegrityView, Error> {
+    let start = integrity.ok_or(Error::Integrity)?;
+    let prefix = data.get(..20).ok_or(Error::Short)?;
+    let mut header = [0u8; 20];
+    header.copy_from_slice(prefix);
+    let mac_start = start.checked_add(4).ok_or(Error::Limit)?;
+    let mac_end = start.checked_add(24).ok_or(Error::Limit)?;
+    if start < 20 || mac_end > data.len() { return Err(Error::Short); }
+    stun_length(&mut header, mac_end)?;
+    Ok(IntegrityView { header, body_end: start, mac_start, mac_end })
+}
+
+/// Write a STUN message body and, if signed, set the length to include MESSAGE-INTEGRITY.
+pub fn write_stun_prepare(out: &mut [u8], m: Binding, username: &[u8], signed: bool) -> Result<usize, Error> {
+    let end = write_stun(out, m, username)?;
+    if signed {
+        stun_length(out, end.checked_add(24).ok_or(Error::Limit)?)?;
+    }
+    Ok(end)
+}
+
+/// Append optional MESSAGE-INTEGRITY and mandatory FINGERPRINT in one call.
+pub fn finish_stun(out: &mut [u8], end: usize, mac: Option<[u8; 20]>) -> Result<usize, Error> {
+    let end = match mac {
+        Some(mac) => write_integrity(out, end, mac)?,
+        None => end,
+    };
+    write_fingerprint(out, end)
+}

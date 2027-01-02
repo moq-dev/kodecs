@@ -141,3 +141,285 @@ fn indices_run_out() {
 	assert_eq!(api::write_word(0x8000_0000), Err(Error::Exhausted));
 	assert_eq!(api::read_word(&[0, 0, 0, 1]), Err(Error::Rtcp));
 }
+
+/// Independent Rust reference for the previous SharedRing + ViewerCursor + SrtpSender logic.
+struct RefSender {
+	profile: SrtpProfile,
+	rtp: Keys,
+	rtcp: Keys,
+	identifier: Vec<u8>,
+	sources: Vec<(u32, u64)>,
+	control: u32,
+}
+
+impl RefSender {
+	fn new(key: SrtpKey) -> Self {
+		Self {
+			profile: key.profile,
+			rtp: Keys::derive(&key, false),
+			rtcp: Keys::derive(&key, true),
+			identifier: key.identifier,
+			sources: Vec::new(),
+			control: 0,
+		}
+	}
+
+	fn protect_rtp(&mut self, buffer: &mut [u8], len: usize) -> Result<usize, Error> {
+		let clear = buffer.get(..len).ok_or(Error::Short)?;
+		let at = api::seal_layout(clear, buffer.len(), self.profile, false, self.identifier.len())?;
+		let place = self.sources.iter().position(|source| source.0 == at.ssrc);
+		let index = api::follow(place.map(|i| self.sources[i].1), api::sequence(clear)?)?;
+		buffer[at.mki..at.mki_end].copy_from_slice(&self.identifier);
+		self.rtp.seal(buffer, &at, index)?;
+		match place {
+			Some(i) => self.sources[i].1 = index,
+			None => self.sources.push((at.ssrc, index)),
+		}
+		Ok(at.len)
+	}
+
+	fn protect_rtcp(&mut self, buffer: &mut [u8], len: usize) -> Result<usize, Error> {
+		let clear = buffer.get(..len).ok_or(Error::Short)?;
+		let at = api::seal_layout(clear, buffer.len(), self.profile, true, self.identifier.len())?;
+		let (word, next) = api::write_word(self.control)?;
+		buffer[at.word..at.mki].copy_from_slice(&word);
+		buffer[at.mki..at.mki_end].copy_from_slice(&self.identifier);
+		self.rtcp.seal(buffer, &at, self.control.into())?;
+		self.control = next;
+		Ok(at.len)
+	}
+}
+
+struct RefRing {
+	capacity: u16,
+	slots: Vec<Option<(Vec<u8>, u32, bool)>>,
+	next: u64,
+}
+
+struct RefViewer {
+	media: crate::Stream,
+	rtx: crate::Stream,
+	next: u64,
+	first: u64,
+	offset: u16,
+	time_offset: u32,
+}
+
+impl RefRing {
+	fn new(capacity: u16) -> Self {
+		Self {
+			capacity,
+			slots: vec![None; capacity as usize],
+			next: 0,
+		}
+	}
+
+	fn push(&mut self, payload: Vec<u8>, timestamp: u32, marker: bool) -> Result<(), Error> {
+		if payload.is_empty() || payload.len() > 65535 - 14 {
+			return Err(Error::Limit);
+		}
+		let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
+		self.slots[(self.next % u64::from(self.capacity)) as usize] = Some((payload, timestamp, marker));
+		self.next = next;
+		Ok(())
+	}
+
+	fn oldest(&self) -> u64 {
+		self.next.saturating_sub(u64::from(self.capacity))
+	}
+
+	fn get(&self, index: u64) -> Result<&(Vec<u8>, u32, bool), Error> {
+		if index < self.oldest() || index >= self.next {
+			return Err(Error::Sequence);
+		}
+		self.slots[(index % u64::from(self.capacity)) as usize]
+			.as_ref()
+			.ok_or(Error::Sequence)
+	}
+
+	fn subscribe(&self, media: crate::Stream, rtx: crate::Stream, time_offset: u32) -> RefViewer {
+		RefViewer {
+			media,
+			rtx,
+			next: self.next,
+			first: self.next,
+			offset: media.first_sequence.wrapping_sub(self.next as u16),
+			time_offset,
+		}
+	}
+}
+
+impl RefViewer {
+	fn resubscribe(&mut self, ring: &RefRing) {
+		let seq = (self.next as u16).wrapping_add(self.offset);
+		self.offset = seq.wrapping_sub(ring.next as u16);
+		self.next = ring.next;
+		self.first = ring.next;
+	}
+
+	fn send(&mut self, ring: &RefRing, sender: &mut RefSender, out: &mut [u8]) -> Result<Option<usize>, Error> {
+		if self.next == ring.next {
+			return Ok(None);
+		}
+		let (payload, timestamp, marker) = ring.get(self.next)?;
+		let header = crate::Header {
+			marker: *marker,
+			payload_type: self.media.payload_type,
+			ssrc: self.media.ssrc,
+			sequence: (self.next as u16).wrapping_add(self.offset),
+			timestamp: timestamp.wrapping_add(self.time_offset),
+		};
+		let len = crate::RtpPacket::new(header, payload).write(out)?;
+		let sealed = sender.protect_rtp(out, len)?;
+		self.next += 1;
+		Ok(Some(sealed))
+	}
+
+	fn retransmit(
+		&mut self,
+		ring: &RefRing,
+		sender: &mut RefSender,
+		sequence: u16,
+		out: &mut [u8],
+	) -> Result<Option<usize>, Error> {
+		let floor = self.first.max(ring.oldest());
+		let Some(last) = self.next.checked_sub(1) else {
+			return Ok(None);
+		};
+		let age = (last as u16).wrapping_add(self.offset).wrapping_sub(sequence);
+		let Some(index) = last.checked_sub(u64::from(age)) else {
+			return Ok(None);
+		};
+		if index < floor || age >= 32768 {
+			return Ok(None);
+		}
+		let (payload, timestamp, marker) = ring.get(index)?;
+		let header = crate::Header {
+			marker: *marker,
+			payload_type: self.rtx.payload_type,
+			ssrc: self.rtx.ssrc,
+			sequence: self.rtx.first_sequence,
+			timestamp: timestamp.wrapping_add(self.time_offset),
+		};
+		let mut rtx_payload = Vec::with_capacity(2 + payload.len());
+		rtx_payload.extend_from_slice(&sequence.to_be_bytes());
+		rtx_payload.extend_from_slice(payload);
+		let len = crate::RtpPacket::new(header, &rtx_payload).write(out)?;
+		let sealed = sender.protect_rtp(out, len)?;
+		self.rtx.first_sequence = self.rtx.first_sequence.wrapping_add(1);
+		Ok(Some(sealed))
+	}
+}
+
+#[derive(Clone, Debug)]
+enum FanoutOp {
+	Push { len: u8, ts: u32, marker: bool },
+	Send { room: u16 },
+	Retransmit { delta: u8, room: u16 },
+	Resubscribe,
+	Rtcp { room: u16 },
+}
+
+fn fanout_op() -> impl Strategy<Value = FanoutOp> {
+	prop_oneof![
+		(1u8..64, any::<u32>(), any::<bool>()).prop_map(|(len, ts, marker)| FanoutOp::Push { len, ts, marker }),
+		(0u16..140).prop_map(|room| FanoutOp::Send { room }),
+		(0u8..10, 0u16..140).prop_map(|(delta, room)| FanoutOp::Retransmit { delta, room }),
+		Just(FanoutOp::Resubscribe),
+		(0u16..80).prop_map(|room| FanoutOp::Rtcp { room }),
+	]
+}
+
+proptest! {
+	/// Compare Rattle RingState + ViewerState + SenderState bit-for-bit against the independent
+	/// Rust reference across seeded histories of pushes, sends, retransmits, skips, short buffers,
+	/// RTCP sends, both SRTP profiles, and optional MKI.
+	#[test]
+	fn fanout_and_sender_match_rust_oracle(
+		profile_idx in 0usize..2,
+		mki in prop::collection::vec(any::<u8>(), 0..5),
+		capacity in 1u16..8,
+		first_seq in 65530u16..=65535,
+		rtx_seq in 65530u16..=65535,
+		time_offset in any::<u32>(),
+		ops in prop::collection::vec(fanout_op(), 1..80),
+	) {
+		let profile = [SrtpProfile::AeadAes128Gcm, SrtpProfile::Aes128CmSha1_80][profile_idx];
+		let salt_len = if profile == SrtpProfile::AeadAes128Gcm { 12 } else { 14 };
+		let make_key = || SrtpKey::new(profile, [9; 16], &[4; 14][..salt_len]).unwrap().with_identifier(&mki).unwrap();
+		let media = crate::Stream { ssrc: 0x1111_2222, payload_type: 96, first_sequence: first_seq };
+		let rtx = crate::Stream { ssrc: 0x3333_4444, payload_type: 97, first_sequence: rtx_seq };
+
+		let mut ring = SharedRing::new(std::num::NonZeroU16::new(capacity).unwrap()).unwrap();
+		let mut viewer = ring.subscribe(media, rtx, time_offset).unwrap();
+		let mut sender = SrtpSender::new(make_key());
+		let mut receiver = SrtpReceiver::new(make_key(), NonZeroUsize::new(4).unwrap());
+
+		let mut ref_ring = RefRing::new(capacity);
+		let mut ref_viewer = ref_ring.subscribe(media, rtx, time_offset);
+		let mut ref_sender = RefSender::new(make_key());
+
+		let mut next_byte = 0u8;
+		for op in ops {
+			match op {
+				FanoutOp::Push { len, ts, marker } => {
+					let payload = vec![next_byte; len as usize];
+					next_byte = next_byte.wrapping_add(1);
+					let r1 = ring.push(crate::CodecPacket {
+						payload: bytes::Bytes::from(payload.clone()),
+						marker,
+						timestamp: ts,
+					});
+					let r2 = ref_ring.push(payload, ts, marker);
+					prop_assert_eq!(r1, r2);
+					prop_assert_eq!(ring.len(), ref_ring.next.min(u64::from(capacity)) as usize);
+					prop_assert_eq!(ring.is_empty(), ref_ring.next == 0);
+				}
+				FanoutOp::Send { room } => {
+					let mut actual = vec![0xaa; room as usize];
+					let mut expected = vec![0xaa; room as usize];
+					let r1 = sender.send(&ring, &mut viewer, 0, &[], &mut actual);
+					let r2 = ref_viewer.send(&ref_ring, &mut ref_sender, &mut expected);
+					prop_assert_eq!(r1, r2);
+					if let Ok(Some(n)) = r1 {
+						prop_assert_eq!(&actual[..n], &expected[..n]);
+						let opened = receiver.unprotect_rtp(&mut actual[..n]);
+						prop_assert!(opened.is_ok());
+					}
+				}
+				FanoutOp::Retransmit { delta, room } => {
+					let seq = first_seq.wrapping_add(u16::from(delta));
+					let mut actual = vec![0xbb; room as usize];
+					let mut expected = vec![0xbb; room as usize];
+					let r1 = sender.retransmit(&ring, &mut viewer, seq, 0, &[], &mut actual);
+					let r2 = ref_viewer.retransmit(&ref_ring, &mut ref_sender, seq, &mut expected);
+					prop_assert_eq!(r1, r2);
+					if let Ok(Some(n)) = r1 {
+						prop_assert_eq!(&actual[..n], &expected[..n]);
+						let opened = receiver.unprotect_rtp(&mut actual[..n]);
+						prop_assert!(opened.is_ok());
+					}
+				}
+				FanoutOp::Resubscribe => {
+					viewer.resubscribe(&ring).unwrap();
+					ref_viewer.resubscribe(&ref_ring);
+				}
+				FanoutOp::Rtcp { room } => {
+					let mut actual = vec![0; (room as usize).max(12)];
+					actual[..12].copy_from_slice(&[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2]);
+					actual.truncate(room as usize);
+					let mut expected = actual.clone();
+					let clear_len = 12.min(actual.len());
+					let r1 = sender.protect_rtcp(&mut actual, clear_len);
+					let r2 = ref_sender.protect_rtcp(&mut expected, clear_len);
+					prop_assert_eq!(r1, r2);
+					if let Ok(n) = r1 {
+						prop_assert_eq!(&actual[..n], &expected[..n]);
+						let opened = receiver.unprotect_rtcp(&mut actual[..n]);
+						prop_assert!(opened.is_ok());
+					}
+				}
+			}
+		}
+	}
+}

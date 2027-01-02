@@ -2,11 +2,15 @@
 use crate::{
 	Error, Extension, IceAgent, IceConfig, RtcpPacket, RtpPacket, Setup, SharedRing, SrtpKey, SrtpProfile,
 	SrtpReceiver, SrtpSender, Transmit, ViewerCursor,
-	api::{self, DtlsStep, Gate, Protocol, demux},
+	api::{
+		self, DtlsEvent, DtlsInputOutcome, DtlsPollDecision, InputAction, PollError, SessionCore, Time, TransmitAction,
+	},
 	ice::REPLY,
 	identity::{DtlsIdentity, fingerprint},
 	parse_rtcp, write_rtcp_compound,
 };
+#[cfg(test)]
+use api::{DtlsStep, Gate};
 pub use api::{SessionFailure, SessionState};
 use dimpl::{Dtls, DtlsCertificate, Output, UnexpectedMessageError};
 use std::{
@@ -133,24 +137,127 @@ pub enum Received<'a> {
 /// }
 /// # }
 /// ```
-pub struct Session {
-	ice: IceAgent,
-	gate: Gate,
+pub struct Session(SessionInner<DimplEngine>);
+
+/// Narrow DTLS record I/O boundary so `dimpl` can be swapped for native Rattle DTLS cleanly.
+pub(crate) trait DtlsEngine {
+	fn is_active(&self) -> bool;
+	fn handle_timeout(&mut self, now: Duration) -> Result<(), ()>;
+	/// `Ok(true)` for accepted, `Ok(false)` for an ignored unrecognized auto-detect message, `Err(())` on fatal error.
+	fn handle_packet(&mut self, data: &[u8]) -> Result<bool, ()>;
+	fn poll_output<'a>(&mut self, out: &'a mut [u8]) -> DtlsOutput<'a>;
+	fn close(&mut self) -> Result<(), ()>;
+	fn last_error(&self) -> Option<&(dyn std::error::Error + 'static)>;
+}
+
+pub(crate) enum DtlsOutput<'a> {
+	Packet(usize),
+	BufferTooSmall(usize),
+	Timeout(Duration),
+	Connected,
+	PeerCert(&'a [u8]),
+	KeyingMaterial(zeroize::Zeroizing<Vec<u8>>, SrtpProfile),
+	UnsupportedKeyingMaterial,
+	CloseNotify,
+	Other,
+}
+
+struct DimplEngine {
 	dtls: Dtls,
-	/// The engine holds output, or was not polled yet.
-	dirty: bool,
-	dtls_deadline: Option<Instant>,
-	dtls_error: Option<dimpl::Error>,
-	closing: bool,
+	clock: Clock,
+	error: Option<dimpl::Error>,
+}
+
+impl DimplEngine {
+	fn new(now: Duration, mtu: usize, identity: &DtlsIdentity, active: bool) -> Result<Self, SessionError> {
+		let clock = Clock::new(now);
+		let certificate = DtlsCertificate {
+			certificate: identity.certificate().to_vec(),
+			private_key: identity.private_key().to_vec(),
+		};
+		let config = dtls_config(mtu).map_err(|_| SessionError::Failed(SessionFailure::Dtls))?;
+		let mut dtls = Dtls::new_auto(Arc::new(config), certificate, clock.epoch);
+		dtls.set_active(active);
+		Ok(Self {
+			dtls,
+			clock,
+			error: None,
+		})
+	}
+}
+
+impl DtlsEngine for DimplEngine {
+	fn is_active(&self) -> bool {
+		self.dtls.is_active()
+	}
+
+	fn handle_timeout(&mut self, now: Duration) -> Result<(), ()> {
+		let at = self.clock.instant(now);
+		self.dtls.handle_timeout(at).map_err(|error| {
+			self.error = Some(error);
+		})
+	}
+
+	fn handle_packet(&mut self, data: &[u8]) -> Result<bool, ()> {
+		match self.dtls.handle_packet(data) {
+			Ok(()) => Ok(true),
+			// The one error that leaves the engine as it was. A flight that arrives out of order
+			// causes it too, when the ServerHello that tells the version is not first.
+			Err(dimpl::Error::UnexpectedMessage(UnexpectedMessageError::UnrecognizedAutoServerResponse)) => Ok(false),
+			Err(error) => {
+				self.error = Some(error);
+				Err(())
+			}
+		}
+	}
+
+	fn poll_output<'a>(&mut self, out: &'a mut [u8]) -> DtlsOutput<'a> {
+		match self.dtls.poll_output(out) {
+			Output::Packet(packet) => DtlsOutput::Packet(packet.len()),
+			Output::BufferTooSmall { needed } => DtlsOutput::BufferTooSmall(needed),
+			Output::Timeout(deadline) => DtlsOutput::Timeout(self.clock.since_origin(deadline)),
+			Output::Connected => DtlsOutput::Connected,
+			Output::PeerCert(certificate) => DtlsOutput::PeerCert(certificate),
+			Output::KeyingMaterial(material, profile) => match map_profile(profile) {
+				Some(profile) => DtlsOutput::KeyingMaterial(zeroize::Zeroizing::new(material.to_vec()), profile),
+				None => DtlsOutput::UnsupportedKeyingMaterial,
+			},
+			Output::CloseNotify => DtlsOutput::CloseNotify,
+			// Data channels are out of scope, and no SDP written here offers one.
+			_ => DtlsOutput::Other,
+		}
+	}
+
+	fn close(&mut self) -> Result<(), ()> {
+		self.dtls.close().map_err(|_| ())
+	}
+
+	fn last_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		self.error.as_ref().map(|error| error as _)
+	}
+}
+
+pub(crate) struct SessionInner<D> {
+	ice: IceAgent,
+	core: SessionCore,
+	dtls: D,
 	remote_fingerprint: [u8; 32],
 	max_sources: NonZeroUsize,
 	srtp: Option<(SrtpSender, SrtpReceiver)>,
 	/// The answer to a connectivity check, until it is polled.
 	reply: Option<Transmit>,
 	reply_data: [u8; REPLY],
-	mtu: usize,
-	clock: Clock,
-	now: Duration,
+}
+
+fn time(now: Duration) -> Time {
+	Time {
+		secs: now.as_secs(),
+		nanos: now.subsec_nanos(),
+	}
+}
+
+fn duration(at: Time) -> Duration {
+	Duration::new(at.secs, at.nanos)
 }
 
 /// The caller's time on the engine's clock, which only takes `Instant`s.
@@ -184,12 +291,13 @@ impl Clock {
 }
 
 /// The largest peer certificate to take, far above any self-signed one.
+#[cfg(test)]
 const CERTIFICATE: usize = 1 << 16;
 
 /// Room for a peer certificate that is larger than a datagram, unless it is too large.
 fn room(needed: usize) -> Option<Vec<u8>> {
 	let mut room = Vec::new();
-	if needed > CERTIFICATE || room.try_reserve_exact(needed).is_err() {
+	if !api::certificate_room_allowed(needed) || room.try_reserve_exact(needed).is_err() {
 		return None;
 	}
 	room.resize(needed, 0);
@@ -199,8 +307,8 @@ fn room(needed: usize) -> Option<Vec<u8>> {
 impl fmt::Debug for Session {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("Session")
-			.field("ice", &self.ice)
-			.field("state", &self.gate.state())
+			.field("ice", &self.0.ice)
+			.field("state", &self.0.core.state())
 			.finish_non_exhaustive()
 	}
 }
@@ -221,295 +329,265 @@ fn dtls_config(mtu: usize) -> Result<dimpl::Config, dimpl::Error> {
 		.build()
 }
 
-/// RFC 5764 section 4.2: both keys, the client's first, then both salts.
-fn srtp_keys(material: &[u8], profile: dimpl::SrtpProfile, client: bool) -> Result<(SrtpKey, SrtpKey), Error> {
-	let (profile, salt) = match profile {
-		dimpl::SrtpProfile::AEAD_AES_128_GCM => (SrtpProfile::AeadAes128Gcm, 12),
-		dimpl::SrtpProfile::AES128_CM_SHA1_80 => (SrtpProfile::Aes128CmSha1_80, 14),
-		_ => return Err(Error::Credentials),
-	};
-	if material.len() != 2 * (16 + salt) {
-		return Err(Error::Credentials);
+fn map_profile(profile: dimpl::SrtpProfile) -> Option<SrtpProfile> {
+	match profile {
+		dimpl::SrtpProfile::AEAD_AES_128_GCM => Some(SrtpProfile::AeadAes128Gcm),
+		dimpl::SrtpProfile::AES128_CM_SHA1_80 => Some(SrtpProfile::Aes128CmSha1_80),
+		_ => None,
 	}
-	let key = |i: usize| {
-		let mut key = zeroize::Zeroizing::new([0; 16]);
-		key.copy_from_slice(&material[16 * i..16 * (i + 1)]);
-		SrtpKey::new(profile, *key, &material[32 + salt * i..32 + salt * (i + 1)])
-	};
-	Ok(if client { (key(0)?, key(1)?) } else { (key(1)?, key(0)?) })
 }
 
-impl Session {
-	/// Fails with `Packet` for a configuration that cannot work, such as a `setup` of `ActPass`.
-	pub fn new(now: Duration, config: SessionConfig) -> Result<Self, SessionError> {
-		let active = match config.setup {
-			Setup::Active => true,
-			Setup::Passive => false,
-			Setup::ActPass => return Err(Error::Credentials.into()),
-		};
-		// Room for the largest connectivity check, and what a UDP datagram holds.
-		if !(592..=65507).contains(&config.mtu) {
-			return Err(Error::Limit.into());
-		}
-		let ice = IceAgent::new(now, config.ice)?;
-		let clock = Clock::new(now);
-		let certificate = DtlsCertificate {
-			certificate: config.identity.certificate().to_vec(),
-			private_key: config.identity.private_key().to_vec(),
-		};
-		let dtls = dtls_config(config.mtu).map_err(|_| SessionError::Failed(SessionFailure::Dtls))?;
-		let mut dtls = Dtls::new_auto(Arc::new(dtls), certificate, clock.epoch);
-		dtls.set_active(active);
-		Ok(Self {
+/// RFC 5764 section 4.2: both keys, the client's first, then both salts.
+fn split_srtp_keys(material: &[u8], profile: SrtpProfile, client: bool) -> Result<(SrtpKey, SrtpKey), Error> {
+	let split = api::split_keying_material(material.len(), profile, client)?;
+	let make = |(ks, ke), (ss, se)| {
+		let mut key = zeroize::Zeroizing::new([0; 16]);
+		key.copy_from_slice(&material[ks..ke]);
+		SrtpKey::new(profile, *key, &material[ss..se])
+	};
+	Ok((
+		make(split.local_key, split.local_salt)?,
+		make(split.remote_key, split.remote_salt)?,
+	))
+}
+
+#[cfg(test)]
+fn srtp_keys(material: &[u8], profile: dimpl::SrtpProfile, client: bool) -> Result<(SrtpKey, SrtpKey), Error> {
+	let profile = map_profile(profile).ok_or(Error::Credentials)?;
+	split_srtp_keys(material, profile, client)
+}
+
+impl<D: DtlsEngine> SessionInner<D> {
+	pub(crate) fn with_engine(
+		core: SessionCore,
+		ice: IceAgent,
+		dtls: D,
+		remote_fingerprint: [u8; 32],
+		max_sources: NonZeroUsize,
+	) -> Self {
+		Self {
 			ice,
-			gate: Gate::new(),
+			core,
 			dtls,
-			dirty: true,
-			dtls_deadline: Some(clock.epoch),
-			dtls_error: None,
-			closing: false,
-			remote_fingerprint: config.remote_fingerprint,
-			max_sources: config.max_sources,
+			remote_fingerprint,
+			max_sources,
 			srtp: None,
 			reply: None,
 			reply_data: [0; REPLY],
-			mtu: config.mtu,
-			clock,
-			now,
-		})
-	}
-
-	/// The ICE agent, such as for [`IceMux::learn`](crate::IceMux::learn).
-	pub fn ice(&self) -> &IceAgent {
-		&self.ice
-	}
-
-	/// Check a candidate the peer offered. See [`IceAgent::add_remote`].
-	pub fn add_remote(&mut self, remote: SocketAddr, priority: u32) -> Result<(), SessionError> {
-		self.verdict()?;
-		Ok(self.ice.add_remote(remote, priority)?)
-	}
-
-	/// The state as of the latest call that took a time.
-	pub fn state(&self) -> SessionState {
-		self.gate.state()
-	}
-
-	/// Why the DTLS engine failed, for a log. `None` if the session refused the peer's certificate
-	/// itself, such as for its size.
-	pub fn dtls_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		self.dtls_error.as_ref().map(|error| error as _)
-	}
-
-	fn verdict(&self) -> Result<(), SessionError> {
-		match self.gate.state() {
-			SessionState::Failed(failure) => Err(SessionError::Failed(failure)),
-			_ => Ok(()),
 		}
 	}
 
-	fn advance(&mut self, now: Duration) -> Result<(), SessionError> {
-		self.verdict()?;
-		self.now = self.now.max(now);
-		self.gate.ice(self.ice.state(self.now));
-		self.verdict()
+	pub(crate) fn ice(&self) -> &IceAgent {
+		&self.ice
 	}
 
-	fn dtls_failed(&mut self, error: dimpl::Error) -> SessionError {
-		self.dtls_error = Some(error);
-		self.gate.dtls(DtlsStep::Failed);
-		SessionError::Failed(SessionFailure::Dtls)
+	pub(crate) fn add_remote(&mut self, remote: SocketAddr, priority: u32) -> Result<(), SessionError> {
+		self.core.verdict().map_err(SessionError::Failed)?;
+		Ok(self.ice.add_remote(remote, priority)?)
 	}
 
-	/// Handle a datagram that arrived at `local` from `remote`, decrypting it in place. Poll before
-	/// the next one, or DTLS messages are dropped and sent again later.
-	///
-	/// A bad datagram is `Dropped`. An error always ends the session.
-	pub fn handle_input<'a>(
+	pub(crate) fn state(&self) -> SessionState {
+		self.core.state()
+	}
+
+	pub(crate) fn dtls_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		self.dtls.last_error()
+	}
+
+	pub(crate) fn handle_input<'a>(
 		&mut self,
 		now: Duration,
 		local: SocketAddr,
 		remote: SocketAddr,
 		data: &'a mut [u8],
 	) -> Result<Received<'a>, SessionError> {
-		self.advance(now)?;
-		let Some(protocol) = demux(data) else {
-			return Ok(Received::Dropped(Error::Protocol));
-		};
-		if protocol == Protocol::Stun {
-			let reply = self.ice.handle(self.now, local, remote, data, &mut self.reply_data);
-			self.advance(now)?;
-			return Ok(match reply {
-				Ok(len) => {
-					if let Some(len) = len {
-						self.reply = Some(Transmit { local, remote, len });
-					}
-					Received::Handled
+		let now = duration(self.core.begin_step(time(now)).map_err(SessionError::Failed)?);
+		let ice_state = self.ice.state(now);
+		let proven = self.ice.proven(now, local, remote);
+		let selected = self.ice.selected(now).is_some();
+		let action = self
+			.core
+			.route_input(ice_state, data, proven, selected)
+			.map_err(SessionError::Failed)?;
+		match action {
+			InputAction::Drop(error) => Ok(Received::Dropped(error)),
+			InputAction::Stun => {
+				let reply = self.ice.handle(now, local, remote, data, &mut self.reply_data);
+				let has_reply = matches!(reply, Ok(Some(_)));
+				if let Ok(Some(len)) = reply {
+					self.reply = Some(Transmit { local, remote, len });
 				}
-				Err(error) => Received::Dropped(error),
-			});
-		}
-		if !self.ice.proven(self.now, local, remote) {
-			return Ok(Received::Dropped(Error::Candidate));
-		}
-		if protocol == Protocol::Dtls {
-			return self.handle_dtls(data);
-		}
-		let connected = self.gate.state() == SessionState::Connected && !self.closing;
-		let Some((_, receiver)) = self.srtp.as_mut().filter(|_| connected) else {
-			return Ok(Received::Dropped(Error::NotReady));
-		};
-		let received = if protocol == Protocol::Rtp {
-			receiver
-				.unprotect_rtp(data)
-				.and_then(RtpPacket::parse)
-				.map(Received::Rtp)
-		} else {
-			// One feedback message describes at most this many packets, so more is no honest report.
-			let open = receiver.unprotect_rtcp(data);
-			open.and_then(|data| parse_rtcp(data, u16::MAX.into()))
-				.map(Received::Rtcp)
-		};
-		Ok(received.unwrap_or_else(Received::Dropped))
-	}
-
-	fn handle_dtls<'a>(&mut self, data: &[u8]) -> Result<Received<'a>, SessionError> {
-		// Before there is a path, no answer could leave. Before the last output did, the engine
-		// may not take more. The peer sends its flight again either way.
-		if self.dirty || self.ice.selected(self.now).is_none() {
-			return Ok(Received::Dropped(Error::NotReady));
-		}
-		let at = self.clock.instant(self.now);
-		if let Err(error) = self.dtls.handle_timeout(at) {
-			return Err(self.dtls_failed(error));
-		}
-		self.dirty = true;
-		match self.dtls.handle_packet(data) {
-			Ok(()) => Ok(Received::Handled),
-			// The one error that leaves the engine as it was. A flight that arrives out of order
-			// causes it too, when the ServerHello that tells the version is not first.
-			Err(dimpl::Error::UnexpectedMessage(UnexpectedMessageError::UnrecognizedAutoServerResponse)) => {
-				Ok(Received::Dropped(Error::Protocol))
+				self.core
+					.on_stun_result(self.ice.state(now), has_reply)
+					.map_err(SessionError::Failed)?;
+				Ok(match reply {
+					Ok(_) => Received::Handled,
+					Err(error) => Received::Dropped(error),
+				})
 			}
-			Err(error) => Err(self.dtls_failed(error)),
+			InputAction::Dtls => {
+				let outcome = if self.dtls.handle_timeout(now).is_err() {
+					DtlsInputOutcome::TimeoutFailed
+				} else {
+					match self.dtls.handle_packet(data) {
+						Ok(true) => DtlsInputOutcome::Accepted,
+						Ok(false) => DtlsInputOutcome::UnrecognizedAuto,
+						Err(()) => DtlsInputOutcome::Failed,
+					}
+				};
+				match self.core.on_dtls_input(outcome).map_err(SessionError::Failed)? {
+					true => Ok(Received::Handled),
+					false => Ok(Received::Dropped(Error::Protocol)),
+				}
+			}
+			InputAction::Rtp => {
+				let Some((_, receiver)) = self.srtp.as_mut() else {
+					return Ok(Received::Dropped(Error::NotReady));
+				};
+				let received = receiver
+					.unprotect_rtp(data)
+					.and_then(RtpPacket::parse)
+					.map(Received::Rtp);
+				Ok(received.unwrap_or_else(Received::Dropped))
+			}
+			InputAction::Rtcp => {
+				let Some((_, receiver)) = self.srtp.as_mut() else {
+					return Ok(Received::Dropped(Error::NotReady));
+				};
+				// One feedback message describes at most this many packets, so more is no honest report.
+				let open = receiver.unprotect_rtcp(data);
+				let received = open
+					.and_then(|data| parse_rtcp(data, u16::MAX.into()))
+					.map(Received::Rtcp);
+				Ok(received.unwrap_or_else(Received::Dropped))
+			}
 		}
 	}
 
-	/// Write the next datagram that the session itself sends. `out` needs the configured MTU, and
-	/// one that is short fails without consuming anything.
-	pub fn poll_transmit(&mut self, now: Duration, out: &mut [u8]) -> Result<Option<Transmit>, SessionError> {
-		self.advance(now)?;
-		if out.len() < self.mtu {
-			return Err(Error::Short.into());
-		}
-		if let Some(reply) = self.reply.take() {
+	pub(crate) fn poll_transmit(&mut self, now: Duration, out: &mut [u8]) -> Result<Option<Transmit>, SessionError> {
+		let now = duration(self.core.begin_step(time(now)).map_err(SessionError::Failed)?);
+		let action = self
+			.core
+			.begin_poll(self.ice.state(now), out.len())
+			.map_err(|e| match e {
+				PollError::Packet(error) => SessionError::Packet(error),
+				PollError::Failed(failure) => SessionError::Failed(failure),
+			})?;
+		if action == TransmitAction::SendReply
+			&& let Some(reply) = self.reply.take()
+		{
 			out[..reply.len].copy_from_slice(&self.reply_data[..reply.len]);
 			return Ok(Some(reply));
 		}
-		if let Some(check) = self.ice.poll(self.now, out)? {
+		if let Some(check) = self.ice.poll(now, out)? {
 			return Ok(Some(check));
 		}
-		self.advance(now)?;
-		let Some((local, remote)) = self.ice.selected(self.now) else {
+		let selected_path = self.ice.selected(now);
+		let next = self
+			.core
+			.after_ice_poll(self.ice.state(now), selected_path.is_some())
+			.map_err(SessionError::Failed)?;
+		let Some((local, remote)) = selected_path else {
 			return Ok(None);
 		};
-		let at = self.clock.instant(self.now);
-		if self.dtls_deadline.is_some_and(|deadline| deadline <= at) {
-			if let Err(error) = self.dtls.handle_timeout(at) {
-				return Err(self.dtls_failed(error));
+		match next {
+			TransmitAction::Done => Ok(None),
+			TransmitAction::DtlsTimeout => {
+				if self.dtls.handle_timeout(now).is_err() {
+					return Err(SessionError::Failed(self.core.on_dtls_timeout_failed()));
+				}
+				Ok(self.poll_dtls(out)?.map(|len| Transmit { local, remote, len }))
 			}
-			self.dtls_deadline = None;
-			self.dirty = true;
+			TransmitAction::PollDtls => Ok(self.poll_dtls(out)?.map(|len| Transmit { local, remote, len })),
+			TransmitAction::SendReply | TransmitAction::PollIce => Ok(None),
 		}
-		Ok(self.poll_dtls(out)?.map(|len| Transmit { local, remote, len }))
 	}
 
 	fn poll_dtls(&mut self, out: &mut [u8]) -> Result<Option<usize>, SessionError> {
-		while self.dirty {
+		while self.core.is_dirty() {
 			let mut large;
-			let mut output = self.dtls.poll_output(out);
 			let mut oversized = false;
-			if let Output::BufferTooSmall { needed } = output {
+			let mut output = self.dtls.poll_output(out);
+			if let DtlsOutput::BufferTooSmall(needed) = output {
 				// Only a certificate may be larger than a datagram, as the engine splits its own
 				// messages to fit the MTU.
 				oversized = true;
 				let Some(room) = room(needed) else {
-					self.gate.dtls(DtlsStep::Failed);
-					return self.verdict().map(|()| None);
+					self.core
+						.on_dtls_output(DtlsEvent::OversizedTooLarge)
+						.map_err(SessionError::Failed)?;
+					return Ok(None);
 				};
 				large = room;
 				output = self.dtls.poll_output(&mut large);
 			}
-			match output {
-				Output::Packet(packet) if !oversized => return Ok(Some(packet.len())),
-				Output::Packet(_) => self.gate.dtls(DtlsStep::Failed),
-				Output::Timeout(deadline) => {
-					self.dtls_deadline = Some(deadline);
-					self.dirty = false;
-					self.gate.settle();
-					if self.closing {
-						self.gate.dtls(DtlsStep::Closed);
-					}
-				}
-				Output::Connected => self.gate.dtls(DtlsStep::Finished),
-				Output::PeerCert(certificate) => {
-					let signaled = fingerprint(certificate) == self.remote_fingerprint;
-					self.gate.dtls(DtlsStep::Certificate(signaled));
-				}
-				Output::KeyingMaterial(material, profile) => {
+			let (event, packet_len) = match output {
+				DtlsOutput::Packet(len) => (DtlsEvent::Packet(oversized), len),
+				DtlsOutput::BufferTooSmall(_) => (DtlsEvent::OversizedTooLarge, 0),
+				DtlsOutput::Timeout(deadline) => (DtlsEvent::Timeout(time(deadline)), 0),
+				DtlsOutput::Connected => (DtlsEvent::Connected, 0),
+				DtlsOutput::PeerCert(certificate) => (
+					DtlsEvent::PeerCert(fingerprint(certificate) == self.remote_fingerprint),
+					0,
+				),
+				DtlsOutput::KeyingMaterial(material, profile) => {
 					// Without keys, `settle` fails the finished handshake.
-					if let Ok((ours, theirs)) = srtp_keys(&material, profile, self.dtls.is_active()) {
-						self.srtp = Some((SrtpSender::new(ours), SrtpReceiver::new(theirs, self.max_sources)));
-						self.gate.dtls(DtlsStep::Keys);
-					}
+					let valid = match split_srtp_keys(&material, profile, self.dtls.is_active()) {
+						Ok((ours, theirs)) => {
+							self.srtp = Some((SrtpSender::new(ours), SrtpReceiver::new(theirs, self.max_sources)));
+							true
+						}
+						Err(_) => false,
+					};
+					(DtlsEvent::Keys(valid), 0)
 				}
-				Output::CloseNotify => self.gate.dtls(DtlsStep::Closed),
-				// Data channels are out of scope, and no SDP written here offers one.
-				_ => {}
+				DtlsOutput::UnsupportedKeyingMaterial => (DtlsEvent::Keys(false), 0),
+				DtlsOutput::CloseNotify => (DtlsEvent::CloseNotify, 0),
+				DtlsOutput::Other => (DtlsEvent::Other, 0),
+			};
+			match self.core.on_dtls_output(event).map_err(SessionError::Failed)? {
+				DtlsPollDecision::EmitPacket => return Ok(Some(packet_len)),
+				DtlsPollDecision::Continue => {}
+				DtlsPollDecision::Done => return Ok(None),
 			}
-			self.verdict()?;
 		}
 		Ok(None)
 	}
 
-	/// When to poll if nothing arrives first. `None` once failed.
-	pub fn deadline(&self) -> Option<Duration> {
-		self.verdict().ok()?;
-		let selected = self.ice.selected(self.now).is_some();
-		if self.reply.is_some() || (selected && self.dirty) {
-			return Some(self.now);
-		}
-		let dtls = self
-			.dtls_deadline
-			.filter(|_| selected)
-			.map(|at| self.clock.since_origin(at));
-		self.ice.deadline().into_iter().chain(dtls).min()
+	pub(crate) fn deadline(&self) -> Option<Duration> {
+		self.core.verdict().ok()?;
+		let now = duration(self.core.now());
+		let selected = self.ice.selected(now).is_some();
+		let ice_deadline = self.ice.deadline().map(time);
+		self.core.deadline(selected, ice_deadline).map(duration)
 	}
 
-	/// Tell the peer goodbye. Poll until that fails with `Closed`. Media stops at once.
-	pub fn close(&mut self) {
-		if self.verdict().is_err() || self.closing {
+	pub(crate) fn close(&mut self) {
+		if !self.core.begin_close() {
 			return;
 		}
-		self.closing = true;
-		self.dirty = true;
 		// Without a finished handshake there is nobody to tell.
-		if self.dtls.close().is_err() || self.gate.state() != SessionState::Connected {
-			self.gate.dtls(DtlsStep::Closed);
-		}
+		let ok = self.dtls.close().is_ok();
+		self.core.finish_close(ok);
 	}
 
 	/// The path and keys to send media with.
 	fn sender(&mut self, now: Duration) -> Result<(Transmit, &mut SrtpSender), SessionError> {
-		self.advance(now)?;
-		let connected = self.gate.state() == SessionState::Connected && !self.closing;
-		let (local, remote) = self.ice.selected(self.now).ok_or(Error::NotReady)?;
-		let (sender, _) = self.srtp.as_mut().filter(|_| connected).ok_or(Error::NotReady)?;
+		let now = duration(self.core.begin_step(time(now)).map_err(SessionError::Failed)?);
+		let selected = self.ice.selected(now);
+		let allowed = self
+			.core
+			.can_send(self.ice.state(now), selected.is_some())
+			.map_err(SessionError::Failed)?;
+		if !allowed {
+			return Err(Error::NotReady.into());
+		}
+		let (local, remote) = selected.ok_or(Error::NotReady)?;
+		let (sender, _) = self.srtp.as_mut().ok_or(Error::NotReady)?;
 		Ok((Transmit { local, remote, len: 0 }, sender))
 	}
 
-	/// Write a viewer's next packet from the shared history. See [`SrtpSender::send`].
-	pub fn send(
+	pub(crate) fn send(
 		&mut self,
 		now: Duration,
 		ring: &SharedRing,
@@ -523,9 +601,8 @@ impl Session {
 		Ok(len.map(|len| Transmit { len, ..path }))
 	}
 
-	/// Answer one sequence number of a NACK. See [`SrtpSender::retransmit`].
 	#[expect(clippy::too_many_arguments, reason = "`send` and the sequence number")]
-	pub fn retransmit(
+	pub(crate) fn retransmit(
 		&mut self,
 		now: Duration,
 		ring: &SharedRing,
@@ -540,8 +617,7 @@ impl Session {
 		Ok(len.map(|len| Transmit { len, ..path }))
 	}
 
-	/// Write a packet that comes from no shared history.
-	pub fn send_rtp(
+	pub(crate) fn send_rtp(
 		&mut self,
 		now: Duration,
 		packet: &RtpPacket<'_>,
@@ -553,8 +629,7 @@ impl Session {
 		Ok(Transmit { len, ..path })
 	}
 
-	/// Write reports or feedback as one compound packet.
-	pub fn send_rtcp(
+	pub(crate) fn send_rtcp(
 		&mut self,
 		now: Duration,
 		packets: &[RtcpPacket],
@@ -564,6 +639,121 @@ impl Session {
 		let len = write_rtcp_compound(packets, out)?;
 		let len = sender.protect_rtcp(out, len)?;
 		Ok(Transmit { len, ..path })
+	}
+}
+
+impl Session {
+	/// Fails with `Packet` for a configuration that cannot work, such as a `setup` of `ActPass`.
+	pub fn new(now: Duration, config: SessionConfig) -> Result<Self, SessionError> {
+		let core = SessionCore::new(time(now), config.setup, config.mtu)?;
+		let ice = IceAgent::new(now, config.ice)?;
+		let dtls = DimplEngine::new(now, config.mtu, &config.identity, core.is_active())?;
+		Ok(Self(SessionInner::with_engine(
+			core,
+			ice,
+			dtls,
+			config.remote_fingerprint,
+			config.max_sources,
+		)))
+	}
+
+	/// The ICE agent, such as for [`IceMux::learn`](crate::IceMux::learn).
+	pub fn ice(&self) -> &IceAgent {
+		self.0.ice()
+	}
+
+	/// Check a candidate the peer offered. See [`IceAgent::add_remote`].
+	pub fn add_remote(&mut self, remote: SocketAddr, priority: u32) -> Result<(), SessionError> {
+		self.0.add_remote(remote, priority)
+	}
+
+	/// The state as of the latest call that took a time.
+	pub fn state(&self) -> SessionState {
+		self.0.state()
+	}
+
+	/// Why the DTLS engine failed, for a log. `None` if the session refused the peer's certificate
+	/// itself, such as for its size.
+	pub fn dtls_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		self.0.dtls_error()
+	}
+
+	/// Handle a datagram that arrived at `local` from `remote`, decrypting it in place. Poll before
+	/// the next one, or DTLS messages are dropped and sent again later.
+	///
+	/// A bad datagram is `Dropped`. An error always ends the session.
+	pub fn handle_input<'a>(
+		&mut self,
+		now: Duration,
+		local: SocketAddr,
+		remote: SocketAddr,
+		data: &'a mut [u8],
+	) -> Result<Received<'a>, SessionError> {
+		self.0.handle_input(now, local, remote, data)
+	}
+
+	/// Write the next datagram that the session itself sends. `out` needs the configured MTU, and
+	/// one that is short fails without consuming anything.
+	pub fn poll_transmit(&mut self, now: Duration, out: &mut [u8]) -> Result<Option<Transmit>, SessionError> {
+		self.0.poll_transmit(now, out)
+	}
+
+	/// When to poll if nothing arrives first. `None` once failed.
+	pub fn deadline(&self) -> Option<Duration> {
+		self.0.deadline()
+	}
+
+	/// Tell the peer goodbye. Poll until that fails with `Closed`. Media stops at once.
+	pub fn close(&mut self) {
+		self.0.close();
+	}
+
+	/// Write a viewer's next packet from the shared history. See [`SrtpSender::send`].
+	pub fn send(
+		&mut self,
+		now: Duration,
+		ring: &SharedRing,
+		viewer: &mut ViewerCursor,
+		profile: u16,
+		extensions: &[Extension<'_>],
+		out: &mut [u8],
+	) -> Result<Option<Transmit>, SessionError> {
+		self.0.send(now, ring, viewer, profile, extensions, out)
+	}
+
+	/// Answer one sequence number of a NACK. See [`SrtpSender::retransmit`].
+	#[expect(clippy::too_many_arguments, reason = "`send` and the sequence number")]
+	pub fn retransmit(
+		&mut self,
+		now: Duration,
+		ring: &SharedRing,
+		viewer: &mut ViewerCursor,
+		sequence: u16,
+		profile: u16,
+		extensions: &[Extension<'_>],
+		out: &mut [u8],
+	) -> Result<Option<Transmit>, SessionError> {
+		self.0.retransmit(now, ring, viewer, sequence, profile, extensions, out)
+	}
+
+	/// Write a packet that comes from no shared history.
+	pub fn send_rtp(
+		&mut self,
+		now: Duration,
+		packet: &RtpPacket<'_>,
+		out: &mut [u8],
+	) -> Result<Transmit, SessionError> {
+		self.0.send_rtp(now, packet, out)
+	}
+
+	/// Write reports or feedback as one compound packet.
+	pub fn send_rtcp(
+		&mut self,
+		now: Duration,
+		packets: &[RtcpPacket],
+		out: &mut [u8],
+	) -> Result<Transmit, SessionError> {
+		self.0.send_rtcp(now, packets, out)
 	}
 }
 

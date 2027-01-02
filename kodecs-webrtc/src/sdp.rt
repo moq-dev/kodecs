@@ -5,6 +5,7 @@
 //! has to parse, appear once, and agree with the rest. `validate` holds both what is read and
 //! what is written to the same rules.
 use crate::address::{Address, parse_address, usable};
+use crate::codec::Codec;
 
 #[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -389,6 +390,25 @@ pub fn associated(parameters: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// The codec this crate packetizes for an SDP encoding, if any.
+pub fn encoding_codec(name: &str, clock_rate: u32) -> Option<Codec> {
+    if clock_rate == 48000 && name.eq_ignore_ascii_case("opus") { return Some(Codec::Opus); }
+    if clock_rate == 90000 {
+        if name.eq_ignore_ascii_case("H264") { return Some(Codec::H264); }
+        if name.eq_ignore_ascii_case("H265") { return Some(Codec::H265); }
+        if name.eq_ignore_ascii_case("VP8") { return Some(Codec::Vp8); }
+        if name.eq_ignore_ascii_case("VP9") { return Some(Codec::Vp9); }
+        if name.eq_ignore_ascii_case("AV1") { return Some(Codec::Av1); }
+    }
+    None
+}
+
+/// The payload type that an `rtx` encoding retransmits (RFC 4588).
+pub fn encoding_associated(name: &str, parameters: &str) -> Option<u8> {
+    if !name.eq_ignore_ascii_case("rtx") { return None; }
+    associated(parameters)
 }
 
 // RFC 3551 gives these a meaning without an rtpmap.
@@ -810,10 +830,9 @@ fn fits(offer: Direction, answer: Direction) -> bool {
     (receives(offer) || !sends(answer)) && (sends(offer) || !receives(answer))
 }
 
-/// Whether an answer takes only what its offer gave (RFC 3264 section 6, RFC 8843 section 7.3).
-pub fn check_answer(offer: Description, answer: Description) -> Result<(), SdpError> {
-    validate(&offer, false)?;
-    validate(&answer, true)?;
+fn check_answer_ref(offer: &Description, answer: &Description) -> Result<(), SdpError> {
+    validate(offer, false)?;
+    validate(answer, true)?;
     if offer.media.len() != answer.media.len() || offer.setup == answer.setup || (offer.ice_lite && answer.ice_lite) {
         return Err(SdpError::Answer);
     }
@@ -848,4 +867,15 @@ pub fn check_answer(offer: Description, answer: Description) -> Result<(), SdpEr
         }
     }
     Ok(())
+}
+
+/// Whether an answer takes only what its offer gave (RFC 3264 section 6, RFC 8843 section 7.3).
+pub fn check_answer(offer: Description, answer: Description) -> Result<(), SdpError> {
+    check_answer_ref(&offer, &answer)
+}
+
+/// Check an answer against its offer and write it in one call.
+pub fn write_answer(offer: Description, answer: Description) -> Result<String, SdpError> {
+    check_answer_ref(&offer, &answer)?;
+    write_sdp(answer, true)
 }

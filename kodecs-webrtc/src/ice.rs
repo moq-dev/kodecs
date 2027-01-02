@@ -1,14 +1,15 @@
 //! Credentials, clocks and authentication around the proven agent and mux.
 use crate::{
 	Error,
-	api::{self, Path, Verdict},
-	stun::{Address, Binding, Class, StunMessage, hmac_sha1, write_stun},
+	api::{self, Path, Route, StunAction},
+	stun::{Address, hmac_sha1, verify_integrity, write_stun},
 };
 pub use api::{IceMode, IceSession, IceState};
 use std::{collections::HashMap, fmt, net::SocketAddr, num::NonZeroU32, time::Duration};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes a reply takes: a Binding Success to an IPv6 address.
+#[cfg(feature = "session")]
 pub(crate) const REPLY: usize = 76;
 
 /// One side's ICE username fragment and password.
@@ -26,26 +27,17 @@ impl fmt::Debug for IceCredentials {
 	}
 }
 
-fn encode(random: &[u8]) -> String {
-	let (chunks, _) = random.as_chunks::<3>();
+fn ascii_string<const N: usize>(bytes: [u8; N]) -> String {
 	// Growing would leave parts of a password behind.
-	let mut text = String::with_capacity(4 * chunks.len());
-	text.extend(chunks.iter().flat_map(|&bytes| api::ice_chars(bytes)).map(char::from));
+	let mut text = String::with_capacity(N);
+	text.extend(bytes.into_iter().map(char::from));
 	text
 }
 
 impl IceCredentials {
 	/// What the peer signaled. RFC 8839 section 5.4 sets the lengths and the alphabet.
 	pub fn new(username_fragment: &str, password: &str) -> Result<Self, Error> {
-		let valid = |text: &str, least| {
-			(least..=256).contains(&text.len())
-				&& text
-					.bytes()
-					.all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-		};
-		if !valid(username_fragment, 4) || !valid(password, 22) {
-			return Err(Error::Credentials);
-		}
+		api::validate_credentials(username_fragment.as_bytes(), password.as_bytes())?;
 		Ok(Self {
 			username_fragment: username_fragment.into(),
 			password: Zeroizing::new(password.into()),
@@ -55,9 +47,11 @@ impl IceCredentials {
 	/// Encode 24 bytes from a cryptographic generator, fresh for each session.
 	pub fn from_random(random: [u8; 24]) -> Self {
 		let random = Zeroizing::new(random);
+		let (ufrag, pwd) = api::credentials_from_random(*random);
+		let pwd = Zeroizing::new(pwd);
 		Self {
-			username_fragment: encode(&random[..6]),
-			password: Zeroizing::new(encode(&random[6..])),
+			username_fragment: ascii_string(ufrag),
+			password: Zeroizing::new(ascii_string(*pwd)),
 		}
 	}
 
@@ -189,9 +183,7 @@ impl IceAgent {
 		}
 		let (ours, theirs) = (&config.local.username_fragment, &config.remote.username_fragment);
 		// RFC 5389 section 15.3 bounds the username that every check carries.
-		if ours.len() + 1 + theirs.len() > 512 {
-			return Err(Error::Credentials);
-		}
+		api::validate_username_pair(ours.as_bytes(), theirs.as_bytes())?;
 		Ok(Self {
 			core,
 			incoming: format!("{ours}:{theirs}"),
@@ -229,60 +221,33 @@ impl IceAgent {
 		data: &[u8],
 		out: &mut [u8],
 	) -> Result<Option<usize>, Error> {
-		let message = StunMessage::parse(data)?;
-		let binding = message.binding;
+		let incoming = api::parse_incoming_stun(data, self.incoming.as_bytes())?;
 		let path = path(local, remote)?;
 		let now = millis(now);
-		if binding.class == Class::Indication {
-			return Ok(None);
-		}
-		if binding.class != Class::Request {
-			message.verify(self.remote.password.as_bytes())?;
-			if message.unsupported.is_some() {
-				return Err(Error::Stun);
+		match incoming.action {
+			StunAction::Ignore => Ok(None),
+			StunAction::VerifyResponse => {
+				let view = incoming.integrity.ok_or(Error::Integrity)?;
+				verify_integrity(data, view, self.remote.password.as_bytes())?;
+				let tie = if incoming.binding.error.is_some() && incoming.unsupported.is_none() {
+					self.random().tie
+				} else {
+					0
+				};
+				self.core
+					.handle_response(now, path, incoming.binding, incoming.unsupported, tie)?;
+				Ok(None)
 			}
-			if let Some(code) = binding.error {
-				let tie = self.random().tie;
-				self.core.failure(now, path, binding.transaction, code, tie)?;
-			} else {
-				self.core.success(now, path, binding.transaction)?;
+			StunAction::VerifyRequest => {
+				let view = incoming.integrity.ok_or(Error::Integrity)?;
+				verify_integrity(data, view, self.local.password.as_bytes())?;
+				let end = self
+					.core
+					.handle_request_reply(now, path, incoming.binding, incoming.unsupported, out)?;
+				let mac = hmac_sha1(self.local.password.as_bytes(), &out[..end]);
+				api::finish_stun(out, end, Some(mac)).map(Some)
 			}
-			return Ok(None);
 		}
-
-		// Stay silent to strangers, which RFC 5389 would answer with 401. A reply only helps
-		// them find the port or reflect off it.
-		if message.username != Some(self.incoming.as_bytes()) {
-			return Err(Error::Credentials);
-		}
-		message.verify(self.local.password.as_bytes())?;
-		if out.len() < REPLY {
-			return Err(Error::Short);
-		}
-		let refuse = |code| Binding {
-			error: Some(code),
-			..Binding::new(Class::Failure, binding.transaction)
-		};
-		let reply = if message.unsupported.is_some() {
-			Binding {
-				unknown: message.unsupported,
-				..refuse(420)
-			}
-		} else if let Some(priority) = binding.priority {
-			let verdict = self
-				.core
-				.request(now, path, priority, binding.role, binding.use_candidate)?;
-			match verdict {
-				Verdict::Success => Binding {
-					mapped: Some(path.remote),
-					..Binding::new(Class::Success, binding.transaction)
-				},
-				Verdict::Conflict => refuse(487),
-			}
-		} else {
-			refuse(400)
-		};
-		write_stun(out, reply, &[], Some(self.local.password.as_bytes())).map(Some)
 	}
 
 	/// Write the next check that is due. Short `out` does not consume it. The
@@ -291,17 +256,8 @@ impl IceAgent {
 		let Some(probe) = self.core.next(millis(now)) else {
 			return Ok(None);
 		};
-		let mut random = random(&*self.secret, self.counter);
-		if let Some(session) = self.session {
-			random.transaction[..4].copy_from_slice(&session.slot.to_be_bytes());
-		}
-		let transaction = probe.repeat.unwrap_or(random.transaction);
-		let binding = Binding {
-			priority: Some(probe.priority),
-			role: Some(probe.role),
-			use_candidate: probe.nominate,
-			..Binding::new(Class::Request, transaction)
-		};
+		let random = random(&*self.secret, self.counter);
+		let (transaction, binding) = api::prepare_probe(probe, random.transaction, self.session);
 		let len = write_stun(
 			out,
 			binding,
@@ -366,12 +322,39 @@ impl IceMux {
 	/// Pass both to its [`IceConfig`]. Fails with `Limit` when full.
 	pub fn insert(&mut self, random: [u8; 23]) -> Result<(IceSession, IceCredentials), Error> {
 		let random = Zeroizing::new(random);
-		let [a, b, c, d, e, password @ ..] = &*random;
-		let session = self.core.insert([*a, *b, *c, *d, *e])?;
+		let [
+			a,
+			b,
+			c,
+			d,
+			e,
+			p0,
+			p1,
+			p2,
+			p3,
+			p4,
+			p5,
+			p6,
+			p7,
+			p8,
+			p9,
+			p10,
+			p11,
+			p12,
+			p13,
+			p14,
+			p15,
+			p16,
+			p17,
+		] = *random;
+		let session = self.core.insert([a, b, c, d, e])?;
 		let fragment = self.core.fragment(session).ok_or(Error::Session)?;
+		let pwd = Zeroizing::new(api::encode_password([
+			p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17,
+		]));
 		let credentials = IceCredentials {
-			username_fragment: fragment.map(char::from).iter().collect(),
-			password: Zeroizing::new(encode(password)),
+			username_fragment: ascii_string(fragment),
+			password: Zeroizing::new(ascii_string(*pwd)),
 		};
 		Ok((session, credentials))
 	}
@@ -389,18 +372,11 @@ impl IceMux {
 
 	/// The session a datagram from `remote` is for. This only routes, so authenticate it next.
 	pub fn route(&self, remote: SocketAddr, data: &[u8]) -> Option<IceSession> {
-		// RFC 7983: STUN alone starts with 0 to 3.
 		if data.first().is_some_and(|&first| first <= 3) {
-			let message = StunMessage::parse(data).ok()?;
-			match message.binding.class {
-				Class::Request => {
-					let ours = message.username?.split(|&b| b == b':').next()?;
-					return self.core.by_fragment(ours);
-				}
-				Class::Success | Class::Failure => {
-					return self.core.by_transaction(message.binding.transaction);
-				}
-				Class::Indication => {}
+			match self.core.route_packet(data) {
+				Route::Session(session) => return Some(session),
+				Route::Drop => return None,
+				Route::ByAddress => {}
 			}
 		}
 		let &slot = self.owners.get(&remote.try_into().ok()?)?;

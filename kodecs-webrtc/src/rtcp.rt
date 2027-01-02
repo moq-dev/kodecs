@@ -145,3 +145,37 @@ pub fn write_fir(out: &mut [u8], f: Fir) -> Result<(), Error> {
     put(out, &mut at, &f.source.to_be_bytes())?;
     put(out, &mut at, &[f.sequence,0,0,0])
 }
+
+/// Validate a compound RTCP datagram before parsing its members.
+pub fn validate_compound(len: usize) -> Result<(), Error> {
+    if len == 0 || len > 65535 { return Err(Error::Rtcp); }
+    Ok(())
+}
+
+/// Deduct a TWCC feedback packet's status count from the aggregate compound budget.
+pub fn consume_status_budget(budget: usize, count: u16) -> Result<usize, Error> {
+    budget.checked_sub(count as usize).ok_or(Error::Limit)
+}
+
+/// Compute and validate the wire size of an RTCP member before writing its entries.
+pub fn packet_size(kind: Kind, count: usize, out_len: usize) -> Result<usize, Error> {
+    let size = match kind {
+        Kind::Sr => 28usize.checked_add(count.checked_mul(24).ok_or(Error::Rtcp)?).ok_or(Error::Rtcp)?,
+        Kind::Rr => 8usize.checked_add(count.checked_mul(24).ok_or(Error::Rtcp)?).ok_or(Error::Rtcp)?,
+        Kind::Nack => 12usize.checked_add(count.checked_mul(4).ok_or(Error::Rtcp)?).ok_or(Error::Rtcp)?,
+        Kind::Pli => 12,
+        Kind::Fir => 12usize.checked_add(count.checked_mul(8).ok_or(Error::Rtcp)?).ok_or(Error::Rtcp)?,
+        Kind::Twcc => 12usize.checked_add(count).ok_or(Error::Rtcp)?,
+        Kind::Other => return Err(Error::Rtcp),
+    };
+    if size > out_len { return Err(Error::Short); }
+    bounds(kind, size)?;
+    Ok(size)
+}
+
+/// Accumulate compound RTCP packet lengths within the 64 KiB datagram limit.
+pub fn compound_advance(used: usize, added: usize) -> Result<usize, Error> {
+    let next = used.checked_add(added).ok_or(Error::Limit)?;
+    if next > 65535 { return Err(Error::Limit); }
+    Ok(next)
+}

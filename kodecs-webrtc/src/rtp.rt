@@ -20,7 +20,7 @@ pub struct Layout {
     pub padding: u8,
 }
 
-fn one_byte(profile: u16) -> Result<bool, Error> {
+pub fn one_byte(profile: u16) -> Result<bool, Error> {
     if profile == 0xbede { return Ok(true); }
     if profile & 0xfff0 != 0x1000 { return Err(Error::Extension); }
     Ok(false)
@@ -150,4 +150,48 @@ pub fn write_abs_send_time(value: u32) -> Result<[u8; 3], Error> {
     if value > 0xffffff { return Err(Error::Extension); }
     let [_,a,b,c] = value.to_be_bytes();
     Ok([a,b,c])
+}
+
+/// Validate an ASCII media or restriction identifier (RFC 8285 MID / RID).
+pub fn valid_identifier(data: &[u8]) -> Result<(), Error> {
+    if data.is_empty() { return Err(Error::Extension); }
+    for &b in data {
+        if b < 0x21 || b > 0x7e { return Err(Error::Extension); }
+    }
+    Ok(())
+}
+
+/// Read a 16-bit transport-wide sequence number extension (exact 2-byte value).
+pub fn transport_cc(data: &[u8]) -> Result<u16, Error> {
+    if data.len() != 2 { return Err(Error::Extension); }
+    rtx_sequence(data)
+}
+
+/// Read all CSRCs from a validated header slice into a fixed-size stack array.
+pub fn read_csrcs(data: &[u8]) -> Result<([u32; 15], usize), Error> {
+    if data.len() % 4 != 0 || data.len() > 60 { return Err(Error::Rtp); }
+    let count = data.len() / 4;
+    let mut out = [0u32; 15];
+    let mut at = 0;
+    for i in 0..count {
+        out[i] = word(data, &mut at)?;
+    }
+    Ok((out, count))
+}
+
+/// Write a fixed RTP header with no CSRCs or extension elements (optional empty profile header).
+pub fn write_fixed_header(out: &mut [u8], h: Header, profile: u16) -> Result<usize, Error> {
+    if h.payload_type > 127 { return Err(Error::Rtp); }
+    let mut flags = 128u8;
+    if profile != 0 { one_byte(profile)?; flags |= 16; }
+    let mut pos = 0;
+    put(out, &mut pos, &[flags, h.payload_type | if h.marker { 128 } else { 0 }])?;
+    put(out, &mut pos, &h.sequence.to_be_bytes())?;
+    put(out, &mut pos, &h.timestamp.to_be_bytes())?;
+    put(out, &mut pos, &h.ssrc.to_be_bytes())?;
+    if profile != 0 {
+        put(out, &mut pos, &profile.to_be_bytes())?;
+        put(out, &mut pos, &[0, 0])?;
+    }
+    Ok(pos)
 }

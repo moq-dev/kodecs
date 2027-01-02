@@ -313,3 +313,80 @@ fn av1_received_obus() {
 	// A size that disagrees with the element is corrupt.
 	assert_eq!(receive(Codec::Av1, &[&[0x10, 0x32, 5, 9]]), Err(Error::Payload));
 }
+
+#[test]
+fn depacketizer_rejects_broken_sequences_and_unfinished_units() {
+	// Sequence gap, timestamp mismatch, missing marker, extra marker.
+	let good = Payload {
+		sequence: 10,
+		timestamp: 500,
+		marker: true,
+		data: &[0x10, 1, 2, 3],
+	};
+	assert_eq!(depacketize(Codec::Vp8, &[], nz(100)), Err(Error::Payload));
+	assert_eq!(
+		depacketize(
+			Codec::Vp8,
+			&[Payload { marker: false, ..good }, Payload { sequence: 12, ..good },],
+			nz(100)
+		),
+		Err(Error::Sequence)
+	);
+	assert_eq!(
+		depacketize(
+			Codec::Vp8,
+			&[
+				Payload { marker: false, ..good },
+				Payload {
+					sequence: 11,
+					timestamp: 501,
+					..good
+				},
+			],
+			nz(100)
+		),
+		Err(Error::Sequence)
+	);
+	assert_eq!(
+		depacketize(Codec::Vp8, &[Payload { marker: false, ..good }], nz(100)),
+		Err(Error::Sequence)
+	);
+	// H.264 FU-A start without end, and mismatched FU-A continuation header.
+	assert_eq!(receive(Codec::H264, &[&[0x7c, 0x85, 1, 2]]), Err(Error::Sequence));
+	assert_eq!(
+		receive(Codec::H264, &[&[0x7c, 0x85, 1], &[0x7c, 0x41, 2]]),
+		Err(Error::Sequence)
+	);
+	assert_eq!(
+		receive(Codec::H264, &[&[0x7c, 0x85, 1], &[0x7c, 0x45, 2]]),
+		Ok(vec![vec![0x65, 1, 2]])
+	);
+}
+
+#[test]
+fn sdp_encoding_helpers_and_write_answer() {
+	let offer = parse_offer(include_str!("data/offers/chrome-159-whip.sdp")).unwrap();
+	let mut seen_codec = 0usize;
+	let mut seen_rtx = 0usize;
+	for m in &offer.media {
+		for e in &m.encodings {
+			if e.codec().is_some() {
+				seen_codec += 1;
+			}
+			if e.name.eq_ignore_ascii_case("rtx") {
+				assert!(e.associated().is_some());
+				seen_rtx += 1;
+			} else {
+				assert_eq!(e.associated(), None);
+			}
+		}
+	}
+	assert!(seen_codec > 0 && seen_rtx > 0);
+	let mut answer = offer.clone();
+	answer.setup = Setup::Passive;
+	for m in &mut answer.media {
+		m.direction = Direction::RecvOnly;
+	}
+	let text = write_answer(&offer, &answer).unwrap();
+	assert_eq!(parse_answer(&text).unwrap(), answer);
+}

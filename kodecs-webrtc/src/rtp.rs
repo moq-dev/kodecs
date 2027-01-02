@@ -46,9 +46,7 @@ pub struct Extension<'a> {
 impl<'a> Extension<'a> {
 	/// Read an ASCII media identifier (MID) or restriction identifier (RID).
 	pub fn identifier(self) -> Result<&'a str, Error> {
-		if self.value.is_empty() || !self.value.iter().all(u8::is_ascii_graphic) {
-			return Err(Error::Extension);
-		}
+		api::valid_identifier(self.value)?;
 		std::str::from_utf8(self.value).map_err(|_| Error::Extension)
 	}
 	/// Absolute send time in Q6.18 seconds.
@@ -57,10 +55,7 @@ impl<'a> Extension<'a> {
 	}
 
 	pub fn transport_cc(self) -> Result<u16, Error> {
-		if self.value.len() != 2 {
-			return Err(Error::Extension);
-		}
-		api::rtx_sequence(self.value)
+		api::transport_cc(self.value)
 	}
 }
 pub use api::write_abs_send_time;
@@ -95,8 +90,10 @@ impl<'a> RtpPacket<'a> {
 		let mut p = Self::new(h.header, &data[h.start..h.end]);
 		p.padding = h.padding;
 		p.profile = h.profile;
-		for chunk in data[12..h.csrc_end].as_chunks::<4>().0 {
-			push(&mut p.csrc, api::csrc(chunk)?)?;
+		if h.csrc_end > 12 {
+			let (csrcs, count) = api::read_csrcs(&data[12..h.csrc_end])?;
+			p.csrc.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
+			p.csrc.extend_from_slice(&csrcs[..count]);
 		}
 		if h.profile != 0 {
 			let mut rest = &data[h.csrc_end + 4..h.start];

@@ -84,27 +84,23 @@ impl<'a> StunMessage<'a> {
 
 	/// Check MESSAGE-INTEGRITY in constant time. A message without one fails.
 	pub fn verify(&self, key: &[u8]) -> Result<(), Error> {
-		let start = self.integrity.ok_or(Error::Integrity)?;
-		// The length covers the message up to and including this attribute (RFC 5389 section 15.4).
-		let mut header = [0; 20];
-		header.copy_from_slice(&self.data[..20]);
-		api::stun_length(&mut header, start + 24)?;
-		hmac(key)
-			.chain_update(header)
-			.chain_update(&self.data[20..start])
-			.verify_slice(&self.data[start + 4..start + 24])
-			.map_err(|_| Error::Integrity)
+		let view = api::integrity_view(self.data, self.integrity)?;
+		verify_integrity(self.data, view, key)
 	}
+}
+
+pub(crate) fn verify_integrity(data: &[u8], view: api::IntegrityView, key: &[u8]) -> Result<(), Error> {
+	hmac(key)
+		.chain_update(view.header)
+		.chain_update(&data[20..view.body_end])
+		.verify_slice(&data[view.mac_start..view.mac_end])
+		.map_err(|_| Error::Integrity)
 }
 
 /// Write a message, signed when there is a `key`, with its FINGERPRINT. An empty `username` is
 /// left out. Discard the contents of `out` on error.
 pub fn write_stun(out: &mut [u8], binding: Binding, username: &[u8], key: Option<&[u8]>) -> Result<usize, Error> {
-	let mut end = api::write_stun(out, binding, username)?;
-	if let Some(key) = key {
-		api::stun_length(out, end + 24)?;
-		let mac = hmac_sha1(key, &out[..end]);
-		end = api::write_integrity(out, end, mac)?;
-	}
-	api::write_fingerprint(out, end)
+	let end = api::write_stun_prepare(out, binding, username, key.is_some())?;
+	let mac = key.map(|key| hmac_sha1(key, &out[..end]));
+	api::finish_stun(out, end, mac)
 }

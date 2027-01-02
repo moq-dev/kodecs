@@ -48,3 +48,130 @@ pub fn stamp(stream: Stream, sequence_offset: u16, index: u64, time: u32, time_o
     crate::rtp::Header { marker, payload_type: stream.payload_type, ssrc: stream.ssrc,
         sequence: low(index).wrapping_add(sequence_offset), timestamp: time.wrapping_add(time_offset) }
 }
+
+/// Bounded ring-buffer index arithmetic and admission rules. Payload storage stays in the Rust
+/// shell so viewers share zero-copy `Bytes` handles without duplicating ownership tables.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct RingState {
+    capacity: u16,
+    next: u64,
+}
+
+/// One viewer's cursor into a `RingState`, owning its independent media and RTX sequence spaces.
+#[derive(Clone, Copy, Drop)]
+pub struct ViewerState {
+    media: Stream,
+    rtx: Stream,
+    next: u64,
+    first: u64,
+    offset: u16,
+    time_offset: u32,
+}
+
+impl RingState {
+    pub fn new(capacity: u16) -> Result<RingState, Error> {
+        slot(0, capacity)?;
+        Ok(RingState { capacity, next: 0 })
+    }
+
+    pub fn capacity(&self) -> usize { self.capacity as usize }
+
+    pub fn len(&self) -> usize { self.next.min(self.capacity as u64) as usize }
+
+    pub fn is_empty(&self) -> bool { self.next == 0 }
+
+    /// Validate a payload length, advance the ring index, and return the slot to overwrite.
+    pub fn push(&mut self, payload_len: usize) -> Result<usize, Error> {
+        if payload_len == 0 || payload_len > 65535 - 14 { return Err(Error::Limit); }
+        let next = advance(self.next)?;
+        let at = slot(self.next, self.capacity)?;
+        self.next = next;
+        Ok(at)
+    }
+
+    /// Subscribe a viewer at the live edge, validating its media and RTX streams.
+    pub fn subscribe(&self, media: Stream, rtx: Stream, time_offset: u32) -> Result<ViewerState, Error> {
+        if media.ssrc == rtx.ssrc
+            || media.payload_type == rtx.payload_type
+            || media.payload_type > 127
+            || rtx.payload_type > 127
+        {
+            return Err(Error::Rtp);
+        }
+        Ok(ViewerState {
+            media,
+            rtx,
+            next: self.next,
+            first: self.next,
+            offset: offset(self.next, media.first_sequence),
+            time_offset,
+        })
+    }
+}
+
+impl ViewerState {
+    /// Skip to the live edge without repeating any sequence number on either SSRC.
+    pub fn resubscribe(&mut self, ring: RingState) {
+        let sequence = stamp(self.media, self.offset, self.next, 0, 0, false).sequence;
+        self.offset = offset(ring.next, sequence);
+        self.next = ring.next;
+        self.first = ring.next;
+    }
+
+    /// Slot of the next packet to send, or `None` at the live edge. Fails with `Sequence` if lagged.
+    pub fn peek_send(&self, ring: RingState) -> Result<Option<usize>, Error> {
+        if self.next == ring.next { return Ok(None); }
+        if self.next < oldest(ring.next, ring.capacity) || self.next > ring.next {
+            return Err(Error::Sequence);
+        }
+        Ok(Some(slot(self.next, ring.capacity)?))
+    }
+
+    /// Slot of the previously sent packet with `sequence` if still retained, else `None`.
+    pub fn peek_retransmit(&self, ring: RingState, sequence: u16) -> Result<Option<usize>, Error> {
+        let floor = self.first.max(oldest(ring.next, ring.capacity));
+        let Some(index) = lookup(self.next, floor, self.offset, sequence) else { return Ok(None); };
+        if index < oldest(ring.next, ring.capacity) || index >= ring.next {
+            return Err(Error::Sequence);
+        }
+        Ok(Some(slot(index, ring.capacity)?))
+    }
+
+    pub fn send_header(&self, timestamp: u32, marker: bool) -> crate::rtp::Header {
+        stamp(self.media, self.offset, self.next, timestamp, self.time_offset, marker)
+    }
+
+    pub fn retransmit_header(&self, timestamp: u32, marker: bool) -> crate::rtp::Header {
+        stamp(self.rtx, self.rtx.first_sequence, 0, timestamp, self.time_offset, marker)
+    }
+
+    pub fn next_index(&self) -> Result<u64, Error> { advance(self.next) }
+
+    pub fn set_next(&mut self, next: u64) { self.next = next; }
+
+    pub fn advance_send(&mut self) -> Result<(), Error> {
+        self.next = advance(self.next)?;
+        Ok(())
+    }
+
+    pub fn advance_retransmit(&mut self) {
+        self.rtx.first_sequence = self.rtx.first_sequence.wrapping_add(1);
+    }
+
+    /// Stamp a header with no extension elements and advance the viewer in one call.
+    pub fn send_simple(&mut self, timestamp: u32, marker: bool, profile: u16, out: &mut [u8]) -> Result<usize, Error> {
+        let next = advance(self.next)?;
+        let header = self.send_header(timestamp, marker);
+        let len = crate::rtp::write_fixed_header(out, header, profile)?;
+        self.next = next;
+        Ok(len)
+    }
+
+    /// Stamp an RTX header with no extension elements and advance the RTX sequence in one call.
+    pub fn retransmit_simple(&mut self, timestamp: u32, marker: bool, profile: u16, out: &mut [u8]) -> Result<usize, Error> {
+        let header = self.retransmit_header(timestamp, marker);
+        let len = crate::rtp::write_fixed_header(out, header, profile)?;
+        self.rtx.first_sequence = self.rtx.first_sequence.wrapping_add(1);
+        Ok(len)
+    }
+}
