@@ -1301,10 +1301,10 @@ fn idr_debt_survives_retuning() {
 			[f64::INFINITY; 2],
 		);
 		// 50 ms beyond one frame's drain.
-		control.commit(true, 1_000_000, 30, 333_333);
+		control.commit(true, 1_000_000, 1_000_000, 30, 333_333);
 		control.set(NonZeroU32::new(300_000).unwrap(), constant);
 		assert_eq!(control.room(true, false).round(), 15_000.0);
-		control.commit(true, 1_000_000, 40, 15_000);
+		control.commit(true, 1_000_000, 1_000_000, 40, 15_000);
 		assert_eq!(control.room(true, false).round(), 10_000.0);
 	}
 }
@@ -1430,11 +1430,274 @@ fn rejects_invalid_retunes_atomically() {
 #[test]
 fn retunes_buffer() {
 	let mut control = Control::new(NonZeroU32::new(100_000).unwrap(), false, (10, 1), 1, [100_000.0; 2]);
-	control.commit(true, 100, 26, 60_000);
+	control.commit(true, 100, 100, 26, 60_000);
 	control.set(NonZeroU32::new(10_000).unwrap(), true);
 	assert_eq!(control.room(false, false), 5_000.0);
 	control.set(NonZeroU32::new(100_000).unwrap(), false);
 	assert_eq!(control.room(false, false), 100_000.0);
+}
+
+/// Refinements of a still picture — both near-zero skips and large bursts when QP drops past
+/// the previous picture's — update the inter model without disturbing the new-content model.
+#[test]
+fn still_refinements_do_not_disturb_new_content_model() {
+	let bitrate = NonZeroU32::new(737_280).unwrap();
+	let mut control = Control::new(bitrate, false, (30, 1), 3600, [f64::INFINITY; 2]);
+	let mut quiet = Control::new(bitrate, false, (30, 1), 3600, [f64::INFINITY; 2]);
+
+	// Same initial IDR on both controllers.
+	control.commit(true, 800_000, 800_000, 25, 128_000);
+	quiet.commit(true, 800_000, 800_000, 25, 128_000);
+
+	// Drive `control` through still skips and a large refinement burst that pushes the inter
+	// model's coefficient well above 1.0.
+	for (qp, bits) in [(24, 280), (20, 2_500), (16, 45_000), (13, 8_100), (9, 104_000)] {
+		control.commit(false, 60_000, 0, qp, bits);
+	}
+	// Right after the burst, `control` still predicts a low QP for a new slide (where a
+	// single P model poisoned by the burst would starve it past QP 40), while its inter model
+	// reflects the burst on still refinements.
+	let after_burst_new_qp = control.plan(false, true, 1_200_000, 1_200_000, 1_200_000).0;
+	assert!(
+		after_burst_new_qp <= 20,
+		"refinement burst poisoned new-content QP to {after_burst_new_qp}"
+	);
+	assert!(
+		control.plan(false, true, 60_000, 0, 0).0 > quiet.plan(false, true, 60_000, 0, 0).0,
+		"refinement burst must teach the inter model"
+	);
+	// Drain the bucket so both controllers see the same buffer space, peak, and last QP:
+	// their new-content predictions must match exactly, while a scroll/motion picture whose
+	// intra share does not dominate motion still reads the poisoned inter model.
+	for _ in 0..30 {
+		control.commit(false, 0, 0, 20, 0);
+		quiet.commit(false, 0, 0, 20, 0);
+	}
+	assert!(
+		control.plan(false, true, 1_000_000, 520_000, 960_000).0
+			> quiet.plan(false, true, 1_000_000, 520_000, 960_000).0,
+		"scroll/motion frame with high moved share must stay on the inter model"
+	);
+	assert_eq!(
+		control.plan(false, false, 1_200_000, 1_200_000, 1_200_000),
+		quiet.plan(false, false, 1_200_000, 1_200_000, 1_200_000),
+		"still refinements disturbed the untrained new-content model"
+	);
+	assert!(
+		control.plan(false, true, 1_200_000, 1_200_000, 1_200_000).0
+			< quiet.plan(false, true, 1_200_000, 1_200_000, 1_200_000).0,
+		"cold-start controller before any trained P picture must keep the conservative quarter-window share"
+	);
+
+	// Once trained by a new-content P picture, further still skips and bursts still leave the
+	// new-content model unchanged (including on rendered transitions using the half-window share).
+	control.commit(false, 1_200_000, 1_200_000, 26, 180_000);
+	quiet.commit(false, 1_200_000, 1_200_000, 26, 180_000);
+	for (qp, bits) in [(22, 280), (18, 280), (10, 120_000), (6, 150_000)] {
+		control.commit(false, 50_000, 0, qp, bits);
+	}
+	for _ in 0..30 {
+		control.commit(false, 0, 0, 20, 0);
+		quiet.commit(false, 0, 0, 20, 0);
+	}
+	assert_eq!(
+		control.plan(false, true, 1_200_000, 1_200_000, 1_200_000),
+		quiet.plan(false, true, 1_200_000, 1_200_000, 1_200_000),
+		"still refinements disturbed the trained new-content model"
+	);
+}
+
+/// A synthetic rendered slide: flat background with a banner, shaded panel, diagram outlines,
+/// and sparse glyph lines.
+fn slide((width, height): (usize, usize), [bg, accent, fg]: [u8; 3], [cb, cr]: [u8; 2], seed: u64) -> Frame {
+	let mut luma = vec![bg; width * height];
+	let mut rng = Rng::new(seed);
+	for y in 0..height {
+		for x in 0..width {
+			if y < 32 || ((56..120).contains(&y) && (24..144).contains(&x)) {
+				luma[y * width + x] = accent;
+			}
+		}
+	}
+	for line in 0..4 {
+		let y0 = 136 + line * 22;
+		for col in 0..(width - 48) / 8 {
+			if rng.below(5) == 0 {
+				continue;
+			}
+			let x0 = 24 + col * 8;
+			let pattern = rng.next();
+			for dy in 0..6 {
+				for dx in 0..5 {
+					if (pattern >> ((dy * 5 + dx) % 60)) & 1 == 1 {
+						let (py, px) = (y0 + dy, x0 + dx);
+						if py < height && px < width {
+							luma[py * width + px] = fg;
+						}
+					}
+				}
+			}
+		}
+	}
+	for i in 0..3 {
+		let (bx, by) = (170 + (i * 35) % 100, 52 + i * 22);
+		for y in by..by + 14 {
+			for x in bx..bx + 44 {
+				if y == by || y == by + 13 || x == bx || x == bx + 43 {
+					luma[y * width + x] = fg;
+				}
+			}
+		}
+	}
+	Frame {
+		width,
+		height,
+		planes: [luma, vec![cb; width * height / 4], vec![cr; width * height / 4]],
+	}
+}
+
+/// A synthetic rendered slide change after a still stretch must not starve the transition frame
+/// regardless of which refinement phase precedes it, must obey rate and buffer limits on every
+/// picture, and must stay bit-identical across 1, 2, 4, and 8 threads.
+#[test]
+fn slide_change_after_still_refinements() {
+	use crate::{Parser, Unit};
+
+	let (width, height) = (320, 240);
+	let slide_a = slide((width, height), [235, 195, 30], [128, 128], 11);
+	let slide_b = slide((width, height), [36, 72, 230], [116, 144], 97);
+	assert!(Source::new(slide_a.planes(), (width, height)).unwrap().rendered);
+	assert!(Source::new(slide_b.planes(), (width, height)).unwrap().rendered);
+
+	let bitrate = NonZeroU32::new(160_000).unwrap();
+	let buffer = f64::from(bitrate.get());
+	let drain = buffer / 30.0;
+
+	for profile in PROFILES {
+		// Sweep transition frames across a full refinement cycle on one thread so any
+		// refinement burst immediately before the slide change would poison a shared P model.
+		for transition in 6..=15usize {
+			let mut config = Config::new(width as u32, height as u32, (30, 1));
+			config.profile = profile;
+			config.max_num_ref_frames = 1;
+			config.threads = NonZeroUsize::MIN;
+			config.rate = Rate::Variable { bitrate };
+			let mut encoder = Encoder::new(config).unwrap();
+			let mut parser = Parser::new(usize::MAX);
+			for n in 0..=transition {
+				let frame = if n < transition { &slide_a } else { &slide_b };
+				let mut au = Vec::new();
+				encoder.encode(frame.planes(), false, &mut au).unwrap();
+				let mut rest = au.as_slice();
+				let mut qp = None;
+				while let Some(unit) = parser.next(&mut rest).unwrap() {
+					if let Unit::Slice { header, .. } = unit {
+						qp = Some(header.slice_qp);
+					}
+				}
+				let qp = qp.unwrap();
+				if n == transition {
+					let quality = psnr(&samples(frame.planes()), &samples(encoder.reconstruction().planes()));
+					assert!(
+						qp <= 30,
+						"{profile:?} transition at frame {transition}: starved at QP {qp} ({quality:.2} dB)"
+					);
+					assert!(
+						quality >= 40.0,
+						"{profile:?} transition at frame {transition}: PSNR {quality:.2} dB at QP {qp}"
+					);
+				}
+			}
+		}
+
+		// Verify both rate modes, buffer/window limits, decoding, and bit-identity across
+		// 1, 2, 4, and 8 threads across the full two-slide sequence.
+		for constant in [false, true] {
+			let mut config = Config::new(width as u32, height as u32, (30, 1));
+			config.profile = profile;
+			config.max_num_ref_frames = 1;
+			config.rate = if constant {
+				Rate::Constant { bitrate }
+			} else {
+				Rate::Variable { bitrate }
+			};
+			let mut encoders: [Encoder; 4] = [1, 2, 4, 8].map(|threads| {
+				Encoder::new(Config {
+					threads: NonZeroUsize::new(threads).unwrap(),
+					..config
+				})
+				.unwrap()
+			});
+			let mut parser = Parser::new(usize::MAX);
+			let mut decoder = Decoder::new();
+			let mut fill = 0.0;
+			let transition = 13usize;
+
+			for n in 0..24usize {
+				let frame = if n < transition { &slide_a } else { &slide_b };
+				let mut au = Vec::new();
+				encoders[0].encode(frame.planes(), false, &mut au).unwrap();
+				let want_recon = samples(encoders[0].reconstruction().planes());
+				for (idx, encoder) in encoders[1..].iter_mut().enumerate() {
+					let mut got = Vec::new();
+					encoder.encode(frame.planes(), false, &mut got).unwrap();
+					assert_eq!(got, au, "{profile:?} constant={constant} frame {n} slot {idx}");
+					assert_eq!(
+						samples(encoder.reconstruction().planes()),
+						want_recon,
+						"{profile:?} constant={constant} recon frame {n} slot {idx}"
+					);
+				}
+
+				let bits = 8 * au.len();
+				let mut rest = au.as_slice();
+				let mut qp = None;
+				while let Some(unit) = parser.next(&mut rest).unwrap() {
+					if let Unit::Slice { header, .. } = unit {
+						qp = Some(header.slice_qp);
+					}
+				}
+				let qp = qp.unwrap();
+				if n == 0 {
+					assert!(
+						bits as f64 <= buffer * 0.2 || qp == 51,
+						"{profile:?} constant={constant}: IDR used {bits} bits at QP {qp}"
+					);
+				} else if constant {
+					assert!(
+						fill + bits as f64 <= buffer || qp == 51,
+						"{profile:?} constant={constant}: frame {n} overflowed buffer at QP {qp}"
+					);
+				} else {
+					assert!(
+						bits as f64 <= buffer || qp == 51,
+						"{profile:?} constant={constant}: frame {n} exceeded 1s window at QP {qp}"
+					);
+				}
+				let next = (fill + bits as f64 - drain).max(0.0);
+				fill = if qp == 51 { next.min(fill.max(buffer)) } else { next };
+
+				let mut rest = au.as_slice();
+				while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+					decoder.unit(n as u64).finish_with(nal).unwrap();
+				}
+				let decoded = decoder.next_picture().unwrap();
+				assert_eq!(samples(decoded.planes()), want_recon);
+
+				if n == transition {
+					let quality = psnr(&samples(frame.planes()), &want_recon);
+					assert!(
+						qp <= 30,
+						"{profile:?} constant={constant}: starved slide transition at QP {qp} ({quality:.2} dB)"
+					);
+					assert!(
+						quality >= 40.0,
+						"{profile:?} constant={constant}: low slide transition PSNR {quality:.2} dB (QP {qp})"
+					);
+				}
+			}
+		}
+	}
 }
 
 /// A frame of `width` by `height` of dark lines of glyph-like strokes on white, repeating every

@@ -394,12 +394,27 @@ fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
 	}
 }
 
+/// The complexity of a picture's macroblocks, cumulative by row, together with the shares from
+/// macroblocks that prefer intra over a non-matching co-located reference and from all non-still
+/// macroblocks (moved or intra) rather than refinements of a still picture.
+pub(super) struct Complexity {
+	pub rows: Vec<u64>,
+	pub intra: u64,
+	pub new: u64,
+}
+
+impl Complexity {
+	pub fn total(&self) -> u64 {
+		self.rows.last().copied().unwrap_or(0)
+	}
+}
+
 /// Single-threaded [`complexity`] without synchronization or cell-grid overhead.
-pub fn complexity_single(
+pub(super) fn complexity_single(
 	src: &mut Source<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(width_mbs, height_mbs): (usize, usize),
-) -> Result<Vec<u64>, Error> {
+) -> Result<Complexity, Error> {
 	let mut sums = Vec::new();
 	sums.try_reserve_exact(height_mbs).map_err(|_| Error::OutOfMemory)?;
 	let mut prev = Vec::new();
@@ -414,14 +429,25 @@ pub fn complexity_single(
 	}
 	let view = src.as_view();
 	let mut total = 0;
+	let mut intra = 0;
+	let mut new = 0;
 	for y in 0..height_mbs {
 		cur.clear();
 		let mut sum = 0u64;
 		for mx in 0..width_mbs {
 			let left = mx.checked_sub(1).map(|x| cur[x]).unwrap_or_default();
 			let upper = prev.get(mx).copied().unwrap_or_default();
-			let (cost, mv) = estimate(&view, reference, (16 * mx, 16 * y), [left, upper]);
-			sum += u64::from(cost);
+			let (cost, mv, kind) = estimate(&view, reference, (16 * mx, 16 * y), [left, upper]);
+			let cost = u64::from(cost);
+			sum += cost;
+			match kind {
+				Estimate::Intra => {
+					intra += cost;
+					new += cost;
+				}
+				Estimate::Moved => new += cost,
+				Estimate::Still => {}
+			}
 			cur.push(mv);
 		}
 		total += sum;
@@ -432,7 +458,7 @@ pub fn complexity_single(
 		std::mem::swap(&mut prev, &mut cur);
 	}
 	src.motion = motion;
-	Ok(sums)
+	Ok(Complexity { rows: sums, intra, new })
 }
 
 /// Multi-threaded [`complexity`] on the persistent worker pool and reusable cell grid.
@@ -444,7 +470,7 @@ pub(super) fn complexity_parallel(
 	grid: &mut Arc<Grid<[i32; 2]>>,
 	reference: Option<Arc<super::Reference>>,
 	(width_mbs, height_mbs): (usize, usize),
-) -> Result<Vec<u64>, Error> {
+) -> Result<Complexity, Error> {
 	struct ComplexityTask {
 		source: Arc<OwnedSource>,
 		grid: Arc<Grid<[i32; 2]>>,
@@ -452,7 +478,7 @@ pub(super) fn complexity_parallel(
 		width_mbs: usize,
 		claimed: AtomicUsize,
 		stop: AtomicBool,
-		row_sums: Vec<AtomicUsize>,
+		row_sums: Vec<[AtomicUsize; 3]>,
 	}
 
 	impl Task<Mb> for ComplexityTask {
@@ -467,15 +493,26 @@ pub(super) fn complexity_parallel(
 				let Some(mut row) = self.grid.row(y, &self.stop) else {
 					return;
 				};
-				let mut sum = 0usize;
+				let (mut sum, mut intra, mut new) = (0usize, 0usize, 0usize);
 				for mx in 0..self.width_mbs {
 					let Some(around) = row.around() else { return };
 					let vectors = [around.a, around.b].map(|mv| mv.copied().unwrap_or_default());
-					let (cost, mv) = estimate(&view, reference, (16 * mx, 16 * y), vectors);
-					sum += cost as usize;
+					let (cost, mv, kind) = estimate(&view, reference, (16 * mx, 16 * y), vectors);
+					let cost = cost as usize;
+					sum += cost;
+					match kind {
+						Estimate::Intra => {
+							intra += cost;
+							new += cost;
+						}
+						Estimate::Moved => new += cost,
+						Estimate::Still => {}
+					}
 					row.push(mv);
 				}
-				self.row_sums[y].store(sum, Ordering::Relaxed);
+				self.row_sums[y][0].store(sum, Ordering::Relaxed);
+				self.row_sums[y][1].store(intra, Ordering::Relaxed);
+				self.row_sums[y][2].store(new, Ordering::Relaxed);
 			}
 		}
 
@@ -488,7 +525,9 @@ pub(super) fn complexity_parallel(
 	sums.try_reserve_exact(height_mbs).map_err(|_| Error::OutOfMemory)?;
 	let mut row_sums = Vec::new();
 	row_sums.try_reserve_exact(height_mbs).map_err(|_| Error::OutOfMemory)?;
-	row_sums.resize_with(height_mbs, || AtomicUsize::new(0));
+	row_sums.resize_with(height_mbs, || {
+		[AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]
+	});
 	if reference.is_some() {
 		let src = Arc::get_mut(source).expect("sole owner of source");
 		let count = width_mbs * height_mbs;
@@ -530,9 +569,11 @@ pub(super) fn complexity_parallel(
 	};
 	let task = pool.execute(caller, task);
 	let task = Arc::try_unwrap(task).ok().expect("all workers finished");
-	let mut total = 0u64;
-	for sum in &task.row_sums {
+	let (mut total, mut intra, mut new) = (0u64, 0u64, 0u64);
+	for [sum, row_intra, row_new] in &task.row_sums {
 		total += sum.load(Ordering::Relaxed) as u64;
+		intra += row_intra.load(Ordering::Relaxed) as u64;
+		new += row_new.load(Ordering::Relaxed) as u64;
 		sums.push(total);
 	}
 	drop(task);
@@ -545,17 +586,28 @@ pub(super) fn complexity_parallel(
 	} else {
 		grid_mut.reset(height_mbs);
 	}
-	Ok(sums)
+	Ok(Complexity { rows: sums, intra, new })
 }
 
-/// The complexity of the macroblock at (`x0`, `y0`), and the vector it is at, given the left and upper
-/// macroblocks'.
+/// How [`estimate`] classifies a macroblock's residual relative to the co-located reference.
+#[derive(Clone, Copy)]
+enum Estimate {
+	/// Unmatched by the reference: intra-preferred new content (scene cut, slide change, new area).
+	Intra,
+	/// Better matched at a nonzero vector than co-located: inter motion or scroll.
+	Moved,
+	/// Co-located match (zero vector): refinement of a still picture.
+	Still,
+}
+
+/// The complexity of the macroblock at (`x0`, `y0`), the vector it is at, and its [`Estimate`]
+/// class, given the left and upper macroblocks'.
 fn estimate(
 	src: &SourceView<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(x0, y0): (usize, usize),
 	[left, upper]: [[i32; 2]; 2],
-) -> (u32, [i32; 2]) {
+) -> (u32, [i32; 2], Estimate) {
 	let samples = src.block(0, x0, y0).diagonal();
 	let intra = || {
 		let mut flat = [0; 16];
@@ -570,7 +622,7 @@ fn estimate(
 		kernels::satd(&samples, &[flat; 4]).iter().sum::<u32>()
 	};
 	let Some((reference, scroll)) = reference else {
-		return (intra(), [0, 0]);
+		return (intra(), [0, 0], Estimate::Intra);
 	};
 	let plane = &reference.planes[0];
 	// Within the padding motion compensation reads.
@@ -588,10 +640,11 @@ fn estimate(
 		kernels::satd(&samples, &block.diagonal()).iter().sum::<u32>()
 	};
 	let within = |mv: &[i32; 2]| range[0].contains(&mv[0]) && range[1].contains(&mv[1]);
-	let mut best = (u32::MAX, [0, 0]);
+	let zero = cost([0, 0]);
+	let mut best = (zero, [0, 0]);
 	let temporal = reference.motion.mv[y0 / 16 * (plane.width / 16) + x0 / 16][0][0].map(|v| (i32::from(v) + 2) >> 2);
 	let seeds = [[0, 0], left, upper, temporal];
-	for (i, mv) in seeds.iter().enumerate() {
+	for (i, mv) in seeds.iter().enumerate().skip(1) {
 		if within(mv) && !seeds[..i].contains(mv) {
 			best = best.min((cost(*mv), *mv));
 		}
@@ -618,7 +671,7 @@ fn estimate(
 	}
 	// An exact match, as most of a still screen is, needs no other estimate.
 	if best.0 == 0 {
-		return best;
+		return (0, best.1, Estimate::Still);
 	}
 	let intra = intra();
 	// Where local search fails, try the one scroll the block's sums match best. As in the macroblock's own
@@ -633,7 +686,14 @@ fn estimate(
 			best = (far, mv);
 		}
 	}
-	(intra.min(best.0), best.1)
+	let kind = if zero > MATCH && intra <= best.0 {
+		Estimate::Intra
+	} else if best.0 < zero {
+		Estimate::Moved
+	} else {
+		Estimate::Still
+	};
+	(intra.min(best.0), best.1, kind)
 }
 
 /// The SATD of a block's 64 samples two levels off, at which [`complexity`]'s search has a match and stops.

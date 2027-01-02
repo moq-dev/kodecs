@@ -106,7 +106,7 @@ impl Model {
 }
 
 /// A bitrate's state: a leaky bucket one second long, filled by each access unit's bits and
-/// drained at the bitrate, and a bit model for IDR and for P pictures.
+/// drained at the bitrate, and bit models for IDR, new-content P, and inter/refinement P pictures.
 pub(super) struct Control {
 	/// The bits the bitrate drains each frame interval.
 	frame: f64,
@@ -118,8 +118,12 @@ pub(super) struct Control {
 	constant: bool,
 	/// The bucket's occupancy: the bits spent past what the bitrate has drained.
 	fill: f64,
-	/// IDR and P pictures' models.
-	models: [Model; 2],
+	/// IDR, new-content P, and inter/refinement P pictures' models.
+	idr_model: Model,
+	new_model: Model,
+	inter_model: Model,
+	/// Whether at least one P picture above [`Self::least`] has trained the P-picture models.
+	p_trained: bool,
 	/// The last P picture's QP since the most recent IDR.
 	last: Option<u8>,
 	/// The recent P pictures' peak complexity, fading by [`DECAY`] a picture.
@@ -131,6 +135,21 @@ pub(super) struct Control {
 	/// `MinCR` bounds), an IDR picture taking the first access unit's, as it is for a decoder
 	/// that joins there.
 	caps: [f64; 2],
+}
+
+/// Whether `part` accounts for at least half of a non-empty picture's `total` complexity.
+fn is_majority(total: u64, part: u64) -> bool {
+	let part = part.min(total);
+	total > 0 && part >= total - part
+}
+
+/// Whether a P picture is an intra-dominated transition (such as a slide change, scene cut, or
+/// new window) rather than motion/scrolling or a still-picture refinement: at least half of its
+/// complexity prefers intra over a non-matching co-located reference, and intra dominates motion.
+fn is_intra_transition(total: u64, intra: u64, new: u64) -> bool {
+	let intra = intra.min(total);
+	let moved = new.min(total).saturating_sub(intra);
+	is_majority(total, intra) && intra > moved.saturating_mul(2)
 }
 
 impl Control {
@@ -148,7 +167,10 @@ impl Control {
 			// Measured on kodecs-h264-reference's camera and screen sources at QP 22 to 39, where
 			// IDR pictures took 0.7 to 1.1 bits per unit of complexity at scale 1, and P pictures
 			// half that at the median.
-			models: [Model::new(1.0), Model::new(0.5)],
+			idr_model: Model::new(1.0),
+			new_model: Model::new(0.5),
+			inter_model: Model::new(0.5),
+			p_trained: false,
 			last: None,
 			peak: 0.0,
 			least: f64::from(macroblocks),
@@ -167,17 +189,31 @@ impl Control {
 	}
 
 	/// The initial QP and the bit limit for every attempt below QP 51.
-	pub fn plan(&self, idr: bool, rendered: bool, complexity: u64) -> (u8, f64) {
+	pub fn plan(
+		&self,
+		idr: bool,
+		rendered: bool,
+		complexity: u64,
+		intra_complexity: u64,
+		new_complexity: u64,
+	) -> (u8, f64) {
 		let room = self.room(idr, rendered);
+		let intra_transition = !idr && is_intra_transition(complexity, intra_complexity, new_complexity);
+		let model = if idr {
+			self.idr_model
+		} else if intra_transition {
+			self.new_model
+		} else {
+			self.inter_model
+		};
 		let complexity = (complexity as f64).max(1.0);
-		let model = self.models[usize::from(!idr)];
 		let lowest = |budget: f64| {
 			let budget = budget.min(room);
 			(0..51)
 				.find(|&qp| model.predict(complexity, qp, idr) <= budget)
 				.unwrap_or(51)
 		};
-		let space = self.buffer - self.fill;
+		let space = (self.buffer - self.fill).max(0.0);
 		// Repay the bucket's fill over the next second.
 		let budget = self.frame - self.fill / self.window;
 		let qp = match (idr, self.last) {
@@ -189,12 +225,21 @@ impl Control {
 			// the second IDR at 8 Mbps, though QP 7 fits. Retries enforce the limit.
 			(true, Some(last)) if rendered => lowest(room).max(last).saturating_sub(KEY_OFFSET),
 			(true, last) => lowest(room).max(last.map_or(0, |last| last.saturating_sub(KEY_OFFSET))),
-			// A scene change can draw on a quarter of the remaining window in proportion to its
-			// new complexity. Measuring from the recent peak keeps alternating easy and hard
-			// frames from counting as one.
+			// A scene change can draw on the remaining one-second window in proportion to its
+			// new complexity: a quarter for inter motion or before any P picture has trained
+			// (such as the first non-blank picture after flat startup frames, where an
+			// underestimate against the 0.5 prior could otherwise fill the whole buffer), and
+			// half for a rendered intra transition once P-picture coding is active.
+			// Measuring from the recent peak keeps alternating easy and hard frames and
+			// coarse still-picture refinements from counting as one.
 			(false, Some(last)) => {
 				let new = (1.0 - self.peak / complexity).max(0.0);
-				lowest(budget.max(new * space / 4.0)).max(last.saturating_sub(STEP))
+				let share = if rendered && intra_transition && self.p_trained {
+					space / 2.0
+				} else {
+					space / 4.0
+				};
+				lowest(budget.max(new * share)).max(last.saturating_sub(STEP))
 			}
 			// The first P picture after an IDR has a new reference. Comparing it
 			// with the previous GOP can spend a second burst as a scene change.
@@ -244,10 +289,18 @@ impl Control {
 	/// the stream keeps, and adds it to the bucket. What a picture at QP 51 adds past the buffer
 	/// is forgiven, since no QP repays it, so a stretch QP 51 can't hold doesn't pin the frames
 	/// after it there too.
-	pub fn commit(&mut self, idr: bool, complexity: u64, qp: u8, bits: usize) {
-		let (complexity, bits) = (complexity as f64, bits as f64);
-		if complexity >= self.least {
-			self.models[usize::from(!idr)].update(complexity, qp, bits, idr);
+	pub fn commit(&mut self, idr: bool, complexity: u64, new_complexity: u64, qp: u8, bits: usize) {
+		let (complexity_f, bits) = (complexity as f64, bits as f64);
+		if complexity_f >= self.least {
+			if idr {
+				self.idr_model.update(complexity_f, qp, bits, true);
+			} else {
+				self.p_trained = true;
+				self.inter_model.update(complexity_f, qp, bits, false);
+				if is_majority(complexity, new_complexity) {
+					self.new_model.update(complexity_f, qp, bits, false);
+				}
+			}
 		}
 		let fill = (self.fill + bits - self.frame).max(0.0);
 		self.fill = if qp == 51 {
@@ -259,7 +312,7 @@ impl Control {
 			self.last = None;
 		} else {
 			self.last = Some(qp);
-			self.peak = complexity.max(self.peak * DECAY);
+			self.peak = complexity_f.max(self.peak * DECAY);
 		}
 	}
 }

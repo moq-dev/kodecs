@@ -44,7 +44,7 @@ use halves::Halves;
 use kernels::INTRA;
 #[cfg(not(target_arch = "wasm32"))]
 use macroblock::OwnedSource;
-use macroblock::{Coded, Coder, Source, SourceView, Step};
+use macroblock::{Coded, Coder, Complexity, Source, SourceView, Step};
 use rate::Control;
 use rows::Around;
 #[cfg(not(target_arch = "wasm32"))]
@@ -760,7 +760,15 @@ impl Encoder {
 					src.rendered
 				};
 				let (qp, complexity, room) = match &self.spend {
-					Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
+					Spend::Fixed(qp) => (
+						*qp,
+						Complexity {
+							rows: Vec::new(),
+							intra: 0,
+							new: 0,
+						},
+						f64::INFINITY,
+					),
 					Spend::Rate(control) => {
 						let reference = order.first().map(|&index| Arc::clone(&self.references[index]));
 						let complexity = macroblock::complexity_parallel(
@@ -771,8 +779,8 @@ impl Encoder {
 							reference,
 							(width_mbs, height_mbs),
 						)?;
-						let total = *complexity.last().expect("a row of macroblocks");
-						let (qp, room) = control.plan(idr, rendered, total);
+						let (qp, room) =
+							control.plan(idr, rendered, complexity.total(), complexity.intra, complexity.new);
 						(qp, complexity, room)
 					}
 				};
@@ -788,15 +796,23 @@ impl Encoder {
 		} else {
 			let src = single_src.as_mut().expect("single-threaded source");
 			let (qp, complexity, room) = match &self.spend {
-				Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
+				Spend::Fixed(qp) => (
+					*qp,
+					Complexity {
+						rows: Vec::new(),
+						intra: 0,
+						new: 0,
+					},
+					f64::INFINITY,
+				),
 				Spend::Rate(control) => {
 					let reference = order.first().map(|&index| {
 						let reference = &self.references[index];
 						(&reference.picture, src.rendered.then_some(&reference.scroll))
 					});
 					let complexity = macroblock::complexity_single(src, reference, (width_mbs, height_mbs))?;
-					let total = *complexity.last().expect("a row of macroblocks");
-					let (qp, room) = control.plan(idr, src.rendered, total);
+					let (qp, room) =
+						control.plan(idr, src.rendered, complexity.total(), complexity.intra, complexity.new);
 					(qp, complexity, room)
 				}
 			};
@@ -826,7 +842,7 @@ impl Encoder {
 						modification.as_deref(),
 						&marking,
 						limit,
-						&complexity,
+						&complexity.rows,
 						out,
 					)
 				}
@@ -843,7 +859,7 @@ impl Encoder {
 					modification.as_deref(),
 					&marking,
 					limit,
-					&complexity,
+					&complexity.rows,
 					out,
 				)
 			};
@@ -854,10 +870,10 @@ impl Encoder {
 			let mut bits = 8 * (out.len() - start);
 			if let Some((rows, coded)) = rows {
 				// What the picture would have taken, were its bits spread as its complexity is.
-				let share = complexity[rows - 1].max(1) as f64 / complexity[complexity.len() - 1].max(1) as f64;
+				let share = complexity.rows[rows - 1].max(1) as f64 / complexity.total().max(1) as f64;
 				bits = (coded as f64 / share) as usize;
 			} else if bits as f64 <= limit {
-				control.commit(idr, complexity[complexity.len() - 1], qp, bits);
+				control.commit(idr, complexity.total(), complexity.new, qp, bits);
 				break;
 			}
 			qp = Control::retry(idr, rendered, qp, bits, room, retries);
