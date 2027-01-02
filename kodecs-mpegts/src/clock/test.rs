@@ -250,3 +250,76 @@ fn a_pts_before_zero_leaves_the_unwrap_history() {
 	assert_eq!(pts.pts(WRAP / 2 + 180_000), Some(WRAP / 2 + 180_000));
 	assert_eq!(pts.pts(1_000), Some(WRAP + 1_000));
 }
+
+/// Seeded differential oracle for `Liveness` across 32 PIDs, retirement, re-registration, zero
+/// deliveries, and missing clocks.
+#[test]
+fn liveness_matches_reference_oracle_across_rehash() {
+	use std::collections::HashMap;
+	#[derive(Default)]
+	struct OracleEntry {
+		units: u64,
+		last: Option<u64>,
+		retired: bool,
+	}
+	let mut state = 0x51a7_c0de_1234_5678u64;
+	let mut next = || {
+		state ^= state << 13;
+		state ^= state >> 7;
+		state ^= state << 17;
+		state
+	};
+	let mut liveness = Liveness::default();
+	let mut oracle: HashMap<Pid, OracleEntry> = HashMap::new();
+	let steps = if cfg!(miri) { 80 } else { 400 };
+	let mut clock = 0u64;
+	for _ in 0..steps {
+		// 32 distinct PIDs force initial alloc (16) and rehash (32 -> 64).
+		let pid = Pid((next() % 32) as u16 + 0x100);
+		clock = clock.saturating_add((next() % 50) * MS);
+		let now = if next() % 7 == 0 { None } else { Some(clock) };
+		match next() % 4 {
+			0 => {
+				liveness.register(pid, now);
+				let e = oracle.entry(pid).or_insert(OracleEntry {
+					units: 0,
+					last: now,
+					retired: false,
+				});
+				if e.retired {
+					e.last = now;
+				}
+				e.retired = false;
+			}
+			1 => {
+				liveness.retire(pid);
+				if let Some(e) = oracle.get_mut(&pid) {
+					e.retired = true;
+				}
+			}
+			2 => {
+				let units = next() % 4;
+				liveness.delivered(pid, units, now);
+				if units > 0
+					&& let Some(e) = oracle.get_mut(&pid)
+				{
+					e.units = e.units.saturating_add(units);
+					e.last = now;
+				}
+			}
+			_ => {
+				let got = liveness.stream(pid, now);
+				let expected = oracle.get(&pid).map_or((0, None), |e| {
+					let quiet = if e.retired {
+						None
+					} else {
+						now.and_then(|n| e.last.map(|l| n.saturating_sub(l)))
+							.map(|ticks| Duration::from_nanos((u128::from(ticks) * 1000 / 27) as u64))
+					};
+					(e.units, quiet)
+				});
+				assert_eq!(got, expected, "pid={pid} now={now:?}");
+			}
+		}
+	}
+}

@@ -49,6 +49,9 @@ pub enum Change {
 #[derive(Clone, Copy, Drop)]
 pub struct OutOfMemory {}
 
+/// Construct the core's typed allocation failure for fallible shell adapters.
+pub fn oom() -> OutOfMemory { OutOfMemory {} }
+
 fn put<V: Drop>(map: &mut BTreeMap<u16, V>, key: u16, value: V) -> Result<(), OutOfMemory> {
     match map.try_put(key, value) { Ok(_) => Ok(()), Err(_) => Err(OutOfMemory {}) }
 }

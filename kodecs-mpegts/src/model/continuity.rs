@@ -207,3 +207,46 @@ fn chains() {
 		.unwrap();
 	assert!(coverage.stats.distinct > 200_000, "{:?}", coverage.stats);
 }
+
+/// The public demux batch path keeps the same continuity verdict as the model's
+/// one-packet oracle, including duplicates, gaps, and transport errors.
+#[test]
+fn demux_batch_matches_continuity_oracle() {
+	use crate::demux::Demux;
+
+	let mut oracle = Multiplex::default();
+	let mut demux = Demux::default();
+	let mut previous = [0u8; PACKET_SIZE];
+	let mut cc = 0u8;
+	let mut input = Vec::new();
+	let mut expected = Vec::new();
+	for index in 0..64 {
+		let mut packet = [0u8; PACKET_SIZE];
+		packet[0] = 0x47;
+		packet[1] = (PID.as_u16() >> 8) as u8;
+		packet[2] = PID.as_u16() as u8;
+		packet[3] = 0x10 | cc;
+		packet[4..].fill(index as u8);
+		if index == 12 {
+			packet = previous;
+		} else if index == 27 {
+			cc = cc.wrapping_add(2) & 0x0f;
+			packet[3] = 0x10 | cc;
+		} else {
+			cc = cc.wrapping_add(1) & 0x0f;
+			packet[3] = 0x10 | cc;
+		}
+		if index == 45 {
+			packet[1] |= 0x80;
+		}
+		expected.push(oracle.packet(&packet));
+		input.extend_from_slice(&packet);
+		previous = packet;
+	}
+	demux.push(&input, std::time::Instant::now().into());
+	for (index, expected) in expected.into_iter().enumerate() {
+		let actual = demux.next().unwrap().unwrap().continuation;
+		assert_eq!(actual, expected, "packet {index}");
+	}
+	assert_eq!(demux.errors().totals(), oracle.errors().totals());
+}

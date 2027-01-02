@@ -1,10 +1,33 @@
 //! DVB length-delimited descriptor and Opus access unit readers.
+
 pub fn descriptor(data: &[u8]) -> Option<(u8, usize)>
     ensures { (v : _) → result ≡ Some v → (2 ≤ v.1) × (v.1 ≤ length data.now) }
 {
     if data.len() < 2 { return None; }
     let end = 2 + data[1] as usize;
     if end > data.len() { None } else { Some((data[0], end)) }
+}
+
+/// Whether a descriptor is a registration descriptor (tag 0x05) matching `format`.
+pub fn is_registration(tag: u8, data: &[u8], format: [u8; 4]) -> bool {
+    tag == 0x05
+        && data.len() >= 4
+        && data[0] == format[0]
+        && data[1] == format[1]
+        && data[2] == format[2]
+        && data[3] == format[3]
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum DolbyKind { Ac3, Eac3 }
+
+/// DVB AC-3 (0x6a) or enhanced AC-3 (0x7a) descriptor tag (ETSI EN 300 468 Annex D).
+pub fn dolby_tag(tag: u8) -> Option<DolbyKind> {
+    match tag {
+        0x6a => Some(DolbyKind::Ac3),
+        0x7a => Some(DolbyKind::Eac3),
+        _ => None,
+    }
 }
 
 fn bits(data: &[u8], start: usize, width: u8) -> Option<(usize, u32)> {
@@ -44,6 +67,77 @@ pub fn opus_control(data: &[u8]) -> Result<(usize, usize), OpusError>
     }
     if pos > data.len() { return Err(OpusError::Payload); }
     Ok((pos, size))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum OpusPacketsError {
+    Header(OpusError),
+    Overflow,
+    Exceeds,
+    OutOfMemory,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct SliceRange { start: usize, end: usize }
+
+/// Validated byte ranges of Opus access units inside one PES payload.
+#[derive(Drop)]
+pub struct OpusRanges {
+    ranges: Vec<SliceRange>,
+}
+
+impl OpusRanges {
+    pub fn len(&self) -> usize { self.ranges.len() }
+    pub fn range(&self, index: usize) -> Option<(usize, usize)> {
+        let r = self.ranges.get(index)?;
+        Some((r.start, r.end))
+    }
+}
+
+/// Validate the complete PES payload and return every Opus access unit's byte range.
+pub fn opus_packets(data: &[u8]) -> Result<OpusRanges, OpusPacketsError> {
+    let mut ranges: Vec<SliceRange> = Vec::new();
+    let mut at: usize = 0;
+    'units: while at < data.len() {
+        let rest = match data.get(at..) { Some(r) => r, None => break };
+        let (header_len, size) = opus_control(rest).map_err(|e| OpusPacketsError::Header(e))?;
+        let unit_len = header_len.checked_add(size).ok_or(OpusPacketsError::Overflow)?;
+        let start = at.checked_add(header_len).ok_or(OpusPacketsError::Overflow)?;
+        let end = at.checked_add(unit_len).ok_or(OpusPacketsError::Overflow)?;
+        if end > data.len() { return Err(OpusPacketsError::Exceeds); }
+        ranges.try_push(SliceRange { start, end }).map_err(|_| OpusPacketsError::OutOfMemory)?;
+        at = end;
+    }
+    Ok(OpusRanges { ranges })
+}
+
+/// Byte length of an Opus-in-TS access-unit control header plus `payload_len` bytes.
+pub fn opus_es_len(payload_len: usize) -> Option<usize> {
+    let runs = payload_len / 255;
+    payload_len.checked_add(3)?.checked_add(runs)
+}
+
+/// Write the Opus-in-TS access-unit control header and `packet` into `out` (zero allocation).
+pub fn opus_es_write(out: &mut [u8], packet: &[u8]) -> bool {
+    let Some(total) = opus_es_len(packet.len()) else { return false };
+    if out.len() != total || out.len() < 3 { return false; }
+    let runs = packet.len() / 255;
+    let rem = (packet.len() % 255) as u8;
+    out[0] = 0x7f;
+    out[1] = 0xe0;
+    for i in 0..runs {
+        if let Some(slot) = out.get_mut(2 + i) { *slot = 0xff; }
+    }
+    let rem_at = 2 + runs;
+    if let Some(slot) = out.get_mut(rem_at) { *slot = rem; }
+    let body_at = rem_at + 1;
+    if let Some(dest) = out.get_mut(body_at..) {
+        if dest.len() == packet.len() {
+            dest.copy_from_slice(packet);
+            return true;
+        }
+    }
+    false
 }
 
 /// The channels and streams that a DVB extension descriptor declares. Family 0 has no table.

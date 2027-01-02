@@ -72,6 +72,45 @@ fn restart_preserves_completion_times_and_cached_pcr() {
 	);
 }
 
+#[test]
+fn corrupt_and_duplicate_pcr_packets_are_not_clock_samples() {
+	use crate::demux::Demux;
+	use crate::health::Continuation;
+	use crate::write::adaptation_packet;
+	let pid = Pid(42);
+	let mut packet = adaptation_packet(pid, Some(27_000_001));
+	// Keep the PCR adaptation field while adding a payload. Repeating its
+	// counter is then a true retransmission rather than an adaptation-only repeat.
+	packet[3] |= 0x10;
+	packet[4] = 7;
+	let mut demux = Demux::default();
+
+	let mut corrupt = packet;
+	corrupt[1] |= 0x80;
+	corrupt[3] = corrupt[3].wrapping_add(1);
+	let mut malformed = adaptation_packet(pid, Some(27_000_002));
+	malformed[4] = 182;
+	demux.push(
+		&[packet, packet, corrupt, malformed].concat(),
+		std::time::Instant::now().into(),
+	);
+	let first = demux.next().unwrap().unwrap();
+	assert!(first.pcr.is_some());
+
+	// An identical counter and payload is a retransmission, even though it still
+	// contains syntactically valid PCR bytes.
+	let duplicate = demux.next().unwrap().unwrap();
+	assert_eq!(duplicate.continuation, Continuation::Duplicate);
+	assert!(duplicate.pcr.is_none());
+
+	let corrupt = demux.next().unwrap().unwrap();
+	assert_eq!(corrupt.continuation, Continuation::Corrupt);
+	assert!(corrupt.pcr.is_none());
+
+	let malformed = demux.next().unwrap().unwrap();
+	assert!(malformed.pcr.is_none());
+}
+
 /// A table refused is a change again once all of it comes round, not at its first section.
 #[test]
 fn a_refused_pat_reads_as_a_change_again() {
@@ -174,11 +213,11 @@ proptest::proptest! {
 					let front = front.continuation;
 					for next in at..count {
 						if next == restart && next > at {
-							cursor.restart(Pid(0x100));
+							cursor.restart(Pid(0x100)).unwrap();
 						}
-						verdicts.push(demux.peek(&mut cursor).unwrap().continuation);
+						verdicts.push(demux.peek(&mut cursor).unwrap().unwrap().continuation);
 					}
-					assert!(demux.peek(&mut cursor).is_none());
+					assert!(demux.peek(&mut cursor).unwrap().is_none());
 					assert_eq!(front, verdicts[at]);
 					return (verdicts, demux.errors());
 				}
@@ -258,5 +297,70 @@ fn a_drain_preserves_each_unread_chunk_and_the_next_complete_packet_offset() {
 		let next = demux.next().unwrap().unwrap();
 		assert_eq!((next.offset, next.count, next.arrival), (193, 2, times[2].arrival));
 		assert!(demux.remainder().is_empty());
+	}
+}
+
+/// Seeded oracle driving 24 PIDs through `Demux` (`DemuxCore` / `PidIndex`) to exercise
+/// open-addressed rehash on both `ContinuityTable` and `ErrorCounts`, plus `front`/`peek` parity.
+#[test]
+fn demux_pid_index_matches_oracle_across_rehash() {
+	use super::Demux;
+	use crate::health::Multiplex;
+	use crate::packet::TsPacket;
+	use std::time::Instant;
+
+	let mut seed = 0x7777_1234_abcd_ef01u64;
+	let mut next = || {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed
+	};
+	let count = if cfg!(miri) { 64 } else { 240 };
+	let mut ts = Vec::with_capacity(count * 188);
+	let mut pkts = Vec::with_capacity(count);
+	for i in 0..count {
+		// First 24 packets touch 24 distinct PIDs to guarantee PidIndex rehash (16 -> 32 -> 64).
+		let pid = if i < 24 {
+			0x100u16 + i as u16
+		} else {
+			0x100u16 + (next() % 24) as u16
+		};
+		let cc = (next() & 0x0f) as u8;
+		let tei = if i < 24 || next() % 9 == 0 { 0x80 } else { 0 };
+		let mut p: TsPacket = [0x33; 188];
+		p[0] = 0x47;
+		p[1] = tei | ((pid >> 8) as u8 & 0x1f);
+		p[2] = pid as u8;
+		p[3] = 0x10 | cc;
+		p[4] = next() as u8;
+		ts.extend_from_slice(&p);
+		pkts.push(p);
+	}
+	let mut demux = Demux::default();
+	let mut oracle = Multiplex::default();
+	demux.push(&ts, Instant::now().into());
+	let (_, mut cursor) = demux.front().unwrap();
+	let mut peeked = Vec::with_capacity(count);
+	while let Some(ahead) = demux.peek(&mut cursor).unwrap() {
+		peeked.push(ahead.continuation);
+	}
+	assert_eq!(peeked.len(), count);
+	for (idx, pkt) in pkts.iter().enumerate() {
+		let routed = demux.next().unwrap().unwrap();
+		let expected = oracle.packet(pkt);
+		assert_eq!(routed.continuation, expected, "packet {idx}");
+		assert_eq!(peeked[idx], expected, "peek {idx}");
+	}
+	assert!(demux.next().unwrap().is_none());
+	let got_err = demux.errors();
+	let exp_err = oracle.errors();
+	for p in 0x100u16..0x118 {
+		let pid = Pid(p);
+		let got_cc = got_err.pids().get(&pid).map_or(0, |e| e.continuity_count_error);
+		let exp_cc = exp_err.pids().get(&pid).map_or(0, |e| e.continuity_count_error);
+		let got_tei = got_err.pids().get(&pid).map_or(0, |e| e.transport_error);
+		let exp_tei = exp_err.pids().get(&pid).map_or(0, |e| e.transport_error);
+		assert_eq!((got_cc, got_tei), (exp_cc, exp_tei), "errors for {pid}");
 	}
 }

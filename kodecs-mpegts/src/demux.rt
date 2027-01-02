@@ -1,6 +1,13 @@
-//! Packet positions in a chunked byte stream. Routing and lookahead advance
-//! on the same sync grid. Only routing advances the shared packet count.
+//! Cohesive MPEG-TS demux pipeline: packet framing, sync and continuity grading,
+//! health clock and interval tracking, PAT/PMT routing, and standalone SI reassembly.
+use crate::clock::Step;
+use crate::health::{
+    Chain, ContinuityTable, ErrorCounts, Grid, IntervalsCore, LookaheadCore, PidErrorCounts, PidIndex, pid_hash,
+};
 use crate::packet;
+use crate::programs::{Change, OutOfMemory, Routes, sample, warning};
+use crate::psi::{ProgramMap, program_map_checked};
+use crate::sections::{Completed, Reassembler};
 
 #[derive(Clone, Copy, Drop)]
 pub struct Position {
@@ -33,6 +40,8 @@ impl Input {
     { self.base.saturating_add(len as u64) }
 
     pub fn cursor(&self) -> (u64, bool) { (self.end(self.off), self.synced) }
+
+    pub fn offset(&self, index: usize) -> u64 { self.end(index) }
 
     #[inline(always)]
     pub fn peek(&self, data: &[u8], at: u64, synced: bool) -> Scan {
@@ -90,9 +99,646 @@ impl Input {
 #[derive(Clone, Copy, Drop)]
 pub enum Reader { Pat, Pmt, Si, None }
 
-pub fn reader(pid: u16, table: bool, si: bool) -> Reader {
-    if pid == 0 { Reader::Pat }
-    else if table { Reader::Pmt }
-    else if si { Reader::Si }
-    else { Reader::None }
+#[inline(always)]
+fn si_slot(pid: u16) -> Option<usize>
+    ensures { (s : _) → result ≡ Some s → s < 4 }
+{
+    match pid {
+        0x0010 => Some(0),
+        0x0011 => Some(1),
+        0x0012 => Some(2),
+        0x0014 => Some(3),
+        _ => None,
+    }
+}
+
+/// One framed, sync-graded, continuity-graded, and classified packet.
+#[derive(Clone, Copy, Drop)]
+pub struct RoutedPacket {
+    pub index: usize,
+    pub offset: u64,
+    pub count: u64,
+    pub work: usize,
+    pub pid: u16,
+    pub chain: Chain,
+    pub raw_pcr: Option<u64>,
+    pub pcr_break: bool,
+    pub reader: Reader,
+}
+
+/// Outcome of one [`DemuxCore::step`] call.
+#[derive(Clone, Copy, Drop)]
+pub enum StepOutcome {
+    /// Only partial input remains; `usize` is bytes of scan work.
+    None(usize),
+    /// A pending PAT must be applied via [`DemuxCore::accept_pat`] first.
+    AcceptPat,
+    /// One complete packet was routed.
+    Packet(RoutedPacket),
+}
+
+/// Result of one lookahead step (`front` or `peek`).
+#[derive(Clone, Copy, Drop)]
+pub struct LookaheadPacket {
+    pub index: usize,
+    pub offset: u64,
+    pub next: u64,
+    pub synced: bool,
+    pub work: usize,
+    pub chain: Chain,
+}
+
+/// Clock-map action emitted when a PAT or PMT updates program routes.
+#[derive(Clone, Copy, Drop)]
+pub enum ClockAction {
+    Transfer(Option<u16>, u16),
+    DropClock(u16),
+}
+
+/// Opaque list of clock actions returned without extra conversion Vec allocation.
+#[derive(Drop)]
+pub struct ClockActions {
+    items: Vec<ClockAction>,
+}
+
+impl ClockActions {
+    pub fn len(&self) -> usize { self.items.len() }
+    pub fn get(&self, index: usize) -> Option<ClockAction> { self.items.get(index).copied() }
+}
+
+/// One parsed PMT and its raw section bytes.
+#[derive(Drop)]
+struct ParsedPmt {
+    section: Vec<u8>,
+    map: ProgramMap,
+}
+
+/// Result of handling one PMT packet inside [`DemuxCore::step_pmt`].
+#[derive(Drop)]
+pub struct PmtOutcome {
+    pmts: Vec<ParsedPmt>,
+    clocks: Vec<ClockAction>,
+    corrupt: u64,
+    warn_suppressed: Option<u64>,
+    work: usize,
+}
+
+impl PmtOutcome {
+    pub fn pmt_count(&self) -> usize { self.pmts.len() }
+    pub fn pmt_section(&self, index: usize) -> &[u8] {
+        match self.pmts.get(index) { Some(p) => p.section.as_slice(), None => &[] }
+    }
+    pub fn pmt_map(&self, index: usize) -> Option<&ProgramMap> {
+        match self.pmts.get(index) { Some(p) => Some(&p.map), None => None }
+    }
+    pub fn clock_count(&self) -> usize { self.clocks.len() }
+    pub fn clock_action(&self, index: usize) -> Option<ClockAction> { self.clocks.get(index).copied() }
+    pub fn corrupt(&self) -> u64 { self.corrupt }
+    pub fn warn_suppressed(&self) -> Option<u64> { self.warn_suppressed }
+    pub fn work(&self) -> usize { self.work }
+}
+
+#[derive(Drop)]
+struct PmtSlot {
+    pid: u16,
+    active: bool,
+    reader: Reassembler,
+}
+
+const EMPTY_SLOT: u16 = u16::MAX;
+
+#[derive(Drop)]
+struct PmtTableMap {
+    slots: Vec<PmtSlot>,
+    index: PidIndex,
+    active_count: usize,
+    /// When `active_count == 1`, the lone active PMT PID for 1-compare hot-path checks.
+    sole_pid: u16,
+}
+
+impl PmtTableMap {
+    fn new() -> Self {
+        Self { slots: Vec::new(), index: PidIndex::new(), active_count: 0, sole_pid: 0x1fff }
+    }
+
+    #[inline(always)]
+    fn contains(&self, pid: u16) -> bool {
+        if self.active_count == 0 { return false; }
+        if self.active_count == 1 { return pid == self.sole_pid; }
+        self.find_active(pid).is_some()
+    }
+
+    fn find(&self, pid: u16) -> Option<usize> {
+        let len = self.index.len();
+        if len == 0 { return None; }
+        let mask = len - 1;
+        let mut slot = pid_hash(pid, mask);
+        for _ in 0..len {
+            let idx = match self.index.get(slot) { Some(v) => v, None => return None };
+            if idx == EMPTY_SLOT { return None; }
+            let i = idx as usize;
+            if self.slots.get(i).is_some_and(|s| s.pid == pid) { return Some(i); }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn find_active(&self, pid: u16) -> Option<usize> {
+        let idx = self.find(pid)?;
+        if self.slots.get(idx).is_some_and(|s| s.active) { Some(idx) } else { None }
+    }
+
+    fn refresh_sole(&mut self) {
+        if self.active_count != 1 {
+            self.sole_pid = 0x1fff;
+            return;
+        }
+        for i in 0..self.slots.len() {
+            if let Some(slot) = self.slots.get(i) {
+                if slot.active {
+                    self.sole_pid = slot.pid;
+                    return;
+                }
+            }
+        }
+        self.sole_pid = 0x1fff;
+    }
+
+    fn activate(&mut self, pid: u16) -> Result<(), OutOfMemory> {
+        if let Some(idx) = self.find(pid) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if !slot.active {
+                    slot.active = true;
+                    slot.reader.reset();
+                    self.active_count = self.active_count.saturating_add(1);
+                    self.refresh_sole();
+                }
+            }
+            return Ok(());
+        }
+        let rehash = self.index.prepare(self.slots.len())?;
+        self.slots.try_reserve(1).map_err(|_| OutOfMemory {})?;
+        if let Some(mut new_table) = rehash {
+            for i in 0..self.slots.len() {
+                if let Some(entry) = self.slots.get(i) {
+                    PidIndex::place(&mut new_table, entry.pid, i);
+                }
+            }
+            self.index.install(new_table);
+        }
+        let idx = self.slots.len();
+        self.slots.try_push(PmtSlot { pid, active: true, reader: Reassembler::new() })
+            .map_err(|_| OutOfMemory {})?;
+        self.index.insert(pid, idx);
+        self.active_count = self.active_count.saturating_add(1);
+        self.refresh_sole();
+        Ok(())
+    }
+
+    fn deactivate(&mut self, pid: u16) {
+        if let Some(idx) = self.find(pid) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if slot.active {
+                    slot.active = false;
+                    slot.reader.reset();
+                    self.active_count = self.active_count.saturating_sub(1);
+                    self.refresh_sole();
+                }
+            }
+        }
+    }
+
+    fn restart(&mut self, pid: u16) {
+        if let Some(idx) = self.find_active(pid) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.reader.reset();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct WarnState {
+    last: Option<i64>,
+    suppressed: u64,
+}
+
+impl WarnState {
+    fn new() -> Self { Self { last: None, suppressed: 0 } }
+
+    fn record(&mut self, events: u64, now_nanos: i64) -> Option<u64> {
+        let elapsed = match self.last {
+            Some(last) => Some(((now_nanos as i128 - last as i128).max(0) / 1_000_000_000) as u64),
+            None => None,
+        };
+        let (remaining, report) = warning(self.suppressed, events, elapsed);
+        self.suppressed = remaining;
+        if report.is_some() { self.last = Some(now_nanos); }
+        report
+    }
+}
+
+/// Cohesive demux core combining packet framing, TR 101 290 sync/continuity/interval
+/// grading, PAT/PMT routing, PMT section assembly, and standalone SI reassembly.
+#[derive(Drop)]
+pub struct DemuxCore {
+    input: Input,
+    grid: Grid,
+    continuity: ContinuityTable,
+    errors: ErrorCounts,
+    intervals: IntervalsCore,
+    routes: Routes,
+    pending_pat: Option<Vec<[u16; 2]>>,
+    pmts: PmtTableMap,
+    si_enabled: bool,
+    si: [Reassembler; 4],
+    pat_warn: WarnState,
+    pmt_warn: WarnState,
+    scratch_streams: Vec<u16>,
+    failed: bool,
+}
+
+impl DemuxCore {
+    pub fn new(si_enabled: bool) -> Self {
+        Self {
+            input: Input::new(),
+            grid: Grid::new(),
+            continuity: ContinuityTable::new(),
+            errors: ErrorCounts::new(),
+            intervals: IntervalsCore::new(),
+            routes: Routes::new(),
+            pending_pat: None,
+            pmts: PmtTableMap::new(),
+            si_enabled,
+            si: [Reassembler::new(), Reassembler::new(), Reassembler::new(), Reassembler::new()],
+            pat_warn: WarnState::new(),
+            pmt_warn: WarnState::new(),
+            scratch_streams: Vec::new(),
+            failed: false,
+        }
+    }
+
+    pub fn fail(&mut self) { self.failed = true; }
+
+    pub fn end(&self, len: usize) -> u64 { self.input.end(len) }
+
+    pub fn count(&self) -> u64 { self.input.count }
+
+    pub fn spent(&self, end: u64, draining: bool) -> bool { self.input.spent(end, draining) }
+
+    pub fn remainder(&self, previous: u64, end: u64) -> Option<(usize, usize)> {
+        self.input.remainder(previous, end)
+    }
+
+    pub fn reference_clock(&self) -> Option<u16> { self.intervals.reference() }
+
+    /// One cohesive step for `Demux::next`: checks fatal OOM / pending PAT,
+    /// frames the next packet, grades sync & continuity, advances the health clock
+    /// when `arrival_nanos` is known, extracts any trusted PCR/break, and classifies
+    /// the packet's reader target.
+    pub fn step(&mut self, data: &[u8], arrival_nanos: Option<i64>) -> Result<StepOutcome, OutOfMemory> {
+        if self.failed { return Err(OutOfMemory {}); }
+        if self.pending_pat.is_some() { return Ok(StepOutcome::AcceptPat); }
+        let (scan, count) = self.input.route(data);
+        let Some(pos) = scan.packet else { return Ok(StepOutcome::None(scan.work)); };
+        let slips = self.grid.routed(data, pos.index);
+        if slips.bytes != 0 || slips.losses != 0 {
+            self.errors.add_slips(slips);
+        }
+        let Some(pkt) = data.get(pos.index..).and_then(|rest| rest.first_chunk::<188>()) else {
+            return Ok(StepOutcome::None(scan.work));
+        };
+        let pid = ((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16;
+        if pkt[1] & 0x80 != 0 {
+            if self.errors.add_transport(pid, 1).is_err() {
+                self.failed = true;
+                return Err(OutOfMemory {});
+            }
+        }
+        let chain = if pid == 0x1fff {
+            Chain::Contiguous
+        } else {
+            let (chain, cc_error) = match self.continuity.observe(pid, pkt) {
+                Ok(v) => v,
+                Err(e) => { self.failed = true; return Err(e); }
+            };
+            if cc_error {
+                if self.errors.add_continuity(pid, 1).is_err() {
+                    self.failed = true;
+                    return Err(OutOfMemory {});
+                }
+            }
+            chain
+        };
+        if let Some(nanos) = arrival_nanos {
+            self.intervals.advance(count, nanos);
+        }
+        let (pcr_break, raw_pcr) = if pkt[3] & 0x20 != 0 && pid != 0x1fff {
+            sample(pkt, pid, matches!(chain, Chain::Duplicate), matches!(chain, Chain::Corrupt))
+        } else {
+            (false, None)
+        };
+        let kind = if pid == 0 {
+            Reader::Pat
+        } else if self.pmts.contains(pid) {
+            Reader::Pmt
+        } else if self.si_enabled && si_slot(pid).is_some() {
+            Reader::Si
+        } else {
+            Reader::None
+        };
+        Ok(StepOutcome::Packet(RoutedPacket {
+            index: pos.index,
+            offset: pos.offset,
+            count,
+            work: scan.work,
+            pid,
+            chain,
+            raw_pcr,
+            pcr_break,
+            reader: kind,
+        }))
+    }
+
+    /// Advance the health clock for multi-chunk `arrivals` where `step` could not know `nanos` upfront.
+    pub fn advance_clock(&mut self, count: u64, nanos: i64) {
+        self.intervals.advance(count, nanos);
+    }
+
+    /// Grade one PCR step on `pid`.
+    pub fn record_pcr(&mut self, pid: u16, step: Step, rate: Option<u64>) -> Result<(), OutOfMemory> {
+        if self.intervals.pcr(pid, step, rate, &mut self.errors).is_err() {
+            self.failed = true;
+            return Err(OutOfMemory {});
+        }
+        Ok(())
+    }
+
+    /// Time a packet on PID 0 against TR 101 290 `PAT_error_2`.
+    pub fn pat_table_tick(&mut self, pkt: &[u8], chain: Chain) {
+        let _ = self.intervals.table(0, pkt, chain, &mut self.errors);
+    }
+
+    /// Record corrupt PAT sections and rate-limit warnings.
+    pub fn pat_corrupt(&mut self, sections: u64, arrival_nanos: i64) -> Option<u64> {
+        if sections == 0 { return None; }
+        self.pat_warn.record(sections, arrival_nanos)
+    }
+
+    /// Stage a completed PAT to be followed before the next packet routes.
+    pub fn set_pending_pat(&mut self, entries: &[[u16; 2]]) -> Result<(), OutOfMemory> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(entries.len()).map_err(|_| { self.failed = true; OutOfMemory {} })?;
+        for &entry in entries {
+            copy.try_push(entry).map_err(|_| { self.failed = true; OutOfMemory {} })?;
+        }
+        self.pending_pat = Some(copy);
+        Ok(())
+    }
+
+    /// Caller refused the last PAT: drop it without changing routes.
+    pub fn refuse_pat(&mut self) { self.pending_pat = None; }
+
+    fn apply_changes(&mut self, changes: &[Change], clocks: &mut Vec<ClockAction>) -> Result<(), OutOfMemory> {
+        for &change in changes {
+            match change {
+                Change::NameTable(pid) => {
+                    self.intervals.name_table(pid)?;
+                    self.pmts.activate(pid)?;
+                }
+                Change::DropTable(pid) => {
+                    self.intervals.drop_table(pid, &mut self.errors)?;
+                    self.pmts.deactivate(pid);
+                }
+                Change::DropPts(pid) => {
+                    self.intervals.drop_pts(pid, &mut self.errors)?;
+                }
+                Change::Transfer(old, next) => {
+                    clocks.try_push(ClockAction::Transfer(old, next)).map_err(|_| OutOfMemory {})?;
+                }
+                Change::DropClock(pid) => {
+                    clocks.try_push(ClockAction::DropClock(pid)).map_err(|_| OutOfMemory {})?;
+                    self.intervals.drop_clock(pid, &mut self.errors)?;
+                }
+                Change::NameClock(pid) => {
+                    self.intervals.name_clock(pid, &mut self.errors)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow the pending PAT, updating tables and intervals and returning clock actions.
+    pub fn accept_pat(&mut self) -> Result<ClockActions, OutOfMemory> {
+        if self.failed { return Err(OutOfMemory {}); }
+        let mut clocks = Vec::new();
+        let Some(entries) = self.pending_pat.take() else {
+            return Ok(ClockActions { items: clocks });
+        };
+        let changes = match self.routes.follow(entries.as_slice()) {
+            Ok(c) => c,
+            Err(e) => { self.failed = true; return Err(e); }
+        };
+        if let Err(e) = self.apply_changes(changes.as_slice(), &mut clocks) {
+            self.failed = true;
+            return Err(e);
+        }
+        Ok(ClockActions { items: clocks })
+    }
+
+    /// Read one PMT packet on `pid`: reassemble CRC-valid PMT sections, grade `PMT_error_2`,
+    /// parse each PMT, update routes/intervals/tables, and return parsed PMTs and clock actions.
+    pub fn step_pmt(&mut self, pid: u16, pkt: &[u8], chain: Chain, arrival_nanos: i64)
+        -> Result<PmtOutcome, OutOfMemory>
+    {
+        let mut out = PmtOutcome {
+            pmts: Vec::new(),
+            clocks: Vec::new(),
+            corrupt: 0,
+            warn_suppressed: None,
+            work: 0,
+        };
+        let Some(idx) = self.pmts.find_active(pid) else { return Ok(out); };
+        let (mut completed, corrupt) = match self.pmts.slots.get_mut(idx) {
+            Some(slot) => match slot.reader.read_table(pkt, chain, 2) {
+                Ok(v) => v,
+                Err(e) => { self.failed = true; return Err(e); }
+            },
+            None => return Ok(out),
+        };
+        out.work = completed.total_bytes();
+        if let Err(e) = self.intervals.table(pid, pkt, chain, &mut self.errors) {
+            self.failed = true;
+            return Err(e);
+        }
+        out.corrupt = corrupt;
+        if corrupt > 0 {
+            out.warn_suppressed = self.pmt_warn.record(corrupt, arrival_nanos);
+        }
+        let count = completed.len();
+        for i in 0..count {
+            let section = completed.take_data(i);
+            let parsed = match program_map_checked(section.as_slice(), false) {
+                Ok(v) => v,
+                Err(e) => { self.failed = true; return Err(e); }
+            };
+            let Some(map) = parsed else { continue };
+            let stream_count = map.stream_count();
+            out.work = out.work.saturating_add(stream_count).saturating_add(map.descriptor_count());
+            self.scratch_streams.clear();
+            if self.scratch_streams.try_reserve(stream_count).is_err() {
+                self.failed = true;
+                return Err(OutOfMemory {});
+            }
+            for s in 0..stream_count {
+                if let Some(es) = map.stream(s) {
+                    if self.scratch_streams.try_push(es.pid).is_err() {
+                        self.failed = true;
+                        return Err(OutOfMemory {});
+                    }
+                }
+            }
+            let clock = if map.clock() == 0x1fff { None } else { Some(map.clock()) };
+            let changes = match self.routes.describe(pid, map.program(), clock, self.scratch_streams.as_slice()) {
+                Ok(c) => c,
+                Err(e) => { self.failed = true; return Err(e); }
+            };
+            if let Err(e) = self.apply_changes(changes.as_slice(), &mut out.clocks) {
+                self.failed = true;
+                return Err(e);
+            }
+            if out.pmts.try_push(ParsedPmt { section, map }).is_err() {
+                self.failed = true;
+                return Err(OutOfMemory {});
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reassemble standalone SI sections on `pid`.
+    pub fn step_si(&mut self, pid: u16, pkt: &[u8], chain: Chain) -> Result<Completed, OutOfMemory> {
+        if !self.si_enabled { return Ok(Completed::empty()); }
+        let Some(slot) = si_slot(pid) else { return Ok(Completed::empty()); };
+        match self.si[slot].read(pkt, chain, 0, None) {
+            Ok(completed) => Ok(completed),
+            Err(e) => { self.failed = true; Err(e) }
+        }
+    }
+
+    /// Record a PES start with a PTS on `pid`.
+    pub fn pts(&mut self, pid: u16) {
+        if self.routes.carries(pid) {
+            if self.intervals.pts(pid, &mut self.errors).is_err() {
+                self.failed = true;
+            }
+        }
+    }
+
+    /// Peek the next unrouted packet and its continuity verdict in one call.
+    #[inline(always)]
+    pub fn front(&self, data: &[u8]) -> (usize, Option<LookaheadPacket>) {
+        let (at, synced) = self.input.cursor();
+        let scan = self.input.peek(data, at, synced);
+        let Some(pos) = scan.packet else { return (scan.work, None); };
+        let Some(pkt) = data.get(pos.index..).and_then(|rest| rest.first_chunk::<188>()) else {
+            return (scan.work, None);
+        };
+        let pid = ((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16;
+        let chain = self.continuity.judge(pid, pkt);
+        (scan.work, Some(LookaheadPacket {
+            index: pos.index,
+            offset: pos.offset,
+            next: scan.next,
+            synced: scan.synced,
+            work: scan.work,
+            chain,
+        }))
+    }
+
+    /// Advance a lookahead cursor by one packet and judge its continuity in one call.
+    /// Propagates `OutOfMemory` without advancing the cursor if `LookaheadCore` cannot allocate.
+    #[inline(always)]
+    pub fn peek(&self, data: &[u8], cursor: &mut LookaheadCore, at: u64, synced: bool)
+        -> Result<(u64, bool, usize, Option<LookaheadPacket>), OutOfMemory>
+    {
+        let scan = self.input.peek(data, at, synced);
+        let Some(pos) = scan.packet else { return Ok((scan.next, scan.synced, scan.work, None)); };
+        let Some(pkt) = data.get(pos.index..).and_then(|rest| rest.first_chunk::<188>()) else {
+            return Ok((scan.next, scan.synced, scan.work, None));
+        };
+        let pid = ((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16;
+        let chain = cursor.observe(&self.continuity, pid, pkt)?;
+        Ok((scan.next, scan.synced, scan.work, Some(LookaheadPacket {
+            index: pos.index,
+            offset: pos.offset,
+            next: scan.next,
+            synced: scan.synced,
+            work: scan.work,
+            chain,
+        })))
+    }
+
+    /// Partial PMT section bytes currently held on `pid`, for lookahead cloning.
+    pub fn pmt_reader_state(&self, pid: u16) -> Option<(&[u8], bool)> {
+        let idx = self.pmts.find_active(pid)?;
+        let slot = self.pmts.slots.get(idx)?;
+        Some((slot.reader.bytes(), slot.reader.started()))
+    }
+
+    /// Settle intervals if no complete packet remains, drain the input cursor, and grade sync.
+    /// Returns `(bytes_drained, scan_work)`.
+    pub fn drain(&mut self, data: &[u8]) -> (usize, usize) {
+        let (at, synced) = self.input.cursor();
+        let scan = self.input.peek(data, at, synced);
+        if scan.packet.is_none() {
+            self.intervals.settle();
+        }
+        let off = self.input.drain();
+        let slips = self.grid.drained(data, off);
+        if slips.bytes != 0 || slips.losses != 0 {
+            self.errors.add_slips(slips);
+        }
+        (off, scan.work)
+    }
+
+    /// Finalize at EOF. Returns scan work.
+    pub fn finish(&mut self, data: &[u8]) -> usize {
+        let (at, synced) = self.input.cursor();
+        let scan = self.input.peek(data, at, synced);
+        if scan.packet.is_none() {
+            self.intervals.settle();
+            let slips = self.grid.drained(data, data.len());
+            if slips.bytes != 0 || slips.losses != 0 {
+                self.errors.add_slips(slips);
+            }
+        }
+        self.input.finish();
+        scan.work
+    }
+
+    /// Restart continuity, PTS timer, PMT reader, and SI reader on `pid`.
+    pub fn restart(&mut self, pid: u16) {
+        self.continuity.restart(pid);
+        if self.intervals.drop_pts(pid, &mut self.errors).is_err() {
+            self.failed = true;
+        }
+        self.pmts.restart(pid);
+        if self.si_enabled {
+            if let Some(slot) = si_slot(pid) {
+                self.si[slot].reset();
+            }
+        }
+    }
+
+    // Zero-allocation error/timer snapshot readers for `Demux::errors(&self)`.
+    pub fn sync_errors(&self) -> (u64, u64) { (self.errors.ts_sync_loss, self.errors.sync_byte_error) }
+    pub fn pat_error(&self) -> u64 { self.errors.pat_error.saturating_add(self.intervals.pat_late()) }
+    pub fn error_pid_count(&self) -> usize { self.errors.len() }
+    pub fn error_pid(&self, index: usize) -> Option<PidErrorCounts> { self.errors.get(index) }
+    pub fn pmt_timer_count(&self) -> usize { self.intervals.pmt_count() }
+    pub fn pmt_late(&self, index: usize) -> Option<(u16, u64)> { self.intervals.pmt_late(index) }
+    pub fn pcr_timer_count(&self) -> usize { self.intervals.pcr_count() }
+    pub fn pcr_late(&self, index: usize) -> Option<(u16, u64)> { self.intervals.pcr_late(index) }
+    pub fn pts_timer_count(&self) -> usize { self.intervals.pts_count() }
+    pub fn pts_late(&self, index: usize) -> Option<(u16, u64)> { self.intervals.pts_late(index) }
 }

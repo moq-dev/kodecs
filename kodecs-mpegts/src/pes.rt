@@ -136,6 +136,55 @@ impl Extent {
         self.left = self.left.map(|len| len.saturating_sub(held));
         Self { left: None, declared: self.declared }
     }
+
+    /// Splits off `held` elementary bytes, advancing continuation and timestamp ownership.
+    pub fn split_unit(
+        &mut self,
+        held: usize,
+        continuation: bool,
+        pts: Option<u64>,
+        dts: Option<u64>,
+    ) -> SplitStamps {
+        let extent = self.split(held);
+        if held == 0 {
+            SplitStamps {
+                extent,
+                continuation,
+                pts: None,
+                dts: None,
+                next_continuation: continuation,
+                next_pts: pts,
+                next_dts: dts,
+            }
+        } else {
+            SplitStamps {
+                extent,
+                continuation,
+                pts,
+                dts,
+                next_continuation: true,
+                next_pts: None,
+                next_dts: None,
+            }
+        }
+    }
+}
+
+/// Ownership transfer across `Pes::split`.
+#[derive(Clone, Copy, Drop)]
+pub struct SplitStamps {
+    pub extent: Extent,
+    pub continuation: bool,
+    pub pts: Option<u64>,
+    pub dts: Option<u64>,
+    pub next_continuation: bool,
+    pub next_pts: Option<u64>,
+    pub next_dts: Option<u64>,
+}
+
+/// Whether `PES_scrambling_control` says the payload is scrambled.
+pub fn scrambled(header: &[u8]) -> bool {
+    header.get(6).is_some_and(|flags| flags & 0x30 != 0)
 }
 
 #[derive(Clone, Copy, Drop)]

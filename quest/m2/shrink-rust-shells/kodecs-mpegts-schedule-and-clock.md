@@ -41,10 +41,6 @@ set, `handle_alloc_error` aborts, or trivial `λ _. ⊤` proofs; breaking
 
 - linux - run `just rattle-prove`, `just bench`, `just ci`, `just miri kodecs-mpegts`, `just semver kodecs-mpegts`, and `just rattle-package kodecs-mpegts`.
 
-## Required
-
-- [kodecs-mpegts-demux-and-health](/quest/m2/shrink-rust-shells/kodecs-mpegts-demux-and-health.md) - moves PAT/PMT/clock primitives into `.rt` so `release_clock` and `schedule` stay inside `.rt` with zero FFI hops
-
 ## Related
 
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the final thin adapter

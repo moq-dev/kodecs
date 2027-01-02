@@ -355,7 +355,7 @@ impl Steps {
 		// routes already follow a repeated table, and a packet held was judged before it was.
 		if pid == Pid::PAT
 			&& self.ahead.is_none()
-			&& let Some(PatUpdate::Changed(pat)) = demux.pat_reader().read(packet.pkt, packet.continuation, &mut 0)?
+			&& let Some(PatUpdate::Changed(pat)) = demux.pat_reader()?.read(packet.pkt, packet.continuation, &mut 0)?
 			&& let Association::Restart(step) = routes.association(&pat)
 		{
 			return Ok(Verdict::Restart(step));
@@ -366,7 +366,7 @@ impl Steps {
 			self.last_pcr = None;
 		}
 		if self.ahead.is_none() && at >= self.cleared {
-			self.ahead = self.trigger(at, pid, &marks, routes, demux, cursor);
+			self.ahead = self.trigger(at, pid, &marks, routes, demux, cursor)?;
 		}
 		let Some(ahead) = &mut self.ahead else {
 			self.observe(pid, marks, routes.now(demux));
@@ -431,10 +431,12 @@ impl Steps {
 		routes: &Routes,
 		demux: &Demux,
 		cursor: Cursor,
-	) -> Option<Ahead> {
+	) -> Result<Option<Ahead>> {
 		let last_pcr = self.last_pcr;
 		let pes = self.pids.get(&pid).map(|last| last.ticks).zip(marks.pes);
-		let change = crate::engine::trigger(marks.flagged, last_pcr, marks.pcr, pes)?;
+		let Some(change) = crate::engine::trigger(marks.flagged, last_pcr, marks.pcr, pes) else {
+			return Ok(None);
+		};
 		work(self.pids.len());
 		work(self.headers.0.len());
 		// A PID that kept TR 101 290's PTS cadence up to here is expected to step too.
@@ -449,7 +451,11 @@ impl Steps {
 		if marks.pes.is_some() && self.pids.contains_key(&pid) {
 			pids.insert(pid);
 		}
-		Some(Ahead {
+		let pmt = match routes.pmt_pid {
+			Some(pid) => Some((pid, demux.pmt_reader(pid)?)),
+			None => None,
+		};
+		Ok(Some(Ahead {
 			at,
 			ballot: Ballot {
 				change,
@@ -462,11 +468,11 @@ impl Steps {
 			headers: self.headers.clone(),
 			cursor,
 			pat: None,
-			pmt: routes.pmt_pid.map(|pid| (pid, demux.pmt_reader(pid))),
+			pmt,
 			remap: None,
 			clock_pid: routes.pcr_pid,
 			confirmed: None,
-		})
+		}))
 	}
 
 	/// Record the readings of a packet routed.
@@ -501,27 +507,28 @@ impl Ahead {
 			if !crate::engine::in_budget(self.at, self.cursor.at, STAGING_BYTES_MAX as u64) {
 				return Ok(Scan::Route(self.cursor.at));
 			}
-			let Some(packet) = demux.peek(&mut self.cursor) else {
+			let Some(packet) = demux.peek(&mut self.cursor)? else {
 				return Ok(Scan::Hold);
 			};
 			let (at, pkt) = (packet.offset, packet.pkt);
 			let end = self.cursor.at;
 			let pid = Pid::of(pkt);
-			if pid == Pid::PAT
-				&& let Some(PatUpdate::Changed(pat)) =
-					self.pat
-						.get_or_insert_with(|| demux.pat_reader())
-						.read(pkt, packet.continuation, &mut 0)?
-			{
-				match routes.association(&pat) {
-					Association::Restart(_) | Association::Invalid => {
-						// Route the prefix before the actual import processes this PAT.
-						return Ok(Scan::Route(at));
+			if pid == Pid::PAT {
+				let reader = match &mut self.pat {
+					Some(reader) => reader,
+					None => self.pat.insert(demux.pat_reader()?),
+				};
+				if let Some(PatUpdate::Changed(pat)) = reader.read(pkt, packet.continuation, &mut 0)? {
+					match routes.association(&pat) {
+						Association::Restart(_) | Association::Invalid => {
+							// Route the prefix before the actual import processes this PAT.
+							return Ok(Scan::Route(at));
+						}
+						Association::Follow(pmt_pid) if self.pmt.as_ref().is_none_or(|(pid, _)| *pid != pmt_pid) => {
+							self.pmt = Some((pmt_pid, PmtReader::default()));
+						}
+						Association::Unchanged | Association::Follow(_) => {}
 					}
-					Association::Follow(pmt_pid) if self.pmt.as_ref().is_none_or(|(pid, _)| *pid != pmt_pid) => {
-						self.pmt = Some((pmt_pid, PmtReader::default()));
-					}
-					Association::Unchanged | Association::Follow(_) => {}
 				}
 			}
 			let source = match &self.remap {
@@ -566,7 +573,7 @@ impl Ahead {
 							return Ok(Scan::Route(end));
 						};
 						self.ballot = next;
-						self.revise(&pmt, routes);
+						self.revise(&pmt, routes)?;
 					}
 				}
 			}
@@ -579,16 +586,16 @@ impl Ahead {
 	}
 
 	/// Update the speculative routes without changing what the import will replay.
-	fn revise(&mut self, pmt: &Pmt, routes: &Routes) {
+	fn revise(&mut self, pmt: &Pmt, routes: &Routes) -> Result<()> {
 		self.clock_pid = pmt.pcr_pid;
 		let new = Listing::table(pmt);
 		let old = self.remap.as_ref().map_or(routes.listed, |remap| &remap.listed);
 		if *old == new {
-			return;
+			return Ok(());
 		}
 		// The import restarts each route the revision ends.
 		for (pid, _) in old.iter().filter(|(pid, listing)| new.get(pid) != Some(listing)) {
-			self.cursor.restart(*pid);
+			self.cursor.restart(*pid)?;
 		}
 		let mut origins = matching(old, &new);
 		self.headers.0.retain(|pid, _| origins.get(pid) == Some(pid));
@@ -604,6 +611,7 @@ impl Ahead {
 		let remaining: FxHashSet<_> = origins.values().copied().collect();
 		self.pids.retain(|pid| remaining.contains(pid));
 		self.remap = Some(Remap { listed: new, origins });
+		Ok(())
 	}
 
 	fn verdict(&self, end: u64, timeout: bool) -> Scan {

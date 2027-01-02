@@ -1,9 +1,9 @@
 //! TS, PES and section serialization. Continuity counters are assigned in wire order.
 use crate::{
 	Error, Pid, Result,
-	engine::{self, PesFields, WriteError},
-	error::{ensure, malformed},
-	psi,
+	engine::{self, PesFields, PesPacketError, WholeError, WriteError},
+	error::malformed,
+	psi::pes_error,
 };
 use std::time::Duration;
 /// TR 101 290 V1.4.1 flags a gap over 100 ms; broadcast muxes emit every 25-40 ms.
@@ -140,21 +140,26 @@ impl PesPacket {
 	/// where the `stream_id` has one (ISO 13818-1 2.4.3.6). Only video may leave the
 	/// length zero, unbounded, as 2.4.3.7 permits.
 	pub fn parse(bytes: &[u8], stream_type: u8) -> Result<Self> {
-		// The importer refuses with this same check, so a PES it published never fails here.
-		let pes = psi::PesStart::parse(bytes)?;
-		// The clock fields it refuses ride through unchanged.
-		pes.whole(stream_type)?;
-		if let Some(len) = pes.data_len {
-			ensure!(
-				len == pes.data.len(),
-				"PES_packet_length declares {len} payload bytes where the frame holds {}",
-				pes.data.len()
-			);
-		}
+		let parsed = engine::parse_pes_packet(bytes, stream_type).map_err(|error| match error {
+			PesPacketError::Header(error) => pes_error(error),
+			PesPacketError::Whole(error, stream_id) => match error {
+				WholeError::Truncated => malformed!("truncated PES header"),
+				WholeError::Unbounded => malformed!(
+					"PES_packet_length 0 on stream_id {stream_id:#04x}, which only a video stream may leave unbounded"
+				),
+				WholeError::Extension => malformed!("PES extension runs past its header"),
+				WholeError::Fields(at, given) => {
+					malformed!("PES optional fields need {at} bytes where PES_header_data_length gives {given}")
+				}
+			},
+			PesPacketError::LengthMismatch(len, actual) => {
+				malformed!("PES_packet_length declares {len} payload bytes where the frame holds {actual}")
+			}
+		})?;
 		Ok(Self {
-			pts: pes.pts,
-			dts: pes.dts,
-			payload: pes.header.len(),
+			pts: parsed.pts,
+			dts: parsed.dts,
+			payload: parsed.payload,
 		})
 	}
 }

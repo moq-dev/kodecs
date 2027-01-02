@@ -134,3 +134,33 @@ sections-split = record {
   sections = λ _. ⊤;
   sections-measure = λ now. length now.data - now.at;
 }
+
+abbrev pub psi-describe {𝓁} : given.psi-describe-given {𝓁, _}
+psi-describe = record {
+  loop-at = λ _. ⊤;
+  loop-at-measure = λ now. length now.data - now.at;
+}
+
+abbrev pub psi-program_map_checked {𝓁} : given.psi-program_map_checked-given {𝓁, _}
+psi-program_map_checked = record {
+  loop-at = λ _. ⊤;
+  loop-at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub descriptor-opus_packets {𝓁} : given.descriptor-opus_packets-given {𝓁, _}
+descriptor-opus_packets = record {
+  units = λ _. ⊤;
+  units-measure = λ now. length now.data - now.at;
+}
+
+abbrev pub damage-impl-LogCore-search {𝓁} : given.damage-impl-LogCore-search-given {𝓁, _}
+damage-impl-LogCore-search = record {
+  search = λ _. ⊤;
+  search-measure = λ now. now.high - now.low;
+}
+
+abbrev pub damage-impl-LogCore-record {𝓁} : given.damage-impl-LogCore-record-given {𝓁, _}
+damage-impl-LogCore-record = record {
+  shift = λ _. ⊤;
+  shift-measure = λ now. now.k;
+}

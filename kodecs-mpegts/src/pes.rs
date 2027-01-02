@@ -236,24 +236,21 @@ impl Pes {
 		ensure!(self.span.is_none(), "whole PES cannot be split");
 
 		let data = std::mem::take(&mut self.data);
-		let extent = self.extent.split(data.len());
+		let split = self
+			.extent
+			.split_unit(data.len(), self.continuation, self.pts, self.dts);
 		let retained = self.retained.take(data.len(), 0);
-		// A read ending exactly at the header has no elementary bytes to stamp.
-		let continuation = self.continuation;
-		let (pts, dts) = if data.is_empty() {
-			(None, None)
-		} else {
-			self.continuation = true;
-			(self.pts.take(), self.dts.take())
-		};
+		self.continuation = split.next_continuation;
+		self.pts = split.next_pts;
+		self.dts = split.next_dts;
 		Ok(Self {
 			retained,
 			data,
-			extent,
-			pts,
-			dts,
+			extent: split.extent,
+			pts: split.pts,
+			dts: split.dts,
 			span: None,
-			continuation,
+			continuation: split.continuation,
 		})
 	}
 }
@@ -302,23 +299,60 @@ impl Sections {
 		at: u64,
 		clock: Option<&ProgramClock>,
 	) -> Result<Vec<Section>> {
-		let out = self.reader.read(pkt, continuation, at, clock)?;
-		let partial = self.reader.held();
-		let bytes = (out.iter()).fold(partial, |bytes, section| bytes.saturating_add(section.data.len()));
+		if matches!(continuation, Continuation::Broken | Continuation::Corrupt) {
+			self.reader.reset();
+			self.retained.clear();
+		}
+		if self.reader.held() == 0 {
+			let was_started = self.reader.started();
+			let mut out = self.reader.read(pkt, continuation, at, clock)?;
+			let partial = self.reader.held();
+			let bytes = partial.saturating_add(out.total_bytes());
+			let units = out.len().saturating_add(usize::from(partial != 0));
+			let mut sections = Vec::new();
+			if sections.try_reserve_exact(out.len()).is_err() {
+				self.reader.restore_empty(was_started);
+				return Err(Error::OutOfMemory);
+			}
+			if let Err(error) = self.retained.resize(bytes, units) {
+				self.reader.restore_empty(was_started);
+				self.retained.clear();
+				return Err(error);
+			}
+			for index in 0..out.len() {
+				let data = out.take_data(index);
+				let retained = self.retained.take(data.len(), 1);
+				sections.push(Section {
+					span: out.place(index).map(Span::from),
+					_retained: retained,
+					data,
+				});
+			}
+			return Ok(sections);
+		}
+		let mut next = self.reader.try_clone()?;
+		let mut out = next.read(pkt, continuation, at, clock)?;
+		let partial = next.held();
+		let bytes = partial.saturating_add(out.total_bytes());
 		let units = out.len().saturating_add(usize::from(partial != 0));
+		let mut sections = Vec::new();
+		sections.try_reserve_exact(out.len()).map_err(|_| Error::OutOfMemory)?;
 		if let Err(error) = self.retained.resize(bytes, units) {
-			self.reader = SectionReassembler::default();
+			self.reader.reset();
 			self.retained.clear();
 			return Err(error);
 		}
-		Ok(out
-			.into_iter()
-			.map(|section| Section {
-				span: section.place.map(Span::from),
-				_retained: self.retained.take(section.data.len(), 1),
-				data: section.data,
-			})
-			.collect())
+		self.reader = next;
+		for index in 0..out.len() {
+			let data = out.take_data(index);
+			let retained = self.retained.take(data.len(), 1);
+			sections.push(Section {
+				span: out.place(index).map(Span::from),
+				_retained: retained,
+				data,
+			});
+		}
+		Ok(sections)
 	}
 }
 

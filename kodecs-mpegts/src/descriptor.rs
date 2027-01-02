@@ -1,6 +1,7 @@
 //! DVB audio descriptors and the Opus-in-TS control header.
 use crate::{
-	Result,
+	Error, Result,
+	engine::{self, DolbyKind, OpusError, OpusPacketsError},
 	error::{Context, malformed},
 };
 use bytes::Bytes;
@@ -29,16 +30,16 @@ pub enum Dolby {
 pub fn registered(descriptors: &[Descriptor], format: &[u8; 4]) -> bool {
 	descriptors
 		.iter()
-		.any(|d| d.tag == 0x05 && d.data.get(..4) == Some(&format[..]))
+		.any(|d| engine::is_registration(d.tag, &d.data, *format))
 }
 
 /// The Dolby audio a DVB private-data (0x06) stream's AC-3 (0x6a) or enhanced AC-3 (0x7a)
 /// descriptor names (ETSI EN 300 468 Annex D), whichever comes first.
 pub fn dvb_dolby(descriptors: &[Descriptor]) -> Option<Dolby> {
-	descriptors.iter().find_map(|d| match d.tag {
-		0x6a => Some(Dolby::Ac3),
-		0x7a => Some(Dolby::Eac3),
-		_ => None,
+	descriptors.iter().find_map(|d| match engine::dolby_tag(d.tag) {
+		Some(DolbyKind::Ac3) => Some(Dolby::Ac3),
+		Some(DolbyKind::Eac3) => Some(Dolby::Eac3),
+		None => None,
 	})
 }
 
@@ -125,35 +126,38 @@ pub struct Mapping {
 	/// Output channel indices, with 255 indicating silence.
 	pub table: Vec<u8>,
 }
+fn opus_error(error: OpusError) -> Error {
+	use OpusError::*;
+	Error::Malformed(match error {
+		Truncated => "Opus control header truncated".into(),
+		Sync(a, b) => format!("invalid Opus control header sync (0x{a:02x}{b:02x})"),
+		Size => "Opus au_size truncated".into(),
+		Overflow => "Opus size overflow".into(),
+		Extension => "Opus control extension truncated".into(),
+		Payload => "Opus control header exceeds payload".into(),
+	})
+}
+
 /// Validate the complete PES before exposing any of its declared Opus units.
-pub fn opus_packets(mut data: &[u8]) -> Result<Vec<&[u8]>> {
+pub fn opus_packets(data: &[u8]) -> Result<Vec<&[u8]>> {
+	let ranges = engine::opus_packets(data).map_err(|error| match error {
+		OpusPacketsError::Header(error) => opus_error(error),
+		OpusPacketsError::Overflow => malformed!("Opus size overflow"),
+		OpusPacketsError::Exceeds => malformed!("Opus access unit exceeds PES payload"),
+		OpusPacketsError::OutOfMemory => Error::OutOfMemory,
+	})?;
 	let mut packets = Vec::new();
-	while !data.is_empty() {
-		let (header_len, size) = parse_opus_control_header(data)?;
-		let end = header_len.checked_add(size).context("Opus size overflow")?;
-		let packet = data
-			.get(header_len..end)
-			.context("Opus access unit exceeds PES payload")?;
+	packets
+		.try_reserve_exact(ranges.len())
+		.map_err(|_| Error::OutOfMemory)?;
+	for index in 0..ranges.len() {
+		let (start, end) = ranges.range(index).context("Opus access unit exceeds PES payload")?;
+		let packet = data.get(start..end).context("Opus access unit exceeds PES payload")?;
 		packets.push(packet);
-		data = data.get(end..).context("Opus access unit exceeds PES payload")?;
 	}
 	Ok(packets)
 }
 
-/// Parse one Opus-in-TS access-unit control header, returning `(header_len, payload_size)`.
-pub(crate) fn parse_opus_control_header(data: &[u8]) -> Result<(usize, usize)> {
-	use crate::engine::OpusError::*;
-	crate::engine::opus_control(data).map_err(|error| {
-		crate::Error::Malformed(match error {
-			Truncated => "Opus control header truncated".into(),
-			Sync(a, b) => format!("invalid Opus control header sync (0x{a:02x}{b:02x})"),
-			Size => "Opus au_size truncated".into(),
-			Overflow => "Opus size overflow".into(),
-			Extension => "Opus control extension truncated".into(),
-			Payload => "Opus control header exceeds payload".into(),
-		})
-	})
-}
 /// The two PMT descriptors for an Opus elementary stream: the `Opus` registration
 /// descriptor (which sets the codec) and the DVB extension descriptor 0x80 carrying
 /// the channel configuration. ffmpeg's demuxer requires both to recognize the stream.
@@ -182,16 +186,9 @@ pub fn registration(format: &'static [u8; 4]) -> Descriptor {
 /// PES access unit. Emits the 11-bit `0x3FF` sync (no trim, no control extension), then
 /// the `0xFF`-run `au_size`, then the packet.
 pub fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
-	let mut out = Vec::with_capacity(packet.len().saturating_add(4));
-	// Sync 0x3FF over 11 bits: all of byte 0 (0x7F) plus the top 3 bits of byte 1. The
-	// low 5 bits of byte 1 are the start-trim/end-trim/control-extension flags, all clear.
-	out.push(0x7f);
-	out.push(0xe0);
-	// au_size: a run of 0xFF bytes summing toward the size, then a final byte < 0xFF. A
-	// size that is an exact multiple of 255 still emits a terminating 0x00 byte.
-	out.extend(std::iter::repeat_n(0xff, packet.len() / 255));
-	out.push((packet.len() % 255) as u8);
-	out.extend_from_slice(packet);
+	let len = engine::opus_es_len(packet.len()).unwrap_or(usize::MAX);
+	let mut out = vec![0u8; len];
+	engine::opus_es_write(&mut out, packet);
 	out
 }
 

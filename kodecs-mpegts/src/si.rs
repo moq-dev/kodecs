@@ -1,6 +1,5 @@
 //! Program-specific and service information.
 use crate::Pid;
-use crate::psi::checksum;
 use crate::work::work;
 use bytes::Bytes;
 use std::time::Duration;
@@ -77,18 +76,15 @@ pub fn split_sections(payload: &Bytes) -> Vec<Bytes> {
 /// original_network_id) is kept, the numbering reset to section 0 of 0, and the
 /// length and CRC recomputed. `None` when no section lists the service.
 pub fn sdt_service<'a>(sections: impl IntoIterator<Item = &'a Bytes>, service: u16) -> Option<Vec<u8>> {
-	let (section, entry) = sections.into_iter().find_map(|section| {
+	let (section, start, end) = sections.into_iter().find_map(|section| {
 		let (entry, read) = crate::engine::service(section, service);
 		work(read);
 		let (start, end) = entry?;
-		Some((section, section.get(start..end)?))
+		Some((section, start, end))
 	})?;
-	let mut header = *section.first_chunk::<11>()?;
-	let length = header.len().saturating_add(entry.len());
-	crate::engine::alone(&mut header, length);
-	let mut out = [&header, entry].concat();
-	out.extend_from_slice(&checksum(&out).to_be_bytes());
-	Some(out)
+	let len = crate::engine::sdt_rebuild_len(section, start, end)?;
+	let mut out = vec![0u8; len];
+	crate::engine::sdt_rebuild_into(&mut out, section, start, end).then_some(out)
 }
 
 /// One section-framed verbatim frame must be exactly one section: at least the

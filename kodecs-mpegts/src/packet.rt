@@ -2,10 +2,12 @@
 //! damaged sync byte so callers can diagnose adaptation errors separately.
 use core::slice::words::find_byte;
 use crate::health::Chain;
+#[inline(always)]
 pub fn indicator(packet: &[u8], flag: u8) -> bool {
     packet.len() == 188 && packet[3] & 32 != 0 && packet[4] != 0 && packet[5] & flag != 0
 }
 
+#[inline(always)]
 pub fn pcr(packet: &[u8]) -> Option<u64>
     ensures { (ticks : _) → result ≡ Some ticks → ticks < 2576980377600 }
 {
@@ -17,6 +19,7 @@ pub fn pcr(packet: &[u8]) -> Option<u64>
     Some(base * 300 + ext)
 }
 
+#[inline(always)]
 pub fn adaptation_valid(p: &[u8]) -> bool {
     if p.len() != 188 { return false; }
     if p[3] & 32 == 0 { return true; }
@@ -44,6 +47,7 @@ pub fn adaptation_valid(p: &[u8]) -> bool {
     off <= length
 }
 
+#[inline(always)]
 pub fn payload(p: &[u8]) -> Result<Option<usize>, ()>
     ensures { (at : _) → result ≡ Ok (Some at) → (4 ≤ at) × (at < 188) }
 {
@@ -55,18 +59,19 @@ pub fn payload(p: &[u8]) -> Result<Option<usize>, ()>
 
 // One transition per candidate. An unconfirmed sync byte must survive a
 // split read. Once locked only a bad sync drops the lock.
+#[inline(always)]
 pub fn frame(data: &[u8], offset: usize, synced: bool) -> (usize, bool, Option<usize>) {
     if offset > data.len() || data.len() - offset < 188 { return (offset, synced, None); }
+    if synced && data[offset] == 0x47 {
+        let Some(next) = offset.checked_add(188) else { return (offset, false, None); };
+        return (next, true, Some(offset));
+    }
     let mut i = offset;
     'candidates: while i < data.len() {
         let Some(found) = find_byte(0x47, &data[i..]) else { break };
         let Some(next) = i.checked_add(found) else { break };
         i = next;
         if i > data.len() { return (data.len(), false, None); }
-        if synced && i == offset {
-            let Some(next) = i.checked_add(188) else { return (i, false, None); };
-            return (next, true, Some(i));
-        }
         if data.len() - i <= 188 { return (i, false, None); }
         let Some(next) = i.checked_add(188) else { return (i, false, None); };
         if data[next] == 0x47 { return (next, true, Some(i)); }
@@ -163,4 +168,64 @@ pub fn next_version(version: u8) -> u8
     ensures { result < 32 }
 {
     version.wrapping_add(1) & 31
+}
+
+/// Result of selecting a program from a PAT's associations.
+#[derive(Clone, Copy, Drop)]
+pub enum SelectOutcome {
+    None,
+    Found { program: u16, pid: u16, sole: bool },
+    InvalidPid(u16),
+    Missing(u16),
+    Multiple,
+}
+
+/// Zero-allocation selector over a PAT's `(program_number, pmt_pid)` associations.
+#[derive(Clone, Copy, Drop)]
+pub struct SelectState {
+    wanted: Option<u16>,
+    count: usize,
+    matched: Option<(u16, u16)>,
+}
+
+impl SelectState {
+    pub fn new(wanted: Option<u16>) -> Self {
+        Self { wanted, count: 0, matched: None }
+    }
+
+    pub fn push(&mut self, program_number: u16, pmt_pid: u16) {
+        if program_number == 0 { return; }
+        self.count = self.count.saturating_add(1);
+        match self.wanted {
+            Some(target) => {
+                if self.matched.is_none() && program_number == target {
+                    self.matched = Some((program_number, pmt_pid));
+                }
+            }
+            None => {
+                if self.count == 1 {
+                    self.matched = Some((program_number, pmt_pid));
+                }
+            }
+        }
+    }
+
+    pub fn finish(&self) -> SelectOutcome {
+        let (program, pid) = match self.wanted {
+            Some(target) => match self.matched {
+                Some(pair) => pair,
+                None => return SelectOutcome::Missing(target),
+            },
+            None => {
+                if self.count == 0 { return SelectOutcome::None; }
+                if self.count > 1 { return SelectOutcome::Multiple; }
+                match self.matched {
+                    Some(pair) => pair,
+                    None => return SelectOutcome::None,
+                }
+            }
+        };
+        if pid == 0 || pid == 0x1fff { return SelectOutcome::InvalidPid(pid); }
+        SelectOutcome::Found { program, pid, sole: self.count == 1 }
+    }
 }

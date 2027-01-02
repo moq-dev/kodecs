@@ -111,3 +111,58 @@ fn opus_sizes_and_dvb_registration_round_trip() {
 		);
 	}
 }
+
+/// Seeded and hostile oracle for `opus_packets` and `opus_es_payload`.
+#[test]
+fn opus_packets_and_payload_match_oracle_on_seeded_and_hostile_inputs() {
+	let mut seed = 0x0b05_1234_9999_aaaa_u64;
+	let mut next = || {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed
+	};
+	let cases = if cfg!(miri) { 25 } else { 150 };
+	for _ in 0..cases {
+		let units = (next() % 5) as usize;
+		let mut pes = Vec::new();
+		let mut expected: Vec<Vec<u8>> = Vec::new();
+		for _ in 0..units {
+			let len = match next() % 6 {
+				0 => 0,
+				1 => 254,
+				2 => 255,
+				3 => 256,
+				4 => 510,
+				_ => (next() % 64) as usize,
+			};
+			let mut body = vec![0u8; len];
+			for b in &mut body {
+				*b = next() as u8;
+			}
+			pes.extend_from_slice(&super::opus_es_payload(&body));
+			expected.push(body);
+		}
+		let parsed = super::opus_packets(&pes).unwrap();
+		assert_eq!(parsed.len(), expected.len());
+		for (got, exp) in parsed.iter().zip(&expected) {
+			assert_eq!(*got, exp.as_slice());
+		}
+		// Truncating a non-empty PES at any byte inside the last unit must fail cleanly.
+		if !pes.is_empty() {
+			assert!(super::opus_packets(&pes[..pes.len() - 1]).is_err());
+		}
+	}
+	// Hostile headers: bad sync, truncated au_size, truncated trim/extension, size exceeding buffer.
+	for bad in [
+		&[0x7f][..],
+		&[0x7e, 0xe0, 0x00][..],
+		&[0x7f, 0xc0, 0x00][..],
+		&[0x7f, 0xe0, 0xff][..],
+		&[0x7f, 0xf0, 0x00, 0x01][..],
+		&[0x7f, 0xe4, 0x00, 0x05, 0x00][..],
+		&[0x7f, 0xe0, 0x05, 0x01, 0x02][..],
+	] {
+		assert!(super::opus_packets(bad).is_err(), "{bad:02x?}");
+	}
+}

@@ -1,6 +1,6 @@
 //! Writes TS packets and PES headers, and moves the times in PES and SCTE-35 sections (ISO/IEC
 //! 13818-1 and ANSI/SCTE 35).
-use crate::pes::{optional, pes_start};
+use crate::pes::{PesError, WholeError, optional, pes_start, whole};
 use crate::psi::{crc32, section_size};
 
 const PTS_WRAP: u64 = 8589934592;
@@ -269,4 +269,38 @@ pub fn rebase(pes: &mut [u8], offset: i128) {
     let flags = pes[7];
     if flags & 0x80 != 0 { rebase_field(pes, 9, offset); }
     if flags & 0xc0 == 0xc0 { rebase_field(pes, 14, offset); }
+}
+
+/// Validated fields of one complete verbatim PES packet.
+#[derive(Clone, Copy, Drop)]
+pub struct ParsedPes {
+    pub pts: Option<u64>,
+    pub dts: Option<u64>,
+    pub payload: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum PesPacketError {
+    Header(PesError),
+    Whole(WholeError, u8),
+    LengthMismatch(usize, usize),
+}
+
+/// Validate `bytes` as one complete PES packet of `stream_type`.
+pub fn parse_pes_packet(bytes: &[u8], stream_type: u8) -> Result<ParsedPes, PesPacketError> {
+    let (header_len, stream_id, pts, dts, data_len) =
+        pes_start(bytes).map_err(|e| PesPacketError::Header(e))?;
+    let Some(header) = bytes.get(..header_len) else {
+        return Err(PesPacketError::Header(PesError::Truncated));
+    };
+    let Some(data) = bytes.get(header_len..) else {
+        return Err(PesPacketError::Header(PesError::Truncated));
+    };
+    let _ = whole(header, stream_type).map_err(|e| PesPacketError::Whole(e, stream_id))?;
+    if let Some(len) = data_len {
+        if len != data.len() {
+            return Err(PesPacketError::LengthMismatch(len, data.len()));
+        }
+    }
+    Ok(ParsedPes { pts, dts, payload: header_len })
 }

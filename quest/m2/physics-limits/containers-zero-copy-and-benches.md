@@ -69,5 +69,4 @@ or duplicating the Rust-shell port quests in `quest/m2/shrink-rust-shells/`.
 
 ## Related
 
-- [kodecs-mpegts-demux-and-health](/quest/m2/shrink-rust-shells/kodecs-mpegts-demux-and-health.md) - coordinates MPEG-TS demux Rust-to-Rattle migration
 - [kodecs-mpegts-schedule-and-clock](/quest/m2/shrink-rust-shells/kodecs-mpegts-schedule-and-clock.md) - coordinates MPEG-TS scheduler Rust-to-Rattle migration

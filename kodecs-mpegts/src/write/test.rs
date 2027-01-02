@@ -1,4 +1,5 @@
 use super::*;
+use crate::psi;
 use crate::si::is_complete_section;
 #[test]
 fn section_validation() {
@@ -270,4 +271,50 @@ fn a_corrupt_or_unknown_splice_section_has_no_lead() {
 	newer[body..].copy_from_slice(&crc.to_be_bytes());
 	assert!(psi::crc_ok(&newer));
 	assert_eq!(splice_lead(&newer, 90_000), None);
+}
+
+/// Seeded and hostile oracle for `PesPacket::parse` (`parse_pes_packet`) against `PesStart::parse`
+/// + `whole` + declared payload length.
+#[test]
+fn pes_packet_parse_matches_oracle_on_seeded_and_hostile_bytes() {
+	let mut seed = 0x9988_7766_5544_3322u64;
+	let mut next = || {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed
+	};
+	let cases = if cfg!(miri) { 40 } else { 200 };
+	for _ in 0..cases {
+		let len = (next() % 28) as usize;
+		let mut bytes = vec![0u8; len];
+		for b in &mut bytes {
+			*b = next() as u8;
+		}
+		if next() % 2 == 0 && bytes.len() >= 6 {
+			bytes[0] = 0;
+			bytes[1] = 0;
+			bytes[2] = 1;
+		}
+		let stream_type = [0x06u8, 0x0f, 0x1b, 0x24, 0xea][(next() % 5) as usize];
+		let got = PesPacket::parse(&bytes, stream_type);
+		let exp = (|| -> Result<(Option<u64>, Option<u64>, usize)> {
+			let start = crate::psi::PesStart::parse(&bytes)?;
+			start.whole(stream_type)?;
+			if let Some(declared) = start.data_len
+				&& declared != start.data.len()
+			{
+				return Err(crate::Error::Malformed("mismatch".into()));
+			}
+			Ok((start.pts, start.dts, start.header.len()))
+		})();
+		assert_eq!(
+			got.is_ok(),
+			exp.is_ok(),
+			"stream_type={stream_type:#x} bytes={bytes:02x?}"
+		);
+		if let (Ok(g), Ok(e)) = (got, exp) {
+			assert_eq!((g.pts, g.dts, g.payload), e);
+		}
+	}
 }

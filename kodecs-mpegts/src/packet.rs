@@ -1,8 +1,8 @@
 //! MPEG transport packets, adaptation fields and section assembly.
 use crate::clock::{ProgramClock, Span};
 use crate::descriptor::Descriptor;
-use crate::engine::{self, OutOfMemory, Whole};
-use crate::error::ensure;
+use crate::engine::{Completed, OutOfMemory, Reassembler, SelectOutcome, SelectState};
+use crate::error::malformed;
 use crate::{Error, Result, health::Continuation, psi, psi::Pmt, work::work};
 use std::collections::HashMap;
 
@@ -125,29 +125,33 @@ impl StreamType {
 /// whether it is the only one. `None` while an unselected PAT lists no program. An entry whose PMT
 /// PID is outside 1 to 8190 is an error.
 pub fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
-	// program_number 0 is the network PID association, not a program.
-	let programs: Vec<_> = pat.programs.iter().filter(|entry| entry.program_number != 0).collect();
-	let numbers = || programs.iter().map(|entry| entry.program_number).collect::<Vec<_>>();
-	let entry = match program {
-		Some(program) => match programs.iter().find(|entry| entry.program_number == program) {
-			Some(entry) => entry,
-			None => {
-				return Err(Error::MissingProgram {
-					program,
-					programs: numbers(),
-				});
-			}
-		},
-		None => match programs.as_slice() {
-			[] => return Ok(None),
-			[entry] => entry,
-			_ => return Err(Error::MultiplePrograms { programs: numbers() }),
-		},
+	let mut state = SelectState::new(program);
+	for entry in &pat.programs {
+		state.push(entry.program_number, entry.pmt_pid.as_u16());
+	}
+	let numbers = || {
+		pat.programs
+			.iter()
+			.filter(|entry| entry.program_number != 0)
+			.map(|entry| entry.program_number)
+			.collect::<Vec<_>>()
 	};
-	// PIDs 0 and 8191 are the PAT and null packets (ISO/IEC 13818-1 table 2-3).
-	let pid = entry.pmt_pid;
-	ensure!(pid != Pid::PAT && pid != Pid::NULL, "invalid PMT PID {pid}");
-	Ok(Some((**entry, programs.len() == 1)))
+	match state.finish() {
+		SelectOutcome::None => Ok(None),
+		SelectOutcome::Found { program, pid, sole } => Ok(Some((
+			psi::Association {
+				program_number: program,
+				pmt_pid: Pid(pid),
+			},
+			sole,
+		))),
+		SelectOutcome::InvalidPid(pid) => Err(malformed!("invalid PMT PID {pid}")),
+		SelectOutcome::Missing(program) => Err(Error::MissingProgram {
+			program,
+			programs: numbers(),
+		}),
+		SelectOutcome::Multiple => Err(Error::MultiplePrograms { programs: numbers() }),
+	}
 }
 
 /// What a PMT says of one elementary stream. A route lasts as long as its PID's listing does.
@@ -282,7 +286,8 @@ impl PatReader {
 		crc_error: &mut u64,
 	) -> Result<Option<psi::PatUpdate>, OutOfMemory> {
 		let sections = self.sections.tables(pkt, continuation, psi::PAT_TABLE_ID, crc_error)?;
-		self.table.push(sections.iter().map(|section| section.data.as_slice()))
+		self.table
+			.push_verified((0..sections.len()).map(|index| sections.data(index)))
 	}
 
 	/// Forget the table collected, so it reads as a change once every section comes round again.
@@ -292,7 +297,7 @@ impl PatReader {
 
 	/// Drop a section still partial, keeping the table collected.
 	pub(crate) fn restart(&mut self) {
-		self.sections = SectionReassembler::default();
+		self.sections.reset();
 	}
 }
 
@@ -301,6 +306,11 @@ impl PatReader {
 pub(crate) struct PmtReader(SectionReassembler);
 
 impl PmtReader {
+	pub(crate) fn from_state(bytes: &[u8], started: bool) -> Result<Self> {
+		let core = Reassembler::from_parts(bytes, None, started)?;
+		Ok(Self(SectionReassembler { core, span: None }))
+	}
+
 	pub(crate) fn try_clone(&self) -> Result<Self> {
 		Ok(Self(self.0.try_clone()?))
 	}
@@ -313,12 +323,52 @@ impl PmtReader {
 		continuation: Continuation,
 		crc_error: &mut u64,
 	) -> Result<Vec<Pmt>, OutOfMemory> {
-		Ok(self
-			.0
-			.tables(pkt, continuation, psi::PMT_TABLE_ID, crc_error)?
-			.iter()
-			.filter_map(|section| Pmt::parse(&section.data))
-			.collect())
+		// Fast path: when no partial section is held before this packet, mutate in place and
+		// restore the empty state on OOM without allocating a clone of the section reader.
+		if self.0.held() == 0 {
+			let was_started = self.0.core.started();
+			let mut errors = *crc_error;
+			let sections = self.0.tables(pkt, continuation, psi::PMT_TABLE_ID, &mut errors)?;
+			let count = sections.len();
+			if count == 0 {
+				*crc_error = errors;
+				return Ok(Vec::new());
+			}
+			let mut out = Vec::new();
+			if out.try_reserve_exact(count).is_err() {
+				self.0.restore_empty(was_started);
+				return Err(crate::engine::oom());
+			}
+			for index in 0..count {
+				match Pmt::try_parse_checked(sections.data(index), false) {
+					Ok(Some(pmt)) => out.push(pmt),
+					Ok(None) => {}
+					Err(error) => {
+						self.0.restore_empty(was_started);
+						return Err(error);
+					}
+				}
+			}
+			*crc_error = errors;
+			return Ok(out);
+		}
+		// Split PMT in progress: clone the partial bytes so an OOM during PMT conversion rolls back.
+		let mut next = self.try_clone().map_err(|_| crate::engine::oom())?;
+		let mut errors = *crc_error;
+		let sections = next.0.tables(pkt, continuation, psi::PMT_TABLE_ID, &mut errors)?;
+		let count = sections.len();
+		let mut out = Vec::new();
+		if count > 0 {
+			out.try_reserve_exact(count).map_err(|_| crate::engine::oom())?;
+			for index in 0..count {
+				if let Some(pmt) = Pmt::try_parse_checked(sections.data(index), false)? {
+					out.push(pmt);
+				}
+			}
+		}
+		*self = next;
+		*crc_error = errors;
+		Ok(out)
 	}
 }
 
@@ -355,35 +405,83 @@ pub fn payload(pkt: &[u8; crate::packet::PACKET_SIZE]) -> Payload<'_> {
 /// own, so every packet on the PID has to reach it with the verdict of the
 /// [`Multiplex`](crate::health::Multiplex) or [`Demux`](crate::demux::Demux) that reads the input.
 /// Deliberately minimal: just enough to recover whole sections verbatim.
-#[derive(Clone, Default)]
 pub struct SectionReassembler {
-	/// Bytes of the section currently being reassembled. Its 3-byte header (and
-	/// thus section_length) may not all be present yet, so completeness is
-	/// re-checked as bytes arrive; empty means no section in progress.
-	acc: Vec<u8>,
+	core: Reassembler,
 	/// Placement of the partial section's first byte, bracketed even while it assembles.
 	pub span: Option<Span>,
-	/// Whether any packet has reached it, so a duplicate repeats one it read.
-	started: bool,
+}
+
+impl Default for SectionReassembler {
+	fn default() -> Self {
+		Self {
+			core: Reassembler::new(),
+			span: None,
+		}
+	}
+}
+
+impl Clone for SectionReassembler {
+	fn clone(&self) -> Self {
+		match self.core.try_clone() {
+			Ok(core) => Self { core, span: self.span },
+			Err(_) => {
+				let layout = std::alloc::Layout::array::<u8>(self.core.held().max(1))
+					.unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
+				std::alloc::handle_alloc_error(layout);
+			}
+		}
+	}
 }
 
 impl SectionReassembler {
 	/// Consume one 188-byte TS packet judged `continuation`, appending every completed section
 	/// to `out`.
 	pub fn push(&mut self, pkt: &[u8; 188], continuation: Continuation, out: &mut Vec<Vec<u8>>) -> Result<()> {
-		let completed = self.read(pkt, continuation, 0, None)?;
-		out.extend(completed.into_iter().map(|section| section.data));
+		// Discard any partial section before a continuity gap or corrupt packet so a subsequent
+		// allocation failure cannot leave stale bytes that a retry could bridge across the gap.
+		if matches!(continuation, Continuation::Broken | Continuation::Corrupt) {
+			self.reset();
+		}
+		if self.held() == 0 {
+			let was_started = self.core.started();
+			let mut completed = self.read(pkt, continuation, 0, None)?;
+			if out.try_reserve(completed.len()).is_err() {
+				self.restore_empty(was_started);
+				return Err(Error::OutOfMemory);
+			}
+			for index in 0..completed.len() {
+				out.push(completed.take_data(index));
+			}
+			return Ok(());
+		}
+		let mut next = self.try_clone()?;
+		let mut completed = next.read(pkt, continuation, 0, None)?;
+		out.try_reserve(completed.len()).map_err(|_| Error::OutOfMemory)?;
+		*self = next;
+		for index in 0..completed.len() {
+			out.push(completed.take_data(index));
+		}
 		Ok(())
 	}
 
-	fn try_clone(&self) -> Result<Self> {
-		let mut acc = Vec::new();
-		acc.try_reserve_exact(self.acc.len()).map_err(|_| Error::OutOfMemory)?;
-		acc.extend_from_slice(&self.acc);
+	pub(crate) fn reset(&mut self) {
+		self.core.reset();
+		self.span = None;
+	}
+
+	pub(crate) fn started(&self) -> bool {
+		self.core.started()
+	}
+
+	pub(crate) fn restore_empty(&mut self, started: bool) {
+		self.core = Reassembler::from_parts(&[], None, started).unwrap_or_else(|_| Reassembler::new());
+		self.span = None;
+	}
+
+	pub(crate) fn try_clone(&self) -> Result<Self> {
 		Ok(Self {
-			acc,
+			core: self.core.try_clone()?,
 			span: self.span,
-			started: self.started,
 		})
 	}
 
@@ -395,15 +493,13 @@ impl SectionReassembler {
 		continuation: Continuation,
 		table_id: u8,
 		crc_error: &mut u64,
-	) -> Result<Vec<Whole>, OutOfMemory> {
-		let mut sections = self.read(pkt, continuation, 0, None)?;
-		sections.retain(|section| {
-			let ours = section.data.first() == Some(&table_id);
-			let good = ours && psi::crc_ok(&section.data);
-			*crc_error = crc_error.saturating_add(u64::from(ours && !good));
-			good
-		});
-		Ok(sections)
+	) -> Result<Completed, OutOfMemory> {
+		self.core.set_place(self.span.map(Span::core));
+		let (completed, corrupt) = self.core.read_table(pkt, continuation.chain(), table_id)?;
+		self.span = self.core.place().map(Span::from);
+		*crc_error = crc_error.saturating_add(corrupt);
+		work(completed.total_bytes());
+		Ok(completed)
 	}
 
 	/// The sections that the packet at input offset `at` completed, placed on `clock`. When memory
@@ -414,26 +510,19 @@ impl SectionReassembler {
 		continuation: Continuation,
 		at: u64,
 		clock: Option<&ProgramClock>,
-	) -> Result<Vec<Whole>, OutOfMemory> {
-		let (place, out) = engine::reassemble(
-			&mut self.acc,
-			self.span.map(Span::core),
-			!self.started,
-			pkt,
-			continuation.chain(),
-			at,
-			clock.map(ProgramClock::core),
-		)?;
-		self.span = place.map(Span::from);
-		// The first packet since a reader began following the PID may repeat one it never got.
-		self.started |= continuation != Continuation::Corrupt;
-		work(out.iter().map(|section| section.data.len()).sum());
+	) -> Result<Completed, OutOfMemory> {
+		self.core.set_place(self.span.map(Span::core));
+		let out = self
+			.core
+			.read(pkt, continuation.chain(), at, clock.map(ProgramClock::core))?;
+		self.span = self.core.place().map(Span::from);
+		work(out.total_bytes());
 		Ok(out)
 	}
 
 	/// How many bytes of a partial section it holds.
 	pub(crate) fn held(&self) -> usize {
-		self.acc.len()
+		self.core.held()
 	}
 }
 /// Whether a packet's adaptation field sets `random_access_indicator`.

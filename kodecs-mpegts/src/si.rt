@@ -1,4 +1,6 @@
 //! DVB maximum repetition periods in seconds (ETSI TS 101 211).
+use crate::psi::crc32;
+
 pub fn interval(table: u8) -> Option<u64> {
     match table {
         0x40 | 0x41 | 0x46 | 0x4a | 0x4f..=0x5f => Some(10),
@@ -46,4 +48,34 @@ pub fn alone(header: &mut [u8], length: usize) {
     header[2] = low;
     header[6] = 0;
     header[7] = 0;
+}
+
+/// Total byte length of a rebuilt single-service SDT section for `section[start..end]`.
+pub fn sdt_rebuild_len(section: &[u8], start: usize, end: usize) -> Option<usize> {
+    if section.len() < 11 { return None; }
+    let entry = section.get(start..end)?;
+    11usize.checked_add(entry.len())?.checked_add(4)
+}
+
+/// Write a rebuilt SDT section (section 0 of 0, updated length and CRC-32/MPEG-2) into `out`.
+pub fn sdt_rebuild_into(out: &mut [u8], section: &[u8], start: usize, end: usize) -> bool {
+    let Some(first) = section.first_chunk::<11>() else { return false };
+    let Some(entry) = section.get(start..end) else { return false };
+    let Some(body_len) = 11usize.checked_add(entry.len()) else { return false };
+    let Some(total) = body_len.checked_add(4) else { return false };
+    if out.len() != total { return false; }
+    let mut header = *first;
+    alone(&mut header, body_len);
+    if let Some(dest) = out.get_mut(..11) { dest.copy_from_slice(&header); } else { return false; }
+    if let Some(dest) = out.get_mut(11..body_len) {
+        if dest.len() == entry.len() { dest.copy_from_slice(entry); } else { return false; }
+    } else { return false; }
+    let crc = match out.get(..body_len) {
+        Some(body) => crc32(body).to_be_bytes(),
+        None => return false,
+    };
+    if let Some(dest) = out.get_mut(body_len..total) {
+        if dest.len() == 4 { dest.copy_from_slice(&crc); return true; }
+    }
+    false
 }

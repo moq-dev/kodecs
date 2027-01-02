@@ -22,6 +22,7 @@ use kodecs_mpegts::write::{NULL_PACKET, PesUnit, pes_packets, section_packets, w
 #[derive(Clone, Copy)]
 enum Refuse {
 	Next,
+	After(usize),
 	// The core reserves exactly one [program number, PID] for our single-program PAT.
 	Program,
 }
@@ -38,15 +39,25 @@ fn refused(size: usize, align: usize) -> bool {
 	REFUSE
 		.try_with(|refuse| {
 			let program = Layout::new::<[u16; 2]>();
-			let matches = match refuse.get() {
-				Some(Refuse::Next) => true,
-				Some(Refuse::Program) => size == program.size() && align == program.align(),
-				None => false,
-			};
-			if matches {
-				refuse.set(None);
+			match refuse.get() {
+				Some(Refuse::Next) => {
+					refuse.set(None);
+					true
+				}
+				Some(Refuse::After(0)) => {
+					refuse.set(None);
+					true
+				}
+				Some(Refuse::After(n)) => {
+					refuse.set(Some(Refuse::After(n - 1)));
+					false
+				}
+				Some(Refuse::Program) if size == program.size() && align == program.align() => {
+					refuse.set(None);
+					true
+				}
+				_ => false,
 			}
-			matches
 		})
 		.unwrap_or(false)
 }
@@ -88,6 +99,13 @@ fn refusing<R>(matches: Refuse, f: impl FnOnce() -> R) -> R {
 	let result = f();
 	assert!(REFUSE.take().is_none(), "nothing was allocated");
 	result
+}
+
+fn try_refusing<R>(matches: Refuse, f: impl FnOnce() -> R) -> (R, bool) {
+	REFUSE.set(Some(matches));
+	let result = f();
+	let fired = REFUSE.take().is_none();
+	(result, fired)
 }
 
 const VIDEO: u16 = 0x100;
@@ -551,4 +569,59 @@ fn a_schedule_fails_until_cleared() {
 		}
 		assert_eq!((laid.0, laid.1 > 0), (1, true), "{name}: after clearing it");
 	}
+}
+
+/// Output-vector allocation failure in `Sections::push` must preserve a previously buffered
+/// partial section so retrying the completing continuation still yields the whole section.
+#[test]
+fn sections_push_preserves_partial_prefix_on_output_oom() {
+	let section = psi::encode_pat(&pat(), version()).unwrap();
+	let first = fragment(0, true, &[&[0][..], &section[..8]].concat());
+	let rest = fragment(1, false, &section[8..]);
+	let mut saw_oom = 0usize;
+	for fail_at in 0..16usize {
+		let mut reader = Sections::new(Arc::default());
+		assert!(
+			reader
+				.push(&first, Continuation::Contiguous, 0, None)
+				.unwrap()
+				.is_empty()
+		);
+		let (res, fired) = try_refusing(Refuse::After(fail_at), || {
+			reader.push(&rest, Continuation::Contiguous, 188, None)
+		});
+		if !fired {
+			assert_eq!(res.unwrap().len(), 1);
+			break;
+		}
+		assert!(matches!(res, Err(Error::OutOfMemory)), "fail_at={fail_at}");
+		saw_oom += 1;
+		let completed = reader.push(&rest, Continuation::Contiguous, 188, None).unwrap();
+		assert_eq!(completed.len(), 1, "partial prefix lost on OOM (fail_at={fail_at})");
+		assert_eq!(completed[0].data(), &section[..]);
+	}
+	assert!(
+		saw_oom >= 3,
+		"expected multiple OOM points including output vec, saw {saw_oom}"
+	);
+}
+
+/// Like `a_gap_survives_a_refused_packet`, but for `SectionReassembler::push` directly: a
+/// refused packet after a continuity gap must already have discarded the lost prefix.
+#[test]
+fn section_reassembler_gap_survives_a_refused_packet() {
+	let section = psi::encode_pat(&pat(), version()).unwrap();
+	let first = fragment(0, true, &[&[0][..], &section[..8]].concat());
+	let next = fragment(2, true, &[&[8][..], &section[8..], &section].concat());
+	let mut reader = SectionReassembler::default();
+	let mut out = Vec::new();
+	reader.push(&first, Continuation::Contiguous, &mut out).unwrap();
+	assert!(out.is_empty());
+	assert!(matches!(
+		starved(|| reader.push(&next, Continuation::Broken, &mut out)),
+		Err(Error::OutOfMemory)
+	));
+	assert!(out.is_empty());
+	reader.push(&next, Continuation::Contiguous, &mut out).unwrap();
+	assert_eq!(out, vec![section.to_vec()]);
 }

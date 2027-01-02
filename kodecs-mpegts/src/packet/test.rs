@@ -345,3 +345,71 @@ fn a_reader_takes_a_duplicate_only_of_a_packet_it_never_got() {
 	}
 	assert_eq!(out, vec![CUE.to_vec()]);
 }
+
+/// Seeded oracle for `select` (`SelectState`) over random PATs including network PIDs, duplicates,
+/// reserved PMT PIDs, and explicit vs implicit program selection.
+#[test]
+fn select_matches_reference_oracle() {
+	fn oracle(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
+		let programs: Vec<_> = pat.programs.iter().filter(|e| e.program_number != 0).collect();
+		let numbers = || programs.iter().map(|e| e.program_number).collect::<Vec<_>>();
+		let entry = match program {
+			Some(p) => match programs.iter().find(|e| e.program_number == p) {
+				Some(e) => *e,
+				None => {
+					return Err(Error::MissingProgram {
+						program: p,
+						programs: numbers(),
+					});
+				}
+			},
+			None => match programs.as_slice() {
+				[] => return Ok(None),
+				[e] => *e,
+				_ => return Err(Error::MultiplePrograms { programs: numbers() }),
+			},
+		};
+		if entry.pmt_pid == Pid::PAT || entry.pmt_pid == Pid::NULL {
+			return Err(Error::Malformed(format!("invalid PMT PID {}", entry.pmt_pid)));
+		}
+		Ok(Some((*entry, programs.len() == 1)))
+	}
+	let mut seed = 0xfeed_face_cafe_beefu64;
+	let mut next = || {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed
+	};
+	let cases = if cfg!(miri) { 40 } else { 300 };
+	for _ in 0..cases {
+		let count = (next() % 6) as usize;
+		let mut programs = Vec::with_capacity(count);
+		for _ in 0..count {
+			let num = (next() % 5) as u16;
+			let pid = match next() % 6 {
+				0 => Pid::PAT,
+				1 => Pid::NULL,
+				_ => Pid((next() % 0x1ffe) as u16 + 1),
+			};
+			programs.push(psi::Association {
+				program_number: num,
+				pmt_pid: pid,
+			});
+		}
+		let pat = psi::Pat {
+			transport_stream_id: 1,
+			programs,
+		};
+		for wanted in [None, Some(1), Some(2), Some(9)] {
+			let got = select(wanted, &pat);
+			let expected = oracle(wanted, &pat);
+			assert_eq!(got.is_ok(), expected.is_ok(), "wanted={wanted:?} pat={pat:?}");
+			match (got, expected) {
+				(Ok(a), Ok(b)) => assert_eq!(a, b),
+				(Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+				_ => unreachable!(),
+			}
+		}
+	}
+}

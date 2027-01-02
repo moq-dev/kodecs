@@ -6,11 +6,8 @@
 //! good table stays in force until a repetition replaces it.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
-
-use rustc_hash::FxHashMap;
 
 use crate::Pid;
 
@@ -121,20 +118,23 @@ struct Sections {
 }
 
 impl Sections {
-	fn table(&self) -> Pat {
-		work(self.entries.values().map(|entries| entries.len()).sum());
-		Pat {
-			transport_stream_id: self.transport_stream_id,
-			programs: self
-				.entries
-				.values()
-				.flat_map(|entries| entries.iter())
-				.map(|&[program_number, pid]| Association {
+	fn try_table(&self) -> Result<Pat, OutOfMemory> {
+		let count: usize = self.entries.values().map(|entries| entries.len()).sum();
+		work(count);
+		let mut programs = Vec::new();
+		programs.try_reserve_exact(count).map_err(|_| crate::engine::oom())?;
+		for entries in self.entries.values() {
+			for &[program_number, pid] in entries.iter() {
+				programs.push(Association {
 					program_number,
 					pmt_pid: Pid(pid),
-				})
-				.collect(),
+				});
+			}
 		}
+		Ok(Pat {
+			transport_stream_id: self.transport_stream_id,
+			programs,
+		})
 	}
 }
 
@@ -156,11 +156,27 @@ impl PatAssembler {
 	/// The table is built at most once, and only when it changed. A revision arrives under
 	/// another version, so a section that differs from the one held under its number starts the
 	/// table over: each table built has had every section sent for it.
+	#[cfg(test)]
 	pub fn push<'a>(&mut self, sections: impl IntoIterator<Item = &'a [u8]>) -> Result<Option<PatUpdate>, OutOfMemory> {
+		self.push_checked(sections, true)
+	}
+
+	pub(crate) fn push_verified<'a>(
+		&mut self,
+		sections: impl IntoIterator<Item = &'a [u8]>,
+	) -> Result<Option<PatUpdate>, OutOfMemory> {
+		self.push_checked(sections, false)
+	}
+
+	fn push_checked<'a>(
+		&mut self,
+		sections: impl IntoIterator<Item = &'a [u8]>,
+		verify_crc: bool,
+	) -> Result<Option<PatUpdate>, OutOfMemory> {
 		let mut whole = None;
 		let mut changed = false;
 		for section in sections {
-			let Some(new) = self.section(section)? else {
+			let Some(new) = self.section(section, verify_crc)? else {
 				continue;
 			};
 			if let Some(sections) = self.sections.as_ref().filter(|sections| sections.collection.complete()) {
@@ -168,16 +184,17 @@ impl PatAssembler {
 				whole = Some(sections.clone());
 			}
 		}
-		Ok(whole.map(|whole| match changed {
-			true => PatUpdate::Changed(whole.table()),
-			false => PatUpdate::Repeated,
-		}))
+		match whole {
+			Some(whole) if changed => Ok(Some(PatUpdate::Changed(whole.try_table()?))),
+			Some(_) => Ok(Some(PatUpdate::Repeated)),
+			None => Ok(None),
+		}
 	}
 
 	/// Collect one section, returning whether it was new, or `None` for one the table in force
 	/// has no use for.
-	fn section(&mut self, section: &[u8]) -> Result<Option<bool>, OutOfMemory> {
-		let Some(header) = engine::pat_section(section) else {
+	fn section(&mut self, section: &[u8], verify_crc: bool) -> Result<Option<bool>, OutOfMemory> {
+		let Some(header) = engine::pat_section_checked(section, verify_crc) else {
 			return Ok(None);
 		};
 		work(section.len());
@@ -261,55 +278,76 @@ impl Pmt {
 	/// claims more than one section (a PMT never does), one longer than a PMT section may be
 	/// (1,024 bytes), or one whose lengths overrun it.
 	pub fn parse(section: &[u8]) -> Option<Self> {
-		let program_number = engine::pmt_program(section)?;
-		let body = section.get(8..section.len().checked_sub(4)?)?;
-		let (clock, end) = crate::engine::info(body, false)?;
-		let pcr_pid = Some(Pid(clock)).filter(|&pid| pid != Pid::NULL);
-		let program_info = descriptors(body.get(4..end)?)?;
-		let mut rest = body.get(end..)?;
-		let mut streams = Vec::new();
-		// A PID the loop lists again takes the later entry, in the earlier one's place.
-		let mut index = FxHashMap::default();
-		while !rest.is_empty() {
-			work(1);
-			let (pid, end) = crate::engine::info(rest, true)?;
-			let es = Es {
-				stream_type: *rest.first()?,
-				pid: Pid(pid),
-				descriptors: descriptors(rest.get(5..end)?)?,
-			};
-			match index.entry(es.pid) {
-				Entry::Occupied(entry) => *streams.get_mut(*entry.get())? = es,
-				Entry::Vacant(entry) => {
-					entry.insert(streams.len());
-					streams.push(es);
+		Self::try_parse(section).ok().flatten()
+	}
+
+	/// Parse a PMT through the bounded core, preserving allocation failure for the demux path.
+	pub(crate) fn try_parse(section: &[u8]) -> Result<Option<Self>, OutOfMemory> {
+		Self::try_parse_checked(section, true)
+	}
+
+	pub(crate) fn try_parse_checked(section: &[u8], verify_crc: bool) -> Result<Option<Self>, OutOfMemory> {
+		let Some(map) = engine::program_map_checked(section, verify_crc)? else {
+			return Ok(None);
+		};
+		work(map.stream_count().saturating_add(map.descriptor_count()));
+		Self::from_map(section, &map)
+	}
+
+	pub(crate) fn from_map(section: &[u8], map: &engine::ProgramMap) -> Result<Option<Self>, OutOfMemory> {
+		let descriptors = |first: usize, last: usize| -> Result<Option<Vec<Descriptor>>, OutOfMemory> {
+			let count = last.saturating_sub(first);
+			let mut out = Vec::new();
+			if count > 0 {
+				out.try_reserve_exact(count).map_err(|_| crate::engine::oom())?;
+				for i in first..last {
+					let Some(descriptor) = map.descriptor(i) else {
+						return Ok(None);
+					};
+					let Some(data) = section.get(descriptor.start..descriptor.end) else {
+						return Ok(None);
+					};
+					let mut copy = Vec::new();
+					copy.try_reserve_exact(data.len()).map_err(|_| crate::engine::oom())?;
+					copy.extend_from_slice(data);
+					out.push(Descriptor {
+						tag: descriptor.tag,
+						data: copy.into(),
+					});
 				}
 			}
-			rest = rest.get(end..)?;
+			Ok(Some(out))
+		};
+		let Some(program_info) = descriptors(0, map.info())? else {
+			return Ok(None);
+		};
+		let stream_count = map.stream_count();
+		let mut streams = Vec::new();
+		if stream_count > 0 {
+			streams
+				.try_reserve_exact(stream_count)
+				.map_err(|_| crate::engine::oom())?;
+			for i in 0..stream_count {
+				let Some(stream) = map.stream(i) else {
+					return Ok(None);
+				};
+				let Some(descriptors) = descriptors(stream.first, stream.last)? else {
+					return Ok(None);
+				};
+				streams.push(Es {
+					stream_type: stream.kind,
+					pid: Pid(stream.pid),
+					descriptors,
+				});
+			}
 		}
-		Some(Self {
-			program_number,
-			pcr_pid,
+		Ok(Some(Self {
+			program_number: map.program(),
+			pcr_pid: Some(Pid(map.clock())).filter(|&pid| pid != Pid::NULL),
 			program_info,
 			streams,
-		})
+		}))
 	}
-}
-
-/// A descriptor loop, or `None` if a descriptor runs past it.
-fn descriptors(mut data: &[u8]) -> Option<Vec<Descriptor>> {
-	let mut out = Vec::new();
-	while !data.is_empty() {
-		work(1);
-		let (tag, end) = crate::engine::descriptor(data)?;
-		let body = data.get(2..end)?;
-		out.push(Descriptor {
-			tag,
-			data: bytes::Bytes::copy_from_slice(body),
-		});
-		data = data.get(end..)?;
-	}
-	Some(out)
 }
 
 /// A complete PES header and the payload bytes that follow it.
@@ -376,7 +414,7 @@ impl<'a> PesStart<'a> {
 impl PesStart<'_> {
 	/// Whether `PES_scrambling_control` says the payload is scrambled.
 	pub fn scrambled(&self) -> bool {
-		self.header.get(6).is_some_and(|flags| flags & 0x30 != 0)
+		crate::engine::scrambled(self.header)
 	}
 
 	/// Validate a whole PES for `stream_type` and report additional clock fields that

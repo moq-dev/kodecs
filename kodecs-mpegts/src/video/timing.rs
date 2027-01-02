@@ -4,7 +4,7 @@
 //! survives between calls.
 
 use super::Unit;
-use crate::engine::{self, Moment, Rate, TimeError, Timeline, TimingNal};
+use crate::engine::{self, Moment, Rate, TimeError, Timeline, TimingFailure, TimingNal};
 use crate::error::{Error, Result, VideoTimingKind, malformed};
 use crate::pes::STAGING_BYTES_MAX;
 use bytes::Bytes;
@@ -45,8 +45,6 @@ pub struct Clock {
 	avc_sets: AvcSets,
 	hevc_ctx: Option<kodecs_h265::Parser>,
 	hevc_update: Option<Option<kodecs_h265::Parser>>,
-	/// Whether staged sets went uncommitted, so a revision already offered may be needed again.
-	discarded: bool,
 }
 
 impl Default for Timeline {
@@ -66,8 +64,9 @@ impl Clock {
 
 	/// Drop what an access unit staged but its caller never committed.
 	fn discard(&mut self) {
-		self.discarded |= self.avc_sets.discard();
-		self.discarded |= matches!(self.hevc_update.take(), Some(Some(_)));
+		let avc_lost = self.avc_sets.discard();
+		let hevc_lost = matches!(self.hevc_update.take(), Some(Some(_)));
+		self.timeline.note_discarded(avc_lost || hevc_lost);
 	}
 
 	/// Whether to parse the splitter's retained parameter sets, at `revision`, ahead of the next
@@ -77,9 +76,8 @@ impl Clock {
 	/// Sets carried inline in an access unit are always parsed.
 	pub fn bootstrap(&mut self, revision: u64) -> bool {
 		self.discard();
-		let discarded = std::mem::take(&mut self.discarded);
 		let primed = self.avc_sets.committed.is_some() || self.hevc_ctx.is_some();
-		self.timeline.bootstrap(primed, revision) || (discarded && !primed)
+		self.timeline.bootstrap(primed, revision)
 	}
 
 	/// Commit staged parameter sets after the caller accepts this access unit.
@@ -165,7 +163,7 @@ impl Clock {
 				self.avc.reset();
 				self.hevc = None;
 				self.timeline.reset();
-				if matches!(failure, Failure::Sets(_)) {
+				if !engine::retain_sets(failure.kind()) {
 					self.avc_sets.refused = true;
 				}
 				return unit.pts.ok_or_else(|| failure.into_error());
@@ -261,12 +259,7 @@ impl Clock {
 			}
 			Err(failure) => {
 				self.reset();
-				self.hevc_update = Some(match failure {
-					Failure::Picture(_) => Some(ctx),
-					Failure::MissingPicture | Failure::UnsupportedMultilayer => Some(ctx),
-					Failure::Sets(_) => None,
-					Failure::MissingSets(_) => Some(ctx),
-				});
+				self.hevc_update = Some(engine::retain_sets(failure.kind()).then_some(ctx));
 				unit.pts.ok_or_else(|| failure.into_error())
 			}
 		}
@@ -360,6 +353,16 @@ enum Failure {
 }
 
 impl Failure {
+	fn kind(&self) -> TimingFailure {
+		match self {
+			Self::Sets(_) => TimingFailure::Sets,
+			Self::MissingSets(_) => TimingFailure::MissingSets,
+			Self::Picture(_) => TimingFailure::Picture,
+			Self::MissingPicture => TimingFailure::MissingPicture,
+			Self::UnsupportedMultilayer => TimingFailure::UnsupportedMultilayer,
+		}
+	}
+
 	fn into_error(self) -> Error {
 		let (kind, detail) = match self {
 			Self::Sets(detail) | Self::MissingSets(detail) => (VideoTimingKind::ParameterSet, detail),

@@ -1,10 +1,14 @@
-//! ETSI TR 101 290. The shell keeps the maps by PID, and says when input arrived in
-//! nanoseconds since any instant of its own. A shared interval survives removal of other clock
-//! PIDs. Only the next advancing PCR (or declared break) opens a new one.
+//! ETSI TR 101 290. All sync, per-PID continuity, lookahead, error counters,
+//! and PAT/PMT/PCR/PTS interval state live here in bounded, fallible tables.
 use crate::clock::Step;
 use crate::packet;
+use crate::programs::OutOfMemory;
 
 const PCR_LIMIT: u64 = 2_700_000;
+const TABLE_LIMIT: u64 = 13_500_000;
+const PTS_LIMIT: u64 = 18_900_000;
+const MAX_PIDS: usize = 8192;
+const EMPTY_SLOT: u16 = u16::MAX;
 
 pub fn lapsed(now: u64, last: u64, shared: bool, missing: bool) -> bool
     ensures grace { shared ≡ true → now ≤ last + 5400000 → result ≡ false }
@@ -16,8 +20,8 @@ pub fn lapsed(now: u64, last: u64, shared: bool, missing: bool) -> bool
     !missing && now.saturating_sub(last) > if shared { 2 * PCR_LIMIT } else { PCR_LIMIT }
 }
 
-// The shell owns the PID map. A frozen clock can incur an outage, but
-// cannot restart the timer, shorten its grace or end a previous outage.
+// A frozen clock can incur an outage, but cannot restart the timer,
+// shorten its grace or end a previous outage.
 pub fn grade_pcr(now: u64, last: u64, shared: bool, missing: bool, multiple: bool,
                  frozen: bool, backwards: bool, forward: Option<u64>) -> (bool, bool, bool, bool, Option<u64>)
     ensures restart { frozen ≡ false → multiple ≡ false → result.0 ≡ false }
@@ -79,12 +83,20 @@ fn duplicate(last: &[u8], p: &[u8]) -> bool {
 }
 
 // Without a payload the counter says nothing of the bytes around it: some encoders stamp any there.
+#[inline(always)]
 pub fn continuity(cc: Option<u8>, last: &[u8], p: &[u8]) -> Chain {
     if p.len() != 188 || p[1] & 128 != 0 { return Chain::Corrupt; }
-    let control = p[3] / 16 % 4;
-    if control % 2 != 0 && duplicate(last, p) { return Chain::Duplicate; }
-    let gap = control % 2 != 0 && cc.is_some_and(|n| n.wrapping_add(1) % 16 != p[3] % 16);
-    if packet::indicator(p, 128) || gap { Chain::Broken } else { Chain::Contiguous }
+    let b3 = p[3];
+    let control = (b3 >> 4) & 3;
+    if control & 1 != 0 {
+        let cur = b3 & 15;
+        if let Some(prev) = cc {
+            if cur == prev && duplicate(last, p) { return Chain::Duplicate; }
+            if (prev.wrapping_add(1) & 15) != cur { return Chain::Broken; }
+        }
+        return if b3 & 32 != 0 && packet::indicator(p, 128) { Chain::Broken } else { Chain::Contiguous };
+    }
+    if b3 & 32 != 0 && packet::indicator(p, 128) { Chain::Broken } else { Chain::Contiguous }
 }
 
 /// One PID's packets, as whoever joins bytes out of them has to know.
@@ -100,20 +112,68 @@ pub struct Continuity {
     repeats: u8,
 }
 
+const EMPTY_CONTINUITY: Continuity = Continuity {
+    cc: None,
+    stray: None,
+    held: false,
+    last: [0; 188],
+    repeats: 0,
+};
+
 impl Continuity {
-    pub fn new() -> Self { Self { cc: None, stray: None, held: false, last: [0; 188], repeats: 0 } }
+    #[inline(always)]
+    pub fn new() -> Self { EMPTY_CONTINUITY }
 
     /// What a packet would be if it came next.
+    #[inline(always)]
     pub fn judge(&self, p: &[u8]) -> Chain {
+        if p.len() != 188 || p[1] & 128 != 0 { return Chain::Corrupt; }
+        let b3 = p[3];
+        if b3 & 0x30 == 0x10 {
+            let cur = b3 & 15;
+            if let Some(prev) = self.cc {
+                if (prev.wrapping_add(1) & 15) == cur { return Chain::Contiguous; }
+            } else {
+                return Chain::Contiguous;
+            }
+        }
         continuity(self.cc, if self.held { &self.last[..] } else { &[] }, p)
     }
 
     /// Takes a packet into the chain. Gives also whether it is a continuity error.
+    #[inline(always)]
     pub fn observe(&mut self, p: &[u8]) -> (Chain, bool) {
         let Some(p) = p.first_chunk::<188>() else { return (Chain::Corrupt, false) };
-        let chain = self.judge(p);
-        let control = p[3] / 16 % 4;
-        let cc = p[3] % 16;
+        self.observe_188(p)
+    }
+
+    #[inline(always)]
+    pub fn observe_188(&mut self, p: &[u8; 188]) -> (Chain, bool) {
+        let b1 = p[1];
+        let b3 = p[3];
+        // Fast path: clean payload-only packet continuing the chain (or opening it).
+        if b1 & 0x80 == 0 && b3 & 0x30 == 0x10 {
+            let cc = b3 & 0x0f;
+            let contiguous = match self.cc {
+                Some(prev) => (prev.wrapping_add(1) & 0x0f) == cc,
+                None => true,
+            };
+            if contiguous {
+                self.cc = Some(cc);
+                self.stray = None;
+                self.last = *p;
+                self.held = true;
+                self.repeats = 0;
+                return (Chain::Contiguous, false);
+            }
+        }
+        self.observe_slow(p)
+    }
+
+    fn observe_slow(&mut self, p: &[u8; 188]) -> (Chain, bool) {
+        let chain = continuity(self.cc, if self.held { &self.last[..] } else { &[] }, p);
+        let control = (p[3] >> 4) & 3;
+        let cc = p[3] & 15;
         let declared = packet::indicator(p, 128);
         let mut error = false;
         match chain {
@@ -129,9 +189,9 @@ impl Continuity {
                 error = self.repeats > 1;
             }
             Chain::Broken | Chain::Contiguous => {
-                if control % 2 != 0 {
+                if control & 1 != 0 {
                     // One that follows on a stray counter shows the same loss again.
-                    let counted = self.stray.is_some_and(|n| n.wrapping_add(1) % 16 == cc);
+                    let counted = self.stray.is_some_and(|n| (n.wrapping_add(1) & 15) == cc);
                     error = matches!(chain, Chain::Broken) && !declared && !counted;
                     self.cc = Some(cc);
                     self.stray = None;
@@ -149,6 +209,330 @@ impl Continuity {
             }
         }
         (chain, error)
+    }
+}
+
+#[inline(always)]
+pub fn pid_hash(pid: u16, mask: usize) -> usize {
+    ((pid as usize).wrapping_mul(0x9e37) >> 4) & mask
+}
+
+/// Shared open-addressed hash index mapping a 13-bit PID to a dense entry index.
+/// Allocates nothing until the first entry is inserted and caps entries at `MAX_PIDS`.
+#[derive(Drop)]
+pub struct PidIndex {
+    table: Vec<u16>,
+}
+
+impl PidIndex {
+    pub fn new() -> Self { Self { table: Vec::new() } }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize { self.table.len() }
+
+    #[inline(always)]
+    pub fn get(&self, slot: usize) -> Option<u16> { self.table.get(slot).copied() }
+
+    /// Prepare a fresh doubled table if inserting `entry_count + 1` would exceed 50% load.
+    pub fn prepare(&self, entry_count: usize) -> Result<Option<Vec<u16>>, OutOfMemory> {
+        if entry_count >= MAX_PIDS { return Err(OutOfMemory {}); }
+        let need_rehash = self.table.is_empty()
+            || entry_count.saturating_add(1).saturating_mul(2) > self.table.len();
+        if !need_rehash { return Ok(None); }
+        let next_cap = if self.table.is_empty() { 16 } else { self.table.len().saturating_mul(2) };
+        let mut new_table: Vec<u16> = Vec::new();
+        new_table.try_resize(next_cap, EMPTY_SLOT).map_err(|_| OutOfMemory {})?;
+        Ok(Some(new_table))
+    }
+
+    pub fn place(table: &mut Vec<u16>, pid: u16, idx: usize) {
+        let len = table.len();
+        if len == 0 || idx >= MAX_PIDS { return; }
+        let mask = len - 1;
+        let mut slot = pid_hash(pid, mask);
+        for _ in 0..len {
+            if table.get(slot) == Some(&EMPTY_SLOT) {
+                if let Some(cell) = table.get_mut(slot) { *cell = idx as u16; }
+                return;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+    }
+
+    pub fn install(&mut self, table: Vec<u16>) { self.table = table; }
+
+    pub fn insert(&mut self, pid: u16, idx: usize) { Self::place(&mut self.table, pid, idx); }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct PidContinuity {
+    pid: u16,
+    state: Continuity,
+}
+
+/// Compact open-addressed per-PID continuity table with a 1-slot MRU cache.
+/// Allocates nothing until the first non-null PID arrives and stays bounded
+/// by the 13-bit PID namespace.
+#[derive(Drop)]
+pub struct ContinuityTable {
+    entries: Vec<PidContinuity>,
+    index: PidIndex,
+    last_pid: u16,
+    last_idx: usize,
+}
+
+impl ContinuityTable {
+    pub fn new() -> Self {
+        Self { entries: Vec::new(), index: PidIndex::new(), last_pid: 0x1fff, last_idx: 0 }
+    }
+
+    #[inline(always)]
+    fn find(&self, pid: u16) -> Option<usize> {
+        if pid == self.last_pid && self.last_idx < self.entries.len() {
+            return Some(self.last_idx);
+        }
+        let len = self.index.len();
+        if len == 0 { return None; }
+        let mask = len - 1;
+        let mut slot = pid_hash(pid, mask);
+        for _ in 0..len {
+            let idx = match self.index.get(slot) { Some(v) => v, None => return None };
+            if idx == EMPTY_SLOT { return None; }
+            let i = idx as usize;
+            if self.entries.get(i).is_some_and(|entry| entry.pid == pid) {
+                return Some(i);
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn grow_and_insert(&mut self, pid: u16, initial: Continuity) -> Result<usize, OutOfMemory> {
+        let rehash = self.index.prepare(self.entries.len())?;
+        self.entries.try_reserve(1).map_err(|_| OutOfMemory {})?;
+        if let Some(mut new_table) = rehash {
+            for i in 0..self.entries.len() {
+                if let Some(entry) = self.entries.get(i) {
+                    PidIndex::place(&mut new_table, entry.pid, i);
+                }
+            }
+            self.index.install(new_table);
+        }
+        let idx = self.entries.len();
+        self.entries.try_push(PidContinuity { pid, state: initial }).map_err(|_| OutOfMemory {})?;
+        self.index.insert(pid, idx);
+        self.last_pid = pid;
+        self.last_idx = idx;
+        Ok(idx)
+    }
+
+    #[inline(always)]
+    pub fn observe(&mut self, pid: u16, p: &[u8; 188]) -> Result<(Chain, bool), OutOfMemory> {
+        if pid == 0x1fff { return Ok((Chain::Contiguous, false)); }
+        let idx = if let Some(idx) = self.find(pid) {
+            self.last_pid = pid;
+            self.last_idx = idx;
+            idx
+        } else {
+            self.grow_and_insert(pid, EMPTY_CONTINUITY)?
+        };
+        let Some(entry) = self.entries.get_mut(idx) else { return Ok((Chain::Corrupt, false)) };
+        Ok(entry.state.observe_188(p))
+    }
+
+    #[inline(always)]
+    pub fn judge(&self, pid: u16, p: &[u8; 188]) -> Chain {
+        if pid == 0x1fff { return Chain::Contiguous; }
+        match self.find(pid).and_then(|idx| self.entries.get(idx)) {
+            Some(entry) => entry.state.judge(p),
+            None => EMPTY_CONTINUITY.judge(p),
+        }
+    }
+
+    pub fn snapshot(&self, pid: u16) -> Continuity {
+        match self.find(pid).and_then(|idx| self.entries.get(idx)) {
+            Some(entry) => entry.state,
+            None => EMPTY_CONTINUITY,
+        }
+    }
+
+    pub fn restart(&mut self, pid: u16) {
+        if let Some(idx) = self.find(pid) {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                entry.state = EMPTY_CONTINUITY;
+            }
+        }
+    }
+}
+
+/// Private lookahead continuity state seeded lazily from a [`ContinuityTable`].
+#[derive(Drop)]
+pub struct LookaheadCore {
+    states: ContinuityTable,
+}
+
+impl LookaheadCore {
+    pub fn new() -> Self { Self { states: ContinuityTable::new() } }
+
+    #[inline(always)]
+    pub fn observe(&mut self, base: &ContinuityTable, pid: u16, p: &[u8; 188]) -> Result<Chain, OutOfMemory> {
+        if pid == 0x1fff { return Ok(Chain::Contiguous); }
+        let idx = if let Some(idx) = self.states.find(pid) {
+            self.states.last_pid = pid;
+            self.states.last_idx = idx;
+            idx
+        } else {
+            let seeded = base.snapshot(pid);
+            self.states.grow_and_insert(pid, seeded)?
+        };
+        let Some(entry) = self.states.entries.get_mut(idx) else { return Ok(Chain::Corrupt) };
+        Ok(entry.state.observe_188(p).0)
+    }
+
+    pub fn restart(&mut self, pid: u16) -> Result<(), OutOfMemory> {
+        if pid == 0x1fff { return Ok(()); }
+        if let Some(idx) = self.states.find(pid) {
+            if let Some(entry) = self.states.entries.get_mut(idx) {
+                entry.state = EMPTY_CONTINUITY;
+            }
+            return Ok(());
+        }
+        let _ = self.states.grow_and_insert(pid, EMPTY_CONTINUITY)?;
+        Ok(())
+    }
+}
+
+/// Per-PID TR 101 290 error counts.
+#[derive(Clone, Copy, Drop)]
+pub struct PidErrorCounts {
+    pub pid: u16,
+    pub continuity_count_error: u64,
+    pub transport_error: u64,
+    pub pmt_error: u64,
+    pub pcr_repetition_error: u64,
+    pub pcr_discontinuity_indicator_error: u64,
+    pub pts_error: u64,
+}
+
+fn empty_pid_errors(pid: u16) -> PidErrorCounts {
+    PidErrorCounts {
+        pid,
+        continuity_count_error: 0,
+        transport_error: 0,
+        pmt_error: 0,
+        pcr_repetition_error: 0,
+        pcr_discontinuity_indicator_error: 0,
+        pts_error: 0,
+    }
+}
+
+/// Accumulated TR 101 290 counts. Allocates nothing until an error occurs.
+#[derive(Drop)]
+pub struct ErrorCounts {
+    pub ts_sync_loss: u64,
+    pub sync_byte_error: u64,
+    pub pat_error: u64,
+    pids: Vec<PidErrorCounts>,
+    index: PidIndex,
+}
+
+impl ErrorCounts {
+    pub fn new() -> Self {
+        Self { ts_sync_loss: 0, sync_byte_error: 0, pat_error: 0, pids: Vec::new(), index: PidIndex::new() }
+    }
+
+    pub fn len(&self) -> usize { self.pids.len() }
+
+    pub fn get(&self, index: usize) -> Option<PidErrorCounts> { self.pids.get(index).copied() }
+
+    fn find(&self, pid: u16) -> Option<usize> {
+        let len = self.index.len();
+        if len == 0 { return None; }
+        let mask = len - 1;
+        let mut slot = pid_hash(pid, mask);
+        for _ in 0..len {
+            let idx = match self.index.get(slot) { Some(v) => v, None => return None };
+            if idx == EMPTY_SLOT { return None; }
+            let i = idx as usize;
+            if self.pids.get(i).is_some_and(|e| e.pid == pid) { return Some(i); }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn ensure(&mut self, pid: u16) -> Result<usize, OutOfMemory> {
+        if let Some(idx) = self.find(pid) { return Ok(idx); }
+        let rehash = self.index.prepare(self.pids.len())?;
+        self.pids.try_reserve(1).map_err(|_| OutOfMemory {})?;
+        if let Some(mut new_table) = rehash {
+            for i in 0..self.pids.len() {
+                if let Some(entry) = self.pids.get(i) {
+                    PidIndex::place(&mut new_table, entry.pid, i);
+                }
+            }
+            self.index.install(new_table);
+        }
+        let idx = self.pids.len();
+        self.pids.try_push(empty_pid_errors(pid)).map_err(|_| OutOfMemory {})?;
+        self.index.insert(pid, idx);
+        Ok(idx)
+    }
+
+    pub fn add_slips(&mut self, slips: Slips) {
+        self.sync_byte_error = self.sync_byte_error.saturating_add(slips.bytes);
+        self.ts_sync_loss = self.ts_sync_loss.saturating_add(slips.losses);
+    }
+
+    pub fn add_pat(&mut self, count: u64) {
+        self.pat_error = self.pat_error.saturating_add(count);
+    }
+
+    pub fn add_transport(&mut self, pid: u16, count: u64) -> Result<(), OutOfMemory> {
+        if count == 0 { return Ok(()); }
+        let idx = self.ensure(pid)?;
+        if let Some(e) = self.pids.get_mut(idx) { e.transport_error = e.transport_error.saturating_add(count); }
+        Ok(())
+    }
+
+    pub fn add_continuity(&mut self, pid: u16, count: u64) -> Result<(), OutOfMemory> {
+        if count == 0 { return Ok(()); }
+        let idx = self.ensure(pid)?;
+        if let Some(e) = self.pids.get_mut(idx) {
+            e.continuity_count_error = e.continuity_count_error.saturating_add(count);
+        }
+        Ok(())
+    }
+
+    pub fn add_pmt(&mut self, pid: u16, count: u64) -> Result<(), OutOfMemory> {
+        if count == 0 { return Ok(()); }
+        let idx = self.ensure(pid)?;
+        if let Some(e) = self.pids.get_mut(idx) { e.pmt_error = e.pmt_error.saturating_add(count); }
+        Ok(())
+    }
+
+    pub fn add_pcr_rep(&mut self, pid: u16, count: u64) -> Result<(), OutOfMemory> {
+        if count == 0 { return Ok(()); }
+        let idx = self.ensure(pid)?;
+        if let Some(e) = self.pids.get_mut(idx) {
+            e.pcr_repetition_error = e.pcr_repetition_error.saturating_add(count);
+        }
+        Ok(())
+    }
+
+    pub fn add_pcr_disc(&mut self, pid: u16, count: u64) -> Result<(), OutOfMemory> {
+        if count == 0 { return Ok(()); }
+        let idx = self.ensure(pid)?;
+        if let Some(e) = self.pids.get_mut(idx) {
+            e.pcr_discontinuity_indicator_error = e.pcr_discontinuity_indicator_error.saturating_add(count);
+        }
+        Ok(())
+    }
+
+    pub fn add_pts(&mut self, pid: u16, count: u64) -> Result<(), OutOfMemory> {
+        if count == 0 { return Ok(()); }
+        let idx = self.ensure(pid)?;
+        if let Some(e) = self.pids.get_mut(idx) { e.pts_error = e.pts_error.saturating_add(count); }
+        Ok(())
     }
 }
 
@@ -203,12 +587,14 @@ impl Health {
     }
 
     /// The input reached a packet. If a later chunk starts, the one before was read whole.
+    #[inline(always)]
     pub fn advance(&mut self, count: u64, arrival: i64) {
         let at = At { count, arrival };
         if let Some(read) = self.read {
             if arrival > read.arrival { self.settled = later(self.settled, read.arrival); }
+        } else {
+            self.anchor = Some((0, at));
         }
-        if self.anchor.is_none() { self.anchor = Some((0, at)); }
         self.read = Some(at);
     }
 
@@ -330,6 +716,293 @@ impl Timer {
     }
 }
 
+#[derive(Clone, Copy, Drop)]
+struct TimerEntry {
+    pid: u16,
+    active: bool,
+    timer: Timer,
+}
+
+#[derive(Drop)]
+struct TimerMap {
+    entries: Vec<TimerEntry>,
+    index: PidIndex,
+}
+
+impl TimerMap {
+    fn new() -> Self { Self { entries: Vec::new(), index: PidIndex::new() } }
+
+    fn find(&self, pid: u16) -> Option<usize> {
+        let len = self.index.len();
+        if len == 0 { return None; }
+        let mask = len - 1;
+        let mut slot = pid_hash(pid, mask);
+        for _ in 0..len {
+            let idx = match self.index.get(slot) { Some(v) => v, None => return None };
+            if idx == EMPTY_SLOT { return None; }
+            let i = idx as usize;
+            if self.entries.get(i).is_some_and(|e| e.pid == pid) { return Some(i); }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn insert_or_activate(&mut self, pid: u16, timer: Timer) -> Result<usize, OutOfMemory> {
+        if let Some(idx) = self.find(pid) {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                if !entry.active {
+                    entry.active = true;
+                    entry.timer = timer;
+                }
+            }
+            return Ok(idx);
+        }
+        let rehash = self.index.prepare(self.entries.len())?;
+        self.entries.try_reserve(1).map_err(|_| OutOfMemory {})?;
+        if let Some(mut new_table) = rehash {
+            for i in 0..self.entries.len() {
+                if let Some(entry) = self.entries.get(i) {
+                    PidIndex::place(&mut new_table, entry.pid, i);
+                }
+            }
+            self.index.install(new_table);
+        }
+        let idx = self.entries.len();
+        self.entries.try_push(TimerEntry { pid, active: true, timer }).map_err(|_| OutOfMemory {})?;
+        self.index.insert(pid, idx);
+        Ok(idx)
+    }
+
+    fn deactivate(&mut self, pid: u16) -> Option<Timer> {
+        let idx = self.find(pid)?;
+        let entry = self.entries.get_mut(idx)?;
+        if !entry.active { return None; }
+        entry.active = false;
+        Some(entry.timer)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ProgressEntry {
+    pid: u16,
+    active: bool,
+    progress: Progress,
+}
+
+#[derive(Drop)]
+struct ProgressMap {
+    entries: Vec<ProgressEntry>,
+    index: PidIndex,
+    active_count: usize,
+}
+
+impl ProgressMap {
+    fn new() -> Self { Self { entries: Vec::new(), index: PidIndex::new(), active_count: 0 } }
+
+    fn find(&self, pid: u16) -> Option<usize> {
+        let len = self.index.len();
+        if len == 0 { return None; }
+        let mask = len - 1;
+        let mut slot = pid_hash(pid, mask);
+        for _ in 0..len {
+            let idx = match self.index.get(slot) { Some(v) => v, None => return None };
+            if idx == EMPTY_SLOT { return None; }
+            let i = idx as usize;
+            if self.entries.get(i).is_some_and(|e| e.pid == pid) { return Some(i); }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn insert_or_activate(&mut self, pid: u16, progress: Progress) -> Result<(), OutOfMemory> {
+        if let Some(idx) = self.find(pid) {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                if !entry.active {
+                    entry.active = true;
+                    entry.progress = progress;
+                    self.active_count = self.active_count.saturating_add(1);
+                }
+            }
+            return Ok(());
+        }
+        let rehash = self.index.prepare(self.entries.len())?;
+        self.entries.try_reserve(1).map_err(|_| OutOfMemory {})?;
+        if let Some(mut new_table) = rehash {
+            for i in 0..self.entries.len() {
+                if let Some(entry) = self.entries.get(i) {
+                    PidIndex::place(&mut new_table, entry.pid, i);
+                }
+            }
+            self.index.install(new_table);
+        }
+        let idx = self.entries.len();
+        self.entries.try_push(ProgressEntry { pid, active: true, progress }).map_err(|_| OutOfMemory {})?;
+        self.index.insert(pid, idx);
+        self.active_count = self.active_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn deactivate(&mut self, pid: u16) -> Option<Progress> {
+        let idx = self.find(pid)?;
+        let entry = self.entries.get_mut(idx)?;
+        if !entry.active { return None; }
+        entry.active = false;
+        self.active_count = self.active_count.saturating_sub(1);
+        Some(entry.progress)
+    }
+}
+
+/// Complete TR 101 290 PAT/PMT/PCR/PTS interval tracking on one multiplex health clock.
+#[derive(Drop)]
+pub struct IntervalsCore {
+    clock: Health,
+    pat: Timer,
+    pmt: TimerMap,
+    pcr: ProgressMap,
+    pts: TimerMap,
+}
+
+impl IntervalsCore {
+    pub fn new() -> Self {
+        let clock = Health::new();
+        let pat = Timer::new(&clock);
+        Self { clock, pat, pmt: TimerMap::new(), pcr: ProgressMap::new(), pts: TimerMap::new() }
+    }
+
+    #[inline(always)]
+    pub fn advance(&mut self, count: u64, nanos: i64) {
+        self.clock.advance(count, nanos);
+    }
+
+    pub fn settle(&mut self) { self.clock.settle(); }
+
+    pub fn reference(&self) -> Option<u16> { self.clock.reference() }
+
+    pub fn table(&mut self, pid: u16, pkt: &[u8], chain: Chain, errors: &mut ErrorCounts) -> Result<(), OutOfMemory> {
+        if matches!(chain, Chain::Corrupt | Chain::Duplicate) { return Ok(()); }
+        if pid == 0 {
+            let count = match table(pkt, true) {
+                Table::Occurs => self.pat.restart(&self.clock, TABLE_LIMIT),
+                Table::Wrong => 1,
+                Table::Other => 0,
+            };
+            errors.add_pat(count);
+            return Ok(());
+        }
+        let Some(idx) = self.pmt.find(pid) else { return Ok(()) };
+        let Some(entry) = self.pmt.entries.get_mut(idx) else { return Ok(()) };
+        if !entry.active { return Ok(()); }
+        let count = match table(pkt, false) {
+            Table::Occurs => entry.timer.restart(&self.clock, TABLE_LIMIT),
+            Table::Wrong => 1,
+            Table::Other => 0,
+        };
+        errors.add_pmt(pid, count)
+    }
+
+    pub fn pcr(&mut self, pid: u16, step: Step, rate: Option<u64>, errors: &mut ErrorCounts)
+        -> Result<(), OutOfMemory>
+    {
+        let multiple = self.pcr.active_count > 1;
+        let idle = match self.clock.reference().and_then(|ref_pid| self.pcr.find(ref_pid)) {
+            Some(idx) => match self.pcr.entries.get(idx) {
+                Some(entry) if entry.active => entry.progress.idle(&self.clock),
+                _ => true,
+            },
+            None => true,
+        };
+        let Some(idx) = self.pcr.find(pid) else { return Ok(()) };
+        let Some(entry) = self.pcr.entries.get_mut(idx) else { return Ok(()) };
+        if !entry.active { return Ok(()); }
+        let (repeated, discontinuous) = entry.progress.grade(&mut self.clock, pid, step, multiple, idle, rate);
+        if repeated { errors.add_pcr_rep(pid, 1)?; }
+        if discontinuous { errors.add_pcr_disc(pid, 1)?; }
+        Ok(())
+    }
+
+    pub fn name_table(&mut self, pid: u16) -> Result<(), OutOfMemory> {
+        let timer = Timer::new(&self.clock);
+        let _ = self.pmt.insert_or_activate(pid, timer)?;
+        Ok(())
+    }
+
+    pub fn drop_table(&mut self, pid: u16, errors: &mut ErrorCounts) -> Result<(), OutOfMemory> {
+        if let Some(timer) = self.pmt.deactivate(pid) {
+            let late = timer.late(&self.clock, TABLE_LIMIT);
+            errors.add_pmt(pid, late)?;
+        }
+        Ok(())
+    }
+
+    pub fn name_clock(&mut self, pid: u16, errors: &mut ErrorCounts) -> Result<(), OutOfMemory> {
+        if self.pcr.active_count == 1 {
+            for i in 0..self.pcr.entries.len() {
+                if let Some(entry) = self.pcr.entries.get_mut(i) {
+                    if entry.active && entry.pid != pid {
+                        let other = entry.pid;
+                        let late = entry.progress.share(&self.clock);
+                        if late { errors.add_pcr_rep(other, 1)?; }
+                        break;
+                    }
+                }
+            }
+        }
+        let shared = self.pcr.active_count > 0;
+        let progress = Progress::new(&self.clock, shared);
+        self.pcr.insert_or_activate(pid, progress)
+    }
+
+    pub fn drop_clock(&mut self, pid: u16, errors: &mut ErrorCounts) -> Result<(), OutOfMemory> {
+        if let Some(progress) = self.pcr.deactivate(pid) {
+            if progress.lapsed(&self.clock) {
+                errors.add_pcr_rep(pid, 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pts(&mut self, pid: u16, errors: &mut ErrorCounts) -> Result<(), OutOfMemory> {
+        let timer = Timer::new(&self.clock);
+        let idx = self.pts.insert_or_activate(pid, timer)?;
+        let Some(entry) = self.pts.entries.get_mut(idx) else { return Ok(()) };
+        let late = entry.timer.restart(&self.clock, PTS_LIMIT);
+        errors.add_pts(pid, late)
+    }
+
+    pub fn drop_pts(&mut self, pid: u16, errors: &mut ErrorCounts) -> Result<(), OutOfMemory> {
+        if let Some(timer) = self.pts.deactivate(pid) {
+            let late = timer.late(&self.clock, PTS_LIMIT);
+            errors.add_pts(pid, late)?;
+        }
+        Ok(())
+    }
+
+    pub fn pat_late(&self) -> u64 { self.pat.late(&self.clock, TABLE_LIMIT) }
+
+    pub fn pmt_count(&self) -> usize { self.pmt.entries.len() }
+    pub fn pmt_late(&self, index: usize) -> Option<(u16, u64)> {
+        let entry = self.pmt.entries.get(index)?;
+        if !entry.active { return None; }
+        let late = entry.timer.late(&self.clock, TABLE_LIMIT);
+        if late == 0 { None } else { Some((entry.pid, late)) }
+    }
+
+    pub fn pcr_count(&self) -> usize { self.pcr.entries.len() }
+    pub fn pcr_late(&self, index: usize) -> Option<(u16, u64)> {
+        let entry = self.pcr.entries.get(index)?;
+        if !entry.active { return None; }
+        if entry.progress.lapsed(&self.clock) { Some((entry.pid, 1)) } else { None }
+    }
+
+    pub fn pts_count(&self) -> usize { self.pts.entries.len() }
+    pub fn pts_late(&self, index: usize) -> Option<(u16, u64)> {
+        let entry = self.pts.entries.get(index)?;
+        if !entry.active { return None; }
+        let late = entry.timer.late(&self.clock, PTS_LIMIT);
+        if late == 0 { None } else { Some((entry.pid, late)) }
+    }
+}
+
 /// The sync bytes on a grid of its own. The framer scans again at the first bad one, but
 /// ISO/IEC 13818-1 G.1 goes on along the old grid until it lost sync.
 #[derive(Clone, Copy, Drop)]
@@ -348,7 +1021,17 @@ impl Grid {
     pub fn new() -> Self { Self { next: None, acquired: false, run: 0 } }
 
     /// The framer found a packet at `at`, which is on this grid if the grid has nothing else.
+    #[inline(always)]
     pub fn routed(&mut self, data: &[u8], at: usize) -> Slips {
+        if self.next == Some(at) && self.acquired {
+            self.run = 0;
+            self.next = at.checked_add(188);
+            return Slips { bytes: 0, losses: 0 };
+        }
+        self.routed_slow(data, at)
+    }
+
+    fn routed_slow(&mut self, data: &[u8], at: usize) -> Slips {
         let mut slips = self.walk(data, at);
         // One at another phase leaves the grid as it is, inside that packet's payload.
         if self.next.is_none() || self.next == Some(at) {

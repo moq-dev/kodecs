@@ -59,12 +59,17 @@ fn infer(anchor: Anchor, poc: i64, rate: Rate) -> Option<Moment> {
 pub struct Timeline {
     anchor: Option<Anchor>,
     revision: Option<u64>,
+    discarded: bool,
 }
 
 impl Timeline {
-    pub fn new() -> Self { Self { anchor: None, revision: None } }
+    pub fn new() -> Self { Self { anchor: None, revision: None, discarded: false } }
 
     pub fn reset(&mut self) { self.anchor = None; }
+
+    pub fn note_discarded(&mut self, lost: bool) {
+        if lost { self.discarded = true; }
+    }
 
     pub fn stamp(&mut self, explicit: Option<Moment>, poc: i64,
                  rate: Option<Rate>, reset: bool, mmco5: bool) -> Result<Moment, TimeError>
@@ -92,10 +97,21 @@ impl Timeline {
     }
 
     pub fn bootstrap(&mut self, primed: bool, revision: u64) -> bool {
-        if primed || self.revision == Some(revision) { return false; }
+        let discarded = self.discarded;
+        self.discarded = false;
+        if primed { return false; }
+        let fresh = self.revision != Some(revision);
         self.revision = Some(revision);
-        true
+        fresh || discarded
     }
+}
+
+/// Whether a timing parse failure preserves retained parameter sets (`true`) or drops them (`false`).
+#[derive(Clone, Copy, Drop)]
+pub enum TimingFailure { Sets, MissingSets, Picture, MissingPicture, UnsupportedMultilayer }
+
+pub fn retain_sets(failure: TimingFailure) -> bool {
+    !matches!(failure, TimingFailure::Sets)
 }
 
 #[derive(Clone, Copy, Drop)]

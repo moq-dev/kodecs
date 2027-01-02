@@ -1,86 +1,73 @@
 //! Bounded warning bursts for damaged transport units.
 
-use std::collections::BTreeMap;
-
-use crate::Pid;
 use std::time::Instant;
 
-const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+use crate::Pid;
+use crate::engine::{Flushed, LogCore};
 
-#[derive(Default)]
 /// Rate-limited summaries of dropped units, keyed by PID.
 pub struct Log {
-	bursts: BTreeMap<Pid, Burst>,
-	next: Option<Instant>,
+	core: LogCore,
+	origin: Option<Instant>,
 }
 
-struct Burst {
-	last: Instant,
-	pending: u64,
+impl Default for Log {
+	fn default() -> Self {
+		Self {
+			core: LogCore::new(),
+			origin: None,
+		}
+	}
 }
 
-impl Burst {
-	fn flush(&mut self, pid: Pid) {
-		let count = std::mem::take(&mut self.pending);
-		if count != 0 {
-			tracing::warn!(pid = pid.as_u16(), count, "TS damaged-unit summary");
+fn emit_flushed(flushed: &Flushed) {
+	for index in 0..flushed.len() {
+		if let Some((pid, count)) = flushed.entry(index) {
+			tracing::warn!(pid, count, "TS damaged-unit summary");
 		}
 	}
 }
 
 impl Log {
+	fn nanos(&mut self, now: Instant) -> u128 {
+		let origin = *self.origin.get_or_insert(now);
+		match now.checked_duration_since(origin) {
+			Some(elapsed) => elapsed.as_nanos(),
+			None => {
+				self.core.shift(origin.duration_since(now).as_nanos());
+				self.origin = Some(now);
+				0
+			}
+		}
+	}
+
 	/// Record one damaged unit at the supplied monotonic time.
 	pub fn record(&mut self, pid: Pid, error: &impl std::fmt::Display, now: Instant) {
-		self.flush(now);
-		let first = match self.bursts.entry(pid) {
-			std::collections::btree_map::Entry::Occupied(mut entry) => {
-				let burst = entry.get_mut();
-				// A PID's quiet interval can end before the global summary cadence.
-				let (pending, first) = crate::engine::record(
-					burst.pending,
-					now.duration_since(burst.last).as_nanos(),
-					INTERVAL.as_nanos(),
-				);
-				if first {
-					burst.flush(pid);
-				} else {
-					burst.pending = pending;
-				}
-				burst.last = now;
-				first
+		let at = self.nanos(now);
+		if let Ok((flushed, first)) = self.core.record(pid.as_u16(), at) {
+			emit_flushed(&flushed);
+			if first {
+				tracing::warn!(pid = pid.as_u16(), count = 1, %error, "dropped a damaged TS unit");
 			}
-			std::collections::btree_map::Entry::Vacant(entry) => {
-				entry.insert(Burst { last: now, pending: 0 });
-				true
-			}
-		};
-		if first {
-			tracing::warn!(pid = pid.as_u16(), count = 1, %error, "dropped a damaged TS unit");
-		}
-		if self.next.is_none() {
-			self.next = now.checked_add(INTERVAL);
 		}
 	}
 
 	/// Report pending counts at the end of each warning interval.
 	pub fn flush(&mut self, now: Instant) {
-		if self.next.is_none_or(|next| now < next) {
-			return;
+		let at = self.nanos(now);
+		if let Ok(flushed) = self.core.flush(at) {
+			emit_flushed(&flushed);
 		}
-		self.bursts.retain(|&pid, burst| {
-			burst.flush(pid);
-			// A quiet interval ends the burst, so its next damage warns immediately.
-			now.duration_since(burst.last) < INTERVAL
-		});
-		self.next = now.checked_add(INTERVAL).filter(|_| !self.bursts.is_empty());
 	}
 }
 
 impl Drop for Log {
 	// Input can end through finish, a drop, or an error, so the final burst summarizes on drop.
 	fn drop(&mut self) {
-		for (&pid, burst) in &mut self.bursts {
-			burst.flush(pid);
+		for index in 0..self.core.len() {
+			if let Some((pid, count)) = self.core.take_pending(index) {
+				tracing::warn!(pid, count, "TS damaged-unit summary");
+			}
 		}
 	}
 }

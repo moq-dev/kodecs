@@ -541,9 +541,9 @@ proptest! {
 			prop_assert_eq!(reader.held(), reference.acc.len());
 			prop_assert_eq!(key(reader.span), key(reference.span));
 			prop_assert_eq!(got.len(), want.len());
-			for (got, (span, data)) in got.into_iter().zip(want) {
-				prop_assert_eq!(got.data, data);
-				prop_assert_eq!(key(got.place.map(Span::from)), key(span));
+			for (index, (span, data)) in want.into_iter().enumerate() {
+				prop_assert_eq!(got.data(index), data.as_slice());
+				prop_assert_eq!(key(got.place(index).map(Span::from)), key(span));
 			}
 			at = if end == stream.len() { 0 } else { end };
 		}

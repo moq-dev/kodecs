@@ -1,16 +1,130 @@
-//! Puts sections back together, which packets split anywhere, even in their 3-byte header. The shell
-//! keeps the bytes of the one that is begun.
+//! Puts sections back together, which packets split anywhere, even in their 3-byte header.
+use core::mem;
 use crate::clock::{Place, Program};
 use crate::health::Chain;
 use crate::packet::{Take, section};
 use crate::programs::OutOfMemory;
-use crate::psi::assembled;
+use crate::psi::{assembled, crc32};
 
 /// A whole section, and where its first byte was.
 #[derive(Drop)]
 pub struct Whole {
     pub place: Option<Place>,
     pub data: Vec<u8>,
+}
+
+/// Completed sections returned without an extra Vec allocation across the API boundary.
+#[derive(Drop)]
+pub struct Completed {
+    items: Vec<Whole>,
+}
+
+impl Completed {
+    pub fn empty() -> Self { Self { items: Vec::new() } }
+    pub fn len(&self) -> usize { self.items.len() }
+    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+
+    pub fn place(&self, index: usize) -> Option<Place> {
+        match self.items.get(index) { Some(item) => item.place, None => None }
+    }
+
+    pub fn data(&self, index: usize) -> &[u8] {
+        match self.items.get(index) { Some(item) => item.data.as_slice(), None => &[] }
+    }
+
+    pub fn take_data(&mut self, index: usize) -> Vec<u8> {
+        match self.items.get_mut(index) { Some(item) => mem::take(&mut item.data), None => Vec::new() }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for i in 0..self.items.len() {
+            if let Some(item) = self.items.get(i) {
+                total = total.saturating_add(item.data.len());
+            }
+        }
+        total
+    }
+}
+
+/// Owning section reassembler for one PID.
+#[derive(Drop)]
+pub struct Reassembler {
+    acc: Vec<u8>,
+    place: Option<Place>,
+    started: bool,
+}
+
+impl Reassembler {
+    pub fn new() -> Self { Self { acc: Vec::new(), place: None, started: false } }
+
+    pub fn from_parts(bytes: &[u8], place: Option<Place>, started: bool) -> Result<Self, OutOfMemory> {
+        let mut acc = Vec::new();
+        if !bytes.is_empty() {
+            acc.try_reserve_exact(bytes.len()).map_err(|_| OutOfMemory {})?;
+            acc.try_extend_from_copies(bytes).map_err(|_| OutOfMemory {})?;
+        }
+        Ok(Self { acc, place, started })
+    }
+
+    pub fn try_clone(&self) -> Result<Self, OutOfMemory> {
+        Self::from_parts(self.acc.as_slice(), self.place, self.started)
+    }
+
+    pub fn reset(&mut self) {
+        self.acc.clear();
+        self.place = None;
+        self.started = false;
+    }
+
+    pub fn held(&self) -> usize { self.acc.len() }
+    pub fn bytes(&self) -> &[u8] { self.acc.as_slice() }
+    pub fn started(&self) -> bool { self.started }
+    pub fn place(&self) -> Option<Place> { self.place }
+    pub fn set_place(&mut self, place: Option<Place>) { self.place = place; }
+
+    pub fn read(&mut self, p: &[u8], chain: Chain, at: u64, clock: Option<&Program>)
+        -> Result<Completed, OutOfMemory>
+    {
+        let (place, items) = reassemble(&mut self.acc, self.place, !self.started, p, chain, at, clock)?;
+        self.place = place;
+        if !matches!(chain, Chain::Corrupt) { self.started = true; }
+        Ok(Completed { items })
+    }
+
+    /// Reassemble and keep only CRC-valid sections with `table_id`, counting CRC failures.
+    pub fn read_table(&mut self, p: &[u8], chain: Chain, table_id: u8) -> Result<(Completed, u64), OutOfMemory> {
+        let mut completed = self.read(p, chain, 0, None)?;
+        let mut corrupt = 0u64;
+        let mut w = 0usize;
+        for i in 0..completed.items.len() {
+            let keep = match completed.items.get(i) {
+                Some(item) => {
+                    let ours = item.data.first() == Some(&table_id);
+                    let good = ours && item.data.len() >= 4 && crc32(item.data.as_slice()) == 0;
+                    if ours && !good { corrupt = corrupt.saturating_add(1); }
+                    good
+                }
+                None => false,
+            };
+            if keep {
+                if w != i {
+                    let data = match completed.items.get_mut(i) {
+                        Some(item) => mem::take(&mut item.data),
+                        None => Vec::new(),
+                    };
+                    let place = match completed.items.get(i) { Some(item) => item.place, None => None };
+                    if let Some(slot) = completed.items.get_mut(w) {
+                        slot.place = place;
+                        slot.data = data;
+                    }
+                }
+                w = w.saturating_add(1);
+            }
+        }
+        completed.items.truncate(w);
+        Ok((completed, corrupt))
+    }
 }
 
 // The place of a section whose `len` bytes so far end at `end` in the input. All of it came in the

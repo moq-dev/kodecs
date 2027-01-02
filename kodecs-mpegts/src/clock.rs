@@ -3,7 +3,8 @@ use crate::Pid;
 use crate::engine;
 pub(crate) use crate::engine::Step;
 use crate::mux_rate::Verdict;
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
 /// The PCR clock, in Hz.
 pub const PCR_HZ: u64 = 27_000_000;
@@ -251,7 +252,7 @@ impl Span {
 #[derive(Default)]
 pub struct Liveness {
 	/// Kept per PID rather than per route, so a PMT remap carries the counts.
-	streams: HashMap<Pid, engine::Quiet>,
+	streams: FxHashMap<Pid, engine::Quiet>,
 }
 
 impl Liveness {

@@ -9,8 +9,6 @@ use std::collections::BTreeMap;
 
 use crate::Pid;
 
-use crate::si::SI_PIDS;
-
 /// Packets dropped on each PID no table claims, kept across the PID's claims since counters
 /// never go backward. The 13-bit PID namespace bounds it.
 #[derive(Default)]
@@ -22,7 +20,7 @@ impl Unclaimed {
 	/// Whether `pid` is claimed whatever the PMTs say: the null PID, the PAT, and, when `si` is
 	/// captured, the standalone SI PIDs.
 	pub fn fixed(pid: Pid, si: bool) -> bool {
-		crate::engine::fixed(pid.as_u16(), si, SI_PIDS.contains(&pid))
+		crate::engine::fixed(pid.as_u16(), si)
 	}
 
 	/// Count a packet dropped on `pid`, warning on its first.

@@ -1,10 +1,10 @@
-//! Fixed claims do not depend on the current set of programs. The shell
-//! supplies membership in the public SI PID list and stores the public map.
-pub fn fixed(pid: u16, si: bool, service: bool) -> bool
+//! Fixed claims do not depend on the current set of programs.
+//! Standalone SI PIDs are NIT (0x10), SDT/BAT (0x11), EIT (0x12), and TDT/TOT (0x14).
+pub fn fixed(pid: u16, si: bool) -> bool
     ensures { pid ≡ 8191 → result ≡ true }
     ensures pat { pid ≡ 0 → result ≡ true }
 {
-    pid == 0x1fff || pid == 0 || (si && service)
+    pid == 0x1fff || pid == 0 || (si && matches!(pid, 0x0010..=0x0012 | 0x0014))
 }
 
 pub fn dropped(previous: u64) -> (u64, bool)

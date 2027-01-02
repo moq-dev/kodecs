@@ -5,27 +5,17 @@
 //! however many programs read it, and [`Demux::errors`](crate::demux::Demux::errors) is the only
 //! count. The clock and whatever joins sections or PES take its continuity verdict, so they cannot
 //! disagree with the counter about which packets broke a chain.
-//!
-//! Intervals run on one health clock for the multiplex, which grades the encoder's insertion: a
-//! program's PCR summed step by step, which the 33-bit wrap, a signalled reset or one corrupt value
-//! cannot jump, carried between PCRs by each packet's place in the multiplex at the rate the
-//! PCR measured. A stalled or absent PCR therefore cannot hide missing tables or PTS while the
-//! multiplex runs on, however the input is batched. Where no constant rate is measured, the
-//! clock falls back to arrival, read once per input chunk; there it grades ingestion. A fully
-//! stopped input advances nothing until it resumes, when the PCR's own step counts an encoder
-//! outage, and neither EOF nor a timer adds time.
 
 use std::collections::BTreeMap;
 
-use crate::Pid;
 use rustc_hash::FxHashMap;
-use std::time::Instant;
 
-use crate::clock::{PCR_HZ, Step};
-use crate::engine::{self, Continuity, Grid, Health, Progress, Table, Timer};
+use crate::Pid;
+use crate::clock::PCR_HZ;
+#[cfg(test)]
+use crate::engine::Grid;
+use crate::engine::{self, Continuity};
 
-/// `PAT_error_2` and `PMT_error_2`: each table recurs at least every 0.5 s.
-const TABLE_LIMIT: u64 = PCR_HZ / 2;
 /// `PTS_error`: 700 ms.
 pub(crate) const PTS_LIMIT: u64 = PCR_HZ * 7 / 10;
 /// ISO/IEC 13818-1 G.1: sync is lost after two consecutive corrupt sync bytes, and acquired
@@ -36,10 +26,10 @@ const SYNC_ACQUIRED: u8 = 5;
 /// What was counted, the per-PID checks by PID.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Errors {
-	ts_sync_loss: u64,
-	sync_byte_error: u64,
-	pat_error: u64,
-	pids: BTreeMap<Pid, PidErrors>,
+	pub(crate) ts_sync_loss: u64,
+	pub(crate) sync_byte_error: u64,
+	pub(crate) pat_error: u64,
+	pub(crate) pids: BTreeMap<Pid, PidErrors>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,10 +77,27 @@ impl Errors {
 	}
 
 	/// Add `count` to one of `pid`'s checks, leaving a PID with nothing to count out.
-	fn count(&mut self, pid: Pid, count: u64, check: impl Fn(&mut PidErrors) -> &mut u64) {
+	pub(crate) fn count(&mut self, pid: Pid, count: u64, check: impl Fn(&mut PidErrors) -> &mut u64) {
 		if count > 0 {
 			add(check(self.pid(pid)), count);
 		}
+	}
+}
+
+fn add(counter: &mut u64, count: u64) {
+	*counter = counter.saturating_add(count);
+}
+
+impl Default for Continuity {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+#[cfg(test)]
+impl Default for Grid {
+	fn default() -> Self {
+		Self::new()
 	}
 }
 
@@ -100,8 +107,6 @@ impl Errors {
 #[derive(Default)]
 pub struct Multiplex {
 	errors: Errors,
-	sync: Sync,
-	/// Per PID, every PID but the null PID. The 13-bit PID bounds what hostile input can collide.
 	continuity: FxHashMap<Pid, Continuity>,
 }
 
@@ -109,21 +114,6 @@ impl Multiplex {
 	/// Accumulated transport errors.
 	pub fn errors(&self) -> &Errors {
 		&self.errors
-	}
-
-	/// Where the checks timed on the same input count too.
-	pub(crate) fn errors_mut(&mut self) -> &mut Errors {
-		&mut self.errors
-	}
-
-	/// The framer found a packet at `at` in `buf`. Checks every sync byte position up to it.
-	pub(crate) fn routed(&mut self, buf: &[u8], at: usize) {
-		self.sync.routed(buf, at, &mut self.errors);
-	}
-
-	/// Grade the sync positions before `off` and carry the grid into the retained bytes.
-	pub(crate) fn drained(&mut self, buf: &[u8], off: usize) {
-		self.sync.drained(buf, off, &mut self.errors);
 	}
 
 	/// Grade one packet's continuity, and say what it means for the bytes already accumulated
@@ -136,13 +126,11 @@ impl Multiplex {
 		if pkt[1] & 0x80 != 0 {
 			self.errors.count(pid, 1, |pid| &mut pid.transport_error);
 		}
-		// The null PID's counter is undefined (ISO/IEC 13818-1 2.4.3.3).
 		if pid == Pid::NULL {
 			return Continuation::Contiguous;
 		}
-
-		let (chain, error) = self.continuity.entry(pid).or_default().observe(pkt);
-		if error {
+		let (chain, cc_error) = self.continuity.entry(pid).or_default().observe(pkt);
+		if cc_error {
 			self.errors.count(pid, 1, |pid| &mut pid.continuity_count_error);
 		}
 		Continuation::of(chain)
@@ -154,271 +142,14 @@ impl Multiplex {
 	pub fn restart(&mut self, pid: Pid) {
 		self.continuity.remove(&pid);
 	}
-
-	/// What [`Self::packet`] would say of `pkt` were it next, counting and recording nothing.
-	pub(crate) fn peek(&self, pkt: &[u8; crate::packet::PACKET_SIZE]) -> Continuation {
-		match Pid::of(pkt) {
-			Pid::NULL => Continuation::Contiguous,
-			pid => match self.continuity.get(&pid) {
-				Some(continuity) => Continuation::of(continuity.judge(pkt)),
-				None => Continuation::of(Continuity::default().judge(pkt)),
-			},
-		}
-	}
-}
-
-/// Continuity read ahead of a [`Multiplex`], which stays as it is: each PID's chain is copied
-/// from it when its first packet is read.
-#[derive(Default)]
-pub(crate) struct Lookahead(FxHashMap<Pid, Continuity>);
-
-impl Lookahead {
-	/// Judge `pkt`, the next after those read so far.
-	pub fn packet(&mut self, from: &Multiplex, pkt: &[u8; crate::packet::PACKET_SIZE]) -> Continuation {
-		let pid = Pid::of(pkt);
-		if pid == Pid::NULL {
-			return Continuation::Contiguous;
-		}
-		let ahead = self.0.entry(pid);
-		let (chain, _) = ahead
-			.or_insert_with(|| from.continuity.get(&pid).copied().unwrap_or_default())
-			.observe(pkt);
-		Continuation::of(chain)
-	}
-
-	/// [`Multiplex::restart`], for what is read ahead alone.
-	pub fn restart(&mut self, pid: Pid) {
-		self.0.insert(pid, Continuity::default());
-	}
-}
-
-/// Where a packet sits in the input, for the health clock.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct At {
-	/// Packets framed through it, every PID and null stuffing included.
-	pub count: u64,
-	/// When the input chunk that completed it arrived.
-	pub arrival: Instant,
-}
-
-/// The table, PCR and PTS intervals of a multiplex, on its health clock.
-///
-/// An interval that ran out is counted when its timer restarts or the counts are read, whichever
-/// comes first, so a packet costs nothing for those it does not touch.
-#[derive(Default)]
-pub(crate) struct Intervals {
-	clock: Health,
-	/// When the first chunk arrived, which the others are timed from, and the last with its time.
-	arrivals: Option<(Instant, Instant, i64)>,
-	pat: Timer,
-	/// The PMT PIDs the PAT names.
-	pmt: FxHashMap<Pid, Timer>,
-	/// The PIDs the PMTs name for a clock.
-	pcr: BTreeMap<Pid, Progress>,
-	/// The elementary streams with a PTS cadence, from their first PTS.
-	pts: FxHashMap<Pid, Timer>,
-}
-
-impl Default for Health {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl Default for Timer {
-	fn default() -> Self {
-		Self::new(&Health::new())
-	}
-}
-
-impl Default for Continuity {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl Default for Grid {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-fn add(counter: &mut u64, count: u64) {
-	*counter = counter.saturating_add(count);
-}
-
-/// `to` in nanoseconds since `from`, negative before it.
-fn since(from: Instant, to: Instant) -> i64 {
-	let nanos = |duration: std::time::Duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
-	match to.checked_duration_since(from) {
-		Some(after) => nanos(after),
-		None => nanos(from.saturating_duration_since(to)).saturating_neg(),
-	}
-}
-
-impl Intervals {
-	/// The input reached the packet at `at`. A later chunk starting means the earlier one was read
-	/// whole, so it is graded at its arrival.
-	pub fn advance(&mut self, at: At) {
-		let nanos = match self.arrivals {
-			// Every packet of a chunk has its arrival.
-			Some((_, last, nanos)) if last == at.arrival => nanos,
-			arrivals => {
-				let first = arrivals.map_or(at.arrival, |(first, ..)| first);
-				let nanos = since(first, at.arrival);
-				self.arrivals = Some((first, at.arrival, nanos));
-				nanos
-			}
-		};
-		self.clock.advance(at.count, nanos);
-	}
-
-	/// Every packet the last chunk completed is read. Only a multiplex without a measured rate
-	/// advances by arrival, and only here, once a chunk has been read whole: a chunk's own PCR,
-	/// tables and PTS answer for its delivery delay first.
-	pub fn settle(&mut self) {
-		self.clock.settle();
-	}
-
-	/// Time the table a packet on the PAT's PID or one the PAT names carries. A corrupt packet or a
-	/// duplicate feeds no check.
-	pub fn table(
-		&mut self,
-		pid: Pid,
-		pkt: &[u8; crate::packet::PACKET_SIZE],
-		continuation: Continuation,
-		errors: &mut Errors,
-	) {
-		if matches!(continuation, Continuation::Corrupt | Continuation::Duplicate) {
-			return;
-		}
-		let timer = match pid {
-			Pid::PAT => &mut self.pat,
-			_ => match self.pmt.get_mut(&pid) {
-				Some(timer) => timer,
-				None => return,
-			},
-		};
-		let count = match engine::table(pkt, pid == Pid::PAT) {
-			Table::Occurs => timer.restart(&self.clock, TABLE_LIMIT),
-			Table::Wrong => 1,
-			Table::Other => 0,
-		};
-		match pid {
-			Pid::PAT => add(&mut errors.pat_error, count),
-			_ => errors.count(pid, count, |pid| &mut pid.pmt_error),
-		}
-	}
-
-	/// `PCR_repetition_error` and `PCR_discontinuity_indicator_error` on a PCR of `pid` that moved
-	/// its clock by `step`, and the progression the health clock follows. `rate` is what the
-	/// multiplex measures on that clock.
-	///
-	/// On values alone a run of missing PCRs and an unsignalled jump are the same difference,
-	/// so one forward difference over 100 ms counts under both. A backward one counts only as
-	/// a discontinuity. The interval across a packet that sets `discontinuity_indicator` is
-	/// dropped from both (ISO/IEC 13818-1 2.4.3.4), and the wrap is modular. An outage already
-	/// counted is not counted again when the PCR returns.
-	pub fn pcr(&mut self, pid: Pid, step: Step, rate: Option<u64>, errors: &mut Errors) {
-		let multiple = self.pcr.len() > 1;
-		// A clock that never ran, or stopped, leaves the reading to one that runs.
-		let idle = (self.reference().and_then(|pid| self.pcr.get(&pid))).is_none_or(|clock| clock.idle(&self.clock));
-		let Some(progress) = self.pcr.get_mut(&pid) else {
-			return;
-		};
-		let (repeated, discontinuous) = progress.grade(&mut self.clock, pid.as_u16(), step, multiple, idle, rate);
-		errors.count(pid, u64::from(repeated), |pid| &mut pid.pcr_repetition_error);
-		errors.count(pid, u64::from(discontinuous), |pid| {
-			&mut pid.pcr_discontinuity_indicator_error
-		});
-	}
-
-	/// The PAT names `pid` for a PMT, first overdue 0.5 s from now.
-	pub fn name_table(&mut self, pid: Pid) {
-		self.pmt.entry(pid).or_insert_with(|| Timer::new(&self.clock));
-	}
-
-	/// No program's PMT is on `pid` any more.
-	pub fn drop_table(&mut self, pid: Pid, errors: &mut Errors) {
-		if let Some(timer) = self.pmt.remove(&pid) {
-			let late = timer.late(&self.clock, TABLE_LIMIT);
-			errors.count(pid, late, |pid| &mut pid.pmt_error);
-		}
-	}
-
-	/// A PMT names `pid` for its program's clock.
-	pub fn name_clock(&mut self, pid: Pid, errors: &mut Errors) {
-		// Count what ran out before the second clock widens the first clock's limit.
-		if self.pcr.len() == 1
-			&& let Some((&other, progress)) = self.pcr.iter_mut().next()
-			&& other != pid
-		{
-			let late = progress.share(&self.clock);
-			errors.count(other, u64::from(late), |pid| &mut pid.pcr_repetition_error);
-		}
-		let shared = !self.pcr.is_empty();
-		self.pcr
-			.entry(pid)
-			.or_insert_with(|| Progress::new(&self.clock, shared));
-	}
-
-	/// No PMT names `pids` for a clock any more. Another clock takes over the reading at its next PCR.
-	pub fn drop_clocks(&mut self, pids: &[Pid], errors: &mut Errors) {
-		// Removing a clock never tightens the limit on an interval already in progress.
-		for &pid in pids {
-			if let Some(progress) = self.pcr.remove(&pid) {
-				let late = u64::from(progress.lapsed(&self.clock));
-				errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
-			}
-		}
-	}
-
-	/// The PID whose clock the reading follows.
-	pub fn reference(&self) -> Option<Pid> {
-		self.clock.reference().map(Pid)
-	}
-
-	/// An elementary stream with a PTS cadence started a PES that carries one.
-	pub fn pts(&mut self, pid: Pid, errors: &mut Errors) {
-		let timer = self.pts.entry(pid).or_insert_with(|| Timer::new(&self.clock));
-		let late = timer.restart(&self.clock, PTS_LIMIT);
-		errors.count(pid, late, |pid| &mut pid.pts_error);
-	}
-
-	/// `pid` ended or changed route: stop grading its PTS until it has one.
-	pub fn drop_pts(&mut self, pid: Pid, errors: &mut Errors) {
-		if let Some(timer) = self.pts.remove(&pid) {
-			let late = timer.late(&self.clock, PTS_LIMIT);
-			errors.count(pid, late, |pid| &mut pid.pts_error);
-		}
-	}
-
-	/// Count what has run out since each timer last restarted into `errors`, a copy.
-	pub fn report(&self, errors: &mut Errors) {
-		add(&mut errors.pat_error, self.pat.late(&self.clock, TABLE_LIMIT));
-		for (&pid, timer) in &self.pmt {
-			errors.count(pid, timer.late(&self.clock, TABLE_LIMIT), |pid| &mut pid.pmt_error);
-		}
-		for (&pid, progress) in &self.pcr {
-			let late = u64::from(progress.lapsed(&self.clock));
-			errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
-		}
-		for (&pid, timer) in &self.pts {
-			errors.count(pid, timer.late(&self.clock, PTS_LIMIT), |pid| &mut pid.pts_error);
-		}
-	}
 }
 
 /// `TS_sync_loss` and `Sync_byte_error`, on a grid of its own.
-///
-/// The importer's framer re-scans at the first byte that is not a sync byte, which is right
-/// for routing and wrong for grading: ISO/IEC 13818-1 G.1 keeps striding on the old grid, and
-/// only declares sync lost after two corrupt sync bytes in a row. So this follows the grid
-/// the framer last locked, checks every position on it whether or not a packet was routed
-/// from there, and adopts the framer's next lock once it has lost its own.
+#[cfg(test)]
 #[derive(Default)]
 struct Sync(Grid);
 
+#[cfg(test)]
 impl Sync {
 	fn routed(&mut self, buf: &[u8], at: usize, errors: &mut Errors) {
 		let slips = self.0.routed(buf, at);
@@ -518,5 +249,6 @@ pub struct Totals {
 	/// cadence to hold.
 	pub pts_error: u64,
 }
+
 #[cfg(test)]
 mod test;
