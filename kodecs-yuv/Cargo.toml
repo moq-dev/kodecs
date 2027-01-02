@@ -6,6 +6,8 @@ readme = "README.md"
 include = [
     "/benches/**",
     "/build.rs",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
     "/README.md",
     "/mir/**",
     "/proofs/**",

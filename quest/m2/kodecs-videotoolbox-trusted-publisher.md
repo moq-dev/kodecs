@@ -26,7 +26,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
   publish path).
 
 `kodecs-videotoolbox` is not a Rattle crate (no `snek.toml`), depends only on
-published crates (`kodecs-h264 = "0.10.0"`, `kodecs-h265 = "0.7.0"`,
+published crates (`bytes = "1"`, `kodecs-h264 = "0.10.0"`, `kodecs-h265 = "0.7.0"`,
 `thiserror = "2"`, Apple `objc2-*` crates), and is already listed in
 `llms.txt:45` and `quest.toml` (`miri-videotoolbox`).
 

@@ -26,7 +26,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
   `kodecs-mediafoundation` stuck at `release = false` indefinitely).
 
 `kodecs-mediafoundation` is not a Rattle crate (no `snek.toml`), depends only
-on published crates (`kodecs-h264 = "0.10.0"`, `kodecs-h265 = "0.7.0"`,
+on published crates (`bytes = "1"`, `kodecs-h264 = "0.10.0"`, `kodecs-h265 = "0.7.0"`,
 `thiserror = "2"`, `windows = "0.62"`, `windows-core = "0.62"`), and is already
 listed in `llms.txt:44`.
 
