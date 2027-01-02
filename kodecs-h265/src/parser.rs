@@ -58,9 +58,9 @@ impl ParserState {
 	fn new(max_bytes: usize) -> Self {
 		Self {
 			core: api::Parser::new(max_bytes),
-			vps: std::array::from_fn(|_| None),
-			sps: std::array::from_fn(|_| None),
-			pps: std::array::from_fn(|_| None),
+			vps: [const { None }; 16],
+			sps: [const { None }; 16],
+			pps: [const { None }; 64],
 		}
 	}
 
@@ -143,62 +143,64 @@ impl Parser {
 		Ok(Arc::get_mut(&mut self.state).expect("unique Arc after try_clone"))
 	}
 
-	pub fn parse_unit<'a>(&mut self, nalu: Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, ParseError> {
-		if raw_bytes <= self.max_nal_bytes() && nalu.is_slice() && !self.state.core.slice_needs_refresh(&nalu) {
-			let (header, sps_id, pps_id) = self.state.core.parse_slice_fresh(&nalu)?;
-			let sps = self.state.sps[sps_id as usize]
-				.clone()
-				.ok_or(ParseError::MissingSps(sps_id))?;
-			let pps = self.state.pps[pps_id as usize]
-				.clone()
-				.ok_or(ParseError::MissingPps(pps_id))?;
-			return Ok(Unit::Slice { nalu, header, sps, pps });
+	fn parse_slice_inner(&mut self, nalu: &Nalu<'_>) -> Result<(SliceHeader, u8, u8), ParseError> {
+		if self.state.core.slice_needs_refresh(nalu) {
+			let state = self.make_mut()?;
+			if let Some((pps_id, pps)) = state.core.refresh_slice_pps(nalu)? {
+				state.pps[pps_id as usize] = Some(Arc::new(pps));
+			}
 		}
-		let state = self.make_mut()?;
-		match state.core.parse_unit_snapshot(&nalu, raw_bytes)? {
-			api::SnapshotUnit::Vps(id, vps) => {
-				let vps = Arc::new(vps);
-				state.vps[id as usize] = Some(Arc::clone(&vps));
+		self.state.core.parse_slice_fresh(nalu)
+	}
+
+	pub fn parse_unit<'a>(&mut self, nalu: Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, ParseError> {
+		if raw_bytes > self.max_nal_bytes() || nalu.data().len() > self.max_nal_bytes() {
+			return Err(ParseError::Budget);
+		}
+		match nalu.kind() {
+			32 => {
+				let id = self.parse_vps(&nalu)?;
+				let vps = self.state.vps[id as usize].clone().expect("stored VPS");
 				Ok(Unit::Vps { vps, nalu })
 			}
-			api::SnapshotUnit::Sps(id, sps, activated) => {
-				let sps = Arc::new(sps);
-				state.sps[id as usize] = Some(Arc::clone(&sps));
-				for (pps_id, pps) in activated {
-					state.pps[pps_id as usize] = pps.map(Arc::new);
-				}
+			33 => {
+				let id = self.parse_sps(&nalu)?;
+				let sps = self.state.sps[id as usize].clone().expect("stored SPS");
 				Ok(Unit::Sps { sps, nalu })
 			}
-			api::SnapshotUnit::Pps(id, pps) => {
-				let pps = Arc::new(pps);
-				state.pps[id as usize] = Some(Arc::clone(&pps));
-				Ok(Unit::Pps { pps, nalu })
-			}
-			api::SnapshotUnit::PendingPps(id, sps_id) => {
-				state.pps[id as usize] = None;
-				Ok(Unit::PendingPps { id, sps_id, nalu })
-			}
-			api::SnapshotUnit::Slice {
-				header,
-				sps_id,
-				pps_id,
-				refreshed,
-			} => {
-				if let Some(pps) = refreshed {
-					state.pps[pps_id as usize] = Some(Arc::new(pps));
+			34 => {
+				let state = self.make_mut()?;
+				let (id, pps, pending_sps) = state.core.parse_pps_snapshot(&nalu)?;
+				match pps {
+					Some(pps) => {
+						let pps = Arc::new(pps);
+						state.pps[id as usize] = Some(Arc::clone(&pps));
+						Ok(Unit::Pps { pps, nalu })
+					}
+					None => {
+						state.pps[id as usize] = None;
+						Ok(Unit::PendingPps {
+							id,
+							sps_id: pending_sps,
+							nalu,
+						})
+					}
 				}
-				let sps = state.sps[sps_id as usize]
+			}
+			36 => Ok(Unit::EndOfSequence { nalu }),
+			37 => Ok(Unit::EndOfBitstream { nalu }),
+			_ if nalu.is_slice() => {
+				let (header, sps_id, pps_id) = self.parse_slice_inner(&nalu)?;
+				let sps = self.state.sps[sps_id as usize]
 					.clone()
 					.ok_or(ParseError::MissingSps(sps_id))?;
-				let pps = state.pps[pps_id as usize]
+				let pps = self.state.pps[pps_id as usize]
 					.clone()
 					.ok_or(ParseError::MissingPps(pps_id))?;
 				Ok(Unit::Slice { nalu, header, sps, pps })
 			}
-			api::SnapshotUnit::EndOfSequence => Ok(Unit::EndOfSequence { nalu }),
-			api::SnapshotUnit::EndOfBitstream => Ok(Unit::EndOfBitstream { nalu }),
-			api::SnapshotUnit::Unsupported => Ok(Unit::Unsupported { nalu }),
-			api::SnapshotUnit::Other => Ok(Unit::Other { nalu }),
+			kind if kind < 32 => Ok(Unit::Unsupported { nalu }),
+			_ => Ok(Unit::Other { nalu }),
 		}
 	}
 
@@ -234,15 +236,7 @@ impl Parser {
 	}
 
 	pub fn parse_slice(&mut self, nalu: &Nalu<'_>) -> Result<SliceHeader, ParseError> {
-		if !self.state.core.slice_needs_refresh(nalu) {
-			let (header, _, _) = self.state.core.parse_slice_fresh(nalu)?;
-			return Ok(header);
-		}
-		let state = self.make_mut()?;
-		let (header, _, pps_id, refreshed) = state.core.parse_slice_snapshot(nalu)?;
-		if let Some(pps) = refreshed {
-			state.pps[pps_id as usize] = Some(Arc::new(pps));
-		}
+		let (header, _, _) = self.parse_slice_inner(nalu)?;
 		Ok(header)
 	}
 }

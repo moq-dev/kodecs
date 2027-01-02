@@ -851,14 +851,31 @@ impl Core {
     }
 }
 
+/// Fixed-capacity list of output entries returned by [`Dpb`].
+#[derive(Clone, Copy, Drop)]
+pub struct EntryList<H: Copy + Drop> {
+    pub len: usize,
+    pub entries: [Option<Entry<H>>; SLOTS],
+}
+
+impl<H: Copy + Drop> EntryList<H> {
+    fn empty() -> EntryList<H> {
+        EntryList { len: 0, entries: [None; SLOTS] }
+    }
+
+    pub fn as_slice(&self) -> &[Option<Entry<H>>] {
+        if self.len < SLOTS { &self.entries[..self.len] } else { &self.entries }
+    }
+}
+
 /// The H.265 decoded picture buffer with caller-owned handles by slot, for native Rattle consumers.
 #[derive(Drop)]
-pub struct Dpb<H: Drop> {
+pub struct Dpb<H: Copy + Drop> {
     core: Core,
     handles: [Option<H>; SLOTS],
 }
 
-impl<H: Drop> Dpb<H> {
+impl<H: Copy + Drop> Dpb<H> {
     pub fn new() -> Dpb<H> {
         Dpb { core: Core::new(), handles: from_fn(|_| None) }
     }
@@ -898,6 +915,24 @@ impl<H: Drop> Dpb<H> {
         self.core.lists(rps, header)
     }
 
+    fn collect(&self, list: &FrameList) -> EntryList<H> {
+        let mut out = EntryList::empty();
+        'frames: for &frame in list.as_slice() {
+            if let Some(Some(handle)) = self.handles.get(frame.slot as usize) {
+                if out.len < SLOTS {
+                    out.entries[out.len] = Some(Entry {
+                        slot: frame.slot,
+                        poc: frame.poc,
+                        reference: frame.reference,
+                        handle: *handle,
+                    });
+                    out.len += 1;
+                }
+            }
+        }
+        out
+    }
+
     fn release(&mut self) {
         let mask = self.core.held_mask();
         'slots: for i in 0..SLOTS {
@@ -913,29 +948,33 @@ impl<H: Drop> Dpb<H> {
         poc: PocOutput,
         header: &SliceHeader,
         sps: &Sps,
-    ) -> Result<(RefPicSet, FrameList), Fault> {
-        let result = self.core.prepare_sps(picture.nalu_type, poc, header, sps)?;
+    ) -> Result<(RefPicSet, EntryList<H>), Fault> {
+        let (rps, frames) = self.core.prepare_sps(picture.nalu_type, poc, header, sps)?;
+        let out = self.collect(&frames);
         self.release();
-        Ok(result)
+        Ok((rps, out))
     }
 
-    pub fn lose_irap(&mut self) -> FrameList {
-        let out = self.core.lose_irap_frames();
-        self.release();
-        out
-    }
-
-    pub fn drain(&mut self) -> FrameList {
-        let out = self.core.flush_frames();
+    pub fn lose_irap(&mut self) -> EntryList<H> {
+        let frames = self.core.lose_irap_frames();
+        let out = self.collect(&frames);
         self.release();
         out
     }
 
-    pub fn store_picture(&mut self, picture: Picture, handle: H) -> Result<(u8, FrameList), Fault> {
-        let (slot, out) = self.core.store_frames(picture.pic_order_cnt_val, picture.pic_output_flag)?;
+    pub fn drain(&mut self) -> EntryList<H> {
+        let frames = self.core.flush_frames();
+        let out = self.collect(&frames);
+        self.release();
+        out
+    }
+
+    pub fn store_picture(&mut self, picture: Picture, handle: H) -> Result<(u8, EntryList<H>), Fault> {
+        let (slot, frames) = self.core.store_frames(picture.pic_order_cnt_val, picture.pic_output_flag)?;
         if let Some(cell) = self.handles.get_mut(slot as usize) {
             *cell = Some(handle);
         }
+        let out = self.collect(&frames);
         self.release();
         Ok((slot, out))
     }
