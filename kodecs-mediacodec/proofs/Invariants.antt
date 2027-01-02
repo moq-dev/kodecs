@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kodecs_mediacodec.crate.given as given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+
+abbrev pub framing-before_zeros {𝓁} : given.framing-before_zeros-given {𝓁, _}
+framing-before_zeros = record {
+    zeros = λ now. (now.at ≤ now.end) × (now.at ≤ length now.unit.now);
+    zeros-measure = λ now. now.at;
+}
+
+abbrev pub framing-impl-Buffer-new {𝓁} : given.framing-impl-Buffer-new-given {𝓁, _}
+framing-impl-Buffer-new = record {
+    zeros = λ now. now.zeros ≤ length now.unit.now;
+    zeros-measure = λ now. length now.unit - now.zeros;
+}

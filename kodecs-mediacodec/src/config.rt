@@ -1,0 +1,77 @@
+//! MediaFormat integer keys, encoder limits and sample clocks.
+
+#[derive(Clone, Copy, Drop)]
+pub enum Invalid { Dimensions, Size, Rate, Interval, Empty, Timestamp }
+
+pub fn integer(value: u32) -> Option<i32>
+    ensures { (it : _) → result ≡ Some it → (it ≡ pos value) × (value ≤ 2147483647) }
+{
+    if value > i32::MAX as u32 { None } else { Some(value as i32) }
+}
+
+// The standards cap an access unit at half a raw 4:2:0 picture (H.264
+// table A-1 and H.265 table A.9). Always make room for 1920x1088.
+pub fn max_access_unit(width: u32, height: u32) -> Option<i32>
+    ensures { (it : _) → result ≡ Some it → pos 1566720 ≤ℤ it }
+{
+    let w = (width as u128 + 15) / 16 * 16;
+    let h = (height as u128 + 15) / 16 * 16;
+    let size = (w * h).max(1920 * 1088) / 4 * 3;
+    if size > i32::MAX as u128 { return None; }
+    Some(size as i32)
+}
+
+// Return the integral frame-rate hint, at least 1. Bound the interval
+// in both seconds and pictures without rounding it through a float.
+pub fn encoder(width: u32, height: u32, numerator: u32, denominator: u32, nanos: u128, limit: usize)
+    -> Result<i32, Invalid>
+    ensures { (it : _) → result ≡ Ok it → (pos 1 ≤ℤ it) × (it ≤ℤ pos 1000000) }
+{
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 { return Err(Invalid::Dimensions); }
+    let luma = width as u128 * height as u128;
+    if luma + luma / 2 > limit as u128 { return Err(Invalid::Size); }
+    let (n, d) = (numerator as u128, denominator as u128);
+    if d == 0 || n == 0 || n > d * 1_000_000 { return Err(Invalid::Rate); }
+    if nanos > (i32::MAX as u128 * 1_000_000_000 * d) / n.max(d) { return Err(Invalid::Interval); }
+    Ok(((n + d / 2) / d).max(1) as i32)
+}
+
+// MediaFormat names primaries and matrix together. Accept only named pairs.
+pub fn color_standard(primaries: u8, matrix: u8) -> Option<i32> {
+    match (primaries, matrix) {
+        (1, 1) => Some(1), // BT.709
+        (5, 6) => Some(2), // BT.470 BG
+        (6, 6) => Some(4), // SMPTE 170M
+        (9, 9) => Some(6), // BT.2020
+        _ => None,
+    }
+}
+
+// A synthetic clock that always advances, independent of caller timestamps.
+pub fn sample_time(index: u64, numerator: u32, denominator: u32) -> Option<i64>
+    ensures {
+        (it : _) → result ≡ Some it →
+        (0 < numerator) × (it ≡ pos (index * denominator * 1000000 / numerator))
+    }
+{
+    if numerator == 0 || denominator == 0 { return None; }
+    let time = index as u128 * denominator as u128 * 1_000_000 / numerator as u128;
+    if time > i64::MAX as u128 { return None; }
+    Some(time as i64)
+}
+
+// The image reader echoes a time in signed nanoseconds.
+pub fn decoder(len: usize, micros: u64) -> Result<(), Invalid>
+    ensures { result ≡ Ok tt → (0 < len) × (micros * 1000 ≤ 9223372036854775807) }
+{
+    if len == 0 { return Err(Invalid::Empty); }
+    if micros > i64::MAX as u64 / 1000 { return Err(Invalid::Timestamp); }
+    Ok(())
+}
+
+pub fn image_time(nanos: i64) -> Option<u64>
+    ensures { (it : _) → result ≡ Some it → pos (it * 1000) ≤ℤ nanos }
+{
+    if nanos < 0 { return None; }
+    Some(nanos as u64 / 1000)
+}

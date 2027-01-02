@@ -1,0 +1,16 @@
+pub mod Allows
+from RattleGenerated.Prelude use ℕ, ◌%◌, ◌/◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+
+-- Right and bottom are exclusive. Only the last sample of the last
+-- row must fit. No device is required to map trailing row padding.
+abbrev pub Plane : (right bottom row pixel capacity end : ℕ) → Type 0
+Plane right bottom row pixel capacity end =
+    (0 < right) × (0 < bottom) × (0 < pixel) × ((right - 1) * pixel < row)
+    × (end ≡ (bottom - 1) * row + ((right - 1) * pixel + 1)) × (end ≤ capacity)
+
+-- The final UV row is short. Chroma starts after all padded luma rows.
+abbrev pub Nv12 : (width height stride rows start end : ℕ) → Type 0
+Nv12 width height stride rows start end =
+    (0 < width) × (width % 2 ≡ 0) × (0 < height) × (height % 2 ≡ 0)
+    × (width ≤ stride) × (height ≤ rows)
+    × (start ≡ rows * stride) × (end ≡ start + ((height / 2 - 1) * stride + width))

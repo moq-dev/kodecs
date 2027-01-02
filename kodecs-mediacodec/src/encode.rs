@@ -35,36 +35,36 @@ impl<'a> I420<'a> {
 			stride_u: w / 2,
 			stride_v: w / 2,
 		};
-		frame.validate(w, h)?;
-		// `validate` read this many bytes, so neither product overflows.
-		if y.len() != w * h || u.len() != w * h / 4 || v.len() != w * h / 4 {
-			return Err(Error::InvalidConfig(
-				"I420 plane lengths do not match the picture dimensions".into(),
-			));
-		}
+		frame.check(w, h, true)?;
 		Ok(frame)
 	}
 
 	/// Checks that every visible sample of a `width` x `height` picture is present.
+	#[cfg(any(target_os = "android", test, feature = "fuzz"))]
 	pub(crate) fn validate(&self, width: usize, height: usize) -> Result<(), Error> {
-		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-			return Err(Error::InvalidConfig(
-				"4:2:0 pictures need even, non-zero dimensions".into(),
-			));
-		}
-		let holds = |plane: &[u8], stride: usize, columns: usize, rows: usize| {
-			let needed = (rows - 1).checked_mul(stride).and_then(|n| n.checked_add(columns));
-			stride >= columns && needed.is_some_and(|needed| plane.len() >= needed)
-		};
-		if !holds(self.y, self.stride_y, width, height)
-			|| !holds(self.u, self.stride_u, width / 2, height / 2)
-			|| !holds(self.v, self.stride_v, width / 2, height / 2)
-		{
-			return Err(Error::InvalidConfig(
-				"I420 plane strides or lengths are too small".into(),
-			));
-		}
-		Ok(())
+		self.check(width, height, false)
+	}
+
+	fn check(&self, width: usize, height: usize, packed: bool) -> Result<(), Error> {
+		use crate::api::{PictureError, i420};
+		i420(
+			width,
+			height,
+			(self.stride_y, self.y.len()),
+			(self.stride_u, self.u.len()),
+			(self.stride_v, self.v.len()),
+			packed,
+		)
+		.map_err(|error| {
+			Error::InvalidConfig(
+				match error {
+					PictureError::Dimensions => "4:2:0 pictures need even, non-zero dimensions",
+					PictureError::Length => "I420 plane lengths do not match the picture dimensions",
+					_ => "I420 plane strides or lengths are too small",
+				}
+				.into(),
+			)
+		})
 	}
 }
 

@@ -1,0 +1,38 @@
+[rs]
+no-interp-reason = "Cargo and two-width Miri compare layouts, timelines and Annex B output against independent Rust oracles."
+test-32bit = true
+targets = ["host", "asan", "armv7"]
+exports = [
+  "kodecs_mediacodec::picture::plane_end",
+  "kodecs_mediacodec::picture::nv12",
+  "kodecs_mediacodec::picture::i420",
+  "kodecs_mediacodec::picture::layout",
+  "kodecs_mediacodec::picture::visible",
+  "kodecs_mediacodec::picture::gather",
+  "kodecs_mediacodec::picture::source_row",
+  "kodecs_mediacodec::config::integer",
+  "kodecs_mediacodec::config::max_access_unit",
+  "kodecs_mediacodec::config::encoder",
+  "kodecs_mediacodec::config::color_standard",
+  "kodecs_mediacodec::config::sample_time",
+  "kodecs_mediacodec::config::decoder",
+  "kodecs_mediacodec::config::image_time",
+  "kodecs_mediacodec::state::silence",
+  "kodecs_mediacodec::state::render",
+  "kodecs_mediacodec::state::impl-Phase::open",
+  "kodecs_mediacodec::state::impl-Phase::advance",
+  "kodecs_mediacodec::state::impl-Phase::receive",
+  "kodecs_mediacodec::state::impl-Keyframe::request",
+  "kodecs_mediacodec::state::impl-Keyframe::observe",
+  "kodecs_mediacodec::state::impl-TimestampQueue::new",
+  "kodecs_mediacodec::state::impl-TimestampQueue::len",
+  "kodecs_mediacodec::state::impl-TimestampQueue::contains",
+  "kodecs_mediacodec::state::impl-TimestampQueue::push",
+  "kodecs_mediacodec::state::impl-TimestampQueue::take",
+  "kodecs_mediacodec::framing::classify",
+  "kodecs_mediacodec::framing::impl-Buffer::new",
+  "kodecs_mediacodec::framing::impl-Buffer::visit",
+  "kodecs_mediacodec::framing::impl-ParameterSets::new",
+  "kodecs_mediacodec::framing::impl-ParameterSets::picture",
+  "kodecs_mediacodec::framing::impl-ParameterSets::commit",
+]

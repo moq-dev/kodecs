@@ -1,0 +1,167 @@
+//! Session transitions. Android owns the handles and performs the waits.
+ghost { use Rattle.kodecs_mediacodec.types as types };
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Drained { Nothing, Output, Ended }
+
+// Count only native waits. Time spent descheduled cannot exhaust the budget.
+pub fn silence(silent: u128, wait: u128, found: Drained) -> u128
+    ensures reset { found ≡ types.state-Drained.Output → result ≡ 0 }
+    ensures quiet { found ≡ types.state-Drained.Nothing → silent ≤ result }
+{
+    match found {
+        Drained::Output => 0,
+        Drained::Nothing | Drained::Ended => silent.saturating_add(wait),
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Phase { Open, Finishing, Ended, Failed }
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Receive { Ready, Poll, Wait, Empty, Full, Lost }
+
+impl Phase {
+    pub fn open(self) -> bool
+        ensures { result ≡ true → self ≡ types.state-Phase.Open }
+    {
+        self == Phase::Open
+    }
+
+    // Called after successful submission of EOS or release of an output.
+    // A final picture lost on acquisition is a terminal error.
+    pub fn advance(self, input_end: bool, output_end: bool, acquired: bool) -> Phase
+        ensures lost { output_end ≡ true → acquired ≡ false → result ≡ types.state-Phase.Failed }
+        ensures ended { output_end ≡ true → acquired ≡ true → result ≡ types.state-Phase.Ended }
+    {
+        if output_end {
+            if acquired { Phase::Ended } else { Phase::Failed }
+        } else if input_end && self.open() { Phase::Finishing } else { self }
+    }
+
+    // Even with no slot free, a drain may collect a slotless EOS marker.
+    pub fn receive(self, ready: bool, polled: bool, full: bool) -> Receive
+        ensures { ready ≡ true → result ≡ types.state-Receive.Ready }
+    {
+        if ready { return Receive::Ready; }
+        match self {
+            Phase::Open => if polled { Receive::Empty } else { Receive::Poll },
+            Phase::Finishing => if polled && full { Receive::Full } else { Receive::Wait },
+            Phase::Ended => Receive::Empty,
+            Phase::Failed => Receive::Lost,
+        }
+    }
+}
+
+// None holds the codec output until an image slot becomes available.
+pub fn render(empty: bool, config: bool, full: bool) -> Option<bool>
+    ensures safe { result ≡ Some true → (empty ≡ false) × (config ≡ false) × (full ≡ false) }
+    ensures hold { result ≡ None → (empty ≡ false) × (config ≡ false) × (full ≡ true) }
+{
+    if empty || config { Some(false) } else if full { None } else { Some(true) }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Keyframe {
+    Idle,
+    // Target cut, then the sample on which the most recent request was sent.
+    Waiting(i64, i64),
+    Retry(i64),
+}
+
+impl Keyframe {
+    pub fn request(self, cut: bool, time: i64) -> Option<Keyframe>
+        ensures { cut ≡ true → result ≡ Some (types.state-Keyframe.Waiting time time) }
+    {
+        if cut { return Some(Keyframe::Waiting(time, time)); }
+        match self {
+            Keyframe::Retry(target) => Some(Keyframe::Waiting(target, time)),
+            _ => None,
+        }
+    }
+
+    pub fn observe(&mut self, time: i64, keyframe: bool) {
+        match *self {
+            Keyframe::Waiting(cut, _) | Keyframe::Retry(cut) if keyframe && time >= cut => *self = Keyframe::Idle,
+            Keyframe::Waiting(cut, requested) if time > requested => *self = Keyframe::Retry(cut),
+            _ => {}
+        }
+    }
+}
+
+// A codec holds far fewer than 256 pictures. Both standards reorder
+// at most 16 (H.264 A.3.1, H.265 A.4.2), even on devices ignoring the
+// request for no B-frames. Anything further behind was dropped.
+const LIMIT: usize = 256;
+const REORDER: usize = 16;
+
+#[derive(Drop)]
+pub struct TimestampQueue {
+    pending: [(i64, u64); LIMIT],
+    count: usize,
+    newest: Option<i64>,
+    last: u64,
+}
+
+impl TimestampQueue {
+    pub fn new() -> Self {
+        Self { pending: [(0, 0); LIMIT], count: 0, newest: None, last: 0 }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≤ 256 }
+    {
+        self.count.min(LIMIT)
+    }
+
+    pub fn contains(&self, time: i64) -> bool {
+        for i in 0..self.len() {
+            if self.pending[i].0 == time { return true; }
+        }
+        false
+    }
+
+    // Submitted sample times increase. Make room before inserting.
+    pub fn push(&mut self, time: i64, timestamp: u64)
+        ensures { (0 < self.new.count) × (self.new.count ≤ 256) }
+    {
+        let mut n = self.len();
+        if n == LIMIT {
+            self.pending.copy_within(1..LIMIT, 0);
+            n -= 1;
+        }
+        self.pending[n] = (time, timestamp);
+        self.count = n + 1;
+    }
+
+    // Prefer the echoed time, then the oldest still ahead of the newest
+    // pairing, then repeat the previous timestamp.
+    pub fn take(&mut self, time: i64) -> u64
+        ensures { self.new.count ≤ self.old.count }
+    {
+        let n = self.count.min(LIMIT);
+        let mut pick = n;
+        for i in 0..n {
+            let fed = self.pending[i].0;
+            if fed == time {
+                pick = i;
+                break;
+            }
+            if pick == n && Some(fed) > self.newest { pick = i; }
+        }
+        if pick >= n { return self.last; }
+        let (fed, timestamp) = self.pending[pick];
+        self.newest = self.newest.max(Some(fed));
+        self.last = timestamp;
+        self.pending.copy_within(pick + 1..n, pick);
+        let mut behind = 0;
+        for i in 0..n - 1 {
+            if Some(self.pending[i].0) >= self.newest { break; }
+            behind = i + 1;
+        }
+        let skip = behind.saturating_sub(REORDER).min(n - 1);
+        self.pending.copy_within(skip..n - 1, 0);
+        self.count = n - 1 - skip;
+        timestamp
+    }
+}

@@ -744,8 +744,8 @@ miri-crates *crates:
 	targets=()
 	for crate in "$@"; do
 		case $crate in
-			kodecs-alsa) targets+=("${widths[@]}") ;;
-			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
+			kodecs-alsa | kodecs-mediacodec) targets+=("${widths[@]}") ;;
+			kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
 				kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
 				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
@@ -946,13 +946,13 @@ miri-crates *crates:
 				;;
 			# Miri runs a binary's tests one at a time, so split them.
 			kodecs-mediacodec)
-				miri kodecs-mediacodec --lib -- fuzz::test::seeded_inputs
+				rattle kodecs-mediacodec --lib -- fuzz::test::seeded_inputs
 				# The fuzz regression replay reads its inputs from disk, which isolation refuses.
 				MIRIFLAGS=-Zmiri-disable-isolation \
-					miri kodecs-mediacodec --lib -- fuzz:: --skip fuzz::test::seeded_inputs
-				miri kodecs-mediacodec --lib -- state::test::a_codec state::test::a_silent
-				miri kodecs-mediacodec --lib -- state::test::a_slow
-				miri kodecs-mediacodec --lib -- --skip fuzz:: --skip state::test::a_codec \
+					rattle kodecs-mediacodec --lib -- fuzz:: --skip fuzz::test::seeded_inputs
+				rattle kodecs-mediacodec --lib -- state::test::a_codec state::test::a_silent
+				rattle kodecs-mediacodec --lib -- state::test::a_slow
+				rattle kodecs-mediacodec --lib -- --skip fuzz:: --skip state::test::a_codec \
 					--skip state::test::a_silent --skip state::test::a_slow
 				;;
 			# The fuzz regression replay reads its inputs from disk, which isolation refuses.

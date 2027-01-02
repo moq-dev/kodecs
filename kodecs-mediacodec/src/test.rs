@@ -17,3 +17,17 @@ fn other_targets_refuse_to_open() {
 	assert!(matches!(encode::Encoder::new(config), Err(Error::Unsupported(_))));
 	assert!(matches!(decode::Decoder::new(config), Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn translated_state_preserves_unwind_safety() {
+	fn check<T: std::panic::RefUnwindSafe>() {}
+	check::<encode::Encoder>();
+	check::<decode::Decoder>();
+	check::<decode::HardwareFrame>();
+	check::<EncodedFrame>();
+	check::<DecodedFrame>();
+	check::<Config>();
+	check::<Error>();
+	// Also exercise the generated handles on non-Android hosts.
+	check::<state::EncoderState>();
+}

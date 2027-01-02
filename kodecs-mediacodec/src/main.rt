@@ -1,0 +1,10 @@
+//! Portable Android MediaCodec policy, independent of the NDK.
+#![total]
+#![never_panics]
+
+pub mod config;
+pub mod framing;
+pub mod picture;
+pub mod state;
+
+fn main() -> u8 { 0 }

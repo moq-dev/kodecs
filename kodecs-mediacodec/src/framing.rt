@@ -1,0 +1,162 @@
+//! Merge config buffers and in-band sets in VPS, SPS, PPS order.
+//! The shell feeds the borrowed NALs from the shared H.264/H.265 parsers.
+use core::mem;
+ghost { use Rattle.kodecs_mediacodec.types as types };
+
+#[derive(Clone, Copy, Drop)]
+pub enum Unit { Delimiter, Set(usize), Other }
+
+pub fn classify(hevc: bool, kind: u8) -> Unit
+    ensures { (i : _) → result ≡ types.framing-Unit.Set i → (i < 3) × (hevc ≡ false → 0 < i) }
+{
+    match (hevc, kind) {
+        (true, 35) | (false, 9) => Unit::Delimiter,
+        (true, 32) => Unit::Set(0),
+        (true, 33) | (false, 7) => Unit::Set(1),
+        (true, 34) | (false, 8) => Unit::Set(2),
+        _ => Unit::Other,
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum FramingError { StartCode, Bounds, Missing, Memory }
+
+type Group = Vec<Vec<u8>>;
+
+#[derive(Drop)]
+pub struct ParameterSets {
+    kinds: [Group; 3],
+    // The next occurrence of this kind starts a fresh group.
+    settled: [bool; 3],
+}
+
+// Changes to one buffer are staged until parsing and allocation succeed.
+#[derive(Drop)]
+pub struct Buffer {
+    kinds: [Group; 3],
+    config: bool,
+    initial: usize,
+    expected: usize,
+    first: bool,
+    delimiter: usize,
+    tail: usize,
+    between: Vec<u8>,
+}
+
+fn append(out: &mut Vec<u8>, data: &[u8]) -> Result<(), FramingError> {
+    out.try_extend_from_copies(data).map_err(|_| FramingError::Memory)
+}
+
+fn store(group: &mut Group, data: &[u8]) -> Result<(), FramingError> {
+    let mut copy = Vec::new();
+    append(&mut copy, data)?;
+    group.try_push(copy).map_err(|_| FramingError::Memory)
+}
+
+// Keep all zeros of a four-byte start code with that code.
+fn before_zeros(unit: &[u8], end: usize) -> usize
+    ensures { (result ≤ end) × (result ≤ length unit.now) }
+{
+    let mut at = end.min(unit.len());
+    'zeros: while at > 0 && unit[at - 1] == 0 { at -= 1; }
+    at
+}
+
+impl Buffer {
+    pub fn new(hevc: bool, config: bool, unit: &[u8]) -> Result<Buffer, FramingError>
+        ensures { (it : _) → result ≡ Ok it → (it.tail ≡ 0) × (it.delimiter ≡ 0) }
+    {
+        // The splitters can skip leading junk. Moving it behind the sets
+        // would append that junk to the final PPS.
+        if !config {
+            let mut zeros = 0;
+            'zeros: while zeros < unit.len() && unit[zeros] == 0 { zeros += 1; }
+            if zeros < 2 || unit.get(zeros) != Some(&1) { return Err(FramingError::StartCode); }
+        }
+        let initial = if hevc { 0 } else { 1 };
+        Ok(Buffer {
+            kinds: [Vec::new(), Vec::new(), Vec::new()],
+            config, initial, expected: initial, first: true,
+            delimiter: 0, tail: 0, between: Vec::new(),
+        })
+    }
+
+    pub fn visit(&mut self, cache: &ParameterSets, unit: &[u8], kind: Unit, nal: &[u8], end: usize)
+        -> Result<(), FramingError>
+    {
+        if end > unit.len() { return Err(FramingError::Bounds); }
+        match kind {
+            Unit::Delimiter if self.first => {
+                self.delimiter = before_zeros(unit, end);
+                self.tail = self.delimiter;
+            },
+            Unit::Set(i) => {
+                if i >= 3 { return Err(FramingError::Bounds); }
+                // Only config buffers may continue a previous group.
+                // An in-band set supersedes config even on the first IDR.
+                let group = &mut self.kinds[i];
+                if self.config && group.is_empty() && !cache.settled[i] {
+                    for set in cache.kinds[i].iter() { store(group, set.as_slice())?; }
+                }
+                let mut duplicate = false;
+                for known in group.iter() {
+                    if known.as_slice() == nal { duplicate = true; break; }
+                }
+                if !duplicate { store(group, nal)?; }
+                if !self.config {
+                    // Once out of order the fast path stays disabled.
+                    self.expected = if self.expected == i { i + 1 } else { 4 };
+                    let end = before_zeros(unit, end);
+                    let code = end.checked_sub(nal.len()).and_then(|at| at.checked_sub(3)).ok_or(FramingError::Bounds)?;
+                    let start = before_zeros(unit, code);
+                    let kept = unit.get(self.tail..start).ok_or(FramingError::Bounds)?;
+                    append(&mut self.between, kept)?;
+                    self.tail = end;
+                }
+            },
+            _ => {}
+        }
+        self.first = false;
+        Ok(())
+    }
+
+    // None retains the original Bytes, including its original start codes.
+    fn payload(&self, cache: &ParameterSets, unit: &[u8]) -> Result<Option<Vec<u8>>, FramingError> {
+        if self.config || (self.expected == 3 && self.between.is_empty()) { return Ok(None); }
+        let mut out = Vec::new();
+        append(&mut out, unit.get(..self.delimiter).ok_or(FramingError::Bounds)?)?;
+        for i in self.initial..3 {
+            let group = if self.kinds[i].is_empty() { &cache.kinds[i] } else { &self.kinds[i] };
+            if group.is_empty() { return Err(FramingError::Missing); }
+            for nal in group.iter() {
+                append(&mut out, &[0, 0, 0, 1])?;
+                append(&mut out, nal.as_slice())?;
+            }
+        }
+        append(&mut out, self.between.as_slice())?;
+        append(&mut out, unit.get(self.tail..).ok_or(FramingError::Bounds)?)?;
+        Ok(Some(out))
+    }
+}
+
+impl ParameterSets {
+    pub fn new() -> Self {
+        Self { kinds: [Vec::new(), Vec::new(), Vec::new()], settled: [true; 3] }
+    }
+
+    pub fn picture(&mut self) { self.settled = [true; 3]; }
+
+    pub fn commit(&mut self, mut buffer: Buffer, unit: &[u8]) -> Result<Option<Vec<u8>>, FramingError>
+        ensures atomic { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        let payload = buffer.payload(self, unit)?;
+        for i in 0..3 {
+            if !buffer.kinds[i].is_empty() {
+                self.kinds[i] = mem::take(&mut buffer.kinds[i]);
+                self.settled[i] = false;
+            }
+        }
+        if !buffer.config { self.picture(); }
+        Ok(payload)
+    }
+}

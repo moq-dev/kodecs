@@ -48,9 +48,9 @@ cache = false
 paths = [
     "rattle/**",
     "kodecs-aac/", "kodecs-aec/", "kodecs-alsa/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
-    "kodecs-mediafoundation/", "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
+    "kodecs-mediacodec/", "kodecs-mediafoundation/", "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
     "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
-    "kodecs-mediacodec/", "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
+    "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
     "kodecs-vkvideo/",
     "kodecs-*-harness/", "kodecs-h264-reference/",
     # A changed manifest runs the harness tests, which build the codecs.
@@ -198,7 +198,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-mediacodec/"]
-inputs = ["kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml", "kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
 run = "just miri kodecs-mediacodec"
 
 [tests.miri-mediafoundation]

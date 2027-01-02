@@ -34,8 +34,8 @@ fn encoder_configuration_is_checked_up_front() {
 #[test]
 fn a_keyframe_interval_past_androids_range_is_refused() {
 	let check = |interval| check_encoder(&config(640, 480).with_keyframe_interval(interval));
-	assert_eq!(check(Duration::ZERO), Ok(()));
-	assert_eq!(check(Duration::from_secs(24 * 60 * 60)), Ok(()));
+	assert_eq!(check(Duration::ZERO), Ok(30));
+	assert_eq!(check(Duration::from_secs(24 * 60 * 60)), Ok(30));
 	assert!(check(Duration::from_secs(i32::MAX as u64)).is_err());
 	assert!(check(Duration::MAX).is_err());
 }
@@ -245,4 +245,88 @@ fn an_image_larger_than_its_planes_is_refused() {
 		};
 		assert!(read_i420([plane; 3], window).is_err());
 	}
+}
+
+/// Check the generated pointer-width arithmetic against wide integers without
+/// allocating any of the claimed buffers. In particular 65536 squared only
+/// fits on the wider target and the final row need not include any padding.
+#[test]
+fn driver_sizes_match_wide_offsets() {
+	for (right, bottom, row, pixel) in [
+		(0, 1, 1, 1),
+		(1, 0, 1, 1),
+		(1, 1, 1, 0),
+		(5, 4, 8, 2),
+		(5, 4, 9, 2),
+		(65536, 65536, 65536, 1),
+		(2, 3, i32::MAX as usize, 2),
+		(1, 2, usize::MAX, 1),
+		(2, 1, usize::MAX, usize::MAX),
+		(3, 3, usize::MAX, usize::MAX / 2),
+		(2, 1, usize::MAX, usize::MAX - 1),
+	] {
+		let expected = (|| {
+			if right == 0 || bottom == 0 || pixel == 0 {
+				return None;
+			}
+			let last = (right - 1) as u128 * pixel as u128;
+			if last >= row as u128 {
+				return None;
+			}
+			usize::try_from((bottom - 1) as u128 * row as u128 + last + 1).ok()
+		})();
+		for capacity in [0, usize::MAX, expected.unwrap_or(1) - 1, expected.unwrap_or(0)] {
+			assert_eq!(
+				api::plane_end(right, bottom, row, pixel, capacity),
+				expected.filter(|&end| end <= capacity)
+			);
+		}
+	}
+	for (w, h, stride, rows) in [
+		(2, 2, 3, 3),
+		(1920, 1080, 2048, 1088),
+		(2, 4, i32::MAX as usize, i32::MAX as usize),
+		(65536, 65536, 65536, 65536),
+		(2, 2, usize::MAX / 2, 2),
+		(2, 4, 2, usize::MAX),
+	] {
+		let start = rows as u128 * stride as u128;
+		let end = (rows as u128 + h as u128 / 2 - 1) * stride as u128 + w as u128;
+		assert_eq!(
+			api::nv12(w, h, stride, rows),
+			usize::try_from(start).ok().zip(usize::try_from(end).ok())
+		);
+	}
+	for dims in [(2, 0, 2, 2), (0, 2, 2, 2), (3, 2, 4, 2), (2, 2, 1, 2), (2, 4, 2, 3)] {
+		assert!(api::nv12(dims.0, dims.1, dims.2, dims.3).is_none());
+	}
+}
+
+#[test]
+fn configuration_matches_the_clock_and_android_integer_limits() {
+	let max = i64::MAX as u64 / 1000;
+	assert!(api::decoder(1, max).is_ok());
+	assert!(matches!(api::decoder(1, max + 1), Err(Invalid::Timestamp)));
+	assert!(matches!(api::decoder(0, 0), Err(Invalid::Empty)));
+	assert_eq!(api::image_time(-1), None);
+	assert_eq!(api::image_time(i64::MAX), Some(max));
+	for (num, d) in [(1, u32::MAX), (30_000, 1_001), (5, 2), (1_000_000, 1), (u32::MAX, 1)] {
+		let rate = FrameRate::new(n(num), n(d));
+		for index in [0, 1, u32::MAX as u64, i64::MAX as u64, u64::MAX] {
+			let micros = u128::from(index) * u128::from(d) * 1_000_000 / u128::from(num);
+			assert_eq!(sample_time(index, rate).ok(), i64::try_from(micros).ok());
+		}
+		let fps = f64::from(num) / f64::from(d);
+		assert_eq!(
+			api::encoder(2, 2, num, d, 0, usize::MAX).ok(),
+			(fps <= 1_000_000.0).then_some(fps.round().max(1.0) as i32)
+		);
+	}
+	let limit = i32::MAX as u128 * 1_000_000_000;
+	assert!(api::encoder(2, 2, 1, 1, limit, usize::MAX).is_ok());
+	assert!(matches!(
+		api::encoder(2, 2, 1, 1, limit + 1, usize::MAX),
+		Err(Invalid::Interval)
+	));
+	assert_eq!(check_encoder(&config(65536, 65536)).is_ok(), usize::BITS == 64);
 }

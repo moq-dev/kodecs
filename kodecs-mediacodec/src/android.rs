@@ -11,6 +11,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::api::{self, Invalid, Phase, Receive};
 use crate::decode::HardwareFrame;
 use crate::encode::I420;
 use crate::picture::{self, Layout, Window};
@@ -75,13 +76,13 @@ pub(crate) struct Encoder {
 	state: EncoderState,
 	index: u64,
 	ready: VecDeque<EncodedFrame>,
-	finished: bool,
+	phase: Phase,
 }
 
 impl Encoder {
 	pub(crate) fn new(config: Config) -> Result<Self, Error> {
-		picture::check_encoder(&config)?;
-		let codec = Codec::encoder(mime(config.codec), &encoder_format(&config)?)?;
+		let rate = picture::check_encoder(&config)?;
+		let codec = Codec::encoder(mime(config.codec), &encoder_format(&config, rate)?)?;
 		// Many encoders pad: a Pixel 8a takes 1920x1080 in 1088 rows.
 		let input = codec.input_format()?;
 		let layout = Layout::new(
@@ -97,12 +98,12 @@ impl Encoder {
 			state: EncoderState::new(config.codec),
 			index: 0,
 			ready: VecDeque::new(),
-			finished: false,
+			phase: Phase::Open,
 		})
 	}
 
 	fn check_open(&self) -> Result<(), Error> {
-		if self.finished {
+		if !self.phase.open() {
 			return Err(Error::Codec("the encoder's stream has finished".into()));
 		}
 		Ok(())
@@ -170,7 +171,7 @@ impl Encoder {
 	}
 
 	pub(crate) fn receive(&mut self) -> Result<Option<EncodedFrame>, Error> {
-		if self.ready.is_empty() && !self.finished {
+		if self.ready.is_empty() && self.phase.open() {
 			self.drain(Duration::ZERO)?;
 		}
 		Ok(self.ready.pop_front())
@@ -181,10 +182,10 @@ impl Encoder {
 		let time = picture::sample_time(self.index, self.config.framerate)?;
 		let mut stall = Stall::new(STUCK);
 		while !stall.stuck() {
-			if !self.finished {
+			if self.phase.open() {
 				if let Some(buffer) = self.codec.dequeue_input(INPUT_POLL)? {
 					self.codec.end(buffer, time as u64)?;
-					self.finished = true;
+					self.phase = self.phase.advance(true, false, false);
 					stall = Stall::new(STUCK);
 				} else {
 					let found = self.drain(Duration::ZERO)?;
@@ -207,7 +208,7 @@ impl Encoder {
 	}
 }
 
-fn encoder_format(config: &Config) -> Result<Format, Error> {
+fn encoder_format(config: &Config, rate: i32) -> Result<Format, Error> {
 	let (width, height) = picture::dimensions(config)?;
 	let mut format = Format::new()?;
 	format.set_str(KEY_MIME, mime(config.codec));
@@ -217,7 +218,7 @@ fn encoder_format(config: &Config) -> Result<Format, Error> {
 	format.set_i32(KEY_BIT_RATE, picture::bitrate(config.bitrate)?);
 	format.set_i32(KEY_BITRATE_MODE, BITRATE_MODE_CBR);
 	// A rate-control hint, and an integer key: at least 1 for a slower stream.
-	format.set_i32(KEY_FRAME_RATE, config.framerate.as_f64().round().max(1.0) as i32);
+	format.set_i32(KEY_FRAME_RATE, rate);
 	// Android refuses a video encoder without it. A float keeps a sub-second one.
 	format.set_f32(KEY_I_FRAME_INTERVAL, config.keyframe_interval.as_secs_f32());
 	// Hints toward one picture in, one out, which a device may ignore.
@@ -275,18 +276,6 @@ impl RetainedImage {
 	}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-	/// Taking access units.
-	Open,
-	/// End of input is queued and the codec still has output.
-	Finishing,
-	/// The codec reported the end of its output.
-	Ended,
-	/// The codec reported the end of its output with a picture that was then lost.
-	Failed,
-}
-
 /// Decoder rendering into an `ImageReader`, whose images are `AHardwareBuffer`s.
 pub(crate) struct Decoder {
 	/// Declared first to be dropped first, since it writes into the reader.
@@ -323,13 +312,15 @@ impl Decoder {
 	}
 
 	pub(crate) fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
-		if access_unit.is_empty() {
-			return Err(Error::InvalidConfig("the access unit is empty".into()));
-		}
-		// An image carries its time as nanoseconds in an `i64`.
-		if timestamp > i64::MAX as u64 / 1_000 {
-			return Err(Error::InvalidConfig("the timestamp exceeds Android's range".into()));
-		}
+		api::decoder(access_unit.len(), timestamp).map_err(|error| {
+			Error::InvalidConfig(
+				match error {
+					Invalid::Empty => "the access unit is empty",
+					_ => "the timestamp exceeds Android's range",
+				}
+				.into(),
+			)
+		})?;
 		self.submit(|codec, buffer| {
 			codec.submit(buffer, timestamp, |target| {
 				let capacity = target.len();
@@ -349,7 +340,7 @@ impl Decoder {
 
 	/// Passes a free input buffer to `queue`, collecting output until there is one.
 	fn submit(&mut self, queue: impl FnOnce(&Codec, Input) -> Result<(), Error>) -> Result<(), Error> {
-		if self.phase != Phase::Open {
+		if !self.phase.open() {
 			return Err(Error::Codec("the decoder's stream has finished".into()));
 		}
 		self.drain(Duration::ZERO)?;
@@ -395,20 +386,16 @@ impl Decoder {
 					}
 				},
 			};
-			let render = !output.is_empty() && !output.config();
-			if render && self.held() == OUTPUT_SLOTS {
+			let Some(render) = api::render(output.is_empty(), output.config(), self.held() == OUTPUT_SLOTS) else {
 				self.waiting = Some(output);
 				return Ok(found);
-			}
+			};
 			let end = output.end();
 			// Read before rendering, so the image cannot arrive unnoticed.
 			let seen = self.reader.arrived();
 			self.codec.release(output, render)?;
 			let acquired = if render { self.acquire(seen) } else { Ok(()) };
-			if end {
-				// Losing the last picture is not a clean end, but nothing follows it either.
-				self.phase = if acquired.is_ok() { Phase::Ended } else { Phase::Failed };
-			}
+			self.phase = self.phase.advance(false, end, acquired.is_ok());
 			acquired?;
 			if end {
 				return Ok(Drained::Ended);
@@ -452,24 +439,20 @@ impl Decoder {
 
 	pub(crate) fn receive(&mut self) -> Result<Option<HardwareFrame>, Error> {
 		let mut stall = Stall::new(STUCK);
+		let mut polled = false;
 		while !stall.stuck() {
-			if let Some(frame) = self.ready.pop_front() {
-				return Ok(Some(frame));
-			}
-			let found = match self.phase {
-				Phase::Ended => return Ok(None),
-				Phase::Failed => return Err(Error::Codec("the last picture of the stream was lost".into())),
-				Phase::Open => self.drain(Duration::ZERO)?,
-				Phase::Finishing => self.drain(DRAIN_POLL)?,
+			let found = match self
+				.phase
+				.receive(!self.ready.is_empty(), polled, self.held() == OUTPUT_SLOTS)
+			{
+				Receive::Ready => return Ok(self.ready.pop_front()),
+				Receive::Empty => return Ok(None),
+				Receive::Lost => return Err(Error::Codec("the last picture of the stream was lost".into())),
+				Receive::Full => return Err(Error::Full),
+				Receive::Poll => self.drain(Duration::ZERO)?,
+				Receive::Wait => self.drain(DRAIN_POLL)?,
 			};
-			if self.ready.is_empty() {
-				if self.phase == Phase::Open {
-					return Ok(None);
-				}
-				if self.phase == Phase::Finishing && self.held() == OUTPUT_SLOTS {
-					return Err(Error::Full);
-				}
-			}
+			polled = true;
 			stall.waited(DRAIN_POLL, found);
 		}
 		Err(Error::Stuck(STUCK))
@@ -477,7 +460,7 @@ impl Decoder {
 
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {
 		self.submit(|codec, buffer| codec.end(buffer, 0))?;
-		self.phase = Phase::Finishing;
+		self.phase = self.phase.advance(true, false, false);
 		Ok(())
 	}
 }
@@ -486,14 +469,14 @@ fn retain(image: Image) -> Result<HardwareFrame, Error> {
 	let window = picture::visible(image.width()?, image.height()?, image.crop()?)?;
 	// The image carries the access unit's time, so a lost picture shifts no other.
 	let nanos = image.time()?;
-	let nanos =
-		u64::try_from(nanos).map_err(|_| Error::Codec(format!("MediaCodec produced an image at {nanos} ns")))?;
+	let timestamp =
+		api::image_time(nanos).ok_or_else(|| Error::Codec(format!("MediaCodec produced an image at {nanos} ns")))?;
 	let (Some(width), Some(height)) = (NonZeroU32::new(window.width), NonZeroU32::new(window.height)) else {
 		return Err(Error::Codec("MediaCodec produced an image without a picture".into()));
 	};
 	let buffer = image.buffer()?;
 	Ok(HardwareFrame {
-		timestamp: nanos / 1_000,
+		timestamp,
 		left: window.left,
 		top: window.top,
 		width,

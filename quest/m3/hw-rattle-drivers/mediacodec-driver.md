@@ -37,10 +37,6 @@ compilation or non-Android host compilation.
 
 - linux - run `just rattle-prove`, `just ci` (including `aarch64-linux-android`), `just rattle-package kodecs-mediacodec`, and Android device tests where available.
 
-## Required
-
-- [kodecs-mediacodec-core](/quest/m2/hw-portable-cores/kodecs-mediacodec-core.md) - extracts portable state machine and picture layout arithmetic into `.rt` first
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (C FFI primitives) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (multi-OS `#[cfg(target_os = "android")]` + `dlopen`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`

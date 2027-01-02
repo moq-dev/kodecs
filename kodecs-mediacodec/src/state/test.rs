@@ -341,7 +341,7 @@ fn frames_the_codec_dropped_do_not_accumulate_or_return() {
 		// Every other frame is dropped.
 		if sample % 2 == 1 {
 			assert_eq!(queue.take(sample), sample as u64);
-			assert!(queue.pending.len() <= TimestampQueue::REORDER);
+			assert!(queue.len() <= TimestampQueue::REORDER);
 		}
 	}
 	// An unknown time gets the next frame, not one dropped before.
@@ -356,7 +356,7 @@ fn a_codec_that_gives_nothing_back_does_not_grow_the_queue() {
 	let frames = 3 * TimestampQueue::LIMIT as i64;
 	for sample in 0..frames {
 		queue.push(sample, sample as u64);
-		assert!(queue.pending.len() <= TimestampQueue::LIMIT);
+		assert!(queue.len() <= TimestampQueue::LIMIT);
 	}
 	assert_eq!(queue.take(frames - 1), frames as u64 - 1);
 }
@@ -370,5 +370,95 @@ fn reordered_output_keeps_its_timestamps() {
 	}
 	for sample in (0..=TimestampQueue::REORDER as i64).rev() {
 		assert_eq!(queue.take(sample), 100 + sample as u64);
+	}
+}
+
+#[test]
+fn decoder_preserves_slots_and_reports_the_last_picture() {
+	use crate::api::{Phase, Receive, render};
+
+	assert_eq!(render(false, false, false), Some(true));
+	assert_eq!(render(false, false, true), None);
+	assert_eq!(render(true, false, true), Some(false));
+	assert_eq!(render(false, true, true), Some(false));
+
+	let open = Phase::Open;
+	assert!(open.open());
+	assert_eq!(open.receive(false, false, false), Receive::Poll);
+	assert_eq!(open.receive(false, true, true), Receive::Empty);
+	let finishing = open.advance(true, false, false);
+	assert!(!finishing.open());
+	assert_eq!(finishing.receive(false, false, true), Receive::Wait);
+	assert_eq!(finishing.receive(false, true, true), Receive::Full);
+	assert_eq!(finishing.receive(false, true, false), Receive::Wait);
+	assert_eq!(finishing.advance(false, false, true), finishing);
+	for (acquired, expected) in [(true, Receive::Empty), (false, Receive::Lost)] {
+		let end = finishing.advance(false, true, acquired);
+		assert!(!end.open());
+		assert_eq!(end.receive(true, true, true), Receive::Ready);
+		assert_eq!(end.receive(false, false, false), expected);
+	}
+}
+
+#[test]
+fn refused_keyframes_retire_the_output_without_committing_staged_sets() {
+	let mut state = EncoderState::new(Codec::H264);
+	state.push_timestamp(12, 42);
+	state.push_timestamp(13, 43);
+	state.push_timestamp(14, 44);
+	state.keyframe = Keyframe::Idle.request(true, 12).unwrap();
+	assert!(state.output(12, true, units(&[H264_SPS, H264_IDR]).into()).is_err());
+	assert!(matches!(state.keyframe, Keyframe::Idle));
+	// If the rejected buffer had leaked its SPS, this PPS would suffice.
+	state.add_parameter_sets(&units(&[H264_PPS])).unwrap();
+	assert!(state.output(-1, true, units(&[H264_IDR]).into()).is_err());
+	state.add_parameter_sets(&units(&[H264_SPS])).unwrap();
+	// The device echoes an unknown time again. Both rejected outputs
+	// have already been consumed, so this must pair with the third input.
+	let frame = state.output(-1, true, units(&[H264_IDR]).into()).unwrap();
+	assert_eq!(frame.timestamp, 44);
+	assert_eq!(frame.payload, units(&[H264_SPS, H264_PPS, H264_IDR]));
+}
+
+#[test]
+fn allocation_failure_is_reported_as_out_of_memory() {
+	assert_eq!(framing(FramingError::Memory), Error::OutOfMemory);
+}
+
+/// The original VecDeque implementation as an oracle for arbitrary drops,
+/// repeated timestamps, and misordered or unrecognizable device echoes.
+#[test]
+fn timestamp_pairing_matches_the_deque() {
+	use std::collections::VecDeque;
+
+	let mut queue = TimestampQueue::new();
+	let mut pending = VecDeque::new();
+	let mut newest = None;
+	let mut last = 0;
+	let mut seed = 1u32;
+	for step in 0..if cfg!(miri) { 100 } else { 10_000 } {
+		seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+		if seed & 7 < 5 {
+			let timestamp = u64::from(seed % 31);
+			if pending.len() == 256 {
+				pending.pop_front();
+			}
+			pending.push_back((step, timestamp));
+			queue.push(step, timestamp);
+		} else {
+			let sample = step - i64::from(seed >> 26);
+			let index = pending
+				.iter()
+				.position(|&(time, _)| time == sample)
+				.or_else(|| pending.iter().position(|&(time, _)| Some(time) > newest));
+			if let Some((fed, timestamp)) = index.and_then(|i| pending.remove(i)) {
+				newest = newest.max(Some(fed));
+				let behind = pending.partition_point(|&(time, _)| Some(time) < newest);
+				pending.drain(..behind.saturating_sub(16));
+				last = timestamp;
+			}
+			assert_eq!(queue.take(sample), last);
+		}
+		assert_eq!(queue.len(), pending.len());
 	}
 }

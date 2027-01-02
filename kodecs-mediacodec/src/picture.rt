@@ -1,0 +1,133 @@
+//! Android's flexible YUV_420_888 and semi-planar encoder layouts.
+ghost { use Rattle.kodecs_mediacodec.specs as specs };
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum PictureError { Dimensions, Plane, Length, Crop, Odd, Memory }
+
+// One past the final sample, allowing interleaved views of the same buffer.
+pub fn plane_end(right: usize, bottom: usize, row: usize, pixel: usize, capacity: usize) -> Option<usize>
+    ensures { (end : _) → result ≡ Some end → specs.Plane right bottom row pixel capacity end }
+{
+    if right == 0 || bottom == 0 || pixel == 0 { return None; }
+    let last = (right - 1).checked_mul(pixel)?;
+    if last >= row { return None; }
+    let end = (bottom - 1).checked_mul(row)?.checked_add(last + 1)?;
+    if end > capacity { return None; }
+    Some(end)
+}
+
+fn even(width: usize, height: usize) -> bool
+    ensures { result ≡ true → (0 < width) × (width % 2 ≡ 0) × (0 < height) × (height % 2 ≡ 0) }
+{
+    width > 0 && width % 2 == 0 && height > 0 && height % 2 == 0
+}
+
+// Stride and length for each plane. Packed callers also require an exact length.
+pub fn i420(width: usize, height: usize, y: (usize,usize), u: (usize,usize), v: (usize,usize), packed: bool)
+    -> Result<(), PictureError>
+    ensures { result ≡ Ok tt → (0 < width) × (0 < height) × (width % 2 ≡ 0) × (height % 2 ≡ 0) }
+{
+    if !even(width, height) { return Err(PictureError::Dimensions); }
+    let y_end = plane_end(width, height, y.0, 1, y.1).ok_or(PictureError::Plane)?;
+    let u_end = plane_end(width / 2, height / 2, u.0, 1, u.1).ok_or(PictureError::Plane)?;
+    let v_end = plane_end(width / 2, height / 2, v.0, 1, v.1).ok_or(PictureError::Plane)?;
+    if packed && (y_end != y.1 || u_end != u.1 || v_end != v.1) { return Err(PictureError::Length); }
+    Ok(())
+}
+
+pub fn layout(stride: Option<i32>, rows: Option<i32>, width: usize, height: usize) -> Option<(usize,usize)>
+    ensures {
+        (it : _) → result ≡ Some it → (width ≤ it.0) × (height ≤ it.1)
+        × (stride ≡ Some (pos it.0)) × (rows ≡ Some (pos it.1))
+    }
+{
+    let (s, r) = (stride?, rows?);
+    if s <= 0 || r <= 0 { return None; }
+    let (s, r) = (s as usize, r as usize);
+    if s < width || r < height { return None; }
+    Some((s, r))
+}
+
+pub fn nv12(width: usize, height: usize, stride: usize, rows: usize) -> Option<(usize,usize)>
+    ensures { (it : _) → result ≡ Some it → specs.Nv12 width height stride rows it.0 it.1 }
+{
+    if !even(width, height) || stride < width || rows < height { return None; }
+    let start = rows.checked_mul(stride)?;
+    let uv = (height / 2).checked_sub(1)?.checked_mul(stride)?.checked_add(width)?;
+    Some((start, start.checked_add(uv)?))
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Window { pub left: u32, pub top: u32, pub width: u32, pub height: u32 }
+
+// No crop means the full image. The origin must be chroma-aligned. Drop
+// a single incomplete column or row at the far edge.
+pub fn visible(width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32) -> Result<Window, PictureError>
+    ensures bounds {
+        (w : _) → result ≡ Ok w →
+        (pos (w.left + w.width) ≤ℤ width) × (pos (w.top + w.height) ≤ℤ height)
+    }
+    ensures aligned {
+        (w : _) → result ≡ Ok w →
+        (w.left % 2 ≡ 0) × (w.top % 2 ≡ 0) × (0 < w.width) × (0 < w.height)
+        × (w.width % 2 ≡ 0) × (w.height % 2 ≡ 0)
+    }
+{
+    let (right, bottom) = if left == 0 && top == 0 && right == 0 && bottom == 0 {
+        (width, height)
+    } else { (right, bottom) };
+    if left < 0 || top < 0 || right > width || bottom > height || right < left || bottom < top {
+        return Err(PictureError::Crop);
+    }
+    let (l, t) = (left as u32, top as u32);
+    if l % 2 != 0 || t % 2 != 0 { return Err(PictureError::Odd); }
+    let w = (right - left) as u32 / 2 * 2;
+    let h = (bottom - top) as u32 / 2 * 2;
+    if w == 0 || h == 0 { return Err(PictureError::Crop); }
+    Ok(Window { left: l, top: t, width: w, height: h })
+}
+
+// Validate a plane before reserving any storage for it. A failed copy
+// drops the local picture; the caller never sees a partial result.
+pub fn gather(data: &[u8], row: usize, pixel: usize, window: Window, chroma: bool, out: &mut Vec<u8>)
+    -> Result<(), PictureError>
+{
+    let scale = if chroma { 2 } else { 1 };
+    let (left, top) = (window.left as usize / scale, window.top as usize / scale);
+    let (width, height) = (window.width as usize / scale, window.height as usize / scale);
+    let bad = PictureError::Plane;
+    if width == 0 || height == 0 { return Err(bad); }
+    let right = left.checked_add(width).ok_or(bad)?;
+    let bottom = top.checked_add(height).ok_or(bad)?;
+    plane_end(right, bottom, row, pixel, data.len()).ok_or(bad)?;
+    let count = width.checked_mul(height).ok_or(bad)?;
+    out.try_reserve(count).map_err(|_| PictureError::Memory)?;
+    for y in top..bottom {
+        let at = y.checked_mul(row).ok_or(bad)?;
+        let line = data.get(at..).ok_or(bad)?;
+        if pixel == 1 {
+            out.try_extend_from_copies(line.get(left..right).ok_or(bad)?).map_err(|_| PictureError::Memory)?;
+        } else {
+            for x in left..right {
+                let sample = *line.get(x.checked_mul(pixel).ok_or(bad)?).ok_or(bad)?;
+                out.try_push(sample).map_err(|_| PictureError::Memory)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The NDK owns uninitialized storage. Return the source bytes and the
+// repeated edge for each write, including the extra luma rows.
+pub fn source_row(data: &[u8], stride: usize, width: usize, height: usize, y: usize, chroma: bool)
+    -> Option<(&[u8],u8)>
+    ensures { (it : _) → result ≡ Some it → 0 < length it.0.now }
+{
+    let scale = if chroma { 2 } else { 1 };
+    let columns = width / scale;
+    let last = (height / scale).checked_sub(1)?;
+    let at = y.min(last).checked_mul(stride)?;
+    let row = data.get(at..)?.get(..columns)?;
+    let edge = *row.last()?;
+    Some((row, edge))
+}

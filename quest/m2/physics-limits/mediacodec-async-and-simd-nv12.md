@@ -54,5 +54,4 @@ fencing on error or `Drop`.
 
 ## Related
 
-- [kodecs-mediacodec-core](/quest/m2/hw-portable-cores/kodecs-mediacodec-core.md) - extracts portable MediaCodec state/framing/picture logic into `.rt`
 - [yuv-bandwidth-and-q26-simd](/quest/m2/physics-limits/yuv-bandwidth-and-q26-simd.md) - shared proven SIMD I420↔NV12 repack kernels

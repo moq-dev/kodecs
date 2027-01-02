@@ -10,6 +10,10 @@ rust-version.workspace = true
 description = "Android MediaCodec H.264 and H.265 hardware video"
 repository.workspace = true
 readme = "README.md"
+include = [
+    "/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**",
+    "/examples/**", "/fuzz/regressions/**", "/README.md", "/CHANGELOG.md", "/LICENSE*",
+]
 keywords = ["android", "mediacodec", "h264", "h265", "video"]
 categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
 

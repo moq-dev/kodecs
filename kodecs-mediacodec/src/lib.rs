@@ -60,11 +60,6 @@ impl FrameRate {
 	pub const fn new(numerator: NonZeroU32, denominator: NonZeroU32) -> Self {
 		Self { numerator, denominator }
 	}
-
-	#[cfg(any(target_os = "android", test, feature = "fuzz"))]
-	pub(crate) fn as_f64(self) -> f64 {
-		f64::from(self.numerator.get()) / f64::from(self.denominator.get())
-	}
 }
 
 /// Matrix coefficients used by the stream's color metadata.
@@ -232,13 +227,15 @@ pub enum Error {
 	InvalidConfig(String),
 	/// The requested codec or surface mode is outside this crate's scope.
 	Unsupported(&'static str),
-	/// Android or a device codec rejected an operation.
+	/// A codec operation failed.
 	Codec(String),
 	/// The codec stayed silent for the complete silence budget.
 	Stuck(Duration),
 	/// Every decoder output slot is held by a frame. Receive and drop frames, then
 	/// retry the call, which had no effect.
 	Full,
+	/// A portable buffer could not be allocated.
+	OutOfMemory,
 }
 
 impl fmt::Display for Error {
@@ -249,11 +246,14 @@ impl fmt::Display for Error {
 			Self::Codec(message) => write!(f, "MediaCodec operation failed: {message}"),
 			Self::Stuck(limit) => write!(f, "MediaCodec stayed silent for {limit:?}"),
 			Self::Full => write!(f, "every decoder output slot is held by a frame"),
+			Self::OutOfMemory => f.write_str("out of memory"),
 		}
 	}
 }
 
 impl std::error::Error for Error {}
+
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 pub mod decode;
 pub mod encode;
