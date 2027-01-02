@@ -12,12 +12,15 @@
 //! [`encode`] checks that each decoder decodes their streams to the encoder's reconstruction, and
 //! [`metrics`] measures their quality and BD-rate. The reference decoders (OpenH264 and FFmpeg),
 //! the reference encoders (x264 and OpenH264), VMAF, the differential fuzz body, and the
-//! codec benchmarks live in `kodecs-h264-reference`. The Linux merge queue tests that crate
-//! when a codec it compares changes, and Nightly always. This harness benchmarks decoder kernels in
-//! `benches/kernels.rs`.
+//! reference codec benchmarks live in `kodecs-h264-reference`. The Linux merge queue tests that
+//! crate when a codec it compares changes, and Nightly always. This harness benchmarks
+//! `kodecs-h264`'s whole-clip decoder (`benches/decode.rs`, sharing clip selection and latency
+//! helpers in [`decode_bench`]), slice-header parser (`benches/parser.rs`), and decoder kernels
+//! (`benches/kernels.rs`).
 
 pub mod clip;
 pub mod conformance;
+pub mod decode_bench;
 pub mod encode;
 mod error;
 mod inputs;

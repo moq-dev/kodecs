@@ -65,7 +65,6 @@ relaxing bit-exact conformance or OOM atomicity.
 ## Required
 
 - [h264-decode-perf-recovery](/quest/m1/h264-decode-perf-recovery.md) - establishes the post-recovery decode baseline in the same `.rt` kernels
-- [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md) - provides `kodecs-h264-harness --bench decode` for deterministic `swole sim` / `swole inspect`
 
 ## Related
 

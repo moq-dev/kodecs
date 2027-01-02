@@ -82,7 +82,7 @@ sanitize:
 # Time the default members' bench targets with swole: `just bench` alone, `just bench <commit>`
 # beside that commit's, printing each change. Pass swole's options after the commit, and
 # Cargo's after `--`. Per-crate bench targets:
-# - H.264 decode: `-p kodecs-h264-harness` (`kernels`, `parser`) and `-p kodecs-h264-reference --bench decode`
+# - H.264 decode: `-p kodecs-h264-harness` (`decode`, `kernels`, `parser`; `decode` also runs under `swole sim`) and `-p kodecs-h264-reference --bench decode` (`openh264`, `ffmpeg`)
 # - H.264 encode: run `just fetch` first, then `-p kodecs-h264-reference --features encode-bench --bench encode`
 #   (or `just compression speed` / `just compression` on both trees for speed and BD-rate)
 # - H.265 decode: run `just fetch` first, then `-p kodecs-h264-reference --features h265-bench --bench h265_decode`

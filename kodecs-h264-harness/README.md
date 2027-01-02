@@ -24,6 +24,11 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
   both kernel sets, and round-trips the encoder, to answers recorded there. `just test` runs it
   natively, and `just wasm-parity` (part of `just ci`) runs it in Node as scalar and `+simd128`
   WebAssembly.
+- `benches/decode.rs` times `kodecs-h264`'s decoder (`kodecs` and `kodecs_packets`) over the
+  conformance streams and captures below, recording each picture's latency from its last input
+  byte (`just bench -- -p kodecs-h264-harness --bench decode`, or `swole sim -- -p
+  kodecs-h264-harness --bench decode`). It shares clip selection and latency measurement in
+  `decode_bench` with `kodecs-h264-reference/benches/decode.rs`.
 - `benches/kernels.rs` times each of kodecs-h264's decoder kernels alone at every kernel set the
   CPU runs (`just bench -- -p kodecs-h264-harness --bench kernels`).
 - `benches/parser.rs` times `Parser` reading the slice header of a 1080p and a 4K IDR picture

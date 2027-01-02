@@ -80,10 +80,6 @@ H.264/H.265 bit-exact conformance.
 - linux - run `just rattle-prove`, `swole sim`/`swole bench`, `just reference`, `just ci`, and `just rattle-package`.
 - x86_64 - profile AVX2 `rbsp` throughput and H.264/H.265 decode downstream speedup.
 
-## Required
-
-- [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md) - provides `kodecs-h264-harness --bench decode` for deterministic downstream `swole sim` verification
-
 ## Related
 
 - [h264-decode-past-ffmpeg](/quest/m2/physics-limits/h264-decode-past-ffmpeg.md) - consumes faster `rbsp` `BitReader` and CABAC `Engine`

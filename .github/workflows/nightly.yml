@@ -559,6 +559,7 @@ jobs:
               flake.nix flake.lock inputs.txt inputs kodecs-opus-harness/build.rs \
               kodecs-h264-reference/build.rs kodecs-h264-reference/src/ffmpeg.rs \
               kodecs-h264-reference/src/openh264* kodecs-h264-reference/benches/decode.rs \
+              kodecs-h264-harness/src/decode_bench.rs \
               kodecs-opus-harness/src/libopus.rs kodecs-opus-harness/Cargo.toml \
               kodecs-opus-harness/benches/support/opurs.rs)
             if [[ -z $changes ]]; then

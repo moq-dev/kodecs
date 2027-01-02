@@ -165,7 +165,7 @@ Six unpublished workspace members are for testing and benchmarking only:
 
 - [`kodecs-aac-harness`](kodecs-aac-harness) — checks AAC-LC and HE-AAC decoding against reference PCM, direct `f64` transforms and FFmpeg, and AAC-LC encoding against FFmpeg and quality bounds.
 - [`kodecs-aec-harness`](kodecs-aec-harness) — checks echo cancellation, noise suppression and gain control in synthetic rooms, and measures native speed and WebAssembly size.
-- [`kodecs-h264-harness`](kodecs-h264-harness) — checks H.264 conformance and encoder reconstructions, and benchmarks `kodecs-h264`'s decoder kernels.
+- [`kodecs-h264-harness`](kodecs-h264-harness) — checks H.264 conformance and encoder reconstructions, and benchmarks `kodecs-h264`'s decoder, parser and kernels.
 - [`kodecs-h264-reference`](kodecs-h264-reference) — compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing and decoding against FFmpeg.
 - [`kodecs-opus-harness`](kodecs-opus-harness) — checks `kodecs-opus` bit for bit against C libopus 1.6.1.
 - [`kodecs-rbsp-harness`](kodecs-rbsp-harness) — checks the shared start code search, bit reader, CABAC engine and escapes against the Rattle interpreter and scalar models.

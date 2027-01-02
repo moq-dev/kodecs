@@ -34,10 +34,10 @@ shell, which leaves out OpenH264.
 - `tests/clips.rs` checks that every benchmark capture is in kodecs-h264's scope and that
   kodecs-h264 produces the same pictures in the same order as FFmpeg. It also compares
   OpenH264 with FFmpeg and checks the exact list of captures OpenH264 decodes incorrectly.
-- `benches/decode.rs` times each decoder over the same streams, a few conformance streams and
-  every capture, with
+- `benches/decode.rs` times the reference decoders (OpenH264 and FFmpeg) over the same streams
+  as `kodecs-h264-harness/benches/decode.rs`, a few conformance streams and every capture, with
   [swole](https://github.com/kixel-ai/swole), recording each picture's latency from its last
-  input byte: `just bench -- -p kodecs-h264-reference`.
+  input byte: `just bench -- -p kodecs-h264-reference --bench decode`.
 - `tests/encode.rs` encodes every raw source with x264 (each preset, Constrained Baseline and its
   own High tools, threads by frame and sliced), OpenH264 (one thread, and a slice each on four),
   both with every picture intra at a fixed QP, and kodecs-h264 in all three profiles (intra and P, at the ends of the QP

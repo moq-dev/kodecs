@@ -33,7 +33,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 
 - ✅ Rename from `h264-decode-and-slides-rc-regressions.md` to
   `h264-decode-perf-recovery.md` and track both local `.rt`/shell wins (using
-  [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md)
+  `kodecs-h264-harness --bench decode`
   for deterministic `swole sim` profiling) and upstream `mir2rs` follow-ups
   from `kixel-ai/snek` PR `#879` (`quest/m21/spike-mir2rs-h264-decode-perf.md`,
   which closed `kixel-ai/snek#846`).
@@ -91,9 +91,7 @@ Decided 2027-01-01 (agent, [PR #1059](https://github.com/moq-dev/kodecs/pull/105
      `Area` invariants because they do not establish exact 4/8/16 block widths and
      footprints. Retain those checks.
      Use `swole sim` / `swole inspect` on `kodecs-h264-harness --bench decode`
-     (once
-     [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md)
-     lands) to separate local `.rt`/shell fixes from upstream `mir2rs` codegen
+     to separate local `.rt`/shell fixes from upstream `mir2rs` codegen
      fixes. The target is the pre-port timing on a controlled x86-64 Linux
      host: `BA1_FT_C` 39.5 ms (70.2 after the ports),
      `nvenc-camera-baseline-720p` 67.2 ms (111.7), and
@@ -127,7 +125,6 @@ Decided 2027-01-01 (agent, [PR #1059](https://github.com/moq-dev/kodecs/pull/105
 
 ## Related
 
-- [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md) - splits pure-Rust clip decode benches into `kodecs-h264-harness` for deterministic `swole sim` / `swole inspect`
 - [kixel-ai/snek#894](https://github.com/kixel-ai/snek/pull/894) - profiling study for the later ports
 - [kixel-ai/rattle#257](https://github.com/kixel-ai/rattle/issues/257) - specialize eight-byte interleaves
 - [kixel-ai/snek#977](https://github.com/kixel-ai/snek/issues/977) - investigate lowering half-register shuffles in `mir2rs`

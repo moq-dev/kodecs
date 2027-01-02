@@ -22,6 +22,10 @@ kodecs-h264 = { path = "../kodecs-h264", features = ["internals"] }
 swole = "0.6.1"
 
 [[bench]]
+name = "decode"
+harness = false
+
+[[bench]]
 name = "kernels"
 harness = false
 

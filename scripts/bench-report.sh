@@ -54,7 +54,7 @@ fi
 if [[ ${BENCH_REPORT_SKIP_RUN:-} != 1 ]]; then
 	just compression --json > "$report_dir/h264-compression.json"
 	just compression speed "" 1,2,4,8 --json > "$report_dir/h264-speed.json"
-	nix develop .#bench --command swole bench --report "$root/$report_dir/h264-bench.json" --all-details -- -p kodecs-h264-reference
+	nix develop .#bench --command swole bench --report "$root/$report_dir/h264-bench.json" --all-details -- -p kodecs-h264-harness -p kodecs-h264-reference --bench decode
 	nix develop .#bench --command swole bench --report "$root/$report_dir/h265-bench.json" --all-details -- -p kodecs-h264-reference --features h265-bench --bench h265_decode
 	nix develop .#bench --command swole bench --report "$root/$report_dir/opus-bench.json" --all-details -- -p kodecs-opus-harness
 	nix develop .#bench --command cargo run --release --locked -p kodecs-opus-harness --example report > "$report_dir/opus-correctness.md"
@@ -132,8 +132,12 @@ is a comparison rather than a correctness claim.
 MD
 	for clip in BA1_FT_C HCAFR4_HHI_A nvenc-camera-baseline-720p nvenc-camera-high-1080p; do
 		for decoder in kodecs kodecs_packets ffmpeg openh264; do
-			jq -r --arg clip "$clip" --arg decoder "$decoder" '
-				def h($metric): .benchmarks["kodecs-h264-reference/benches/decode.rs::" + $decoder + "[" + $clip + "]"].head[$metric].value;
+			case "$decoder" in
+				kodecs|kodecs_packets) crate=kodecs-h264-harness ;;
+				ffmpeg|openh264) crate=kodecs-h264-reference ;;
+			esac
+			jq -r --arg clip "$clip" --arg decoder "$decoder" --arg crate "$crate" '
+				def h($metric): .benchmarks[$crate + "/benches/decode.rs::" + $decoder + "[" + $clip + "]"].head[$metric].value;
 				[($clip, $decoder, (h("user time") / 1000000), (h("latency_ns") / 1000), (h("latency_max_ns") / 1000), h("delay_units_max"))] | @tsv
 			' "$report_dir/h264-bench.json" | while IFS=$'\t' read -r name impl cpu_ms mean worst delay; do
 				printf '| %s | %s | %.1f | %.1f | %.1f | %.0f |\n' "$name" "$impl" "$cpu_ms" "$mean" "$worst" "$delay"
