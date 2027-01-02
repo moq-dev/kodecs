@@ -8,7 +8,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 pub enum Codec {
 	/// H.264/AVC Main profile.
 	H264,
-	/// H.265/HEVC Main profile.
+	/// H.265/HEVC Main profile. Transform depths are verified only on AMD RX 9070 (1002:7550)
+	/// with Mesa RADV 26.3.2, and accepted there from that version on.
 	H265,
 }
 /// Frames per second, as the fraction `numerator / denominator`.

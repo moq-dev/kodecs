@@ -40,10 +40,10 @@ interop:
 	# Not `--locked`, as a version bump of kodecs-webrtc changes this lockfile and no gate builds it.
 	nix develop .#interop --command cargo test --manifest-path kodecs-webrtc/interop/Cargo.toml --target-dir target/webrtc-interop
 
-# Run the ignored kodecs-vkvideo tests on the first GPU with a Vulkan Video encoder, or the render
+# Run the ignored kodecs-vkvideo tests on a GPU verified for both codecs, or the render
 # node KODECS_VKVIDEO_DEVICE names, in the .#vkvideo shell with its Vulkan loader, Mesa drivers, and
 # FFmpeg. The validation layer checks each call and barrier, and any message it prints fails.
-[doc("Test Vulkan Video encoding on a Mesa GPU.")]
+[doc("Test Vulkan Video encoding on an AMD RX 9070 with Mesa RADV 26.3.2 or later.")]
 vkvideo:
 	#!/usr/bin/env bash
 	set -euo pipefail

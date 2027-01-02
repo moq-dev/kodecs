@@ -114,7 +114,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-v4l](kodecs-v4l) [↗](https://crates.io/crates/kodecs-v4l "crates.io") | Capture video and drive memory-to-memory codecs | Linux | Safe wrappers, Miri, fuzz replay, vivid and vicodec tests | MIT |
 | [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, Rattle DPBs, fuzz replay, GPU tests | BSD-3-Clause |
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, model tests, Miri, fuzz replay, GPU tests | MIT |
-| [kodecs-vkvideo](kodecs-vkvideo) | Encode AVC/HEVC with Vulkan Video, import Vulkan images and DMA-BUF | Linux, Windows (Vulkan 1.3) | Mock driver, Miri, fuzz replay, GPU round trips against kodecs-h264 and FFmpeg, Vulkan validation | MIT or Apache-2.0 |
+| [kodecs-vkvideo](kodecs-vkvideo) | Encode AVC with Vulkan Video, import Vulkan images and DMA-BUF | Linux, Windows (Vulkan 1.3). HEVC encoding requires AMD RX 9070 with Mesa RADV 26.3.2 or later | Mock driver, Miri, fuzz replay, GPU round trips against kodecs-h264 and FFmpeg, Vulkan validation | MIT or Apache-2.0 |
 | [kodecs-mediacodec](kodecs-mediacodec) [↗](https://crates.io/crates/kodecs-mediacodec "crates.io") | Android MediaCodec H.264/H.265 encode and decode, with AHardwareBuffer-backed output | Android API 28+ | Unconditional sans-IO state tests, Android device tests | MIT OR Apache-2.0 |
 | [kodecs-mediafoundation](kodecs-mediafoundation) [↗](https://crates.io/crates/kodecs-mediafoundation "crates.io") | Encode and decode AVC/HEVC from memory or Direct3D 11 textures | Windows | Rattle proofs, Miri, fuzzed portable policy, live hardware tests | MIT or Apache-2.0 |
 | [kodecs-videotoolbox](kodecs-videotoolbox) [↗](https://crates.io/crates/kodecs-videotoolbox "crates.io") | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing, decoder state and config tests, Miri, fuzz replay, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
@@ -192,7 +192,7 @@ nix develop --command just miri            # offline FFI tests and translated Ra
 nix develop --command just sanitize        # live FFI tests under ASan and LSan
 nix develop --command just nvidia          # kodecs-nvenc NVENC/NVDEC tests on NVIDIA GPUs
 nix develop --command just vaapi           # kodecs-vaapi tests on each Intel and AMD GPU
-nix develop --command just vkvideo         # kodecs-vkvideo tests on a Mesa Vulkan Video GPU
+nix develop --command just vkvideo         # kodecs-vkvideo tests on an AMD RX 9070 with Mesa RADV
 nix develop --command just v4l2            # kodecs-v4l tests against vivid and vicodec
 nix develop --command just pipewire-1_0    # kodecs-pipewire tests against libpipewire 1.0
 nix develop --command just videotoolbox    # lint and test kodecs-videotoolbox on macOS (--include-ignored for Apple Silicon hardware)
@@ -203,7 +203,7 @@ nix develop --command just interop         # RTMP, SRT and WebRTC against FFmpeg
 
 `just vaapi` needs Linux with an Intel or AMD render node under `/dev/dri`, and brings its own libva, drivers, and FFmpeg from nixpkgs; without a node the tests fail.
 
-`just vkvideo` likewise brings its own Vulkan loader, Mesa drivers, validation layer, and FFmpeg, and fails without a Vulkan Video encoder. `KODECS_VKVIDEO_DEVICE` picks a render node.
+`just vkvideo` tests both codecs, so it requires an AMD RX 9070 (PCI `1002:7550`) with Mesa RADV 26.3.2 or later. It brings its own Vulkan loader, Mesa drivers, validation layer, and FFmpeg. `KODECS_VKVIDEO_DEVICE` picks a render node.
 
 On Windows, run `just ci` from Git Bash with the MSVC Rust toolchain plus `jq`, Python, `snek`, and the tools `quest`, `just`, `cargo-shear`, and `cargo-sort` on PATH, at the versions the [Nightly workflow](.github/workflows/nightly.yml)'s `windows` job pins. It skips the reference crate. For `just fuzz`, also run `rustup toolchain install nightly` and `cargo install --locked cargo-fuzz`, and install Visual Studio's C++ AddressSanitizer component.
 

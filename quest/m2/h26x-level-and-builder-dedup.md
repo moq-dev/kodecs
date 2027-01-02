@@ -41,7 +41,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just semver`, `just vkvideo`, and `just rattle-package`.
-
-## Related
-
-- [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - `m1` fixes in the same `kodecs-vkvideo` files

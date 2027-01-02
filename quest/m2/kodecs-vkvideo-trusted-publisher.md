@@ -59,10 +59,6 @@ listed in `llms.txt:46` and `quest.toml` (`miri-vkvideo`).
      `nix develop .#demo --command just site-test`, and
      `nix develop --command just ci`, and deletes this quest.
 
-## Required
-
-- [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - bounds driver-aligned bitstream sizes and gates H.265 transform depths on non-AMD vendors before `0.1.0`
-
 ## Waiting
 
 - Maintainer (action): after `vkvideo-alignment-and-h265-gate`

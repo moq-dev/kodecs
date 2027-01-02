@@ -456,6 +456,31 @@ fn every_call_may_fail() {
 }
 
 #[test]
+fn only_h265_requires_verified_transform_depths() {
+	let changes: [fn(&mut super::State); 4] = [
+		|state| state.vendor_id = 0x8086,
+		|state| state.device_id = 0,
+		|state| state.driver_id = vk::DriverId::AMD_PROPRIETARY,
+		|state| state.driver_version -= 1,
+	];
+	for change in changes {
+		let mock = Mock::new(headers(Codec::H264));
+		state(change);
+		assert_unsupported(mock.open(Codec::H265));
+		assert_unsupported(mock.open_codecs(&[Codec::H264, Codec::H265]));
+		let device = mock.open(Codec::H264).unwrap();
+		assert_unsupported(Encoder::new(&device, small(Codec::H265)).map(|_| ()));
+		Encoder::new(&device, small(Codec::H264)).unwrap();
+	}
+	// The firmware fixes the depths, so later drivers for the same GPU stay admitted.
+	for (minor, patch) in [(3, 3), (4, 0)] {
+		let mock = Mock::new(headers(Codec::H265));
+		state(|state| state.driver_version = vk::make_api_version(0, 26, minor, patch));
+		mock.open(Codec::H265).unwrap();
+	}
+}
+
+#[test]
 fn extreme_capabilities_are_refused() {
 	let open = |codec, set: fn(&mut super::State)| {
 		let mock = Mock::new(headers(codec));
@@ -467,6 +492,22 @@ fn extreme_capabilities_are_refused() {
 	assert_unsupported(open(Codec::H264, |state| state.granularity.width = u32::MAX));
 	assert_unsupported(open(Codec::H264, |state| state.granularity.height = u32::MAX - 15));
 	assert_unsupported(open(Codec::H265, |state| state.ctb_sizes = Default::default()));
+}
+
+/// Refuse the rounded size before creating a Vulkan session or allocating its buffers.
+#[test]
+fn bitstream_alignment_must_allow_host_readback() {
+	let mock = Mock::new(headers(Codec::H264));
+	let device = mock.open(Codec::H264).unwrap();
+	let session = |alignment| {
+		state(|state| state.alignment = alignment);
+		Session::new(&device.0, &small(Codec::H264)).map(|_| ())
+	};
+	session(isize::MAX as u64).unwrap();
+	fail("create_video_session", 0);
+	assert_unsupported(session(isize::MAX as u64 + 1));
+	assert_unsupported(session(u64::MAX));
+	assert_lost(session(256));
 }
 
 /// A buffer larger than a slice can be is refused before it is mapped.

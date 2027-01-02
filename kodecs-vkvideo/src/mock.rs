@@ -146,6 +146,10 @@ struct State {
 	headers: Vec<u8>,
 	/// The offset, size, and status of each encode.
 	feedback: [u32; 3],
+	vendor_id: u32,
+	device_id: u32,
+	driver_id: vk::DriverId,
+	driver_version: u32,
 	granularity: vk::Extent2D,
 	alignment: u64,
 	ctb_sizes: vk::VideoEncodeH265CtbSizeFlagsKHR,
@@ -167,6 +171,10 @@ impl Mock {
 			copied: Vec::new(),
 			headers,
 			feedback: [3, 5, vk::QueryResultStatusKHR::COMPLETE.as_raw() as u32],
+			vendor_id: 0x1002,
+			device_id: 0x7550,
+			driver_id: vk::DriverId::MESA_RADV,
+			driver_version: vk::make_api_version(0, 26, 3, 2),
 			granularity: vk::Extent2D { width: 64, height: 16 },
 			alignment: 256,
 			ctb_sizes: vk::VideoEncodeH265CtbSizeFlagsKHR::TYPE_64,
@@ -176,9 +184,13 @@ impl Mock {
 	}
 
 	pub(crate) fn open(&self, codec: Codec) -> Result<Device, Error> {
+		self.open_codecs(&[codec])
+	}
+
+	fn open_codecs(&self, codecs: &[Codec]) -> Result<Device, Error> {
 		// SAFETY: the driver's functions have the types their names promise.
 		let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }) };
-		Device::with_entry(entry, &DeviceSelect::Auto, &[codec])
+		Device::with_entry(entry, &DeviceSelect::Auto, codecs)
 	}
 }
 
@@ -563,6 +575,13 @@ unsafe extern "system" fn get_physical_device_properties2(
 		chain(out.cast());
 		(*out).properties.api_version = vk::API_VERSION_1_3;
 		(*out).properties.limits.max_storage_buffer_range = 1 << 27;
+		let driver = find::<vk::PhysicalDeviceDriverProperties<'_>>(out.cast()).cast_mut();
+		state(|state| {
+			(*out).properties.vendor_id = state.vendor_id;
+			(*out).properties.device_id = state.device_id;
+			(*out).properties.driver_version = state.driver_version;
+			(*driver).driver_id = state.driver_id;
+		});
 		let id = find::<vk::PhysicalDeviceIDProperties<'_>>(out.cast()).cast_mut();
 		(*id).device_uuid = [1; 16];
 		(*id).driver_uuid = [2; 16];

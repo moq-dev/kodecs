@@ -30,7 +30,7 @@ pub(crate) const TOOLS: kodecs_h265::Tools = kodecs_h265::Tools {
 	log2_ctb: 6,
 	log2_min_tb: 2,
 	log2_max_tb: 5,
-	depth_inter: 2,
+	depth_inter: 3,
 	depth_intra: 2,
 	amp: false,
 	sao: false,

@@ -65,4 +65,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 ## Related
 
 - [kodecs-vkvideo-trusted-publisher](/quest/m2/kodecs-vkvideo-trusted-publisher.md) - publishes `kodecs-vkvideo 0.1.0` (encode) ahead of decode expansion
-- [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - `m1` bitstream bounds and H.265 vendor gate

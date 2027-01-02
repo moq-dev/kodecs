@@ -237,27 +237,21 @@ pub(crate) fn tools(caps: &vk::VideoEncodeH265CapabilitiesKHR<'_>) -> Result<h26
 	let (Some(log2_ctb), Some(log2_min_tb)) = (ctb, min_transform) else {
 		return Err(unsupported("the driver reports no H.265 block sizes"));
 	};
-	// Annex A allows no coding block under 8 samples, nor one that is not above the least transform.
-	let log2_min_cb = 3.max(log2_min_tb + 1);
-	if log2_min_cb > log2_ctb {
-		return Err(unsupported(format!(
-			"the driver pairs H.265 coding trees of {} samples with transforms of {} or more",
-			1 << log2_ctb,
-			1 << log2_min_tb
-		)));
+	// RADV leaves the SPS as given, yet the RX 9070 codes only at these depths. Clamping to a shallower tree
+	// silently corrupts P pictures. Device selection gates the driver too.
+	if log2_ctb < log2_min_tb + 3 {
+		return Err(unsupported("the H.265 transform hierarchy cannot reach depth 3"));
 	}
+	// Annex A allows no coding block under 8 samples, nor one as small as the least transform.
+	let log2_min_cb = 3.max(log2_min_tb + 1);
 	let log2_max_tb = transforms.next_back().unwrap_or(log2_min_tb).min(log2_ctb);
-	// Vulkan has no capability for the transform hierarchy, and a driver that gets it wrong corrupts
-	// P pictures without an error. RADV leaves the SPS as given, yet AMD's hardware codes at these
-	// depths alone: measured on an RX 9070 with Mesa 26.3.2, where any other pair decodes to noise.
-	let deepest = log2_ctb - log2_min_tb;
 	Ok(h265::Tools {
 		log2_min_cb,
 		log2_ctb,
 		log2_min_tb,
 		log2_max_tb,
-		depth_inter: 3.min(deepest),
-		depth_intra: 2.min(deepest),
+		depth_inter: 3,
+		depth_intra: 2,
 		amp: false,
 		sao: false,
 		temporal_mvp: false,
@@ -639,6 +633,11 @@ impl H265 {
 		let (Some(_), Some(sps), Some(_)) = (parser.vps(0), parser.sps(0), parser.pps(0)) else {
 			return Err(headers("the driver returned no H.265 VPS, SPS, and PPS"));
 		};
+		if sps.max_transform_hierarchy_depth_inter != self.sps.max_transform_hierarchy_depth_inter
+			|| sps.max_transform_hierarchy_depth_intra != self.sps.max_transform_hierarchy_depth_intra
+		{
+			return Err(unsupported("the driver changed the verified H.265 transform depths"));
+		}
 		// 4:2:0 crops in pairs of samples.
 		let crop = sps
 			.conformance_window

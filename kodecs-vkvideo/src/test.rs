@@ -347,7 +347,7 @@ fn h265_sets_map_to_standard_video() {
 				sps.max_transform_hierarchy_depth_inter,
 				sps.max_transform_hierarchy_depth_intra
 			),
-			(2, 2)
+			(3, 2)
 		);
 		assert_eq!((vui.vui_num_units_in_tick, vui.vui_time_scale), (1_001, 30_000));
 		assert_eq!((vps.vps_num_units_in_tick, vps.vps_time_scale), (1_001, 30_000));
@@ -424,6 +424,24 @@ fn rewritten_parameter_sets_are_verified() {
 	stream.verify(&config265, &written((166, 98), (256, 128))).unwrap();
 	assert!(stream.verify(&config265, &written((168, 98), (192, 112))).is_err());
 	assert!(stream.verify(&config265, &[]).is_err());
+
+	let (level, _) = Level::lowest(&config265, coded, 12).unwrap();
+	for tools in [
+		kodecs_h265::Tools {
+			depth_inter: 2,
+			..TOOLS
+		},
+		kodecs_h265::Tools {
+			depth_intra: 1,
+			..TOOLS
+		},
+	] {
+		let other = Stream::H265(H265::new(&config265, coded, level, tools).unwrap());
+		assert!(matches!(
+			other.verify(&config265, &written((166, 98), (192, 112))),
+			Err(Error::Unsupported(_))
+		));
+	}
 }
 
 /// Every set of block sizes a driver can report makes parameter sets or is refused.
@@ -435,9 +453,9 @@ fn every_h265_block_size_is_coded_or_refused() {
 			let caps = vk::VideoEncodeH265CapabilitiesKHR::default()
 				.ctb_sizes(vk::VideoEncodeH265CtbSizeFlagsKHR::from_raw(ctb))
 				.transform_block_sizes(vk::VideoEncodeH265TransformBlockSizeFlagsKHR::from_raw(transform));
-			// The least transform must be under the largest tree, and only a 32-sample one can fail to be.
+			// Three splits from the largest tree must still leave at least the least transform.
 			let largest = [0, 16, 32, 64][(u32::BITS - ctb.leading_zeros()) as usize];
-			let coded = transform != 0 && 4 << transform.trailing_zeros() < largest;
+			let coded = transform != 0 && 4 << transform.trailing_zeros() <= largest / 8;
 			match codec::tools(&caps) {
 				Ok(tools) => {
 					assert!(coded, "{ctb:#b} {transform:#b}");

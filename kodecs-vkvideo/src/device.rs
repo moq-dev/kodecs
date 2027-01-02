@@ -107,8 +107,8 @@ impl Device {
 	/// # Errors
 	///
 	/// [`Error::Unsupported`] if `codecs` is empty, if there is no Vulkan loader, or if no such
-	/// device has a Vulkan 1.3 driver with a video encode queue for them. It says why each device was
-	/// passed over.
+	/// device has a Vulkan 1.3 driver with a video encode queue for them. H.265 also requires a
+	/// [verified transform hierarchy](Codec::H265). It says why each device was passed over.
 	pub fn open(select: &DeviceSelect, codecs: &[Codec]) -> Result<Self, Error> {
 		if codecs.is_empty() {
 			return Err(unsupported("name at least one codec to encode"));
@@ -213,7 +213,10 @@ impl Candidate {
 	) -> Result<Result<Self, String>, Error> {
 		let api = &instance.raw;
 		let mut id = vk::PhysicalDeviceIDProperties::default();
-		let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+		let mut driver = vk::PhysicalDeviceDriverProperties::default();
+		let mut properties = vk::PhysicalDeviceProperties2::default()
+			.push_next(&mut id)
+			.push_next(&mut driver);
 		// SAFETY: the physical device belongs to this instance and the chain is live.
 		unsafe { api.get_physical_device_properties2(physical, &mut properties) };
 		let properties = properties.properties;
@@ -248,6 +251,17 @@ impl Candidate {
 		}
 		if properties.api_version < vk::API_VERSION_1_3 {
 			return refuse("lacks Vulkan 1.3");
+		}
+		// Vulkan does not expose the H.265 transform depths, so only admit hardware verified against
+		// the depths in codec::tools, even if another driver advertises the same codec. AMD's firmware
+		// picks them and RADV has no way to pass them on, so later Mesa releases code the same ones.
+		if codecs.contains(&Codec::H265)
+			&& !(properties.vendor_id == 0x1002
+				&& properties.device_id == 0x7550
+				&& driver.driver_id == vk::DriverId::MESA_RADV
+				&& properties.driver_version >= vk::make_api_version(0, 26, 3, 2))
+		{
+			return refuse("has unverified H.265 transform depths (requires AMD RX 9070 with RADV 26.3.2 or later)");
 		}
 		let mut extensions = vec![ash::khr::video_queue::NAME, ash::khr::video_encode_queue::NAME];
 		for &codec in codecs {

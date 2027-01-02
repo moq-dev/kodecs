@@ -1,4 +1,4 @@
-//! Runtime-loaded, cross-vendor Vulkan Video H.264 and H.265 encoding.
+//! Runtime-loaded Vulkan Video H.264 and H.265 encoding. [H.265](Codec::H265) requires a verified GPU and driver.
 //!
 //! Open a [`Device`], then an [`Encoder`] on it for each stream. Frames come from CPU NV12 planes,
 //! or on Unix from an RGBA or BGRA image another Vulkan device or DMA-BUF producer exported.

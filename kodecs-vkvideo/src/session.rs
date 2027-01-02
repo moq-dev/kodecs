@@ -137,6 +137,12 @@ impl Session {
 		// Twice an uncompressed picture, and room for the headers.
 		let pixels = u64::from(coded.width) * u64::from(coded.height);
 		let bitstream_size = (pixels * 3 + 65_536).next_multiple_of(alignment);
+		// The level bounds the picture, but only the driver bounds the alignment.
+		if bitstream_size > isize::MAX as u64 {
+			return Err(unsupported(format!(
+				"the aligned bitstream buffer of {bitstream_size} bytes exceeds the host slice limit"
+			)));
+		}
 		let profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
 		Self::format(device, profiles, INPUT)?;
 		Self::format(device, profiles, vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR)?;
