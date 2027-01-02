@@ -102,7 +102,7 @@ impl References {
 pub(crate) struct Inter(pub(super) api::Inter);
 
 impl Inter {
-	/// Allocates what `picture` needs, and no other.
+	/// Allocates scratch for this grid. Restart the core between pictures.
 	pub fn new(picture: &Picture) -> Result<Self, ParseError> {
 		api::inter(&picture.0).map(Self)
 	}

@@ -29,6 +29,15 @@ impl InterFrame {
         Ok(InterFrame { planes: Planes::new(grid)?, traces: Traces::new(grid, order)?, extended: false })
     }
 
+    /// A new picture on the same grid. Reconstruction tracks availability separately and
+    /// overwrites every sample before a complete picture is extended and shared.
+    pub fn restart(&mut self, order: i32)
+        ensures { self.new.extended ≡ false }
+    {
+        self.extended = false;
+        self.traces.restart(order);
+    }
+
     /// The bytes of luma, Cb or Cr, with the padding around them.
     pub fn component(&self, component: u8) -> &[u8] {
         self.planes.plane(component)
@@ -190,7 +199,7 @@ pub struct Located {
     pub prediction: Prediction,
 }
 
-/// What inter prediction needs while it goes through the blocks of a picture. It is made for one, and works for no other.
+/// Scratch for inter prediction. Call restart before using it for another picture on the same grid.
 #[derive(Drop)]
 pub struct Inter {
     field: Field,
@@ -215,6 +224,11 @@ impl Inter {
             rows: zeros(mc::TALL_AREA)?,
             log2_size: grid.log2_size(),
         })
+    }
+
+    /// The interpolation scratch is written before it is read for each block.
+    pub fn restart(&mut self) {
+        self.field.restart();
     }
 
     /// What the 4 by 4 samples at a place in blocks of those are predicted from.

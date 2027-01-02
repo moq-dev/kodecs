@@ -61,6 +61,5 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` root-causes & physics-limits aud
 
 - [h264-decode-perf-recovery](/quest/m1/h264-decode-perf-recovery.md) - `m1` pre-port decode recovery (`#937`)
 - [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md) - `#938`/`#939` encoder alloc/multi-ref fixes and compression sweep
-- [h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md) - H.265 buffer pooling and `avx2-roots`
 - [opus-perf-parity](/quest/m2/opus-perf-parity/README.md) - existing Opus performance epic
 - [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) - upstream `mir2rs` proved `noalias`/`inbounds` and `codec-simd-mir-ops` lowering

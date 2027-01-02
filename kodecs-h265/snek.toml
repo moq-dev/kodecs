@@ -3,7 +3,18 @@ deps = ["rbsp"]
 # The Rust that `snek rs` makes of its MIR, for bootstrapping.
 [rs]
 no-interp-reason = "The typed API takes no byte input, so the drivers in `interpreted` replay what it runs."
-avx2 = true
+# Dispatch at block and filter boundaries. Keep syntax, DPB and writing scalar.
+avx2 = "leaves"
+avx2-roots = [
+  "kodecs_h265::decode::mc::luma",
+  "kodecs_h265::decode::mc::chroma",
+  "kodecs_h265::decode::mc::average",
+  "kodecs_h265::decode::mc::weigh",
+  "kodecs_h265::decode::intra::predict",
+  "kodecs_h265::decode::transform::impl-Block::invert",
+  "kodecs_h265::decode::transform::impl-Block::add",
+  "kodecs_h265::decode::filter::impl-Filter::apply",
+]
 test-32bit = true
 # What safe Rust can call.
 exports = [
@@ -71,6 +82,7 @@ exports = [
   "kodecs_h265::cases::dpb_cases",
   "kodecs_h265::decode::slice::impl-SliceData::new",
   "kodecs_h265::decode::slice::start_picture",
+  "kodecs_h265::decode::slice::impl-Picture::restart",
   "kodecs_h265::decode::slice::impl-Picture::is_complete",
   "kodecs_h265::decode::slice::impl-Picture::segment",
   "kodecs_h265::decode::slice::impl-Picture::unit",
@@ -87,12 +99,14 @@ exports = [
   "kodecs_h265::decode::layout::impl-Layout::stride",
   "kodecs_h265::decode::layout::impl-Layout::padding",
   "kodecs_h265::decode::inter::frame",
+  "kodecs_h265::decode::inter::impl-InterFrame::restart",
   "kodecs_h265::decode::inter::impl-InterFrame::component",
   "kodecs_h265::decode::inter::impl-InterFrame::component_mut",
   "kodecs_h265::decode::inter::impl-InterFrame::layout",
   "kodecs_h265::decode::inter::impl-InterFrame::extend",
   "kodecs_h265::decode::inter::slice",
   "kodecs_h265::decode::inter::inter",
+  "kodecs_h265::decode::inter::impl-Inter::restart",
   "kodecs_h265::decode::inter::impl-Inter::locate",
   "kodecs_h265::decode::inter::impl-Inter::sample",
   "kodecs_h265::decode::mc::luma",
@@ -117,8 +131,10 @@ exports = [
   "kodecs_h265::decode::transform::impl-Block::invert",
   "kodecs_h265::decode::transform::impl-Block::add",
   "kodecs_h265::decode::reconstruct::start_reconstruction",
+  "kodecs_h265::decode::reconstruct::impl-Reconstruction::restart",
   "kodecs_h265::decode::reconstruct::impl-Reconstruction::unit",
   "kodecs_h265::decode::filter::filter",
+  "kodecs_h265::decode::filter::impl-Filter::restart",
   "kodecs_h265::decode::filter::impl-Filter::unit",
   "kodecs_h265::decode::filter::impl-Filter::apply",
   "kodecs_h265::cases::decode_cases",

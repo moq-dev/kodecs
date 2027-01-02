@@ -1,10 +1,12 @@
 {
-	"comment": "Ceilings in bytes for scripts/bench-size.sh --check-budgets: a native probe's size over an empty binary, and a WebAssembly probe's after wasm-opt -Oz and then Brotli. Each is 12% over the size measured on 2026-12-31, rounded up to 1000. Refresh them the same way, on both architectures, when a deliberate feature needs the room, a toolchain or snek bump moves every probe, or a size win would otherwise leave slack to regress into.",
+	"comment": "Ceilings in bytes for scripts/bench-size.sh --check-budgets: a native probe's size over an empty binary, and a WebAssembly probe's after wasm-opt -Oz and then Brotli. Each is 12% over the size measured on 2026-12-31 (2027-01-01 for native H.265), rounded up to 1000. Refresh them the same way, on both architectures, when a deliberate feature needs the room, a toolchain or snek bump moves every probe, or a size win would otherwise leave slack to regress into.",
 	"native": {
 		"x86_64": {
 			"h264-syntax": 97000,
 			"h264-decode": 642000,
 			"h264-decode-encode": 1060000,
+			"h265-syntax": 279000,
+			"h265-decode": 787000,
 			"opus-decode": 283000,
 			"opus-decode-encode": 771000,
 			"aac-decode": 332000,
@@ -17,6 +19,8 @@
 			"h264-syntax": 87000,
 			"h264-decode": 387000,
 			"h264-decode-encode": 705000,
+			"h265-syntax": 238000,
+			"h265-decode": 590000,
 			"opus-decode": 201000,
 			"opus-decode-encode": 542000,
 			"aac-decode": 197000,

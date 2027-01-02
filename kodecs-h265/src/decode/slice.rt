@@ -147,6 +147,28 @@ impl Picture {
         })
     }
 
+    /// The grid sizes all the scratch buffers. A change to SAO can also require new storage.
+    pub fn restart(&mut self, sps: Sps, pps: Pps) -> Result<bool, ParseError> {
+        let params = Params::new(&sps, &pps)?;
+        if params.grid != self.params.grid || params.sao != self.params.sao {
+            return Ok(false);
+        }
+        self.params = params;
+        self.next = Some(Place { column: 0, row: 0, tile_column: 0, tile_row: 0 });
+        self.slice = None;
+        self.open = false;
+        self.tile_start = false;
+        self.crossed = false;
+        // The first row has no neighbours above it. Clear the saved state even after a partial segment.
+        self.left = Edge::NONE;
+        self.left_sao = Sao::NONE;
+        self.above.as_mut_slice().fill(Above { depth: [0; 8], skip: [false; 8], sao: Sao::NONE });
+        self.qp = 0;
+        self.wavefront = [Context::new(0); CONTEXTS];
+        self.dependent = [Context::new(0); CONTEXTS];
+        Ok(true)
+    }
+
     pub fn params(&self) -> &Params { &self.params }
 
     /// Whether it has all its coding tree units.

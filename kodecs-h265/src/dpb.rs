@@ -149,6 +149,14 @@ pub struct Dpb<H> {
 	handles: Box<[Option<H>; SLOTS]>,
 }
 
+/// Inline snapshot for the decoder's access unit. Copying the bounded slot
+/// map only clones Arc handles, so saving it cannot itself run out of memory.
+#[cfg(feature = "decode")]
+pub(crate) struct Checkpoint<H> {
+	core: api::Core,
+	handles: [Option<H>; SLOTS],
+}
+
 impl<H: Clone> Clone for Dpb<H> {
 	fn clone(&self) -> Self {
 		Self {
@@ -196,6 +204,23 @@ impl<H> Dpb<H> {
 		H: Clone,
 	{
 		self.clone()
+	}
+
+	#[cfg(feature = "decode")]
+	pub(crate) fn checkpoint(&self) -> Checkpoint<H>
+	where
+		H: Clone,
+	{
+		Checkpoint {
+			core: self.core.copy(),
+			handles: (*self.handles).clone(),
+		}
+	}
+
+	#[cfg(feature = "decode")]
+	pub(crate) fn restore(&mut self, checkpoint: Checkpoint<H>) {
+		*self.core = checkpoint.core;
+		*self.handles = checkpoint.handles;
 	}
 
 	/// Forgets every picture without output.

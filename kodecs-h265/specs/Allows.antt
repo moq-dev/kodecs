@@ -51,11 +51,13 @@ allowances = [
   ("decode::filter::Filter::impl-Drop", fallible_allocations),
   ("decode::reconstruct::start_reconstruction", fallible_allocations),
   ("decode::reconstruct::impl-Reconstruction::new", fallible_allocations),
+  ("decode::reconstruct::impl-Reconstruction::restart", fallible_allocations),
   ("decode::reconstruct::Reconstruction::impl-Drop", fallible_allocations),
   ("decode::scope::check_scope", fallible_allocations),
   ("decode::slice::start_picture", fallible_allocations),
   ("decode::slice::impl-SliceData::new", fallible_allocations),
   ("decode::slice::SliceData::impl-Drop", fallible_allocations),
   ("decode::slice::impl-Picture::new", fallible_allocations),
+  ("decode::slice::impl-Picture::restart", fallible_allocations),
   ("decode::slice::Picture::impl-Drop", fallible_allocations),
 ]

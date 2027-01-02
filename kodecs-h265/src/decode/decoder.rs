@@ -259,17 +259,71 @@ impl Progress {
 /// The picture of the access unit that is being decoded.
 struct Current {
 	identity: Identity,
-	picture: Picture,
 	described: dpb::Picture,
 	sets: RefPicSet,
-	inter: Inter,
-	reconstruction: Reconstruction,
-	filter: Filter,
-	frame: Frame,
 	/// What the current slice predicts from, once there is one.
 	references: Option<References>,
 	shown: Rect,
 	tag: u64,
+}
+
+/// Reused across pictures on the same grid, including after a lost or incomplete picture.
+struct Buffers {
+	picture: Picture,
+	inter: Inter,
+	reconstruction: Reconstruction,
+	filter: Filter,
+	unit: CodingTreeUnit,
+	/// The back is the current picture. Other entries may still be in the DPB, waiting
+	/// for output or held by the caller. Only an exclusive Arc is writable.
+	frames: VecDeque<Arc<Frame>>,
+}
+
+impl Buffers {
+	fn new(sps: &Sps, pps: &Pps) -> Result<Self, ParseError> {
+		let picture = Picture::new(sps, pps)?;
+		Ok(Self {
+			inter: Inter::new(&picture)?,
+			reconstruction: Reconstruction::new(sps, pps)?,
+			filter: Filter::new(&picture)?,
+			unit: CodingTreeUnit::new()?,
+			picture,
+			frames: VecDeque::new(),
+		})
+	}
+
+	/// Start from an empty picture even when only the parameter sets changed.
+	fn restart(&mut self, sps: &Sps, pps: &Pps) -> Result<bool, ParseError> {
+		if !self.picture.0.restart(sps.clone(), pps.clone())? {
+			return Ok(false);
+		}
+		self.inter.0.restart();
+		self.reconstruction.0.restart(sps.clone(), pps.clone());
+		self.filter.0.restart(&self.picture.0);
+		Ok(true)
+	}
+
+	fn acquire(&mut self, count: i32) -> Result<(), ParseError> {
+		if let Some((index, frame)) = self
+			.frames
+			.iter_mut()
+			.enumerate()
+			.find_map(|(i, frame)| Arc::get_mut(frame).map(|frame| (i, frame)))
+		{
+			frame.0.restart(count);
+			self.frames.swap(index, self.frames.len() - 1);
+		} else {
+			let frame = Frame::new(&self.picture, count)?;
+			// Room for the DPB plus the picture being shown and the one being decoded.
+			// An application keeping more pictures must not grow the pool without bound.
+			if self.frames.len() == MAX_FRAMES + 2 {
+				self.frames.pop_front();
+			}
+			self.frames.try_reserve(1).map_err(|_| ParseError::OutOfMemory)?;
+			self.frames.push_back(Arc::new(frame));
+		}
+		Ok(())
+	}
 }
 
 /// An H.265 decoder for progressive 8-bit 4:2:0 streams of the Main profile, up to level 6.2.
@@ -322,7 +376,7 @@ pub struct Decoder {
 	parser: Parser,
 	tracker: PocTracker,
 	dpb: Dpb<DecodedPicture>,
-	unit: Option<CodingTreeUnit>,
+	buffers: Option<Box<Buffers>>,
 	/// Why the last IRAP picture was refused, if it is outside of the decoder's scope. So are its leading pictures.
 	refused: Option<DecodeError>,
 	/// Pictures ready for output, in order.
@@ -344,7 +398,7 @@ impl Decoder {
 			parser: Parser::new(MAX_NAL_BYTES),
 			tracker: PocTracker::new(),
 			dpb: Dpb::new(),
-			unit: None,
+			buffers: None,
 			refused: None,
 			out: VecDeque::new(),
 			shown: None,
@@ -377,9 +431,23 @@ impl Decoder {
 			failed: None,
 		};
 		let mut units = Units::new(annex_b);
+		let mut checkpoint = None;
 		loop {
 			match units.next(MAX_NAL_BYTES) {
-				Ok(Some(nalu)) => self.nalu(nalu, &mut unit),
+				Ok(Some(nalu)) => {
+					// Only a later segment can run out of memory after start. Remember
+					// the references and output position if another NAL can follow.
+					if !unit.picture && nalu.layer() == 0 && nalu.is_slice() && !nalu.is_irap() && units.left() != 0 {
+						checkpoint = Some((self.dpb.checkpoint(), self.out.len()));
+					}
+					self.nalu(nalu, &mut unit);
+					if unit.lost == Some(DecodeError::Parse(ParseError::OutOfMemory))
+						&& let Some((dpb, queued)) = checkpoint.take()
+					{
+						self.dpb.restore(dpb);
+						self.out.truncate(queued);
+					}
+				}
 				Ok(None) => break,
 				Err(error) => {
 					unit.fail(error);
@@ -467,30 +535,38 @@ impl Decoder {
 		let Unit::Slice { nalu, header, sps, pps } = self.parser.parse_unit(nalu, raw_bytes)? else {
 			return Err(ParseError::Invalid("nal_unit_type").into());
 		};
-		let current = match current {
+		let (current, data) = match current {
 			Some(_) if header.first_slice_segment_in_pic_flag => {
 				return Err(ParseError::Invalid("first_slice_segment_in_pic_flag").into());
 			}
 			Some(current) => {
 				current.identity.check(&nalu, &header, &sps, &pps)?;
-				current
+				(current, SliceData::new(&nalu, &header)?)
 			}
 			None if header.first_slice_segment_in_pic_flag => {
-				current.insert(self.start(&nalu, header.clone(), sps, pps, tag)?)
+				let (picture, data) = self.start(&nalu, header.clone(), sps, pps, tag)?;
+				(current.insert(picture), data)
 			}
 			None => return Err(DecodeError::Incomplete),
 		};
 		let Current {
-			picture,
 			described,
 			sets,
-			inter,
-			reconstruction,
-			filter,
-			frame,
 			references,
 			..
 		} = current;
+		let Buffers {
+			picture,
+			inter,
+			reconstruction,
+			filter,
+			unit,
+			frames,
+		} = self.buffers.as_deref_mut().ok_or(DecodeError::Incomplete)?;
+		let frame = frames
+			.back_mut()
+			.and_then(Arc::get_mut)
+			.ok_or(DecodeError::Incomplete)?;
 		if !header.dependent_slice_segment_flag {
 			let lists = self.dpb.lists(sets, &header)?.map(|list| {
 				let shared = |entry: Entry<DecodedPicture>| Entry {
@@ -504,11 +580,6 @@ impl Decoder {
 			*references = Some(References::new(picture, &header, described.pic_order_cnt_val, lists)?);
 		}
 		let references = references.as_ref().ok_or(DecodeError::Incomplete)?;
-		let unit = match &mut self.unit {
-			Some(unit) => unit,
-			none => none.insert(CodingTreeUnit::new()?),
-		};
-		let data = SliceData::new(&nalu, &header)?;
 		let mut segment = picture.segment(&data)?;
 		while segment.read(unit)? {
 			inter.predict(references, unit, frame)?;
@@ -526,15 +597,28 @@ impl Decoder {
 		sps: Arc<Sps>,
 		pps: Arc<Pps>,
 		tag: u64,
-	) -> Result<Current, DecodeError> {
-		let picture = Picture::new(&sps, &pps)?;
+	) -> Result<(Current, SliceData), DecodeError> {
 		let (poc, update) = self
 			.tracker
 			.derive(nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4)?;
+		let count = i32::try_from(poc.pic_order_cnt).map_err(|_| ParseError::Invalid("PicOrderCntVal"))?;
+		// Acquire the first segment and every picture buffer before C.5.2.2 can
+		// release a reference or output a picture. A lost picture still advances POC.
+		self.allocate(&sps, &pps, count).inspect_err(|error| {
+			if *error == ParseError::OutOfMemory {
+				self.tracker.commit(update);
+			}
+		})?;
+		let data = SliceData::new(nalu, &header);
+		if let Err(error @ ParseError::OutOfMemory) = data {
+			self.tracker.commit(update);
+			return Err(error.into());
+		}
+		// A malformed payload still has a valid slice header. Apply its normal
+		// reference and POC transitions before reporting the lost picture.
 		if nalu.is_irap() {
 			self.dpb.configure(MAX_FRAMES, &sps)?;
 		}
-		let count = i32::try_from(poc.pic_order_cnt).map_err(|_| ParseError::Invalid("PicOrderCntVal"))?;
 		let described = dpb::Picture {
 			nalu_type: nalu.kind(),
 			no_rasl_output_flag: poc.no_rasl_output_flag,
@@ -547,25 +631,40 @@ impl Decoder {
 		self.out.extend(prior.into_iter().map(|entry| entry.handle));
 		// The counts of later pictures follow this one's even if it is lost.
 		self.tracker.commit(update);
-		Ok(Current {
-			described,
-			sets,
-			inter: Inter::new(&picture)?,
-			reconstruction: Reconstruction::new(&sps, &pps)?,
-			filter: Filter::new(&picture)?,
-			frame: Frame::new(&picture, count)?,
-			references: None,
-			shown: sps.visible_rectangle(),
-			picture,
-			tag,
-			identity: Identity {
-				nalu_type: nalu.kind(),
-				temporal_id: nalu.temporal_id(),
-				sps,
-				pps,
-				header,
+		Ok((
+			Current {
+				described,
+				sets,
+				references: None,
+				shown: sps.visible_rectangle(),
+				tag,
+				identity: Identity {
+					nalu_type: nalu.kind(),
+					temporal_id: nalu.temporal_id(),
+					sps,
+					pps,
+					header,
+				},
 			},
-		})
+			data?,
+		))
+	}
+
+	fn allocate(&mut self, sps: &Sps, pps: &Pps, count: i32) -> Result<(), ParseError> {
+		if let Some(buffers) = &mut self.buffers
+			&& buffers.restart(sps, pps)?
+		{
+			buffers.acquire(count)?;
+		} else {
+			// Free incompatible storage first, so even a retry after OOM does
+			// not require two grids to fit at once. Live output and DPB frames
+			// have their own handles.
+			self.buffers = None;
+			let mut buffers = Box::new(Buffers::new(sps, pps)?);
+			buffers.acquire(count)?;
+			self.buffers = Some(buffers);
+		}
+		Ok(())
 	}
 
 	/// Ends the access unit's picture, if one is left.
@@ -591,21 +690,18 @@ impl Decoder {
 	/// Filters a picture that is complete, and gives it to the picture buffer (C.5.2.3).
 	fn store(&mut self, current: Current) -> Result<(), DecodeError> {
 		let Current {
-			picture,
-			described,
-			mut filter,
-			mut frame,
-			shown,
-			tag,
-			..
+			described, shown, tag, ..
 		} = current;
-		if !picture.is_complete() {
+		let buffers = self.buffers.as_deref_mut().ok_or(DecodeError::Incomplete)?;
+		if !buffers.picture.is_complete() {
 			return Err(DecodeError::Incomplete);
 		}
-		filter.apply(&mut frame)?;
+		let shared = buffers.frames.back_mut().ok_or(DecodeError::Incomplete)?;
+		let frame = Arc::get_mut(shared).ok_or(DecodeError::Incomplete)?;
+		buffers.filter.apply(frame)?;
 		frame.extend();
 		let picture = DecodedPicture {
-			frame: Arc::new(frame),
+			frame: Arc::clone(shared),
 			shown,
 			tag,
 		};
@@ -616,7 +712,7 @@ impl Decoder {
 
 	/// The next picture in output order, if one is ready, borrowed until the next call.
 	pub fn next_picture(&mut self) -> Option<&DecodedPicture> {
-		self.shown = Some(self.out.pop_front()?);
+		self.shown = self.out.pop_front();
 		self.shown.as_ref()
 	}
 
@@ -625,6 +721,11 @@ impl Decoder {
 	pub fn flush(&mut self) {
 		self.out.extend(self.dpb.drain().into_iter().map(|entry| entry.handle));
 		self.tracker.reset();
+		// The DPB is empty. Keep only a frame to show and one to decode into
+		// across streams. Queued and borrowed pictures keep their own Arcs.
+		if let Some(buffers) = &mut self.buffers {
+			buffers.frames.truncate(2);
+		}
 	}
 }
 

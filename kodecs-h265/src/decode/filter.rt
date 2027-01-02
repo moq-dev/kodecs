@@ -81,7 +81,8 @@ pub struct Filter {
     keeps_pcm: bool,
     /// `pps_cb_qp_offset` and `pps_cr_qp_offset`.
     qp_offsets: [i8; 2],
-    /// The deblocked samples of a component.
+    /// One CTU row of deblocked samples with its neighbours above and below, plus
+    /// one stride of slack for the last partial vector in offset_row.
     before: Vec<u8>,
 }
 
@@ -261,8 +262,26 @@ impl Filter {
             across_tiles: params.across_tiles,
             keeps_pcm: params.keeps_pcm,
             qp_offsets: params.qp_offsets,
-            before: if params.sao { zeros(Layout::luma(&grid).len())? } else { Vec::new() },
+            before: if params.sao {
+                zeros(((1usize << grid.log2_size()) + 3) * Layout::luma(&grid).stride() as usize)?
+            } else {
+                Vec::new()
+            },
         })
+    }
+
+    /// Each unit fills its cells before measuring edges. Only neighbours with a turn
+    /// in this picture can contribute an edge across a unit boundary.
+    pub fn restart(&mut self, picture: &Picture)
+        ensures { (self.new.count ≡ 0) × (self.new.known ≡ 0) }
+    {
+        let params = picture.params();
+        self.across_tiles = params.across_tiles;
+        self.keeps_pcm = params.keeps_pcm;
+        self.qp_offsets = params.qp_offsets;
+        self.count = 0;
+        self.known = 0;
+        self.trees.as_mut_slice().fill(Tree::default());
     }
 
     /// Numbers the pictures in a slice's lists, by which those of others differ.
@@ -512,12 +531,28 @@ impl Filter {
         }
         let layout = planes.layout(component != 0);
         let plane = planes.plane_mut(component);
-        ensure(plane.len() <= self.before.len(), "sample_adaptive_offset_enabled_flag")?;
-        let len = plane.len();
-        self.before[..len].copy_from_slice(plane);
+        let stride = layout.stride() as usize;
+        let size = 1usize << (self.grid.log2_size() - (component != 0) as u32);
+        let last = size * stride;
+        let len = last + 3 * stride;
         'rows: for row in 0..self.grid.rows() {
+            // Work in coordinates relative to the row above this band. The plane's
+            // padding covers even a partial bottom CTU and the vector overread.
+            let top = row as usize * size;
+            let Some(base) = layout.at(-(layout.padding() as i32), top as i32 - 1) else { return Err(ParseError::Budget) };
+            ensure(len <= self.before.len(), "sample_adaptive_offset_enabled_flag")?;
+            ensure(base <= plane.len() && len <= plane.len() - base, "slice_segment_address")?;
+            let band = &mut plane[base..base + len];
+            if row == 0 {
+                self.before[..stride].copy_from_slice(&band[..stride]);
+            } else {
+                // The plane already has offsets here. Keep the previous band's
+                // last *deblocked* row for vertical and diagonal edge classes.
+                self.before.copy_within(last..last + stride, 0);
+            }
+            self.before[stride..len].copy_from_slice(&band[stride..]);
             'columns: for column in 0..self.grid.columns() {
-                self.offset_unit(plane, layout, i, column, row)?;
+                self.offset_unit(band, layout, i, column, row)?;
             }
         }
         Ok(())
@@ -567,7 +602,7 @@ impl Filter {
         if stride < 1 || stride > 65536 {
             return Err(ParseError::Budget);
         }
-        let Some(start) = layout.at(left as i32, top as i32) else { return Err(ParseError::Budget) };
+        let start = stride + layout.padding() as usize + left as usize;
         let class = tree.sao.class[component];
         // Where the sample before is: to the left, above, or above and to one side.
         let (across, down) = match class { 0 => (0usize, 1usize), 1 => (1, 0), 2 => (0, 0), _ => (2, 0) };

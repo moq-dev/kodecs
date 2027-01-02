@@ -154,7 +154,8 @@ python3 -m http.server --bind 127.0.0.1 --directory site/dist
 [`BENCHMARKS.md`](BENCHMARKS.md) compares H.264 Baseline and Main compression quality and
 encode speed on 1, 2, 4, and 8 threads. It also reports H.264 decode times, Opus speed and
 RFC 8251 results, stripped native and WebAssembly sizes for H.264, Opus, AAC, AEC,
-MP4, and WebRTC, and the YUV WebAssembly size. Regenerate it on Linux with `nix develop --command just bench-report`.
+MP4, and WebRTC, and the YUV WebAssembly size. To include H.265 native and WebAssembly sizes,
+regenerate the report on Linux with `nix develop --command just bench-report`.
 Nightly holds native and WebAssembly sizes to [`scripts/size-budgets.json`](scripts/size-budgets.json).
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.

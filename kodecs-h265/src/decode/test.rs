@@ -1221,3 +1221,68 @@ fn decoder_api_decodes_picture_with_filters_and_inter() {
 	decoder.flush();
 	assert!(decoder.next_picture().is_some());
 }
+
+/// A partial picture leaves syntax, motion, reconstruction and filter state behind.
+/// Decode another sequence into the same pool and compare every sample with a new decoder.
+#[test]
+fn reuse_after_loss_and_resize() {
+	fn samples(picture: &DecodedPicture) -> Vec<u8> {
+		let planes = picture.planes();
+		[planes.y, planes.cb, planes.cr]
+			.into_iter()
+			.flat_map(PlaneRef::rows)
+			.flatten()
+			.copied()
+			.collect()
+	}
+
+	let mut decoder = Decoder::new();
+	let mut held = Vec::new();
+	for name in [
+		"main_64x64_bframes_10f.h265",
+		"main_64x64_weightp_8f.h265",
+		"main_200x130_wpp_slices_5f.h265",
+		"main_32x32_lossless_2f.h265",
+		"main_64x64_bframes_10f.h265",
+	] {
+		let units = access_units(name);
+		if name == "main_32x32_lossless_2f.h265" {
+			// This range extensions picture cannot replace the Main decoder's buffers.
+			assert_eq!(
+				decoder.decode_access_unit(&annex_b(&units[0]), 99),
+				Err(DecodeError::Unsupported("general_profile_idc"))
+			);
+			continue;
+		}
+		let mut damaged = units[0].clone();
+		// Fail the last slice after the first slice of the two-slice fixture has decoded.
+		let slice = damaged.iter_mut().rev().find(|nalu| kind(nalu) < 32).unwrap();
+		slice.truncate(slice.len() / 2);
+		let loss = decoder.decode_access_unit(&annex_b(&damaged), 99).unwrap();
+		assert!(loss.lost.is_some(), "{name}");
+		assert!(decoder.next_picture().is_none());
+		let mut fresh = Decoder::new();
+		for (tag, unit) in (0..).zip(&units) {
+			let bytes = annex_b(unit);
+			for target in [&mut fresh, &mut decoder] {
+				assert_eq!(target.decode_access_unit(&bytes, tag).unwrap().lost, None);
+			}
+		}
+		fresh.flush();
+		decoder.flush();
+		for index in 0..units.len() {
+			let expected = fresh.next_picture().unwrap();
+			let actual = decoder.next_picture().unwrap();
+			assert_eq!(actual.tag(), expected.tag());
+			assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()));
+			assert_eq!(samples(actual), samples(expected), "{name} picture {index}");
+			if index == 0 {
+				held.push((actual.clone(), samples(expected)));
+			}
+		}
+		assert!(decoder.next_picture().is_none());
+		for (picture, original) in &held {
+			assert_eq!(&samples(picture), original, "a retained output changed");
+		}
+	}
+}

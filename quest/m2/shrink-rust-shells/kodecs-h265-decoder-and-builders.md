@@ -44,10 +44,6 @@ or expanding scope beyond progressive 8-bit 4:2:0 Main profile.
 
 - linux - run `just rattle-prove`, `just bench`, `just reference`, `just ci`, `just miri kodecs-h265`, `just semver kodecs-h265`, and `just rattle-package kodecs-h265`.
 
-## Required
-
-- [h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md) - lands decoder buffer pooling and `avx2-roots` in `decode/decoder.rs` before porting it
-
 ## Related
 
 - [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - extends `VpsBuilder`/`SpsBuilder` and level selection in `kodecs-h265`

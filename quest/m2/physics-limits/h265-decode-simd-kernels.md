@@ -16,8 +16,8 @@ H.265.1 MD5 conformance, `#![total]` / `#![never_panics]` proofs, and `wasm32
 
 Non-goals: multi-threaded WPP/Tile decode (owned by
 [h265-decode-wpp-tile-threading](/quest/m2/physics-limits/h265-decode-wpp-tile-threading.md));
-decoder buffer pooling or `avx2 = "leaves"` size budgets (owned by
-[h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md));
+decoder buffer pooling or `avx2 = "leaves"` size budgets (landed in
+[#1053](https://github.com/moq-dev/kodecs/pull/1053));
 or expanding beyond progressive 8-bit 4:2:0 Main profile.
 
 ## Plan
@@ -69,7 +69,6 @@ or expanding beyond progressive 8-bit 4:2:0 Main profile.
 
 ## Related
 
-- [h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md) - pools decoder buffers and switches `snek.toml` to `avx2 = "leaves"`
 - [h265-decode-wpp-tile-threading](/quest/m2/physics-limits/h265-decode-wpp-tile-threading.md) - adds multi-core WPP/Tile parallelism on top of fast single-thread kernels
 - [rbsp-bitstream-and-cabac-physics](/quest/m2/physics-limits/rbsp-bitstream-and-cabac-physics.md) - speeds up shared CABAC `Engine` and `unescape`
 - [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) - `mir2rs` `dot_pairs` (`pmaddwd`/`pmaddubsw`) and `noalias`/`inbounds`

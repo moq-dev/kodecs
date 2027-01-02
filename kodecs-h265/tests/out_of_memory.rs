@@ -11,6 +11,8 @@ use kodecs_h265::{AccessUnit, DecodeError, Decoder, Nalu, ParseError, Parser, Un
 enum Which {
 	/// Those of at least this many bytes that hold only bytes, such as the payloads of NAL units and the planes.
 	Bytes(usize),
+	/// The payload of a particular slice.
+	Payload(usize),
 	/// Those of at least this many bytes.
 	Large(usize),
 }
@@ -18,6 +20,8 @@ enum Which {
 thread_local! {
 	/// How many of which allocations to allow before the one that fails.
 	static ARMED: Cell<Option<(Which, usize)>> = const { Cell::new(None) };
+	/// Whether the decoder released any picture-sized allocation during the operation.
+	static RELEASED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Failing;
@@ -28,6 +32,7 @@ fn fails(layout: Layout) -> bool {
 		let Some((which, left)) = armed.get() else { return false };
 		let counts = match which {
 			Which::Bytes(least) => layout.align() == 1 && layout.size() >= least,
+			Which::Payload(size) => layout.align() == 1 && layout.size() == size,
 			Which::Large(least) => layout.size() >= least,
 		};
 		if counts {
@@ -49,6 +54,9 @@ unsafe impl GlobalAlloc for Failing {
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		if layout.size() >= LARGE {
+			RELEASED.set(true);
+		}
 		// SAFETY: The pointer and layout came from System above.
 		unsafe { System.dealloc(ptr, layout) }
 	}
@@ -68,9 +76,9 @@ const MAX_BYTES: usize = 1 << 20;
 const STREAM: &[u8] = include_bytes!("data/main_64x64_bframes_10f.h265");
 
 /// The access units of the stream.
-fn access_units() -> Vec<Vec<u8>> {
+fn access_units(stream: &[u8]) -> Vec<Vec<u8>> {
 	let (mut all, mut has_slice) = (vec![Vec::new()], false);
-	let mut units = Units::new(STREAM);
+	let mut units = Units::new(stream);
 	while let Some(nalu) = units.next(MAX_BYTES).unwrap() {
 		let (starts, is_slice) = au_boundary(nalu.data()).unwrap();
 		if starts && has_slice {
@@ -157,7 +165,7 @@ fn receive(decoder: &mut Decoder, pictures: &mut BTreeMap<u64, Vec<u8>>) {
 /// A picture there was no memory for is lost, and the stream decodes from the next IRAP picture as if nothing had happened.
 #[test]
 fn decoder_loses_the_picture() {
-	let units = access_units();
+	let units = access_units(STREAM);
 	let count = units.len() as u64;
 	let mut expected = BTreeMap::new();
 	let mut decoder = Decoder::new();
@@ -214,3 +222,156 @@ fn decoder_loses_the_picture() {
 const SETS: usize = 33;
 /// Over the parameter sets and the reference lists, which the Rust around the core allocates.
 const LARGE: usize = 1 << 14;
+
+/// Lose POC 16 at allocation. POC 24 must still have both references, and must
+/// unwrap to 24 (rather than 8) to find them at deltas -16 and -24.
+#[test]
+fn allocation_failure_preserves_references_but_advances_poc() {
+	// The first three slices of weightp, with new headers. Set log2_max_pic_order_cnt_lsb_minus4
+	// to 0 in the SPS. Keep the original PPS, IDR and CABAC payloads.
+	let bytes = include_bytes!("data/main_64x64_weightp_8f.h265");
+	let mut units = Units::new(bytes);
+	let mut next = || units.next(MAX_BYTES).unwrap().unwrap().data();
+	let _vps = next();
+	let _sps = next();
+	let pps = next();
+	let _sei = next();
+	let idr = next();
+	let intra = &next()[7..];
+	let inter = &next()[17..];
+	let sps: &[u8] = &[
+		0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0, 0x20, 0x81, 5, 0xe5, 0x64, 0x92, 0x4c,
+		0xaf, 1, 0x68, 8, 0, 0, 3, 0, 8, 0, 0, 3, 0, 0xf0, 0x40,
+	];
+	let start: &[u8] = &[0, 0, 1];
+	let zero = [start, sps, start, pps, start, idr].concat();
+	let eight = [start, &[2, 1, 0xdc, 0x14, 0x47, 0x84, 0x30], intra].concat();
+	// This picture's RPS would drop both 0 and 8.
+	let lost = [start, &[2, 1, 0xd8, 0x17, 0xe1, 0x0c], intra].concat();
+	let last = [
+		start,
+		&[
+			2, 1, 0xd4, 0x1c, 0x21, 0x11, 0xf5, 0x33, 0xa0, 0x17, 0xc0, 0x5f, 4, 8, 0x10, 0x26, 0x10, 0xc0,
+		],
+		inter,
+	]
+	.concat();
+	// A damaged payload after a valid header also advances POC. Its RPS
+	// retains both 0 and 8, at deltas -16 and -8.
+	let damaged = [
+		start,
+		&[
+			2, 1, 0xd0, 0x1c, 0x44, 0x47, 0xd4, 0xce, 0x80, 0x5f, 1, 0x7c, 0x10, 0x20, 0x40, 0x98, 0x43,
+		],
+		inter,
+		&[0, 0, 3, 4],
+	]
+	.concat();
+	for oom in [true, false] {
+		let mut decoder = Decoder::new();
+		assert_eq!(decoder.decode_access_unit(&zero, 0).unwrap().lost, None);
+		assert_eq!(decoder.decode_access_unit(&eight, 8).unwrap().lost, None);
+		if oom {
+			let (result, failed) = failing(Which::Large(LARGE), 0, || decoder.decode_access_unit(&lost, 16));
+			assert!(failed);
+			assert_eq!(result.unwrap().lost, Some(DecodeError::Parse(ParseError::OutOfMemory)));
+		} else {
+			assert_eq!(
+				decoder.decode_access_unit(&damaged, 16).unwrap().lost,
+				Some(DecodeError::Parse(ParseError::Invalid(
+					"emulation_prevention_three_byte"
+				)))
+			);
+		}
+		assert_eq!(decoder.decode_access_unit(&last, 24).unwrap().lost, None);
+		decoder.flush();
+		let tags: Vec<_> = std::iter::from_fn(|| decoder.next_picture().map(|p| p.tag())).collect();
+		assert_eq!(tags, [0, 8, 24]);
+	}
+}
+
+/// Repeatedly decode into a released frame. Neither its planes nor the decoder's
+/// other picture-sized allocations should be requested again.
+#[test]
+fn a_warm_decoder_needs_no_picture_sized_allocations() {
+	let units = access_units(STREAM);
+	let mut decoder = Decoder::new();
+	for _ in 0..2 {
+		for (tag, unit) in (0..).zip(&units) {
+			assert_eq!(decoder.decode_access_unit(unit, tag).unwrap().lost, None);
+			while decoder.next_picture().is_some() {}
+		}
+	}
+	for (tag, unit) in (0..).zip(&units) {
+		let (result, failed) = failing(Which::Large(LARGE), 0, || decoder.decode_access_unit(unit, tag));
+		assert!(!failed, "picture {tag}");
+		assert_eq!(result.unwrap().lost, None);
+		while decoder.next_picture().is_some() {}
+	}
+}
+
+/// A stream change must not require enough memory for both grids at once.
+#[test]
+fn flush_trims_spares_and_a_resize_releases_the_old_grid_before_allocating() {
+	let units = access_units(STREAM);
+	let mut decoder = Decoder::new();
+	for (tag, unit) in (0..).zip(&units) {
+		assert_eq!(decoder.decode_access_unit(unit, tag).unwrap().lost, None);
+		while decoder.next_picture().is_some() {}
+	}
+	RELEASED.set(false);
+	decoder.flush();
+	while decoder.next_picture().is_some() {}
+	assert!(RELEASED.get(), "flush kept all the frames alive");
+
+	let resized = access_units(include_bytes!("data/main_200x130_wpp_slices_5f.h265"));
+	RELEASED.set(false);
+	let (result, failed) = failing(Which::Large(LARGE), 0, || decoder.decode_access_unit(&resized[0], 10));
+	assert!(failed);
+	assert_eq!(result.unwrap().lost, Some(DecodeError::Parse(ParseError::OutOfMemory)));
+	assert!(RELEASED.get(), "the incompatible grid survived OOM");
+	assert_eq!(decoder.decode_access_unit(&resized[0], 11).unwrap().lost, None);
+	decoder.flush();
+	let output = decoder.next_picture().unwrap();
+	assert_eq!((output.tag(), output.width(), output.height()), (11, 200, 130));
+	assert!(decoder.next_picture().is_none());
+}
+
+/// C.5.2.2 would drop pictures 0 and 2 for picture 6. Losing its second segment
+/// to OOM must still let picture 1 predict from them and picture 3.
+#[test]
+fn later_segment_oom_preserves_references() {
+	let units = access_units(include_bytes!("data/main_200x130_wpp_slices_5f.h265"));
+	let mut lost = Vec::new();
+	let mut segments = Units::new(&units[1]);
+	let mut lengths = Vec::new();
+	while let Some(segment) = segments.next(MAX_BYTES).unwrap() {
+		if segment.is_slice() {
+			let mut bytes = segment.data().to_vec();
+			// Change slice_pic_order_cnt_lsb from 3 to 6 in both independent
+			// segments while retaining their single reference at delta -3.
+			if lengths.is_empty() {
+				bytes[3] ^= (3 ^ 6) << 3;
+			} else {
+				bytes[4] ^= (3 ^ 6) << 5;
+			}
+			lengths.push(bytes.len());
+			lost.extend([0, 0, 1]);
+			lost.extend(bytes);
+		}
+	}
+	assert_eq!(lengths.len(), 2);
+	assert!(lengths[1] > lengths[0]);
+	let mut decoder = Decoder::new();
+	for (tag, unit) in [0, 3, 2].into_iter().zip(&units) {
+		assert_eq!(decoder.decode_access_unit(unit, tag).unwrap().lost, None);
+	}
+	// Fail only a copy of the second segment's payload.
+	let (result, failed) = failing(Which::Payload(lengths[1]), 0, || decoder.decode_access_unit(&lost, 6));
+	assert!(failed);
+	assert_eq!(result.unwrap().lost, Some(DecodeError::Parse(ParseError::OutOfMemory)));
+	assert_eq!(decoder.decode_access_unit(&units[3], 1).unwrap().lost, None);
+	decoder.flush();
+	let tags: Vec<_> = std::iter::from_fn(|| decoder.next_picture().map(|p| p.tag())).collect();
+	assert_eq!(tags, [0, 1, 2, 3]);
+}
