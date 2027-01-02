@@ -51,3 +51,27 @@ fn matches_unescape() {
 	}
 	assert!(ok > 1000 && err > 1000, "{ok} unescaped, {err} refused");
 }
+
+/// Long nonzero runs either side of an escape, including a packet boundary
+/// between each pair of its bytes. A bad byte after 00 00 03 ends the prefix.
+#[test]
+fn runs_around_escape() {
+	let run = [7; 65];
+	for after in 0..=4 {
+		let payload = [run.as_slice(), &[0, 0, 3, after], &run].concat();
+		for split in 0..=payload.len() {
+			let mut reader = Unescaper::default();
+			let mut out = Vec::new();
+			let result = reader
+				.push(&payload[..split], &mut out)
+				.and_then(|()| reader.push(&payload[split..], &mut out));
+			if after == 4 {
+				assert_eq!(result, Err(crate::Error::Range));
+				assert_eq!(out, [run.as_slice(), &[0, 0]].concat());
+			} else {
+				assert_eq!(result, Ok(()));
+				assert_eq!(out, [run.as_slice(), &[0, 0, after], &run].concat());
+			}
+		}
+	}
+}

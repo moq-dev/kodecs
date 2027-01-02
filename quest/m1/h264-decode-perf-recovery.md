@@ -52,12 +52,41 @@ Decided 2027-01-01 (agent, [PR #1019](https://github.com/moq-dev/kodecs/pull/101
   stream on the same host, still above 806M at `894d2e3f`. Keep this quest
   and #937 open until the remaining gap is closed.
 
+Decided 2027-01-01 (agent, [PR #1059](https://github.com/moq-dev/kodecs/pull/1059)):
+
+- ✅ Filter 16 lines together, pair Cb and Cr when their QP offsets agree,
+  copy nonzero NAL runs, keep CABAC registers local and reduce CAVLC and
+  inter reconstruction work. Against `28e41f84`, AVX2 deblocking fell from
+  418M to 213M Callgrind instructions on BA1 and 1,399M to 701M on 1080p.
+  The later ports had opposite net effects on BA1. Retired instructions
+  rose from 1,472M to 1,597M at #837 and fell from 1,597M to 1,506M at #899.
+- Retired user instructions per whole stream, in millions, on one pinned
+  Intel Core Ultra 7 270K Plus core (median of six interleaved measurements).
+  The last column compares interleaved Swole wall times against the pre-port
+  build on that same shared host. See #1059 for ranges and comparisons.
+
+  | Stream | `894d2e3f` | `28e41f84` | #1059 | Pre-port → #1059 (ms) |
+  | --- | ---: | ---: | ---: | ---: |
+  | BA1_FT_C | 807.45 | 1193.55 | 874.69 | 40.15 → 44.94 |
+  | HCAFR4_HHI_A | 340.58 | 390.91 | 341.50 | 29.31 → 29.61 |
+  | nvenc-camera-baseline-720p | 1333.98 | 1829.96 | 1390.15 | 75.90 → 82.25 |
+  | nvenc-camera-high-1080p | 3771.00 | 4678.15 | 3774.56 | 236.71 → 255.50 |
+
 1. **Recover the remaining decode time**:
    - Compare against both `894d2e3f` and current main on the same host.
-     Reprofile deblocking (including separate Cb and Cr passes), CABAC/CAVLC
-     residual parsing, macroblock reconstruction, motion compensation and
-     slice coordination. Include `7787a478` (#837) and `ff145dd4` (#899)
-     when isolating the later ports.
+     Keep #937 open until timing parity is verified. The two Baseline clips
+     still retire 8.3% and 4.2% more instructions than the pre-port build.
+     The High camera clip is within 0.1% by instructions but still takes
+     longer in the interleaved run.
+   - Remeasure after [Snek #989](https://github.com/kixel-ai/snek/issues/989)
+     and a pin with [Snek #927](https://github.com/kixel-ai/snek/pull/927).
+     The pinned pack emits four redundant clamps per 16-byte store (12.4M
+     instructions on BA1, 17.8M on 720p and 35.6M on 1080p). Check that
+     `filter_edge` stays inlined in AVX2 `deblock` with and without the
+     harness's `internals` feature. These costs explain only part of the gap.
+     Profile the remaining AVX2 shuffles, reconstruction, motion compensation
+     and residual parsing. CABAC residuals still take 69% of simulated cycles
+     on HCAFR4, which is already within 0.3% of pre-port instructions.
      A proof-carrying fast-kernel wrapper could not be proved from the existing
      `Area` invariants because they do not establish exact 4/8/16 block widths and
      footprints. Retain those checks.
@@ -102,3 +131,5 @@ Decided 2027-01-01 (agent, [PR #1019](https://github.com/moq-dev/kodecs/pull/101
 - [kixel-ai/snek#894](https://github.com/kixel-ai/snek/pull/894) - profiling study for the later ports
 - [kixel-ai/rattle#257](https://github.com/kixel-ai/rattle/issues/257) - specialize eight-byte interleaves
 - [kixel-ai/snek#977](https://github.com/kixel-ai/snek/issues/977) - investigate lowering half-register shuffles in `mir2rs`
+- [kixel-ai/snek#927](https://github.com/kixel-ai/snek/pull/927) - inline shared AVX2 leaves inside AVX2 callers
+- [kixel-ai/snek#989](https://github.com/kixel-ai/snek/issues/989) - eliminate redundant clamps before saturating packs

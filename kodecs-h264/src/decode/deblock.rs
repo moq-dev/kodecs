@@ -44,25 +44,48 @@ fn macroblock(planes: &mut [Plane; 3], params: &SliceParams, rows: [&Row; 2], at
 		return;
 	}
 	let qps = [current.qp[left], above.qp[col], current.qp[col]];
-	let [cb, cr] = params.chroma_qp_offset;
-	for (plane, offset) in planes.iter_mut().zip([None, Some(cb), Some(cr)]) {
-		// The core takes the footprint from p3 of both outer edges. Plane padding
-		// supplies the margins even at the top left of a picture.
-		let n = if offset.is_some() { 8 } else { 16 };
-		let start = (row * n + PAD - 4) * plane.stride + col * n + PAD - 4;
-		assert!(
-			api::deblock(
-				&mut plane.data[start..],
-				plane.stride,
-				strengths.0,
-				qps,
-				params.alpha_offset,
-				params.beta_offset,
-				offset,
-			),
-			"a padded macroblock"
-		);
+	// Both planes of a pair have the same padded stride. A different QP offset
+	// needs its own set of thresholds and therefore a separate pass.
+	let [y, cb, cr] = planes;
+	filter(y, None, None, at, params, strengths, qps);
+	let [u, v] = params.chroma_qp_offset;
+	if u == v {
+		filter(cb, Some(cr), Some(u), at, params, strengths, qps);
+	} else {
+		filter(cb, None, Some(u), at, params, strengths, qps);
+		filter(cr, None, Some(v), at, params, strengths, qps);
 	}
+}
+
+#[inline(always)]
+fn filter(
+	plane: &mut Plane,
+	second: Option<&mut Plane>,
+	offset: Option<i32>,
+	[col, row]: [usize; 2],
+	params: &SliceParams,
+	strengths: strength::Strengths,
+	qps: [i8; 3],
+) {
+	let n = if offset.is_some() { 8 } else { 16 };
+	let start = (row * n + PAD - 4) * plane.stride + col * n + PAD - 4;
+	let other = second.map_or(&mut [][..], |p| {
+		assert_eq!(p.stride, plane.stride);
+		&mut p.data[start..]
+	});
+	assert!(
+		api::deblock(
+			&mut plane.data[start..],
+			other,
+			plane.stride,
+			strengths.0,
+			qps,
+			params.alpha_offset,
+			params.beta_offset,
+			offset,
+		),
+		"a padded macroblock"
+	);
 }
 
 /// Single-edge entry points for the kernel benchmarks and differential tests.
@@ -74,7 +97,14 @@ impl Edge {
 
 	pub(crate) fn luma(self, data: &mut [u8], origin: usize, stride: usize, horizontal: bool) {
 		let start = origin - if horizontal { 4 * stride } else { 4 };
-		assert!(api::filter_edge(&mut data[start..], stride, horizontal, false, self));
+		assert!(api::filter_edge(
+			&mut data[start..],
+			&mut [],
+			stride,
+			horizontal,
+			false,
+			self
+		));
 	}
 
 	pub(crate) fn chroma<const N: usize, const PLANES: usize>(
@@ -84,11 +114,13 @@ impl Edge {
 		stride: usize,
 		horizontal: bool,
 	) {
+		assert!(matches!(PLANES, 1 | 2));
 		assert_eq!(N, 8 * PLANES);
 		let start = origin - if horizontal { 4 * stride } else { 4 };
-		for data in planes {
-			assert!(api::filter_edge(&mut data[start..], stride, horizontal, true, self));
-		}
+		let mut planes = planes.into_iter();
+		let first = &mut planes.next().unwrap()[start..];
+		let other = planes.next().map_or(&mut [][..], |p| &mut p[start..]);
+		assert!(api::filter_edge(first, other, stride, horizontal, true, self));
 	}
 }
 

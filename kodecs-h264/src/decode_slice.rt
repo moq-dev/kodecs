@@ -13,6 +13,8 @@ use crate::error::Error;
 use crate::intra::{Edges, block_edges, predict};
 use crate::reader::Reader;
 use crate::slice::SliceType;
+use core::slice::copy_chunk_at;
+use std::simd::prelude::*;
 
 /// How far a slice's data has decoded.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -206,6 +208,10 @@ fn decode_cavlc(
     let total = grid.width * grid.height;
     let p = config.kind != SliceType::I;
     let mut mb = Mb::new();
+    // The byte slice stays fixed for this call. On a packet boundary the
+    // cursor keeps the position of the last complete syntax element.
+    let mut reader = None;
+    let contexts = Contexts::new();
     // Each two steps but the last decode a macroblock.
     for _ in 0..2 * total + 2 {
         // Past the picture's last macroblock, only its stop bit is checked before the picture goes out; whatever follows it is
@@ -221,8 +227,12 @@ fn decode_cavlc(
                 Some(true) => state.check = false,
             }
         }
-        let mut r = Reader::new(rbsp)?;
-        r.skip(state.pos)?;
+        if reader.is_none() {
+            let mut r = Reader::new(rbsp)?;
+            r.skip(state.pos)?;
+            reader = Some(r);
+        }
+        let Some(r) = reader.as_mut() else { return Err(Error::Range); };
         // Until the slice is whole, a failed read may have run past the data so far, or matched no code against the zeros a
         // peek reads there, so it waits for more.
         if p && state.run {
@@ -241,8 +251,8 @@ fn decode_cavlc(
         }
         let around = Around::new(grid, config.first, *addr).ok_or(Error::Range)?;
         let (left, top) = neighbour_totals(
-            match around.a { Some(n) => mbs.neighbours.get(n).copied(), None => None },
-            match around.b { Some(n) => mbs.neighbours.get(n).copied(), None => None },
+            match around.a { Some(n) => mbs.neighbours.get(n), None => None },
+            match around.b { Some(n) => mbs.neighbours.get(n), None => None },
         );
         let context = MbContext {
             p,
@@ -254,10 +264,10 @@ fn decode_cavlc(
             left,
             top,
         };
-        if let Err(err) = parse_mb(&mut r, &context, &mut mb) {
+        if let Err(err) = parse_mb(r, &context, &mut mb) {
             return if complete { Err(err) } else { Ok(Progress::More) };
         }
-        reconstruct(config, grid, planes, motion, mbs, &around, &mb, &Contexts::new(), last)?;
+        reconstruct(config, grid, planes, motion, mbs, &around, &mb, &contexts, last)?;
         *addr = addr.saturating_add(1);
         state.advance(r.position(), true, true);
     }
@@ -363,8 +373,8 @@ fn skip(
         total: [0; 24],
         mvd: [[[0; 2]; 16]; 2],
     };
-    let uniform = store_motion(config, motion, around.addr, false, &now)?;
-    store(mbs, around.addr, config.index, false, last.qp, 0, uniform || !b, left)
+    let uniform = store_motion(config, motion, around.addr, false, !b, &now)?;
+    store(mbs, around.addr, config.index, false, last.qp, 0, uniform, left)
 }
 
 /// Predicts and reconstructs a parsed macroblock.
@@ -412,8 +422,7 @@ fn reconstruct(
         total: mb.total,
         mvd: contexts.mvd,
     };
-    let uniform = store_motion(config, motion, around.addr, intra, &now)?;
-    let uniform = mb.kind == MbKind::Inter16x16 || uniform;
+    let uniform = store_motion(config, motion, around.addr, intra, mb.kind == MbKind::Inter16x16, &now)?;
     store(mbs, around.addr, config.index, mb.transform_8x8, if pcm { 0 } else { last.qp }, luma, uniform, left)
 }
 
@@ -442,7 +451,7 @@ fn store(
 /// single one, which direct prediction often gives.
 #[inline(always)]
 fn store_motion(
-    config: &SliceConfig<'_>, motion: &mut Motion, addr: usize, intra: bool, now: &MbMotion,
+    config: &SliceConfig<'_>, motion: &mut Motion, addr: usize, intra: bool, whole: bool, now: &MbMotion,
 ) -> Result<bool, Error> {
     let mut ids = [[0u64; 4]; 2];
     let mut uniform = !intra;
@@ -460,7 +469,8 @@ fn store_motion(
     *motion.mv.get_mut(addr).ok_or(Error::Range)? = now.mv;
     *motion.ref_idx.get_mut(addr).ok_or(Error::Range)? = now.ref_idx;
     *motion.refs.get_mut(addr).ok_or(Error::Range)? = ids;
-    Ok(uniform && same_vectors(&now.mv[0]) && same_vectors(&now.mv[1]))
+    // P_Skip and Inter16x16 have just one partition by construction.
+    Ok(whole || uniform && same_vectors(&now.mv[0]) && same_vectors(&now.mv[1]))
 }
 
 /// The id of a list's entry, or 0 without one.
@@ -471,9 +481,12 @@ fn id(config: &SliceConfig<'_>, l: usize, r: i8) -> u64 {
 
 /// The 4x4 blocks holding coefficients, a bit each, from their counts in `Mb::total`'s order.
 fn coded(total: &[u8; 24]) -> u32 {
-    let mut coded = 0u32;
-    for i in 0..24 { coded |= (if total[i] != 0 { 1u32 } else { 0 }) << i; }
-    coded
+    // The two full-width loads overlap by eight luma blocks. Those bits
+    // agree in both masks, leaving the eight chroma blocks at bits 16..23.
+    let first = u8x16::from_array(copy_chunk_at(total, 0));
+    let last = u8x16::from_array(copy_chunk_at(total, 8));
+    let zero = u8x16::splat(0);
+    first.simd_ne(zero).to_bitmask() as u32 | (last.simd_ne(zero).to_bitmask() as u32) << 8
 }
 
 /// Copies an `I_PCM` macroblock's samples into the picture.
@@ -663,9 +676,15 @@ fn inter_residual(
     }
     if coded & 0xffff == 0 { return Ok(()); }
     let factors = Factors4::new(&config.list4(false, 0), qp);
-    for blk in 0..16usize {
+    // Swap bits 1 and 2 of each raster index to visit only coded
+    // blocks, still in luma4x4BlkIdx order (6.4.3).
+    let swap = (coded ^ (coded >> 2)) & 0x0c0c;
+    let mut pending = (coded & 0xffff) ^ swap ^ (swap << 2);
+    for _ in 0..16usize {
+        if pending == 0 { break; }
+        let blk = (pending.trailing_zeros() % 16) as usize;
+        pending &= pending - 1;
         let at = raster(blk);
-        if coded >> at & 1 == 0 { continue; }
         factors.add(&mb.luma[blk], None, from(planes.y, start + 4 * (at / 4 * stride + at % 4))?, stride)?;
     }
     Ok(())

@@ -267,7 +267,16 @@ fn packed_strengths() {
 			for row in &mut plane[4..] {
 				row[..8].copy_from_slice(&line);
 			}
-			assert!(api::deblock(plane.as_flattened_mut(), 20, masks, [51; 3], 0, 0, None));
+			assert!(api::deblock(
+				plane.as_flattened_mut(),
+				&mut [],
+				20,
+				masks,
+				[51; 3],
+				0,
+				0,
+				None
+			));
 			for (i, quarter) in plane[4..].as_chunks::<4>().0.iter().enumerate() {
 				let bs = if masks[3] != 0 {
 					4
@@ -294,7 +303,7 @@ fn edges_take_their_qp() {
 
 fn check_edges_take_their_qp() {
 	let mut rng = Rng::new(9);
-	for _ in 0..5_000 {
+	for case in 0..5_000 {
 		let mut motion = Motion::new();
 		motion.reset_motion(4).unwrap();
 		motion.intra[3] = rng.below(4) == 0;
@@ -306,11 +315,13 @@ fn check_edges_take_their_qp() {
 		}
 		mbs.transform_8x8[3] = rng.below(2) == 0;
 		let mut offset = || 2 * rng.below(13) as i32 - 12;
+		let cb = offset();
+		let cr = if case % 2 == 0 { cb } else { offset() };
 		let params = SliceParams {
 			disable: 0,
 			alpha_offset: offset(),
 			beta_offset: offset(),
-			chroma_qp_offset: [offset(), offset()],
+			chroma_qp_offset: [cb, cr],
 		};
 		let mut planes = [
 			Plane::allocate(32, 32).unwrap(),
@@ -368,15 +379,56 @@ fn rejects_without_writing() {
 	] {
 		assert!(!api::filter_edge(
 			&mut samples[..need - 1],
+			&mut [],
 			20,
 			horizontal,
 			chroma,
 			edge
 		));
-		assert!(!api::filter_edge(&mut samples, usize::MAX, horizontal, chroma, edge));
+		assert!(!api::filter_edge(
+			&mut samples,
+			&mut [],
+			usize::MAX,
+			horizontal,
+			chroma,
+			edge
+		));
 	}
-	assert!(!api::deblock(&mut samples[..399], 20, [1; 4], [40; 3], 0, 0, None));
+	assert!(!api::deblock(
+		&mut samples[..399],
+		&mut [],
+		20,
+		[1; 4],
+		[40; 3],
+		0,
+		0,
+		None
+	));
+	// Reject a short second plane before either plane changes.
+	let mut other = before;
+	for horizontal in [false, true] {
+		assert!(!api::filter_edge(&mut samples, &mut other, 20, horizontal, false, edge));
+		assert!(!api::filter_edge(
+			&mut samples,
+			&mut other[..147],
+			20,
+			horizontal,
+			true,
+			edge
+		));
+	}
+	assert!(!api::deblock(
+		&mut samples,
+		&mut other[..231],
+		20,
+		[1; 4],
+		[40; 3],
+		0,
+		0,
+		Some(0)
+	));
 	assert_eq!(samples, before);
+	assert_eq!(other, before);
 	assert!(api::edge([0, 0, 4, 0], 40, 40).is_none());
 	assert!(api::edge([5; 4], 40, 40).is_none());
 	assert!(api::edge([4; 4], 52, 40).is_none());

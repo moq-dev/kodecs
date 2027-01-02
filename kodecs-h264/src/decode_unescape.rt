@@ -1,5 +1,6 @@
 //! Emulation prevention removal as a NAL unit arrives (7.4.1).
-use crate::error::Error;
+use crate::error::{extend, Error};
+use core::slice::words::find_byte;
 
 /// A run longer than two zeros can only be trailing_zero_8bits. Leave it
 /// pending until a nonzero byte proves the sequence invalid.
@@ -18,6 +19,7 @@ impl Unescaper {
         if out.try_reserve(bytes.len().saturating_add(2)).is_err() { return Err(Error::OutOfMemory); }
         let mut at = 0;
         while at < bytes.len() {
+            let start = at;
             let byte = bytes[at];
             at += 1;
             if byte == 0 {
@@ -31,7 +33,13 @@ impl Unescaper {
                 if self.zeros > 0 { append(out, 0)?; }
                 if self.zeros == 2 { append(out, 0)?; }
                 self.zeros = 0;
-                if !self.three { append(out, byte)?; }
+                if !self.three {
+                    // This nonzero byte finished any pending escape. Until the
+                    // next zero every byte is payload and leaves the state clear.
+                    let end = run_end(bytes, at);
+                    extend(out, &bytes[start..end])?;
+                    at = end;
+                }
             }
         }
         Ok(())
@@ -42,4 +50,16 @@ impl Unescaper {
 #[inline(always)]
 fn append(out: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
     if out.push_within_capacity(byte).is_err() { Err(Error::OutOfMemory) } else { Ok(()) }
+}
+
+/// The next zero or the end of the piece.
+#[inline(always)]
+fn run_end(bytes: &[u8], at: usize) -> usize
+    requires { at ≤ length bytes.now }
+    ensures { (at ≤ result) × (result ≤ length bytes.now) }
+{
+    match find_byte(0, &bytes[at..]) {
+        Some(skip) => at + skip,
+        None => bytes.len(),
+    }
 }

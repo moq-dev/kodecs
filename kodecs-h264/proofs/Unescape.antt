@@ -15,7 +15,7 @@ pub decode_unescape-impl-Unescaper-push-loop-at-init {𝓁} : decode_unescape-im
 decode_unescape-impl-Unescaper-push-loop-at-init known = grind_qf
 
 pub decode_unescape-impl-Unescaper-push-loop-at-preserved {𝓁} : decode_unescape-impl-Unescaper-push-loop-at-preserved-goal {𝓁}
-decode_unescape-impl-Unescaper-push-loop-at-preserved known = grind_qf
+decode_unescape-impl-Unescaper-push-loop-at-preserved known = grind
 
 pub decode_unescape-impl-Unescaper-push-loop-at-smaller {𝓁} : decode_unescape-impl-Unescaper-push-loop-at-smaller-goal {𝓁}
-decode_unescape-impl-Unescaper-push-loop-at-smaller known = grind_qf
+decode_unescape-impl-Unescaper-push-loop-at-smaller known = grind

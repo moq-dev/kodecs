@@ -110,7 +110,7 @@ impl Mbs {
 
 /// Last column of the left macroblock and last row of the top macroblock,
 /// luma followed by both 4:2:0 chroma components. -1 means unavailable.
-pub fn neighbour_totals(left: Option<MbNeighbour>, top: Option<MbNeighbour>) -> ([i8; 8], [i8; 8]) {
+pub fn neighbour_totals(left: Option<&MbNeighbour>, top: Option<&MbNeighbour>) -> ([i8; 8], [i8; 8]) {
     let a = match left {
         Some(n) => [
             n.total[3].cast_signed(), n.total[7].cast_signed(), n.total[11].cast_signed(), n.total[15].cast_signed(),

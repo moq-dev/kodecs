@@ -20,7 +20,7 @@ pub fn class_for_nc(nc: i32) -> usize {
 
 /// Decode one prefix of at most 16 bits. Lookahead pads missing bits with
 /// zeros. Only the final skip consumes bits, so truncation preserves position.
-#[inline]
+#[inline(always)]
 pub fn vlc(reader: &mut Reader<'_>, table: usize) -> Result<usize, Error>
     ensures { (n : _) → result ≡ Ok n → n < 256 }
 {
@@ -49,7 +49,8 @@ fn level_value(reader: &mut Reader<'_>, suffix: u32, first: bool, extended: bool
         if reader.flag()? {
             let size = if prefix == 14 && suffix == 0 { 4 }
                 else if prefix >= 15 { prefix - 3 } else { suffix };
-            let mut code = ((prefix.min(15) as u64) << suffix).checked_add(reader.bits(size)? as u64).ok_or(Error::Range)?;
+            let bits = if size == 0 { 0 } else { reader.bits(size)? as u64 };
+            let mut code = ((prefix.min(15) as u64) << suffix).checked_add(bits).ok_or(Error::Range)?;
             if prefix >= 15 && suffix == 0 { code = code.checked_add(15).ok_or(Error::Range)?; }
             if prefix >= 16 { code = code.checked_add((1u64 << (prefix - 3)).checked_sub(4096).ok_or(Error::Range)?).ok_or(Error::Range)?; }
             if first { code = code.checked_add(2).ok_or(Error::Range)?; }

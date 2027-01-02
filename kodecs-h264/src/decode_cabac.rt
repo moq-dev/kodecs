@@ -461,38 +461,46 @@ impl<'a> CabacEngine<'a> {
         if sig > CONTEXTS || end > CONTEXTS - sig || last > CONTEXTS || end > CONTEXTS - last {
             return Err(Error::Range);
         }
+        // The engine cannot terminate in residual_block_cabac. Keep its
+        // arithmetic registers local across the map and all level bins.
+        let Some(mut arith) = self.arith.take() else { return Err(Error::Range); };
         let mut found = Positions::<16>::new();
         let mut i = 0usize;
         let mut ended = false;
         while i < end {
-            if self.decision(sig + i) {
+            if arith.decision(&mut self.ctx[sig + i]) {
                 found.push(i as u8);
-                if self.decision(last + i) { ended = true; break; }
+                if arith.decision(&mut self.ctx[last + i]) { ended = true; break; }
             }
             i += 1;
         }
         if !ended { found.push(end as u8); }
-        self.levels(&found, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff)
+        let result = self.levels(&mut arith, &found, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff);
+        self.arith = Some(arith);
+        result
     }
 
 	/// Luma 8x8 residual, whose `coded_block_flag` is inferred to be 1 in 4:2:0 (7.3.5.3.3), into
 	/// `coeff` in raster order, which the caller zeroed.
     pub fn residual8x8(&mut self, coeff: &mut [i32]) -> Result<(), Error> {
         if coeff.len() < 64 { return Err(Error::Range); }
+        let Some(mut arith) = self.arith.take() else { return Err(Error::Range); };
         let mut found = Positions::<64>::new();
         let mut i = 0usize;
         let mut ended = false;
         while i < 63 {
             let sig = SIGNIFICANT_8X8[i] as usize;
             let last = LAST_8X8[i] as usize;
-            if self.decision(TRANSFORM_8X8 + 3 + (sig & 15)) {
+            if arith.decision(&mut self.ctx[TRANSFORM_8X8 + 3 + (sig & 15)]) {
                 found.push(ZIGZAG_8X8[i]);
-                if self.decision(TRANSFORM_8X8 + 3 + 15 + (last & 15)) { ended = true; break; }
+                if arith.decision(&mut self.ctx[TRANSFORM_8X8 + 3 + 15 + (last & 15)]) { ended = true; break; }
             }
             i += 1;
         }
         if !ended { found.push(63); }
-        self.levels(&found, TRANSFORM_8X8 + 27, false, coeff)?;
+        let result = self.levels(&mut arith, &found, TRANSFORM_8X8 + 27, false, coeff);
+        self.arith = Some(arith);
+        result?;
         Ok(())
     }
 
@@ -500,10 +508,9 @@ impl<'a> CabacEngine<'a> {
 	/// how many.
 	#[inline(always)]
     fn levels<const N: usize>(
-        &mut self, found: &Positions<N>, base: usize, chroma_dc: bool, coeff: &mut [i32],
+        &mut self, arith: &mut Registers<'a>, found: &Positions<N>, base: usize, chroma_dc: bool, coeff: &mut [i32],
     ) -> Result<u8, Error> {
         if N == 0 || N > 64 || found.count > N || coeff.len() < N || base > 303 { return Err(Error::Range); }
-        let Some(arith) = self.arith.as_mut() else { return Err(Error::Range); };
         let mut first: usize = 1;
         let mut rest: usize = 5;
         let limit: usize = if chroma_dc { 8 } else { 9 };

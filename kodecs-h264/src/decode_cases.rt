@@ -275,7 +275,7 @@ pub fn decode_cases(script: &[u8]) -> u64 {
         total: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
         mvd: [[[0; 2]; 16]; 2],
     };
-    let (left, top) = decode_state::neighbour_totals(Some(neighbour), Some(neighbour));
+    let (left, top) = decode_state::neighbour_totals(Some(&neighbour), Some(&neighbour));
     for i in 0..8 {
         hash.add(signed_code(left[i] as i32));
         hash.add(signed_code(top[i] as i32));

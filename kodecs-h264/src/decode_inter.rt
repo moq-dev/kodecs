@@ -212,6 +212,7 @@ pub fn inter(
 }
 
 /// Sub-partition `s` of partition `i`, which is `part`: its motion vectors (8.4.1), recorded in `now`, and its prediction.
+#[inline(always)]
 fn partition(
     config: &SliceConfig<'_>, grid: &Grid, motion: &Motion, planes: &mut Planes<'_>, around: &Around, mb: &Mb,
     now: &mut MbMotion, part: Part, i: usize, s: usize, shape: Shape,

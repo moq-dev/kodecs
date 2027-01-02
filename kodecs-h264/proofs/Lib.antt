@@ -9,7 +9,7 @@ from Rattle.kodecs_h264.crate.proofs.Frames use
 from Rattle.kodecs_h264.crate.proofs.Orders use
     place_next, length_place, length_same, refer_initial, refer_take, refer_moved, length_moved, found_short, found_long
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next, written_next
-from native.List use get_elem?-eq-none, take-take, take_of_length-le
+from native.List use elements, get_elem?-eq-none, take-take, take_of_length-le
 from Rattle.alloc.specs.Lemmas.Rules use joining
 
 pub mod Blend
@@ -42,6 +42,7 @@ pub mod Unescape
 pub mod DecodeCabac
 
 pub ruleset default_tactic = (auto)
+pub ruleset decode_unescape-default_tactic = (with_powers, elements)
 pub ruleset luma-default_tactic = (with_powers, lanes)
 pub ruleset chroma-default_tactic = (with_powers, lanes, weighted)
 pub ruleset blend-default_tactic = (with_powers, lanes)

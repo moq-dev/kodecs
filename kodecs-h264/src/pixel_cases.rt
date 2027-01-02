@@ -20,7 +20,7 @@ pub fn pixel_cases(script: &[u8]) -> u64 {
         &mv, &refs, [0, 1, 2],
     ) else { return 0; };
     let offset = if size == 0 { Some(2) } else { None };
-    if !deblock::deblock(&mut data, 20, masks, [40, 36, 38], 2, 2, offset) { return 0; }
+    if !deblock::deblock(&mut data, &mut [], 20, masks, [40, 36, 38], 2, 2, offset) { return 0; }
     for sample in data { hash = (hash ^ sample as u64).wrapping_mul(0x100000001b3); }
     hash
 }
