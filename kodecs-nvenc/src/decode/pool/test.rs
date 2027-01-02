@@ -49,8 +49,13 @@ fn a_prewarmed_decoder_serves_one_stream_after_another() {
 	driver(|driver| {
 		let info = &driver.created[0];
 		assert_eq!(
-			(info.ulMaxWidth, info.ulMaxHeight, info.ulNumDecodeSurfaces),
-			(128, 64, 20)
+			(
+				info.ulMaxWidth,
+				info.ulMaxHeight,
+				info.ulNumDecodeSurfaces,
+				info.ulNumOutputSurfaces
+			),
+			(128, 64, 20, 3)
 		);
 		assert_eq!(driver.surfaces, 20);
 	});

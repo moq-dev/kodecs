@@ -3,7 +3,7 @@
 
 use std::{
 	cell::Cell,
-	collections::BTreeMap,
+	collections::{BTreeMap, BTreeSet},
 	ptr::NonNull,
 	sync::{
 		Arc, Mutex,
@@ -14,15 +14,29 @@ use std::{
 use cudarc::driver::sys::{CUDA_MEMCPY2D, CUcontext, CUevent, CUmemorytype, CUstream};
 
 use super::Status;
-use super::{Buffer, Device, Error, Raw, Size, lock};
+use super::{Buffer, Device, Error, Raw, Size, Stream, lock};
 
 /// The context every mock device has unless [`Mock::other`] gives it another.
 pub(crate) const CONTEXT: CUcontext = std::ptr::without_provenance_mut(0xc0de);
 
-const STREAM: CUstream = std::ptr::without_provenance_mut(0x57);
+/// Process-unique handles so an event or stream from one mock device never collides with another's.
+static NEXT_STREAM: AtomicUsize = AtomicUsize::new(0x100);
+static NEXT_EVENT: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
 	static CURRENT: Cell<CUcontext> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Lifecycle state of one mock CUDA event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventState {
+	/// Created or synchronized; safe to record or destroy.
+	Idle,
+	/// Recorded on a stream and not yet synchronized; `waiters` streams have waited on it.
+	/// Re-recording or destroying in this state is a bug.
+	Pending { waiters: usize },
+	/// A driver call on this event failed; cannot be re-recorded or waited on, may only be destroyed.
+	Failed,
 }
 
 pub(crate) struct Mock {
@@ -41,16 +55,18 @@ pub(crate) struct Memory {
 	pub(crate) allocated: usize,
 	/// Streams created and not destroyed.
 	pub(crate) streams: usize,
-	/// Events created and not destroyed, and whether each was recorded.
-	pub(crate) events: BTreeMap<usize, bool>,
-	created_events: usize,
+	live_streams: BTreeSet<usize>,
+	/// Events created and not destroyed, with their lifecycle states.
+	pub(crate) events: BTreeMap<usize, EventState>,
+	/// Total events created on this device.
+	pub(crate) created_events: usize,
 	/// Page-locked allocations not freed, by address, with their sizes.
 	pub(crate) pinned: BTreeMap<usize, (AtomicPtr<u8>, usize)>,
 	/// The streams made to wait for an event, in order.
 	pub(crate) ordered: Vec<usize>,
 	/// The next calls to fail, by name.
 	pub(crate) fail: Vec<&'static str>,
-	/// Fail the bind for unmapping, after the event wait and destruction succeeded.
+	/// Fail the bind for unmapping, after the event wait succeeded.
 	pub(crate) fail_bind_after_event: bool,
 	/// Panic in the next copy.
 	pub(crate) panic: bool,
@@ -166,17 +182,7 @@ impl Mock {
 	}
 
 	fn call(&self, name: &'static str) -> Result<(), Error> {
-		let mut memory = lock(&self.memory);
-		match memory.fail.iter().position(|call| *call == name) {
-			Some(index) => {
-				memory.fail.remove(index);
-				Err(Error::Call {
-					call: name,
-					status: Status(999),
-				})
-			}
-			None => Ok(()),
-		}
+		lock(&self.memory).fail_if(name)
 	}
 }
 
@@ -189,6 +195,23 @@ unsafe fn free_pinned(address: AtomicPtr<u8>, len: usize) {
 }
 
 impl Memory {
+	fn fail_if(&mut self, name: &'static str) -> Result<(), Error> {
+		match self.fail.iter().position(|call| *call == name) {
+			Some(index) => {
+				self.fail.remove(index);
+				Err(Error::Call {
+					call: name,
+					status: Status(999),
+				})
+			}
+			None => Ok(()),
+		}
+	}
+
+	fn owns_stream(&self, stream: CUstream) -> bool {
+		stream == Stream::DEFAULT || stream == Stream::PER_THREAD || self.live_streams.contains(&stream.addr())
+	}
+
 	/// The `len` bytes at `address`, which must all lie in one allocation.
 	fn bytes(&mut self, address: u64, len: usize) -> &mut [u8] {
 		let (base, bytes) = self
@@ -243,13 +266,23 @@ impl Device for Mock {
 	}
 
 	unsafe fn create_stream(&self) -> Result<CUstream, Error> {
-		self.call("create_stream")?;
-		lock(&self.memory).streams += 1;
-		Ok(STREAM)
+		assert!(self.is_current(), "created a stream in the wrong CUDA context");
+		let mut memory = lock(&self.memory);
+		memory.fail_if("create_stream")?;
+		let stream = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
+		memory.live_streams.insert(stream);
+		memory.streams += 1;
+		Ok(std::ptr::without_provenance_mut(stream))
 	}
 
-	unsafe fn destroy_stream(&self, _: CUstream) {
-		lock(&self.memory).streams -= 1;
+	unsafe fn destroy_stream(&self, stream: CUstream) {
+		assert!(self.is_current(), "destroyed a stream in the wrong CUDA context");
+		let mut memory = lock(&self.memory);
+		assert!(
+			memory.live_streams.remove(&stream.addr()),
+			"destroyed an unknown stream"
+		);
+		memory.streams -= 1;
 	}
 
 	unsafe fn copy(&self, copy: &CUDA_MEMCPY2D, _: CUstream) -> Result<(), Error> {
@@ -273,48 +306,111 @@ impl Device for Mock {
 	}
 
 	unsafe fn create_event(&self) -> Result<CUevent, Error> {
-		self.call("create_event")?;
+		assert!(self.is_current(), "created an event in the wrong CUDA context");
 		let mut memory = lock(&self.memory);
+		memory.fail_if("create_event")?;
 		memory.created_events += 1;
-		let event = memory.created_events;
-		memory.events.insert(event, false);
+		let event = NEXT_EVENT.fetch_add(1, Ordering::Relaxed);
+		memory.events.insert(event, EventState::Idle);
 		Ok(std::ptr::without_provenance_mut(event))
 	}
 
 	unsafe fn destroy_event(&self, event: CUevent) {
+		assert!(self.is_current(), "destroyed an event in the wrong CUDA context");
 		let mut memory = lock(&self.memory);
-		let destroyed = memory.events.remove(&event.addr());
-		assert!(destroyed.is_some(), "destroyed an unknown event");
-		if std::mem::take(&mut memory.fail_bind_after_event) {
-			memory.fail.push("bind");
+		let destroyed = memory
+			.events
+			.remove(&event.addr())
+			.expect("destroyed an unknown event or one from another CUDA context");
+		if !std::thread::panicking() {
+			assert!(
+				!matches!(destroyed, EventState::Pending { .. }),
+				"destroyed an event before its work finished ({destroyed:?})"
+			);
 		}
 	}
 
-	unsafe fn record_event(&self, event: CUevent, _: CUstream) -> Result<(), Error> {
-		self.call("record_event")?;
-		*lock(&self.memory)
+	unsafe fn record_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {
+		assert!(self.is_current(), "recorded an event in the wrong CUDA context");
+		let mut memory = lock(&self.memory);
+		assert!(
+			memory.owns_stream(stream),
+			"recorded an event on a stream from another CUDA context"
+		);
+		let state = *memory
 			.events
-			.get_mut(&event.addr())
-			.expect("an unknown event") = true;
-		Ok(())
+			.get(&event.addr())
+			.expect("recorded an unknown event or one from another CUDA context");
+		assert_eq!(
+			state,
+			EventState::Idle,
+			"re-recorded an event that is not idle ({state:?})"
+		);
+		match memory.fail_if("record_event") {
+			Ok(()) => {
+				memory.events.insert(event.addr(), EventState::Pending { waiters: 0 });
+				Ok(())
+			}
+			Err(error) => {
+				memory.events.insert(event.addr(), EventState::Failed);
+				Err(error)
+			}
+		}
 	}
 
 	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error> {
+		assert!(self.is_current(), "synchronized an event in the wrong CUDA context");
+		let mut memory = lock(&self.memory);
+		let state = *memory
+			.events
+			.get(&event.addr())
+			.expect("synchronized an unknown event or one from another CUDA context");
 		assert!(
-			lock(&self.memory).events[&event.addr()],
-			"waited for an unrecorded event"
+			matches!(state, EventState::Pending { .. }),
+			"synchronized an event that is not pending ({state:?})"
 		);
-		self.call("synchronize_event")
+		match memory.fail_if("synchronize_event") {
+			Ok(()) => {
+				memory.events.insert(event.addr(), EventState::Idle);
+				if std::mem::take(&mut memory.fail_bind_after_event) {
+					memory.fail.push("bind");
+				}
+				Ok(())
+			}
+			Err(error) => {
+				memory.events.insert(event.addr(), EventState::Failed);
+				Err(error)
+			}
+		}
 	}
 
 	unsafe fn wait_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {
+		assert!(self.is_current(), "waited on an event in the wrong CUDA context");
+		let mut memory = lock(&self.memory);
 		assert!(
-			lock(&self.memory).events[&event.addr()],
-			"waited for an unrecorded event"
+			memory.owns_stream(stream),
+			"waited on an event from a stream of another CUDA context"
 		);
-		self.call("wait_event")?;
-		lock(&self.memory).ordered.push(stream.addr());
-		Ok(())
+		let state = *memory
+			.events
+			.get(&event.addr())
+			.expect("waited on an unknown event or one from another CUDA context");
+		let EventState::Pending { waiters } = state else {
+			panic!("waited for an event that is not pending ({state:?})");
+		};
+		match memory.fail_if("wait_event") {
+			Ok(()) => {
+				memory
+					.events
+					.insert(event.addr(), EventState::Pending { waiters: waiters + 1 });
+				memory.ordered.push(stream.addr());
+				Ok(())
+			}
+			Err(error) => {
+				memory.events.insert(event.addr(), EventState::Failed);
+				Err(error)
+			}
+		}
 	}
 }
 

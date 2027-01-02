@@ -2,6 +2,7 @@ use super::{
 	mock::{API, BOB, Event, Format, WEAVE, decode, driver, panic_in_copy, reset},
 	*,
 };
+use core::ffi::c_int;
 use std::panic::AssertUnwindSafe;
 
 use crate::{cuda::mock::Mock, sys::cuviddec::cudaVideoChromaFormat};
@@ -992,6 +993,286 @@ fn failed_decode_or_drain_invalidates_stale_pictures() {
 		Err(Error::Unsupported(_))
 	));
 	assert_eq!(take(&mut decoder), [(4, Size::new(64, 32), 2)]);
+	drop(decoder);
+	assert_released(&device);
+}
+
+/// Steady-state decoding creates events only when a hardware decoder is constructed, recycling
+/// them across frames, reconfigurations, flushes, and pooled streams.
+#[test]
+fn steady_state_decoding_creates_no_events_after_setup() {
+	for depth in [1, 2, 4] {
+		// Standalone decoder: frames, consumer stream waits, resize, and flush.
+		let device = reset();
+		let mut config = Config::new(H264);
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
+		let mut decoder = open(&device, &config);
+		let large = Format::new(128, 64);
+		let small = Format::new(64, 32);
+
+		feed(&mut decoder, 0, &[Sequence(large), decode(0, 0), Display(0)]).unwrap();
+		assert_eq!(cuda::lock(&device.memory).created_events, depth);
+		assert_eq!(cuda::lock(&device.memory).events.len(), depth);
+
+		let mut held = Vec::new();
+		for step in 1..32u8 {
+			let slot = c_int::from(step % 4);
+			feed(&mut decoder, step.into(), &[decode(slot, step), Display(slot)]).unwrap();
+			while let Some(picture) = decoder.receive() {
+				picture.buffer.wait_stream(cuda::Stream::DEFAULT).unwrap();
+				held.push(picture);
+				if held.len() > depth {
+					let oldest = held.remove(0);
+					assert_eq!(download(&oldest.buffer).unwrap()[0], oldest.timestamp as u8);
+				}
+			}
+		}
+		// Reconfigure within max size and decode more frames.
+		feed(&mut decoder, 40, &[Sequence(small), decode(0, 40), Display(0)]).unwrap();
+		assert_eq!(take(&mut decoder).len(), 1);
+		for step in 41..56u8 {
+			let slot = c_int::from(step % 4);
+			feed(&mut decoder, step.into(), &[decode(slot, step), Display(slot)]).unwrap();
+			assert_eq!(take(&mut decoder).len(), 1);
+		}
+		// Flush and start a second stream on the same hardware decoder.
+		decoder.flush().unwrap();
+		feed(&mut decoder, 60, &[Sequence(small), decode(0, 60), Display(0)]).unwrap();
+		assert_eq!(take(&mut decoder).len(), 1);
+		for step in 61..70u8 {
+			let slot = c_int::from(step % 4);
+			feed(&mut decoder, step.into(), &[decode(slot, step), Display(slot)]).unwrap();
+			assert_eq!(take(&mut decoder).len(), 1);
+		}
+		assert_eq!(
+			cuda::lock(&device.memory).created_events,
+			depth,
+			"depth {depth}: steady-state decoding must not allocate events after setup"
+		);
+		drop(decoder);
+		for picture in held {
+			assert!(!download(&picture.buffer).unwrap().is_empty());
+		}
+		assert_released(&device);
+
+		// Pooled decoder: prewarmed events serve multiple streams with zero extra allocations.
+		let device = reset();
+		let pool = Pool::new(NonZeroUsize::MIN, Size::new(128, 64));
+		let mut config = Config::new(H264);
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
+		config.pool = Some(pool.clone());
+		assert!(pool.prewarm_with(&API, &device.shared(), &config).unwrap());
+		assert_eq!(cuda::lock(&device.memory).created_events, depth);
+		for round in 0..3 {
+			let mut decoder = open(&device, &config);
+			let format = if round % 2 == 0 { large } else { small };
+			feed(&mut decoder, 0, &[Sequence(format)]).unwrap();
+			let mut outliving = Vec::new();
+			for step in 1..16u8 {
+				let slot = c_int::from(step % 4);
+				feed(&mut decoder, step.into(), &[decode(slot, step), Display(slot)]).unwrap();
+				while let Some(picture) = decoder.receive() {
+					picture.buffer.wait_stream(cuda::Stream::DEFAULT).unwrap();
+					outliving.push(picture);
+				}
+			}
+			drop(decoder);
+			assert_eq!(pool.idle(), 1);
+			for picture in outliving {
+				assert_eq!(download(&picture.buffer).unwrap()[0], picture.timestamp as u8);
+			}
+		}
+		assert_eq!(
+			cuda::lock(&device.memory).created_events,
+			depth,
+			"depth {depth}: pooled streams must reuse prewarmed events"
+		);
+		drop((pool, config));
+		assert_released(&device);
+	}
+}
+
+/// Recoverable copy-out errors before `cuEventRecord` return the event to the pool without leaking
+/// slots, surfaces, or events, and without creating new events on recovery.
+#[test]
+fn recoverable_copy_errors_recycle_events_without_leaking() {
+	for depth in [1, 2, 4] {
+		let device = reset();
+		let mut config = Config::new(H264);
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
+		let mut decoder = open(&device, &config);
+		let format = Format::new(64, 32);
+		feed(&mut decoder, 0, &[Sequence(format), decode(0, 10), Display(0)]).unwrap();
+		// Hold every received picture so `buffers.alloc()` never pops a cached buffer when testing `"alloc"`.
+		let mut held = vec![decoder.receive().unwrap()];
+		assert_eq!(download(&held[0].buffer).unwrap()[0], 10);
+		assert_eq!(cuda::lock(&device.memory).created_events, depth);
+
+		// Each of these fails inside `copy_out` before `record_event`.
+		for (step, fault) in ["map", "bad_pitch", "alloc", "copy_async"].into_iter().enumerate() {
+			match fault {
+				"map" => driver(|d| d.fail.push("map")),
+				"bad_pitch" => driver(|d| d.bad_pitch = Some(63)),
+				other => cuda::lock(&device.memory).fail.push(other),
+			}
+			let ts = (step as u64) * 2 + 1;
+			let err = feed(&mut decoder, ts, &[decode(0, 20 + step as u8), Display(0)]).unwrap_err();
+			assert!(matches!(err, Error::Cuda(_)), "{fault}: {err:?}");
+			driver(|d| assert!(d.mapped.is_empty(), "{fault}: leaked mapped surface"));
+			assert_eq!(cuda::lock(&device.memory).events.len(), depth, "{fault}: leaked event");
+			assert_eq!(
+				cuda::lock(&device.memory).created_events,
+				depth,
+				"{fault}: created event"
+			);
+
+			// Immediate recovery reuses the existing hardware decoder and pooled events.
+			let luma = 50 + step as u8;
+			feed(&mut decoder, ts + 1, &[decode(1, luma), Display(1)]).unwrap();
+			let recovered = decoder.receive().unwrap();
+			assert_eq!(recovered.timestamp, ts + 1);
+			assert_eq!(download(&recovered.buffer).unwrap()[0], luma);
+			held.push(recovered);
+			assert_eq!(cuda::lock(&device.memory).created_events, depth);
+		}
+		drop((held, decoder));
+		assert_released(&device);
+	}
+}
+
+/// Consumer stream waits (including multiple streams and frames outliving the decoder) never allow
+/// an event to be re-recorded before its prior GPU work has synchronized.
+#[test]
+fn consumer_stream_waits_and_outliving_frames_recycle_events() {
+	let device = reset();
+	let other = Mock::other();
+	let mut config = Config::new(H264);
+	config.queue_depth = NonZeroUsize::new(2).unwrap();
+	let mut decoder = open(&device, &config);
+	let format = Format::new(64, 32);
+
+	feed(&mut decoder, 0, &[Sequence(format), decode(0, 10), Display(0)]).unwrap();
+	let p0 = decoder.receive().unwrap();
+	// Two consumers order after frame 0's copy from another thread context.
+	other.bind().unwrap();
+	p0.buffer.wait_stream(cuda::Stream::DEFAULT).unwrap();
+	p0.buffer.wait_stream(cuda::Stream::PER_THREAD).unwrap();
+	assert_eq!(
+		cuda::lock(&device.memory).ordered,
+		[cuda::Stream::DEFAULT.addr(), cuda::Stream::PER_THREAD.addr()]
+	);
+
+	// Frame 1 uses the second slot; frame 2 must synchronize and recycle frame 0's slot.
+	feed(&mut decoder, 1, &[decode(1, 11), Display(1)]).unwrap();
+	let p1 = decoder.receive().unwrap();
+	p1.buffer.wait_stream(cuda::Stream::DEFAULT).unwrap();
+
+	feed(&mut decoder, 2, &[decode(2, 12), Display(2)]).unwrap();
+	let p2 = decoder.receive().unwrap();
+	// Frame 0 already completed when frame 2 recycled its slot, so ordering it again is a no-op.
+	let ordered_before = cuda::lock(&device.memory).ordered.len();
+	p0.buffer.wait_stream(cuda::Stream::DEFAULT).unwrap();
+	assert_eq!(cuda::lock(&device.memory).ordered.len(), ordered_before);
+	assert_eq!(cuda::lock(&device.memory).created_events, 2);
+
+	// Drop the decoder while p0, p1, p2 are still held, then read them from another thread.
+	other.bind().unwrap();
+	drop(decoder);
+	assert_eq!(cuda::lock(&device.memory).events.len(), 0);
+	std::thread::spawn(move || {
+		for (picture, luma) in [(p0, 10), (p1, 11), (p2, 12)] {
+			picture.buffer.wait_stream(cuda::Stream::DEFAULT).unwrap();
+			assert_eq!(download(&picture.buffer).unwrap()[0], luma);
+		}
+	})
+	.join()
+	.unwrap();
+	assert_released(&device);
+}
+
+/// If waiting for an earlier in-flight copy fails during teardown, `drain()` still fences every
+/// remaining in-flight copy so later surfaces unmap cleanly instead of dangling.
+#[test]
+fn leaks_drain_fences_remaining_copies_after_earlier_wait_failure() {
+	let device = reset();
+	let mut config = Config::new(H264);
+	config.queue_depth = NonZeroUsize::new(2).unwrap();
+	let mut decoder = open(&device, &config);
+	let format = Format::new(64, 32);
+
+	feed(
+		&mut decoder,
+		0,
+		&[Sequence(format), decode(0, 10), Display(0), decode(1, 20), Display(1)],
+	)
+	.unwrap();
+	let p0 = decoder.receive().unwrap();
+	let p1 = decoder.receive().unwrap();
+	driver(|d| assert_eq!(d.mapped.len(), 2));
+
+	cuda::lock(&device.memory).fail.push("synchronize_event");
+	drop(decoder);
+	// Frame 0's wait failed and leaked its surface; frame 1 was still fenced and unmapped.
+	driver(|d| assert_eq!(d.mapped.len(), 1));
+	assert!(download(&p0.buffer).is_err());
+	assert_eq!(download(&p1.buffer).unwrap()[0], 20);
+	drop((p0, p1));
+	assert_eq!(cuda::lock(&device.memory).events.len(), 0);
+	driver(|d| assert_eq!(d.mapped.len(), 1));
+}
+
+/// Default `queue_depth` is 2 for NVDEC decode and 1 for NVENC encode, and the default decoder
+/// still returns each picture immediately from `receive()` without waiting for more input.
+#[test]
+fn default_queue_depths_and_immediate_decode_receive() {
+	use std::num::NonZeroU32;
+
+	use crate::encode;
+
+	for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+		assert_eq!(Config::new(codec).queue_depth.get(), 2);
+	}
+	let rate = encode::Rate::Constant {
+		bitrate: NonZeroU32::new(1_000_000).unwrap(),
+		buffer: NonZeroU32::new(100_000).unwrap(),
+	};
+	let fps = encode::Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::MIN);
+	for codec in [encode::Codec::H264(encode::Profile::High), encode::Codec::H265] {
+		let config = encode::Config::new(codec, Size::new(64, 32), fps, rate, encode::Color::BT709);
+		assert_eq!(config.queue_depth.get(), 1);
+	}
+
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let format = Format::new(64, 32);
+	let mut held = Vec::new();
+
+	for step in 0..4u8 {
+		let slot = c_int::from(step);
+		let luma = 10 + step;
+		let events = if step == 0 {
+			vec![Sequence(format), decode(slot, luma), Display(slot)]
+		} else {
+			vec![decode(slot, luma), Display(slot)]
+		};
+		feed(&mut decoder, step.into(), &events).unwrap();
+		// Each picture is returned immediately, before any later packet or flush.
+		let picture = decoder
+			.receive()
+			.expect("default decoder must hand each picture back without waiting for more input");
+		assert!(decoder.receive().is_none());
+		assert_eq!(picture.timestamp, u64::from(step));
+		assert_eq!(picture.buffer.size(), format.coded);
+		held.push((picture, luma));
+	}
+	driver(|d| {
+		assert_eq!(d.peak, (1, 2));
+		assert_eq!(d.created[0].ulNumOutputSurfaces, ulong(3));
+	});
+	assert_eq!(cuda::lock(&device.memory).created_events, 2);
+	for (picture, luma) in held {
+		assert_eq!(download(&picture.buffer).unwrap()[0], luma);
+	}
 	drop(decoder);
 	assert_released(&device);
 }

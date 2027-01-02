@@ -191,7 +191,7 @@ impl Device for CudaContext {
 	}
 
 	unsafe fn create_event(&self) -> Result<CUevent, Error> {
-		result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).map_err(|e| error("cuEventCreate", e))
+		result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(|e| error("cuEventCreate", e))
 	}
 
 	unsafe fn destroy_event(&self, event: CUevent) {

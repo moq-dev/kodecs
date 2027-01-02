@@ -11,7 +11,7 @@ use std::{
 
 use super::{Codec, Error, ulong};
 use crate::{
-	cuda::{self, Buffers, Device, Event, PendingCopy, Size, Stream, check},
+	cuda::{self, Buffers, Device, EventPool, PendingCopy, Size, Stream, check},
 	cuvid,
 	sys::{
 		cuviddec::{
@@ -92,6 +92,8 @@ pub(super) struct Hardware {
 	/// The copies not known to be done, oldest first, with the decode surface each one reads. Each
 	/// keeps an output surface mapped.
 	pending: Vec<(usize, Arc<PendingCopy>)>,
+	/// Pre-allocated events recycled across the `queue_depth` in-flight copy slots.
+	events: EventPool,
 	/// The most copies in flight.
 	queue_depth: usize,
 }
@@ -166,6 +168,9 @@ impl Hardware {
 		info.target_rect.right = target.width as i16;
 		info.target_rect.bottom = target.height as i16;
 
+		// Pre-allocate one event per queue slot before creating the decoder so partial setup
+		// failures release earlier events cleanly without creating an NVDEC object.
+		let events = EventPool::new(device, queue_depth)?;
 		device.bind()?;
 		let mut raw = ptr::null_mut();
 		// SAFETY: `info` is initialized and the context is current.
@@ -186,6 +191,7 @@ impl Hardware {
 			max,
 			surfaces,
 			pending: Vec::with_capacity(queue_depth),
+			events,
 			queue_depth,
 		})
 	}
@@ -287,8 +293,9 @@ impl Hardware {
 		};
 		// Output surfaces are few, so copy each picture out rather than lend it to the caller.
 		let mut buffer = buffers.alloc()?;
-		// Before the copy, so that nothing is running if this fails.
-		let event = Event::new(&self.object.device)?;
+		// Reuse a pre-allocated event from the completed slot. Any error before `record` drops
+		// this lease while still idle, returning the event to the pool without leaking it.
+		let event = self.events.take();
 		let (mut address, mut pitch) = (0, 0);
 		// SAFETY: the decoder is live, and the caller vouches for the picture, context, and stream.
 		check("cuvidMapVideoFrame", unsafe {
@@ -335,8 +342,20 @@ impl Hardware {
 	}
 
 	/// Wait for every copy, so that no caller's picture keeps a surface mapped or the decoder alive.
+	///
+	/// Continues waiting for later entries even if an earlier one fails, so every in-flight copy
+	/// that can finish is fenced before teardown.
 	pub(super) fn drain(&mut self) -> Result<(), cuda::Error> {
-		self.complete_oldest(0)
+		let mut first = Ok(());
+		while !self.pending.is_empty() {
+			if let Err(error) = self.complete(0)
+				&& first.is_ok()
+			{
+				first = Err(error);
+			}
+		}
+		first?;
+		self.check_usable()
 	}
 
 	/// Wait for the oldest copies until at most `keep` are left.
@@ -351,6 +370,12 @@ impl Hardware {
 	fn complete(&mut self, position: usize) -> Result<(), cuda::Error> {
 		let (_, copy) = self.pending.remove(position);
 		copy.complete()
+	}
+}
+
+impl Drop for Hardware {
+	fn drop(&mut self) {
+		let _ = self.drain();
 	}
 }
 

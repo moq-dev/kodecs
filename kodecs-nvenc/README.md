@@ -41,13 +41,17 @@ size it encodes.
 `submit` starts a picture and `receive` blocks until the oldest is ready. To keep several
 pictures in flight, raise `Config::queue_depth` above one and receive a picture whenever
 the queue fills. After the last submission, call `receive` until it returns `None`. Waiting
-until the queue fills holds completed pictures, so latency-sensitive callers should receive sooner
-or use a smaller queue depth. The driver can still split H.265 pictures across multiple NVENC engines.
+until the queue fills holds completed pictures, so the default stays 1 and latency-sensitive
+callers should receive sooner or keep depth 1; on an RTX 3070 Ti, 2 is the measured sweet
+spot for callers that batch while 4 only doubled latency. The driver can still split H.265
+pictures across multiple NVENC engines.
 
 `decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
-`cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::submit` takes one
-without a copy, and `Buffer::download` copies one out. NVDEC's parser reports no left
-or top cropping, so pictures keep those columns and rows.
+`cuda::Buffer`s, in output order. `decode::Config::queue_depth` defaults to 2 so the next
+picture can decode while the previous one copies out, without delaying `receive`. Buffers
+stay on the GPU: `Encoder::submit` takes one without a copy, and `Buffer::download` copies
+one out. NVDEC's parser reports no left or top cropping, so pictures keep those columns and
+rows.
 
 Both return an error, never panic, on a host without the driver. Only Linux loads it;
 builds for other targets keep the API and report it missing. The raw `sys` and dynamic

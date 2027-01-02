@@ -280,7 +280,7 @@ pub(crate) struct PendingCopy(Mutex<CopyState>);
 
 struct CopyState {
 	/// Recorded after the copy, and gone once the copy is done.
-	event: Option<Event>,
+	event: Option<EventLease>,
 	/// The memory at each end that needs releasing, or leaking if waiting fails.
 	held: Option<Box<dyn Any + Send>>,
 	/// Whether each end is retired, as [`Memory::retired`] and [`Pinned::retired`] are.
@@ -302,7 +302,7 @@ impl PendingCopy {
 	/// Wait for the copy, and release what it used.
 	pub(crate) fn complete(&self) -> Result<(), Error> {
 		let mut state = lock(&self.0);
-		self.with_event(&mut state, Event::synchronize)?;
+		self.with_event(&mut state, EventLease::synchronize)?;
 		state.event = None;
 		state.held = None;
 		state.retired.clear();
@@ -318,13 +318,17 @@ impl PendingCopy {
 	///
 	/// A failure is final, since the driver may go on using both ends: they are retired and leaked
 	/// before the lock lets another thread wait again, which could succeed and release them.
-	fn with_event(&self, state: &mut CopyState, call: impl FnOnce(&Event) -> Result<(), Error>) -> Result<(), Error> {
+	fn with_event(
+		&self,
+		state: &mut CopyState,
+		call: impl FnOnce(&mut EventLease) -> Result<(), Error>,
+	) -> Result<(), Error> {
 		if state.failed {
 			return Err(Error::Invalid(
 				"an earlier wait for this copy failed: the driver may still run it".into(),
 			));
 		}
-		let Some(event) = &state.event else {
+		let Some(event) = &mut state.event else {
 			return Ok(());
 		};
 		call(event).inspect_err(|_| {
@@ -886,13 +890,13 @@ impl Buffer {
 	/// with `other` too.
 	pub(crate) fn guard(
 		&self,
-		event: Event,
+		event: impl Into<EventLease>,
 		other: impl Send + 'static,
 		other_retired: Option<&Arc<AtomicBool>>,
 	) -> Arc<PendingCopy> {
 		let memory = self.lease.memory();
 		Arc::new(PendingCopy(Mutex::new(CopyState {
-			event: Some(event),
+			event: Some(event.into()),
 			held: Some(Box::new((other, memory.owner.clone()))),
 			retired: std::iter::once(&memory.retired).chain(other_retired).cloned().collect(),
 			failed: false,
@@ -1128,6 +1132,140 @@ impl Drop for Lease {
 			if free_memory.len() < free.capacity {
 				free_memory.push(memory);
 			}
+		}
+	}
+}
+
+/// Pre-allocated CUDA events recycled across one decoder's in-flight copy slots.
+///
+/// An event only returns to the pool after `cuEventSynchronize` succeeds (or if it was never
+/// recorded), so a pooled event is never re-recorded while GPU work or a waiter still depends on
+/// its previous recording.
+pub(crate) struct EventPool {
+	free: Arc<Mutex<Vec<Event>>>,
+}
+
+/// A CUDA event owned by one copy, returned to its [`EventPool`] on drop once idle.
+pub(crate) struct EventLease {
+	event: Option<Event>,
+	free: Weak<Mutex<Vec<Event>>>,
+	/// True once recorded on a stream and not yet synchronized.
+	armed: bool,
+}
+
+impl EventPool {
+	/// Pre-allocate `count` events on `device`.
+	pub(crate) fn new(device: &Arc<dyn Device>, count: usize) -> Result<Self, Error> {
+		let mut events = Vec::with_capacity(count);
+		for _ in 0..count {
+			events.push(Event::new(device)?);
+		}
+		Ok(Self {
+			free: Arc::new(Mutex::new(events)),
+		})
+	}
+
+	/// Borrow an idle event from the pool.
+	///
+	/// Callers must drain completed copies so at least one slot is free before taking.
+	pub(crate) fn take(&self) -> EventLease {
+		let event = lock(&self.free)
+			.pop()
+			.expect("event pool exhausted: in-flight copies exceeded queue depth");
+		EventLease {
+			event: Some(event),
+			free: Arc::downgrade(&self.free),
+			armed: false,
+		}
+	}
+}
+
+impl EventLease {
+	/// An unpooled event, destroyed on drop.
+	pub(crate) fn owned(event: Event) -> Self {
+		Self {
+			event: Some(event),
+			free: Weak::new(),
+			armed: false,
+		}
+	}
+
+	/// Record the event on `stream`.
+	///
+	/// # Safety
+	///
+	/// `stream` must belong to the event's context.
+	pub(crate) unsafe fn record(&mut self, stream: CUstream) -> Result<(), Error> {
+		debug_assert!(!self.armed, "event recorded twice without synchronizing");
+		let event = self.event.as_ref().expect("event taken only on drop");
+		// SAFETY: caller vouches for `stream`.
+		match unsafe { event.record(stream) } {
+			Ok(()) => {
+				self.armed = true;
+				Ok(())
+			}
+			Err(error) => {
+				// Detach from the pool: a failed record must never be recycled.
+				self.free = Weak::new();
+				Err(error)
+			}
+		}
+	}
+
+	/// Wait until the recorded work finishes, disarming the event for recycling.
+	pub(crate) fn synchronize(&mut self) -> Result<(), Error> {
+		debug_assert!(self.armed, "synchronized an unrecorded event");
+		let event = self.event.as_ref().expect("event taken only on drop");
+		match event.synchronize() {
+			Ok(()) => {
+				self.armed = false;
+				Ok(())
+			}
+			Err(error) => {
+				self.abandon(&error);
+				Err(error)
+			}
+		}
+	}
+
+	/// Order `stream` after this recorded event.
+	pub(crate) fn order(&mut self, stream: CUstream) -> Result<(), Error> {
+		debug_assert!(self.armed, "ordered a stream after an unrecorded event");
+		let event = self.event.as_ref().expect("event taken only on drop");
+		event.order(stream).inspect_err(|error| self.abandon(error))
+	}
+
+	/// Never recycle an event after a driver error. If we could not even bind the context to
+	/// synchronize it, leak the handle alongside the retired buffers rather than destroying an
+	/// unsynchronized event.
+	fn abandon(&mut self, error: &Error) {
+		self.free = Weak::new();
+		if matches!(
+			error,
+			Error::Call {
+				call: "cuCtxSetCurrent" | "bind",
+				..
+			}
+		) {
+			mem::forget(self.event.take());
+			self.armed = false;
+		}
+	}
+}
+
+impl From<Event> for EventLease {
+	fn from(event: Event) -> Self {
+		Self::owned(event)
+	}
+}
+
+impl Drop for EventLease {
+	fn drop(&mut self) {
+		if let Some(event) = self.event.take()
+			&& !self.armed
+			&& let Some(free) = self.free.upgrade()
+		{
+			lock(&free).push(event);
 		}
 	}
 }

@@ -30,6 +30,8 @@ enum Event {
 	Flush(Option<Fault>),
 	/// The caller takes the next picture, and keeps it.
 	Receive,
+	/// A consumer stream (`cuStreamWaitEvent`) waits on the oldest held picture without taking it.
+	Order(Option<Fault>),
 	/// The caller reads its oldest picture, and drops it.
 	Read(Option<Fault>),
 	/// The stream ends and another starts, with the same pool.
@@ -63,6 +65,8 @@ enum Fault {
 
 /// Waiting for a copy, which leaves the driver using both ends of it.
 const WAIT: Fault = Fault::Device("synchronize_event");
+/// Ordering a consumer stream after a copy, likewise.
+const WAIT_STREAM: Fault = Fault::Device("wait_event");
 /// Marking the end of a copy, likewise.
 const RECORD: Fault = Fault::Device("record_event");
 /// Unmapping a surface, which leaves the driver using it.
@@ -81,7 +85,7 @@ impl Fault {
 
 	/// Whether the driver may go on using a surface, so it and its decoder are never freed.
 	fn leaks(self) -> bool {
-		[WAIT, RECORD, UNMAP].contains(&self)
+		[WAIT, WAIT_STREAM, RECORD, UNMAP].contains(&self)
 	}
 }
 
@@ -133,10 +137,13 @@ struct Reference {
 	recovered: bool,
 	outlived: bool,
 	reconfigured: bool,
+	ordered_pending: bool,
 }
 
 struct Model {
 	device: Arc<Mock>,
+	/// Another CUDA context bound before every step so missing `bind()` calls fail immediately.
+	other: Arc<Mock>,
 	queue_depth: usize,
 	pooled: bool,
 	/// Whether calls fail, which can leak what the driver may still use.
@@ -167,6 +174,7 @@ impl Reference {
 			recovered: false,
 			outlived: false,
 			reconfigured: false,
+			ordered_pending: false,
 		}
 	}
 
@@ -245,6 +253,9 @@ impl<'a> Replay<'a> {
 	}
 
 	fn apply(&mut self, event: Event, it: &mut Reference, cx: &mut ReplayCx) -> Result<(), Disabled> {
+		// Switch the thread-local CUDA context before every step so any operation or drop that
+		// forgets to bind its own context fails in the mock.
+		self.model.other.bind().unwrap();
 		it.units += 1;
 		match event {
 			Event::Key(shape, fault) => {
@@ -290,11 +301,16 @@ impl<'a> Replay<'a> {
 				it.stream = Stream::Refused;
 			}
 			Event::Next(fault) => {
+				let created_before = cuda::lock(&self.model.device.memory).created_events;
 				let picture = it.decode();
 				let waiting = it.waiting.take();
 				let mut events = callbacks(picture).to_vec();
 				events.extend(waiting.map(|waiting| Callback::Display(waiting.surface.into())));
 				let result = self.feed(it, fault, events)?;
+				cx.require(
+					cuda::lock(&self.model.device.memory).created_events == created_before,
+					"steady-state decode creates no events",
+				);
 				let owed: Vec<_> = [picture].into_iter().chain(waiting).map(|it| it.owed).collect();
 				self.settle(it, fault, result, &owed, cx);
 			}
@@ -342,6 +358,24 @@ impl<'a> Replay<'a> {
 				);
 				self.held.push_back(picture?);
 				it.held.extend(it.ready.pop_front());
+			}
+			Event::Order(fault) => {
+				if self.held.is_empty() {
+					return Err(Disabled);
+				}
+				let ordered_before = cuda::lock(&self.model.device.memory).ordered.len();
+				let result = self.run(fault, |replay| {
+					replay.held.front().unwrap().buffer.wait_stream(cuda::Stream::DEFAULT)
+				})?;
+				let ordered_after = cuda::lock(&self.model.device.memory).ordered.len();
+				if fault.is_some() {
+					cx.require(result.is_err(), "a failed wait_event reports an error");
+					it.stream = Stream::Unsure;
+				} else {
+					let retired = matches!(it.fault, Some(WAIT | WAIT_STREAM));
+					cx.require(result.is_ok() || retired, "ordering a usable picture succeeds");
+					it.ordered_pending |= ordered_after > ordered_before;
+				}
 			}
 			Event::Read(fault) => {
 				let picture = self.held.pop_front().ok_or(Disabled)?;
@@ -410,16 +444,19 @@ impl<'a> Replay<'a> {
 
 	/// Drop everything but the pictures the caller holds, then those too, and check what is left.
 	fn finish(mut self, it: &mut Reference, cx: &mut ReplayCx) {
+		self.model.other.bind().unwrap();
 		self.decoder = None;
+		self.model.other.bind().unwrap();
 		self.config.pool = None;
 		for owed in &it.held {
+			self.model.other.bind().unwrap();
 			let picture = self.held.pop_front().unwrap();
 			self.read(picture, *owed, cx);
 		}
-		let may_lose = usize::from(it.fault == Some(WAIT));
+		let may_lose = usize::from(matches!(it.fault, Some(WAIT | WAIT_STREAM)));
 		cx.require(self.unreadable <= may_lose, "only a failed wait loses a picture");
 		let leaks = it.fault.is_some_and(Fault::leaks);
-		driver(|driver| {
+		let created_decoders = driver(|driver| {
 			cx.require(driver.is_empty() != leaks, "decoders and parsers are destroyed");
 			cx.require(driver.mapped.len() == usize::from(leaks), "surfaces are unmapped");
 			let decoders = 1 + usize::from(self.model.pooled) + usize::from(leaks);
@@ -432,6 +469,7 @@ impl<'a> Replay<'a> {
 				cx.require(driver.created.len() <= 1, "the pool's decoder fits every size");
 			}
 			it.reconfigured = driver.created.len() == 1 && !driver.reconfigured.is_empty();
+			driver.created.len()
 		});
 		// The surface, and the picture it was being copied to.
 		let live = match it.fault {
@@ -445,6 +483,17 @@ impl<'a> Replay<'a> {
 			memory.streams == 0 && memory.events.is_empty(),
 			"streams and events are destroyed",
 		);
+		if it.fault.is_none() {
+			cx.require(
+				memory.created_events == created_decoders * self.model.queue_depth,
+				"events are created only at decoder setup",
+			);
+		} else {
+			cx.require(
+				memory.created_events <= (created_decoders + 1) * self.model.queue_depth,
+				"no per-frame event creation under faults",
+			);
+		}
 	}
 }
 
@@ -459,6 +508,7 @@ impl History for Model {
 			out.push(Event::Receive);
 		}
 		if !it.held.is_empty() {
+			out.push(Event::Order(None));
 			out.push(Event::Read(None));
 		}
 		if it.units > 0 {
@@ -495,6 +545,7 @@ impl History for Model {
 		out.extend([Fault::Decoder("end"), PARSER, WAIT, UNMAP].map(|fault| Event::Flush(Some(fault))));
 		out.extend([WAIT, UNMAP].map(|fault| Event::Reopen(Some(fault))));
 		if !it.held.is_empty() {
+			out.push(Event::Order(Some(WAIT_STREAM)));
 			out.extend([WAIT, UNMAP].map(|fault| Event::Read(Some(fault))));
 		}
 	}
@@ -514,7 +565,7 @@ impl History for Model {
 			);
 			let fault = match event {
 				Event::Key(_, fault) | Event::Next(fault) | Event::Flush(fault) => fault,
-				Event::Read(fault) | Event::Reopen(fault) => fault,
+				Event::Order(fault) | Event::Read(fault) | Event::Reopen(fault) => fault,
 				Event::Unsupported | Event::Reordered | Event::Receive => None,
 			};
 			it.fault = it.fault.or(fault);
@@ -531,6 +582,7 @@ const MIRI_EVENTS: usize = 2;
 fn check(queue_depth: usize, pooled: bool, faults: bool, events: usize) {
 	let model = Model {
 		device: Mock::new(),
+		other: Mock::other(),
 		queue_depth,
 		pooled,
 		faults,
@@ -545,6 +597,7 @@ fn check(queue_depth: usize, pooled: bool, faults: bool, events: usize) {
 		.up_to(events)
 		.cover("two sizes at once", |_, it| it.sizes > 0 && it.ready.len() == 2)
 		.cover("a held picture outlives its decoder", |_, it| it.outlived)
+		.cover("ordered a pending copy", |_, it| it.ordered_pending)
 		.cover("reconfigured", |_, it| it.reconfigured);
 	if faults {
 		search = search

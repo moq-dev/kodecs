@@ -234,6 +234,10 @@ fn events(device: &Mock) -> usize {
 	lock(&device.memory).events.len()
 }
 
+fn created_events(device: &Mock) -> usize {
+	lock(&device.memory).created_events
+}
+
 /// Pinned copies return before they are done, and whatever uses either end next waits.
 #[test]
 fn pinned_copies_round_trip() {
@@ -428,4 +432,130 @@ fn oracle_layout() {
 			}
 		}
 	}
+}
+
+/// Pooled events recycle once synchronized, return immediately when dropped unused, and destroy
+/// themselves cleanly if a lease outlives its pool.
+#[test]
+fn event_pool_recycles_and_handles_outliving_leases() {
+	let device = Mock::new();
+	let other = Mock::other();
+	let pool = EventPool::new(&device.shared(), 2).unwrap();
+	assert_eq!((created_events(&device), events(&device)), (2, 2));
+
+	// Dropping an unrecorded lease returns it immediately without synchronizing.
+	let unused = pool.take();
+	drop(unused);
+	assert_eq!((created_events(&device), events(&device)), (2, 2));
+
+	// Recycle both slots across multiple rounds with consumer stream waits and context switches.
+	for _ in 0..4 {
+		let mut first = pool.take();
+		let mut second = pool.take();
+		other.bind().unwrap();
+		// SAFETY: PER_THREAD exists in every context.
+		unsafe {
+			first.record(Stream::PER_THREAD).unwrap();
+			second.record(Stream::PER_THREAD).unwrap();
+		}
+		other.bind().unwrap();
+		first.order(Stream::DEFAULT).unwrap();
+		first.order(Stream::PER_THREAD).unwrap();
+		other.bind().unwrap();
+		first.synchronize().unwrap();
+		second.synchronize().unwrap();
+		drop((first, second));
+		assert_eq!((created_events(&device), events(&device)), (2, 2));
+	}
+
+	// A lease that outlives its pool destroys its event cleanly once synchronized.
+	let mut outliving = pool.take();
+	drop(pool);
+	assert_eq!(events(&device), 1, "the idle event dropped with the pool");
+	// SAFETY: PER_THREAD exists in every context.
+	unsafe { outliving.record(Stream::PER_THREAD).unwrap() };
+	outliving.order(Stream::DEFAULT).unwrap();
+	outliving.synchronize().unwrap();
+	drop(outliving);
+	device.assert_released();
+}
+
+#[test]
+#[should_panic(expected = "re-recorded an event that is not idle")]
+fn mock_rejects_rerecording_pending_event() {
+	let device = Mock::new();
+	let event = Event::new(&device.shared()).unwrap();
+	// SAFETY: PER_THREAD exists in every context.
+	unsafe {
+		event.record(Stream::PER_THREAD).unwrap();
+		let _ = event.record(Stream::PER_THREAD);
+	}
+}
+
+#[test]
+#[should_panic(expected = "re-recorded an event that is not idle")]
+fn mock_rejects_rerecording_event_with_pending_waiter() {
+	let device = Mock::new();
+	let event = Event::new(&device.shared()).unwrap();
+	// SAFETY: PER_THREAD exists in every context.
+	unsafe {
+		event.record(Stream::PER_THREAD).unwrap();
+		event.order(Stream::DEFAULT).unwrap();
+		let _ = event.record(Stream::PER_THREAD);
+	}
+}
+
+#[test]
+#[should_panic(expected = "destroyed an event before its work finished")]
+fn mock_rejects_destroying_pending_event_early() {
+	let device = Mock::new();
+	let event = Event::new(&device.shared()).unwrap();
+	// SAFETY: PER_THREAD exists in every context.
+	unsafe { event.record(Stream::PER_THREAD).unwrap() };
+	drop(event);
+}
+
+#[test]
+#[should_panic(expected = "wrong CUDA context")]
+fn mock_rejects_event_used_from_wrong_context() {
+	let device = Mock::new();
+	let other = Mock::other();
+	device.bind().unwrap();
+	// SAFETY: `device` is current; raw handle is destroyed after the panic is verified or on unwind.
+	let raw = unsafe { device.create_event().unwrap() };
+	other.bind().unwrap();
+	// SAFETY: deliberately calling `record_event` with `other`'s context current.
+	let _ = unsafe { device.record_event(raw, Stream::PER_THREAD) };
+}
+
+#[test]
+#[should_panic(expected = "unknown event or one from another CUDA context")]
+fn mock_rejects_event_passed_to_other_device() {
+	let device = Mock::new();
+	let other = Mock::other();
+	device.bind().unwrap();
+	// SAFETY: `device` is current.
+	let raw = unsafe { device.create_event().unwrap() };
+	other.bind().unwrap();
+	// SAFETY: deliberately passing `device`'s event handle to `other`.
+	let _ = unsafe { other.record_event(raw, Stream::PER_THREAD) };
+}
+
+#[test]
+#[should_panic(expected = "stream from another CUDA context")]
+fn mock_rejects_event_recorded_on_other_context_stream() {
+	let device = Mock::new();
+	let other = Mock::other();
+	let other_stream = Stream::new(&other.shared()).unwrap();
+	let event = Event::new(&device.shared()).unwrap();
+	// SAFETY: deliberately recording `event` on `other`'s stream.
+	let _ = unsafe { event.record(other_stream.raw()) };
+}
+
+#[test]
+#[should_panic(expected = "allocations, pinned, streams, and events left")]
+fn mock_rejects_leaked_event() {
+	let device = Mock::new();
+	let _event = Event::new(&device.shared()).unwrap();
+	device.assert_released();
 }
