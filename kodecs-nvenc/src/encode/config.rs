@@ -148,15 +148,15 @@ impl QualityLevel {
 	}
 }
 
-/// A quantizer value from 1, the finest, to 51.
+/// A quantizer value sent to NVENC (1..=51 for H.264 and H.265; 0..=255 from [`Qp::av1`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QpValue(u8);
 
 impl QpValue {
-	/// The largest quantizer NVENC accepts.
+	/// The largest H.264/H.265 quantizer NVENC accepts.
 	pub const MAX: u8 = 51;
 
-	/// Validate a quantizer value.
+	/// Validate an H.264/H.265 quantizer value on the 1..=51 scale.
 	pub fn new(value: u8) -> Result<Self, Error> {
 		if crate::api::quantizers(value, value) {
 			Ok(Self(value))
@@ -242,30 +242,69 @@ impl Rate {
 	}
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum QpScale {
+	#[default]
+	Any,
+	Standard,
+	Av1,
+}
+
 /// Bounds on the quantizer of every picture. Without one, NVENC picks.
 ///
-/// For [`Codec::Av1`], configured 1..=51 bounds map linearly by 5× onto AV1's 0..=255 quantizer
-/// index (`5..=255`). Leaving [`Qp::default`] unset lets NVENC use the full AV1 range.
+/// Use [`Qp::new`] (1..=51) for [`Codec::H264`] and [`Codec::H265`], and [`Qp::av1`] (0..=255,
+/// nonzero ceiling) for [`Codec::Av1`]. Bounds are sent to NVENC unchanged without rescaling, and
+/// passing bounds on the wrong scale for the configured codec is refused with [`Error::Invalid`]
+/// before opening a session. Leaving [`Qp::default`] unset works for every codec.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Qp {
 	min: Option<QpValue>,
 	max: Option<QpValue>,
+	scale: QpScale,
 }
 
 impl Qp {
-	/// The coarsest quantizer.
+	/// The coarsest H.264/H.265 quantizer.
 	pub const MAX: u8 = QpValue::MAX;
 
-	/// Validate inclusive quantizer bounds. `None` leaves that bound to NVENC.
+	/// The coarsest AV1 quantizer index.
+	pub const AV1_MAX: u8 = u8::MAX;
+
+	/// Validate inclusive H.264/H.265 quantizer bounds on the 1..=51 scale. `None` leaves that
+	/// bound to NVENC.
 	pub fn new(min: Option<u8>, max: Option<u8>) -> Result<Self, Error> {
 		if !crate::api::quantizers(min.unwrap_or(1), max.unwrap_or(Self::MAX)) {
 			return Err(Error::Invalid(format!(
 				"QP bounds {min:?} and {max:?} are not a range in 1..=51"
 			)));
 		}
+		let scale = match (min, max) {
+			(None, None) => QpScale::Any,
+			_ => QpScale::Standard,
+		};
 		Ok(Self {
 			min: min.map(QpValue),
 			max: max.map(QpValue),
+			scale,
+		})
+	}
+
+	/// Validate inclusive AV1 quantizer index bounds on AV1's 0..=255 scale with a nonzero ceiling.
+	/// `None` leaves that bound to NVENC (`min` defaults to 0, `max` to 255).
+	pub fn av1(min: Option<u8>, max: Option<u8>) -> Result<Self, Error> {
+		if !crate::api::av1_quantizers(min.unwrap_or(0), max.unwrap_or(Self::AV1_MAX)) {
+			return Err(Error::Invalid(format!(
+				"AV1 QP bounds {min:?} and {max:?} are not a range in 0..=255 with a nonzero ceiling"
+			)));
+		}
+		let scale = match (min, max) {
+			(None, None) => QpScale::Any,
+			_ => QpScale::Av1,
+		};
+		Ok(Self {
+			min: min.map(QpValue),
+			max: max.map(QpValue),
+			scale,
 		})
 	}
 
@@ -281,13 +320,9 @@ impl Qp {
 		self.max
 	}
 
-	fn apply(self, codec: Codec, rc: &mut NV_ENC_RC_PARAMS) {
-		let scale = |qp: QpValue| match codec {
-			Codec::Av1 => crate::api::av1_qp(qp.get()).expect("QpValue is in 1..=51"),
-			Codec::H264(_) | Codec::H265 => qp.get(),
-		};
+	fn apply(self, rc: &mut NV_ENC_RC_PARAMS) {
 		let every = |qp: QpValue| {
-			let value = u32::from(scale(qp));
+			let value = u32::from(qp.get());
 			NV_ENC_QP {
 				qpInterP: value,
 				qpInterB: value,
@@ -490,11 +525,18 @@ impl Config {
 
 	/// Refuse what no GPU could encode.
 	pub(super) fn check(&self) -> Result<crate::api::Setup, Error> {
+		let scale = match self.qp.scale {
+			QpScale::Any => crate::api::QpScale::Any,
+			QpScale::Standard => crate::api::QpScale::Standard,
+			QpScale::Av1 => crate::api::QpScale::Av1,
+		};
 		crate::api::configure(
 			self.size.width,
 			self.size.height,
 			self.queue_depth.get(),
 			self.gop.map(NonZeroU32::get),
+			self.codec == Codec::Av1,
+			scale,
 		)
 		.map_err(|error| match error {
 			crate::api::Invalid::Period => Error::Invalid("a zero IDR period".into()),
@@ -503,6 +545,15 @@ impl Config {
 				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",
 				self.queue_depth
 			)),
+			crate::api::Invalid::Scale => match self.codec {
+				Codec::Av1 => {
+					Error::Invalid("AV1 requires QP bounds from Qp::av1 (0..=255), not Qp::new (1..=51)".into())
+				}
+				Codec::H264(_) | Codec::H265 => Error::Invalid(format!(
+					"{} requires QP bounds from Qp::new (1..=51), not Qp::av1 (0..=255)",
+					self.codec
+				)),
+			},
 		})
 	}
 
@@ -516,7 +567,7 @@ impl Config {
 		config.rcParams.set_enableLookahead(0);
 		config.rcParams.set_enableExtLookahead(0);
 		self.rate.apply(&mut config.rcParams);
-		self.qp.apply(self.codec, &mut config.rcParams);
+		self.qp.apply(&mut config.rcParams);
 		// Every periodic keyframe is an IDR picture carrying its own parameter sets, so a decoder can
 		// start at any.
 		match self.codec {

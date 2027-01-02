@@ -724,12 +724,37 @@ fn a_failed_cleanup_keeps_the_open_error() {
 
 #[test]
 fn an_impossible_configuration_never_reaches_the_driver() {
+	let device = Mock::new();
 	driver(|driver| *driver = Default::default());
-	let mut config = config();
-	config.size.width = 5;
-	let refused = Encoder::with_driver(&API, Mock::new().shared(), &config);
+	let mut cfg = config();
+	cfg.size.width = 5;
+	let refused = Encoder::with_driver(&API, device.shared(), &cfg);
 	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 	assert!(calls().is_empty());
+
+	// Wrong-scale QP bounds are refused in both directions before any session or GPU resource opens.
+	for (codec, qp) in [
+		(Codec::Av1, Qp::new(Some(20), Some(40)).unwrap()),
+		(Codec::Av1, Qp::new(Some(1), None).unwrap()),
+		(Codec::H264(Profile::High), Qp::av1(Some(20), Some(40)).unwrap()),
+		(Codec::H265, Qp::av1(Some(0), Some(255)).unwrap()),
+		(Codec::H265, Qp::av1(None, Some(51)).unwrap()),
+	] {
+		let mut cfg = config();
+		cfg.codec = codec;
+		cfg.qp = qp;
+		let refused = Encoder::with_driver(&API, device.shared(), &cfg);
+		assert!(
+			matches!(refused, Err(Error::Invalid(_))),
+			"{codec:?} {qp:?}: {refused:?}"
+		);
+		assert!(calls().is_empty(), "{codec:?} {qp:?} reached the driver");
+		driver(|driver| {
+			assert!(driver.destroyed.is_empty());
+			assert!(driver.is_idle());
+		});
+		assert_eq!(device.live(), 0);
+	}
 }
 
 /// Held by a test on the real driver until its session is gone. Each unit test counts only its own, so
@@ -1096,7 +1121,7 @@ fn av1_session_encodes_forces_idr_and_reconfigures() {
 	let mut cfg = config();
 	cfg.codec = Codec::Av1;
 	cfg.gop = NonZeroU32::new(60);
-	cfg.qp = Qp::new(Some(20), Some(40)).unwrap();
+	cfg.qp = Qp::av1(Some(32), Some(200)).unwrap();
 	cfg.color = Color::BT709;
 	let mut encoder = Encoder::with_driver(&API, device.shared(), &cfg).unwrap();
 	assert_eq!(
@@ -1126,7 +1151,7 @@ fn av1_session_encodes_forces_idr_and_reconfigures() {
 		assert_eq!(settings.rcParams.averageBitRate, bitrate);
 		assert_eq!(settings.rcParams.enableMinQP(), 1);
 		assert_eq!(settings.rcParams.enableMaxQP(), 1);
-		assert_eq!(settings.rcParams.minQP.qpIntra, 100);
+		assert_eq!(settings.rcParams.minQP.qpIntra, 32);
 		assert_eq!(settings.rcParams.maxQP.qpIntra, 200);
 		// SAFETY: AV1 sessions populate `av1Config`.
 		let av1 = unsafe { settings.encodeCodecConfig.av1Config };

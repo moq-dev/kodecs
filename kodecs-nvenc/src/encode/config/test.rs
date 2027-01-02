@@ -137,34 +137,47 @@ fn rates_become_rate_control() {
 	assert_eq!(rc(quality()), (Mode::NV_ENC_PARAMS_RC_VBR, 0, 4_000_000, 400_000, 30));
 }
 
-/// Each bound is set alone, for every picture type, scaled onto AV1's 0..=255 qindex for AV1.
+/// Each bound is set alone, for every picture type, sent unchanged on each codec's native scale.
 #[test]
 fn qp_bounds_are_independent() {
-	for (codec, scale) in [(Codec::H265, 1u8), (Codec::Av1, 5u8)] {
-		for qp in [
-			Qp::default(),
-			Qp::new(Some(20), None).unwrap(),
-			Qp::new(None, Some(40)).unwrap(),
-			Qp::new(Some(1), Some(51)).unwrap(),
-			Qp::new(Some(20), Some(40)).unwrap(),
-		] {
-			let mut config = config(codec, quality());
-			config.qp = qp;
-			config.check().unwrap();
-			let rc = applied(&config).rcParams;
-			let bound = |enabled, bound: NV_ENC_QP| {
-				assert_eq!((bound.qpInterP, bound.qpInterB), (bound.qpIntra, bound.qpIntra));
-				(enabled == 1).then_some(bound.qpIntra as u8)
-			};
-			assert_eq!(
-				bound(rc.enableMinQP(), rc.minQP),
-				qp.min().map(|value| value.get() * scale)
-			);
-			assert_eq!(
-				bound(rc.enableMaxQP(), rc.maxQP),
-				qp.max().map(|value| value.get() * scale)
-			);
-		}
+	let check = |codec: Codec, qp: Qp| {
+		let mut config = config(codec, quality());
+		config.qp = qp;
+		config.check().unwrap();
+		let rc = applied(&config).rcParams;
+		let bound = |enabled, bound: NV_ENC_QP| {
+			assert_eq!((bound.qpInterP, bound.qpInterB), (bound.qpIntra, bound.qpIntra));
+			(enabled == 1).then_some(bound.qpIntra as u8)
+		};
+		assert_eq!(bound(rc.enableMinQP(), rc.minQP), qp.min().map(QpValue::get));
+		assert_eq!(bound(rc.enableMaxQP(), rc.maxQP), qp.max().map(QpValue::get));
+	};
+	for qp in [
+		Qp::default(),
+		Qp::new(None, None).unwrap(),
+		Qp::new(Some(20), None).unwrap(),
+		Qp::new(None, Some(40)).unwrap(),
+		Qp::new(Some(1), Some(51)).unwrap(),
+		Qp::new(Some(20), Some(40)).unwrap(),
+	] {
+		check(Codec::H264(Profile::High), qp);
+		check(Codec::H265, qp);
+	}
+	for qp in [
+		Qp::default(),
+		Qp::av1(None, None).unwrap(),
+		Qp::av1(Some(0), None).unwrap(),
+		Qp::av1(Some(32), None).unwrap(),
+		Qp::av1(None, Some(1)).unwrap(),
+		Qp::av1(None, Some(200)).unwrap(),
+		Qp::av1(Some(0), Some(1)).unwrap(),
+		Qp::av1(Some(0), Some(255)).unwrap(),
+		Qp::av1(Some(32), Some(200)).unwrap(),
+		Qp::av1(Some(51), Some(52)).unwrap(),
+		Qp::av1(Some(52), Some(255)).unwrap(),
+		Qp::av1(Some(255), Some(255)).unwrap(),
+	] {
+		check(Codec::Av1, qp);
 	}
 }
 
@@ -258,8 +271,53 @@ fn impossible_configurations_are_refused() {
 	assert!(QualityLevel::new(0).is_err());
 	assert!(QualityLevel::new(52).is_err());
 	assert!(QpValue::new(0).is_err());
+	assert!(QpValue::new(52).is_err());
+	assert!(Qp::new(Some(0), Some(51)).is_err());
+	assert!(Qp::new(Some(1), Some(52)).is_err());
 	assert!(Qp::new(Some(31), Some(30)).is_err());
 	assert!(Qp::new(Some(20), Some(40)).is_ok());
+
+	assert!(Qp::av1(None, Some(0)).is_err());
+	assert!(Qp::av1(Some(0), Some(0)).is_err());
+	assert!(Qp::av1(Some(52), Some(51)).is_err());
+	assert!(Qp::av1(Some(255), Some(254)).is_err());
+	assert!(Qp::av1(Some(0), Some(1)).is_ok());
+	assert!(Qp::av1(Some(0), Some(255)).is_ok());
+	assert!(Qp::av1(Some(0), None).is_ok());
+	assert!(Qp::av1(Some(52), Some(255)).is_ok());
+	assert!(Qp::av1(Some(255), Some(255)).is_ok());
+
+	// Unset bounds are equal and accepted by every codec.
+	assert_eq!(Qp::default(), Qp::new(None, None).unwrap());
+	assert_eq!(Qp::default(), Qp::av1(None, None).unwrap());
+	assert_ne!(
+		Qp::new(Some(20), Some(40)).unwrap(),
+		Qp::av1(Some(20), Some(40)).unwrap()
+	);
+
+	// Wrong-scale bounds are refused in both directions.
+	for qp in [
+		Qp::new(Some(1), None).unwrap(),
+		Qp::new(None, Some(51)).unwrap(),
+		Qp::new(Some(20), Some(40)).unwrap(),
+	] {
+		let mut av1 = config(Codec::Av1, quality());
+		av1.qp = qp;
+		assert!(matches!(av1.check(), Err(Error::Invalid(msg)) if msg.contains("Qp::av1")));
+	}
+	for codec in [Codec::H264(Profile::High), Codec::H265] {
+		for qp in [
+			Qp::av1(Some(0), None).unwrap(),
+			Qp::av1(None, Some(51)).unwrap(),
+			Qp::av1(Some(20), Some(40)).unwrap(),
+			Qp::av1(Some(52), Some(255)).unwrap(),
+		] {
+			let mut cfg = config(codec, quality());
+			cfg.qp = qp;
+			assert!(matches!(cfg.check(), Err(Error::Invalid(msg)) if msg.contains("Qp::new")));
+		}
+	}
+
 	let mut config = config(Codec::H265, quality());
 	config.size = Size::new(319, 240);
 	assert!(config.check().is_err());
@@ -271,15 +329,27 @@ fn impossible_configurations_are_refused() {
 /// values outside the range of a 32-bit intermediate.
 #[test]
 fn oracle_config() {
-	for low in [None, Some(0), Some(1), Some(51), Some(52)] {
-		for high in [None, Some(0), Some(1), Some(51), Some(52)] {
+	for low in [None, Some(0), Some(1), Some(51), Some(52), Some(255)] {
+		for high in [None, Some(0), Some(1), Some(51), Some(52), Some(255)] {
 			let (lo, hi) = (low.unwrap_or(1), high.unwrap_or(51));
 			assert_eq!(Qp::new(low, high).is_ok(), 0 < lo && lo <= hi && hi <= 51);
+			let (av1_lo, av1_hi) = (low.unwrap_or(0), high.unwrap_or(255));
+			assert_eq!(Qp::av1(low, high).is_ok(), av1_lo <= av1_hi && av1_hi > 0);
 		}
 	}
-	for qp in [0u8, 1, 20, 40, 51, 52, u8::MAX] {
-		let want = (1..=51).contains(&qp).then(|| qp * 5);
-		assert_eq!(crate::api::av1_qp(qp), want);
+	for codec in [Codec::H264(Profile::High), Codec::H265, Codec::Av1] {
+		let is_av1 = codec == Codec::Av1;
+		for (qp, allowed) in [
+			(Qp::default(), true),
+			(Qp::new(None, None).unwrap(), true),
+			(Qp::av1(None, None).unwrap(), true),
+			(Qp::new(Some(20), Some(40)).unwrap(), !is_av1),
+			(Qp::av1(Some(20), Some(40)).unwrap(), is_av1),
+		] {
+			let mut c = config(codec, CONSTANT);
+			c.qp = qp;
+			assert_eq!(c.check().is_ok(), allowed, "{codec:?} {qp:?}");
+		}
 	}
 	let mut c = config(Codec::H265, CONSTANT);
 	for width in [0, 1, 2, 1920, u32::MAX - 1, u32::MAX] {
@@ -325,12 +395,12 @@ fn oracle_quantizers() {
 		let valid = |n| (1..=51).contains(&n);
 		assert_eq!(QualityLevel::new(low).is_ok(), valid(low));
 		assert_eq!(QpValue::new(low).is_ok(), valid(low));
-		assert_eq!(crate::api::av1_qp(low), valid(low).then(|| low * 5));
 		for high in 0..=u8::MAX {
 			assert_eq!(
 				Qp::new(Some(low), Some(high)).is_ok(),
 				valid(low) && valid(high) && low <= high
 			);
+			assert_eq!(Qp::av1(Some(low), Some(high)).is_ok(), low <= high && high > 0);
 		}
 	}
 }

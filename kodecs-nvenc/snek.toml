@@ -5,7 +5,7 @@ targets = ["host", "asan", "wasm32", "armv7"]
 exports = [
     "kodecs_nvenc::configure",
     "kodecs_nvenc::quantizers",
-    "kodecs_nvenc::av1_qp",
+    "kodecs_nvenc::av1_quantizers",
     "kodecs_nvenc::report",
     "kodecs_nvenc::advance",
     "kodecs_nvenc::scale_buffer",

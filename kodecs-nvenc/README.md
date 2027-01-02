@@ -36,9 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264, H.265, or AV1 (Main
 profile, low-overhead OBUs, requiring an Ada or newer GPU). Every keyframe carries its
 parameter sets or AV1 sequence header OBU. There are no B pictures or lookahead, so no
-picture waits for a later one. A GPU that cannot do what `Config` asks says why—such as
-refusing `Codec::Av1` with `encode::Error::Unsupported` on pre-Ada GPUs, or reporting the
-smallest size it encodes.
+picture waits for a later one. Optional quantizer bounds use `Qp::new` (1..=51) for H.264
+and H.265 and `Qp::av1` (0..=255, nonzero ceiling) for AV1, sent to NVENC unchanged; wrong-scale
+bounds are refused with `encode::Error::Invalid` before opening a session. A GPU that cannot do
+what `Config` asks says why—such as refusing `Codec::Av1` with `encode::Error::Unsupported` on
+pre-Ada GPUs, or reporting the smallest size it encodes.
 
 `submit` starts a picture and `receive` blocks until the oldest is ready. To keep several
 pictures in flight, raise `Config::queue_depth` above one and receive a picture whenever

@@ -460,7 +460,8 @@ fn check_av1_round_trip(cuda: &Arc<cudarc::driver::CudaContext>) {
 	check_three_in_flight(cuda, Codec::Av1, Size::new(1280, 720));
 	check_size_limits(cuda, Codec::Av1);
 
-	// Verify scaled AV1 QP bounds are accepted by NVENC and respect CBR rate control on noise.
+	// Verify native 0..=255 AV1 QP bounds (`Qp::av1`) are accepted by NVENC and produce a
+	// decodable keyframe with a sequence header OBU.
 	let mut cfg = config(
 		Codec::Av1,
 		Rate::Constant {
@@ -468,7 +469,7 @@ fn check_av1_round_trip(cuda: &Arc<cudarc::driver::CudaContext>) {
 			buffer: NonZeroU32::new(300_000).unwrap(),
 		},
 	);
-	cfg.qp = Qp::new(Some(20), Some(40)).unwrap();
+	cfg.qp = Qp::av1(Some(32), Some(200)).unwrap();
 	let mut encoder = Encoder::open(cuda, &cfg).unwrap();
 	let mut input = Arc::new(Buffer::new(cuda, SIZE).unwrap());
 	upload(&mut input, &picture(0));

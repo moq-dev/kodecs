@@ -13,7 +13,10 @@ pub struct Ring {
 }
 
 #[derive(Clone, Copy, Drop)]
-pub enum Invalid { Size, Depth, Period }
+pub enum QpScale { Any, Standard, Av1 }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Invalid { Size, Depth, Period, Scale }
 
 #[derive(Clone, Copy, Drop)]
 pub enum LayoutError { Size, Pitch, Length }
@@ -35,11 +38,13 @@ pub struct Setup {
 
 /// One period drives both GOP and IDR. Without periodic keys, NVENC
 /// uses the infinite GOP sentinel, leaving explicit IDR requests enabled.
-pub fn configure(w: u32, h: u32, depth: usize, gop: Option<u32>) -> Result<Setup, Invalid>
+/// Quantizer bounds must match the codec's scale unless left unset (`Any`).
+pub fn configure(w: u32, h: u32, depth: usize, gop: Option<u32>, av1: bool, qp: QpScale) -> Result<Setup, Invalid>
     ensures {
         (s : _) → result ≡ Ok s →
             (s.ring.depth ≡ depth) × (s.ring.head < s.ring.depth) × specs.Ordered s.ring.done s.ring.held s.ring.depth ×
-            (0 < s.period) × (gop ≡ None → s.period ≡ 4294967295) × ((p : _) → gop ≡ Some p → s.period ≡ p)
+            (0 < s.period) × (gop ≡ None → s.period ≡ 4294967295) × ((p : _) → gop ≡ Some p → s.period ≡ p) ×
+            (qp ≡ types.QpScale.Standard → av1 ≡ false) × (qp ≡ types.QpScale.Av1 → av1 ≡ true)
     }
 {
     if !nv12(w, h) { return Err(Invalid::Size); }
@@ -47,24 +52,29 @@ pub fn configure(w: u32, h: u32, depth: usize, gop: Option<u32>) -> Result<Setup
     let ring = Ring { depth, head: 0, held: 0, done: 0 };
     let period = gop.unwrap_or(4294967295);
     if period == 0 { return Err(Invalid::Period); }
+    let mismatch = match qp {
+        QpScale::Any => false,
+        QpScale::Standard => av1,
+        QpScale::Av1 => !av1,
+    };
+    if mismatch { return Err(Invalid::Scale); }
     Ok(Setup { ring, period })
 }
 
-/// One interval covers both individual quality levels and optional QP
-/// bounds, including the ordering constraint when both are present.
+/// One interval covers both individual quality levels and optional H.264/H.265
+/// QP bounds, including the ordering constraint when both are present.
 pub fn quantizers(lo: u8, hi: u8) -> bool
     ensures { result ≡ true ↔ (0 < lo) × (lo ≤ hi) × (hi ≤ 51) }
 {
     lo > 0 && lo <= hi && hi <= 51
 }
 
-/// Map an H.264/H.265 quantizer (1..=51) linearly onto AV1's 0..=255
-/// qindex scale (`qp * 5`), hitting 255 at the coarsest bound (51).
-pub fn av1_qp(qp: u8) -> Option<u8>
-    ensures { (q : _) → result ≡ Some q → (5 ≤ q) × (q ≤ 255) × (q ≡ qp * 5) }
+/// Inclusive AV1 quantizer index bounds on AV1's 0..=255 scale, with a nonzero
+/// ceiling and `lo <= hi`.
+pub fn av1_quantizers(lo: u8, hi: u8) -> bool
+    ensures { result ≡ true ↔ (lo ≤ hi) × (0 < hi) }
 {
-    if !quantizers(qp, qp) { return None; }
-    Some(qp * 5)
+    lo <= hi && hi > 0
 }
 
 /// Translate a non-success NVENC 12.1 status to its zero-based error
