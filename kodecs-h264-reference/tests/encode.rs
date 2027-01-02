@@ -306,10 +306,36 @@ fn headers(encoded: &Encoded) -> Vec<SliceHeader> {
 #[test]
 fn kodecs_many_references() {
 	for name in ["camera-720p", "screen-720p"] {
-		for profile in [Profile::ConstrainedBaseline, Profile::High] {
+		for profile in [Profile::ConstrainedBaseline, Profile::Main, Profile::High] {
 			let (_, encoded) = check_references(name, profile, 4, |_| Step::Normal);
 			for (n, header) in headers(&encoded).iter().enumerate().skip(1) {
 				assert_eq!(usize::from(header.num_ref_idx_l0_active), n.min(4));
+			}
+		}
+	}
+}
+
+/// Run the variable-rate benchmark configuration through all decoders. The camera
+/// exercises AQ and the midpoint IDR resets a full four-reference list.
+#[test]
+fn kodecs_variable_references() {
+	let source = Source::open("camera-720p").unwrap();
+	for profile in [Profile::Main, Profile::High] {
+		let mut config = kodecs_h264_reference::lineup::variable(&source, profile, 4, 3_000_000, 4.try_into().unwrap());
+		config.adaptive_quantization = profile == Profile::High;
+		let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+		let key = source.frames.len() / 2;
+		let encoded = encode::encode(
+			&mut encoder,
+			source.frames.iter().enumerate().map(|(n, f)| (f, n == key)),
+		)
+		.unwrap();
+		check_encoded(&source, &encoded).unwrap();
+		for (n, header) in headers(&encoded).iter().enumerate() {
+			if n.is_multiple_of(key) {
+				assert_eq!(header.slice_type, SliceType::I);
+			} else {
+				assert_eq!(usize::from(header.num_ref_idx_l0_active), (n % key).min(4));
 			}
 		}
 	}

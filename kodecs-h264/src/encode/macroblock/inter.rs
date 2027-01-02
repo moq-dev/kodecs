@@ -2,7 +2,7 @@
 //! macroblock. Two consecutive macroblocks have at most 8 vectors, under the least `MaxMvsPer2Mb`
 //! (Table A-1), which smaller partitions would have to count towards.
 
-use super::{Around, Coded, Coder, at, start};
+use super::{Around, Coded, Coder, at, block, start};
 use crate::decode::macroblock::{Kind, MVD_MAX, MVD_MIN, Mb};
 use crate::decode::mc::PAD;
 use crate::decode::picture::Picture;
@@ -157,6 +157,24 @@ impl Predictors {
 		}
 	}
 
+	/// CABAC's first reference bin uses the partitions touching the top-left
+	/// corner of quadrant `q`. All partitions here search the same reference.
+	fn ref_inc(&self, q: usize) -> usize {
+		// Intra neighbours carry the sentinel u8::MAX for motion prediction.
+		let positive = |near: Near| near.is_some_and(|(index, _)| index != 0 && index != u8::MAX);
+		let left = if q.is_multiple_of(2) {
+			positive(self.left[q / 2])
+		} else {
+			self.reference != 0
+		};
+		let above = if q < 2 {
+			positive(self.above[q])
+		} else {
+			self.reference != 0
+		};
+		usize::from(left) + 2 * usize::from(above)
+	}
+
 	/// The decoder's spatial predictor, retaining non-matching neighbors for its fallback rules.
 	fn predict(near: [Near; 3], reference: u8, directional: Option<usize>) -> Mv {
 		if let Some(index) = directional
@@ -288,16 +306,15 @@ fn keep(best: &mut (u32, Mv), mv: Mv, cost: Option<u32>) {
 }
 
 /// Moves `best` to the cheapest of the vectors `step` left, right, above, and below it, up to
-/// `steps` times, while that lowers its cost. `cost` also takes the cost to beat, past which its own
-/// may be any that isn't lower.
-fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(Mv, u32) -> Option<u32>) {
+/// `steps` times, while that lowers its cost.
+fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(Mv) -> Option<u32>) {
 	let mut last = None;
 	for _ in 0..steps {
 		let from @ [x, y] = best.1;
 		for mv in [[x - step, y], [x + step, y], [x, y - step], [x, y + step]] {
 			// The vector it just left already lost to this one.
 			if Some(mv) != last {
-				keep(best, mv, cost(mv, best.0));
+				keep(best, mv, cost(mv));
 			}
 		}
 		if best.1 == from {
@@ -317,8 +334,8 @@ struct Range<'a> {
 	bits: &'a Bits,
 	/// The contexts of `mvd`'s first bins, which the macroblock's first partition's stand in for.
 	contexts: [usize; 2],
-	refs: u8,
-	ref_idx: u8,
+	/// The partition's reference is fixed throughout its vector search.
+	ref_bits: u32,
 }
 
 impl Range<'_> {
@@ -327,26 +344,22 @@ impl Range<'_> {
 		let coded = (0..2)
 			.all(|i| (-self.max[i]..self.max[i]).contains(&mv[i]) && (MVD_MIN..=MVD_MAX).contains(&(mv[i] - mvp[i])));
 		let bits = |i: usize| self.bits.mvd(i, self.contexts[i], mv[i].abs_diff(mvp[i]));
-		let ref_bits = if self.refs <= 1 {
-			0
-		} else if self.refs == 2 {
-			SCALE
-		} else {
-			SCALE * ue(u32::from(self.ref_idx))
-		};
-		coded.then(|| self.lambda * (bits(0) + bits(1) + ref_bits) / SCALE)
+		coded.then(|| self.lambda * (bits(0) + bits(1) + self.ref_bits) / SCALE)
 	}
 }
 
 impl<'a> Coder<'a> {
-	fn range(&self, contexts: [usize; 2], ref_idx: u8) -> Range<'a> {
+	fn range(&self, predictors: &Predictors, q: usize) -> Range<'a> {
 		Range {
 			max: [MAX_MV, self.max_vmv],
 			lambda: self.step.lambda,
 			bits: self.bits,
-			contexts,
-			refs: self.references.len().try_into().unwrap_or(u8::MAX),
-			ref_idx,
+			contexts: predictors.contexts,
+			ref_bits: if predictors.legacy {
+				0
+			} else {
+				self.bits.reference[usize::from(predictors.reference)][predictors.ref_inc(q)]
+			},
 		}
 	}
 
@@ -423,11 +436,21 @@ impl Coder<'_> {
 	/// level, leaving the luma's prediction.
 	pub(super) fn probe_skip(&mut self, x: usize, reference: &Picture, halves: &Halves, mv: Mv) -> bool {
 		self.predict_luma((x, 0), (16, 16), reference, halves, mv);
-		if (0..4).any(|row| self.quantize_luma(x, row, &self.step.inter).coded != 0) {
+		// A still rendered region often matches the prediction exactly. Zero
+		// residual stays zero through both transforms and every quantizer.
+		let exact = self.src.rendered && kernels::sads(self.source(0, x, 0), block(&self.planes[0], x, 0)) == [0; 4];
+		if !exact && (0..4).any(|row| self.quantize_luma(x, row, &self.step.inter).coded != 0) {
 			return false;
 		}
 		self.predict_chroma((x, 0), (16, 16), reference, mv);
 		(0..2).all(|c| {
+			if self.src.rendered {
+				let src = self.source(1 + c, x / 2, 0);
+				let pred = block(&self.planes[1 + c], x / 2, 0);
+				if (0..8).all(|y| src.row::<8>(y) == pred.row::<8>(y)) {
+					return true;
+				}
+			}
 			let levels = self.quantize_chroma(x / 2, c, &self.step.inter_chroma);
 			levels.coded == 0 && quant_chroma_dc(levels.dc, chroma_qp(self.step.qp)) == [0; 4]
 		})
@@ -446,14 +469,12 @@ impl Coder<'_> {
 		ref_idx: u8,
 		predictors: Predictors,
 	) -> Candidate<'a> {
-		// The skip vector's prediction is still in the row.
-		let skip = self.satd16(x, u32::MAX);
 		let y = 16 * self.y;
 		let Predictors { mvp, .. } = predictors;
 		let plane = &reference.planes[0];
 		let addr = y / 16 * (plane.width / 16) + x / 16;
 		let temporal = reference.motion.mv[addr][0][0].map(i32::from);
-		let range = self.range(predictors.contexts, ref_idx);
+		let range = self.range(&predictors, 0);
 
 		let src = self.src.block(0, x, y);
 		// The whole-sample vectors whose block stays within the reference's padding, past which
@@ -492,7 +513,7 @@ impl Coder<'_> {
 				keep(&mut best, mv, sad(mv));
 			}
 		}
-		descend(&mut best, 4, 16, |mv, _| sad(mv));
+		descend(&mut best, 4, 16, &mut sad);
 		let deviation = src.deviation();
 		// Where the search leaves half of what predicting the block's mean would, look for a scroll. A
 		// flat block has nothing to look for. A scroll matches far better than any local vector. A
@@ -512,23 +533,24 @@ impl Coder<'_> {
 			&& cost < far
 		{
 			best = (cost, mv);
-			descend(&mut best, 4, 16, |mv, _| sad(mv));
+			descend(&mut best, 4, 16, &mut sad);
 		}
 
 		let whole = best;
 		let mut scratch = [0; 256];
-		let mut satd = |mv: Mv, limit: u32| {
+		let mut satd = |mv: Mv| {
 			let bits = range.cost(mv, mvp)?;
 			let pred = self.luma((x, 0), (16, 16), reference, halves, mv, &mut scratch);
-			Some(kernels::satd16(src, pred, limit.saturating_sub(bits)) + bits)
+			Some(kernels::satd16(src, pred) + bits)
 		};
 		best = (u32::MAX, [0, 0]);
-		keep(&mut best, whole.1, satd(whole.1, u32::MAX));
+		keep(&mut best, whole.1, satd(whole.1));
 		if mvp != whole.1 {
 			let cost = if ref_idx == 0 && mvp == predictors.skip {
-				range.cost(mvp, mvp).map(|bits| skip + bits)
+				// Only reference zero can reuse the skip prediction left in the row.
+				range.cost(mvp, mvp).map(|bits| self.satd16(x) + bits)
 			} else {
-				satd(mvp, best.0)
+				satd(mvp)
 			};
 			keep(&mut best, mvp, cost);
 		}
@@ -560,7 +582,6 @@ impl Coder<'_> {
 			return;
 		}
 		let starts = candidate.quads.map(|q| q.1);
-		let range = self.range(candidate.predictors.contexts, candidate.ref_idx);
 		let reference = candidate.reference;
 		let halves = candidate.halves;
 		let whole = candidate.mvs[0];
@@ -573,9 +594,10 @@ impl Coder<'_> {
 			let pred = self.luma((x + dx, dy), (8, 8), reference, halves, mv, &mut scratch);
 			kernels::satd8(self.source(0, x + dx, dy), pred)
 		};
-		let mut total = range.lambda * (Shape::Quarters.bits() - Shape::Whole.bits());
+		let mut total = self.step.lambda * (Shape::Quarters.bits() - Shape::Whole.bits());
 		for q in 0..4 {
 			let mvp = candidate.predictors.part(Shape::Quarters, q, &mvs);
+			let range = self.range(&candidate.predictors, q);
 			let mut cost = |mv: Mv| Some(range.cost(mv, mvp)? + satd(q, mv));
 			let mut best = (u32::MAX, whole);
 			let seeds = [whole, starts[q], mvp];
@@ -586,9 +608,9 @@ impl Coder<'_> {
 			}
 			// The whole's vector is already refined.
 			if best.1 != whole {
-				descend(&mut best, 2, 1, |mv, _| cost(mv));
+				descend(&mut best, 2, 1, &mut cost);
 			}
-			descend(&mut best, 1, 1, |mv, _| cost(mv));
+			descend(&mut best, 1, 1, &mut cost);
 			mvs[q] = best.1;
 			costs[q] = best.0 - range.cost(best.1, mvp).expect("the predictor costs, so the best does");
 			total += best.0;
@@ -598,9 +620,10 @@ impl Coder<'_> {
 		}
 		for (shape, pairs) in [(Shape::Wide, [[0, 1], [2, 3]]), (Shape::Tall, [[0, 2], [1, 3]])] {
 			let mut merged = mvs;
-			let mut total = range.lambda * (shape.bits() - Shape::Whole.bits());
+			let mut total = self.step.lambda * (shape.bits() - Shape::Whole.bits());
 			for pair @ [a, b] in pairs {
 				let mvp = candidate.predictors.part(shape, a, &merged);
+				let range = self.range(&candidate.predictors, a);
 				let mut best = (u32::MAX, [0, 0]);
 				for (from, to) in [(a, b), (b, a)] {
 					let mv = mvs[from];

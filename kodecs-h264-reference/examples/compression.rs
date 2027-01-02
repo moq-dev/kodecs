@@ -9,7 +9,7 @@
 //! counts given, such as `1,2,4,8`.
 //!
 //! `just compression variable [source]` sweeps kodecs-h264's `Rate::Variable` control from 5 to
-//! 14 Mbit/s on 1080p sources, with proportionally smaller rungs on 720p sources.
+//! 14 Mbit/s on 1080p sources, with proportionally smaller rungs on 720p sources. Each profile runs with one and four references.
 //!
 //! `--json` or `--markdown` instead prints every row once all are measured, with stream hashes.
 //!
@@ -21,14 +21,14 @@
 //! compression they report.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use kodecs_h264::encode::{Config, Profile, Rate};
+use kodecs_h264::encode::Profile;
 use kodecs_h264_harness::metrics::{self, Point};
 use kodecs_h264_harness::source::{self, Frame, Source};
 use kodecs_h264_harness::{Encoder, encode, kodecs};
-use kodecs_h264_reference::lineup::{self, ANCHOR, Codec, Mode, PROFILES, Threads};
+use kodecs_h264_reference::lineup::{self, ANCHOR, Codec, Mode, PROFILES, REFERENCES, Threads};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, vmaf};
 
 /// A curve's points by PSNR, SSIM in dB, and VMAF.
@@ -69,6 +69,7 @@ struct SpeedRow {
 #[derive(Debug)]
 struct VariableRow {
 	profile: Profile,
+	refs: u8,
 	source: String,
 	target_bitrate: u32,
 	achieved_bitrate: f64,
@@ -138,13 +139,7 @@ const PASSES: usize = 3;
 /// Measures kodecs-h264's time a picture on `source` in `profile` at a variable bitrate and on `threads` threads,
 /// with a second IDR picture halfway, and the bitrate and PSNR it reaches.
 fn speed(source: &Source, profile: Profile, bitrate: u32, threads: NonZeroUsize) -> SpeedRow {
-	let frame = &source.frames[0];
-	let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
-	config.rate = Rate::Variable {
-		bitrate: NonZeroU32::new(bitrate).expect("a positive bitrate"),
-	};
-	config.threads = threads;
-	config.profile = profile;
+	let config = lineup::variable(source, profile, 1, bitrate, threads);
 	let key = source.frames.len() / 2;
 	let mut fastest = vec![Duration::MAX; source.frames.len()];
 	let mut stream = Vec::new();
@@ -207,14 +202,8 @@ fn variable_rungs(source: &Source) -> [u32; VARIABLE_RUNG.len()] {
 
 /// Measures one deterministic `Rate::Variable` encode, reporting its target and achieved rates
 /// together with all quality metrics and a digest of the stream.
-fn variable(source: &Source, profile: Profile, bitrate: u32) -> VariableRow {
-	let frame = &source.frames[0];
-	let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
-	config.rate = Rate::Variable {
-		bitrate: NonZeroU32::new(bitrate).expect("a positive bitrate"),
-	};
-	config.threads = NonZeroUsize::MIN;
-	config.profile = profile;
+fn variable(source: &Source, profile: Profile, refs: u8, bitrate: u32) -> VariableRow {
+	let config = lineup::variable(source, profile, refs, bitrate, NonZeroUsize::MIN);
 	let mut encoder = kodecs::Encoder::with_config(config).expect("encoder opens");
 	let key = source.frames.len() / 2;
 	let encoded = encode::encode(
@@ -230,6 +219,7 @@ fn variable(source: &Source, profile: Profile, bitrate: u32) -> VariableRow {
 	let seconds = source.frames.len() as f64 * f64::from(source.fps.1) / f64::from(source.fps.0);
 	VariableRow {
 		profile,
+		refs,
 		source: source.name.clone(),
 		target_bitrate: bitrate,
 		achieved_bitrate: encoded.stream.len() as f64 * 8.0 / seconds,
@@ -240,13 +230,19 @@ fn variable(source: &Source, profile: Profile, bitrate: u32) -> VariableRow {
 	}
 }
 
-/// Hands `emit` each variable-rate sweep row as it finishes, for both profiles and every source.
+/// Encode independent rungs concurrently, as in [`curve`]. Emit them in ladder order.
 fn variables(sources: &[String], mut emit: impl FnMut(VariableRow)) {
 	for name in sources {
-		let source = Source::open(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
+		let source = &Source::open(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
 		for profile in PROFILES {
-			for bitrate in variable_rungs(&source) {
-				emit(variable(&source, profile, bitrate));
+			for refs in REFERENCES {
+				std::thread::scope(|scope| {
+					let rows = variable_rungs(source)
+						.map(|bitrate| scope.spawn(move || variable(source, profile, refs, bitrate)));
+					for row in rows {
+						emit(row.join().expect("a rung encodes"));
+					}
+				});
 			}
 		}
 	}
@@ -439,16 +435,17 @@ fn print_speed_header() {
 fn print_variable_header() {
 	println!("variable: kodecs-h264's Rate::Variable bitrate sweep, one pass per rung\n");
 	println!(
-		"{:<30} {:<18} {:>9} {:>9} {:>8} {:>8} {:>8}   stream",
-		"source", "profile", "target", "actual", "PSNR", "SSIM", "VMAF"
+		"{:<30} {:<18} {:>4} {:>9} {:>9} {:>8} {:>8} {:>8}   stream",
+		"source", "profile", "refs", "target", "actual", "PSNR", "SSIM", "VMAF"
 	);
 }
 
 fn print_variable_row(row: &VariableRow) {
 	println!(
-		"{:<30} {:<18} {:>8.0} {:>8.0} {:>8.2} {:>8.5} {:>8.2}   {:016x}",
+		"{:<30} {:<18} {:>4} {:>8.0} {:>8.0} {:>8.2} {:>8.5} {:>8.2}   {:016x}",
 		row.source,
 		format_profile(row.profile),
+		row.refs,
 		row.target_bitrate as f64 / 1000.0,
 		row.achieved_bitrate / 1000.0,
 		row.psnr,
@@ -528,13 +525,14 @@ fn print_speed_markdown(rows: &[SpeedRow]) {
 
 fn print_variable_markdown(rows: &[VariableRow]) {
 	println!(
-		"## H.264 variable-rate sweep\n\nOne deterministic encode per `Rate::Variable` rung. Stream hashes cover each encoded stream.\n\n| source | profile | target kbit/s | achieved kbit/s | PSNR | SSIM | VMAF | stream |\n|---|---|---:|---:|---:|---:|---:|---|"
+		"## H.264 variable-rate sweep\n\nOne deterministic encode per `Rate::Variable` rung. Stream hashes cover each encoded stream.\n\n| source | profile | refs | target kbit/s | achieved kbit/s | PSNR | SSIM | VMAF | stream |\n|---|---|---:|---:|---:|---:|---:|---:|---|"
 	);
 	for row in rows {
 		println!(
-			"| {} | {} | {:.0} | {:.0} | {:.3} | {:.6} | {:.3} | {:016x} |",
+			"| {} | {} | {} | {:.0} | {:.0} | {:.3} | {:.6} | {:.3} | {:016x} |",
 			row.source,
 			format_profile(row.profile),
+			row.refs,
 			row.target_bitrate as f64 / 1000.0,
 			row.achieved_bitrate / 1000.0,
 			row.psnr,
@@ -663,9 +661,10 @@ fn print_variable_json(rows: &[VariableRow]) {
 			print!(",");
 		}
 		print!(
-			"{{\"source\":\"{}\",\"profile\":\"{}\",\"target_bitrate\":{},\"achieved_bitrate\":{:.6},\"psnr\":{:.6},\"ssim\":{:.6},\"vmaf\":{:.6},\"stream_hash\":\"{:016x}\"}}",
+			"{{\"source\":\"{}\",\"profile\":\"{}\",\"max_num_ref_frames\":{},\"target_bitrate\":{},\"achieved_bitrate\":{:.6},\"psnr\":{:.6},\"ssim\":{:.6},\"vmaf\":{:.6},\"stream_hash\":\"{:016x}\"}}",
 			row.source,
 			format_profile(row.profile),
+			row.refs,
 			row.target_bitrate,
 			row.achieved_bitrate,
 			row.psnr,

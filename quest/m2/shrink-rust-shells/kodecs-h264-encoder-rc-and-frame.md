@@ -35,9 +35,8 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
      `encode/slice.rs`, `encode/kernels.rs`, `encode/intra.rs`,
      `encode/transform.rs`, and the config/QP-table/reference-picture setup
      helpers of `encode/mod.rs` into `.rt`.
-   - Preserve zero per-frame uniform-QP heap allocation and RC-retry buffer
-     reuse from
-     [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md).
+   - Preserve allocation-free uniform QP setup and reuse per-frame AQ
+     reductions across rate-control retries as in #1062.
 2. **Keep the macroblock frame loop in Rust until macroblock analysis moves with it**:
    - Leave `encode/mod.rs:893-945`'s macroblock loop calling Rust
      `Coder::write` intact while consuming the proven `.rt` rate-control,
@@ -63,7 +62,7 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
 
 ## Required
 
-- [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md) - eliminates per-frame allocs in `encode/mod.rs` and `encode/bits.rs` and sets the benchmark baseline
+- [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md) - settle how the P-picture model learns across slide transitions before porting it
 
 ## Related
 

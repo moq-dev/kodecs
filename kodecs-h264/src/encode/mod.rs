@@ -81,8 +81,7 @@ pub enum Profile {
 	ConstrainedBaseline,
 	/// Main, coding with CABAC, which takes fewer bits for the same quality and more time to decode.
 	Main,
-	/// High, which adds an 8x8 transform to Main, and at a bitrate spends each frame's bits where its flat areas
-	/// show them. It takes the fewest bits, and more time to encode.
+	/// High adds an 8x8 transform to Main and supports [adaptive quantization](Config::adaptive_quantization).
 	High,
 }
 
@@ -136,6 +135,10 @@ pub struct Config {
 	///
 	/// The default is one, which keeps the single-reference fast path.
 	pub max_num_ref_frames: u8,
+	/// Lower the QP in flat areas of camera frames at a target bitrate. Requires [`Profile::High`].
+	/// Off by default. On the reference camera sources it improves SSIM at the expense of PSNR and VMAF.
+	/// [`Rate::Quantizer`] always keeps the requested QP, including after [`Encoder::set_rate`].
+	pub adaptive_quantization: bool,
 }
 
 /// A bounded long-term reference slot.
@@ -201,6 +204,7 @@ impl Config {
 			threads: NonZeroUsize::MIN,
 			profile: Profile::default(),
 			max_num_ref_frames: 1,
+			adaptive_quantization: false,
 		}
 	}
 
@@ -209,8 +213,11 @@ impl Config {
 	///
 	/// Fails with [`Error::Range`] on a QP over 51, an odd or zero size, a zero frame rate, or a
 	/// frame rate numerator whose double overflows `u32`. Returns [`Error::Level`] on a size, frame
-	/// rate, or bitrate past every level.
+	/// rate, or bitrate past every level, and [`Error::Unsupported`] for adaptive quantization outside High.
 	pub fn level(&self) -> Result<Level, Error> {
+		if self.adaptive_quantization && self.profile != Profile::High {
+			return Err(Error::Unsupported);
+		}
 		let (num, den) = self.fps;
 		if num == 0
 			|| den == 0
@@ -257,7 +264,7 @@ pub struct Encoder {
 	spend: Spend,
 	/// The picture coded next, unless [`encode_control`](Self::encode_control) has yet to allocate it.
 	pic: Option<Picture>,
-	/// The reference pictures `dpb` holds, which [`order_references`](Self::order_references) puts in list 0 order.
+	/// The reference pictures `dpb` holds, newest first.
 	references: Vec<Reference>,
 	/// Long-term slots hold the stable frame tag they acknowledge.
 	long_term: [Option<LongTermReference>; 16],
@@ -592,20 +599,18 @@ impl Encoder {
 				value: u32::from(reference.slot.0),
 			}]
 		});
-		self.order_references(frame_num, active_refs, modification.as_deref())?;
-		if self.pic.is_none() {
-			self.pic = Some(Picture::new(&Format::new(&self.sps)?, self.frames)?);
-		}
+		// Stage list 0 as indices. A failed frame, including a recovery, must
+		// leave the stored references untouched.
+		let mut indices = [0; 16];
+		let order = &mut indices[..active_refs];
+		self.reference_order(frame_num, order, modification.as_deref())?;
 		let (mut qp, complexity, room) = match &self.spend {
 			Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
 			Spend::Rate(control) => {
-				let reference = (!idr)
-					.then(|| {
-						self.references
-							.first()
-							.map(|reference| (&reference.picture, src.rendered.then_some(&reference.scroll)))
-					})
-					.flatten();
+				let reference = order.first().map(|&index| {
+					let reference = &self.references[index];
+					(&reference.picture, src.rendered.then_some(&reference.scroll))
+				});
 				let complexity =
 					macroblock::complexity(&mut src, reference, (width_mbs, height_mbs), self.workers.len());
 				let total = *complexity.last().expect("a row of macroblocks");
@@ -613,6 +618,12 @@ impl Encoder {
 				(qp, complexity, room)
 			}
 		};
+		if self.config.adaptive_quantization && matches!(self.spend, Spend::Rate(_)) && qp < 51 {
+			src.adapt((width_mbs, height_mbs))?;
+		}
+		if self.pic.is_none() {
+			self.pic = Some(Picture::new(&Format::new(&self.sps)?, self.frames)?);
+		}
 		let start = out.len();
 		let mut retries = 0;
 		loop {
@@ -628,7 +639,7 @@ impl Encoder {
 				idr,
 				frame_num,
 				qp,
-				active_refs,
+				order,
 				modification.as_deref(),
 				&marking,
 				over,
@@ -725,27 +736,30 @@ impl Encoder {
 			.map(|number| Mmco::ForgetShort(self.age(frame_num, number)))
 	}
 
-	/// Puts the references in the order of the `RefPicList0` a decoder builds for the picture `frame_num` (8.2.4), before
+	/// The indices in the order of the `RefPicList0` a decoder builds for the picture `frame_num` (8.2.4), before
 	/// that picture marks any.
-	fn order_references(
-		&mut self,
+	fn reference_order(
+		&self,
 		frame_num: u32,
-		active_refs: usize,
+		order: &mut [usize],
 		modification: Option<&[Modification]>,
 	) -> Result<(), Error> {
-		if active_refs == 0 {
+		if order.is_empty() {
 			return Ok(());
 		}
 		let header = SliceHeaderBuilder::new(&self.sps, &self.pps, SliceType::P)
 			.frame_num(frame_num)
-			.num_ref_idx_l0_active(u8::try_from(active_refs).map_err(|_| Error::Range)?)
+			.num_ref_idx_l0_active(u8::try_from(order.len()).map_err(|_| Error::Range)?)
 			.modification_l0(modification.map(<[_]>::to_vec))
 			.build(header(false))?;
 		let [list, _] = self.dpb.lists(&header, order_count(self.frames))?;
-		for (index, entry) in list.iter().enumerate() {
+		for (index, entry) in order.iter_mut().zip(list) {
 			let tag = entry.and_then(|frame| frame.handle).ok_or(Error::Reference)?;
-			let found = self.references[index..].iter().position(|it| it.picture.tag() == *tag);
-			self.references[index..=index + found.ok_or(Error::Reference)?].rotate_right(1);
+			*index = self
+				.references
+				.iter()
+				.position(|it| it.picture.tag() == *tag)
+				.ok_or(Error::Reference)?;
 		}
 		Ok(())
 	}
@@ -781,26 +795,14 @@ impl Encoder {
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
-		active_refs: usize,
+		order: &[usize],
 		modification: Option<&[Modification]>,
 		marking: &Marking,
 		over: impl Fn(usize, usize) -> bool + Sync,
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
-		let mut attempt = |exact| {
-			self.attempt(
-				src,
-				idr,
-				frame_num,
-				qp,
-				active_refs,
-				modification,
-				marking,
-				exact,
-				&over,
-				out,
-			)
-		};
+		let mut attempt =
+			|exact| self.attempt(src, idr, frame_num, qp, order, modification, marking, exact, &over, out);
 		let coded = match attempt(false) {
 			// Rare: a macroblock near the most bits it may take, after rows that taught CABAC to expect another.
 			Err(Stop::Overflow) => attempt(true),
@@ -826,7 +828,7 @@ impl Encoder {
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
-		active_refs: usize,
+		order: &[usize],
 		modification: Option<&[Modification]>,
 		marking: &Marking,
 		exact: bool,
@@ -843,7 +845,7 @@ impl Encoder {
 			slice = slice.idr_pic_id(self.idr_pic_id);
 		} else {
 			slice = slice
-				.num_ref_idx_l0_active(u8::try_from(active_refs.max(1)).map_err(|_| Error::Range)?)
+				.num_ref_idx_l0_active(u8::try_from(order.len().max(1)).map_err(|_| Error::Range)?)
 				.modification_l0(modification.map(|ops| ops.to_vec()));
 		}
 		slice = slice.marking(marking.clone());
@@ -876,17 +878,29 @@ impl Encoder {
 			(1.0, INTRA)
 		};
 		let error = ERROR[usize::from(src.rendered)];
-		let steps: Vec<_> = (0..=51).map(|qp| Step::new(qp, weight, error, rounding)).collect();
-		let qps = match self.spend {
-			// QP 51 is the last resort for a frame that must be small, whatever shows.
-			Spend::Rate(_) if self.pps.transform_8x8_mode && qp < 51 => src.adapt(qp),
-			_ => vec![qp; width_mbs * height_mbs],
-		};
+		let step = |qp| Step::new(qp, weight, error, rounding);
+		let uniform = step(qp);
+		// QP 51 is the last resort for a picture that must be small, even in flat areas.
+		let adapted = (qp < 51 && !src.lower.is_empty())
+			.then(|| std::array::from_fn::<_, { macroblock::MAX_ADAPT }, _>(|i| step(qp.saturating_sub(i as u8 + 1))));
 		let mut slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into())?;
-		let bits = slice
-			.states()
-			.map_or_else(Bits::cavlc, |states| Bits::cabac(ctx.p, &states));
-		let states = Mutex::new(slice.states());
+		let states = slice.states();
+		let bits = states.as_ref().map_or_else(
+			|| Bits::cavlc(ctx.refs[0]),
+			|states| Bits::cabac(ctx.p, ctx.transform_8x8, ctx.refs[0], states),
+		);
+		let states = Mutex::new(states);
+		// Resolve each index once per attempt, outside the macroblock loop.
+		let mut ordered;
+		let references: &[&Reference] = if let Some(&first) = order.first() {
+			ordered = [&self.references[first]; 16];
+			for (slot, &index) in ordered.iter_mut().zip(order) {
+				*slot = &self.references[index];
+			}
+			&ordered[..order.len()]
+		} else {
+			&[]
+		};
 		let threads = if exact { 1 } else { self.workers.len() };
 		// The last macroblock's before the row.
 		let mut last_qp = qp;
@@ -897,22 +911,16 @@ impl Encoder {
 			|worker, row| {
 				// One thread does better to interpolate each band just before it reads it.
 				if !idr && threads > 1 {
-					for reference in self.references.iter().take(active_refs) {
+					for reference in references {
 						reference.halves.fill(&reference.picture.planes[0]);
 					}
 				}
 				let mut coder = Coder {
 					src,
-					references: if idr {
-						&[]
-					} else {
-						&self.references[..active_refs.min(self.references.len())]
-					},
+					references,
 					y: row.y,
 					planes: &mut worker.planes,
-					steps: &steps,
-					qps: &qps,
-					step: &steps[usize::from(qp)],
+					step: &uniform,
 					bits: &bits,
 					max_vmv: self.max_vmv,
 					high: self.pps.transform_8x8_mode,
@@ -922,6 +930,12 @@ impl Encoder {
 					.clear(states.lock().unwrap_or_else(PoisonError::into_inner).as_ref());
 				for mx in 0..width_mbs {
 					let around = row.around()?;
+					if let Some(steps) = &adapted {
+						coder.step = match src.lower[row.y * width_mbs + mx] {
+							0 => &uniform,
+							n => &steps[usize::from(n - 1)],
+						};
+					}
 					match coder.write(mx, &around, &ctx, &mut worker.mb, &mut worker.row) {
 						Ok(coded) => row.push(coded),
 						Err(err) => return Some(Err(err)),
@@ -972,8 +986,7 @@ impl Encoder {
 	/// and cropped, tagged with that frame's index from 0.
 	pub fn reconstruction(&self) -> &Picture {
 		self.references
-			.iter()
-			.max_by_key(|reference| reference.picture.tag())
+			.first()
 			.map(|reference| &reference.picture)
 			.or(self.pic.as_ref())
 			.expect("a reference after every frame, and a working picture before the first")

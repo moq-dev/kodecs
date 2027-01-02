@@ -120,8 +120,10 @@ wire `level_idc` via `Sps::effective_level`).
   30% fewer bits than Constrained Baseline at the same PSNR, and at live bitrates
   0.9 to 1.1 times as long a P picture. `Profile::High` adds an 8x8 transform with
   its own intra prediction, and chooses residuals by their squared error and CABAC
-  bits. At a bitrate it also lowers the QP of a camera frame's flat macroblocks, from
-  that frame alone, so it adds no delay. High took another 13 and 15% fewer bits
+  bits. Set `Config::adaptive_quantization = true` with High to lower the QP of a
+  camera frame's flat macroblocks at a bitrate, using that frame alone. This is
+  off by default because it improves SSIM but costs PSNR and VMAF on both camera
+  sources. Fixed QPs stay uniform. High took another 13 and 15% fewer bits
   than Main on the camera sources and 2 and 20% on the screens, saved nothing on
   the slides, and took about 1.3 times as long.
   `reconstruction()` returns the deblocked picture. Tests compare it bit for

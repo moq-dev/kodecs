@@ -35,8 +35,8 @@ pub struct Source<'a> {
 	planes: [Padded<'a>; 3],
 	/// Whether the frame [looks](Self::looks_rendered) drawn by a computer.
 	pub rendered: bool,
-	/// Its width and height in macroblocks.
-	macroblocks: (usize, usize),
+	/// QP reductions in raster order, empty when the frame uses a uniform QP.
+	pub lower: Vec<u8>,
 	/// The whole-sample vector [`complexity`] found each macroblock at, if it searched.
 	pub motion: Vec<[i32; 2]>,
 }
@@ -107,7 +107,7 @@ impl<'a> Padded<'a> {
 const NOISE: u32 = 4 * 256;
 
 /// The furthest [`Source::adapt`] lowers a QP, which halves the quantization step.
-const MAX_ADAPT: f64 = 6.0;
+pub(super) const MAX_ADAPT: usize = 6;
 
 /// One macroblock in how many [`Source::looks_rendered`] counts, which divides no common picture's width in
 /// macroblocks, so that every column counts.
@@ -133,7 +133,7 @@ impl<'a> Source<'a> {
 		let mut src = Self {
 			planes: [Padded::new(&y, 16), Padded::new(&cb, 8), Padded::new(&cr, 8)],
 			rendered: false,
-			macroblocks: (width.div_ceil(16), height.div_ceil(16)),
+			lower: Vec::new(),
 			motion: Vec::new(),
 		};
 		src.rendered = src.looks_rendered((width.div_ceil(16), height.div_ceil(16)));
@@ -153,28 +153,27 @@ impl<'a> Source<'a> {
 		2 * repeating.count() > total
 	}
 
-	/// Each macroblock's QP in a frame of `qp`, in raster order: lower where a macroblock is flatter than the frame
-	/// is on average, since error shows most there.
-	///
-	/// At live bitrates this saves the camera sources 0.4% of BD-rate by SSIM, and costs 1.4% by PSNR and 1.2% by
-	/// VMAF. Busier ones keep `qp`: raising theirs too saved another 2% by SSIM, and cost 4% by PSNR and 7% by VMAF.
-	/// A [rendered](Self::rendered) frame keeps `qp` throughout, since adapting to its flat paper cost every one of
-	/// the screens and slides.
-	pub fn adapt(&self, qp: u8) -> Vec<u8> {
-		let (width, height) = self.macroblocks;
+	/// Flat macroblocks show more error. Compute how far to lower their QPs just once,
+	/// before rate control can retry the picture. Rendered frames keep a uniform QP.
+	pub fn adapt(&mut self, (width, height): (usize, usize)) -> Result<(), Error> {
 		if self.rendered {
-			return vec![qp; width * height];
+			return Ok(());
 		}
-		let activity: Vec<_> = (0..width * height)
-			.map(|n| self.block(0, 16 * (n % width), 16 * (n / width)).deviation() + NOISE)
-			.map(|deviation| f64::from(deviation).log2())
-			.collect();
-		let mean = activity.iter().sum::<f64>() / activity.len() as f64;
-		activity
-			.iter()
-			.map(|activity| (mean - activity).clamp(0.0, MAX_ADAPT).round() as u8)
-			.map(|lower| qp.saturating_sub(lower))
-			.collect()
+		let count = width * height;
+		let mut activity = Vec::new();
+		activity.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
+		for n in 0..count {
+			let block = self.block(0, 16 * (n % width), 16 * (n / width));
+			activity.push(f64::from(block.deviation() + NOISE).log2());
+		}
+		let mean = activity.iter().sum::<f64>() / count as f64;
+		self.lower.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
+		self.lower.extend(
+			activity
+				.into_iter()
+				.map(|value| (mean - value).clamp(0.0, MAX_ADAPT as f64).round() as u8),
+		);
+		Ok(())
 	}
 
 	/// The part of a macroblock from (`x`, `y`) of plane `index`.
@@ -477,18 +476,14 @@ pub struct Coder<'a> {
 	/// The frame being coded.
 	pub src: &'a Source<'a>,
 	/// The picture a P picture predicts from.
-	pub references: &'a [super::Reference],
+	pub references: &'a [&'a super::Reference],
 	/// Its half samples.
 	/// The row's index.
 	pub y: usize,
 	/// The row's reconstruction, before the deblocking filter, with the last samples of the row
 	/// above over it.
 	pub planes: &'a mut [Plane; 3],
-	/// How each QP codes.
-	pub steps: &'a [Step],
-	/// Each macroblock's QP, in raster order.
-	pub qps: &'a [u8],
-	/// How the macroblock's QP codes, one of `steps`.
+	/// How the current macroblock's QP codes.
 	pub step: &'a Step,
 	/// What the prediction syntax takes.
 	pub bits: &'a Bits,
@@ -520,8 +515,7 @@ impl Coder<'_> {
 		mb: &mut Mb,
 		row: &mut Row,
 	) -> Result<Coded, Error> {
-		let qp = self.qps[self.y * (self.planes[0].width / 16) + mx];
-		self.step = &self.steps[usize::from(qp)];
+		let qp = self.step.qp as u8;
 		self.above(mx, around);
 		let ctx = Context {
 			left: around.a.map_or([-1; 8], |a| a.right),
@@ -544,10 +538,9 @@ impl Coder<'_> {
 		Ok(self.leave(mx, mb, prediction))
 	}
 
-	/// The SATD of the luma prediction in the row of its macroblock at `x`, or `limit` or more once it is
-	/// known to reach that.
-	fn satd16(&self, x: usize, limit: u32) -> u32 {
-		kernels::satd16(self.source(0, x, 0), block(&self.planes[0], x, 0), limit)
+	/// The SATD of the luma prediction in the row of its macroblock at `x`.
+	fn satd16(&self, x: usize) -> u32 {
+		kernels::satd16(self.source(0, x, 0), block(&self.planes[0], x, 0))
 	}
 
 	/// Row `row` of 4x4 blocks of the macroblock at `x`, quantized from the luma prediction in the
@@ -588,24 +581,19 @@ impl Coder<'_> {
 				start(mb, Kind::Skip);
 				return Ok(Prediction::Inter([motion.skip; 4]));
 			}
-			let mut best = None;
-			for (index, reference) in self.references.iter().enumerate() {
-				let motion = inter::Predictors::new(around, index as u8, legacy);
-				let candidate = self.search(x0, &reference.picture, &reference.halves, index as u8, motion);
-				if best
-					.as_ref()
-					.is_none_or(|old: &inter::Candidate<'_>| candidate.cost < old.cost)
-				{
-					best = Some(candidate);
-				}
-				if best
-					.as_ref()
-					.is_some_and(|old: &inter::Candidate<'_>| old.cost <= inter::SCROLL_FLOOR * self.step.lambda)
-				{
+			let first = self.references[0];
+			let mut best = self.search(x0, &first.picture, &first.halves, 0, motion);
+			for (index, reference) in self.references.iter().enumerate().skip(1) {
+				if best.cost <= inter::SCROLL_FLOOR * self.step.lambda {
 					break;
 				}
+				let motion = inter::Predictors::new(around, index as u8, false);
+				let candidate = self.search(x0, &reference.picture, &reference.halves, index as u8, motion);
+				if candidate.cost < best.cost {
+					best = candidate;
+				}
 			}
-			best
+			Some(best)
 		} else {
 			None
 		};
@@ -618,7 +606,7 @@ impl Coder<'_> {
 		let mut best16 = (u32::MAX, 0);
 		for mode in 0..4 {
 			if intra::pred16x16(&mut self.planes[0], x0, 0, mode, edges).is_ok() {
-				let cost = self.satd16(x0, best16.0);
+				let cost = self.satd16(x0);
 				best16 = best16.min((cost, mode));
 			}
 		}

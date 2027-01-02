@@ -129,9 +129,7 @@ fn sixteens_match_the_scalar_twins() {
 			})
 			.sum();
 		each_vectors(|vectors| {
-			assert_eq!(satd16(a, b, u32::MAX), satd, "{vectors:?}");
-			assert_eq!(satd16(a, b, satd + 1), satd, "{vectors:?}");
-			assert!((satd / 3..=satd).contains(&satd16(a, b, satd / 3)), "{vectors:?}");
+			assert_eq!(satd16(a, b), satd, "{vectors:?}");
 			assert_eq!(sads(a, b).iter().sum::<u32>(), sad, "{vectors:?}");
 		});
 	}

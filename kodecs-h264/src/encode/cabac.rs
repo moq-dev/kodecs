@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::sync::LazyLock;
 
 pub use crate::api::zero_words;
 use crate::api::{self, CabacError, CabacKind};
@@ -46,9 +47,15 @@ impl States {
 	/// The untrusted RDO estimate. The least probable symbol's probability falls
 	/// from a half in state 0 to 0.01875 in state 62 (9.3.1.2).
 	pub fn entropy(&self, i: usize, bin: bool) -> f64 {
+		// Only the six-bit probability state and whether this is the MPS matter.
+		static COST: LazyLock<[[f64; 2]; 64]> = LazyLock::new(|| {
+			std::array::from_fn(|i| {
+				let least = 0.5 * (0.01875f64 / 0.5).powf(i as f64 / 63.0);
+				[-least.log2(), -(1.0 - least).log2()]
+			})
+		});
 		let state = self.0.contexts()[i];
-		let least = 0.5 * (0.01875f64 / 0.5).powf(f64::from(state >> 1) / 63.0);
-		-if bin == (state & 1 != 0) { 1.0 - least } else { least }.log2()
+		COST[usize::from(state >> 1)][usize::from(bin == (state & 1 != 0))]
 	}
 }
 

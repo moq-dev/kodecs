@@ -368,3 +368,55 @@ fn rejected_layer_keeps_previous_macroblock() {
 	assert_eq!(row.push(true, [None; 2], &mb), Err(Error::Range));
 	assert_eq!(row.0.ops(), kept);
 }
+
+/// Price the bins emitted by the production writer, including the terminal bin
+/// on the last reference. Vary both neighbours independently at every list size.
+#[test]
+fn reference_costs_follow_writer() {
+	use crate::encode::bits::{Bits, SCALE, ue};
+
+	let mut mb = Mb::new();
+	mb.reset();
+	mb.kind = Kind::Inter16x16;
+	mb.cbp = 0;
+	let neighbours = [0, 1].map(|index| {
+		mb.ref_idx[0][0] = index;
+		Neighbour::new(&mb)
+	});
+	for refs in 1..=16 {
+		let states = States::new(true, 26);
+		let bits = Bits::cabac(true, false, refs, &states);
+		let cavlc = Bits::cavlc(refs);
+		for index in 0..refs {
+			mb.ref_idx[0][0] = index;
+			let expected = match refs {
+				1 => 0,
+				2 => SCALE,
+				_ => SCALE * ue(u32::from(index)),
+			};
+			assert_eq!(cavlc.reference[usize::from(index)], [expected; 4]);
+			for inc in 0..4 {
+				let mut row = RowBins::default();
+				row.clear(states.clone());
+				let near = [inc & 1, inc >> 1].map(|n| Some(&neighbours[n]));
+				row.push_with(
+					true,
+					near,
+					Slice {
+						refs,
+						qp: 26,
+						high: false,
+					},
+					&mb,
+				)
+				.unwrap();
+				let bins = row.0.ops().iter().filter(|&&op| (54..=59).contains(&(op >> 1)));
+				let cost: f64 = bins.map(|&op| states.entropy(usize::from(op >> 1), op & 1 != 0)).sum();
+				assert_eq!(
+					bits.reference[usize::from(index)][inc],
+					(cost * f64::from(SCALE)).round() as u32
+				);
+			}
+		}
+	}
+}

@@ -104,7 +104,7 @@ fn flat_macroblocks_take_lower_qps() {
 			.collect()
 	};
 	let chroma = vec![128; width * height / 4];
-	let qps = |luma: &[u8], qp| {
+	let qps = |luma: &[u8], qp: u8| {
 		let plane = |data, shift: usize| PlaneRef {
 			data,
 			stride: width >> shift,
@@ -116,7 +116,14 @@ fn flat_macroblocks_take_lower_qps() {
 			cb: plane(&chroma, 1),
 			cr: plane(&chroma, 1),
 		};
-		Source::new(planes, (width, height)).unwrap().adapt(qp)
+		let mut source = Source::new(planes, (width, height)).unwrap();
+		source.adapt((width / 16, height / 16)).unwrap();
+		if source.rendered {
+			assert!(source.lower.is_empty());
+		}
+		(0..width * height / 256)
+			.map(|n| qp.saturating_sub(source.lower.get(n).copied().unwrap_or(0)))
+			.collect::<Vec<_>>()
 	};
 
 	assert!(qps(&noise(&|_| 40), 30).iter().all(|&qp| qp == 30));

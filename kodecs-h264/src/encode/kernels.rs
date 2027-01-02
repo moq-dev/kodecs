@@ -177,22 +177,10 @@ pub fn satd8(a: Block<'_>, b: Block<'_>) -> u32 {
 	satd(&a.quarters(), &b.quarters()).iter().sum()
 }
 
-/// The SATD of a 16x16 block, or its upper half's where that is `limit` or more.
-pub fn satd16(a: Block<'_>, b: Block<'_>, limit: u32) -> u32 {
-	if limit == u32::MAX {
-		return crate::api::satd16x16(a.data, a.stride, b.data, b.stride).expect("the blocks are whole");
-	}
-	let half = |from: usize| -> u32 {
-		[from, from + 4]
-			.into_iter()
-			.flat_map(|y| {
-				let [a_data, b_data] = [a, b].map(|block| &block.data[y * block.stride..]);
-				crate::api::satd16x4(a_data, a.stride, b_data, b.stride).expect("the blocks are whole")
-			})
-			.sum()
-	};
-	let upper = half(0);
-	if upper >= limit { upper } else { upper + half(8) }
+/// The SATD of a 16x16 block. One vectorized kernel shares the final reduction
+/// across all four strips, even when the motion search has a cost to beat.
+pub fn satd16(a: Block<'_>, b: Block<'_>) -> u32 {
+	crate::api::satd16x16(a.data, a.stride, b.data, b.stride).expect("the blocks are whole")
 }
 
 /// The sum of absolute differences of each 8x8 quadrant of a 16x16 block, a cruder and cheaper

@@ -274,6 +274,7 @@ pub fn encode(data: &[u8]) {
 		Profile::High,
 		Profile::High,
 	][usize::from(setup & 1 | setup >> 4 & 2)];
+	config.adaptive_quantization = config.profile == Profile::High && refs & 16 != 0;
 	config.rate = rate(setup >> 1, qp, bitrate);
 	config.max_num_ref_frames = 1 + refs % 16;
 	let signals = [

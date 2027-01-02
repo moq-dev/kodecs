@@ -261,7 +261,7 @@ fn exact_pass_decodes() {
 				n == 0,
 				n as u32,
 				qp,
-				0,
+				&[],
 				None,
 				if n == 0 {
 					&Marking::Idr(false, false)
@@ -1632,7 +1632,33 @@ fn one_high_macroblock_round_trips() {
 	one_macroblock(Profile::High);
 }
 
-/// At a bitrate, High codes flat macroblocks at lower QPs than busy ones, and the stream still decodes to the
+/// Adaptive quantization is opt-in, High-only, and cannot change a fixed QP.
+#[test]
+fn adaptive_quantization_config() {
+	let mut config = Config::new(64, 64, (30, 1));
+	assert!(!config.adaptive_quantization);
+	config.adaptive_quantization = true;
+	for profile in [Profile::ConstrainedBaseline, Profile::Main] {
+		config.profile = profile;
+		assert_eq!(config.level(), Err(Error::Unsupported));
+		assert_eq!(Encoder::new(config).err(), Some(Error::Unsupported));
+	}
+	config.profile = Profile::High;
+	let frame = Frame::new(64, 64, 0, &mut Rng::new(21));
+	let encode = |adaptive_quantization| {
+		let mut encoder = Encoder::new(Config {
+			adaptive_quantization,
+			..config
+		})
+		.unwrap();
+		let mut stream = Vec::new();
+		encoder.encode(frame.planes(), false, &mut stream).unwrap();
+		stream
+	};
+	assert_eq!(encode(false), encode(true));
+}
+
+/// At a bitrate with adaptive quantization, High codes flat macroblocks at lower QPs than busy ones, and the stream still decodes to the
 /// reconstruction, the same on any count of threads, whether macroblocks code a residual, skip or are `I_PCM`.
 #[test]
 fn adapts_to_flat_areas() {
@@ -1661,6 +1687,7 @@ fn adapts_to_flat_areas() {
 			let bitrate = NonZeroU32::new(bitrate).unwrap();
 			let mut config = Config::new(width as u32, height as u32, (30, 1));
 			config.profile = Profile::High;
+			config.adaptive_quantization = true;
 			config.rate = if constant {
 				Rate::Constant { bitrate }
 			} else {

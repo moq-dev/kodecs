@@ -61,19 +61,6 @@ impl Luma {
 			plane.data[start + y * stride..][..16].copy_from_slice(row);
 		}
 	}
-
-	/// Leaves quadrant `q` as `prediction`, with no residual.
-	fn clear(&mut self, q: usize, prediction: &Samples) {
-		self.cbp &= !(1 << q);
-		let (x, y) = (8 * (q % 2), 8 * (q / 2));
-		for blk in 4 * q..4 * q + 4 {
-			self.levels[blk] = [0; 16];
-			self.total[raster(blk)] = 0;
-		}
-		for (out, row) in self.samples[y..y + 8].iter_mut().zip(&prediction[y..y + 8]) {
-			out[x..x + 8].copy_from_slice(&row[x..x + 8]);
-		}
-	}
 }
 
 /// The samples of the macroblock at `x0` of the row.
@@ -82,12 +69,19 @@ fn samples(plane: &Plane, x0: usize) -> Samples {
 	std::array::from_fn(|y| *block.row(y))
 }
 
+fn packed(samples: &Samples) -> Block<'_> {
+	Block {
+		data: samples.as_flattened(),
+		stride: 16,
+	}
+}
+
 /// The squared error of quadrant `q` of `got` against `want`'s.
-fn error(want: Block<'_>, got: &Samples, q: usize) -> u32 {
+fn error(want: Block<'_>, got: Block<'_>, q: usize) -> u32 {
 	let (x, y) = (8 * (q % 2), 8 * (q / 2));
 	(y..y + 8)
 		.map(|y| {
-			let (want, got) = (&want.row::<16>(y)[x..x + 8], &got[y][x..x + 8]);
+			let (want, got) = (&want.row::<16>(y)[x..x + 8], &got.row::<16>(y)[x..x + 8]);
 			want.iter()
 				.zip(got)
 				.map(|(&a, &b)| {
@@ -121,16 +115,13 @@ impl Coder<'_> {
 		(u64::from(error) << 16) + u64::from(self.step.error) * u64::from(bits)
 	}
 
-	/// The bits of the luma residual of quadrant `q`.
-	fn residual_bits(&self, luma: &Luma, q: usize, transform_8x8: bool) -> u32 {
-		if luma.cbp >> q & 1 == 0 {
-			return 0;
-		}
-		let blocks: &Levels8 = luma.levels.as_chunks().0[q..][..1].first().expect("a quadrant");
+	/// The bits of a coded quadrant's luma residual.
+	fn residual_bits(&self, blocks: &Levels8, transform_8x8: bool) -> u32 {
+		let bits = self.bits.residual.as_ref().expect("High estimates residual bits");
 		if transform_8x8 {
-			self.bits.block8(blocks)
+			bits.block8(blocks)
 		} else {
-			blocks.iter().map(|levels| self.bits.block4(levels)).sum()
+			blocks.iter().map(|levels| bits.block4(levels)).sum()
 		}
 	}
 
@@ -139,44 +130,54 @@ impl Coder<'_> {
 	pub(super) fn inter_luma(&mut self, x0: usize, mb: &mut Mb) -> Result<(), Error> {
 		let prediction = samples(&self.planes[0], x0);
 		self.inter_luma4(x0, mb)?;
-		let small = Luma::of(mb, samples(&self.planes[0], x0));
+		// Keep the 4x4 result in place. Score both against the same prediction,
+		// then restore only the rejected quadrants of the winning transform.
 		let large = self.inter_luma8(x0, &prediction)?;
-		if small.cbp | large.cbp == 0 {
-			return Ok(());
-		}
 		let src = self.source(0, x0, 0);
-		let alone: [u64; 4] = std::array::from_fn(|q| {
-			self.distortion(
-				if (small.cbp | large.cbp) >> q & 1 != 0 {
-					error(src, &prediction, q)
-				} else {
-					0
-				},
-				0,
-			)
-		});
-		let mut best: Option<(u64, Luma, bool)> = None;
-		for (mut luma, transform_8x8) in [(small, false), (large, true)] {
-			let mut cost = 0;
-			for (q, &alone) in alone.iter().enumerate() {
-				let mut own = alone;
-				if luma.cbp >> q & 1 != 0 {
-					let bits = self.residual_bits(&luma, q, transform_8x8);
-					own = self.distortion(error(src, &luma.samples, q), bits);
-					if own >= alone {
-						luma.clear(q, &prediction);
-						own = alone;
-					}
-				}
-				cost += own;
+		let mut gain = [0u64; 2];
+		let mut discard = [0u8; 2];
+		for q in 0..4 {
+			if (mb.cbp | large.cbp) >> q & 1 == 0 {
+				continue;
 			}
-			if best.as_ref().is_none_or(|best| cost < best.0) {
-				best = Some((cost, luma, transform_8x8));
+			let alone = self.distortion(error(src, packed(&prediction), q), 0);
+			let mut score = |i: usize, got, levels: &Levels8| {
+				let bits = self.residual_bits(levels, i == 1);
+				let own = self.distortion(error(src, got, q), bits);
+				if own < alone {
+					gain[i] += alone - own;
+				} else {
+					discard[i] |= 1 << q;
+				}
+			};
+			if mb.cbp >> q & 1 != 0 {
+				score(0, block(&self.planes[0], x0, 0), &mb.luma.as_chunks().0[q]);
+			}
+			if large.cbp >> q & 1 != 0 {
+				score(1, packed(&large.samples), &large.levels.as_chunks().0[q]);
 			}
 		}
-		let (_, luma, transform_8x8) = best.expect("two transforms");
-		luma.store(mb, &mut self.planes[0], x0);
-		mb.transform_8x8 = transform_8x8 && luma.cbp != 0;
+		let plane = &mut self.planes[0];
+		if gain[1] > gain[0] {
+			large.store(mb, plane, x0);
+			mb.transform_8x8 = true;
+		}
+		let clear = discard[usize::from(mb.transform_8x8)];
+		mb.cbp &= !clear;
+		for q in 0..4 {
+			if clear >> q & 1 == 0 {
+				continue;
+			}
+			for blk in 4 * q..4 * q + 4 {
+				mb.luma[blk] = [0; 16];
+				mb.total[raster(blk)] = 0;
+			}
+			let (x, y) = (8 * (q % 2), 8 * (q / 2));
+			for (dy, row) in prediction[y..y + 8].iter().enumerate() {
+				let start = at(plane, x0 + x, y + dy);
+				plane.data[start..start + 8].copy_from_slice(&row[x..x + 8]);
+			}
+		}
 		Ok(())
 	}
 
@@ -212,28 +213,27 @@ impl Coder<'_> {
 		let Some((modes8, _)) = self.intra8x8(x0, around, limit, mb)? else {
 			return self.intra4x4(x0, around, limit, mb);
 		};
+		// A camera's blocks that code well by 8x8 don't gain from 4x4, but drawn edges do.
+		if !self.src.rendered && !self.source(0, x0, 0).drawn() {
+			return Ok(Some(modes8));
+		}
 		let large = Luma::of(mb, samples(&self.planes[0], x0));
 		let rem_modes = mb.rem_modes;
-		// A camera's blocks that code well by 8x8 don't gain from 4x4, but drawn edges do.
-		let drawn = self.src.rendered || self.source(0, x0, 0).drawn();
-		let modes4 = if drawn {
-			self.intra4x4(x0, around, limit, mb)?
-		} else {
-			None
-		};
-		if let Some(modes4) = modes4 {
-			let small = Luma::of(mb, samples(&self.planes[0], x0));
+		if let Some(modes4) = self.intra4x4(x0, around, limit, mb)? {
 			let src = self.source(0, x0, 0);
-			let cost = |luma: &Luma, transform_8x8: bool, syntax: u32| {
+			let cost = |got, levels: &[[i32; 16]; 16], cbp: u8, large: bool, rem: &[i8]| {
+				let syntax: u32 = rem.iter().map(|&rem| if rem < 0 { 1 } else { 4 }).sum();
 				let (mut errors, mut bits) = (0, 256 * syntax);
 				for q in 0..4 {
-					errors += error(src, &luma.samples, q);
-					bits += self.residual_bits(luma, q, transform_8x8);
+					errors += error(src, got, q);
+					if cbp >> q & 1 != 0 {
+						bits += self.residual_bits(&levels.as_chunks().0[q], large);
+					}
 				}
 				self.distortion(errors, bits)
 			};
-			let syntax = |rem: &[i8]| rem.iter().map(|&rem| if rem < 0 { 1 } else { 4 }).sum();
-			if cost(&small, false, syntax(&mb.rem_modes)) < cost(&large, true, syntax(&rem_modes[..4])) {
+			let small_cost = cost(block(&self.planes[0], x0, 0), &mb.luma, mb.cbp, false, &mb.rem_modes);
+			if small_cost < cost(packed(&large.samples), &large.levels, large.cbp, true, &rem_modes[..4]) {
 				return Ok(Some(modes4));
 			}
 		}

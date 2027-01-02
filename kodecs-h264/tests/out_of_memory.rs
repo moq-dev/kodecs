@@ -308,6 +308,7 @@ fn config(profile: Coding) -> Config {
 	config.profile = profile;
 	// Only a bitrate has High adapt each macroblock's QP to its activity.
 	if profile == Coding::High {
+		config.adaptive_quantization = true;
 		config.rate = Rate::Constant {
 			bitrate: 150_000.try_into().unwrap(),
 		};

@@ -3,9 +3,10 @@
 //! OpenH264, and kodecs-h264, live at a bitrate or a fixed QP, or every picture intra.
 
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::thread::available_parallelism;
 
-use kodecs_h264::encode::Profile;
+use kodecs_h264::encode::{Config, Profile};
 use kodecs_h264_harness::encode::{Rate, Settings};
 use kodecs_h264_harness::source::Source;
 use kodecs_h264_harness::{Encoder, Result, kodecs};
@@ -98,6 +99,23 @@ pub const PRESETS: [x264::Preset; 3] = [x264::Preset::Ultrafast, x264::Preset::V
 
 /// The profiles kodecs-h264 encodes.
 pub const PROFILES: [Profile; 3] = [Profile::ConstrainedBaseline, Profile::Main, Profile::High];
+
+/// DPB sizes compared at the same variable bitrate.
+pub const REFERENCES: [u8; 2] = [1, 4];
+
+/// A kodecs-only comparison with a one-second buffer. Keep this separate from
+/// [`Mode::Live`], whose matched settings require a one-frame buffer.
+pub fn variable(source: &Source, profile: Profile, refs: u8, bitrate: u32, threads: NonZeroUsize) -> Config {
+	let frame = &source.frames[0];
+	let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
+	config.rate = kodecs_h264::encode::Rate::Variable {
+		bitrate: NonZeroU32::new(bitrate).expect("a positive bitrate"),
+	};
+	config.profile = profile;
+	config.max_num_ref_frames = refs;
+	config.threads = threads;
+	config
+}
 
 /// What every compression row is measured against, in every mode: x264 `medium` with its own
 /// tools on one thread.
@@ -221,7 +239,41 @@ pub fn settings(source: &Source, mode: Mode, rate: Rate, threads: Threads) -> Se
 
 #[cfg(test)]
 mod tests {
-	use super::Threads;
+	use super::*;
+
+	#[test]
+	fn variable_runs_use_their_own_buffer() {
+		let source = Source {
+			name: "camera-720p".into(),
+			fps: (30, 1),
+			frames: vec![kodecs_h264_harness::source::Frame {
+				width: 1280,
+				height: 720,
+				data: Vec::new(),
+			}],
+		};
+		let matched = settings(&source, Mode::Live, Rate::Bitrate(3_000_000), Threads::One);
+		for profile in PROFILES {
+			assert!(Codec::Kodecs(profile).open(&matched).is_err());
+			assert!(
+				!Mode::Live
+					.codecs()
+					.iter()
+					.any(|&(codec, _)| codec == Codec::Kodecs(profile))
+			);
+			for refs in REFERENCES {
+				let config = variable(&source, profile, refs, 3_000_000, NonZeroUsize::MIN);
+				assert_eq!(config.max_num_ref_frames, refs);
+				assert_eq!(config.profile, profile);
+				assert_eq!(
+					config.rate,
+					kodecs_h264::encode::Rate::Variable {
+						bitrate: 3_000_000.try_into().unwrap()
+					}
+				);
+			}
+		}
+	}
 
 	#[test]
 	fn threads_display_is_affinity_independent() {

@@ -59,7 +59,6 @@ or regressing `BENCHMARKS.md` encode speed or `just compression` BD-rate.
 
 ## Required
 
-- [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md) - settles multi-ref SATD/CABAC pricing and High/AQ behavior before porting `macroblock/*.rs`
 - [kodecs-h264-encoder-rc-and-frame](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-rc-and-frame.md) - puts frame/entropy/halves primitives in `.rt` so macroblock analysis runs with zero Rust↔Rattle hops
 
 ## Related
