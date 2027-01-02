@@ -19,6 +19,7 @@ its test-vector rows, currently 12/12.
 | Rust | `rustc 1.98.1 (48a229cea 2026-09-01)` |
 | nixpkgs | `1e69be93f90631933f1b6cb823bc985c152d2575` |
 | inputs/*.txt SHA-256 (concatenated in C locale order) | `75bf92652630f64e8b999469412b876ba9b5a533e3b0b9e91dfb91fc283f84db` |
+| MP4 and WebRTC size probe source | `bacfc24ace1a6305d468049dd7cf9bf5de1876e2` |
 
 The commit is the source that was measured. This file is committed after it, so it cannot name its
 own commit. Reproduce with `nix develop --command just bench-report`. The machine-readable aggregate is
@@ -392,6 +393,8 @@ The complete swole JSON is in `.tmp/bench-report/`.
 | aac-decode | 574608 | 228856 |
 | aac-decode-encode | 680744 | 334992 |
 | aec-process | 531360 | 185608 |
+| mp4 | 500016 | 154264 |
+| webrtc | 555056 | 209304 |
 
 Native probes use the Cargo release profile with symbol stripping.
 
@@ -417,3 +420,5 @@ The `-simd128` rows enable SIMD. Brotli and gzip compress the `wasm-opt -Oz` out
 | aac-decode-encode-simd128 | 209014 | 189168 | 80316 | 94747 |
 | aec-process-simd128 | 83390 | 71239 | 28476 | 32814 |
 | yuv-simd128 | 84381 | 61404 | 19213 | 23366 |
+| mp4-simd128 | 182384 | 163420 | 56730 | 68302 |
+| webrtc-simd128 | 127641 | 111077 | 42590 | 49397 |

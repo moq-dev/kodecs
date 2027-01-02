@@ -9,7 +9,9 @@
 			"opus-decode-encode": 771000,
 			"aac-decode": 332000,
 			"aac-decode-encode": 458000,
-			"aec-process": 205000
+			"aec-process": 205000,
+			"mp4": 173000,
+			"webrtc": 235000
 		},
 		"aarch64": {
 			"h264-syntax": 87000,
@@ -19,7 +21,9 @@
 			"opus-decode-encode": 542000,
 			"aac-decode": 197000,
 			"aac-decode-encode": 259000,
-			"aec-process": 91000
+			"aec-process": 91000,
+			"mp4": 150000,
+			"webrtc": 179000
 		}
 	},
 	"wasm": {
@@ -54,6 +58,14 @@
 		"aec-process-simd128": {
 			"opt": 80000,
 			"brotli": 33000
+		},
+		"mp4-simd128": {
+			"opt": 184000,
+			"brotli": 64000
+		},
+		"webrtc-simd128": {
+			"opt": 125000,
+			"brotli": 48000
 		},
 		"yuv-simd128": {
 			"opt": 119000,

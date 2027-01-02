@@ -256,6 +256,84 @@ RS
 )
 probe aec-process kodecs-aec '' "$aec_process"
 
+# Build and read a deterministic CMAF stream, then index the completed recording. Keeping the
+# bytes in the probe forces the mux, demux and indexer through the linker.
+mp4_probe=$(cat <<'RS'
+fn main() {
+    use kodecs_mp4::{FourCC, fmp4::{Brands, Demux, Event, InitTrack, Input, Limits, Mux, Run, RunFlags, TrackKind}, mp4::Index};
+    use std::num::{NonZeroU32, NonZeroU64};
+    let limits = Limits { metadata: 4096, samples: 8, media: 1024 };
+    let mut entry = vec![0; 28];
+    entry[7] = 1;
+    entry[17] = 1;
+    entry[19] = 16;
+    entry[24..26].copy_from_slice(&48_000u16.to_be_bytes());
+    entry.extend_from_slice(b"\0\0\0\x13dOps\0\x01\0\0\0\0\xbb\x80\0\0\0");
+    let track = InitTrack { id: NonZeroU32::MIN, timescale: NonZeroU32::new(48_000).unwrap(), kind: TrackKind::Audio, entry_kind: FourCC::new(*b"Opus"), entry_body: &entry, duration: 960, size: 3, flags: 0, media_start: None };
+    let mut init = Vec::new();
+    Mux::init(Brands { major: FourCC::new(*b"isom"), minor: 0, compatible: &[FourCC::new(*b"iso6")] }, &[track], |bytes| init.extend_from_slice(bytes)).unwrap();
+    let packets = [b"one".as_slice(), b"two", b"tri"];
+    let samples = [Input::new(packets[0], 960, 0), Input::new(packets[1], 960, 1), Input::new(packets[2], 960, -1)];
+    let flags = [0x0200_0000, 0x0101_0000, 0x0101_0000];
+    let mut fragment = Vec::new();
+    Mux::new(limits).fragment(Run::new(1, 7, 960, RunFlags::PerSample(&flags)), &samples, |bytes| fragment.extend_from_slice(bytes)).unwrap();
+    let mut demux = Demux::with_limits(limits);
+    let mut total = 0;
+    demux.push(&init, |_| {}).unwrap();
+    for chunk in fragment.chunks(5) { demux.push(chunk, |event| if let Event::Data(bytes) = event { total += bytes.len(); }).unwrap(); }
+    demux.finish().unwrap();
+    let mut file = [init, fragment].concat();
+    let index = Index::parse(&file).unwrap();
+    std::hint::black_box((&mut file, total, index.tracks[0].samples.len(), NonZeroU64::MIN));
+}
+RS
+)
+probe mp4 kodecs-mp4 '' "$mp4_probe"
+
+# Exercise the default WebRTC browser surface. The fixed offer is intentionally small, while the
+# packetizer, SRTP and shared-ring calls keep each of their real cores alive in the final binary.
+webrtc_probe=$(cat <<'RS'
+fn main() {
+    use bytes::Bytes;
+    use kodecs_webrtc::*;
+    use std::{num::{NonZeroU16, NonZeroUsize}, hint::black_box};
+    let offer = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n";
+    let parsed = parse_offer(offer).unwrap();
+    let written = write_offer(&parsed).unwrap();
+    let mut stun = [0; 512];
+    let binding = Binding { priority: Some(1), role: Some(Role::Controlled(2)), ..Binding::new(Class::Request, [3; 12]) };
+    let stun_len = write_stun(&mut stun, binding, b"abcd:efgh", Some(b"0123456789012345678901")).unwrap();
+    let message = StunMessage::parse(&stun[..stun_len]).unwrap();
+    message.verify(b"0123456789012345678901").unwrap();
+    let packetizer = Packetizer::new(Codec::H264, NonZeroU16::new(100).unwrap(), NonZeroUsize::new(100).unwrap());
+    let packets = packetizer.packetize(&[&[0x67, 1], &[0x28, 2]], 77, false, false).unwrap();
+    let payload = Payload { sequence: 9, timestamp: 77, marker: true, data: &packets[0].payload };
+    let nals = depacketize(Codec::H264, &[payload], NonZeroUsize::new(100).unwrap()).unwrap();
+    let mut rtcp = [0; 32];
+    let rtcp_len = RtcpPacket::Pli { sender: 1, media: 2 }.write(&mut rtcp).unwrap();
+    let control = parse_rtcp(&rtcp[..rtcp_len], 1).unwrap();
+    let key = SrtpKey::new(SrtpProfile::AeadAes128Gcm, [5; 16], &[6; 12]).unwrap();
+    let mut sender = SrtpSender::new(key);
+    let key = SrtpKey::new(SrtpProfile::AeadAes128Gcm, [5; 16], &[6; 12]).unwrap();
+    let mut receiver = SrtpReceiver::new(key, NonZeroUsize::MIN);
+    let mut encrypted = [0; 128];
+    let clear_len = RtpPacket::new(Header { marker: false, payload_type: 96, sequence: 1, timestamp: 2, ssrc: 3 }, &nals[0]).write(&mut encrypted).unwrap();
+    let encrypted_len = sender.protect_rtp(&mut encrypted, clear_len).unwrap();
+    let clear = receiver.unprotect_rtp(&mut encrypted[..encrypted_len]).unwrap();
+    let mut ring = SharedRing::new(NonZeroU16::new(4).unwrap()).unwrap();
+    let mut viewer = ring.subscribe(Stream { ssrc: 1, payload_type: 96, first_sequence: 100 }, Stream { ssrc: 2, payload_type: 97, first_sequence: 200 }, 5).unwrap();
+    ring.push(CodecPacket { payload: Bytes::from_static(b"ring"), marker: true, timestamp: 7 }).unwrap();
+    let mut scratch = [0; 128];
+    let fanout = viewer.send(&ring, 0, &[], &mut scratch).unwrap().unwrap();
+    black_box((written, message.username, control, clear, fanout.header, fanout.payload));
+}
+RS
+)
+webrtc_dependency="$(dependency kodecs-webrtc '')
+bytes = \"1\""
+native+=(webrtc)
+spawn build_native webrtc "$webrtc_dependency" "$webrtc_probe"
+
 build_wasm() {
 	local name=$1 dependency=$2 source=$3 dir="$work/wasm-$1"
 	local flags="--remap-path-prefix=$root=."
@@ -357,6 +435,12 @@ main_wasm() {
 #[unsafe(no_mangle)]
 pub extern \"C\" fn kodecs_size_probe() { main() }"
 }
+main_wasm_extra() {
+	wasm+=("$1-simd128")
+	spawn build_wasm "$1-simd128" "$2" "$3
+#[unsafe(no_mangle)]
+pub extern \"C\" fn kodecs_size_probe() { main() }"
+}
 main_wasm opus-decode kodecs-opus "$opus_decode"
 main_wasm opus-decode-encode kodecs-opus "$opus_roundtrip"
 main_wasm aac-decode kodecs-aac "$aac_decode"
@@ -390,6 +474,8 @@ fn main() {
 RS
 )
 main_wasm yuv kodecs-yuv "$yuv_convert"
+main_wasm mp4 kodecs-mp4 "$mp4_probe"
+main_wasm_extra webrtc "$webrtc_dependency" "$webrtc_probe"
 finish
 
 empty_size=$(<"$work/rows/native-empty")
