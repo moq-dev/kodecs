@@ -489,10 +489,12 @@ fn kodecs_variable_camera_quality_rises() {
 			check_encoded(&source, &encoded).unwrap();
 			let reconstruction = encoded.reconstruction.as_ref().unwrap();
 			let quality = metrics::quality(&source.frames, reconstruction);
-			for (frame, qp, bits, budget, fill) in idr_telemetry(&source, &encoded, target) {
-				eprintln!(
-					"{profile:?} {target}: IDR {frame} QP {qp}, {bits} bits, planned {budget:.0}, fill {fill:.0}"
+			for (frame, qp, bits, limit, fill) in idr_telemetry(&source, &encoded, target) {
+				assert!(
+					bits as f64 <= limit || qp == 51,
+					"{profile:?} at {target}: IDR {frame} used {bits} of {limit} bits"
 				);
+				eprintln!("{profile:?} {target}: IDR {frame} QP {qp}, {bits} bits, limit {limit:.0}, fill {fill:.0}");
 			}
 			assert!(
 				previous_psnr.is_none_or(|last: f64| quality.psnr >= last),
@@ -512,13 +514,67 @@ fn kodecs_variable_camera_quality_rises() {
 	}
 }
 
-/// The first and midpoint IDR's planned and actual budgets, from the same bucket recurrence as
-/// [`Control`](kodecs_h264::encode)'s one-second variable mode. This makes the plateau diagnosis
+/// Force 3 and 6 IDRs per second on camera motion, where the 100 ms limit applies.
+#[test]
+fn kodecs_camera_frequent_idrs() {
+	let mut source = Source::open("camera-720p").unwrap();
+	source.fps = (30, 1);
+	assert_eq!(source.frames.len(), 60);
+	let bitrate = 4_000_000.try_into().unwrap();
+	for rate in [KodecsRate::Variable { bitrate }, KodecsRate::Constant { bitrate }] {
+		for interval in [5, 10] {
+			let mut config = Config::new(1280, 720, source.fps);
+			config.rate = rate;
+			let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+			let input = source.frames.iter().enumerate().map(|(i, f)| (f, i % interval == 0));
+			let encoded = encode::encode(&mut encoder, input).unwrap();
+			let keys = idr_telemetry(&source, &encoded, bitrate.get());
+			assert_eq!(keys.len(), source.frames.len() / interval);
+			for (n, (index, _, bits, limit, _)) in keys.into_iter().enumerate() {
+				assert_eq!(index, n * interval);
+				assert!(
+					bits as f64 <= limit,
+					"{rate:?} frame {index} used {bits} of {limit} bits"
+				);
+			}
+			let actual = 8 * encoded.stream.len() / 2;
+			let target = bitrate.get() as usize;
+			assert!(
+				actual.abs_diff(target) <= target / 10,
+				"{rate:?} GOP {interval}: {actual}"
+			);
+		}
+	}
+}
+
+/// Repeat a two-second GOP with a trained controller. Treating the first P picture
+/// as a scene cut after the smaller IDR cost 0.63 dB here on the second GOP.
+#[test]
+fn kodecs_variable_camera_after_idr() {
+	let source = Source::open("camera-720p").unwrap();
+	let frames = &source.frames;
+	assert_eq!(frames.len(), 60);
+	let mut config = Config::new(1280, 720, (30, 1));
+	config.rate = KodecsRate::Variable {
+		bitrate: 2_000_000.try_into().unwrap(),
+	};
+	let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+	let gop = frames.len();
+	let input = (0..2 * gop).map(|i| (&frames[i % gop], i % gop == 0));
+	let encoded = encode::encode(&mut encoder, input).unwrap();
+	let bits = 8 * (encoded.stream.len() - encoded.units[gop].start);
+	assert!(bits.abs_diff(4_000_000) <= 400_000, "second GOP used {bits} bits");
+	let quality = metrics::quality(frames, &encoded.reconstruction.unwrap()[gop..]);
+	// The previous quarter-window controller achieved 36.897 dB.
+	assert!(quality.psnr >= 36.89, "second GOP PSNR {:.3}", quality.psnr);
+}
+
+/// Camera IDRs' limits and actual bits, from the same bucket recurrence as
+/// [`Control`](kodecs_h264::encode)'s one-second window. This makes the plateau diagnosis
 /// reproducible without exposing rate-control state in the public encoder API.
 fn idr_telemetry(source: &Source, encoded: &Encoded, target: u32) -> Vec<(usize, i32, usize, f64, f64)> {
 	let fps = f64::from(source.fps.0) / f64::from(source.fps.1);
 	let frame = f64::from(target) / fps;
-	let window = fps.max(1.0);
 	let buffer = f64::from(target);
 	let mut fill = 0.0;
 	let mut rows = Vec::new();
@@ -535,17 +591,15 @@ fn idr_telemetry(source: &Source, encoded: &Encoded, target: u32) -> Vec<(usize,
 			}
 		}
 		if idr {
-			let budget = frame - fill / window;
-			let key_space = (buffer - fill) / 4.0;
-			rows.push((
-				index,
-				qp.expect("an IDR slice QP"),
-				unit.len() * 8,
-				budget.max(key_space),
-				fill,
-			));
+			let limit = (buffer / 10.0 - fill).max(frame).min(buffer - fill).max(0.0);
+			rows.push((index, qp.expect("an IDR slice QP"), unit.len() * 8, limit, fill));
 		}
-		fill = (fill + unit.len() as f64 * 8.0 - frame).max(0.0);
+		let next = (fill + unit.len() as f64 * 8.0 - frame).max(0.0);
+		fill = if qp == Some(51) {
+			next.min(fill.max(buffer))
+		} else {
+			next
+		};
 	}
 	rows
 }

@@ -2,8 +2,7 @@
 
 ## Goal
 
-Fix user-visible and downstream correctness bugs (`#1004` H.264 live
-rate-control cold-start IDR burst and frequent-IDR overshoot), performance
+Fix user-visible and downstream correctness bugs, performance
 regressions (`#937` H.264 decode slowdown and deterministic `swole sim` bench
 split), fail-closed MIR and materialized-Rust freshness (`#879`), the `swole`
 `v0.5.0` bump (`#816`), `kodecs-h264/src/lib.rt` (`#998`), the

@@ -584,8 +584,8 @@ impl Encoder {
 		if self.pic.is_none() {
 			self.pic = Some(Picture::new(&Format::new(&self.sps)?, self.frames)?);
 		}
-		let (mut qp, complexity) = match &self.spend {
-			Spend::Fixed(qp) => (*qp, Vec::new()),
+		let (mut qp, complexity, room) = match &self.spend {
+			Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
 			Spend::Rate(control) => {
 				let reference = (!idr)
 					.then(|| {
@@ -597,17 +597,15 @@ impl Encoder {
 				let complexity =
 					macroblock::complexity(&mut src, reference, (width_mbs, height_mbs), self.workers.len());
 				let total = *complexity.last().expect("a row of macroblocks");
-				(control.qp(idr, total), complexity)
+				let (qp, room) = control.plan(idr, src.rendered, total);
+				(qp, complexity, room)
 			}
 		};
 		let start = out.len();
-		let mut first = true;
+		let mut retries = 0;
 		loop {
 			// QP rises on each retry, so this ends by QP 51.
-			let limit = match &self.spend {
-				Spend::Rate(control) if qp < 51 => control.room(idr),
-				_ => f64::INFINITY,
-			};
+			let limit = if qp < 51 { room } else { f64::INFINITY };
 			// The first rows can cost far more than their complexity says, so an overrun stops the
 			// picture only once half the complexity is coded, putting its bits at most twice too high.
 			let over = |rows: usize, bits: usize| {
@@ -637,7 +635,8 @@ impl Encoder {
 				control.commit(idr, complexity[complexity.len() - 1], qp, bits);
 				break;
 			}
-			qp = control.retry(idr, qp, bits, std::mem::take(&mut first));
+			qp = Control::retry(idr, src.rendered, qp, bits, room, retries);
+			retries += 1;
 			out.truncate(start);
 		}
 		self.pic.as_mut().expect("working picture").extend();

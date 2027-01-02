@@ -1138,6 +1138,165 @@ fn rate_control_cut() {
 	rate_control("cut");
 }
 
+fn live_rate(constant: bool, bitrate: u32) -> Rate {
+	let bitrate = NonZeroU32::new(bitrate).unwrap();
+	if constant {
+		Rate::Constant { bitrate }
+	} else {
+		Rate::Variable { bitrate }
+	}
+}
+
+/// A dark frame with moving grain. Keep the chroma flat so even the low rates
+/// can carry the texture at some QP.
+fn grain(width: usize, height: usize, divisor: usize, levels: u64, rng: &mut Rng) -> Frame {
+	let mut luma = vec![16; width * height];
+	for y in 0..height / divisor {
+		for x in 0..width / divisor {
+			luma[y * width + x] += rng.below(levels) as u8;
+		}
+	}
+	Frame {
+		width,
+		height,
+		planes: [luma, vec![128; width * height / 4], vec![128; width * height / 4]],
+	}
+}
+
+#[test]
+fn cold_idr_and_rate_drop() {
+	let (width, height) = (1280, 720);
+	let mut rng = Rng::new(7);
+	let dark = grain(width, height, 1, 16, &mut rng);
+	let mut bars = grain(width, height, 1, 16, &mut rng);
+	// The bars are sharp but aligned to the 4x4 blocks, whose SATD against their
+	// own mean is zero. The untrained estimate misses the cost of these edges.
+	for row in bars.planes[0].chunks_exact_mut(width).take(height / 8) {
+		for (x, sample) in row.iter_mut().enumerate() {
+			*sample = if (x / 4).count_ones() % 2 == 0 { 16 } else { 235 };
+		}
+	}
+	for constant in [false, true] {
+		for (first, next, bitrate) in [(&dark, &dark, 500_000), (&bars, &dark, 300_000)] {
+			let mut config = Config::new(width as u32, height as u32, (30, 1));
+			config.rate = live_rate(constant, 4_000_000);
+			let mut encoder = Encoder::new(config).unwrap();
+			let mut au = Vec::new();
+			assert!(encoder.encode(first.planes(), false, &mut au).unwrap().keyframe);
+			assert!(au.len() <= 50_000, "cold IDR: {} bytes", au.len());
+			au.clear();
+			assert!(!encoder.encode(first.planes(), false, &mut au).unwrap().keyframe);
+			encoder.set_rate(live_rate(constant, bitrate)).unwrap();
+			au.clear();
+			assert!(encoder.encode(next.planes(), true, &mut au).unwrap().keyframe);
+			assert!(au.len() * 80 <= bitrate as usize, "{bitrate}: {} bytes", au.len());
+		}
+	}
+}
+
+/// Measure each second separately so an expensive startup can't hide a sustained
+/// undershoot. The small moving patch on a flat background looks rendered.
+#[test]
+fn live_rate_tracking() {
+	use crate::{Parser, Unit};
+
+	for (width, height, divisor, bitrate, interval) in [
+		(1280, 720, 4, 4_000_000, 5),
+		(1280, 720, 4, 4_000_000, 10),
+		(1280, 720, 8, 300_000, 60),
+		(1280, 720, 8, 700_000, 60),
+		(320, 180, 4, 150_000, 60),
+		(320, 180, 4, 400_000, 60),
+	] {
+		for constant in [false, true] {
+			let mut config = Config::new(width as u32, height as u32, (30, 1));
+			config.rate = live_rate(constant, bitrate);
+			let mut encoder = Encoder::new(config).unwrap();
+			let mut parser = Parser::new(usize::MAX);
+			let mut rng = Rng::new(7);
+			let mut au = Vec::new();
+			let mut bits = [0usize; 2];
+			let mut qps = Vec::new();
+			for n in 0..60 {
+				let frame = grain(width, height, divisor, 96, &mut rng);
+				au.clear();
+				let key = n % interval == 0;
+				assert_eq!(encoder.encode(frame.planes(), key, &mut au).unwrap().keyframe, key);
+				bits[n / 30] += 8 * au.len();
+				if key {
+					// No IDR may spend over 200 ms, even before the model has trained.
+					assert!(
+						40 * au.len() <= bitrate as usize,
+						"{bitrate} frame {n}: {} bytes",
+						au.len()
+					);
+				}
+				let mut rest = au.as_slice();
+				while let Some(unit) = parser.next(&mut rest).unwrap() {
+					if let Unit::Slice { header, .. } = unit {
+						qps.push(header.slice_qp);
+					}
+				}
+				assert_eq!(qps.len(), n + 1);
+			}
+			// Use the same 10% tracking tolerance as retunes_in_place. Once settled,
+			// the QPs stay within one doubling of the quantization step.
+			for actual in bits {
+				let target = bitrate as usize;
+				assert!(
+					actual.abs_diff(target) <= target / 10,
+					"{bitrate} GOP {interval}: {bits:?}"
+				);
+			}
+			let settled = &qps[30..];
+			assert!(
+				settled.iter().max().unwrap() - settled.iter().min().unwrap() <= 6,
+				"{bitrate} GOP {interval}: {settled:?}"
+			);
+		}
+	}
+}
+
+/// A key frame cannot re-spend outstanding bits, even in variable mode. Keep
+/// the same fraction of the new rate owed across a drop.
+#[test]
+fn idr_debt_survives_retuning() {
+	for constant in [false, true] {
+		let mut control = Control::new(
+			NonZeroU32::new(4_000_000).unwrap(),
+			constant,
+			(30, 1),
+			3600,
+			[f64::INFINITY; 2],
+		);
+		// 50 ms beyond one frame's drain.
+		control.commit(true, 1_000_000, 30, 333_333);
+		control.set(NonZeroU32::new(300_000).unwrap(), constant);
+		assert_eq!(control.room(true, false).round(), 15_000.0);
+		control.commit(true, 1_000_000, 40, 15_000);
+		assert_eq!(control.room(true, false).round(), 10_000.0);
+	}
+}
+
+/// Replay the worst retry sequence, missing by one bit even as QP goes up.
+#[test]
+fn idr_retries_end_at_the_quantizer_limit() {
+	for rendered in [false, true] {
+		for start in 0..51 {
+			let mut qp = start;
+			for retries in 0..3 {
+				let next = Control::retry(true, rendered, qp, 400_001, 400_000.0, retries);
+				assert!(next > qp);
+				qp = next;
+				if qp == 51 {
+					break;
+				}
+			}
+			assert_eq!(qp, 51);
+		}
+	}
+}
+
 /// Each phase has one second to settle and one second to measure on the same noise sequence.
 #[test]
 fn retunes_in_place() {
@@ -1242,9 +1401,9 @@ fn retunes_buffer() {
 	let mut control = Control::new(NonZeroU32::new(100_000).unwrap(), false, (10, 1), 1, [100_000.0; 2]);
 	control.commit(true, 100, 26, 60_000);
 	control.set(NonZeroU32::new(10_000).unwrap(), true);
-	assert_eq!(control.room(false), 5_000.0);
+	assert_eq!(control.room(false, false), 5_000.0);
 	control.set(NonZeroU32::new(100_000).unwrap(), false);
-	assert_eq!(control.room(false), 100_000.0);
+	assert_eq!(control.room(false, false), 100_000.0);
 }
 
 /// A frame of `width` by `height` of dark lines of glyph-like strokes on white, repeating every
@@ -1389,16 +1548,18 @@ fn still_frames_settle() {
 
 /// At Level 3.1 the 108000 MB/s limit and MinCR of 4 allow a 720p IDR
 /// 3600 macroblocks' compressed budget, then 4500 at 24 pictures/s (A.3.1).
+/// At 4 pictures/s a frame's bits exceed even the IDR's MinCR limit.
 #[test]
 fn min_cr_caps() {
-	let caps = au_bits(Level::L3_1, (24, 1), 3600);
+	let rate = NonZeroU32::new(14_000_000).unwrap();
 	for constant in [false, true] {
-		let rate = NonZeroU32::new(14_000_000).unwrap();
-		let control = Control::new(rate, constant, (24, 1), 3600, caps);
-		for (idr, mbs) in [(true, 3600), (false, 4500)] {
+		for (idr, fps, mbs) in [(true, 4, 3600), (false, 24, 4500)] {
+			let caps = au_bits(Level::L3_1, (fps, 1), 3600);
+			let control = Control::new(rate, constant, (fps, 1), 3600, caps);
 			let cap = 384 * 8 * mbs / 4;
-			assert_eq!(control.room(idr), cap as f64);
-			assert!(control.retry(idr, 26, cap + 1, true) > 26);
+			let room = control.room(idr, false);
+			assert_eq!(room, cap as f64);
+			assert!(Control::retry(idr, false, 26, cap + 1, room, 0) > 26);
 		}
 	}
 }

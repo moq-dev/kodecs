@@ -82,5 +82,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 ## Related
 
 - [h264-decode-perf-recovery](/quest/m1/h264-decode-perf-recovery.md) - open `m1` H.264 decode regression
-- [h264-live-rate-control-idr-burst](/quest/m1/h264-live-rate-control-idr-burst.md) - `m1` live IDR budgeting in the same `encode/rate.rs`; audit `#951`'s `peak` heuristic on top of it
 - [h264-h265-parser-oom-atomicity](/quest/m1/h264-h265-parser-oom-atomicity.md) - `m1` parser/encoder OOM atomicity fixes

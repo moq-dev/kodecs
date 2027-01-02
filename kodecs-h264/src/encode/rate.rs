@@ -14,12 +14,14 @@ pub enum Rate {
 	Quantizer(u8),
 	/// An average of `bitrate` bits a second, each frame's overspend repaid over the next second,
 	/// so frames vary within it, none taking more than a second's bits short of QP 51. Below one
-	/// frame a second, that holds each frame under the average. WebCodecs' `variable`.
+	/// frame a second, that holds each frame under the average. IDRs are further limited to
+	/// 100 ms of bitrate (200 ms on rendered content) or one frame, whichever is larger,
+	/// unless even QP 51 cannot fit. WebCodecs' `variable`.
 	Variable {
 		/// Bits per second.
 		bitrate: NonZeroU32,
 	},
-	/// [`Variable`](Self::Variable)'s average, and a buffer one second long at `bitrate` that no
+	/// [`Variable`](Self::Variable)'s average and IDR limits, and a one-second buffer that no
 	/// frame overflows short of QP 51. WebCodecs' `constant`.
 	Constant {
 		/// Bits per second.
@@ -118,7 +120,7 @@ pub(super) struct Control {
 	fill: f64,
 	/// IDR and P pictures' models.
 	models: [Model; 2],
-	/// The last P picture's QP.
+	/// The last P picture's QP since the most recent IDR.
 	last: Option<u8>,
 	/// The recent P pictures' peak complexity, fading by [`DECAY`] a picture.
 	peak: f64,
@@ -164,11 +166,13 @@ impl Control {
 		self.constant = constant;
 	}
 
-	/// The QP for a picture of `complexity`.
-	pub fn qp(&self, idr: bool, complexity: u64) -> u8 {
+	/// The initial QP and the bit limit for every attempt below QP 51.
+	pub fn plan(&self, idr: bool, rendered: bool, complexity: u64) -> (u8, f64) {
+		let room = self.room(idr, rendered);
 		let complexity = (complexity as f64).max(1.0);
 		let model = self.models[usize::from(!idr)];
 		let lowest = |budget: f64| {
+			let budget = budget.min(room);
 			(0..51)
 				.find(|&qp| model.predict(complexity, qp, idr) <= budget)
 				.unwrap_or(51)
@@ -177,49 +181,62 @@ impl Control {
 		// Repay the bucket's fill over the next second.
 		let budget = self.frame - self.fill / self.window;
 		let qp = match (idr, self.last) {
-			// A key frame takes a quarter of the room left in the window.
-			(true, last) => lowest(budget.max(space / 4.0)).max(last.map_or(0, |last| last.saturating_sub(KEY_OFFSET))),
-			// So does a scene change, in proportion to how much of its complexity is new: held to a
-			// frame's bits, it would climb back by only STEP a frame. Measuring from the recent peak
-			// keeps motion that alternates easy and hard frames from counting as one. The picture after
-			// a coarse key frame, or one recovering from an older reference, may also draw on it to
-			// restore quality, within `room`.
+			// Without a preceding P picture, start a camera at the high end
+			// of the measured 0.7–1.1 range to avoid a full extra encode.
+			(true, None) if !rendered => lowest(room / 1.1),
+			// With a rendered reference, give the key frame its quality offset on
+			// both estimates. On slides-1080p the model otherwise picks QP 10 for
+			// the second IDR at 8 Mbps, though QP 7 fits. Retries enforce the limit.
+			(true, Some(last)) if rendered => lowest(room).max(last).saturating_sub(KEY_OFFSET),
+			(true, last) => lowest(room).max(last.map_or(0, |last| last.saturating_sub(KEY_OFFSET))),
+			// A scene change can draw on a quarter of the remaining window in proportion to its
+			// new complexity. Measuring from the recent peak keeps alternating easy and hard
+			// frames from counting as one.
 			(false, Some(last)) => {
 				let new = (1.0 - self.peak / complexity).max(0.0);
 				lowest(budget.max(new * space / 4.0)).max(last.saturating_sub(STEP))
 			}
-			// The first frame is an IDR picture.
+			// The first P picture after an IDR has a new reference. Comparing it
+			// with the previous GOP can spend a second burst as a scene change.
 			(false, None) => lowest(budget),
 		};
-		qp.max(lowest(self.room(idr)))
+		(qp, room)
 	}
 
-	/// The most bits an access unit may take short of QP 51: the room left in the buffer when
-	/// it is constant, else the whole window, so not even a variable bitrate's first frame,
-	/// which no model has seen yet, spends more than a second; and never more than the level's
-	/// [`caps`](Self::caps).
-	pub fn room(&self, idr: bool) -> f64 {
-		let room = if self.constant {
-			self.buffer - self.fill
+	/// An IDR should serialize in the 100 ms queue of the live trace in #1004. Rendered
+	/// slides need more bits up front: the near-lossless first slide of slides-1080p
+	/// takes 153 kB at 8 Mbit/s (153 ms). Allow twice the time on those sources.
+	/// Charge all outstanding bits against each burst, leaving one frame at low fps
+	/// or after another key, subject to the one-second buffer and the level's MinCR.
+	pub fn room(&self, idr: bool, rendered: bool) -> f64 {
+		let space = (self.buffer - self.fill).max(0.0);
+		let room = if idr {
+			let burst = self.buffer * if rendered { 0.2 } else { 0.1 };
+			(burst - self.fill).max(self.frame).min(space)
+		} else if self.constant {
+			space
 		} else {
 			self.buffer
 		};
 		room.min(self.caps[usize::from(!idr)])
 	}
 
-	/// A higher QP for an access unit that took `bits` at `qp`, below 51, and didn't fit: the
-	/// lowest the attempt's own bits predict fits, and after the `first` retry at least halfway
-	/// to 51, so a picture whose bits barely fall with QP takes a few attempts, not one per QP.
-	pub fn retry(&self, idr: bool, qp: u8, bits: usize, first: bool) -> u8 {
-		let (room, bits) = (self.room(idr), bits as f64);
+	/// Predict a higher QP from the attempt's own bits. Give back the key-frame
+	/// quality offset on the first rendered IDR miss, then halve the distance
+	/// to the maximum. Stop at three IDR retries even if the bits barely fall with QP.
+	pub fn retry(idr: bool, rendered: bool, qp: u8, bits: usize, room: f64, retries: u8) -> u8 {
+		if idr && retries == 2 {
+			return 51;
+		}
+		let bits = bits as f64;
 		let scale = picture_scale(idr, qp);
 		let predicted = (qp + 1..51)
 			.find(|&next| bits * scale / picture_scale(idr, next) <= room)
 			.unwrap_or(51);
-		if first {
-			predicted
-		} else {
-			predicted.max(qp + (51 - qp).div_ceil(2))
+		match (idr && rendered, retries) {
+			(true, 0) => predicted.max((qp + KEY_OFFSET).min(51)),
+			(false, 0) => predicted,
+			_ => predicted.max(qp + (51 - qp).div_ceil(2)),
 		}
 	}
 
@@ -238,7 +255,9 @@ impl Control {
 		} else {
 			fill
 		};
-		if !idr {
+		if idr {
+			self.last = None;
+		} else {
 			self.last = Some(qp);
 			self.peak = complexity.max(self.peak * DECAY);
 		}

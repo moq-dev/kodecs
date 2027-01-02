@@ -101,8 +101,10 @@ wire `level_idc` via `Sps::effective_level`).
 - `Encoder::encode(frame, key, out)` appends an 8-bit 4:2:0 frame as Annex B at
   the `encode::Rate` in `encode::Config`: a fixed QP, or a target bitrate held on
   average (`Variable`) or also within a one-second buffer (`Constant`), WebCodecs'
-  `bitrateMode`s. Each frame's QP follows its predicted bits, so no frame is
-  dropped. Set `Config::video_signal` to a typed `encode::Signal` to label the
+  `bitrateMode`s. Both bitrate modes limit IDRs to 100 ms of bitrate (200 ms
+  for rendered content) or one frame's budget, whichever is larger. If even
+  QP 51 cannot fit, the encoder still emits the frame. Set
+  `Config::video_signal` to a typed `encode::Signal` to label the
   input range and optional colour description in each SPS. This leaves samples
   unchanged and defaults to omitting video signal information. `Encoder::set_rate` retunes the rate in place, within the SPS level's
   `MaxBR`. The first frame and each frame with `key`

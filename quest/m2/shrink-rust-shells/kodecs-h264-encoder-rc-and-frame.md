@@ -29,8 +29,7 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
    - Port `encode/rate.rs` (`f64` VBV/IDR budgeting using Rattle `f64::*_nearest`
      / finite-float invariants so `NaN`/overflow/divide-by-zero are statically
      ruled out), inheriting all cold-start IDR burst and frequent-IDR
-     regression tests from
-     [h264-live-rate-control-idr-burst](/quest/m1/h264-live-rate-control-idr-burst.md).
+     regression tests in `encode/test.rs`.
    - Port `encode/bits.rs`, `encode/colour.rs`, `encode/halves.rs` (SIMD
      half-pel reference planes), `encode/cabac.rs`, `encode/cavlc.rs`,
      `encode/slice.rs`, `encode/kernels.rs`, `encode/intra.rs`,
@@ -64,7 +63,6 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
 
 ## Required
 
-- [h264-live-rate-control-idr-burst](/quest/m1/h264-live-rate-control-idr-burst.md) - settles `encode/rate.rs` IDR burst behavior and regression tests first
 - [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md) - eliminates per-frame allocs in `encode/mod.rs` and `encode/bits.rs` and sets the benchmark baseline
 
 ## Related
