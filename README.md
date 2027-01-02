@@ -135,9 +135,9 @@ In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `
 without `+simd128`), and for `kodecs-flv`, `kodecs-mp4`, `kodecs-mpegts`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`,
 and `kodecs-webrtc`. `kodecs-h264` is also checked as syntax only (`--no-default-features`) and
 decode only (`--no-default-features --features decode`).
-`just test` runs `kodecs-aac`, `kodecs-aec`, `kodecs-h264`, `kodecs-h265`, `kodecs-opus`, `kodecs-yuv`,
-`kodecs-mp4` and `kodecs-webrtc` in Node too, scalar and `+simd128`, and checks that each gives the same
-answers as native Rust.
+`just wasm-parity` (part of `just ci`) runs `kodecs-aac`, `kodecs-aec`, `kodecs-h264`, `kodecs-h265`,
+`kodecs-opus`, `kodecs-yuv`, `kodecs-mp4` and `kodecs-webrtc` in Node, scalar and `+simd128`, and checks
+that each gives the same answers as native Rust.
 The [lab's](demo/wasm/src/lib.rs) and [logo's](site/wasm/src/lib.rs) Rust bindings each live in a separate Cargo workspace.
 
 [`site/`](site/public) holds [kodecs.kixel.me](https://kodecs.kixel.me), which [`site.yml`](.github/workflows/site.yml) publishes from `main`

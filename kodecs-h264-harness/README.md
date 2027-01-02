@@ -22,7 +22,8 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
   in a separate process because vector selection applies to every decoder in the process.
 - `examples/parity.rs` replays `kodecs-h264`'s Rattle interpreter cases, decodes its fixtures with
   both kernel sets, and round-trips the encoder, to answers recorded there. `just test` runs it
-  natively and in Node, as scalar and `+simd128` WebAssembly.
+  natively, and `just wasm-parity` (part of `just ci`) runs it in Node as scalar and `+simd128`
+  WebAssembly.
 - `benches/kernels.rs` times each of kodecs-h264's decoder kernels alone at every kernel set the
   CPU runs (`just bench -- -p kodecs-h264-harness --bench kernels`).
 - `benches/parser.rs` times `Parser` reading the slice header of a 1080p and a 4K IDR picture

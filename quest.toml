@@ -109,29 +109,49 @@ kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "
 kodecs-opus-harness = ["inputs/opus.txt"]
 kodecs-rbsp-harness = ["rattle/rbsp/"]
 
-# Lint kodecs-h264-reference and check the codecs against OpenH264, FFmpeg, and x264. Only it needs
-# the reference libraries and bindgen.
-[tests.reference]
+# Lint kodecs-h264-reference and check H.264 against OpenH264, FFmpeg, and x264. Both reference
+# tasks compile the shared kodecs-h264-reference crate (which depends on both codecs) while
+# triggering only on their own codec, so they stay uncached per the rule above.
+[tests.reference-h264]
 tier = "gate"
 os = ["linux"]
 dev_shell = "reference"
 # The codecs and the reference libraries pick their SIMD kernels by the host's CPU.
 cpu_features = true
+cache = false
 paths = [
     "kodecs-h264-reference/",
     "kodecs-h264/",
     "kodecs-h264-harness/",
     "rattle/rbsp/",
-    "kodecs-h265/",
 ]
 inputs = [
     "clippy.toml",
     "inputs/h264-conformance.txt",
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
+]
+run = "just reference-h264"
+
+# Lint kodecs-h264-reference and check H.265 against FFmpeg and the ITU conformance MD5s.
+# kodecs-h264-harness supplies the H.265 archive readers and Picture/Decoder traits.
+[tests.reference-h265]
+tier = "gate"
+os = ["linux"]
+dev_shell = "reference"
+cpu_features = true
+cache = false
+paths = [
+    "kodecs-h264-reference/",
+    "kodecs-h264-harness/",
+    "kodecs-h265/",
+    "rattle/rbsp/",
+]
+inputs = [
+    "clippy.toml",
     "inputs/h265-conformance.txt",
 ]
-run = "just reference"
+run = "just reference-h265"
 
 [tests.test]
 tier = "gate"
@@ -148,6 +168,41 @@ run = "just test-sandboxed $QUEST_UNITS"
 kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 kodecs-opus-harness = ["inputs/opus.txt"]
 kodecs-rbsp-harness = ["rattle/rbsp/"]
+
+# Bare wasm32 parity (scalar and +simd128) in Node. No cpu_features: wasm32 runs in Node's
+# portable VM, so cached passes share across host CPU feature sets.
+[tests.wasm-parity]
+tier = "gate"
+workspace = "cargo"
+exclude_units = [
+    "kodecs-aac",
+    "kodecs-aec",
+    "kodecs-alsa",
+    "kodecs-flv",
+    "kodecs-h264",
+    "kodecs-h264-reference",
+    "kodecs-mediacodec",
+    "kodecs-mediafoundation",
+    "kodecs-mpegts",
+    "kodecs-nvenc",
+    "kodecs-opus",
+    "kodecs-pipewire",
+    "kodecs-rbsp-harness",
+    "kodecs-rtmp",
+    "kodecs-rtsp",
+    "kodecs-srt",
+    "kodecs-v4l",
+    "kodecs-vaapi",
+    "kodecs-videotoolbox",
+    "kodecs-vkvideo",
+]
+run = "just wasm-parity $QUEST_UNITS"
+
+# Cargo cannot see Rattle-only deps or include_str! manifests outside the crate root.
+[tests.wasm-parity.unit_inputs]
+kodecs-aac-harness = ["rattle/rbsp/"]
+kodecs-h264-harness = ["rattle/rbsp/", "inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
+kodecs-h265 = ["rattle/rbsp/"]
 
 # A PipeWire-only change does not prepare ALSA's MIR in the fast phase.
 [tests.test-host-alsa]

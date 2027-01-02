@@ -91,6 +91,8 @@ unnameable_types = "warn"
 # kodecs-nvenc's, and kodecs-rtsp's replay whole files, codec sessions, and exchanges from scratch.
 # kodecs-mpegts's property models lay and read whole programs, and its `klaw` models replay a
 # multiplex, over ten times faster optimized.
+# Protocol/container crates whose compile CPU outweighs test runtime are tuned to opt-level 1 or 2
+# based on measured compile+test CPU-seconds; DSP/video codecs and stable external deps stay at 3.
 [profile.dev.package]
 klaw.opt-level = 3
 kodecs-aec-harness.opt-level = 3
@@ -101,15 +103,23 @@ kodecs-h264-harness.opt-level = 3
 kodecs-h264-reference.opt-level = 3
 kodecs-h264.opt-level = 3
 kodecs-h265.opt-level = 3
-kodecs-mp4.opt-level = 3
-kodecs-mpegts.opt-level = 3
+kodecs-mp4.opt-level = 1
+kodecs-mpegts.opt-level = 1
 kodecs-nvenc.opt-level = 3
 kodecs-opus.opt-level = 3
 kodecs-opus-harness.opt-level = 3
 kodecs-rbsp-harness.opt-level = 3
-kodecs-rtmp.opt-level = 3
-kodecs-rtsp.opt-level = 3
-kodecs-srt.opt-level = 3
+kodecs-rtmp.opt-level = 1
+kodecs-rtsp.opt-level = 2
+kodecs-srt.opt-level = 2
 opurs.opt-level = 3
 rawzip.opt-level = 3
 zlib-rs.opt-level = 3
+
+# Bare wasm32 parity builds run in Node under `[tests.wasm-parity]`: `-O2` without LTO compiles
+# much faster than release `-O3` while keeping wasm execution fast and leaving `target/.../release`
+# untouched for size budgets and benchmarks.
+[profile.wasm-parity]
+inherits = "release"
+opt-level = 2
+lto = false

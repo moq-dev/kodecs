@@ -355,13 +355,20 @@ clippy-reference:
 # benchmark clips, decodes the H.265 conformance streams, replays the
 # differential and h265_differential fuzz targets' corpora, and checks every reference encoder's
 # streams on the raw sources against its reconstruction, in the flake's .#reference shell, which
-# alone builds OpenH264. The Linux merge queue runs it when a codec it compares changes, and the
-# Nightly always.
+# alone builds OpenH264. The Linux merge queue splits this into `reference-h264` and
+# `reference-h265` so single-codec changes only run their own suite; `just reference` runs both.
 [doc("Check codecs against reference implementations.")]
 reference:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cat inputs/h26[45]-*.txt | just fetch -
+	just reference-h264
+	just reference-h265
+
+[private]
+reference-h264:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cat inputs/h264-*.txt | just fetch -
 	# Quest shares the host's cores between the tasks it runs at once.
 	if [ -n "${QUEST_WORKERS:-}" ]; then export RUST_TEST_THREADS=$QUEST_WORKERS; fi
 	shell=()
@@ -371,7 +378,27 @@ reference:
 	exec "${shell[@]}" bash -euo pipefail -c '
 		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
-		cargo test -p kodecs-h264-reference --all-targets --all-features --locked
+		cargo test -p kodecs-h264-reference --all-features \
+			--lib --examples --benches \
+			--test conformance --test clips --test differential --test encode \
+			--locked
+	'
+
+[private]
+reference-h265:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	just fetch inputs/h265-conformance.txt
+	# Quest shares the host's cores between the tasks it runs at once.
+	if [ -n "${QUEST_WORKERS:-}" ]; then export RUST_TEST_THREADS=$QUEST_WORKERS; fi
+	shell=()
+	if [ -z "${KODECS_OPENH264:-}" ] || ! pkg-config --exists libavcodec x264 libvmaf; then
+		shell=(nix develop .#reference --command)
+	fi
+	exec "${shell[@]}" bash -euo pipefail -c '
+		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
+		cargo test -p kodecs-h264-reference --test h265_decode --test h265_differential --locked
 		# Only this build can force SSE2 on a CPU that has AVX2.
 		if [[ $(uname -m) == x86_64 ]]; then
 			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" cargo test -p kodecs-h264-reference --test h265_sse2 --locked
@@ -447,30 +474,10 @@ test-sandboxed *crates:
 			swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- "${sandboxed[@]}" "${targets[@]}"
 		fi
 		# The scalar translation answers the interpreter's cases too, not just the host's vectors.
-		if [[ " ${crates[*]} " == *" kodecs-aac "* || " ${crates[*]} " == *" kodecs-aac-harness "* ]]; then
-			./kodecs-aac-harness/parity.sh
-		fi
+		# Native parity examples already ran in `swole test --examples` above; bare wasm32 parity
+		# runs in the dedicated cached `wasm-parity` gate task (`just wasm-parity`).
 		if [[ " ${crates[*]} " == *" kodecs-aec "* ]]; then
 			RUSTFLAGS="--cfg mir2rs_scalar -D warnings" swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- --package=kodecs-aec --lib --locked
-			./kodecs-aec-harness/parity.sh
-		fi
-		if [[ " ${crates[*]} " == *" kodecs-h264"?(-harness)" "* ]]; then
-			just parity kodecs-h264-harness
-		fi
-		if [[ " ${crates[*]} " == *" kodecs-h265 "* ]]; then
-			just parity kodecs-h265 --features internals
-		fi
-		if [[ " ${crates[*]} " == *" kodecs-opus"?(-harness)" "* ]]; then
-			./kodecs-opus-harness/parity.sh
-		fi
-		if [[ " ${crates[*]} " == *" kodecs-yuv "* ]]; then
-			just parity kodecs-yuv
-		fi
-		if [[ " ${crates[*]} " == *" kodecs-mp4 "* ]]; then
-			just parity kodecs-mp4
-		fi
-		if [[ " ${crates[*]} " == *" kodecs-webrtc "* ]]; then
-			just parity kodecs-webrtc
 		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
@@ -481,7 +488,7 @@ test-sandboxed *crates:
 		forced=(swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} --)
 		if command -v cygpath > /dev/null; then forced=(cargo test); fi
 		if [[ " ${crates[*]} " == *" kodecs-aac"?(-harness)" "* ]]; then
-			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" "${forced[@]}" --package=kodecs-aac-harness --test=reference --locked
+			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" "${forced[@]}" --package=kodecs-aac-harness --test=reference --example=parity --locked
 		fi
 		if [[ " ${crates[*]} " == *" kodecs-h264"?(-harness)" "* ]]; then
 			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" "${forced[@]}" --package=kodecs-h264-harness --test=sse2 --locked
@@ -510,6 +517,77 @@ test-sandboxed *crates:
 		fi
 	fi
 
+# Run bare wasm32 parity examples in Node (scalar and +simd128) for the selected crates or all
+# parity-checked crates. Kept apart from `just test-sandboxed` so the gate caches passes across
+# host CPU feature sets and runs wasm32 builds in parallel with native tests.
+[positional-arguments]
+[doc("Run bare wasm32 parity examples in Node for the selected or all parity crates.")]
+wasm-parity *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		crates=(
+			kodecs-aac-harness
+			kodecs-aec-harness
+			kodecs-h264-harness
+			kodecs-h265
+			kodecs-mp4
+			kodecs-opus-harness
+			kodecs-webrtc
+			kodecs-yuv
+		)
+	fi
+	declare -A seen
+	for crate in "${crates[@]}"; do
+		case "$crate" in
+			kodecs-aac | kodecs-aac-harness)
+				[[ -z ${seen[aac]:-} ]] || continue
+				seen[aac]=1
+				just parity kodecs-aac-harness
+				;;
+			kodecs-aec | kodecs-aec-harness)
+				[[ -z ${seen[aec]:-} ]] || continue
+				seen[aec]=1
+				just parity kodecs-aec-harness
+				;;
+			kodecs-h264 | kodecs-h264-harness)
+				[[ -z ${seen[h264]:-} ]] || continue
+				seen[h264]=1
+				just parity kodecs-h264-harness
+				;;
+			kodecs-h265)
+				[[ -z ${seen[h265]:-} ]] || continue
+				seen[h265]=1
+				just parity kodecs-h265 --features internals
+				;;
+			kodecs-mp4)
+				[[ -z ${seen[mp4]:-} ]] || continue
+				seen[mp4]=1
+				just parity kodecs-mp4
+				;;
+			kodecs-opus | kodecs-opus-harness)
+				[[ -z ${seen[opus]:-} ]] || continue
+				seen[opus]=1
+				just parity kodecs-opus-harness
+				;;
+			kodecs-webrtc)
+				[[ -z ${seen[webrtc]:-} ]] || continue
+				seen[webrtc]=1
+				just parity kodecs-webrtc
+				;;
+			kodecs-yuv)
+				[[ -z ${seen[yuv]:-} ]] || continue
+				seen[yuv]=1
+				just parity kodecs-yuv
+				;;
+			*)
+				echo "just wasm-parity: $crate has no wasm parity check" >&2
+				exit 2
+				;;
+		esac
+	done
+
 # Run a crate's `parity` example in Node, built for bare wasm32 with the scalar and then the
 # +simd128 kernels. `swole test` runs the same assertions natively. A failed one traps inside wasm.
 # It is a recipe since snek reads any shell script in a Rattle crate as one of its proof's sources.
@@ -518,12 +596,12 @@ parity crate *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	for flags in '--cfg mir2rs_scalar' '-C target-feature=+simd128'; do
-		RUSTFLAGS="$flags" cargo build --locked --release -p {{ crate }} {{ args }} --example parity --target wasm32-unknown-unknown
+		RUSTFLAGS="$flags" cargo build --locked --profile wasm-parity -p {{ crate }} {{ args }} --example parity --target wasm32-unknown-unknown
 		node -e '
 			const wasm = require("node:fs").readFileSync(process.argv[1]);
 			const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm));
 			process.exitCode = instance.exports.main();
-		' "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/parity.wasm"
+		' "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm-parity/examples/parity.wasm"
 		echo "{{ crate }}: wasm32 $flags passed"
 	done
 

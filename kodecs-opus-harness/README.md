@@ -89,8 +89,8 @@ without its SIMD kernels, which its unstable `__internals` feature turns off. Ea
 kodecs-opus's kernels alone is `kodecs-opus`'s own `kernels` bench
 (`just bench -- -p kodecs-opus --bench kernels`).
 
-`parity.sh` runs `examples/parity.rs` in debug and release native builds, then in scalar and
-`+simd128` WebAssembly under Node. `wasm-bench.sh` prints the Brotli size of
+`parity.sh` runs `examples/parity.rs` natively and in scalar and
+`+simd128` WebAssembly under Node (`--wasm-only` skips the native run; `just wasm-parity` runs the WebAssembly checks in `just ci`). `wasm-bench.sh` prints the Brotli size of
 `examples/wasm_bench.rs`, an encoder and a decoder, after `wasm-opt -Oz`, and its median time per
 second of audio under Node, for both builds. On `wasm32-unknown-unknown` the harness leaves out C
 libopus.

@@ -455,8 +455,9 @@ def verify(packages, tested):
         config = temp / "siblings.toml"
         profile = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
         optimized = {
-            name for name, settings in profile.get("profile", {}).get("dev", {}).get("package", {}).items()
-            if settings.get("opt-level") == 3
+            name: settings["opt-level"]
+            for name, settings in profile.get("profile", {}).get("dev", {}).get("package", {}).items()
+            if "opt-level" in settings
         }
         config.write_text(
             "[patch.crates-io]\n"
@@ -465,7 +466,7 @@ def verify(packages, tested):
                 for path, member in selected.items()
             )
             + "\n[profile.dev.package]\n"
-            + "".join(f"{name}.opt-level = 3\n" for name in sorted(optimized))
+            + "".join(f"{name}.opt-level = {json.dumps(level)}\n" for name, level in sorted(optimized.items()))
         )
         blocked = temp / "bin"
         blocked.mkdir()
