@@ -27,7 +27,3 @@ git_tag_name = "{{ package }}-v{{ version }}"
 [[package]]
 name = "kodecs-webrtc"
 semver_check_features = [["default"], ["session"]]
-
-[[package]]
-name = "kodecs-vkvideo"
-release = false

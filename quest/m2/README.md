@@ -15,7 +15,7 @@ Rattle (`hw-portable-cores/`), close near-term codec/WASM vision gaps
 WebRTC/containers/hardware pipelines, `kodecs-yuv` Mitchell/Lanczos3 filters,
 `kodecs-h265` decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution
 and size budgets), recover H.264 encoder speed, pool H.265 decoder buffers, share
-H.264/H.265 level tables, publish `kodecs-vkvideo`, and run recurring upstream
+H.264/H.265 level tables, and run recurring upstream
 syncs on their own schedule without waiting for `m1`.
 
 ## Plan
