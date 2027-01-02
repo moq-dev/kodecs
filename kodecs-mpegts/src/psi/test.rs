@@ -425,3 +425,29 @@ fn a_stream_declares_how_long_a_receiver_holds_it() {
 	// An extension descriptor of another kind.
 	assert_eq!(hold(0x32, &[(63, &[0xff; 30])]), 1);
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "exhaustively processes 32 MiB of overlapping prefixes")]
+fn crc_matches_every_byte_prefix_at_every_alignment() {
+	// Independent MSB-first, byte-at-a-time Annex A recurrence. Slide across
+	// a full cache line to cover every alignment of every 8-byte block.
+	let mut state = 0x5a17_39cdu32;
+	let data: [u8; 1024 + 63] = std::array::from_fn(|_| {
+		state ^= state << 13;
+		state ^= state >> 17;
+		state ^= state << 5;
+		state as u8
+	});
+	for offset in 0..64 {
+		let mut expected = u32::MAX;
+		let input = &data[offset..offset + 1024];
+		assert_eq!(checksum(&input[..0]), expected);
+		for (i, &byte) in input.iter().enumerate() {
+			expected ^= u32::from(byte) << 24;
+			for _ in 0..8 {
+				expected = (expected << 1) ^ if expected >> 31 == 1 { 0x04c1_1db7 } else { 0 };
+			}
+			assert_eq!(checksum(&input[..=i]), expected, "offset {offset}, last byte {i}");
+		}
+	}
+}

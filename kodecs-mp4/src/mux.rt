@@ -9,9 +9,13 @@ pub fn put(out: &mut Vec<u8>, n: u32) -> Result<(), Fault> { append(out, &n.to_b
 
 #[derive(Clone, Copy, Drop)]
 pub struct Row {
-    pub duration: Option<u32>,
-    pub composition: Option<i64>,
+    // Primitive fields keep the Rust and MIR layouts identical for a borrowed
+    // slice. Zero is legal for both columns, so presence must be independent.
     pub bytes: usize,
+    pub composition: i64,
+    pub duration: u32,
+    pub has_composition: bool,
+    pub has_duration: bool,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -60,10 +64,11 @@ fn fields(row: Row, explicit: bool, per_sample: Option<&[u32]>, i: usize) -> Res
         None => None,
     };
     Ok(RunSample { size: if explicit { Some(bytes) } else { None },
-                   duration: row.duration, composition: row.composition, flags })
+                   duration: if row.has_duration { Some(row.duration) } else { None },
+                   composition: if row.has_composition { Some(row.composition) } else { None }, flags })
 }
 
-pub fn fragment(info: Run, rows: Vec<Row>, per_sample: Option<&[u32]>, limits: Limits) -> Result<Written, Fault> {
+pub fn fragment(info: Run, rows: &[Row], per_sample: Option<&[u32]>, limits: Limits) -> Result<Written, Fault> {
     check_run(rows.len(), per_sample, limits)?;
     if info.id == 0 { return Err(Fault::Invalid(TFHD)); }
     let count = u32::try_from(rows.len()).map_err(|_| Fault::TooLarge(TRUN))?;
@@ -125,6 +130,8 @@ pub fn fragment(info: Run, rows: Vec<Row>, per_sample: Option<&[u32]>, limits: L
     let offset = encoded_size(MOOF, moof)?.checked_add(media_header_len as u64).ok_or(Fault::TooLarge(MOOF))?;
     let offset = i32::try_from(offset).map_err(|_| Fault::TooLarge(MOOF))?;
     let mut out = Vec::new();
+    // data_offset spans exactly the outer moof and the (possibly extended) mdat header.
+    out.try_reserve_exact(offset as usize).map_err(|_| Fault::OutOfMemory)?;
     append_header(&mut out, MOOF, moof)?;
     put(&mut out, 16)?;
     put(&mut out, 0x6d666864)?;

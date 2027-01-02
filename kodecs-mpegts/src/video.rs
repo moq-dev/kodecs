@@ -7,7 +7,7 @@ use crate::engine::{self, AssemblyError, Boundary, DescriptorError, Header, NalA
 use crate::error::{Error, Result, malformed};
 use crate::pes::{Pes, Retained};
 use crate::work::work;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 pub use timing::Clock;
 pub use timing::Timestamp;
 
@@ -66,9 +66,20 @@ pub struct Assembly {
 	/// Timing state for the next emitted unit.
 	pub clock: timing::Clock,
 	codec: Codec,
-	tail: BytesMut,
+	tail: Vec<u8>,
+	// Defer compaction until another PES needs to join an incomplete NAL.
+	spent: usize,
+	// Canonical NALs at the front of tail need no assembly buffer. While
+	// kept > 0, current is empty and only tail[kept..spent] is disposable.
+	kept: usize,
+	// An explicit end must survive a refused allocation at emission.
+	pending_end: Option<bool>,
+	// Once a scan needs more bytes, a new four-byte prefix terminates
+	// that NAL without touching either PES allocation.
+	scanned: bool,
+	following: Vec<u8>,
 	pictures: Pictures,
-	current: BytesMut,
+	current: Vec<u8>,
 	retained: Option<Retained>,
 }
 
@@ -83,9 +94,14 @@ impl Assembly {
 		Self {
 			clock: timing::Clock::default(),
 			codec,
-			tail: BytesMut::new(),
+			tail: Vec::new(),
+			spent: 0,
+			kept: 0,
+			pending_end: None,
+			scanned: false,
+			following: Vec::new(),
 			pictures: Pictures::new(matches!(codec, Codec::Hevc)),
-			current: BytesMut::new(),
+			current: Vec::new(),
 			retained: None,
 		}
 	}
@@ -95,21 +111,56 @@ impl Assembly {
 		if pending.data.is_empty() {
 			return Ok(());
 		}
-		if let Some(retained) = &mut self.retained {
-			retained.absorb(pending.retained)?;
-		} else {
-			self.retained = Some(pending.retained);
+		if let Some(retained) = &self.retained {
+			retained.check_budget(&pending.retained)?;
 		}
+		// With a three-byte prefix the previous PES's last zero may belong
+		// to the delimiter. Keep the ordinary joint scan in that case.
+		let (buffer, kept, spent) =
+			if !self.following.is_empty() || (self.scanned && pending.data.starts_with(&START_CODE)) {
+				(&mut self.following, 0, 0)
+			} else {
+				(&mut self.tail, self.kept, self.spent)
+			};
+		let discard = spent.saturating_sub(kept);
+		let empty = discard == buffer.len();
+		if !empty {
+			buffer
+				.try_reserve(pending.data.len().saturating_sub(discard))
+				.map_err(|_| Error::OutOfMemory)?;
+		}
+		// After the core has allocated the span, joining the data and its
+		// reservation must not allocate or fail halfway through.
 		self.pictures
 			.push(pending.data.len(), pending.continuation, pending.pts, pending.dts)
 			.map_err(assembly_error)?;
-		self.tail.extend_from_slice(&pending.data);
+		if let Some(retained) = &mut self.retained {
+			retained.absorb(pending.retained);
+		} else {
+			self.retained = Some(pending.retained);
+		}
+		if empty {
+			*buffer = pending.data;
+		} else {
+			buffer.drain(kept..spent);
+			buffer.extend_from_slice(&pending.data);
+		}
+		if self.following.is_empty() {
+			self.spent = kept;
+		}
+		self.scanned = false;
 		self.account()
 	}
 
 	fn account(&mut self) -> Result<()> {
 		if let Some(retained) = &mut self.retained {
-			let (bytes, units) = self.pictures.charges(self.tail.len(), self.current.len());
+			let (bytes, units) = self.pictures.charges(
+				self.tail
+					.len()
+					.saturating_sub(self.spent)
+					.saturating_add(self.following.len()),
+				self.current.len().saturating_add(self.kept),
+			);
 			retained.resize(bytes, units)?;
 		}
 		Ok(())
@@ -118,76 +169,136 @@ impl Assembly {
 	/// Return one AU at a time so later parameter sets cannot precede its validation.
 	pub fn next(&mut self, eof: bool) -> Result<Option<Unit>> {
 		loop {
-			if self.tail.is_empty() {
+			if let Some(sequence) = self.pending_end {
+				return self.emit(sequence);
+			}
+			if self.spent == self.tail.len() && !self.following.is_empty() {
+				self.tail = std::mem::take(&mut self.following);
+				self.spent = 0;
+			}
+			let tail = staged(&self.tail, self.spent..)?;
+			if tail.is_empty() {
 				return if eof { self.emit(false) } else { Ok(None) };
 			}
 			let found = if self.pictures.acquiring() {
-				let found = engine::find_start_code(&self.tail);
-				work(found.unwrap_or(self.tail.len()));
+				let found = engine::find_start_code(tail);
+				work(found.unwrap_or(tail.len()));
 				found
 			} else {
 				None
 			};
-			let start = match self.pictures.header(&self.tail, found, eof).map_err(assembly_error)? {
+			let start = match self.pictures.header(tail, found, eof).map_err(assembly_error)? {
 				Header::Wait => return Ok(None),
 				Header::Discard(len) => {
-					self.tail.advance(len);
+					self.spent = self.spent.saturating_add(len);
 					self.account()?;
 					continue;
 				}
 				Header::Read(start) => start,
 			};
-			let (first, slice) = self.codec.boundary(staged(&self.tail, start..)?)?;
+			let (first, slice) = self.codec.boundary(staged(tail, start..)?)?;
 			let from = match self.pictures.begin(start, first, slice).map_err(assembly_error)? {
 				Boundary::Emit => return self.emit(false),
 				Boundary::Orphan => {
-					self.current.clear();
-					self.tail.advance(start);
+					self.kept = 0;
+					self.current = Vec::new();
+					self.spent = self.spent.saturating_add(start);
 					self.account()?;
 					continue;
 				}
 				Boundary::Scan(from) => from,
 			};
 			self.account()?;
-			let rest = staged(&self.tail, from..)?;
+			let tail = staged(&self.tail, self.spent..)?;
+			let rest = staged(tail, from..)?;
 			let found = engine::find_start_code(rest);
 			work(found.unwrap_or(rest.len()));
-			let Some(end) = self.pictures.end(from, rest, found, eof) else {
+			let Some(end) = self.pictures.end(from, rest, found, eof || !self.following.is_empty()) else {
+				self.scanned = true;
 				self.account()?;
 				return Ok(None);
 			};
 
 			// Validate again on exactly this NAL. A following prefix can
 			// otherwise supply header bytes missing from a truncated NAL.
-			let nal = staged(&self.tail, start..end)?;
+			let nal = staged(tail, start..end)?;
 			let (_, slice) = self.codec.boundary(nal)?;
-			let action = self.pictures.consume(nal, slice, end).map_err(assembly_error)?;
-			match action {
+			let plan = self.pictures.plan(nal, slice).map_err(assembly_error)?;
+			let kept = staged(&self.tail, ..self.kept)?;
+			let contiguous = self.current.is_empty() && self.kept == self.spent && start == START_CODE.len();
+			if !contiguous && matches!(plan.action, NalAction::Append | NalAction::Emit(_)) {
+				// Grow only for accepted NALs, before spending any input.
+				let additional = self.kept.saturating_add(START_CODE.len()).saturating_add(nal.len());
+				if self.current.is_empty() {
+					self.current.try_reserve_exact(additional)
+				} else {
+					self.current.try_reserve(additional)
+				}
+				.map_err(|_| Error::OutOfMemory)?;
+			}
+			self.pictures.consume(plan, end).map_err(assembly_error)?;
+			self.scanned = false;
+			self.spent = self.spent.saturating_add(end);
+			match plan.action {
 				NalAction::Skip => {}
+				NalAction::Append | NalAction::Emit(_) if contiguous => self.kept = self.spent,
 				NalAction::Append | NalAction::Emit(_) => {
+					self.current.extend_from_slice(kept);
+					self.kept = 0;
 					self.current.extend_from_slice(&START_CODE);
 					self.current.extend_from_slice(nal);
 				}
 				NalAction::Clear(sequence) => {
-					self.current.clear();
+					self.current = Vec::new();
+					self.kept = 0;
 					if sequence {
 						self.clock.reset();
 					}
 				}
 			}
-			self.tail.advance(end);
-			self.account()?;
-			if let NalAction::Emit(sequence) = action {
-				return self.emit(sequence);
+			if self.spent == self.tail.len() {
+				if self.kept != 0 {
+					self.current = std::mem::take(&mut self.tail);
+					self.current.truncate(self.kept);
+				} else {
+					self.tail = Vec::new();
+				}
+				self.spent = 0;
+				self.kept = 0;
 			}
+			if let NalAction::Emit(sequence) = plan.action {
+				self.pending_end = Some(sequence);
+			}
+			self.account()?;
 		}
 	}
 
 	fn emit(&mut self, end_sequence: bool) -> Result<Option<Unit>> {
-		let Some(stamp) = self.pictures.take().map_err(assembly_error)? else {
+		if !self.pictures.has_slice() {
 			return Ok(None);
-		};
-		let data = std::mem::take(&mut self.current).freeze();
+		}
+		// Bytes::from(Vec) allocates a shared header infallibly if the Vec
+		// has spare capacity. Compact before taking the stamp, so a refusal
+		// is retryable and the allocation matches the retained byte charge.
+		if self.kept != 0 || self.current.len() != self.current.capacity() {
+			let source = if self.kept != 0 {
+				staged(&self.tail, ..self.kept)?
+			} else {
+				self.current.as_slice()
+			};
+			let mut exact = Vec::new();
+			exact.try_reserve_exact(source.len()).map_err(|_| Error::OutOfMemory)?;
+			exact.extend_from_slice(source);
+			self.current = exact;
+			self.kept = 0;
+		}
+		let stamp = self
+			.pictures
+			.take()
+			.map_err(assembly_error)?
+			.ok_or_else(|| malformed!("missing picture start"))?;
+		self.pending_end = None;
+		let data = Bytes::from(std::mem::take(&mut self.current));
 		let retained = self
 			.retained
 			.as_mut()
@@ -210,9 +321,14 @@ impl Assembly {
 	/// Discard incomplete pictures and restart timing after a discontinuity.
 	pub fn reset(&mut self) {
 		self.clock.reset();
-		self.tail = BytesMut::new();
+		self.tail = Vec::new();
+		self.following = Vec::new();
+		self.scanned = false;
+		self.spent = 0;
+		self.kept = 0;
+		self.pending_end = None;
 		self.pictures = Pictures::new(matches!(self.codec, Codec::Hevc));
-		self.current = BytesMut::new();
+		self.current = Vec::new();
 		self.retained = None;
 	}
 }

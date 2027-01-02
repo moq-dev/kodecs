@@ -88,7 +88,7 @@ sanitize:
 # - H.265 decode: run `just fetch` first, then `-p kodecs-h264-reference --features h265-bench --bench h265_decode`
 # - Opus: `-p kodecs-opus-harness --bench opus` for end-to-end throughput (`-p kodecs-opus` times `kernels` only)
 # - AAC / AEC: `-p kodecs-aac-harness` (`decode`, `encode`), `-p kodecs-aec-harness` (`aec`)
-# - Protocols/containers: `-p kodecs-flv --bench tracks`, `-p kodecs-mpegts`, `-p kodecs-rtmp`, `-p kodecs-srt`, `-p kodecs-webrtc`
+# - Protocols/containers: `-p kodecs-flv --bench tracks`, `-p kodecs-mp4`, `-p kodecs-mpegts`, `-p kodecs-rtmp`, `-p kodecs-rtsp`, `-p kodecs-srt`, `-p kodecs-webrtc`
 [positional-arguments]
 [doc("Run benchmarks, optionally against a baseline commit.")]
 bench *args:
@@ -156,3 +156,14 @@ release:
 		fi
 	done <<< "$packages"
 	release-plz release-pr --git-token "$GITHUB_TOKEN"
+
+# Swole scales binary units per case. Show decimal wire/payload rates on one scale.
+[doc("Compare MP4, MPEG-TS payload and RTP throughput with each suite's warm memcpy (GB/s).")]
+bench-containers:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	swole bench -p kodecs-mp4 -p kodecs-mpegts -p kodecs-rtsp --bench containers --bench payload --bench rtp --json | jq -r '
+		.benchmarks | to_entries | group_by(.key | split("::")[0])[] |
+		(map(select(.key | endswith("::memcpy"))) | first.value.head.throughput.value) as $copy |
+		.[] | select(.key | endswith("::memcpy") | not) |
+		"\(.key)  \(.value.head.throughput.value / 1e6 | round / 1000) GB/s  memcpy \($copy / 1e6 | round / 1000) GB/s  \(.value.head.alloc_count.value) allocations"'

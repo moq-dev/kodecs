@@ -250,15 +250,27 @@ impl Mux {
 			first_flags,
 			defaults: run.defaults.into(),
 		};
-		let mut rows = Vec::new();
-		rows.try_reserve_exact(samples.len())
-			.map_err(|_| Error::OutputOverflow)?;
-		rows.extend(samples.iter().map(|entry| api::Row {
+		let row = |entry: &Input<'_>| api::Row {
 			bytes: entry.data.len(),
-			duration: entry.duration,
-			composition: entry.composition,
-		}));
-		let written = api::fragment(info, rows, per_sample, self.limits.into()).map_err(Error::fault)?;
+			duration: entry.duration.unwrap_or_default(),
+			composition: entry.composition.unwrap_or_default(),
+			has_duration: entry.duration.is_some(),
+			has_composition: entry.composition.is_some(),
+		};
+		let single;
+		let mut rows = Vec::new();
+		let metadata = match samples {
+			[entry] => {
+				single = [row(entry)];
+				single.as_slice()
+			}
+			_ => {
+				rows.try_reserve_exact(samples.len()).map_err(|_| Error::OutOfMemory)?;
+				rows.extend(samples.iter().map(row));
+				rows.as_slice()
+			}
+		};
+		let written = api::fragment(info, metadata, per_sample, self.limits.into()).map_err(Error::fault)?;
 		emit(&written.header);
 		for entry in samples {
 			emit(entry.data);

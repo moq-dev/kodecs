@@ -811,6 +811,7 @@ name = "kodecs-mp4"
 version = "0.3.0"
 dependencies = [
  "klaw",
+ "swole",
 ]
 
 [[package]]
@@ -893,6 +894,7 @@ dependencies = [
  "md-5",
  "proptest",
  "sha2",
+ "swole",
  "volatile",
 ]
 

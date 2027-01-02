@@ -2,20 +2,26 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.kodecs_mpegts.crate.contracts {𝓁} use psi-CRC32_TABLE-value
+from Rattle.kodecs_mpegts.crate.contracts {𝓁} use
+    psi-CRC32_TABLE-value, psi-CRC32_2-value, psi-CRC32_3-value, psi-CRC32_4-value,
+    psi-CRC32_5-value, psi-CRC32_6-value, psi-CRC32_7-value, psi-CRC32_8-value
 use Rattle.kodecs_mpegts.specs as specs
 from Rattle.kodecs_mpegts.crate.needs use
+    psi-crc32-blocks-preserved-goal,
     psi-crc32-loop-byte-preserved-goal,
     psi-crc32-returns-goal
 from Prim.Native.Nat use bit_xor, suc, zero, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌
-from RattleGenerated.Prelude use ℕ, ◌≡◌
+from RattleGenerated.Prelude use ℕ, ◌≡◌, length, Some
 from native.Bool use eq_of_all_below
-from native.Bits use bit_xor-lt-two-pow, bit_xor_assoc, bit_xor_comm, bit_xor-mul-two-pow,
+from native.Bits use bit_xor-lt-two-pow, bit_xor_assoc, bit_xor_comm, zero-bit_xor, bit_xor-mul-two-pow,
     mul-two-pow-bit_xor, two-pow-pos, eq_of_test_bit-eq, digit_laws, test_bit
-from native.List use get_or, get_elem?-eq-get_or
+from native.List use get_or, get_elem?, get_elem?-eq-get_or
 from native.Nat use div-add-mod', le-mul_of_pos_right, mul_assoc, pow-succ', mul-one
 from std.Path use refl, sym, ◌∙◌
 from Rattle.kodecs_mpegts.specs use crc_steps, crc_step, crc_byte
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from std.List use List
+from std.Option use some-injective
 
 crc_entry : ℕ → ℕ
 crc_entry index = crc_steps 8 (index * 2 ^ 24)
@@ -84,3 +90,122 @@ psi-crc32-loop-byte-preserved known =
 pub psi-crc32-returns : psi-crc32-returns-goal {𝓁}
 unfolding specs.crc32 specs.crc32_from
 psi-crc32-returns known = grind
+
+-- Split the accumulated feedback from the high bytes still to be processed.
+carry : (a b byte : ℕ) → crc_byte byte (bit_xor a b) ≡ bit_xor (crc_steps 8 a) (crc_byte byte b)
+unfolding crc_byte
+carry a b byte = rw (bit_xor_assoc, crc_steps_xor)
+
+shifted : (crc byte : ℕ) → crc_byte byte crc ≡
+    bit_xor (crc_entry (bit_xor (crc / 2 ^ 24) byte)) (crc * 2 ^ 8 % 2 ^ 32)
+shifted crc byte = crc_byte_exact crc byte ∙ bit_xor_comm _ _
+
+fresh : (byte : ℕ) → crc_byte byte 0 ≡ crc_entry byte
+unfolding crc_entry crc_byte
+fresh byte = rw zero-bit_xor
+-- Slicing by eight. Each table is the contribution of one input octet
+-- after it and the remaining octets have passed the feedback tap.
+abbrev slice_2 : ℕ → ℕ
+slice_2 index = crc_steps 8 (crc_entry index)
+
+table_2 : (index : ℕ) → index < 256 → get_or psi-CRC32_2-value index 0 ≡ slice_2 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_2 = eq_of_all_below 256 _ slice_2 refl
+
+abbrev slice_3 : ℕ → ℕ
+slice_3 index = crc_steps 8 (slice_2 index)
+
+table_3 : (index : ℕ) → index < 256 → get_or psi-CRC32_3-value index 0 ≡ slice_3 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_3 = eq_of_all_below 256 _ slice_3 refl
+
+abbrev slice_4 : ℕ → ℕ
+slice_4 index = crc_steps 8 (slice_3 index)
+
+table_4 : (index : ℕ) → index < 256 → get_or psi-CRC32_4-value index 0 ≡ slice_4 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_4 = eq_of_all_below 256 _ slice_4 refl
+
+abbrev slice_5 : ℕ → ℕ
+slice_5 index = crc_steps 8 (slice_4 index)
+
+table_5 : (index : ℕ) → index < 256 → get_or psi-CRC32_5-value index 0 ≡ slice_5 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_5 = eq_of_all_below 256 _ slice_5 refl
+
+abbrev slice_6 : ℕ → ℕ
+slice_6 index = crc_steps 8 (slice_5 index)
+
+table_6 : (index : ℕ) → index < 256 → get_or psi-CRC32_6-value index 0 ≡ slice_6 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_6 = eq_of_all_below 256 _ slice_6 refl
+
+abbrev slice_7 : ℕ → ℕ
+slice_7 index = crc_steps 8 (slice_6 index)
+
+table_7 : (index : ℕ) → index < 256 → get_or psi-CRC32_7-value index 0 ≡ slice_7 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_7 = eq_of_all_below 256 _ slice_7 refl
+
+abbrev slice_8 : ℕ → ℕ
+slice_8 index = crc_steps 8 (slice_7 index)
+
+table_8 : (index : ℕ) → index < 256 → get_or psi-CRC32_8-value index 0 ≡ slice_8 index
+unfolding crc_entry crc_steps crc_step test_bit
+table_8 = eq_of_all_below 256 _ slice_8 refl
+
+feedback : (crc byte : ℕ) → crc_byte byte crc ≡ bit_xor (crc_steps 8 crc) (crc_entry byte)
+unfolding crc_byte crc_entry
+feedback crc byte = rw crc_steps_xor
+
+block : (crc a b c d e f g h : ℕ) →
+    crc_byte h (crc_byte g (crc_byte f (crc_byte e (crc_byte d (crc_byte c (crc_byte b (crc_byte a crc))))))) ≡
+    bit_xor (slice_8 (bit_xor (crc / 2 ^ 24) a))
+    (bit_xor (slice_7 (bit_xor (crc / 2 ^ 16 % 256) b))
+    (bit_xor (slice_6 (bit_xor (crc / 2 ^ 8 % 256) c))
+    (bit_xor (slice_5 (bit_xor (crc % 256) d))
+    (bit_xor (slice_4 e) (bit_xor (slice_3 f) (bit_xor (slice_2 g) (crc_entry h)))))))
+block crc a b c d e f g h =
+    let x = crc * 2 ^ 8 % 2 ^ 32 in
+    let y = x * 2 ^ 8 % 2 ^ 32 in
+    let z = y * 2 ^ 8 % 2 ^ 32 in
+    let second : x / 2 ^ 24 ≡ crc / 2 ^ 16 % 256 = omega in
+    let third : y / 2 ^ 24 ≡ crc / 2 ^ 8 % 256 = omega in
+    let fourth : z / 2 ^ 24 ≡ crc % 256 = omega in
+    let drained : z * 2 ^ 8 % 2 ^ 32 ≡ 0 = omega in
+    simp (carry, fresh, shifted crc a, shifted x b, shifted y c, shifted z d,
+          second, third, fourth, drained, feedback, crc_steps_xor)
+
+lookup : (xs : List ℕ) → length xs ≡ 256 → (f : ℕ → ℕ) →
+    ((i : ℕ) → i < 256 → get_or xs i 0 ≡ f i) →
+    (i x : ℕ) → get_elem? xs i ≡ Some x → x ≡ f i
+lookup xs len f correct i x found =
+    let bound = at_bound xs i found in
+    some-injective _ _ (sym found ∙ get_elem?-eq-get_or xs 0 bound) ∙ correct i (rw len at bound)
+
+pub psi-crc32-blocks-preserved : psi-crc32-blocks-preserved-goal {𝓁}
+unfolding specs.crc32 specs.crc32_from
+psi-crc32-blocks-preserved known =
+    let split = rw (known.element-rest.starts, known.element-rest-2.starts,
+        known.element-rest-3.starts, known.element-rest-4.starts, known.element-rest-5.starts,
+        known.element-rest-6.starts, known.element-rest-7.starts, known.element-rest-8.starts,
+        known.middle-tail.ensures.rest) at known.blocks.invariant in
+    let v0 = lookup psi-CRC32_8-value refl slice_8 table_8
+        known.i.result known.element-value.value known.element-value.is in
+    let v1 = lookup psi-CRC32_7-value refl slice_7 table_7
+        known.j.result known.element-value-2.value known.element-value-2.is in
+    let v2 = lookup psi-CRC32_6-value refl slice_6 table_6
+        known.k.result known.element-value-3.value known.element-value-3.is in
+    let v3 = lookup psi-CRC32_5-value refl slice_5 table_5
+        known.l.result known.element-value-4.value known.element-value-4.is in
+    let v4 = lookup psi-CRC32_4-value refl slice_4 table_4
+        known.element-rest-5.value known.element-value-5.value known.element-value-5.is in
+    let v5 = lookup psi-CRC32_3-value refl slice_3 table_3
+        known.element-rest-6.value known.element-value-6.value known.element-value-6.is in
+    let v6 = lookup psi-CRC32_2-value refl slice_2 table_2
+        known.element-rest-7.value known.element-value-7.value known.element-value-7.is in
+    let v7 = lookup psi-CRC32_TABLE-value refl crc_entry crc_table_bit_exact
+        known.element-rest-8.value known.element-value-8.value known.element-value-8.is in
+    rw (known.crc.is, v0, v1, v2, v3, v4, v5, v6, v7,
+        known.i.is, known.j.is, known.k.is, known.l.is)
+        (simp bit_xor_assoc (rw (← block) split))

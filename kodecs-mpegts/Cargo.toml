@@ -59,6 +59,10 @@ path = "tests/fuzz.rs"
 required-features = ["fuzz"]
 
 [[bench]]
+name = "payload"
+harness = false
+
+[[bench]]
 name = "read"
 harness = false
 

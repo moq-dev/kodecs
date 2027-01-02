@@ -9,6 +9,8 @@ packet-frame = record { candidates = λ _. ⊤; candidates-measure = λ now. len
 
 abbrev pub psi-crc32 {𝓁} : given.psi-crc32-given {𝓁, _}
 psi-crc32 = record {
+  blocks = λ now. specs.crc32 now.bytes.now ≡ specs.crc32_from now.crc now.rest.now;
+  blocks-measure = λ now. length now.rest;
   loop-byte = λ now. specs.crc32 now.bytes.now ≡ specs.crc32_from
     now.crc now.byte-iterator;
   loop-byte-measure = λ now. length now.byte-iterator;

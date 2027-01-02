@@ -461,3 +461,92 @@ fn after_loss_a_fragmented_orphan_spends_neither_pts_nor_wrapped_dts() {
 		assert_eq!((units[1].pts, units[1].reorder), (None, None));
 	}
 }
+
+#[test]
+fn canonical_picture_keeps_its_pes_allocation() {
+	let staging = Arc::default();
+	let mut assembly = Assembly::new(Codec::Avc);
+	let bytes = [0, 0, 0, 1, 0x65, 0x80, 0x55, 0x55];
+	let pes = pending(&staging, &bytes, Some(123));
+	let original = pes.data().as_ptr();
+	assembly.push(pes).unwrap();
+	assert!(assembly.next(false).unwrap().is_none());
+	let unit = assembly.next(true).unwrap().unwrap();
+	assert_eq!(unit.data.as_ptr(), original);
+	assert_eq!(unit.data.as_ref(), bytes);
+	assert_eq!(unit.pts, Some(Timestamp::Ticks(123)));
+}
+
+#[test]
+fn next_pes_delimits_the_previous_picture_in_place() {
+	for (codec, header) in [(Codec::Avc, &[0x65, 0x80][..]), (Codec::Hevc, &[0x26, 1, 0x80])] {
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(codec);
+		let bytes = [START_CODE.as_ref(), header, &[0x44, 0, 0]].concat();
+		let mut previous = None;
+		for pts in 1..=4 {
+			let pes = pending(&staging, &bytes, Some(pts));
+			let address = pes.data().as_ptr();
+			assembly.push(pes).unwrap();
+			if let Some(ptr) = previous {
+				let unit = assembly.next(false).unwrap().unwrap();
+				assert_eq!(unit.data.as_ptr(), ptr);
+				assert_eq!(unit.data.as_ref(), bytes);
+				assert_eq!(unit.pts, Some(Timestamp::Ticks(pts - 1)));
+			}
+			assert!(assembly.next(false).unwrap().is_none());
+			previous = Some(address);
+			assert_eq!(staging.bytes.load(Ordering::Relaxed), bytes.len());
+		}
+		let last = assembly.next(true).unwrap().unwrap();
+		assert_eq!(last.pts, Some(Timestamp::Ticks(4)));
+		assert_eq!(last.data.as_ref(), bytes);
+		assert!(assembly.next(true).unwrap().is_none());
+	}
+}
+
+#[test]
+fn a_following_start_code_cannot_complete_a_truncated_slice() {
+	for (codec, header) in [(Codec::Avc, &[0x65][..]), (Codec::Hevc, &[0x26, 1])] {
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(codec);
+		let intact = [START_CODE.as_ref(), header, &[0x80]].concat();
+		let truncated = [START_CODE.as_ref(), header].concat();
+		assembly.push(pending(&staging, &intact, Some(1))).unwrap();
+		assert!(assembly.next(false).unwrap().is_none());
+		assembly.push(pending(&staging, &truncated, None)).unwrap();
+		assert!(assembly.next(false).unwrap().is_none());
+		assembly.push(pending(&staging, &intact, Some(2))).unwrap();
+		assert!(matches!(assembly.next(false), Err(Error::Malformed(_))));
+	}
+}
+
+#[test]
+fn canonical_slices_share_the_original_picture_buffer() {
+	let staging = Arc::default();
+	let bytes = [0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x65, 0x80, 0, 0, 0, 1, 0x61, 0x40];
+	let pes = pending(&staging, &bytes, Some(123));
+	let original = pes.data().as_ptr();
+	let mut assembly = Assembly::new(Codec::Avc);
+	assembly.push(pes).unwrap();
+	let unit = assembly.next(true).unwrap().unwrap();
+	assert_eq!(unit.data.as_ref(), bytes);
+	assert_eq!(unit.data.as_ptr(), original);
+}
+
+#[test]
+fn a_skipped_filler_cannot_pin_its_allocation_in_a_picture() {
+	let staging = Arc::default();
+	let mut assembly = Assembly::new(Codec::Avc);
+	let mut input = vec![0, 0, 0, 1, 12];
+	input.resize(if cfg!(miri) { 256 } else { 4 * 1024 * 1024 }, 0xff);
+	let picture = [0, 0, 0, 1, 0x65, 0x80, 0x55, 0x55];
+	input.extend_from_slice(&picture);
+	input.extend_from_slice(&picture);
+	assembly.push(pending(&staging, &input, Some(321))).unwrap();
+	let unit = assembly.next(false).unwrap().unwrap();
+	assert_eq!(unit.data.as_ref(), picture);
+	assert_eq!(unit.pts, Some(Timestamp::Ticks(321)));
+	let bytes = Vec::from(unit.data);
+	assert_eq!(bytes.capacity(), picture.len());
+}

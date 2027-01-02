@@ -9,6 +9,7 @@ readme = "README.md"
 # Cargo must include the ignored src/generated files during materialization.
 # An allowlist also omits local clippy configuration and the fuzz workspace.
 include = [
+    "/benches/**",
     "/examples/**",
     "/build.rs",
     "/mir/**",
@@ -28,6 +29,11 @@ rust-version.workspace = true
 
 [dev-dependencies]
 klaw = "0.8"
+swole = "0.6.1"
+
+[[bench]]
+name = "containers"
+harness = false
 
 [lints]
 workspace = true

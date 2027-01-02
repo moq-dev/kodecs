@@ -625,3 +625,44 @@ fn section_reassembler_gap_survives_a_refused_packet() {
 	reader.push(&next, Continuation::Contiguous, &mut out).unwrap();
 	assert_eq!(out, vec![section.to_vec()]);
 }
+
+#[test]
+fn failed_video_join_and_prefix_expansion_are_retryable() {
+	let staging = Arc::<Staging>::default();
+	let pending = |data: &[u8]| {
+		let mut packet = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+		packet.extend_from_slice(data);
+		let start = psi::PesStart::parse(&packet).unwrap();
+		Pes::start(staging.clone(), &start, Some(0), Carriage::Payload).unwrap()
+	};
+	let mut assembly = Assembly::new(Codec::Avc);
+	assembly.push(pending(&[0, 0, 1, 0x65, 0x80])).unwrap();
+	assert!(assembly.next(false).unwrap().is_none());
+	let extra = pending(&[0x55; 128]);
+	assert!(matches!(starved(|| assembly.push(extra)), Err(Error::OutOfMemory)));
+	assembly.push(pending(&[0x66])).unwrap();
+	assert!(matches!(starved(|| assembly.next(true)), Err(Error::OutOfMemory)));
+	let (unit, refused) = try_refusing(Refuse::After(1), || assembly.next(true));
+	assert!(!refused, "freezing the expanded prefix allocated again");
+	assert_eq!(unit.unwrap().unwrap().data.as_ref(), &[0, 0, 0, 1, 0x65, 0x80, 0x66]);
+	assert!(assembly.next(true).unwrap().is_none());
+}
+
+#[test]
+fn failed_picture_compaction_preserves_an_explicit_end() {
+	let staging = Arc::<Staging>::default();
+	let mut packet = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+	let picture = [0, 0, 0, 1, 0x65, 0x80, 0x33, 0x44, 0, 0, 0, 1, 10];
+	packet.extend_from_slice(&picture[..8]);
+	let start = psi::PesStart::parse(&packet).unwrap();
+	let mut pes = Pes::start(staging, &start, Some(123), Carriage::Payload).unwrap();
+	pes.push(&picture[8..]).unwrap();
+	let mut assembly = Assembly::new(Codec::Avc);
+	assembly.push(pes).unwrap();
+	assert!(matches!(starved(|| assembly.next(true)), Err(Error::OutOfMemory)));
+	let unit = assembly.next(true).unwrap().unwrap();
+	assert_eq!(unit.data.as_ref(), picture);
+	assert_eq!(unit.pts, Some(kodecs_mpegts::video::Timestamp::Ticks(123)));
+	assert!(unit.end_sequence);
+	assert!(assembly.next(true).unwrap().is_none());
+}

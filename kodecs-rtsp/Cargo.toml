@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 edition.workspace = true
 include = [
+    "/benches/**",
     "/build.rs",
     "/src/**",
     "/tests/**",
@@ -33,6 +34,11 @@ klaw = "0.8"
 md-5 = "0.11"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 sha2 = "0.11"
+swole = "0.6.1"
+
+[[bench]]
+name = "rtp"
+harness = false
 
 [lints]
 workspace = true

@@ -415,3 +415,26 @@ fn pending_update_failure_ends_repair_and_a_fresh_pass_recovers() {
 		assert_eq!(repair.finish(&[]).unwrap_err(), Error::State);
 	}
 }
+
+#[test]
+fn fragment_reserves_one_header_and_only_needs_heap_rows_for_multiple_samples() {
+	let samples = [Input::new(b"x", 1024, 0); 64];
+	for count in [0, 1, samples.len()] {
+		let mux = Mux::new(LIMITS);
+		let run = Run::new(1, 1, 0, RunFlags::Inherited);
+		let allocations = 1 + usize::from(count > 1);
+		for skip in 0..=allocations {
+			let mut calls = 0;
+			let (result, refused) = failing(skip, || mux.fragment(run, &samples[..count], |_| calls += 1));
+			if skip < allocations {
+				assert!(refused);
+				assert_eq!(result, Err(Error::OutOfMemory));
+				assert_eq!(calls, 0);
+			} else {
+				assert!(!refused);
+				assert_eq!(result, Ok(count as u64 * 1024));
+				assert_eq!(calls, count + 1);
+			}
+		}
+	}
+}

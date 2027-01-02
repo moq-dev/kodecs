@@ -255,6 +255,8 @@ exports = [
   "kodecs_mpegts::video::impl-Pictures::header",
   "kodecs_mpegts::video::impl-Pictures::begin",
   "kodecs_mpegts::video::impl-Pictures::end",
+  "kodecs_mpegts::video::impl-Pictures::plan",
+  "kodecs_mpegts::video::impl-Pictures::has_slice",
   "kodecs_mpegts::video::impl-Pictures::consume",
   "kodecs_mpegts::video::impl-Pictures::take",
   "kodecs_mpegts::demux::impl-DemuxCore::new",

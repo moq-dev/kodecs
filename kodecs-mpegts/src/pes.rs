@@ -88,13 +88,17 @@ impl Retained {
 		}
 	}
 
-	pub(crate) fn absorb(&mut self, mut other: Self) -> Result<()> {
+	pub(crate) fn check_budget(&self, other: &Self) -> Result<()> {
 		ensure!(
 			Arc::ptr_eq(&self.staging, &other.staging),
 			"cannot combine different program budgets"
 		);
-		self.charge.add(std::mem::replace(&mut other.charge, Charge::new(0, 0)));
 		Ok(())
+	}
+
+	pub(crate) fn absorb(&mut self, mut other: Self) {
+		debug_assert!(Arc::ptr_eq(&self.staging, &other.staging));
+		self.charge.add(std::mem::replace(&mut other.charge, Charge::new(0, 0)));
 	}
 
 	fn clear(&mut self) {

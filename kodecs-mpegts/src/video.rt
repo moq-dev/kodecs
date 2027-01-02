@@ -54,6 +54,14 @@ pub enum Boundary { Emit, Orphan, Scan(usize) }
 #[derive(Clone, Copy, Drop)]
 pub enum NalAction { Append, Skip, Emit(bool), Clear(bool) }
 
+/// Preview the transition before the shell reserves space for an accepted NAL.
+#[derive(Clone, Copy, Drop)]
+pub struct NalPlan {
+    pub action: NalAction,
+    pub slice: bool,
+    pub partition_a: bool,
+}
+
 // Include an optional zero_byte in the prefix but never in the timestamp decision.
 fn prefix(data: &[u8], core: usize) -> usize
     ensures { (result ≤ core) × (core ≤ result + 1) }
@@ -181,10 +189,9 @@ impl Pictures {
         None
     }
 
-    pub fn consume(&mut self, nal: &[u8], slice: bool, consumed: usize) -> Result<NalAction, AssemblyError> {
-        self.searched = 0;
-        self.spend(consumed)?;
+    pub fn plan(&self, nal: &[u8], slice: bool) -> Result<NalPlan, AssemblyError> {
         let Some(&first) = nal.first() else { return Err(AssemblyError::MissingStart); };
+        let mut partition_a = self.partition_a;
         let (end, sequence) = if self.hevc {
             let end = matches!((first >> 1) & 63, 36 | 37);
             // Only the base layer's EOS/EOB ends the coded sequence.
@@ -192,19 +199,30 @@ impl Pictures {
             (end, end && base)
         } else {
             let kind = first & 31;
-            if kind == 2 { self.partition_a = true; }
-            if matches!(kind, 3 | 4) && !self.partition_a { return Ok(NalAction::Skip); }
+            if kind == 2 { partition_a = true; }
+            if matches!(kind, 3 | 4) && !partition_a {
+                return Ok(NalPlan { action: NalAction::Skip, slice: self.slice, partition_a });
+            }
             let end = matches!(kind, 10 | 11);
             (end, end)
         };
-        self.slice |= slice;
-        if end {
-            if self.slice { return Ok(NalAction::Emit(sequence)); }
-            self.stamp = None;
-            return Ok(NalAction::Clear(sequence));
-        }
-        if self.stamp.is_some() { Ok(NalAction::Append) } else { Ok(NalAction::Skip) }
+        let slice = self.slice || slice;
+        let action = if end {
+            if slice { NalAction::Emit(sequence) } else { NalAction::Clear(sequence) }
+        } else if self.stamp.is_some() { NalAction::Append } else { NalAction::Skip };
+        Ok(NalPlan { action, slice, partition_a })
     }
+
+    pub fn consume(&mut self, plan: NalPlan, consumed: usize) -> Result<(), AssemblyError> {
+        self.spend(consumed)?;
+        self.searched = 0;
+        self.partition_a = plan.partition_a;
+        self.slice = plan.slice;
+        if let NalAction::Clear(_) = plan.action { self.stamp = None; }
+        Ok(())
+    }
+
+    pub fn has_slice(&self) -> bool { self.slice }
 
     pub fn take(&mut self) -> Result<Option<Stamp>, AssemblyError> {
         if !self.slice { return Ok(None); }
