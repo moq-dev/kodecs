@@ -28,14 +28,15 @@ rust-version.workspace = true
 
 [package.metadata.docs.rs]
 features = ["decode"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
 # The software decoder of Main-profile streams. Without it
 # the crate is the syntax of headers and the decoded picture buffer.
 decode = []
-# Picks the decoder's vectors, for kodecs-h264-reference's conformance tests: the `internals` module,
-# which no semver promise covers.
+# Exposes internal decoder kernels and vector-set switching for workspace conformance tests
+# and `examples/parity`: the `internals` module, which no semver promise covers.
 internals = ["decode"]
 
 [dev-dependencies]
@@ -43,7 +44,7 @@ klaw = "0.8"
 
 [[example]]
 name = "parity"
-required-features = ["decode"]
+required-features = ["internals"]
 
 [[test]]
 name = "out_of_memory"

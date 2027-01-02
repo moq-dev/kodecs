@@ -499,6 +499,12 @@ fn handles_are_unwind_safe() {
 	check::<crate::Parser>();
 	#[cfg(feature = "decode")]
 	{
+		check::<crate::AccessUnit>();
+		check::<crate::DecodeError>();
+		check::<crate::DecodedPicture>();
+		check::<crate::Decoder>();
+		check::<crate::PlaneRef<'_>>();
+		check::<crate::Yuv420<'_>>();
 		check::<crate::decode::SliceData>();
 		check::<crate::decode::CodingTreeUnit>();
 		check::<crate::decode::Picture>();

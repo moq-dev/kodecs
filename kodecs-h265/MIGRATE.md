@@ -11,6 +11,11 @@
 - After an SPS is repeated, replaced or evicted, `Parser::pps(id)` returns
   `None` until the PPS is read against the current SPS. Parse a referring
   slice or send the PPS again to refresh it.
+- The opt-in `decode` feature (`Decoder`, `DecodedPicture`, `AccessUnit`,
+  `DecodeError`, `PlaneRef`, `Yuv420`, and `Sps::check_decoder_scope`) is now a
+  documented, semver-checked public API at the crate root. Internal decoder
+  kernels are no longer exported under `features = ["decode"]` (they moved
+  behind the unpromised `internals` feature).
 
 ## kodecs-h265 0.6 -> 0.7
 

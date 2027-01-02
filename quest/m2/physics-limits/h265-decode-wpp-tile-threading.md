@@ -71,4 +71,3 @@ single-thread SIMD kernel work (owned by
 ## Related
 
 - [h265-decode-simd-kernels](/quest/m2/physics-limits/h265-decode-simd-kernels.md) - single-threaded IDCT/deblock/MC SIMD speedup
-- [h265-graduate-decode-api](/quest/m2/h265-graduate-decode-api.md) - stabilizes the public `decode` API

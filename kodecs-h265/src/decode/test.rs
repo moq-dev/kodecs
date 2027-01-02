@@ -1286,3 +1286,82 @@ fn reuse_after_loss_and_resize() {
 		}
 	}
 }
+
+#[test]
+fn decode_error_source_chains_underlying_errors() {
+	use std::error::Error as _;
+
+	let parse = DecodeError::from(ParseError::Budget);
+	assert_eq!(parse, DecodeError::Parse(ParseError::Budget));
+	assert_eq!(
+		parse.source().and_then(|err| err.downcast_ref::<ParseError>()),
+		Some(&ParseError::Budget)
+	);
+
+	let dpb = DecodeError::from(crate::dpb::Error::MissingReference);
+	assert_eq!(dpb, DecodeError::Dpb(crate::dpb::Error::MissingReference));
+	assert_eq!(
+		dpb.source().and_then(|err| err.downcast_ref::<crate::dpb::Error>()),
+		Some(&crate::dpb::Error::MissingReference)
+	);
+
+	let unsupported = DecodeError::from(ParseError::Unsupported("general_profile_idc"));
+	assert_eq!(unsupported, DecodeError::Unsupported("general_profile_idc"));
+	assert!(unsupported.source().is_none());
+	assert!(DecodeError::Incomplete.source().is_none());
+}
+
+#[test]
+fn plane_ref_rows_handles_valid_and_hostile_layouts() {
+	// Valid cropped plane without trailing padding after the final row.
+	let data = [1, 2, 3, 99, 4, 5, 6];
+	let valid = PlaneRef {
+		data: &data,
+		stride: 4,
+		width: 3,
+		height: 2,
+	};
+	assert_eq!(valid.rows().collect::<Vec<_>>(), [&[1, 2, 3][..], &[4, 5, 6][..]]);
+
+	// Extra trailing data beyond `height` rows is ignored.
+	let padded = PlaneRef {
+		data: &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+		stride: 3,
+		width: 2,
+		height: 2,
+	};
+	assert_eq!(padded.rows().collect::<Vec<_>>(), [&[1, 2][..], &[4, 5][..]]);
+
+	// Degenerate or hostile fields stop early without panicking.
+	let zero_height = PlaneRef {
+		data: &[],
+		stride: 0,
+		width: 0,
+		height: 0,
+	};
+	assert!(zero_height.rows().next().is_none());
+
+	let zero_stride = PlaneRef {
+		data: &[1, 2, 3],
+		stride: 0,
+		width: 2,
+		height: 2,
+	};
+	assert_eq!(zero_stride.rows().collect::<Vec<_>>(), [&[1, 2][..], &[1, 2][..]]);
+
+	let short = PlaneRef {
+		data: &[1, 2, 3, 4, 5],
+		stride: 4,
+		width: 3,
+		height: 2,
+	};
+	assert_eq!(short.rows().collect::<Vec<_>>(), [&[1, 2, 3][..]]);
+
+	let overflow = PlaneRef {
+		data: &[1, 2, 3],
+		stride: usize::MAX,
+		width: 2,
+		height: 3,
+	};
+	assert_eq!(overflow.rows().collect::<Vec<_>>(), [&[1, 2][..]]);
+}

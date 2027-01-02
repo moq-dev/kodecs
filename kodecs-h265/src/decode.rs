@@ -6,16 +6,21 @@
 //! coding units, and a `Filter` deblocks the whole picture and adds its sample adaptive offsets.
 //! The Rattle core proves that no input makes it panic, overflow or recurse without end, and that no unit allocates.
 //!
-//! [`Decoder`] is all of this that is public. What else can be reached is only for the crate's own examples and benchmarks.
+//! [`Decoder`] and its supporting types are re-exported at the crate root. Internal kernels stay
+//! private to the crate (exposed only through the `internals` feature for workspace tests and
+//! `examples/parity`).
 
 use std::fmt;
 
-use crate::{Nalu, ParseError, Pps, ScalingLists, SliceHeader, Sps, api};
+#[cfg(any(test, fuzzing, feature = "internals"))]
+use crate::ScalingLists;
+use crate::{Nalu, ParseError, Pps, SliceHeader, Sps, api};
 
 pub(crate) use api::CodingUnit;
-pub use api::{Coefficient, Kind, chroma_qp, deblock_edge, deblock_limits, sao_samples};
+#[cfg(any(test, fuzzing, feature = "internals"))]
+pub use api::{Coefficient, Kind, deblock_edge, deblock_limits, sao_samples};
 #[cfg(test)]
-pub(crate) use api::{ListMotion, Motion, Mvd, Partition};
+pub(crate) use api::{ListMotion, Motion, Mvd, Partition, chroma_qp};
 #[cfg(any(test, fuzzing))]
 pub(crate) use api::{Mode, PredictionUnit, Sao, TransformUnit};
 pub use decoder::{AccessUnit, DecodeError, DecodedPicture, Decoder, PlaneRef, Yuv420};
@@ -23,7 +28,8 @@ pub(crate) use inter::{Frame, Inter, References};
 
 mod decoder;
 mod inter;
-pub mod mc;
+#[cfg(any(test, fuzzing, feature = "internals"))]
+pub(crate) mod mc;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod scalar;
 #[cfg(test)]
@@ -175,6 +181,7 @@ impl Filter {
 }
 
 /// How many samples a [`predict`] line has room for.
+#[cfg(any(test, fuzzing, feature = "internals"))]
 pub const LINE: usize = 136;
 
 /// Predicts a block of `2^log2_size` samples, which the first row of `samples` starts (8.4.4.2).
@@ -182,6 +189,7 @@ pub const LINE: usize = 136;
 /// `line` has the block's neighbours: with `n` the block's size, the `2 * n` to its left from the bottom, the corner, and
 /// the `2 * n` above from the left. Bit `i` of `available` is that of the next 4 of those, or of the corner alone. The
 /// others can be anything. It is `false` for what no block has, and then changes nothing.
+#[cfg(any(test, fuzzing, feature = "internals"))]
 #[expect(clippy::too_many_arguments, reason = "what the specification's process takes")]
 pub fn predict(
 	samples: &mut [u8],
@@ -197,8 +205,10 @@ pub fn predict(
 }
 
 /// `ScalingFactor` of each size and matrix (7.4.5).
+#[cfg(any(test, fuzzing, feature = "internals"))]
 pub struct Factors(api::Factors);
 
+#[cfg(any(test, fuzzing, feature = "internals"))]
 impl Factors {
 	/// Those of a picture's lists.
 	pub fn new(lists: &ScalingLists) -> Self {
@@ -212,8 +222,10 @@ impl Factors {
 }
 
 /// The residual of one transform block after another (8.6.2).
+#[cfg(any(test, fuzzing, feature = "internals"))]
 pub struct Residual(api::Block);
 
+#[cfg(any(test, fuzzing, feature = "internals"))]
 impl Residual {
 	/// One without a block.
 	pub fn new() -> Self {
@@ -247,6 +259,7 @@ impl Residual {
 	}
 }
 
+#[cfg(any(test, fuzzing, feature = "internals"))]
 impl Default for Residual {
 	fn default() -> Self {
 		Self::new()
@@ -272,18 +285,34 @@ opaque_debug!(
 	Segment<'_, '_>,
 	Reconstruction,
 	Filter,
-	Factors,
-	Residual,
 	Frame,
 	References,
 	Inter
 );
 
+#[cfg(any(test, fuzzing, feature = "internals"))]
+opaque_debug!(Factors, Residual);
+
 impl Sps {
-	/// Whether the software decoder takes this SPS's pictures: progressive 8-bit 4:2:0 of the Main
-	/// profile, within the limits of their level. Everything else is [`ParseError::Unsupported`], or
-	/// [`ParseError::Level`] for what a level forbids.
-	#[doc(hidden)]
+	/// Whether [`Decoder`] accepts this SPS's pictures: progressive 8-bit 4:2:0 of the Main
+	/// profile, within the limits of their level (up to level 6.2). Everything else is
+	/// [`ParseError::Unsupported`], or [`ParseError::Level`] for what a level forbids.
+	///
+	/// ```
+	/// use kodecs_h265::{Sps, Units};
+	///
+	/// let bytes = std::fs::read("tests/data/main_64x64_bframes_10f.h265")?;
+	/// let mut units = Units::new(&bytes);
+	/// while let Some(nalu) = units.next(bytes.len())? {
+	///     if nalu.kind() == 33 {
+	///         let sps = Sps::parse(&nalu)?;
+	///         sps.check_decoder_scope()?;
+	///         break;
+	///     }
+	/// }
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// ```
+	#[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 	pub fn check_decoder_scope(&self) -> Result<(), ParseError> {
 		api::check_scope(self.clone())
 	}

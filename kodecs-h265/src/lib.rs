@@ -1,4 +1,18 @@
-//! H.265 syntax parsing generated from proven native Rattle sources.
+//! H.265 bitstream syntax, generic decoded picture buffer ([`dpb`]), and an opt-in software
+//! decoder (`features = ["decode"]`), generated from proven native Rattle sources.
+//!
+//! Without `decode`, the crate exposes header parsing ([`Parser`], [`Sps`], [`SpsMetadata`],
+//! [`Pps`], [`Vps`], [`SliceHeader`], [`Units`], [`Nalu`], [`PocTracker`]), header writing
+//! ([`VpsBuilder`], [`SpsBuilder`], [`PpsBuilder`], [`SliceHeaderBuilder`]), and the generic
+//! [`dpb::Dpb`], so hardware decoders pay zero software-decoder compile or binary cost.
+#![cfg_attr(
+	feature = "decode",
+	doc = "\nWith `features = [\"decode\"]`, [`Decoder`] decodes progressive 8-bit 4:2:0 streams of the Main\nprofile up to level 6.2 and outputs [`DecodedPicture`]s in output order with cropped I420 views\n([`Yuv420`], [`PlaneRef`]). Nothing is concealed: damaged or missing-reference pictures are\nreported in [`AccessUnit::lost`], and unsupported profiles or formats return\n[`DecodeError::Unsupported`]. [`Sps::check_decoder_scope`] checks an SPS against the decoder's\nscope ahead of time.\n"
+)]
+#![cfg_attr(
+	not(feature = "decode"),
+	doc = "\nWith `features = [\"decode\"]`, `Decoder` decodes progressive 8-bit 4:2:0 streams of the Main\nprofile up to level 6.2 and outputs `DecodedPicture`s in output order with cropped I420 views\n(`Yuv420`, `PlaneRef`). Nothing is concealed: damaged or missing-reference pictures are\nreported in `AccessUnit::lost`, and unsupported profiles or formats return\n`DecodeError::Unsupported`. `Sps::check_decoder_scope` checks an SPS against the decoder's\nscope ahead of time.\n"
+)]
 //!
 //! The Rattle MIR is proven for 64-bit `core` and `alloc`. `mir2rs` and Rust are tested against
 //! the interpreter and FFmpeg, but generated Rust is not itself part of the proof.
@@ -22,11 +36,49 @@
 //!   The runtime trusts the 64-bit MIR proof for these conditions. On narrower targets
 //!   it checks width-dependent assumptions and aborts on failure. Generated layout checks
 //!   reject unsupported targets at compile time.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![expect(
 	clippy::allow_attributes,
 	clippy::allow_attributes_without_reason,
 	reason = "mir2rs emits its own lint attributes in the generated modules"
 )]
+
+#[cfg(all(doctest, feature = "decode"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+/// Mechanical compile-fail guards for the public non-exhaustive decode types.
+#[cfg(all(doctest, feature = "decode"))]
+#[doc(hidden)]
+mod __decode_non_exhaustive_doctests {
+	/// An external caller must include a wildcard when matching [`DecodeError`](crate::DecodeError).
+	///
+	/// ```compile_fail,E0004
+	/// use kodecs_h265::DecodeError;
+	///
+	/// fn inspect(error: DecodeError) {
+	///     match error {
+	///         DecodeError::Parse(_) => {}
+	///         DecodeError::Unsupported(_) => {}
+	///         DecodeError::Dpb(_) => {}
+	///         DecodeError::Incomplete => {}
+	///     }
+	/// }
+	/// ```
+	pub fn decode_error() {}
+
+	/// An external caller cannot destructure [`AccessUnit`](crate::AccessUnit) without `..`.
+	///
+	/// ```compile_fail,E0638
+	/// use kodecs_h265::AccessUnit;
+	///
+	/// fn inspect(unit: AccessUnit) {
+	///     let AccessUnit { picture, lost } = unit;
+	///     let _ = (picture, lost);
+	/// }
+	/// ```
+	pub fn access_unit() {}
+}
 
 // Keep the translated modules private and re-export only the supported API
 // below. The build script writes a `#[path]` shim so generated crate-level
@@ -47,12 +99,11 @@ pub(crate) use api::{
 #[doc(hidden)]
 pub use api::{dpb_cases, stream_cases};
 
-// Its kernels are only there for examples and benchmarks. `Decoder` and what it gives are the API.
 #[cfg(feature = "decode")]
-#[doc(hidden)]
 #[forbid(unsafe_code)]
-pub mod decode;
+mod decode;
 #[cfg(feature = "decode")]
+#[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 pub use decode::{AccessUnit, DecodeError, DecodedPicture, Decoder, PlaneRef, Yuv420};
 pub mod dpb;
 

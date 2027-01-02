@@ -25,5 +25,9 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # (deleting the `[[package]]` entry only if it holds no other settings).
 
 [[package]]
+name = "kodecs-h265"
+semver_check_features = [["default"], ["decode"]]
+
+[[package]]
 name = "kodecs-webrtc"
 semver_check_features = [["default"], ["session"]]

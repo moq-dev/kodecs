@@ -4,9 +4,62 @@ H.265 bitstream syntax for Rust: NAL units, video, sequence, and picture
 parameter sets with their VUI and HRD, and slice segment headers, parsed.
 
 With `features = ["decode"]`, `Decoder` decodes progressive 8-bit 4:2:0 streams of
-the Main profile, up to level 6.2, and outputs their pictures in order.
-`DecodedPicture::planes` returns cropped I420 views. Any other profile, bit depth or
-chroma format is `DecodeError::Unsupported`.
+the Main profile, up to level 6.2, matching all 136/136 in-scope ITU-T H.265.1
+version 1 conformance streams bit for bit, and outputs their pictures in order.
+`DecodedPicture::planes` returns cropped I420 views (`Yuv420` / `PlaneRef`). Any
+other profile, bit depth or chroma format is `DecodeError::Unsupported`, and
+`Sps::check_decoder_scope` checks an SPS against that scope ahead of time.
+`decode` stays opt-in so syntax- and DPB-only hardware consumers pay zero decoder
+compile or binary cost.
+
+## Quick start (software decode)
+
+Enable `features = ["decode"]` to decode an Annex B stream access unit by access unit:
+
+```rust
+use kodecs_h265::{Decoder, Units, au_boundary};
+
+let bytes = std::fs::read("tests/data/main_64x64_bframes_10f.h265")?;
+let mut decoder = Decoder::new();
+let (mut access_unit, mut has_slice, mut pictures) = (Vec::new(), false, 0);
+let mut units = Units::new(&bytes);
+while let Some(nalu) = units.next(bytes.len())? {
+    let (starts, is_slice) = au_boundary(nalu.data())?;
+    if starts && has_slice {
+        let result = decoder.decode_access_unit(&access_unit, pictures as u64)?;
+        assert_eq!(result.lost, None);
+        while let Some(picture) = decoder.next_picture() {
+            assert_eq!((picture.width(), picture.height()), (64, 64));
+            assert_eq!(picture.planes().y.rows().count(), 64);
+            pictures += 1;
+        }
+        access_unit.clear();
+        has_slice = false;
+    }
+    has_slice |= is_slice;
+    access_unit.extend([0, 0, 1]);
+    access_unit.extend(nalu.data());
+}
+if !access_unit.is_empty() {
+    assert_eq!(decoder.decode_access_unit(&access_unit, pictures as u64)?.lost, None);
+}
+decoder.flush();
+while let Some(picture) = decoder.next_picture() {
+    assert_eq!((picture.width(), picture.height()), (64, 64));
+    pictures += 1;
+}
+assert_eq!(pictures, 10);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+## Features
+
+- Default (`[]`): H.265 syntax parsing, header writing, and the generic [`dpb`] module.
+- `decode`: adds the progressive 8-bit 4:2:0 Main-profile software `Decoder`
+  (`Decoder`, `DecodedPicture`, `AccessUnit`, `DecodeError`, `PlaneRef`, `Yuv420`,
+  and `Sps::check_decoder_scope`). Checked by semver alongside the default feature set.
+- `internals`: exposes internal decoder kernels and vector-set switching for workspace
+  conformance tests and `examples/parity`, with no semver promise.
 
 The [`dpb`] module adds the generic H.265 decoded picture buffer. Its Rattle
 core proves bounded slot state, reference-picture-set marking, reference-list

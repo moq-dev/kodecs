@@ -458,7 +458,7 @@ test-sandboxed *crates:
 			just parity kodecs-h264-harness
 		fi
 		if [[ " ${crates[*]} " == *" kodecs-h265 "* ]]; then
-			just parity kodecs-h265 --features decode
+			just parity kodecs-h265 --features internals
 		fi
 		if [[ " ${crates[*]} " == *" kodecs-opus"?(-harness)" "* ]]; then
 			./kodecs-opus-harness/parity.sh

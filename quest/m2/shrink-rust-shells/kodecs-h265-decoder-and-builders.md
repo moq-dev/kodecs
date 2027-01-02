@@ -46,5 +46,4 @@ or expanding scope beyond progressive 8-bit 4:2:0 Main profile.
 
 ## Related
 
-- [h265-graduate-decode-api](/quest/m2/h265-graduate-decode-api.md) - stabilizes the public `decode` API
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the final thin adapter once `mir2rs` supports `#[cfg(feature = "decode")]` exports (`kixel-ai/snek#934`)

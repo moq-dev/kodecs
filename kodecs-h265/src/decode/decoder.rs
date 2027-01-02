@@ -36,7 +36,15 @@ impl fmt::Display for DecodeError {
 	}
 }
 
-impl std::error::Error for DecodeError {}
+impl std::error::Error for DecodeError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Self::Parse(error) => Some(error),
+			Self::Dpb(error) => Some(error),
+			Self::Unsupported(_) | Self::Incomplete => None,
+		}
+	}
+}
 
 impl From<ParseError> for DecodeError {
 	fn from(error: ParseError) -> Self {
@@ -69,9 +77,12 @@ pub struct AccessUnit {
 /// A borrowed plane of 8-bit samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneRef<'a> {
-	/// The samples, from the first one shown to the last. Those between `width` and `stride` of a row mean nothing.
+	/// The samples, from the first shown sample to the last. A plane from
+	/// [`DecodedPicture::planes`] has `(height - 1) * stride + width` bytes: the last row ends
+	/// after `width` samples, and bytes between `width` and `stride` on earlier rows are
+	/// unspecified padding.
 	pub data: &'a [u8],
-	/// How far apart the rows start.
+	/// How far apart rows start, in bytes.
 	pub stride: usize,
 	/// How many samples each row shows.
 	pub width: usize,
@@ -81,8 +92,25 @@ pub struct PlaneRef<'a> {
 
 impl<'a> PlaneRef<'a> {
 	/// Its rows, each of `width` samples.
+	///
+	/// Stops early without panicking if `data` is shorter than `(height - 1) * stride + width` or
+	/// if row offset arithmetic overflows.
+	///
+	/// ```
+	/// use kodecs_h265::PlaneRef;
+	///
+	/// // Two 3-sample rows with stride 4; the last row needs no trailing padding byte.
+	/// let data = [1, 2, 3, 99, 4, 5, 6];
+	/// let plane = PlaneRef { data: &data, stride: 4, width: 3, height: 2 };
+	/// let rows: Vec<&[u8]> = plane.rows().collect();
+	/// assert_eq!(rows, [&[1, 2, 3][..], &[4, 5, 6][..]]);
+	/// ```
 	pub fn rows(self) -> impl Iterator<Item = &'a [u8]> {
-		self.data.chunks(self.stride).map(move |row| &row[..self.width])
+		(0..self.height).map_while(move |row| {
+			let start = row.checked_mul(self.stride)?;
+			let end = start.checked_add(self.width)?;
+			self.data.get(start..end)
+		})
 	}
 }
 

@@ -4,7 +4,7 @@ Rust codecs, media protocols and device APIs. Each crate works independently of 
 See them run at [kodecs.kixel.me](https://kodecs.kixel.me).
 
 - **H.264** — clean-room Rust under MIT or Apache-2.0, with the included `rbsp` implementation under BSD-3-Clause. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Its cores, from the bits to the reconstructed samples, are native Rattle, which proves that no input panics, loops forever, or reads out of bounds. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
-- **H.265** — a clean-room software decoder for progressive 8-bit 4:2:0 Main-profile streams, with `kodecs-h265`'s opt-in `decode` feature. Its cores are native Rattle too. It decodes [every Main-profile ITU-T H.265.1 version 1 stream](kodecs-h264-reference/tests/h265_decode.rs), 136 of them, to the ITU's MD5. FFmpeg differs from it on 2. Other profiles are refused with a typed error.
+- **H.265** — a clean-room software decoder for progressive 8-bit 4:2:0 Main-profile streams up to level 6.2, with `kodecs-h265`'s opt-in `decode` feature. Its cores are native Rattle too. It decodes [every Main-profile ITU-T H.265.1 version 1 stream](kodecs-h264-reference/tests/h265_decode.rs), 136 of them, to the ITU's MD5. FFmpeg differs from it on 2. Other profiles are refused with a typed error.
 - **Opus** — a port of scalar libopus 1.6.1, all of it in Rattle, which proves that no input panics or reads out of bounds. Only the [private translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 
@@ -152,10 +152,11 @@ python3 -m http.server --bind 127.0.0.1 --directory site/dist
 ## Development
 
 [`BENCHMARKS.md`](BENCHMARKS.md) compares H.264 Baseline and Main compression quality and
-encode speed on 1, 2, 4, and 8 threads. It also reports H.264 decode times, Opus speed and
-RFC 8251 results, stripped native and WebAssembly sizes for H.264, Opus, AAC, AEC,
-MP4, and WebRTC, and the YUV WebAssembly size. To include H.265 native and WebAssembly sizes,
-regenerate the report on Linux with `nix develop --command just bench-report`.
+encode speed on 1, 2, 4, and 8 threads. It also reports H.264 and H.265 decode times, Opus
+speed and RFC 8251 results, stripped native sizes for H.264, Opus, AAC, AEC, MP4, and WebRTC,
+and WebAssembly sizes for H.264, H.265, Opus, AAC, AEC, YUV, MP4, and WebRTC. To include
+H.265 native sizes from the same host, regenerate the report on Linux with
+`nix develop --command just bench-report`.
 Nightly holds native and WebAssembly sizes to [`scripts/size-budgets.json`](scripts/size-budgets.json).
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.

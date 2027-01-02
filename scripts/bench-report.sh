@@ -55,6 +55,7 @@ if [[ ${BENCH_REPORT_SKIP_RUN:-} != 1 ]]; then
 	just compression --json > "$report_dir/h264-compression.json"
 	just compression speed "" 1,2,4,8 --json > "$report_dir/h264-speed.json"
 	nix develop .#bench --command swole bench --report "$root/$report_dir/h264-bench.json" --all-details -- -p kodecs-h264-reference
+	nix develop .#bench --command swole bench --report "$root/$report_dir/h265-bench.json" --all-details -- -p kodecs-h264-reference --features h265-bench --bench h265_decode
 	nix develop .#bench --command swole bench --report "$root/$report_dir/opus-bench.json" --all-details -- -p kodecs-opus-harness
 	nix develop .#bench --command cargo run --release --locked -p kodecs-opus-harness --example report > "$report_dir/opus-correctness.md"
 	nix develop .#bench --command scripts/bench-size.sh "$report_dir/size.json"
@@ -140,6 +141,27 @@ MD
 		done
 	done
 }
+render_h265_timing() {
+	cat <<'MD'
+## H.265 decode timing
+
+Single-threaded whole-stream decode of ITU-T H.265.1 Main-profile conformance streams. CPU time
+decodes the whole stream once, access unit by access unit.
+
+| stream | decoder | CPU ms/stream | access units/s |
+|---|---|---:|---:|
+MD
+	for stream in AMP_B_Samsung_7 DBLK_C_SONY_3 DELTAQP_C_SONY_3 SAO_D_Samsung_5 SDH_A_Orange_4 WPP_A_ericsson_MAIN_2; do
+		for decoder in kodecs ffmpeg; do
+			jq -r --arg stream "$stream" --arg decoder "$decoder" '
+				def h($metric): .benchmarks["kodecs-h264-reference/benches/h265_decode.rs::" + $decoder + "[" + $stream + "]"].head[$metric].value;
+				[$stream, $decoder, (h("user time") / 1000000), h("throughput")] | @tsv
+			' "$report_dir/h265-bench.json" | while IFS=$'\t' read -r name impl cpu_ms throughput; do
+				printf '| %s | %s | %.1f | %.1f |\n' "$name" "$impl" "$cpu_ms" "$throughput"
+			done
+		done
+	done
+}
 render_opus_timing() {
 	cat <<'MD'
 ## Opus timing
@@ -168,6 +190,7 @@ MD
 	done
 }
 render_h264_timing >"$report_dir/h264-timing.md"
+render_h265_timing >"$report_dir/h265-timing.md"
 render_opus_timing >"$report_dir/opus-timing.md"
 
 rfc_total=$(awk '/^\| [0-9][0-9] \|/ {total++} END {print total + 0}' "$report_dir/opus-correctness.md")
@@ -180,10 +203,11 @@ jq -n \
 	--slurpfile compression "$report_dir/h264-compression.json" \
 	--slurpfile speed "$report_dir/h264-speed.json" \
 	--slurpfile h264 "$report_dir/h264-bench.json" \
+	--slurpfile h265 "$report_dir/h265-bench.json" \
 	--slurpfile opus "$report_dir/opus-bench.json" \
 	--slurpfile size "$report_dir/size.json" \
 	--argjson correctness "$correctness" \
-	'{schema_version:1,provenance:$provenance[0],commands:["nix develop --command just bench-report"],compression:$compression[0],speed:$speed[0],h264_bench:$h264[0],opus_bench:$opus[0],opus_correctness:$correctness,size:$size[0]}' > .tmp/benchmarks.json
+	'{schema_version:1,provenance:$provenance[0],commands:["nix develop --command just bench-report"],compression:$compression[0],speed:$speed[0],h264_bench:$h264[0],h265_bench:$h265[0],opus_bench:$opus[0],opus_correctness:$correctness,size:$size[0]}' > .tmp/benchmarks.json
 
 report_output=$(mktemp "$report_dir/report.XXXXXX")
 trap 'rm -f "$report_output"' EXIT
@@ -219,10 +243,11 @@ EOF_MD
 	cat "$report_dir/h264-compression.md"
 	cat "$report_dir/h264-speed.md"
 	cat "$report_dir/h264-timing.md"
+	cat "$report_dir/h265-timing.md"
 	cat "$report_dir/opus-timing.md"
 	cat "$report_dir/opus-correctness.md"
 	printf '\n## Benchmark files\n\nThe complete swole JSON is in `.tmp/bench-report/`.\n\n'
-	printf '| suite | report |\n|---|---|\n| H.264 | `.tmp/bench-report/h264-bench.json` |\n| Opus | `.tmp/bench-report/opus-bench.json` |\n\n'
+	printf '| suite | report |\n|---|---|\n| H.264 | `.tmp/bench-report/h264-bench.json` |\n| H.265 | `.tmp/bench-report/h265-bench.json` |\n| Opus | `.tmp/bench-report/opus-bench.json` |\n\n'
 	jq -r '
 		"## Stripped binary and WebAssembly sizes", "", "| artifact | bytes | delta over empty |", "|---|---:|---:|",
 		(.rows[] | "| \(.name) | \(.bytes) | \(.delta_over_empty) |"), "",

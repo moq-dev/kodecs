@@ -63,15 +63,15 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      - Exclude exactly the crates `.release-plz.toml` sets to
        `release = false` when Stage 1 runs. Crates leave that list as their
        `0.1.0` is published.
-     - Scope semver feature sets to `[["default"]]` workspace-wide and
+     - Scope semver feature sets to `[["default"]]` workspace-wide,
+       `[["default"], ["decode"]]` for `kodecs-h265`, and
        `[["default"], ["session"]]` for `kodecs-webrtc` (matching
-       `.release-plz.toml:14,40-42`), keeping every other non-default feature
+       `.release-plz.toml`), keeping every other non-default feature
        out of the stable API contract — including `internals` (`kodecs-aac`,
-       `kodecs-h264`, `kodecs-h265`, `kodecs-opus`), `fuzz` (the 11 publishable
-       crates: `kodecs-aac`, `kodecs-alsa`, `kodecs-mpegts`, `kodecs-nvenc`,
-       `kodecs-pipewire`, `kodecs-rtmp`, `kodecs-srt`, `kodecs-v4l`,
-       `kodecs-vaapi`, `kodecs-videotoolbox`, `kodecs-vkvideo`), and
-       `kodecs-h265`'s `#[doc(hidden)]` `decode` feature.
+       `kodecs-h264`, `kodecs-h265`, `kodecs-opus`) and `fuzz` (the 11
+       publishable crates: `kodecs-aac`, `kodecs-alsa`, `kodecs-mpegts`,
+       `kodecs-nvenc`, `kodecs-pipewire`, `kodecs-rtmp`, `kodecs-srt`,
+       `kodecs-v4l`, `kodecs-vaapi`, `kodecs-videotoolbox`, `kodecs-vkvideo`).
      - Match `kodecs`'s `<package>-v<version>` tag format
        (`.release-plz.toml:16`) and configure `[release].policy` phase ceilings
        for `0.x` crates.
@@ -112,7 +112,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      - Missing or stale MIR cache / missing materialization fails closed rather
        than silently skipping a crate.
      - Excluded `release = false` crates and non-semver features (`internals`,
-       `fuzz`, `kodecs-h265`'s `decode`) stay excluded without false failures.
+       `fuzz`) stay excluded without false failures.
    - Run `nix develop --command just ci` and
      `nix develop --command just rattle-package`.
 

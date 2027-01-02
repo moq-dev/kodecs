@@ -20,6 +20,7 @@ its test-vector rows, currently 12/12.
 | nixpkgs | `1e69be93f90631933f1b6cb823bc985c152d2575` |
 | inputs/*.txt SHA-256 (concatenated in C locale order) | `75bf92652630f64e8b999469412b876ba9b5a533e3b0b9e91dfb91fc283f84db` |
 | MP4 and WebRTC size probe source | `bacfc24ace1a6305d468049dd7cf9bf5de1876e2` |
+| H.265 decode timing and WASM size source | `cacfde9b0388101068bffb05f68937e2d86e2bc6` (`Neoverse-V3`, Linux 6.18.68; other rows retained from `4478b62b`) |
 
 The commit is the source that was measured. This file is committed after it, so it cannot name its
 own commit. Reproduce with `nix develop --command just bench-report`. The machine-readable aggregate is
@@ -290,6 +291,25 @@ is a comparison rather than a correctness claim.
 | nvenc-camera-high-1080p | kodecs_packets | 281.1 | 4556.9 | 17627.0 | 3 |
 | nvenc-camera-high-1080p | ffmpeg | 186.7 | 6086.8 | 17386.6 | 3 |
 | nvenc-camera-high-1080p | openh264 | 310.1 | 10067.0 | 29786.0 | 3 |
+## H.265 decode timing
+
+Single-threaded whole-stream decode of ITU-T H.265.1 Main-profile conformance streams. CPU time
+decodes the whole stream once, access unit by access unit.
+
+| stream | decoder | CPU ms/stream | access units/s |
+|---|---|---:|---:|
+| AMP_B_Samsung_7 | kodecs | 378.6 | 43.6 |
+| AMP_B_Samsung_7 | ffmpeg | 299.3 | 56.6 |
+| DBLK_C_SONY_3 | kodecs | 141.1 | 211.1 |
+| DBLK_C_SONY_3 | ffmpeg | 114.3 | 262.3 |
+| DELTAQP_C_SONY_3 | kodecs | 146.5 | 202.1 |
+| DELTAQP_C_SONY_3 | ffmpeg | 144.5 | 207.1 |
+| SAO_D_Samsung_5 | kodecs | 99.5 | 48.9 |
+| SAO_D_Samsung_5 | ffmpeg | 76.0 | 60.4 |
+| SDH_A_Orange_4 | kodecs | 85.8 | 21.5 |
+| SDH_A_Orange_4 | ffmpeg | 85.1 | 22.3 |
+| WPP_A_ericsson_MAIN_2 | kodecs | 21.4 | 2178.8 |
+| WPP_A_ericsson_MAIN_2 | ffmpeg | 15.1 | 3176.8 |
 ## Opus timing
 
 Representative 10 ms CELT decode and encode cases show scalar and SIMD `libopus 1.6.1` beside
@@ -379,6 +399,7 @@ The complete swole JSON is in `.tmp/bench-report/`.
 | suite | report |
 |---|---|
 | H.264 | `.tmp/bench-report/h264-bench.json` |
+| H.265 | `.tmp/bench-report/h265-bench.json` |
 | Opus | `.tmp/bench-report/opus-bench.json` |
 
 ## Stripped binary and WebAssembly sizes
@@ -414,6 +435,7 @@ The `-simd128` rows enable SIMD. Brotli and gzip compress the `wasm-opt -Oz` out
 |---|---:|---:|---:|---:|
 | h264-decode | 270170 | 238966 | 91625 | 107954 |
 | h264-decode-simd128 | 288556 | 259332 | 95123 | 112261 |
+| h265-decode-simd128 | 379632 | 344194 | 129104 | 153988 |
 | opus-decode-simd128 | 161718 | 145943 | 65401 | 73382 |
 | opus-decode-encode-simd128 | 367388 | 332022 | 149403 | 169721 |
 | aac-decode-simd128 | 178871 | 164677 | 71611 | 84306 |

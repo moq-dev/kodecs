@@ -4,7 +4,7 @@
 //! scalar twins, which the digest carries over to WebAssembly. Those of inter prediction are compared with their twins here.
 #![forbid(unsafe_code)]
 
-use kodecs_h265::decode::mc::*;
+use kodecs_h265::internals::mc::*;
 
 #[path = "../src/decode/mc/check.rs"]
 mod check;
@@ -72,7 +72,7 @@ fn decoder() {
 /// Every size and mode of luma and chroma, with each kind of residual that has one.
 fn intra() {
 	use kodecs_h265::ScalingLists;
-	use kodecs_h265::decode::{Coefficient, Factors, Kind, LINE, Residual, predict};
+	use kodecs_h265::internals::{Coefficient, Factors, Kind, LINE, Residual, predict};
 
 	let mut digest = 0xcbf2_9ce4_8422_2325_u64;
 	let mut state = 265_u64;
@@ -119,7 +119,7 @@ fn intra() {
 
 /// Edges from flat to steep with every pair of limits, and samples with every kind of offset.
 fn filters() {
-	use kodecs_h265::decode::{deblock_edge, deblock_limits, sao_samples};
+	use kodecs_h265::internals::{deblock_edge, deblock_limits, sao_samples};
 
 	let mut digest = 0xcbf2_9ce4_8422_2325_u64;
 	let mut state = 872_u64;
