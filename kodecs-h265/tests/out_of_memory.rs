@@ -398,13 +398,14 @@ fn oom_on_repeated_parameter_sets_preserves_stored_sets() {
 	let expected_sps = parser.sps(0).unwrap();
 	let expected_pps = parser.pps(0).unwrap();
 
-	let checks: [(&str, &dyn Fn(&mut Parser) -> Result<u8, ParseError>); 3] = [
-		("vps", &|p| p.parse_vps(&vps)),
-		("sps", &|p| p.parse_sps(&sps)),
-		("pps", &|p| p.parse_pps(&pps)),
+	type ParseFn = fn(&mut Parser, &Nalu<'_>) -> Result<u8, ParseError>;
+	let checks: [(&str, ParseFn, &Nalu<'_>); 3] = [
+		("vps", Parser::parse_vps, &vps),
+		("sps", Parser::parse_sps, &sps),
+		("pps", Parser::parse_pps, &pps),
 	];
-	for (name, call) in checks {
-		let (result, failed) = failing(Which::Bytes(1), 0, || call(&mut parser));
+	for (name, call, nalu) in checks {
+		let (result, failed) = failing(Which::Bytes(1), 0, || call(&mut parser, nalu));
 		assert!(failed, "{name} should attempt an allocation");
 		assert_eq!(result, Err(ParseError::OutOfMemory), "{name}");
 		assert_eq!(parser.vps(0).as_deref(), Some(&*expected_vps), "{name}");
