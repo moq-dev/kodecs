@@ -22,21 +22,12 @@ work=$(mktemp -d "$root/.tmp/bench-size.XXXXXX")
 trap 'kill $(jobs -p) 2>/dev/null || true; wait; rm -rf "$work"' EXIT
 mkdir "$work/rows"
 
-# Build a few probes at once, each in its own package and target directory, so that they neither
-# wait for Cargo's lock nor overwrite each other's binary.
-export CARGO_BUILD_JOBS=4
-slots=$(($(nproc) / CARGO_BUILD_JOBS))
-slots=$((slots < 1 ? 1 : slots > 8 ? 8 : slots))
+# Group probes into three Cargo workspaces (native release-strip, wasm32 scalar -Oz, and
+# wasm32 +simd128 -Oz) so shared dependencies and host proc-macros compile once per target/profile
+# instead of once per probe.
+cpus=${QUEST_WORKERS:-$(nproc)}
+workspace_jobs=${CARGO_BUILD_JOBS:-$((cpus > 4 ? (cpus + 2) / 3 : cpus))}
 pids=()
-spawn() {
-	# The oldest build frees the next slot, and a failure stops the script.
-	if ((${#pids[@]} >= slots)); then
-		wait "${pids[0]}"
-		pids=("${pids[@]:1}")
-	fi
-	"$@" &
-	pids+=($!)
-}
 finish() {
 	local pid
 	for pid in "${pids[@]}"; do wait "$pid"; done
@@ -48,42 +39,69 @@ dependency() {
 	echo "$1 = { path = \"$root/$1\", default-features = false, features = [$2] }"
 }
 
-build_native() {
-	local name=$1 dependency=$2 source=$3 dir="$work/native-$1"
+init_workspace() {
+	local dir=$1 profile=$2
+	mkdir -p "$dir/crates"
+	cat >"$dir/Cargo.toml" <<EOF_WORKSPACE
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+$profile
+EOF_WORKSPACE
+	# Cargo prunes the lock to what a workspace uses, so each workspace starts from the
+	# repository's full lock to keep its pinned versions.
+	cp "$root/Cargo.lock" "$dir/Cargo.lock"
+}
+
+init_workspace "$work/native" '[profile.release]
+strip = "symbols"'
+init_workspace "$work/wasm-scalar" '[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"'
+init_workspace "$work/wasm-simd128" '[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"'
+
+declare -A native_batch_feat
+native_batches=()
+add_native() {
+	local name=$1 crate=$2 features=$3 dependency=$4 source=$5 dir="$work/native/crates/$1"
 	mkdir -p "$dir/src"
 	cat >"$dir/Cargo.toml" <<EOF_MANIFEST
 [package]
-name = "kodecs-size-probe"
+name = "kodecs-size-native-$name"
 version = "0.0.0"
 edition = "2024"
-
-[profile.release]
-strip = "symbols"
 
 [dependencies]
 $dependency
 
-[workspace]
 [[bin]]
-name = "probe"
+name = "probe-$name"
 path = "src/main.rs"
 EOF_MANIFEST
-	# Cargo prunes the lock to what each probe uses, so every one starts from the workspace's full
-	# lock to keep its pinned versions.
-	cp "$root/Cargo.lock" "$dir/Cargo.lock"
 	printf '%s\n' "$source" >"$dir/src/main.rs"
-	# Panic locations hold source paths, whose length must not depend on the checkout.
-	RUSTFLAGS="--remap-path-prefix=$root=." cargo build --quiet --release \
-		--manifest-path "$dir/Cargo.toml" --target-dir "$dir/target"
-	stat -c '%s' "$dir/target/release/probe" >"$work/rows/native-$name"
+	local idx=0
+	if [[ -n $crate ]]; then
+		while [[ -n ${native_batch_feat[$idx:$crate]+set} && ${native_batch_feat[$idx:$crate]} != "$features" ]]; do
+			idx=$((idx + 1))
+		done
+		native_batch_feat[$idx:$crate]=$features
+	fi
+	native_batches[$idx]="${native_batches[$idx]:-} -p kodecs-size-native-$name"
 }
 
 native=()
 probe() {
 	native+=("$1")
-	spawn build_native "$1" "$(dependency "$2" "$3")" "$4"
+	add_native "$1" "$2" "$3" "$(dependency "$2" "$3")" "$4"
 }
-spawn build_native empty '' 'fn main() {}'
+add_native empty '' '' '' 'fn main() {}'
 
 # This is a small Main-profile stream from kodecs-h264's order regression. The decode probes
 # feed its real NAL units to Decoder, so LLVM cannot discard the decoder implementation.
@@ -368,50 +386,38 @@ RS
 webrtc_dependency="$(dependency kodecs-webrtc '')
 bytes = \"1\""
 native+=(webrtc)
-spawn build_native webrtc "$webrtc_dependency" "$webrtc_probe"
+add_native webrtc kodecs-webrtc '' "$webrtc_dependency" "$webrtc_probe"
 
-build_wasm() {
-	local name=$1 dependency=$2 source=$3 dir="$work/wasm-$1"
-	local flags="--remap-path-prefix=$root=."
+wasm=()
+wasm_scalar=()
+wasm_simd128=()
+add_wasm() {
+	local name=$1 dependency=$2 source=$3 group=wasm-scalar
 	if [[ $name == *-simd128 ]]; then
-		flags="-C target-feature=+simd128 $flags"
+		group=wasm-simd128
+		wasm_simd128+=("$name")
+	else
+		wasm_scalar+=("$name")
 	fi
+	local dir="$work/$group/crates/$name"
 	mkdir -p "$dir/src"
 	cat >"$dir/Cargo.toml" <<EOF_WASM
 [package]
-name = "kodecs-size-wasm"
+name = "kodecs-size-wasm-$name"
 version = "0.0.0"
 edition = "2024"
 autobins = false
-[profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-strip = "symbols"
 [lib]
 crate-type = ["cdylib"]
-[workspace]
 [dependencies]
 $dependency
 EOF_WASM
-	cp "$root/Cargo.lock" "$dir/Cargo.lock"
 	printf '%s\n' "$source" >"$dir/src/lib.rs"
-	RUSTFLAGS="$flags" cargo build --quiet --release --lib --manifest-path "$dir/Cargo.toml" \
-		--target wasm32-unknown-unknown --target-dir "$dir/target"
-	local wasm="$dir/target/wasm32-unknown-unknown/release/kodecs_size_wasm.wasm"
-	local opt="$dir/optimized.wasm"
-	wasm-opt -Oz --enable-simd --enable-bulk-memory-opt --enable-nontrapping-float-to-int "$wasm" -o "$opt"
-	brotli -q 11 -c "$opt" >"$opt.br"
-	gzip -9 -n -c "$opt" >"$opt.gz"
-	jq -cn --arg name "$name" --argjson raw "$(stat -c %s "$wasm")" --argjson opt "$(stat -c %s "$opt")" \
-		--argjson brotli "$(stat -c %s "$opt.br")" --argjson gzip "$(stat -c %s "$opt.gz")" \
-		'{name:$name,raw:$raw,opt:$opt,brotli:$brotli,gzip:$gzip}' >"$work/rows/wasm-$name"
 }
 
-wasm=()
 wasm_probe() {
 	wasm+=("$1")
-	spawn build_wasm "$1" "$(dependency "$2" "$3")" "$4"
+	add_wasm "$1" "$(dependency "$2" "$3")" "$4"
 }
 
 h264_wasm=$(cat <<RS
@@ -473,7 +479,7 @@ pub extern \"C\" fn kodecs_size_probe() { main() }"
 }
 main_wasm_extra() {
 	wasm+=("$1-simd128")
-	spawn build_wasm "$1-simd128" "$2" "$3
+	add_wasm "$1-simd128" "$2" "$3
 #[unsafe(no_mangle)]
 pub extern \"C\" fn kodecs_size_probe() { main() }"
 }
@@ -512,6 +518,88 @@ RS
 main_wasm yuv kodecs-yuv "$yuv_convert"
 main_wasm mp4 kodecs-mp4 "$mp4_probe"
 main_wasm_extra webrtc "$webrtc_dependency" "$webrtc_probe"
+
+build_native_workspace() {
+	# Remap each workspace member's directory to match standalone `src/main.rs` panic paths.
+	local flags="--remap-path-prefix=$root=." name
+	for name in empty "${native[@]}"; do
+		flags+=" --remap-path-prefix=crates/$name/="
+	done
+	# Resolve and write the shared Cargo.lock once before spawning parallel batches so distinct
+	# target dirs never race rewriting the lockfile.
+	cargo metadata --format-version=1 --manifest-path "$work/native/Cargo.toml" >/dev/null
+	# Batch 0 holds every probe with shared dependencies (compiled once). Extra batches only
+	# hold conflicting feature sets of zero-dep codecs (h264/h265), so running batches in
+	# parallel avoids serializing their wall time without duplicating shared dependencies.
+	local i batch_pids=() pid
+	for ((i = 0; i < ${#native_batches[@]}; i++)); do
+		(
+			# shellcheck disable=SC2086
+			CARGO_BUILD_JOBS=$workspace_jobs RUSTFLAGS="$flags" \
+				cargo build --quiet --locked --release --manifest-path "$work/native/Cargo.toml" \
+				--target-dir "$work/target-native-$i" ${native_batches[$i]}
+		) &
+		batch_pids+=($!)
+	done
+	for pid in "${batch_pids[@]}"; do wait "$pid"; done
+	for ((i = 0; i < ${#native_batches[@]}; i++)); do
+		local pkg
+		for pkg in ${native_batches[$i]}; do
+			[[ $pkg == -p ]] && continue
+			name=${pkg#kodecs-size-native-}
+			stat -c '%s' "$work/target-native-$i/release/probe-$name" >"$work/rows/native-$name"
+		done
+	done
+}
+
+postprocess_wasm() {
+	local group=$1 name=$2 wasm=$3
+	local opt="$work/$group/crates/$name/optimized.wasm"
+	wasm-opt -Oz --enable-simd --enable-bulk-memory-opt --enable-nontrapping-float-to-int "$wasm" -o "$opt"
+	brotli -q 11 -c "$opt" >"$opt.br"
+	gzip -9 -n -c "$opt" >"$opt.gz"
+	jq -cn --arg name "$name" --argjson raw "$(stat -c %s "$wasm")" --argjson opt "$(stat -c %s "$opt")" \
+		--argjson brotli "$(stat -c %s "$opt.br")" --argjson gzip "$(stat -c %s "$opt.gz")" \
+		'{name:$name,raw:$raw,opt:$opt,brotli:$brotli,gzip:$gzip}' >"$work/rows/wasm-$name"
+}
+
+build_wasm_workspace() {
+	local group=$1 flags=$2
+	shift 2
+	local name
+	for name in "$@"; do
+		flags+=" --remap-path-prefix=crates/$name/="
+	done
+	local opt_pids=() pid pkg wasm fd build_pid
+	# Postprocess each .wasm artifact as soon as Cargo finishes linking it.
+	exec {fd}< <(
+		CARGO_BUILD_JOBS=$workspace_jobs RUSTFLAGS="$flags" \
+			cargo build --quiet --release --lib --workspace --manifest-path "$work/$group/Cargo.toml" \
+			--target wasm32-unknown-unknown --target-dir "$work/target-$group" \
+			--message-format=json-render-diagnostics |
+			jq --unbuffered -r 'select(.reason == "compiler-artifact" and (.target.crate_types | index("cdylib"))) |
+				[(.target.name | gsub("_"; "-")), (.filenames[] | select(endswith(".wasm")))] | @tsv'
+	)
+	build_pid=$!
+	while IFS=$'\t' read -r -u "$fd" pkg wasm; do
+		name=${pkg#kodecs-size-wasm-}
+		postprocess_wasm "$group" "$name" "$wasm" &
+		opt_pids+=($!)
+	done
+	exec {fd}<&-
+	wait "$build_pid"
+	for pid in "${opt_pids[@]}"; do wait "$pid"; done
+	for name in "$@"; do
+		[[ -f "$work/rows/wasm-$name" ]] || { echo "bench-size: missing wasm row for $name" >&2; exit 1; }
+	done
+}
+
+build_native_workspace &
+pids+=($!)
+build_wasm_workspace wasm-scalar "--remap-path-prefix=$root=." "${wasm_scalar[@]}" &
+pids+=($!)
+build_wasm_workspace wasm-simd128 "-C target-feature=+simd128 --remap-path-prefix=$root=." "${wasm_simd128[@]}" &
+pids+=($!)
 finish
 
 empty_size=$(<"$work/rows/native-empty")

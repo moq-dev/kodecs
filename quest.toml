@@ -263,7 +263,8 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-mediafoundation/"]
-inputs = [".gitattributes", "just/rattle.py", "snek.toml", "kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml"]
+cache = false
 run = "just miri kodecs-mediafoundation"
 
 [tests.miri-pipewire]

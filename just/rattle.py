@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -185,10 +186,50 @@ def changed_proof_crates(crates, changed):
             if name(crate) in reach(touched, dependents(rattle_dependencies(crates)))}
 
 
+def rattle_workers(count):
+    """Bound concurrent workers by QUEST_WORKERS (default 8) and the task count."""
+    if count <= 0:
+        return 1
+    return min(count, max(1, int(os.environ.get("QUEST_WORKERS") or "8")))
+
+
 def cargo_env():
-    # The mbx Cargo shim can start GC even with RUSTC_WRAPPER cleared.
-    # Disable it before it can leave a writer in the temporary cache.
+    # Disable mbx for metadata/packaging calls that do not compile Rust.
     return dict(os.environ, MBX_DISABLE="1", RUSTC_WRAPPER="")
+
+
+def mbx_cache_dir():
+    """Resolve the host mbx cache directory before isolating XDG_CACHE_HOME."""
+    if os.environ.get("MBX_DISABLE", "").lower() in ("1", "true", "yes"):
+        return None
+    if cache_dir := os.environ.get("MBX_CACHE_DIR"):
+        return cache_dir
+    if not shutil.which("mbx"):
+        return None
+    result = subprocess.run(["mbx", "cache", "dir"], capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    # `mbx cache dir` prints `<cache_dir>/actions`.
+    return str(Path(result.stdout.strip()).parent)
+
+
+def package_cargo_env(temp, cache_dir):
+    """Build the isolated Cargo environment for offline package verification."""
+    env = dict(os.environ, XDG_CACHE_HOME=str(temp / "cache"))
+    if cache_dir is not None:
+        # Decouple mbx from XDG_CACHE_HOME so temp/cache stays empty for MIR isolation
+        # and background GC never races tempdir removal. Always execute packaged build
+        # scripts live against the unpacked archive, and block remote cache network access.
+        env["MBX_CACHE_DIR"] = cache_dir
+        env["MBX_BUILD_SCRIPT_EXECUTION"] = "false"
+        env["MBX_REMOTE_URL"] = ""
+        env["MBX_TARGET_SEED"] = "false"
+    else:
+        # Without an external mbx cache (or when MBX_DISABLE is set), disable the shim
+        # so it cannot create a cache inside temp/cache.
+        env["MBX_DISABLE"] = "1"
+        env["RUSTC_WRAPPER"] = ""
+    return env
 
 
 def workspace_packages():
@@ -384,7 +425,7 @@ def verify_materialized(root, crate):
 
 
 def materialize(root, crates, snek, cleanup):
-    packages = {}
+    items = []
     for crate, manifest in crates.items():
         if "rs" not in manifest:
             continue
@@ -405,7 +446,30 @@ def materialize(root, crates, snek, cleanup):
         generated = crate / "src/generated"
         generated.mkdir()  # Never overwrite or clean up somebody else's files.
         cleanup.callback(shutil.rmtree, generated)
-        snek("rs", "materialize", name(crate))
+        items.append((crate, package, staged, generated))
+
+    def run_materialize(item):
+        crate = item[0]
+        try:
+            result = snek("rs", "materialize", name(crate), capture_output=True, text=True)
+            return result.stdout or "", result.stderr or "", 0
+        except subprocess.CalledProcessError as error:
+            return error.stdout or "", error.stderr or "", error.returncode
+
+    if items:
+        with ThreadPoolExecutor(max_workers=rattle_workers(len(items))) as pool:
+            results = list(pool.map(run_materialize, items))
+        # Report output and failures in deterministic crate order.
+        for (crate, _, _, _), (stdout, stderr, code) in zip(items, results):
+            if stdout:
+                sys.stdout.write(stdout)
+            if stderr:
+                sys.stderr.write(stderr)
+            if code != 0:
+                sys.exit(f"snek rs materialize {name(crate)} exited with {code}")
+
+    packages = {}
+    for crate, package, staged, generated in items:
         if root != Path("."):
             shutil.copytree(staged / "src/generated", generated, dirs_exist_ok=True)
         if not (generated / "manifest.sha256").is_file():
@@ -426,32 +490,37 @@ def verify(packages, tested):
     for path in tested:
         if path not in members:
             sys.exit(f"no publishable Cargo package at {path}")
-    selected = {path: members[path] for path in sorted(reach(tested, dependencies(members)))}
+    uses = dependencies(members)
+    selected = {path: members[path] for path in sorted(reach(tested, uses))}
+    # Resolve the host mbx cache before isolating XDG_CACHE_HOME.
+    cache_dir = mbx_cache_dir()
 
     with tempfile.TemporaryDirectory() as tmp:
         temp = Path(tmp)
-        env = cargo_env()
-        env["XDG_CACHE_HOME"] = str(temp / "cache")
+        pack_env = cargo_env()
+        pack_env["XDG_CACHE_HOME"] = str(temp / "cache")
         specs = ["--package=" + p["name"] for p in selected.values()]
         subprocess.run(["cargo", "package", "--allow-dirty", "--no-verify",
-                        "--target-dir", temp, *specs], env=env, check=True)
+                        "--target-dir", temp, *specs], env=pack_env, check=True)
         unpacked = temp / "unpacked"
         roots = {}
         for path, member in selected.items():
-            name = f"{member['name']}-{member['version']}"
-            with tarfile.open(temp / "package" / f"{name}.crate") as archive:
+            pkg_name = f"{member['name']}-{member['version']}"
+            with tarfile.open(temp / "package" / f"{pkg_name}.crate") as archive:
                 archive.extractall(unpacked, filter="data")
-            roots[path] = unpacked / name
+            roots[path] = unpacked / pkg_name
             for crate, files in materialized.get(path, {}).items():
                 packaged = roots[path] / crate.resolve().relative_to(path)
                 for file in files:
                     archived = packaged / file.relative_to(crate)
                     if not archived.is_file() or archived.read_bytes() != file.read_bytes():
-                        sys.exit(f"{name}.crate did not include {file} intact")
+                        sys.exit(f"{pkg_name}.crate did not include {file} intact")
                 verify_materialized(packaged, crate)
 
         # Resolve siblings from the unpacked archives only. No overrides in
         # the checkout or the package, and no snek or MIR cache during tests.
+        # Match `just test`'s debuginfo profile so third-party deps hit mbx and
+        # `-O3` packaged crates avoid emitting full DWARF.
         config = temp / "siblings.toml"
         profile = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
         optimized = {
@@ -465,6 +534,8 @@ def verify(packages, tested):
                 f'{member["name"]}.path = {json.dumps(str(roots[path]))}\n'
                 for path, member in selected.items()
             )
+            + '\n[profile.dev]\ndebug = "line-tables-only"\n'
+            + "\n[profile.dev.build-override]\ndebug = 0\n"
             + "\n[profile.dev.package]\n"
             + "".join(f"{name}.opt-level = {json.dumps(level)}\n" for name, level in sorted(optimized.items()))
         )
@@ -474,8 +545,63 @@ def verify(packages, tested):
         shim.write_text("#!/bin/sh\necho 'snek is unavailable while testing a package' >&2\nexit 127\n")
         shim.chmod(0o755)
         search = os.pathsep.join([str(blocked), *os.get_exec_path()])
-        env.update(PATH=search, CARGO_TARGET_DIR=str(temp / "target"))
-        for path in tested:
+
+        base_env = package_cargo_env(temp, cache_dir)
+        base_env["PATH"] = search
+        workers = rattle_workers(len(tested))
+        total_cpus = int(os.environ.get("QUEST_WORKERS") or os.cpu_count() or 1)
+
+        def sibling_signature(path):
+            # Group crates that build the exact same packaged sibling dependency set
+            # (with identical features) so they share one target dir and compile
+            # shared packaged siblings once, while unrelated crates run lock-free.
+            deps = []
+            for dep in members[path]["dependencies"]:
+                dep_path = dep.get("path")
+                if not dep_path:
+                    continue
+                resolved = Path(dep_path).resolve()
+                if resolved in selected:
+                    deps.append((
+                        members[resolved]["name"],
+                        bool(dep.get("uses_default_features", True)),
+                        tuple(sorted(dep.get("features", ()))),
+                    ))
+            return tuple(sorted(set(deps)))
+
+        signatures = {path: sibling_signature(path) for path in tested}
+        sig_counts = {}
+        for sig in signatures.values():
+            if sig:
+                sig_counts[sig] = sig_counts.get(sig, 0) + 1
+
+        def target_dir_for(path):
+            if cache_dir is None:
+                # Without mbx, share one target dir so plain Cargo compiles
+                # shared dependencies once while overlapping test execution.
+                return temp / "target"
+            sig = signatures[path]
+            if sig and sig_counts.get(sig, 0) > 1:
+                digest = hashlib.sha256(repr(sig).encode("utf-8")).hexdigest()[:12]
+                return temp / "target" / f"shared-{digest}"
+            return temp / "target" / members[path]["name"]
+
+        target_dirs = {path: target_dir_for(path) for path in tested}
+        # Only divide CARGO_BUILD_JOBS across distinct target dirs that can compile
+        # concurrently; a single shared target dir serializes builds via Cargo's lock.
+        build_share = min(workers, len(set(target_dirs.values())), 4)
+        if build_share > 1:
+            base_env.setdefault("CARGO_BUILD_JOBS", str(max(2, total_cpus // build_share)))
+        elif os.environ.get("QUEST_WORKERS"):
+            base_env.setdefault("CARGO_BUILD_JOBS", str(max(1, total_cpus)))
+        if os.environ.get("QUEST_WORKERS"):
+            test_share = min(workers, 4)
+            base_env.setdefault("RUST_TEST_THREADS", str(max(1, total_cpus // test_share)))
+
+        def verify_crate(path):
+            pkg_name = members[path]["name"]
+            print(f"verifying {pkg_name}", flush=True)
+            started = time.monotonic()
             test = ["test", "--offline"]
             # Cargo strips unpublished path-only dev dependencies (e.g. VA-API's
             # conformance harness). Check the consumer library and its doctests
@@ -485,10 +611,55 @@ def verify(packages, tested):
                 for dep in members[path]["dependencies"]
             ):
                 test.append("--doc")
+            env = dict(base_env, CARGO_TARGET_DIR=str(target_dirs[path]))
+            output = []
             for args in [["fetch"], test]:
-                subprocess.run(["cargo", "--config", config, *args], cwd=roots[path], env=env, check=True)
+                result = subprocess.run(
+                    ["cargo", "--config", config, *args],
+                    cwd=roots[path],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                if result.stdout:
+                    output.append(result.stdout)
+                if result.returncode != 0:
+                    elapsed = time.monotonic() - started
+                    print(f"failed {pkg_name} ({elapsed:.1f}s)", flush=True)
+                    return result.returncode, "".join(output)
+            elapsed = time.monotonic() - started
+            print(f"verified {pkg_name} ({elapsed:.1f}s)", flush=True)
+            return 0, "".join(output)
+
+        # Schedule largest dependency-closure archives first (LPT) so heavy `-O3`
+        # crates and their consumers start at T=0, while reporting in deterministic order.
+        crate_sizes = {}
+        for path, member in selected.items():
+            crate_file = temp / "package" / f"{member['name']}-{member['version']}.crate"
+            crate_sizes[path] = crate_file.stat().st_size if crate_file.is_file() else 0
+
+        def closure_size(path):
+            return sum(crate_sizes.get(dep, 0) for dep in reach([path], uses))
+
+        order = sorted(tested, key=lambda path: (-closure_size(path), members[path]["name"]))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = dict(zip(order, pool.map(verify_crate, order)))
+
+        # Print failures in deterministic crate order.
+        failed = []
+        for path in tested:
+            pkg_name = members[path]["name"]
+            code, out = results[path]
+            if code != 0:
+                failed.append(pkg_name)
+                print(f"=== {pkg_name} failed (exit {code}) ===", file=sys.stderr)
+                if out:
+                    sys.stderr.write(out)
         if (temp / "cache/mbx").exists():
-            sys.exit("mbx created a cache during package verification despite MBX_DISABLE")
+            sys.exit("mbx created a cache inside temp/cache during package verification")
+        if failed:
+            sys.exit(f"package verification failed for: {', '.join(failed)}")
 
 
 def copy_worktree(destination):
@@ -573,7 +744,7 @@ def run(action, args, cleanup):
     root = workspace(files, crates, cleanup, args[0] if action == "emit" else None)
 
     def snek(*args, **kwargs):
-        subprocess.run(["snek", *args], cwd=root, check=True, **kwargs)
+        return subprocess.run(["snek", *args], cwd=root, check=True, **kwargs)
 
     if action == "emit":
         program, out, *options = args
@@ -594,10 +765,7 @@ def run(action, args, cleanup):
         # Honor Quest's share of the host. Standalone runs use Python's bounded pool.
         unproven = []
         if programs:
-            workers = min(
-                len(programs), max(1, int(os.environ.get("QUEST_WORKERS", "8")))
-            )
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            with ThreadPoolExecutor(max_workers=rattle_workers(len(programs))) as pool:
                 # map preserves discovery order even when requests finish out of order.
                 for crate, result in zip(programs, pool.map(fetch, programs)):
                     sys.stdout.write(result.stdout)

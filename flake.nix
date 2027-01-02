@@ -213,7 +213,14 @@
           packages = [
             pkgs.rust-bin.nightly."2026-11-22".minimal
             pkgs.cargo-fuzz
+            # Provide llvm-symbolizer so libFuzzer/ASan avoid macOS `atos` stalls
+            # and keep crash and coverage output symbolized.
+            pkgs.llvm
           ] ++ snek-tools;
+          env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+            ASAN_SYMBOLIZER_PATH = "${pkgs.llvm}/bin/llvm-symbolizer";
+            LLVM_SYMBOLIZER_PATH = "${pkgs.llvm}/bin/llvm-symbolizer";
+          };
           shellHook = cargo-shim;
         };
 

@@ -273,5 +273,47 @@ class BuildScripts(unittest.TestCase):
                     self.assertIn("cargo::rerun-if-env-changed=SNEK_ALLOW_MATERIALIZED", result.stdout)
 
 
+class PackageIsolation(unittest.TestCase):
+    def test_rattle_workers(self):
+        with patch.dict(os.environ, {"QUEST_WORKERS": "4"}, clear=False):
+            self.assertEqual(rattle.rattle_workers(10), 4)
+            self.assertEqual(rattle.rattle_workers(2), 2)
+            self.assertEqual(rattle.rattle_workers(0), 1)
+        with patch.dict(os.environ, {"QUEST_WORKERS": "0"}, clear=False):
+            self.assertEqual(rattle.rattle_workers(5), 1)
+        with patch.dict(os.environ, {"QUEST_WORKERS": ""}, clear=False):
+            self.assertEqual(rattle.rattle_workers(10), 8)
+
+    def test_mbx_cache_dir(self):
+        with patch.dict(os.environ, {"MBX_DISABLE": "1", "MBX_CACHE_DIR": "/var/cache/mbx"}, clear=False):
+            self.assertIsNone(rattle.mbx_cache_dir())
+        with patch.dict(os.environ, {"MBX_CACHE_DIR": "/custom/mbx"}, clear=False):
+            os.environ.pop("MBX_DISABLE", None)
+            self.assertEqual(rattle.mbx_cache_dir(), "/custom/mbx")
+        clean = {k: v for k, v in os.environ.items() if k not in ("MBX_DISABLE", "MBX_CACHE_DIR")}
+        with patch.dict(os.environ, clean, clear=True), \
+                patch("shutil.which", return_value="/usr/bin/mbx"), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="/var/cache/mbx/actions\n")):
+            self.assertEqual(rattle.mbx_cache_dir(), "/var/cache/mbx")
+        with patch.dict(os.environ, clean, clear=True), patch("shutil.which", return_value=None):
+            self.assertIsNone(rattle.mbx_cache_dir())
+
+    def test_package_cargo_env(self):
+        temp = Path("/tmp/pkg-verify")
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": "/host/cache"}, clear=True):
+            cached = rattle.package_cargo_env(temp, "/var/cache/mbx")
+            self.assertEqual(cached["XDG_CACHE_HOME"], str(temp / "cache"))
+            self.assertEqual(cached["MBX_CACHE_DIR"], "/var/cache/mbx")
+            self.assertEqual(cached["MBX_BUILD_SCRIPT_EXECUTION"], "false")
+            self.assertEqual(cached["MBX_REMOTE_URL"], "")
+            self.assertEqual(cached["MBX_TARGET_SEED"], "false")
+            self.assertNotIn("MBX_DISABLE", cached)
+
+            uncached = rattle.package_cargo_env(temp, None)
+            self.assertEqual(uncached["XDG_CACHE_HOME"], str(temp / "cache"))
+            self.assertEqual(uncached["MBX_DISABLE"], "1")
+            self.assertEqual(uncached["RUSTC_WRAPPER"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

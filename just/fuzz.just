@@ -71,6 +71,15 @@ fuzz *args:
 	export CARGO_PROFILE_RELEASE_LTO=false
 	export CARGO_PROFILE_RELEASE_STRIP=none
 
+	# On Darwin, ASan/libFuzzer default to `atos`, which can stall for minutes per new function.
+	# The .#fuzz shell sets these from pkgs.llvm; also export them when llvm-symbolizer is on PATH.
+	if [[ $(uname -s) == Darwin ]]; then
+		if [[ -z ${ASAN_SYMBOLIZER_PATH:-} ]] && symbolizer=$(command -v llvm-symbolizer 2>/dev/null); then
+			export ASAN_SYMBOLIZER_PATH=$symbolizer
+			export LLVM_SYMBOLIZER_PATH=${LLVM_SYMBOLIZER_PATH:-$symbolizer}
+		fi
+	fi
+
 	# These compare each of the CPU's vector sets, and only this build can force the narrower.
 	if [[ $target == kernels || $target == h265_kernels ]]; then
 		export RUSTFLAGS="${RUSTFLAGS:-} --cfg mir2rs_test_sets"
