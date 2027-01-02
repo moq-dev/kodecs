@@ -11,9 +11,10 @@ logic in the 13 pure crates into cohesive native Rattle cores
 H.265, MPEG-TS, RTMP, SRT, WebRTC, MP4, RTSP, and AEC), extract all portable
 state/framing/codec/pod/layout cores out of the 9 hardware crates into native
 Rattle (`hw-portable-cores/`), close near-term codec/WASM vision gaps
-(`opus-perf-parity/`, `kodecs-yuv` Mitchell/Lanczos3 filters, `kodecs-h265`
-decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution and size
-budgets), recover H.264 encoder speed, pool H.265 decoder buffers, share
+(`opus-perf-parity/`, `physics-limits/` across `rbsp`/H.264/H.265/YUV/AEC/AAC/
+WebRTC/containers/hardware pipelines, `kodecs-yuv` Mitchell/Lanczos3 filters,
+`kodecs-h265` decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution
+and size budgets), recover H.264 encoder speed, pool H.265 decoder buffers, share
 H.264/H.265 level tables, publish `kodecs-vkvideo`, and run recurring upstream
 syncs on their own schedule without waiting for `m1`.
 

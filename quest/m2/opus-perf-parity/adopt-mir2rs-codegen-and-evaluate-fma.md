@@ -34,13 +34,14 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
      `floor_int` emulations in `float.rt` and `player.rt` (`pcm16` /
      `float2int16`) with `round_ties_even`, `floor`, and `saturating_narrow`
      (`i32x4 -> i16x4`).
-3. **Retire the `pvq_search` bitcast workaround (`kodecs-opus/src/celt/vq.rt`)**:
+3. **Retire the float-bit comparison workarounds (`kodecs-opus/src/celt/vq.rt`, `kodecs-opus/src/opus/clip.rt`)**:
    - Replace the integer comparisons of float bits (`bits` and `ordered`) in
-     `pvq_search`, `scan`, and `best_position` with native float compares and
-     `abs` (already lowered to hardware by
-     [kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) in pinned
-     `snek-v0.3.0`), and add `core::hint::cold_path()` where `place_pulses`
-     falls back to `scan`, if A/B benches show a win.
+     `pvq_search`, `scan`, `best_position` (`celt/vq.rt`), and `exceeds`
+     (`opus/clip.rt:25-39`, which still carries a stale `kixel-ai/snek#727`
+     comment) with native float compares and `abs` (already lowered to hardware
+     by [kixel-ai/snek#727](https://github.com/kixel-ai/snek/issues/727) in
+     pinned `snek-v0.3.0`), and add `core::hint::cold_path()` where
+     `place_pulses` falls back to `scan`, if A/B benches show a win.
 4. **Verify proved `noalias`/`inbounds` impact & prune redundant `.rt` workarounds**:
    - Inspect `objdump` / `perf` after `mir2rs` consumes proved
      `noalias`/`inbounds` (`kixel-ai/snek#728`) and verify pointer reloads in
