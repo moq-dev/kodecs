@@ -4,7 +4,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.kodecs_h264.crate.given as given
 use Rattle.kodecs_h264.specs as specs
-from Rattle.kodecs_h264.specs use AreWeights, Fits, along, averages, blended, column, eighth, filled, lanes, mean, painted, plane, quarter, weigh
+from Rattle.kodecs_h264.specs use AreWeights, Fits, along, averages, blended, column, eighth, filled, lanes, mean, painted, plane, quarter, weigh, whole
 from RattleGenerated.Prelude use None, false, true, drop, pos, take, ⊤, ◌⊎◌, ◌<ℤ◌, ◌≤ℤ◌
 from native.List use get_elem?, get_or, length
 from std.Bool use Bool
@@ -39,6 +39,13 @@ luma-one g = record {
   rows = λ now. Rows g.W 6 now.dst.old now.args.dst.old now.src.now now.dst_stride now.src_stride now.to now.from now.left now.height
     × g.F-Rows.IsReady now.rows now.src.now now.src_stride now.from
     × Paints now.average (g.F-Rows.value now.src.now now.src_stride) g.W now.dst_stride now.src_stride now.dst.old now.to now.from now.left now.args.dst.old now.at now.height;
+  rows-measure = λ now. now.left;
+}
+
+abbrev pub luma-copy {𝓁} : (g : _) → given.luma-copy-given {𝓁, _} g
+luma-copy g = record {
+  rows = λ now. Rows g.W 6 now.dst.old now.args.dst.old now.src.now now.dst_stride now.src_stride now.to now.from now.left now.height
+    × Paints now.average (whole now.src.now now.src_stride) g.W now.dst_stride now.src_stride now.dst.old now.to now.from now.left now.args.dst.old now.at now.height;
   rows-measure = λ now. now.left;
 }
 

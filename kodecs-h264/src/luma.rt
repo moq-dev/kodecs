@@ -2,10 +2,9 @@
 
 use crate::motion::{Block, Write};
 use crate::rows::{Across, Center, Down, Rows, Whole, means, write};
-use std::simd::{LaneCount, SupportedLaneCount};
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
 
-/// The rows of one filter.
-#[inline(always)]
+/// The rows of one filter, compiled once per filter rather than inlined into `between`.
 fn one<const W: usize, F: Rows<W>>(dst: &mut [u8], src: &[u8], block: Block, average: bool)
 where
     LaneCount<W>: SupportedLaneCount,
@@ -23,8 +22,27 @@ where
     }
 }
 
-/// The means of two filters' rows, each of which starts that much further on.
+/// The rows of integer samples, kept inline for the common copy path in `put`.
 #[inline(always)]
+fn copy<const W: usize>(dst: &mut [u8], src: &[u8], block: Block, average: bool)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (0 < block.height) × specs.Fits W 6 dst.old src.now block.dst_stride block.src_stride 0 block.at block.height }
+    ensures { dst.new ≡ specs.painted average (specs.whole src.now block.src_stride) W block.dst_stride block.src_stride block.height dst.old 0 block.at }
+{
+    let Block { dst_stride, src_stride, at, width: _, height } = block;
+    let mut rows = <Whole as Rows<W>>::start(src, at, src_stride);
+    let (mut from, mut to, mut left) = (at, 0, height);
+    'rows: while left > 0 {
+        let samples: Simd<u8, W> = <Whole as Rows<W>>::next(&mut rows, src, from, src_stride);
+        write(dst, to, samples, average);
+        from += src_stride;
+        to += dst_stride;
+        left -= 1;
+    }
+}
+
+/// The means of two filters' rows, each of which starts that much further on.
 fn two<const W: usize, F: Rows<W>, G: Rows<W>>(
     dst: &mut [u8],
     src: &[u8],
@@ -56,7 +74,6 @@ fn two<const W: usize, F: Rows<W>, G: Rows<W>>(
 }
 
 /// Table 8-12, by the quarters of a sample across and down.
-#[inline(always)]
 fn filtered<const W: usize>(dst: &mut [u8], src: &[u8], block: Block, across: u8, down: u8, average: bool)
 where
     LaneCount<W>: SupportedLaneCount,
@@ -110,8 +127,8 @@ where
 {
     if across == 0 && down == 0 {
         match write {
-            Write::Put => one::<W, Whole>(dst, src, block, false),
-            Write::Average => one::<W, Whole>(dst, src, block, true),
+            Write::Put => copy::<W>(dst, src, block, false),
+            Write::Average => copy::<W>(dst, src, block, true),
         }
     } else {
         between::<W>(dst, src, block, across, down, write)
