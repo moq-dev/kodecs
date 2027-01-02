@@ -40,7 +40,14 @@ fencing on error or `Drop`.
      rewrite **only** if device measurements show a clear frame-time win over
      the simpler zero-stall drain loop, preserving strict callback fencing on
      every error path and `Drop`.
-3. **Verification**:
+3. **Converge `kodecs-mediacodec` onto the shared hardware API convention (`0.x` break, `!`)**:
+   - Per the 2027-01-02 orchestrator decision (recorded in
+     [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md)):
+     align to `submit` / `receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>>` /
+     `flush`, `Encoded { timestamp: u64, keyframe: bool }`, `NonZeroU32`
+     bitrate/dimensions, `FrameRate`, `keyframe: bool`, and
+     `Range::{Limited, Full}`, with a compile-time API shape test.
+4. **Verification**:
    - Verify NV12 conversion, backpressure handling, and teardown under
      `just miri kodecs-mediacodec`, `just ci`, and `aarch64-linux-android`
      cross-`clippy`.
@@ -54,5 +61,6 @@ fencing on error or `Drop`.
 
 ## Related
 
+- [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md) - shared hardware video API convention across all 6 video crates
 - [kodecs-mediacodec-core](/quest/m2/hw-portable-cores/kodecs-mediacodec-core.md) - extracts portable MediaCodec state/framing/picture logic into `.rt`
 - [yuv-bandwidth-and-q26-simd](/quest/m2/physics-limits/yuv-bandwidth-and-q26-simd.md) - shared proven SIMD I420↔NV12 repack kernels

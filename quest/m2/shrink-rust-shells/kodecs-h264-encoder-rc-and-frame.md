@@ -29,12 +29,16 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
    - Port `encode/rate.rs` (`f64` VBV/IDR budgeting using Rattle `f64::*_nearest`
      / finite-float invariants so `NaN`/overflow/divide-by-zero are statically
      ruled out), inheriting all cold-start IDR burst and frequent-IDR
-     regression tests in `encode/test.rs`.
+     regression tests in `encode/test.rs` and ensuring `Control::plan`
+     (`rate.rs:190`) does not subtract `KEY_OFFSET` when `lowest(room) == 51`
+     (if not already fixed in `#1062`).
    - Port `encode/bits.rs`, `encode/colour.rs`, `encode/halves.rs` (SIMD
      half-pel reference planes), `encode/cabac.rs`, `encode/cavlc.rs`,
      `encode/slice.rs`, `encode/kernels.rs`, `encode/intra.rs`,
      `encode/transform.rs`, and the config/QP-table/reference-picture setup
-     helpers of `encode/mod.rs` into `.rt`.
+     helpers of `encode/mod.rs` into `.rt` (pre-allocating `Halves` and
+     reference storage before `control.commit()` so no infallible allocation
+     can abort after committing rate control).
    - Preserve zero per-frame uniform-QP heap allocation and RC-retry buffer
      reuse from
      [h264-encoder-hotpath-and-benchmarks](/quest/m2/h264-encoder-hotpath-and-benchmarks.md).
@@ -67,5 +71,6 @@ or regressing live BD-rate, VBV/IDR burst control, or encode throughput.
 
 ## Related
 
+- [h264-encode-multicore-scaling](/quest/m2/physics-limits/h264-encode-multicore-scaling.md) - also edits `encode/halves.rs` and `encode/mod.rs` (coordinate order so changes are not written twice)
 - [kodecs-h264-encoder-macroblock-me](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-macroblock-me.md) - ports `encode/macroblock*.rs`
 - [kodecs-h264-encoder-rows-threads](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-rows-threads.md) - ports `encode/rows.rs` once `mir2rs` supports `std::thread`

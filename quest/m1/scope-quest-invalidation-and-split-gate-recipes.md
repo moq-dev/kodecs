@@ -62,8 +62,13 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` CPU-first CI audit):
        (e.g., `just/lint.just` on `[tests.lint]`, `just/miri.just` on every
        `[tests.miri-*]`, `just/fetch.just` on tasks calling `fetch-*`,
        `just/clippy.just` on `clippy`/`test`/`doctest` since `test-cargo` lives
-       there, `just/rattle.just` already on `[tests.rattle]` and
+       there, `just/test.just` on `test`/`test-host`/`test-host-alsa`/`doctest`,
+       `just/rattle.just` already on `[tests.rattle]` and
        `[tests.rattle-package]`).
+     - Keep `.gitattributes` tracked consistently across every Rattle-consuming
+       task (including `test-host-alsa` and all `[tests.miri-rattle-*]` tasks,
+       or via `invalidate_all` if simpler) instead of only on `miri-alsa`/
+       `miri-mediafoundation`/`miri-videotoolbox`.
      - Keep `just/rattle.py` in `invalidate_all` until
        [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md)
        retires `build.rs`'s `just/rattle.py emit` call, and keep `Cargo.lock`

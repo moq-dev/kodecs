@@ -34,13 +34,16 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full Rattle/snek rewrite):
 Shared rules for every child quest:
 
 - Add a crate-local `snek.toml`, `src/main.rt` (and `src/lib.rt` where shared),
-  `specs/Allows.antt`, and `build.rs` (matching the existing 13 Rattle crates),
+  `specs/Allows.antt`, and `build.rs` (matching the existing Rattle crates),
   register the crate in `quest.toml` (`[tests.rattle]`, removing it from
-  `[tests.rattle-package] exclude_units`, and `[tests.miri-*]`), add its new
-  Rattle core to the two-width (64-bit host + 32-bit `armv7`) Miri list in
-  `just/gate.just:739-748` (adding a `kodecs-mediafoundation` Miri entry in
-  `just/gate.just` and `quest.toml` for `kodecs-mediafoundation-core`), and
-  prove `#![total]`, `#![never_panics]`, and zero `unsafe` in `.rt`.
+  `[tests.rattle-package] exclude_units`, and `[tests.miri-*]`), wire its Rattle
+  core into two-width (64-bit host + 32-bit `armv7`) Miri in `just/gate.just`
+  (separating handwritten FFI `tier = "gate"` checks from `mir2rs`-only
+  `tier = "nightly"` + pre-publish checks per
+  [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md)),
+  and prove `#![total]`, `#![never_panics]`, and zero `unsafe` in `.rt`.
+- Extract cohesive state machines, wire/bitstream parsers, and layout engines
+  rather than 1–5 line micro-helpers ping-ponging across Rust↔Rattle boundaries.
 - Keep all OS/GPU FFI calls, `Drop` fencing, mock drivers, and live hardware
   tests intact while delegating all portable state/framing/packing logic to the
   proven `.rt` core.

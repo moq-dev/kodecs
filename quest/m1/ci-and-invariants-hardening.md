@@ -48,7 +48,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
    - In `.github/workflows/queue-build.yml:16-39`, add `public-linux-arm64` /
      `azure-arm` support to `canary` so the actual merge-queue runners can be
      canaried.
-3. **Fix bugs & close gaps in `just/invariants.py` (`#985`)**:
+3. **Fix bugs & close gaps in `just/invariants.py` (`#985`) and `just/rattle.py` (`#1021`)**:
    - Add `"kodecs-mpegts"` and `"kodecs-webrtc"` to `ROOT_NO_MORE`
      (`just/invariants.py:24`) so neither can silently weaken its existing
      `("", no_more)` root allowance.
@@ -60,16 +60,40 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
      `#[cfg(test)]` item on `;` inside `[T; N]` array syntax before `{` (track
      `[...]`/`(...)` bracket depth, or scan past signature to `{`/`;`), and
      match `#[cfg(all(test, ...))]` in `CFG_TEST`.
+   - Make `just/invariants.py` walk **transitive** Rattle `snek.toml` `deps`
+     (matching `just/rattle.py:rattle_dependencies()`) when verifying
+     `[tests.rattle-package.unit_inputs]` and `[tests.rattle].paths`, so crates
+     like `kodecs-videotoolbox` depending on `kodecs_h264`/`kodecs_h265` (and
+     transitively `rattle/rbsp`) stay mechanically covered.
    - Extend `miri_errors()` (`just/invariants.py:162-186`) to verify:
      - `just/gate.just:727-731`'s default `miri-crates` list stays in sync with
        `quest.toml`'s `[tests.miri-*]` gates, and
      - every `rattle/rbsp`-dependent Rattle crate includes `"rattle/rbsp/"` in
        its `[tests.miri-rattle-*].paths`.
-   - Enforce `"/proofs/**"` in `Cargo.toml` `package.include` whenever
-     `{crate}/proofs/` exists on disk. The current manifests already include it.
-   - Add unit tests in `just/invariants_test.py` for every new/fixed check
-     (including `let _ = v.try_push(x)?;`, `.ok()`, `[u8; 4]` in `#[cfg(test)]`,
-     `ROOT_NO_MORE`, Miri sync, and `/proofs/**`).
+   - Wire `--cfg mir2rs_test_sets` SSE2 parity tests for `kodecs-aec` and
+     `kodecs-yuv` (both set `avx2 = true` in `snek.toml` yet have no SSE2
+     forced-dispatch gate test in `just/gate.just`), and add a
+     `just/invariants.py` check requiring every `avx2 = true` / `avx2 = "leaves"`
+     Rattle crate to have an SSE2 parity test wired in `just/gate.just`.
+   - Enforce crate packaging & license hygiene mechanically in
+     `just/invariants.py`:
+     - `"/proofs/**"` in `Cargo.toml` `package.include` whenever `{crate}/proofs/`
+       exists on disk;
+     - every publishable crate's declared SPDX license components match shipped
+       `LICENSE*` files on disk, `package.include` (when set) includes
+       `"/LICENSE*"` (or every `LICENSE*` file), `"/README.md"`, `"/CHANGELOG.md"`
+       (if present), and `"/examples/**"` (if `examples/` exists), and
+       `package.readme` / `keywords` / `categories` are declared.
+   - Tighten `just/rattle.py` (`#1021`): enumerate **all** files under
+     `src/generated/` (except `manifest.sha256`) in `verify_materialized()`
+     (`just/rattle.py:346`) so stray non-`.rs` files cannot bypass verification,
+     verify `root/snek.toml` against `mir/sources.sha256`, and glob nested
+     `kodecs-*/**/snek.toml` in `just/rattle_test.py:218`.
+   - Add unit tests in `just/invariants_test.py` and `just/rattle_test.py` for
+     every new/fixed check (including `let _ = v.try_push(x)?;`, `.ok()`,
+     `[u8; 4]` in `#[cfg(test)]`, `ROOT_NO_MORE`, Miri sync, transitive
+     Rattle deps, SPDX/packaging, `avx2`→SSE2 parity, and stray files in
+     `src/generated/`).
 4. **Verification**:
    - Run `nix develop --command just lint`, `nix develop --command just ci`, and
      `just rattle-package kodecs-flv kodecs-rtsp kodecs-webrtc`.

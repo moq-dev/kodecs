@@ -43,5 +43,5 @@ duplicating level tables/builders from `kodecs-h264`/`kodecs-h265`.
 
 ## Related
 
-- [vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md) - Phase 2 rewrite of Vulkan FFI shell into Rattle + loader shim
+- [vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md) - Phase 2 rewrite of Vulkan FFI shell into pure native Rattle zero-header FFI
 - [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) - `m3` decode expansion

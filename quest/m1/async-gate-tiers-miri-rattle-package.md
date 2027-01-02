@@ -39,6 +39,20 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
   `semver`, FFI `miri-*` and the fast manifest lint stay in `tier = "gate"`
   (rejected: moving `rattle-package` only; keeping both in the merge queue).
 
+Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1026`/`#1050`/`#1051`):
+
+- ✅ **Keep all 8 maintainer-named FFI `miri-*` suites (`kodecs-vaapi`,
+  `kodecs-nvenc`, `kodecs-pipewire`, `kodecs-alsa`, `kodecs-v4l`,
+  `kodecs-vkvideo`, `kodecs-mediacodec`, `kodecs-videotoolbox`) intact in
+  `tier = "gate"`, move `miri-mediafoundation` (omitted from the maintainer's
+  FFI gate list; compiles zero Linux FFI) to `tier = "nightly"` alongside the
+  14 `miri-rattle-*` suites, and place any newly split `mir2rs`-only Rattle
+  Miri suites from `m2/hw-portable-cores/` in `tier = "nightly"` + mandatory
+  pre-publish in `.github/workflows/release.yml`** (rejected: moving
+  `kodecs-videotoolbox` out of `tier = "gate"` without a maintainer decision;
+  keeping Linux-zero-FFI `miri-mediafoundation` or new `mir2rs`-only hardware
+  Rattle suites in `tier = "gate"`).
+
 1. **Re-tier `quest.toml` tasks and remove unnecessary `cpu_features`**:
    - Change `tier = "gate"` → `tier = "nightly"` (with `cache = true` so
      deterministic `main` Nightly passes can serve `release-gate` per
@@ -47,6 +61,20 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
        `cpu_features = true` (offline `.crate` packaging verifies archive
        completeness, not host ISA dispatch).
      - All 14 `[tests.miri-rattle-*]` tasks (`quest.toml:252-361`).
+     - `[tests.miri-mediafoundation]` (`quest.toml:203-209`), which compiles
+       zero Windows COM FFI on Linux; note it also executes handwritten
+       `policy.rs` and `filling_initializes_every_byte_or_fails` (`unsafe {
+       byte.assume_init() }` in `kodecs-mediafoundation/src/test.rs:285-295`),
+       so either keep that tiny handwritten `fill` test in `tier = "gate"` or
+       explicitly accept Nightly + mandatory pre-publish coverage for it. This
+       quest owns `[tests.miri-mediafoundation]`'s final `tier` and `cache`
+       setting (coordinating with
+       [fix-rattle-package-bench-size-and-tooling-crutches](/quest/m1/fix-rattle-package-bench-size-and-tooling-crutches.md)).
+   - Keep all 8 maintainer-named FFI `miri-*` tasks (`vaapi`, `nvenc`,
+     `pipewire`, `alsa`, `v4l`, `vkvideo`, `mediacodec`, `videotoolbox`) in
+     `tier = "gate"`; future `m2/hw-portable-cores/` PRs keep handwritten FFI
+     Miri in `tier = "gate"` and put separate `mir2rs`-only Rattle Miri tasks
+     in `tier = "nightly"`.
    - Remove `cpu_features = true` from `[tests.doctest]` (`quest.toml:151-160`)
      so doctest passes share across hosts with different CPU feature sets.
    - Keep `[tests.semver]` (`quest.toml:162-170`) in `tier = "gate"` and keep
@@ -62,16 +90,19 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
      `just ci --tier nightly --all --no-cache --no-phases` (which includes
      every `gate` + `nightly` task).
    - Ensure pre-release verification in `.github/workflows/release.yml` (on
-     untagged release commits before `publish` runs) exercises both
-     `verify-rattle-package` and `miri-rattle-*` for the crates being published,
-     so a regression landed after the last Nightly can never be published to crates.io unchecked.
+     untagged release commits before `publish` runs) **mandatorily** exercises
+     both `verify-rattle-package` and all `miri-rattle-*` / hardware-Rattle
+     nightly Miri suites for the crates being published in the **same PR**
+     (essential while Nightly reliability in `#1003` is being hardened), so a
+     regression landed after the last Nightly can never publish to crates.io
+     unchecked.
 3. **Add fast packaging-manifest lint in `just lint` and update `just/invariants.py`**:
    - In `just/invariants.py` (and `just/invariants_test.py`):
-     - Update `miri_errors()`
-       (`just/invariants.py:162-186`) so FFI `miri-*` tasks require
-       `tier == "gate"` while Rattle `miri-rattle-*` tasks require
-       `tier == "nightly"`, keeping mechanical enforcement that every Rattle
-       crate stays covered by Miri.
+     - Update `miri_errors()` (`just/invariants.py:162-186`) to support the
+       handwritten-FFI (`tier == "gate"`) vs `mir2rs`-only (`tier == "nightly"`)
+       split for hardware crates with `.rt` cores (replacing the one-combined-gate
+       assumption) while keeping mechanical enforcement that every Rattle crate
+       stays covered by Miri.
      - Verify every publishable Rattle crate's `Cargo.toml` `package.include`
        (when present) includes `/snek.toml`, `/mir/rpkg.sha256`, `/specs/**`,
        `/mir/sources.sha256`, and `/proofs/**` when present (coordinate with
@@ -90,6 +121,7 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 
 ## Related
 
+- [fix-nightly-reliability-and-fail-closed-cancel](/quest/m0/fix-nightly-reliability-and-fail-closed-cancel.md) - restores reliable Nightly runs (`#1003`) alongside this PR's mandatory pre-publish gate
 - [scope-release-workflow-and-parallelize-proving](/quest/m1/scope-release-workflow-and-parallelize-proving.md) - moves `Release / verify-rattle-package` off every `main` push to release commits
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
 - [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - optimizes the remaining blocking FFI Miri gates
