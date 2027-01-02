@@ -319,8 +319,9 @@ impl Parser {
         }
     }
 
-    pub fn has_vps(&self, id: u8) -> bool {
-        self.vps(id).is_some()
+    pub fn vps(&self, id: u8) -> Option<&Vps> {
+        let i = self.vps_index(id)?;
+        Some(&self.vps[i].1.vps)
     }
 
     pub fn has_sps(&self, id: u8) -> bool {
@@ -329,11 +330,6 @@ impl Parser {
 
     pub fn has_pps(&self, id: u8) -> bool {
         self.pps(id).is_some()
-    }
-
-    pub fn vps(&self, id: u8) -> Option<&Vps> {
-        let i = self.vps_index(id)?;
-        Some(&self.vps[i].1.vps)
     }
 
     pub fn sps(&self, id: u8) -> Option<&Sps> {
@@ -386,39 +382,30 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_vps_inner(&mut self, nalu: &Nalu<'_>, snapshot: bool) -> Result<(u8, Option<Vps>), ParseError> {
+    /// Stores a VPS and returns its id. A malformed one removes the one it would replace;
+    /// allocation failure leaves stored sets unchanged.
+    pub fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::VPS)?;
         self.admit(nalu)?;
         let (vps, syntax) = match Vps::parse_with_syntax(nalu) {
             Ok(parsed) => parsed,
             Err(error) => {
-                if let Some(first) = nalu.payload().first() {
-                    self.remove_vps(*first / 16);
+                if error != ParseError::OutOfMemory {
+                    if let Some(first) = nalu.payload().first() {
+                        self.remove_vps(*first / 16);
+                    }
                 }
                 return Err(error);
             }
         };
         let id = vps.video_parameter_set_id;
-        let view = if snapshot { Some(Vps::read_syntax(&syntax)?) } else { None };
         let stored = StoredVps { vps, syntax };
         if let Some(i) = self.vps_index(id) {
             self.vps[i].1 = stored;
         } else if self.vps.try_push((id, stored)).is_err() {
             return Err(ParseError::OutOfMemory);
         }
-        Ok((id, view))
-    }
-
-    /// Stores a VPS and returns its id. A wrong one removes the one that it would replace.
-    pub fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
-        let (id, _) = self.parse_vps_inner(nalu, false)?;
         Ok(id)
-    }
-
-    pub fn parse_vps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Vps), ParseError> {
-        let (id, view) = self.parse_vps_inner(nalu, true)?;
-        let Some(vps) = view else { return Err(ParseError::OutOfMemory) };
-        Ok((id, vps))
     }
 
     fn parse_sps_inner(
@@ -432,8 +419,10 @@ impl Parser {
         let (sps, syntax) = match Sps::parse_with_syntax(nalu) {
             Ok(parsed) => parsed,
             Err(error) => {
-                if let Ok(id) = Sps::peek_id(nalu) {
-                    self.remove_sps(id);
+                if error != ParseError::OutOfMemory {
+                    if let Ok(id) = Sps::peek_id(nalu) {
+                        self.remove_sps(id);
+                    }
                 }
                 return Err(error);
             }
@@ -563,7 +552,9 @@ impl Parser {
         let (slot, view, ext_payload) = match self.read_pps_slot(id, nalu, snapshot, external_pending) {
             Ok(result) => result,
             Err(error) => {
-                self.remove_pps(id);
+                if error != ParseError::OutOfMemory {
+                    self.remove_pps(id);
+                }
                 return Err(error);
             }
         };

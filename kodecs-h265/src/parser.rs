@@ -80,9 +80,9 @@ impl ParserState {
 /// The parameter sets a stream has sent, by id.
 ///
 /// Cloning a parser shares the complete staging table in one `Arc`. A later
-/// mutation uses copy-on-write on the bounded syntax-only core, while stored
-/// parameter-set snapshots and waiting PPS payloads stay shared by their own
-/// `Arc`s.
+/// mutation uses copy-on-write on the bounded SPS/PPS core, while stored VPSs,
+/// parameter-set snapshots, and waiting PPS payloads stay shared by their own
+/// `Arc`s. Allocation failure leaves stored sets unchanged.
 #[derive(Clone)]
 pub struct Parser {
 	state: Arc<ParserState>,
@@ -113,9 +113,6 @@ impl Parser {
 	}
 
 	pub fn vps(&self, id: u8) -> Option<Arc<Vps>> {
-		if !self.state.core.has_vps(id) {
-			return None;
-		}
 		self.state.vps.get(id as usize).and_then(Clone::clone)
 	}
 
@@ -188,8 +185,10 @@ impl Parser {
 				}
 			}
 			Err(error) => {
-				state.pps[id as usize] = None;
-				state.pending[id as usize] = None;
+				if error != ParseError::OutOfMemory {
+					state.pps[id as usize] = None;
+					state.pending[id as usize] = None;
+				}
 				Err(error)
 			}
 		}
@@ -231,19 +230,24 @@ impl Parser {
 		}
 	}
 
+	/// Stores a VPS and returns its id. A malformed one removes the one it would replace;
+	/// allocation failure leaves stored sets unchanged.
 	pub fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
 		self.admit_kind(nalu, 32)?;
-		let state = self.make_mut()?;
-		match state.core.parse_vps_snapshot(nalu) {
-			Ok((id, vps)) => {
+		match Vps::parse(nalu) {
+			Ok(vps) => {
+				let id = vps.video_parameter_set_id;
+				let state = self.make_mut()?;
 				state.vps[id as usize] = Some(Arc::new(vps));
 				Ok(id)
 			}
 			Err(error) => {
-				if let Some(&first) = nalu.payload().first() {
-					let id = first / 16;
-					if !state.core.has_vps(id) {
-						state.vps[id as usize] = None;
+				if error != ParseError::OutOfMemory
+					&& let Some(&first) = nalu.payload().first()
+				{
+					let id = (first / 16) as usize;
+					if self.state.vps[id].is_some() {
+						self.make_mut()?.vps[id] = None;
 					}
 				}
 				Err(error)

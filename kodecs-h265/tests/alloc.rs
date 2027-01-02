@@ -158,11 +158,12 @@ fn with_extension_tail(nal: &[u8], sps: bool, tail_bytes: usize) -> Vec<u8> {
 fn cloned_parser_shares_pending_pps_and_discards_extension_tails() {
 	let bytes = include_bytes!("data/main_64x64_bframes_10f.h265");
 	let mut units = Units::new(bytes);
-	let (mut vps_raw, mut sps_raw) = (None, None);
+	let (mut vps_raw, mut sps_raw, mut pps_raw) = (None, None, None);
 	while let Some(nalu) = units.next(bytes.len()).unwrap() {
 		match nalu.kind() {
 			32 => vps_raw = Some(nalu.data().to_vec()),
 			33 => sps_raw = Some(nalu.data().to_vec()),
+			34 => pps_raw = Some(nalu.data().to_vec()),
 			_ => {}
 		}
 	}
@@ -181,7 +182,20 @@ fn cloned_parser_shares_pending_pps_and_discards_extension_tails() {
 	assert_eq!(parser.parse_pps(&Nalu::new(&big_pending_pps, max).unwrap()).unwrap(), 1);
 	assert!(parser.pps(1).is_none());
 
+	let vps0 = parser.vps(0).unwrap();
 	let small_vps = Nalu::new(vps_raw.as_ref().unwrap(), max).unwrap();
+	let small_pps = Nalu::new(pps_raw.as_ref().unwrap(), max).unwrap();
+	// Mutating a PPS on a cloned parser must not reparse stored VPSs or copy pending payloads.
+	let mut clone_pps = parser.clone();
+	let before = ALLOCATED_BYTES.with(Cell::get);
+	assert_eq!(clone_pps.parse_pps(&small_pps).unwrap(), 0);
+	let allocated_pps = ALLOCATED_BYTES.with(Cell::get) - before;
+	assert!(
+		allocated_pps < 32 * 1024,
+		"mutating a cloned Parser allocated {allocated_pps} bytes"
+	);
+	assert!(std::sync::Arc::ptr_eq(&vps0, &clone_pps.vps(0).unwrap()));
+
 	let mut clone = parser.clone();
 	let before = ALLOCATED_BYTES.with(Cell::get);
 	assert_eq!(clone.parse_vps(&small_vps).unwrap(), 0);
