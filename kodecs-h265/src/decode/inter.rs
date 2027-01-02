@@ -42,12 +42,11 @@ impl Frame {
 	}
 }
 
-/// What a slice predicts from.
+/// What a slice predicts from, forwarding directly to the shipped [`api::SliceRefs`] and
+/// [`api::Inter::predict_ctu`] path.
 pub(crate) struct References {
-	pub(super) slice: api::InterSlice,
-	lists: [Vec<Arc<Frame>>; 2],
-	/// The list and index of `ColPic`.
-	collocated: Option<(usize, usize)>,
+	pub(super) refs: api::SliceRefs,
+	frames: [Option<Arc<Frame>>; 17],
 }
 
 impl References {
@@ -66,7 +65,8 @@ impl References {
 				is_long: false,
 			}; MAX_ACTIVE]; 2],
 		};
-		let mut frames = [Vec::new(), Vec::new()];
+		let mut slot_lists = [[0u8; MAX_ACTIVE]; 2];
+		let mut frames: [Option<Arc<Frame>>; 17] = [const { None }; 17];
 		for (list, entries) in lists.into_iter().enumerate() {
 			if entries.len() > MAX_ACTIVE {
 				return Err(ParseError::Invalid("num_ref_idx_active_minus1"));
@@ -74,27 +74,24 @@ impl References {
 			said.counts[list] = entries.len() as u8;
 			for (index, entry) in entries.into_iter().enumerate() {
 				let entry = entry.ok_or(ParseError::Invalid("RefPicList"))?;
+				let slot = usize::from(entry.slot);
+				if slot >= frames.len() {
+					return Err(ParseError::Invalid("RefPicList"));
+				}
 				said.entries[list][index] = api::Entry {
 					order: entry.poc,
 					is_long: entry.reference == Reference::LongTerm,
 				};
-				frames[list].push(entry.handle);
+				slot_lists[list][index] = entry.slot;
+				frames[slot] = Some(entry.handle);
 			}
 		}
-		let slice = api::slice(&picture.0, header.clone(), said, poc)?;
-		let collocated = (header.temporal_mvp_enabled_flag && !frames[0].is_empty()).then(|| {
-			let second = !frames[1].is_empty() && !header.collocated_from_l0_flag;
-			(usize::from(second), usize::from(header.collocated_ref_idx))
-		});
-		Ok(Self {
-			slice,
-			lists: frames,
-			collocated,
-		})
+		let refs = api::SliceRefs::from_lists(&picture.0, header.clone(), said, slot_lists, poc)?;
+		Ok(Self { refs, frames })
 	}
 
-	fn get(&self, list: usize, index: usize) -> Option<&api::InterFrame> {
-		self.lists[list].get(index).map(|frame| &frame.0)
+	pub(super) fn slice(&self) -> &api::InterSlice {
+		self.refs.inter_slice()
 	}
 }
 
@@ -115,23 +112,12 @@ impl Inter {
 		unit: &CodingTreeUnit,
 		frame: &mut Frame,
 	) -> Result<(), ParseError> {
-		let collocated = references
-			.collocated
-			.and_then(|(list, index)| references.get(list, index));
-		for coding_unit in 0..unit.coding_units().count() {
-			for part in 0.. {
-				let located = self
-					.0
-					.locate(&references.slice, &unit.0, coding_unit, part, &mut frame.0, collocated)?;
-				let Some(located) = located else { break };
-				let from = |list: usize| {
-					let source = located.prediction.sources[list]?;
-					references.get(list, usize::from(source.index))
-				};
-				self.0
-					.sample(&references.slice, located, &mut frame.0, from(0), from(1))?;
+		let mut slots = api::FrameSlots::empty();
+		for (slot, handle) in references.frames.iter().enumerate() {
+			if let Some(handle) = handle {
+				slots = slots.with(slot, &handle.0);
 			}
 		}
-		Ok(())
+		self.0.predict_ctu(&references.refs, &unit.0, &mut frame.0, &slots)
 	}
 }

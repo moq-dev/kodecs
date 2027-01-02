@@ -153,11 +153,15 @@ pub struct RefPicSet {
     pub lt_foll: RefSet,
 }
 
+/// An operation failed because the stream named a missing or invalid picture.
 #[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Fault {
+    /// A selected reference is absent from the DPB.
     MissingReference,
+    /// A list modification or parameter exceeds the bounded syntax.
     Range,
+    /// The DPB cannot admit another reference picture.
     Capacity,
 }
 
@@ -612,7 +616,11 @@ impl Core {
     }
 
     /// C.5.2.3. Stores a decoded picture and returns its slot plus each bumped frame's metadata.
-    pub fn store_frames(&mut self, poc: i32, output: bool) -> Result<(u8, FrameList), Fault> {
+    pub fn store_frames(&mut self, poc: i32, output: bool) -> Result<(u8, FrameList), Fault>
+        ensures below { (slot : ℕ) (out : _) → result ≡ Ok (slot, out) → slot < 17 }
+        ensures fresh { (slot : ℕ) (out : _) → result ≡ Ok (slot, out) → specs.holds slot self.old.frames ≡ false }
+        ensures different { (slot : ℕ) (out : _) → result ≡ Ok (slot, out) → specs.used poc self.old.frames ≡ false }
+    {
         let before = self.frames;
         let (slot, slots) = self.store(poc, output)?;
         let current = Frame { slot, poc, reference: Reference::ShortTerm, waiting: output, latency: 0 };
@@ -640,7 +648,9 @@ impl Core {
     }
 
     /// C.5.2.4. Removes the earliest waiting picture and returns its pre-bump metadata.
-    pub fn bump_frame(&mut self) -> Option<Frame> {
+    pub fn bump_frame(&mut self) -> Option<Frame>
+        ensures { specs.BumpsFrame self.old result self.new }
+    {
         let frame = earliest(&self.frames)?;
         self.frames = pruned(&shown(&self.frames, frame.slot));
         Some(frame)

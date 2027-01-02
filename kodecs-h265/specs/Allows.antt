@@ -44,7 +44,7 @@ allowances = [
   ("decode::inter::impl-Inter::new", fallible_allocations),
   ("decode::inter::Inter::impl-Drop", fallible_allocations),
   -- Rust can only give a header by value, which is dropped here.
-  ("decode::inter::slice", fallible_allocations),
+  ("decode::inter::impl-SliceRefs::from_lists", fallible_allocations),
   ("decode::inter::frame", fallible_allocations),
   ("decode::inter::inter", fallible_allocations),
   ("decode::filter::filter", fallible_allocations),

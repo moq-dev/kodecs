@@ -105,13 +105,15 @@ pub fn parse_slice(nalu: &Nalu<'_>, sps: &CheckedSps, pps: &CheckedPps) -> Resul
 #[derive(Drop)]
 struct StoredVps {
     vps: Vps,
-    raw: Vec<u8>,
+    /// Unescaped RBSP bytes through the parsed syntax (excluding trailing extensions).
+    syntax: Vec<u8>,
 }
 
 #[derive(Drop)]
 struct StoredSps {
     checked: CheckedSps,
-    raw: Vec<u8>,
+    /// Unescaped RBSP bytes through the parsed syntax (excluding trailing extensions).
+    syntax: Vec<u8>,
     generation: u64,
 }
 
@@ -127,9 +129,29 @@ struct StoredPps {
 
 #[derive(Drop)]
 enum PpsSlot {
-    /// Its SPS, which didn't come yet, and its unescaped payload.
-    Pending(u8, Vec<u8>),
+    /// Its SPS, which didn't come yet, its unescaped payload length (for budget accounting),
+    /// and its payload (empty when an external shell retains the payload in an `Arc`).
+    Pending { sps_id: u8, len: usize, payload: Vec<u8> },
     Parsed(StoredPps),
+}
+
+/// Externally retained pending-PPS payloads indexed by PPS id (`0..64`).
+#[derive(Clone, Copy, Drop)]
+pub struct PendingSlices<'a> {
+    pub slots: [Option<&'a [u8]>; 64],
+}
+
+impl<'a> PendingSlices<'a> {
+    pub fn empty() -> PendingSlices<'a> {
+        PendingSlices { slots: [None; 64] }
+    }
+
+    pub fn with(mut self, id: usize, payload: &'a [u8]) -> PendingSlices<'a> {
+        if id < 64 {
+            self.slots[id] = Some(payload);
+        }
+        self
+    }
 }
 
 /// Outcome for one pending PPS when its SPS arrives.
@@ -193,12 +215,9 @@ impl Parser {
             return Err(ParseError::OutOfMemory);
         }
         'vps: for i in 0..self.vps.len() {
-            let raw = copied(&self.vps[i].1.raw)?;
-            let parsed = {
-                let nalu = Nalu::new(&raw, self.max_bytes)?;
-                Vps::parse(&nalu)?
-            };
-            if vps.try_push((self.vps[i].0, StoredVps { vps: parsed, raw })).is_err() {
+            let syntax = copied(&self.vps[i].1.syntax)?;
+            let parsed = Vps::read_syntax(&syntax)?;
+            if vps.try_push((self.vps[i].0, StoredVps { vps: parsed, syntax })).is_err() {
                 return Err(ParseError::OutOfMemory);
             }
         }
@@ -207,12 +226,9 @@ impl Parser {
             return Err(ParseError::OutOfMemory);
         }
         'sps: for i in 0..self.sps.len() {
-            let raw = copied(&self.sps[i].1.raw)?;
-            let checked = {
-                let nalu = Nalu::new(&raw, self.max_bytes)?;
-                CheckedSps { sps: Sps::parse(&nalu)? }
-            };
-            if sps.try_push((self.sps[i].0, StoredSps { checked, raw, generation: self.sps[i].1.generation })).is_err() {
+            let syntax = copied(&self.sps[i].1.syntax)?;
+            let checked = CheckedSps { sps: Sps::read_syntax(&syntax)? };
+            if sps.try_push((self.sps[i].0, StoredSps { checked, syntax, generation: self.sps[i].1.generation })).is_err() {
                 return Err(ParseError::OutOfMemory);
             }
         }
@@ -222,7 +238,10 @@ impl Parser {
         }
         'pps: for i in 0..self.pps.len() {
             let slot = match &self.pps[i].1 {
-                PpsSlot::Pending(sps_id, payload) => PpsSlot::Pending(*sps_id, copied(payload)?),
+                PpsSlot::Pending { sps_id, len, payload } => {
+                    let copied_payload = if payload.is_empty() { Vec::new() } else { copied(payload)? };
+                    PpsSlot::Pending { sps_id: *sps_id, len: *len, payload: copied_payload }
+                }
                 PpsSlot::Parsed(stored) => {
                     let syntax = copied(&stored.syntax)?;
                     let checked = if stored.checked.is_some() {
@@ -329,7 +348,7 @@ impl Parser {
                 self.stored_sps(stored.sps_id)?;
                 Some(&checked.pps)
             }
-            PpsSlot::Pending(_, _) => None,
+            PpsSlot::Pending { .. } => None,
         }
     }
 
@@ -350,8 +369,8 @@ impl Parser {
             if self.pps[i].0 == id {
                 continue;
             }
-            if let PpsSlot::Pending(_, payload) = &self.pps[i].1 {
-                sum = sum.saturating_add(payload.len());
+            if let PpsSlot::Pending { len, .. } = &self.pps[i].1 {
+                sum = sum.saturating_add(*len);
             }
         }
         sum
@@ -370,21 +389,18 @@ impl Parser {
     fn parse_vps_inner(&mut self, nalu: &Nalu<'_>, snapshot: bool) -> Result<(u8, Option<Vps>), ParseError> {
         nalu.expect(nal::VPS)?;
         self.admit(nalu)?;
-        let vps = match Vps::parse(nalu) {
-            Ok(vps) => vps,
+        let (vps, syntax) = match Vps::parse_with_syntax(nalu) {
+            Ok(parsed) => parsed,
             Err(error) => {
-                if error != ParseError::OutOfMemory {
-                    if let Some(first) = nalu.payload().first() {
-                        self.remove_vps(*first / 16);
-                    }
+                if let Some(first) = nalu.payload().first() {
+                    self.remove_vps(*first / 16);
                 }
                 return Err(error);
             }
         };
         let id = vps.video_parameter_set_id;
-        let raw = copied(nalu.data())?;
-        let view = if snapshot { Some(Vps::parse(nalu)?) } else { None };
-        let stored = StoredVps { vps, raw };
+        let view = if snapshot { Some(Vps::read_syntax(&syntax)?) } else { None };
+        let stored = StoredVps { vps, syntax };
         if let Some(i) = self.vps_index(id) {
             self.vps[i].1 = stored;
         } else if self.vps.try_push((id, stored)).is_err() {
@@ -409,38 +425,50 @@ impl Parser {
         &mut self,
         nalu: &Nalu<'_>,
         snapshot: bool,
+        external_pending: Option<&PendingSlices<'_>>,
     ) -> Result<(u8, Option<Sps>, Vec<(u8, Option<Pps>)>), ParseError> {
         nalu.expect(nal::SPS)?;
         self.admit(nalu)?;
-        let sps = match Sps::parse(nalu) {
-            Ok(sps) => sps,
+        let (sps, syntax) = match Sps::parse_with_syntax(nalu) {
+            Ok(parsed) => parsed,
             Err(error) => {
-                if error != ParseError::OutOfMemory {
-                    if let Ok(id) = Sps::peek_id(nalu) {
-                        self.remove_sps(id);
-                    }
+                if let Ok(id) = Sps::peek_id(nalu) {
+                    self.remove_sps(id);
                 }
                 return Err(error);
             }
         };
         let id = sps.seq_parameter_set_id;
-        let raw = copied(nalu.data())?;
-        let view = if snapshot { Some(Sps::parse(nalu)?) } else { None };
+        let view = if snapshot { Some(Sps::read_syntax(&syntax)?) } else { None };
         let checked = CheckedSps { sps };
         let existing = self.sps_index(id);
         let (sps_gen, bumped) = match existing {
-            Some(idx) if self.sps[idx].1.raw.as_slice() == raw.as_slice() => (self.sps[idx].1.generation, false),
+            Some(idx) if self.sps[idx].1.syntax.as_slice() == syntax.as_slice() => (self.sps[idx].1.generation, false),
             _ => (self.next_gen.wrapping_add(1), true),
         };
         let mut activated: Vec<(u8, PendingOutcome)> = Vec::new();
         let mut views: Vec<(u8, Option<Pps>)> = Vec::new();
         'waiting: for i in 0..self.pps.len() {
             let pps_id = self.pps[i].0;
-            let PpsSlot::Pending(sps_id, payload) = &self.pps[i].1 else { continue };
+            let PpsSlot::Pending { sps_id, payload, .. } = &self.pps[i].1 else { continue };
             if *sps_id != id {
                 continue;
             }
-            let (outcome, pps_view) = match read_stored_pps(payload, &checked, id, sps_gen) {
+            let bytes = if !payload.is_empty() {
+                payload.as_slice()
+            } else if let Some(ext) = external_pending {
+                if (pps_id as usize) < 64 {
+                    match ext.slots[pps_id as usize] {
+                        Some(slice) => slice,
+                        None => &[],
+                    }
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            let (outcome, pps_view) = match read_stored_pps(bytes, &checked, id, sps_gen) {
                 Ok(stored) => {
                     let pps_view = if snapshot {
                         Some(read_pps(&mut BitReader::new(&stored.syntax)?, &checked)?.pps)
@@ -459,19 +487,23 @@ impl Parser {
                 return Err(ParseError::OutOfMemory);
             }
         }
-        self.commit_sps(id, checked, raw, sps_gen, bumped, activated)?;
+        self.commit_sps(id, checked, syntax, sps_gen, bumped, activated)?;
         Ok((id, view, views))
     }
 
     /// Stores an SPS, and reads each PPS that waited for it. A malformed one of those is dropped
     /// without failing the SPS; allocation failure leaves every stored set unchanged.
     pub fn parse_sps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
-        let (id, _, _) = self.parse_sps_inner(nalu, false)?;
+        let (id, _, _) = self.parse_sps_inner(nalu, false, None)?;
         Ok(id)
     }
 
-    pub fn parse_sps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Sps, Vec<(u8, Option<Pps>)>), ParseError> {
-        let (id, view, views) = self.parse_sps_inner(nalu, true)?;
+    pub fn parse_sps_snapshot(
+        &mut self,
+        nalu: &Nalu<'_>,
+        pending: &PendingSlices<'_>,
+    ) -> Result<(u8, Sps, Vec<(u8, Option<Pps>)>), ParseError> {
+        let (id, view, views) = self.parse_sps_inner(nalu, true, Some(pending))?;
         let Some(sps) = view else { return Err(ParseError::OutOfMemory) };
         Ok((id, sps, views))
     }
@@ -480,15 +512,15 @@ impl Parser {
         &mut self,
         id: u8,
         checked: CheckedSps,
-        raw: Vec<u8>,
+        syntax: Vec<u8>,
         generation: u64,
         bumped: bool,
         mut activated: Vec<(u8, PendingOutcome)>,
     ) -> Result<(), ParseError> {
         // Perform the only fallible step before any mutation so OOM leaves all state untouched.
         if let Some(idx) = self.sps_index(id) {
-            self.sps[idx].1 = StoredSps { checked, raw, generation };
-        } else if self.sps.try_push((id, StoredSps { checked, raw, generation })).is_err() {
+            self.sps[idx].1 = StoredSps { checked, syntax, generation };
+        } else if self.sps.try_push((id, StoredSps { checked, syntax, generation })).is_err() {
             return Err(ParseError::OutOfMemory);
         }
         if bumped {
@@ -519,35 +551,38 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_pps_inner(&mut self, nalu: &Nalu<'_>, snapshot: bool) -> Result<(u8, Option<Pps>, u8), ParseError> {
+    fn parse_pps_inner(
+        &mut self,
+        nalu: &Nalu<'_>,
+        snapshot: bool,
+        external_pending: bool,
+    ) -> Result<(u8, Option<Pps>, u8, Option<Vec<u8>>), ParseError> {
         nalu.expect(nal::PPS)?;
         self.admit(nalu)?;
         let id = Pps::peek_id(nalu)?;
-        let (slot, view) = match self.read_pps_slot(id, nalu, snapshot) {
+        let (slot, view, ext_payload) = match self.read_pps_slot(id, nalu, snapshot, external_pending) {
             Ok(result) => result,
             Err(error) => {
-                if error != ParseError::OutOfMemory {
-                    self.remove_pps(id);
-                }
+                self.remove_pps(id);
                 return Err(error);
             }
         };
         let pending_sps = match &slot {
             PpsSlot::Parsed(_) => 0u8,
-            PpsSlot::Pending(sps_id, _) => *sps_id,
+            PpsSlot::Pending { sps_id, .. } => *sps_id,
         };
         self.commit_pps(id, slot)?;
-        Ok((id, view, pending_sps))
+        Ok((id, view, pending_sps, ext_payload))
     }
 
     /// Stores a PPS and returns its id. One whose SPS hasn't come yet waits for it.
     pub fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
-        let (id, _, _) = self.parse_pps_inner(nalu, false)?;
+        let (id, _, _, _) = self.parse_pps_inner(nalu, false, false)?;
         Ok(id)
     }
 
-    pub fn parse_pps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Option<Pps>, u8), ParseError> {
-        self.parse_pps_inner(nalu, true)
+    pub fn parse_pps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Option<Pps>, u8, Option<Vec<u8>>), ParseError> {
+        self.parse_pps_inner(nalu, true, true)
     }
 
     fn commit_pps(&mut self, id: u8, slot: PpsSlot) -> Result<(), ParseError> {
@@ -592,7 +627,13 @@ impl Parser {
         Ok(())
     }
 
-    fn read_pps_slot(&self, id: u8, nalu: &Nalu<'_>, snapshot: bool) -> Result<(PpsSlot, Option<Pps>), ParseError> {
+    fn read_pps_slot(
+        &self,
+        id: u8,
+        nalu: &Nalu<'_>,
+        snapshot: bool,
+        external_pending: bool,
+    ) -> Result<(PpsSlot, Option<Pps>, Option<Vec<u8>>), ParseError> {
         let (sps_id, payload) = pps_syntax(nalu)?;
         if let Some(sps) = self.stored_sps(sps_id) {
             let stored = read_stored_pps(&payload, &sps.checked, sps_id, sps.generation)?;
@@ -601,12 +642,17 @@ impl Parser {
             } else {
                 None
             };
-            return Ok((PpsSlot::Parsed(stored), view));
+            return Ok((PpsSlot::Parsed(stored), view, None));
         }
-        if payload.len() > self.max_bytes.saturating_sub(self.pending_bytes(id)) {
+        let len = payload.len();
+        if len > self.max_bytes.saturating_sub(self.pending_bytes(id)) {
             return Err(ParseError::Budget);
         }
-        Ok((PpsSlot::Pending(sps_id, payload), None))
+        if external_pending {
+            Ok((PpsSlot::Pending { sps_id, len, payload: Vec::new() }, None, Some(payload)))
+        } else {
+            Ok((PpsSlot::Pending { sps_id, len, payload }, None, None))
+        }
     }
 
     /// Whether parsing this slice would need to refresh a stale PPS.
@@ -618,7 +664,7 @@ impl Parser {
         let Some(idx) = self.pps_index(pps_id) else { return false };
         match &self.pps[idx].1 {
             PpsSlot::Parsed(stored) => stored.checked.is_none(),
-            PpsSlot::Pending(_, _) => false,
+            PpsSlot::Pending { .. } => false,
         }
     }
 
@@ -632,7 +678,7 @@ impl Parser {
         let Some(pps_idx) = self.pps_index(pps_id) else { return Err(ParseError::MissingPps(pps_id)) };
         let (sps_id, stale) = match &self.pps[pps_idx].1 {
             PpsSlot::Parsed(stored) => (stored.sps_id, stored.checked.is_none()),
-            PpsSlot::Pending(sps_id, _) => return Err(ParseError::MissingSps(*sps_id)),
+            PpsSlot::Pending { sps_id, .. } => return Err(ParseError::MissingSps(*sps_id)),
         };
         if self.stored_sps(sps_id).is_none() {
             return Err(ParseError::MissingSps(sps_id));
@@ -656,7 +702,7 @@ impl Parser {
         let Some(idx) = self.pps_index(pps_id) else { return Err(ParseError::MissingPps(pps_id)) };
         let stored = match &self.pps[idx].1 {
             PpsSlot::Parsed(stored) => stored,
-            PpsSlot::Pending(sps_id, _) => return Err(ParseError::MissingSps(*sps_id)),
+            PpsSlot::Pending { sps_id, .. } => return Err(ParseError::MissingSps(*sps_id)),
         };
         let sps_id = stored.sps_id;
         let Some(sps) = self.stored_sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
@@ -679,7 +725,7 @@ impl Parser {
         let Some(pps_idx) = self.pps_index(pps_id) else { return Err(ParseError::MissingPps(pps_id)) };
         let (sps_id, stale) = match &self.pps[pps_idx].1 {
             PpsSlot::Parsed(stored) => (stored.sps_id, stored.checked.is_none()),
-            PpsSlot::Pending(sps_id, _) => return Err(ParseError::MissingSps(*sps_id)),
+            PpsSlot::Pending { sps_id, .. } => return Err(ParseError::MissingSps(*sps_id)),
         };
         if self.stored_sps(sps_id).is_none() {
             return Err(ParseError::MissingSps(sps_id));
@@ -741,11 +787,11 @@ impl Parser {
         } else if kind == nal::SPS {
             Ok(ParsedUnit::Sps(self.parse_sps(nalu)?))
         } else if kind == nal::PPS {
-            let (id, _, pending_sps) = self.parse_pps_inner(nalu, false)?;
+            let (id, _, pending_sps, _) = self.parse_pps_inner(nalu, false, false)?;
             match self.pps_index(id) {
                 Some(idx) => match &self.pps[idx].1 {
                     PpsSlot::Parsed(_) => Ok(ParsedUnit::Pps(id)),
-                    PpsSlot::Pending(_, _) => Ok(ParsedUnit::PendingPps(id, pending_sps)),
+                    PpsSlot::Pending { .. } => Ok(ParsedUnit::PendingPps(id, pending_sps)),
                 },
                 None => Err(ParseError::MissingPps(id)),
             }

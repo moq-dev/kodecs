@@ -52,6 +52,7 @@ struct ParserState {
 	vps: [Option<Arc<Vps>>; 16],
 	sps: [Option<Arc<Sps>>; 16],
 	pps: [Option<Arc<Pps>>; 64],
+	pending: [Option<Arc<Vec<u8>>>; 64],
 }
 
 impl ParserState {
@@ -61,6 +62,7 @@ impl ParserState {
 			vps: [const { None }; 16],
 			sps: [const { None }; 16],
 			pps: [const { None }; 64],
+			pending: [const { None }; 64],
 		}
 	}
 
@@ -70,6 +72,7 @@ impl ParserState {
 			vps: self.vps.clone(),
 			sps: self.sps.clone(),
 			pps: self.pps.clone(),
+			pending: self.pending.clone(),
 		})
 	}
 }
@@ -77,8 +80,9 @@ impl ParserState {
 /// The parameter sets a stream has sent, by id.
 ///
 /// Cloning a parser shares the complete staging table in one `Arc`. A later
-/// mutation uses copy-on-write, while every stored parameter set remains shared
-/// by its own `Arc`.
+/// mutation uses copy-on-write on the bounded syntax-only core, while stored
+/// parameter-set snapshots and waiting PPS payloads stay shared by their own
+/// `Arc`s.
 #[derive(Clone)]
 pub struct Parser {
 	state: Arc<ParserState>,
@@ -93,6 +97,19 @@ impl Parser {
 
 	pub fn max_nal_bytes(&self) -> usize {
 		self.state.core.max_nal_bytes()
+	}
+
+	fn admit_kind(&self, nalu: &Nalu<'_>, expected: u8) -> Result<(), ParseError> {
+		if nalu.kind() != expected {
+			return Err(ParseError::NalType(nalu.kind()));
+		}
+		if nalu.data().len() > self.max_nal_bytes() {
+			return Err(ParseError::Budget);
+		}
+		if nalu.layer() != 0 {
+			return Err(ParseError::Unsupported("a layer above the base layer"));
+		}
+		Ok(())
 	}
 
 	pub fn vps(&self, id: u8) -> Option<Arc<Vps>> {
@@ -153,6 +170,31 @@ impl Parser {
 		self.state.core.parse_slice_fresh(nalu)
 	}
 
+	fn parse_pps_inner(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Option<Arc<Pps>>, u8), ParseError> {
+		self.admit_kind(nalu, 34)?;
+		let id = Pps::peek_id(nalu)?;
+		let state = self.make_mut()?;
+		match state.core.parse_pps_snapshot(nalu) {
+			Ok((id, pps, pending_sps, pending_payload)) => {
+				if let Some(pps) = pps {
+					let pps = Arc::new(pps);
+					state.pps[id as usize] = Some(Arc::clone(&pps));
+					state.pending[id as usize] = None;
+					Ok((id, Some(pps), pending_sps))
+				} else {
+					state.pps[id as usize] = None;
+					state.pending[id as usize] = pending_payload.map(Arc::new);
+					Ok((id, None, pending_sps))
+				}
+			}
+			Err(error) => {
+				state.pps[id as usize] = None;
+				state.pending[id as usize] = None;
+				Err(error)
+			}
+		}
+	}
+
 	pub fn parse_unit<'a>(&mut self, nalu: Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, ParseError> {
 		if raw_bytes > self.max_nal_bytes() || nalu.data().len() > self.max_nal_bytes() {
 			return Err(ParseError::Budget);
@@ -168,25 +210,10 @@ impl Parser {
 				let sps = self.state.sps[id as usize].clone().expect("stored SPS");
 				Ok(Unit::Sps { sps, nalu })
 			}
-			34 => {
-				let state = self.make_mut()?;
-				let (id, pps, pending_sps) = state.core.parse_pps_snapshot(&nalu)?;
-				match pps {
-					Some(pps) => {
-						let pps = Arc::new(pps);
-						state.pps[id as usize] = Some(Arc::clone(&pps));
-						Ok(Unit::Pps { pps, nalu })
-					}
-					None => {
-						state.pps[id as usize] = None;
-						Ok(Unit::PendingPps {
-							id,
-							sps_id: pending_sps,
-							nalu,
-						})
-					}
-				}
-			}
+			34 => match self.parse_pps_inner(&nalu)? {
+				(_, Some(pps), _) => Ok(Unit::Pps { pps, nalu }),
+				(id, None, sps_id) => Ok(Unit::PendingPps { id, sps_id, nalu }),
+			},
 			36 => Ok(Unit::EndOfSequence { nalu }),
 			37 => Ok(Unit::EndOfBitstream { nalu }),
 			_ if nalu.is_slice() => {
@@ -205,22 +232,54 @@ impl Parser {
 	}
 
 	pub fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+		self.admit_kind(nalu, 32)?;
 		let state = self.make_mut()?;
-		let (id, vps) = state.core.parse_vps_snapshot(nalu)?;
-		state.vps[id as usize] = Some(Arc::new(vps));
-		Ok(id)
+		match state.core.parse_vps_snapshot(nalu) {
+			Ok((id, vps)) => {
+				state.vps[id as usize] = Some(Arc::new(vps));
+				Ok(id)
+			}
+			Err(error) => {
+				if let Some(&first) = nalu.payload().first() {
+					let id = first / 16;
+					if !state.core.has_vps(id) {
+						state.vps[id as usize] = None;
+					}
+				}
+				Err(error)
+			}
+		}
 	}
 
 	/// Stores an SPS, and reads each PPS that waited for it. A malformed one of those is dropped
 	/// without failing the SPS.
 	pub fn parse_sps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+		self.admit_kind(nalu, 33)?;
 		let state = self.make_mut()?;
-		let (id, sps, activated) = state.core.parse_sps_snapshot(nalu)?;
-		state.sps[id as usize] = Some(Arc::new(sps));
-		for (pps_id, pps) in activated {
-			state.pps[pps_id as usize] = pps.map(Arc::new);
+		let mut pending = api::PendingSlices::empty();
+		for (id, payload) in state.pending.iter().enumerate() {
+			if let Some(payload) = payload {
+				pending = pending.with(id, payload.as_slice());
+			}
 		}
-		Ok(id)
+		match state.core.parse_sps_snapshot(nalu, &pending) {
+			Ok((id, sps, activated)) => {
+				state.sps[id as usize] = Some(Arc::new(sps));
+				for (pps_id, pps) in activated {
+					state.pending[pps_id as usize] = None;
+					state.pps[pps_id as usize] = pps.map(Arc::new);
+				}
+				Ok(id)
+			}
+			Err(error) => {
+				if let Ok(id) = Sps::peek_id(nalu)
+					&& !state.core.has_sps(id)
+				{
+					state.sps[id as usize] = None;
+				}
+				Err(error)
+			}
+		}
 	}
 
 	/// Stores a PPS and returns its id. One whose SPS hasn't come yet waits for it, and
@@ -229,9 +288,7 @@ impl Parser {
 	/// Waiting PPSs may together hold as many bytes as one NAL unit. One beyond that is
 	/// [`ParseError::Budget`].
 	pub fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
-		let state = self.make_mut()?;
-		let (id, pps, _) = state.core.parse_pps_snapshot(nalu)?;
-		state.pps[id as usize] = pps.map(Arc::new);
+		let (id, _, _) = self.parse_pps_inner(nalu)?;
 		Ok(id)
 	}
 

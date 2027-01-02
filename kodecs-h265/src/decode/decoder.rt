@@ -415,7 +415,7 @@ impl Decoder {
                         continue;
                     }
                     if !nalu.is_slice() {
-                        self.non_slice(&nalu, &mut unit);
+                        self.non_slice(&nalu, &mut unit, &mut ops);
                         continue;
                     }
                     unit.picture = true;
@@ -505,7 +505,7 @@ impl Decoder {
                         continue;
                     }
                     if !nalu.is_slice() {
-                        self.non_slice(&nalu, &mut unit);
+                        self.non_slice(&nalu, &mut unit, &mut ops);
                     } else {
                         unit.picture = true;
                         unit.irap |= nalu.is_irap();
@@ -610,13 +610,15 @@ impl Decoder {
         ops
     }
 
-    fn non_slice(&mut self, nalu: &Nalu<'_>, unit: &mut Progress) {
+    fn non_slice(&mut self, nalu: &Nalu<'_>, unit: &mut Progress, ops: &mut CommitOps) {
         match self.parser.parse_unit(nalu, nalu.data().len()) {
             Ok(ParsedUnit::EndOfSequence) => {
+                self.finish_irap(unit, ops);
                 unit.ended = true;
                 self.tracker.end_of_sequence();
             }
             Ok(ParsedUnit::EndOfBitstream) => {
+                self.finish_irap(unit, ops);
                 unit.ended = true;
                 self.tracker.end_of_bitstream();
             }

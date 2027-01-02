@@ -46,7 +46,11 @@ pub struct VpsBuilder(api::VpsBuilder);
 
 impl fmt::Debug for VpsBuilder {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("VpsBuilder").finish_non_exhaustive()
+		f.debug_struct("VpsBuilder")
+			.field("level_idc", &self.0.level_idc)
+			.field("fps_num", &self.0.fps_num)
+			.field("fps_den", &self.0.fps_den)
+			.finish()
 	}
 }
 
@@ -81,7 +85,20 @@ pub struct SpsBuilder(api::SpsBuilder);
 
 impl fmt::Debug for SpsBuilder {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("SpsBuilder").finish_non_exhaustive()
+		f.debug_struct("SpsBuilder")
+			.field("level_idc", &self.0.level_idc)
+			.field("fps_num", &self.0.fps_num)
+			.field("fps_den", &self.0.fps_den)
+			.field("coded_width", &self.0.coded_width)
+			.field("coded_height", &self.0.coded_height)
+			.field("visible_width", &self.0.visible_width)
+			.field("visible_height", &self.0.visible_height)
+			.field("tools", &self.0.tools)
+			.field("colour_primaries", &self.0.colour_primaries)
+			.field("transfer_characteristics", &self.0.transfer_characteristics)
+			.field("matrix_coeffs", &self.0.matrix_coeffs)
+			.field("full_range", &self.0.full_range)
+			.finish()
 	}
 }
 
@@ -135,7 +152,7 @@ pub struct PpsBuilder(api::PpsBuilder);
 
 impl fmt::Debug for PpsBuilder {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("PpsBuilder").finish_non_exhaustive()
+		f.debug_struct("PpsBuilder").field("tools", &self.0.tools).finish()
 	}
 }
 
@@ -160,7 +177,12 @@ pub struct SliceHeaderBuilder(api::SliceHeaderBuilder);
 
 impl fmt::Debug for SliceHeaderBuilder {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("SliceHeaderBuilder").finish_non_exhaustive()
+		f.debug_struct("SliceHeaderBuilder")
+			.field("nal_type", &self.0.nal_type)
+			.field("slice_type", &self.0.slice_type)
+			.field("count", &self.0.count)
+			.field("tools", &self.0.tools)
+			.finish()
 	}
 }
 

@@ -187,7 +187,7 @@ impl Filter {
 	/// Takes what the filters need of the unit that a [`Segment`] of the same picture read last, after `inter` predicted it from its
 	/// slice's `references`.
 	pub fn unit(&mut self, references: &References, inter: &Inter, unit: &CodingTreeUnit) -> Result<(), ParseError> {
-		self.0.unit(&references.slice, &inter.0, &unit.0)
+		self.0.unit(references.slice(), &inter.0, &unit.0)
 	}
 
 	/// Filters the picture, once it has all its units.

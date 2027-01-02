@@ -2,7 +2,7 @@
 
 use rbsp::bits::BitReader;
 use rbsp::escape::unescape;
-use crate::error::{ensure, ParseError};
+use crate::error::{copied, ensure, ParseError};
 use crate::nal::{self, Nalu};
 use crate::ptl::{self, ProfileTierLevel, MAX_SUB_LAYERS};
 use crate::rps::ShortTermRefPicSet;
@@ -632,6 +632,27 @@ impl Sps {
         Ok(sps)
     }
 
+    /// Reads a whole NAL unit and keeps only the unescaped bytes through its parsed syntax.
+    pub(crate) fn parse_with_syntax(nalu: &Nalu<'_>) -> Result<(Sps, Vec<u8>), ParseError>
+        ensures within { (it : _) (syntax : _) → result ≡ Ok (it, syntax) → specs.SpsWithin it }
+    {
+        nalu.expect(nal::SPS)?;
+        ensure(nalu.temporal_id() == 0, "nuh_temporal_id_plus1")?;
+        let payload = nal::unescape_all(nalu.payload())?;
+        let mut r = BitReader::new(&payload)?;
+        let sps = Sps::read(&mut r, nalu.layer())?;
+        let syntax = copied(r.read_bytes())?;
+        if sps.extension_4bits != 0 { r.finish_extension()? } else { r.finish()? }
+        Ok((sps, syntax))
+    }
+
+    /// Re-parses a previously validated base-layer SPS from its bounded syntax bytes.
+    pub(crate) fn read_syntax(syntax: &[u8]) -> Result<Sps, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
+    {
+        Sps::read(&mut BitReader::new(syntax)?, 0)
+    }
+
     /// Reads the id from the escaped SPS payload without validating the rest of the SPS.
     pub fn peek_id(nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::SPS)?;
@@ -992,9 +1013,4 @@ fn read_sets(r: &mut BitReader<'_>, max_pics: u8) -> Result<Vec<ShortTermRefPicS
         all.try_push(set).map_err(|_| ParseError::OutOfMemory)?;
     }
     Ok(all)
-}
-
-/// What the decoded picture buffer reads of an SPS, with the set that a slice's `CurrRpsIdx` picks.
-pub fn dpb_sequence(sps: Sps, curr_rps_idx: u8) -> Result<crate::dpb::Sequence, crate::dpb::Fault> {
-    crate::dpb::Sequence::new(&sps, curr_rps_idx)
 }
