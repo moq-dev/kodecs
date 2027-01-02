@@ -1,8 +1,8 @@
 //! The H.265 decoded picture buffer from 8.3.2, 8.3.4 and C.5.2.
 //!
-//! The Rattle core holds only bounded picture-management state. This shell
-//! owns caller-provided handles, moves them by slot, and exposes no interior
-//! mutability or unsafe code.
+//! The Rattle core holds all picture-management state and transitions. This thin
+//! generic shell owns caller-provided Rust handles `H` by slot and delegates every
+//! state transition to `api::Core`.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +13,7 @@ use crate::{SliceHeader, Sps, api};
 #[cfg(test)]
 mod test;
 
+pub use api::Fault as Error;
 pub use api::Reference;
 
 /// The most frames a conforming H.265 DPB stores (A.4.2).
@@ -38,7 +39,6 @@ pub struct RefPicSet {
 }
 
 impl RefPicSet {
-	/// Fails if a set names more pictures than the buffer stores.
 	fn to_core(&self) -> Result<api::RefPicSet, Error> {
 		let set = |all: &[Option<u8>]| {
 			let mut slots = [None; MAX_FRAMES];
@@ -64,11 +64,6 @@ impl RefPicSet {
 			lt_foll: list(&rps.lt_foll),
 		}
 	}
-}
-
-/// The first `len` slots, in order.
-fn listed(list: &api::Slots) -> impl Iterator<Item = u8> + '_ {
-	list.slots[..list.len].iter().copied()
 }
 
 /// A picture submitted to [`Dpb::store_picture`].
@@ -117,18 +112,6 @@ pub struct Frame<'a, H> {
 	pub handle: Option<&'a H>,
 }
 
-/// An operation failed because the stream named a missing or invalid picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Error {
-	/// A selected reference is absent from the DPB.
-	MissingReference,
-	/// A list modification or parameter exceeds the bounded syntax.
-	Range,
-	/// The DPB cannot admit another reference picture.
-	Capacity,
-}
-
 impl fmt::Display for Error {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(match self {
@@ -144,17 +127,8 @@ impl std::error::Error for Error {}
 /// The H.265 decoded picture buffer. Handles are moved by slot and never
 /// inspected by the proven state machine.
 pub struct Dpb<H> {
-	/// Boxed like `handles`, as decoders hold one of these among smaller fields.
 	core: Box<api::Core>,
 	handles: Box<[Option<H>; SLOTS]>,
-}
-
-/// Inline snapshot for the decoder's access unit. Copying the bounded slot
-/// map only clones Arc handles, so saving it cannot itself run out of memory.
-#[cfg(feature = "decode")]
-pub(crate) struct Checkpoint<H> {
-	core: api::Core,
-	handles: [Option<H>; SLOTS],
 }
 
 impl<H: Clone> Clone for Dpb<H> {
@@ -184,18 +158,7 @@ impl<H> Dpb<H> {
 	/// Applies the storage, buffering, reorder and latency limits of an SPS.
 	/// `storage` is the caller's bounded surface-pool ceiling.
 	pub fn configure(&mut self, storage: usize, sps: &Sps) -> Result<(), Error> {
-		let highest = usize::from(sps.max_sub_layers_minus1);
-		if highest >= 7 {
-			return Err(Error::Range);
-		}
-		let buffering = usize::from(sps.max_dec_pic_buffering_minus1[highest]) + 1;
-		let reorder = usize::from(sps.max_num_reorder_pics[highest]);
-		if buffering > MAX_FRAMES || reorder >= buffering || storage == 0 || storage > MAX_FRAMES {
-			return Err(Error::Range);
-		}
-		let sequence = api::dpb_sequence(sps.clone(), 0).map_err(error)?;
-		self.core.configure(storage, &sequence).map_err(error)?;
-		Ok(())
+		self.core.configure_sps(storage, sps)
 	}
 
 	/// Returns a copy suitable for rollback before a picture begins.
@@ -204,23 +167,6 @@ impl<H> Dpb<H> {
 		H: Clone,
 	{
 		self.clone()
-	}
-
-	#[cfg(feature = "decode")]
-	pub(crate) fn checkpoint(&self) -> Checkpoint<H>
-	where
-		H: Clone,
-	{
-		Checkpoint {
-			core: self.core.copy(),
-			handles: (*self.handles).clone(),
-		}
-	}
-
-	#[cfg(feature = "decode")]
-	pub(crate) fn restore(&mut self, checkpoint: Checkpoint<H>) {
-		*self.core = checkpoint.core;
-		*self.handles = checkpoint.handles;
 	}
 
 	/// Forgets every picture without output.
@@ -238,19 +184,17 @@ impl<H> Dpb<H> {
 		self.len() == 0
 	}
 
-	fn view(&self, frame: api::Frame) -> Frame<'_, H> {
-		Frame {
-			slot: frame.slot,
-			poc: frame.poc,
-			reference: frame.reference,
-			waiting: frame.waiting,
-			handle: self.handles[usize::from(frame.slot)].as_ref(),
-		}
-	}
-
 	/// All frames in decoding order.
 	pub fn frames(&self) -> impl Iterator<Item = Frame<'_, H>> {
-		(0..self.len()).filter_map(|index| self.core.frame(index).map(|frame| self.view(frame)))
+		(0..self.len()).filter_map(|index| {
+			self.core.frame(index).map(|frame| Frame {
+				slot: frame.slot,
+				poc: frame.poc,
+				reference: frame.reference,
+				waiting: frame.waiting,
+				handle: self.handles[usize::from(frame.slot)].as_ref(),
+			})
+		})
 	}
 
 	fn entry(&self, frame: api::Frame) -> Option<Entry<H>>
@@ -266,6 +210,16 @@ impl<H> Dpb<H> {
 				reference: frame.reference,
 				handle,
 			})
+	}
+
+	fn collect_frames(&self, list: &api::FrameList) -> Vec<Entry<H>>
+	where
+		H: Clone,
+	{
+		list.frames[..list.len]
+			.iter()
+			.filter_map(|&frame| self.entry(frame))
+			.collect()
 	}
 
 	/// All pictures held by the DPB. A missing handle is omitted.
@@ -289,9 +243,7 @@ impl<H> Dpb<H> {
 			.collect()
 	}
 
-	/// Applies 8.3.2 and C.5.2.2 before allocating a picture. Handles are
-	/// resolved against the pre-transition slot map before the core releases
-	/// any frame, preserving every output slot and its order.
+	/// Applies 8.3.2 and C.5.2.2 before allocating a picture.
 	pub fn prepare_picture(
 		&mut self,
 		picture: Picture,
@@ -302,15 +254,8 @@ impl<H> Dpb<H> {
 	where
 		H: Clone,
 	{
-		let before = self.entries();
-		let sequence = api::dpb_sequence(sps.clone(), header.curr_rps_idx).map_err(error)?;
-		let (rps, slots) = self
-			.core
-			.prepare(picture.nalu_type, poc, header, &sequence)
-			.map_err(error)?;
-		let output = listed(&slots)
-			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
-			.collect();
+		let (rps, frames) = self.core.prepare_sps(picture.nalu_type, poc, header, sps)?;
+		let output = self.collect_frames(&frames);
 		self.release();
 		Ok((RefPicSet::from_core(&rps), output))
 	}
@@ -325,11 +270,8 @@ impl<H> Dpb<H> {
 	where
 		H: Clone,
 	{
-		let before = self.entries();
-		let slots = self.core.lost_irap();
-		let output = listed(&slots)
-			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
-			.collect();
+		let frames = self.core.lose_irap_frames();
+		let output = self.collect_frames(&frames);
 		self.release();
 		output
 	}
@@ -340,11 +282,8 @@ impl<H> Dpb<H> {
 	where
 		H: Clone,
 	{
-		let before = self.entries();
-		let slots = self.core.flush();
-		let output = listed(&slots)
-			.filter_map(|slot| before.iter().find(|entry| entry.slot == slot).cloned())
-			.collect();
+		let frames = self.core.flush_frames();
+		let output = self.collect_frames(&frames);
 		self.release();
 		output
 	}
@@ -355,29 +294,20 @@ impl<H> Dpb<H> {
 	where
 		H: Clone,
 	{
-		let lists = self.core.lists(&rps.to_core()?, header).map_err(error)?;
+		let lists = self.core.lists(&rps.to_core()?, header)?;
 		Ok(lists.map(|list| {
-			listed(&list)
-				.map(|slot| self.core_frame(slot).and_then(|frame| self.entry(frame)))
+			list.slots[..list.len]
+				.iter()
+				.copied()
+				.map(|slot| self.core.frame_by_slot(slot).and_then(|frame| self.entry(frame)))
 				.collect()
 		}))
 	}
 
-	fn core_frame(&self, slot: u8) -> Option<api::Frame> {
-		(0..self.len())
-			.filter_map(|index| self.core.frame(index))
-			.find(|frame| frame.slot == slot)
-	}
-
 	fn release(&mut self) {
-		let mut held = [false; SLOTS];
-		for index in 0..self.len() {
-			if let Some(frame) = self.core.frame(index) {
-				held[usize::from(frame.slot)] = true;
-			}
-		}
-		for (handle, keep) in self.handles.iter_mut().zip(held) {
-			if !keep {
+		let held = self.core.held_mask();
+		for (slot, handle) in self.handles.iter_mut().enumerate() {
+			if held & (1u32 << slot) == 0 {
 				*handle = None;
 			}
 		}
@@ -400,9 +330,8 @@ impl<H> Dpb<H> {
 	where
 		H: Clone,
 	{
-		let before = self.entries();
-		let slot = self.core.bump()?;
-		let entry = before.into_iter().find(|entry| entry.slot == slot);
+		let frame = self.core.bump_frame()?;
+		let entry = self.entry(frame);
 		self.release();
 		entry
 	}
@@ -418,36 +347,12 @@ impl<H: Clone> Dpb<H> {
 	/// Stores a decoded picture and returns every picture immediately bumped by
 	/// its reorder and latency limits, in the core's output order.
 	pub fn store_picture(&mut self, picture: Picture, handle: H) -> Result<Vec<Entry<H>>, Error> {
-		let before = self.entries();
-		let (slot, slots) = self
+		let (slot, frames) = self
 			.core
-			.store(picture.pic_order_cnt_val, picture.pic_output_flag)
-			.map_err(error)?;
-		self.handles[usize::from(slot)] = Some(handle.clone());
-		let current = Entry {
-			slot,
-			poc: picture.pic_order_cnt_val,
-			reference: Reference::ShortTerm,
-			handle,
-		};
-		let output = listed(&slots)
-			.filter_map(|slot| {
-				if slot == current.slot {
-					Some(current.clone())
-				} else {
-					before.iter().find(|entry| entry.slot == slot).cloned()
-				}
-			})
-			.collect();
+			.store_frames(picture.pic_order_cnt_val, picture.pic_output_flag)?;
+		self.handles[usize::from(slot)] = Some(handle);
+		let output = self.collect_frames(&frames);
 		self.release();
 		Ok(output)
-	}
-}
-
-fn error(fault: api::Fault) -> Error {
-	match fault {
-		api::Fault::MissingReference => Error::MissingReference,
-		api::Fault::Range => Error::Range,
-		api::Fault::Capacity => Error::Capacity,
 	}
 }

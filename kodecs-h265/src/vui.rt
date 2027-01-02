@@ -141,6 +141,34 @@ pub struct Vui {
 }
 
 impl Vui {
+    pub(crate) fn copy(&self) -> Result<Vui, ParseError>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Vui {
+            aspect_ratio_info_present_flag: self.aspect_ratio_info_present_flag,
+            aspect_ratio_idc: self.aspect_ratio_idc,
+            sar_width: self.sar_width,
+            sar_height: self.sar_height,
+            overscan_info_present_flag: self.overscan_info_present_flag,
+            overscan_appropriate_flag: self.overscan_appropriate_flag,
+            chroma_loc_info_present_flag: self.chroma_loc_info_present_flag,
+            chroma_sample_loc_type_top_field: self.chroma_sample_loc_type_top_field,
+            chroma_sample_loc_type_bottom_field: self.chroma_sample_loc_type_bottom_field,
+            neutral_chroma_indication_flag: self.neutral_chroma_indication_flag,
+            field_seq_flag: self.field_seq_flag,
+            frame_field_info_present_flag: self.frame_field_info_present_flag,
+            default_display_window: self.default_display_window,
+            timing: self.timing,
+            hrd: match &self.hrd {
+                Some(it) => Some(it.copy()?),
+                None => None,
+            },
+            bitstream_restriction: self.bitstream_restriction,
+            video_signal: self.video_signal,
+            hrd_parameters: self.hrd_parameters.copy()?,
+        })
+    }
+
     /// What is inferred without a VUI (E.3.1).
     pub(crate) fn inferred() -> Result<Vui, ParseError>
         ensures { (it : _) → result ≡ Ok it → specs.HrdWithin it.hrd_parameters }

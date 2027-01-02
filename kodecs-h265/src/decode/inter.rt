@@ -1,5 +1,6 @@
 //! Inter prediction of the coding units of a picture (8.5.3): the vectors of each prediction unit, and its samples from other pictures.
 
+use crate::dpb::{self, Reference};
 use crate::error::{ensure, ParseError};
 use crate::slice::{SliceHeader, SliceType};
 
@@ -188,6 +189,87 @@ impl InterSlice {
     }
 }
 
+/// Reference frames indexed by DPB slot (`0..17`).
+#[derive(Clone, Copy, Drop)]
+pub struct FrameSlots<'a> {
+    pub slots: [Option<&'a InterFrame>; 17],
+}
+
+impl<'a> FrameSlots<'a> {
+    pub fn empty() -> FrameSlots<'a> {
+        FrameSlots { slots: [None; 17] }
+    }
+
+    pub fn with(mut self, slot: usize, frame: &'a InterFrame) -> FrameSlots<'a> {
+        if slot < 17 {
+            self.slots[slot] = Some(frame);
+        }
+        self
+    }
+}
+
+/// What a slice predicts from, resolving references through DPB slot indices.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct SliceRefs {
+    pub(crate) slice: InterSlice,
+    pub(crate) lists: [[u8; 16]; 2],
+    pub(crate) counts: [u8; 2],
+    pub(crate) collocated: Option<u8>,
+}
+
+impl SliceRefs {
+    pub(crate) fn from_dpb(
+        picture: &Picture,
+        header: &SliceHeader,
+        poc: i32,
+        dpb_core: &dpb::Core,
+        rps: &dpb::RefPicSet,
+    ) -> Result<SliceRefs, Result<ParseError, dpb::Fault>> {
+        let raw_lists = match dpb_core.lists(rps, header) {
+            Ok(lists) => lists,
+            Err(fault) => return Err(Err(fault)),
+        };
+        let mut said = Lists {
+            counts: [0; 2],
+            entries: [[crate::decode::mvp::Entry { order: 0, is_long: false }; 16]; 2],
+        };
+        let mut slot_lists = [[0u8; 16]; 2];
+        let mut counts = [0u8; 2];
+        'lists: for list in 0..2usize {
+            let len = raw_lists[list].len;
+            if len > 16 {
+                return Err(Ok(ParseError::Invalid("num_ref_idx_active_minus1")));
+            }
+            said.counts[list] = len as u8;
+            counts[list] = len as u8;
+            'entries: for i in 0..len {
+                let slot = raw_lists[list].slots[i];
+                let Some(frame) = dpb_core.frame_by_slot(slot) else {
+                    return Err(Ok(ParseError::Invalid("RefPicList")));
+                };
+                said.entries[list][i] = crate::decode::mvp::Entry {
+                    order: frame.poc,
+                    is_long: frame.reference == Reference::LongTerm,
+                };
+                slot_lists[list][i] = slot;
+            }
+        }
+        let slice = match InterSlice::new(picture, header, said, poc) {
+            Ok(slice) => slice,
+            Err(error) => return Err(Ok(error)),
+        };
+        let collocated = if header.temporal_mvp_enabled_flag && counts[0] > 0 {
+            let second = counts[1] > 0 && !header.collocated_from_l0_flag;
+            let list = second as usize;
+            let idx = header.collocated_ref_idx as usize;
+            if idx < counts[list] as usize && idx < 16 { Some(slot_lists[list][idx]) } else { None }
+        } else {
+            None
+        };
+        Ok(SliceRefs { slice, lists: slot_lists, counts, collocated })
+    }
+}
+
 /// A prediction unit in the picture, with what it is predicted from.
 #[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub struct Located {
@@ -368,6 +450,44 @@ impl Inter {
             ensure(done, "coding_unit")?;
         }
         frame.extended = false;
+        Ok(())
+    }
+
+    /// Predicts every inter coding unit of `ctu` into `frame`, reading reference pictures from `slots`.
+    pub(crate) fn predict_ctu(
+        &mut self,
+        refs: &SliceRefs,
+        ctu: &Ctu,
+        frame: &mut InterFrame,
+        slots: &FrameSlots<'_>,
+    ) -> Result<(), ParseError> {
+        let collocated = match refs.collocated {
+            Some(slot) if (slot as usize) < 17 => slots.slots[slot as usize],
+            _ => None,
+        };
+        let unit_count = ctu.coding_units().len();
+        'units: for coding_unit in 0..unit_count {
+            'parts: for part in 0..4usize {
+                let Some(located) = self.locate(&refs.slice, ctu, coding_unit, part, frame, collocated)? else {
+                    break;
+                };
+                let first = match located.prediction.sources[0] {
+                    Some(source) if source.index < refs.counts[0] => {
+                        let slot = refs.lists[0][(source.index & 15) as usize];
+                        if (slot as usize) < 17 { slots.slots[slot as usize] } else { None }
+                    }
+                    _ => None,
+                };
+                let second = match located.prediction.sources[1] {
+                    Some(source) if source.index < refs.counts[1] => {
+                        let slot = refs.lists[1][(source.index & 15) as usize];
+                        if (slot as usize) < 17 { slots.slots[slot as usize] } else { None }
+                    }
+                    _ => None,
+                };
+                self.sample(&refs.slice, located, frame, first, second)?;
+            }
+        }
         Ok(())
     }
 }

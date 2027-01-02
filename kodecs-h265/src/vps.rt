@@ -122,6 +122,38 @@ pub struct Vps {
 }
 
 impl Vps {
+    pub(crate) fn copy(&self) -> Result<Vps, ParseError> {
+        let mut hrd_parameters = Vec::new();
+        if hrd_parameters.try_reserve_exact(self.hrd_parameters.len()).is_err() {
+            return Err(ParseError::OutOfMemory);
+        }
+        'hrds: for i in 0..self.hrd_parameters.len() {
+            if hrd_parameters.try_push(self.hrd_parameters[i].copy()?).is_err() {
+                return Err(ParseError::OutOfMemory);
+            }
+        }
+        Ok(Vps {
+            video_parameter_set_id: self.video_parameter_set_id,
+            base_layer_internal_flag: self.base_layer_internal_flag,
+            base_layer_available_flag: self.base_layer_available_flag,
+            max_layers_minus1: self.max_layers_minus1,
+            max_sub_layers_minus1: self.max_sub_layers_minus1,
+            temporal_id_nesting_flag: self.temporal_id_nesting_flag,
+            profile_tier_level: self.profile_tier_level,
+            sub_layer_ordering_info_present_flag: self.sub_layer_ordering_info_present_flag,
+            max_dec_pic_buffering_minus1: self.max_dec_pic_buffering_minus1,
+            max_num_reorder_pics: self.max_num_reorder_pics,
+            max_latency_increase_plus1: self.max_latency_increase_plus1,
+            max_layer_id: self.max_layer_id,
+            num_layer_sets_minus1: self.num_layer_sets_minus1,
+            timing: self.timing,
+            hrd_layer_set_idx: crate::error::copied(&self.hrd_layer_set_idx)?,
+            cprms_present_flag: crate::error::copied(&self.cprms_present_flag)?,
+            hrd_parameters,
+            extension_flag: self.extension_flag,
+        })
+    }
+
     /// Reads a whole NAL unit.
     pub fn parse(nalu: &Nalu<'_>) -> Result<Vps, ParseError>
         ensures within { (it : _) → result ≡ Ok it → specs.VpsWithin it }

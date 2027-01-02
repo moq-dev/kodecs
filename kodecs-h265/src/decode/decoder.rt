@@ -1,0 +1,954 @@
+//! [`Decoder`]: Annex B access units in, decoded pictures out in output order.
+
+use crate::dpb::{self, MAX_FRAMES};
+use crate::error::{ensure, ParseError};
+use crate::nal::{self, Nalu, Units};
+use crate::parser::{ParsedUnit, Parser};
+use crate::poc::{PocOutput, PocTracker, PocUpdate};
+use crate::pps::Pps;
+use crate::rps::ShortTermRefPicSet;
+use crate::slice::SliceHeader;
+use crate::sps::{Point, Rect, Sps};
+
+use super::ctu::Ctu;
+use super::filter::Filter;
+use super::inter::{FrameSlots, Inter, InterFrame, SliceRefs};
+use super::reconstruct::Reconstruction;
+use super::slice::{Picture, SliceData};
+
+/// The largest NAL unit a [`Decoder`] takes: far more than any picture of level 6.2 needs.
+pub const MAX_NAL_BYTES: usize = 1 << 26;
+
+/// Why a [`Decoder`] refuses a stream, or lost a picture.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub enum DecodeError {
+    /// The syntax is malformed or over a budget.
+    Parse(ParseError),
+    /// The stream needs something outside of the decoder's scope.
+    Unsupported(&'static str),
+    /// The decoded picture buffer lacks a reference picture, or can't hold what the stream asks.
+    Dpb(dpb::Fault),
+    /// The access unit ended before all of its picture came.
+    Incomplete,
+}
+
+fn from_parse(error: ParseError) -> DecodeError {
+    match error {
+        ParseError::Unsupported(what) => DecodeError::Unsupported(what),
+        other => DecodeError::Parse(other),
+    }
+}
+
+fn from_dpb(error: dpb::Fault) -> DecodeError {
+    DecodeError::Dpb(error)
+}
+
+/// What came of an access unit that [`Decoder`] took.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct AccessUnit {
+    /// Whether the unit held slices, and so a picture, rather than only parameter sets or the like.
+    pub picture: bool,
+    /// Why the unit's picture is lost, if it is: it never comes out.
+    pub lost: Option<DecodeError>,
+}
+
+/// Where an output picture's samples live when an access unit finishes.
+#[derive(Clone, Copy, Drop)]
+pub enum OutputSource {
+    /// The frame decoded during this access unit.
+    Current,
+    /// An existing frame held in this DPB slot before the access unit's updates are applied.
+    DpbSlot(u8),
+}
+
+/// One picture ready for output.
+#[derive(Clone, Copy, Drop)]
+pub struct OutputPic {
+    pub source: OutputSource,
+    pub shown: Rect,
+    pub tag: u64,
+}
+
+const MAX_OUTPUTS: usize = 18;
+const ZERO_RECT: Rect = Rect { min: Point { x: 0, y: 0 }, max: Point { x: 0, y: 0 } };
+const NO_OUTPUT: OutputPic = OutputPic { source: OutputSource::DpbSlot(0), shown: ZERO_RECT, tag: 0 };
+
+/// Output queue additions and DPB handle-table updates produced by one access unit or `flush`.
+#[derive(Clone, Copy, Drop)]
+pub struct CommitOps {
+    pub len: usize,
+    pub outputs: [OutputPic; MAX_OUTPUTS],
+    /// DPB slot into which the current decoded frame was stored and remains live.
+    pub stored_slot: Option<u8>,
+    /// Bitmask of DPB slots that remain live after the operation.
+    pub live_mask: u32,
+}
+
+impl CommitOps {
+    fn empty() -> CommitOps {
+        CommitOps { len: 0, outputs: [NO_OUTPUT; MAX_OUTPUTS], stored_slot: None, live_mask: 0 }
+    }
+
+    fn push_list(&mut self, list: &dpb::FrameList, meta: &[SlotMeta; 17]) {
+        'frames: for &frame in list.as_slice() {
+            let slot = frame.slot as usize;
+            if slot < 17 && self.len < MAX_OUTPUTS {
+                let m = meta[slot];
+                let source = if m.is_current { OutputSource::Current } else { OutputSource::DpbSlot(frame.slot) };
+                self.outputs[self.len] = OutputPic { source, shown: m.shown, tag: m.tag };
+                self.len += 1;
+            }
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    fn finalize(&mut self, dpb_core: &dpb::Core, meta: &[SlotMeta; 17]) {
+        self.live_mask = dpb_core.held_mask();
+        self.stored_slot = None;
+        'slots: for slot in 0..17usize {
+            if self.live_mask & (1u32 << slot as u32) != 0 && meta[slot].is_current {
+                self.stored_slot = Some(slot as u8);
+            }
+        }
+    }
+}
+
+/// Result of [`Decoder::start_access_unit`].
+#[derive(Clone, Copy, Drop)]
+pub enum StartAction {
+    /// The access unit completed without starting a new picture.
+    Done(Result<AccessUnit, DecodeError>, CommitOps),
+    /// A picture is starting and needs a writable [`InterFrame`] for `poc`.
+    /// When `reset_pool` is true, cached frames from the previous grid must be dropped first.
+    NeedFrame { poc: i32, reset_pool: bool },
+}
+
+/// Per-slot metadata mirrored alongside [`dpb::Core`].
+#[derive(Clone, Copy, Drop)]
+struct SlotMeta {
+    shown: Rect,
+    tag: u64,
+    is_current: bool,
+}
+
+const NO_META: SlotMeta = SlotMeta { shown: ZERO_RECT, tag: 0, is_current: false };
+
+/// What every slice segment of a picture has in common with its first (7.4.2.2 and 7.4.7.1).
+#[derive(Clone, Copy, Drop)]
+struct Identity {
+    nalu_type: u8,
+    temporal_id: u8,
+    pic_parameter_set_id: u8,
+    sps_gen: u64,
+    pps_gen: u64,
+    no_output_of_prior_pics_flag: bool,
+    pic_output_flag: bool,
+    pic_order_cnt_lsb: u16,
+    short_term_ref_pic_set_sps_flag: bool,
+    short_term_ref_pic_set_idx: u8,
+    curr_rps_idx: u8,
+    short_term_ref_pic_set: ShortTermRefPicSet,
+    num_long_term_sps: u8,
+    num_long_term_pics: u8,
+    poc_lsb_lt: [u32; 16],
+    used_by_curr_pic_lt: [bool; 16],
+    delta_poc_msb_present_flag: [bool; 16],
+    delta_poc_msb_cycle_lt: [u32; 16],
+    temporal_mvp_enabled_flag: bool,
+}
+
+impl Identity {
+    fn from_first(nalu: &Nalu<'_>, header: &SliceHeader, sps_gen: u64, pps_gen: u64) -> Identity {
+        Identity {
+            nalu_type: nalu.kind(),
+            temporal_id: nalu.temporal_id(),
+            pic_parameter_set_id: header.pic_parameter_set_id,
+            sps_gen,
+            pps_gen,
+            no_output_of_prior_pics_flag: header.no_output_of_prior_pics_flag,
+            pic_output_flag: header.pic_output_flag,
+            pic_order_cnt_lsb: header.pic_order_cnt_lsb,
+            short_term_ref_pic_set_sps_flag: header.short_term_ref_pic_set_sps_flag,
+            short_term_ref_pic_set_idx: header.short_term_ref_pic_set_idx,
+            curr_rps_idx: header.curr_rps_idx,
+            short_term_ref_pic_set: header.short_term_ref_pic_set,
+            num_long_term_sps: header.num_long_term_sps,
+            num_long_term_pics: header.num_long_term_pics,
+            poc_lsb_lt: header.poc_lsb_lt,
+            used_by_curr_pic_lt: header.used_by_curr_pic_lt,
+            delta_poc_msb_present_flag: header.delta_poc_msb_present_flag,
+            delta_poc_msb_cycle_lt: header.delta_poc_msb_cycle_lt,
+            temporal_mvp_enabled_flag: header.temporal_mvp_enabled_flag,
+        }
+    }
+
+    fn check(&self, nalu: &Nalu<'_>, header: &SliceHeader, sps_gen: u64, pps_gen: u64) -> Result<(), ParseError> {
+        ensure(nalu.kind() == self.nalu_type, "nal_unit_type")?;
+        ensure(nalu.temporal_id() == self.temporal_id, "nuh_temporal_id_plus1")?;
+        ensure(header.pic_parameter_set_id == self.pic_parameter_set_id, "slice_pic_parameter_set_id")?;
+        ensure(sps_gen == self.sps_gen, "seq_parameter_set_rbsp")?;
+        ensure(pps_gen == self.pps_gen, "pic_parameter_set_rbsp")?;
+        ensure(header.no_output_of_prior_pics_flag == self.no_output_of_prior_pics_flag, "no_output_of_prior_pics_flag")?;
+        if header.dependent_slice_segment_flag {
+            return Ok(());
+        }
+        ensure(header.pic_output_flag == self.pic_output_flag, "pic_output_flag")?;
+        ensure(header.pic_order_cnt_lsb == self.pic_order_cnt_lsb, "slice_pic_order_cnt_lsb")?;
+        let (set, wanted) = (&header.short_term_ref_pic_set, &self.short_term_ref_pic_set);
+        ensure(
+            header.short_term_ref_pic_set_sps_flag == self.short_term_ref_pic_set_sps_flag
+                && header.short_term_ref_pic_set_idx == self.short_term_ref_pic_set_idx
+                && header.curr_rps_idx == self.curr_rps_idx
+                && set.num_negative_pics == wanted.num_negative_pics
+                && set.num_positive_pics == wanted.num_positive_pics
+                && set.used_by_curr_pic_s0 == wanted.used_by_curr_pic_s0
+                && set.used_by_curr_pic_s1 == wanted.used_by_curr_pic_s1
+                && set.delta_poc_s0 == wanted.delta_poc_s0
+                && set.delta_poc_s1 == wanted.delta_poc_s1,
+            "short_term_ref_pic_set",
+        )?;
+        ensure(
+            header.num_long_term_sps == self.num_long_term_sps
+                && header.num_long_term_pics == self.num_long_term_pics
+                && header.poc_lsb_lt == self.poc_lsb_lt
+                && header.used_by_curr_pic_lt == self.used_by_curr_pic_lt
+                && header.delta_poc_msb_present_flag == self.delta_poc_msb_present_flag
+                && header.delta_poc_msb_cycle_lt == self.delta_poc_msb_cycle_lt,
+            "long_term_ref_pics",
+        )?;
+        ensure(header.temporal_mvp_enabled_flag == self.temporal_mvp_enabled_flag, "slice_temporal_mvp_enabled_flag")
+    }
+}
+
+/// The picture of the access unit that is being decoded.
+#[derive(Clone, Copy, Drop)]
+struct Current {
+    identity: Identity,
+    described: dpb::Picture,
+    sets: dpb::RefPicSet,
+    references: Option<SliceRefs>,
+    shown: Rect,
+    tag: u64,
+}
+
+/// How far an access unit is.
+#[derive(Clone, Copy, Drop)]
+struct Progress {
+    tag: u64,
+    picture: bool,
+    irap: bool,
+    skipped: bool,
+    ended: bool,
+    current: Option<Current>,
+    lost: Option<DecodeError>,
+    failed: Option<DecodeError>,
+}
+
+impl Progress {
+    fn new(tag: u64) -> Progress {
+        Progress {
+            tag,
+            picture: false,
+            irap: false,
+            skipped: false,
+            ended: false,
+            current: None,
+            lost: None,
+            failed: None,
+        }
+    }
+
+    fn fail(&mut self, error: DecodeError) {
+        if self.failed.is_none() {
+            self.failed = Some(error);
+        }
+        self.current = None;
+    }
+
+    fn result(&self) -> Result<AccessUnit, DecodeError> {
+        match self.failed {
+            Some(error) => Err(error),
+            None => Ok(AccessUnit { picture: self.picture, lost: self.lost }),
+        }
+    }
+}
+
+/// Reused across pictures on the same grid, including after a lost or incomplete picture.
+#[derive(Drop)]
+struct Buffers {
+    picture: Picture,
+    inter: Inter,
+    reconstruction: Reconstruction,
+    filter: Filter,
+    unit: Ctu,
+}
+
+impl Buffers {
+    fn new(sps: &Sps, pps: &Pps) -> Result<Buffers, ParseError> {
+        let picture = Picture::new(sps, pps)?;
+        Ok(Buffers {
+            inter: super::inter::inter(&picture)?,
+            reconstruction: Reconstruction::new(sps, pps)?,
+            filter: super::filter::filter(&picture)?,
+            unit: Ctu::new()?,
+            picture,
+        })
+    }
+
+    fn restart(&mut self, sps: &Sps, pps: &Pps) -> Result<bool, ParseError> {
+        if !self.picture.restart_ref(sps, pps)? {
+            return Ok(false);
+        }
+        self.inter.restart();
+        self.reconstruction.restart_ref(sps, pps);
+        self.filter.restart(&self.picture);
+        Ok(true)
+    }
+}
+
+/// State saved between [`Decoder::start_access_unit`] and [`Decoder::finish_access_unit`].
+#[derive(Drop)]
+struct Pending {
+    unit: Progress,
+    nalu_start: usize,
+    rest_start: usize,
+    checkpoint_needed: bool,
+    header: SliceHeader,
+    sps_id: u8,
+    pps_id: u8,
+    sps_gen: u64,
+    pps_gen: u64,
+    nalu_kind: u8,
+    nalu_is_irap: bool,
+    poc: PocOutput,
+    update: PocUpdate,
+    count: i32,
+    shown: Rect,
+}
+
+#[derive(Drop)]
+struct Checkpoint {
+    dpb: dpb::Core,
+    meta: [SlotMeta; 17],
+    queued: usize,
+}
+
+fn starts_with_annex_b(annex_b: &[u8]) -> bool {
+    'zeros: for i in 0..annex_b.len() {
+        if annex_b[i] != 0 {
+            return i >= 2 && annex_b[i] == 1;
+        }
+    }
+    false
+}
+
+/// The proven H.265 decoder state machine: access-unit parsing, parameter-set management,
+/// POC derivation, DPB transitions, slice/CTU decoding, reconstruction, and in-loop filtering.
+#[derive(Drop)]
+pub struct Decoder {
+    parser: Parser,
+    tracker: PocTracker,
+    dpb: dpb::Core,
+    slot_meta: [SlotMeta; 17],
+    buffers: Option<Buffers>,
+    refused: Option<DecodeError>,
+    pending: Option<Pending>,
+}
+
+impl Decoder {
+    pub fn new() -> Decoder {
+        Decoder {
+            parser: Parser::new(MAX_NAL_BYTES),
+            tracker: PocTracker::new(),
+            dpb: dpb::Core::new(),
+            slot_meta: [NO_META; 17],
+            buffers: None,
+            refused: None,
+            pending: None,
+        }
+    }
+
+    fn clear_current_flags(&mut self) {
+        'slots: for i in 0..17usize {
+            self.slot_meta[i].is_current = false;
+        }
+    }
+
+    /// Ensures the active picture grid buffers exist and allocates a fresh frame for `poc`.
+    pub fn new_frame(&mut self, poc: i32) -> Result<InterFrame, ParseError> {
+        if self.buffers.is_none() {
+            let Some(pending) = &self.pending else { return Err(ParseError::Invalid("no active picture")) };
+            let (sps_id, pps_id) = (pending.sps_id, pending.pps_id);
+            let Some(sps) = self.parser.sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+            let Some(pps) = self.parser.pps(pps_id) else { return Err(ParseError::MissingPps(pps_id)) };
+            let buffers = Buffers::new(sps, pps)?;
+            self.buffers = Some(buffers);
+        }
+        let Some(buffers) = &self.buffers else { return Err(ParseError::Invalid("no active picture")) };
+        super::inter::frame(&buffers.picture, poc)
+    }
+
+    /// Begins an Annex B access unit. Processes leading non-slice NAL units and stops at the
+    /// first decodable slice segment so the caller can supply a writable [`InterFrame`] from its pool.
+    pub fn start_access_unit(&mut self, annex_b: &[u8], tag: u64) -> StartAction {
+        self.pending = None;
+        self.clear_current_flags();
+        let mut ops = CommitOps::empty();
+        if !starts_with_annex_b(annex_b) {
+            ops.finalize(&self.dpb, &self.slot_meta);
+            return StartAction::Done(Err(DecodeError::Parse(ParseError::Invalid("annex_b_start_code"))), ops);
+        }
+        let mut unit = Progress::new(tag);
+        let mut units = Units::new(annex_b);
+        'nalus: loop {
+            let before_left = units.left();
+            match units.next(MAX_NAL_BYTES) {
+                Ok(Some(nalu)) => {
+                    let kind = nalu.kind();
+                    if nalu.layer() != 0 || kind == nal::VPS {
+                        continue;
+                    }
+                    if !nalu.is_slice() {
+                        self.non_slice(&nalu, &mut unit);
+                        continue;
+                    }
+                    unit.picture = true;
+                    if unit.ended {
+                        unit.irap |= nalu.is_irap();
+                        unit.fail(DecodeError::Parse(ParseError::Invalid("slice segment after the end of its sequence")));
+                        continue;
+                    }
+                    if unit.current.is_none() && unit.lost.is_none() && self.dpb.should_skip_rasl(kind) {
+                        match self.refused {
+                            Some(error) => unit.fail(error),
+                            None => unit.skipped = true,
+                        }
+                        continue;
+                    }
+                    unit.irap |= nalu.is_irap();
+                    if unit.lost.is_some() || unit.failed.is_some() {
+                        unit.current = None;
+                        continue;
+                    }
+                    if unit.skipped {
+                        unit.lost = Some(DecodeError::Parse(ParseError::Invalid("nal_unit_type")));
+                        continue;
+                    }
+                    let rest_left = units.left();
+                    let nalu_start = annex_b.len().saturating_sub(before_left);
+                    let rest_start = annex_b.len().saturating_sub(rest_left);
+                    let checkpoint_needed = !nalu.is_irap() && rest_left != 0;
+                    match self.prepare_first_slice(&nalu, unit, nalu_start, rest_start, checkpoint_needed) {
+                        Ok((poc, reset_pool, pending)) => {
+                            self.pending = Some(pending);
+                            return StartAction::NeedFrame { poc, reset_pool };
+                        }
+                        Err(error) => {
+                            match error {
+                                DecodeError::Unsupported(what) => unit.fail(DecodeError::Unsupported(what)),
+                                other => {
+                                    unit.lost = Some(other);
+                                    unit.current = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    unit.fail(from_parse(error));
+                    break;
+                }
+            }
+        }
+        self.finish_irap(&mut unit, &mut ops);
+        ops.finalize(&self.dpb, &self.slot_meta);
+        StartAction::Done(unit.result(), ops)
+    }
+
+    /// Completes an access unit when allocating grid buffers or a new [`InterFrame`] failed.
+    /// On OOM, commits the derived POC transition without mutating the DPB, then scans remaining NAL units.
+    pub fn finish_after_frame_error(
+        &mut self,
+        annex_b: &[u8],
+        error: ParseError,
+    ) -> (Result<AccessUnit, DecodeError>, CommitOps) {
+        let mut ops = CommitOps::empty();
+        let Some(pending) = self.pending.take() else {
+            ops.finalize(&self.dpb, &self.slot_meta);
+            return (Err(DecodeError::Incomplete), ops);
+        };
+        if error == ParseError::OutOfMemory {
+            self.tracker.commit(pending.update);
+        }
+        let mut unit = pending.unit;
+        match from_parse(error) {
+            DecodeError::Unsupported(what) => unit.fail(DecodeError::Unsupported(what)),
+            other => {
+                unit.lost = Some(other);
+                unit.current = None;
+            }
+        }
+        let rest = if pending.rest_start <= annex_b.len() { &annex_b[pending.rest_start..] } else { &[] };
+        let mut units = Units::new(rest);
+        'nalus: loop {
+            match units.next(MAX_NAL_BYTES) {
+                Ok(Some(nalu)) => {
+                    let kind = nalu.kind();
+                    if nalu.layer() != 0 || kind == nal::VPS {
+                        continue;
+                    }
+                    if !nalu.is_slice() {
+                        self.non_slice(&nalu, &mut unit);
+                    } else {
+                        unit.picture = true;
+                        unit.irap |= nalu.is_irap();
+                        if unit.ended {
+                            unit.fail(DecodeError::Parse(ParseError::Invalid("slice segment after the end of its sequence")));
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    unit.fail(from_parse(error));
+                    break;
+                }
+            }
+        }
+        self.finish_irap(&mut unit, &mut ops);
+        ops.finalize(&self.dpb, &self.slot_meta);
+        (unit.result(), ops)
+    }
+
+    /// Completes an access unit into `frame`, reading reference pictures from `slots`.
+    pub fn finish_access_unit(
+        &mut self,
+        annex_b: &[u8],
+        frame: &mut InterFrame,
+        slots: &FrameSlots<'_>,
+    ) -> (Result<AccessUnit, DecodeError>, CommitOps) {
+        let mut ops = CommitOps::empty();
+        let Some(pending) = self.pending.take() else {
+            ops.finalize(&self.dpb, &self.slot_meta);
+            return (Err(DecodeError::Incomplete), ops);
+        };
+        let mut unit = pending.unit;
+        let slice_src = if pending.nalu_start <= annex_b.len() { &annex_b[pending.nalu_start..] } else { &[] };
+        let mut units = Units::new(slice_src);
+        let first_nalu = match units.next(MAX_NAL_BYTES) {
+            Ok(Some(nalu)) => nalu,
+            Ok(None) => {
+                ops.finalize(&self.dpb, &self.slot_meta);
+                return (Err(DecodeError::Incomplete), ops);
+            }
+            Err(error) => {
+                ops.finalize(&self.dpb, &self.slot_meta);
+                return (Err(from_parse(error)), ops);
+            }
+        };
+        let mut checkpoint = if pending.checkpoint_needed {
+            Some(Checkpoint { dpb: self.dpb.copy(), meta: self.slot_meta, queued: ops.len })
+        } else {
+            None
+        };
+        match self.start_and_decode_first(&first_nalu, pending, frame, slots, &mut ops) {
+            Ok(current) => {
+                unit.current = Some(current);
+            }
+            Err(DecodeError::Unsupported(what)) => unit.fail(DecodeError::Unsupported(what)),
+            Err(error) => {
+                unit.lost = Some(error);
+                unit.current = None;
+            }
+        }
+        if unit.lost == Some(DecodeError::Parse(ParseError::OutOfMemory)) {
+            if let Some(saved) = checkpoint.take() {
+                self.dpb = saved.dpb;
+                self.slot_meta = saved.meta;
+                ops.truncate(saved.queued);
+            }
+        }
+        'nalus: loop {
+            match units.next(MAX_NAL_BYTES) {
+                Ok(Some(nalu)) => {
+                    self.later_nalu(&nalu, &mut unit, frame, slots, &mut ops);
+                    if unit.lost == Some(DecodeError::Parse(ParseError::OutOfMemory)) {
+                        if let Some(saved) = checkpoint.take() {
+                            self.dpb = saved.dpb;
+                            self.slot_meta = saved.meta;
+                            ops.truncate(saved.queued);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    unit.fail(from_parse(error));
+                    break;
+                }
+            }
+        }
+        self.finish_picture(&mut unit, frame, &mut ops);
+        ops.finalize(&self.dpb, &self.slot_meta);
+        (unit.result(), ops)
+    }
+
+    /// Ends the stream, releasing every waiting picture to output and resetting POC state.
+    pub fn flush(&mut self) -> CommitOps {
+        self.pending = None;
+        self.clear_current_flags();
+        let mut ops = CommitOps::empty();
+        let flushed = self.dpb.flush_frames();
+        ops.push_list(&flushed, &self.slot_meta);
+        self.tracker.reset();
+        ops.finalize(&self.dpb, &self.slot_meta);
+        ops
+    }
+
+    fn non_slice(&mut self, nalu: &Nalu<'_>, unit: &mut Progress) {
+        match self.parser.parse_unit(nalu, nalu.data().len()) {
+            Ok(ParsedUnit::EndOfSequence) => {
+                unit.ended = true;
+                self.tracker.end_of_sequence();
+            }
+            Ok(ParsedUnit::EndOfBitstream) => {
+                unit.ended = true;
+                self.tracker.end_of_bitstream();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if unit.failed.is_none() {
+                    unit.failed = Some(from_parse(error));
+                }
+            }
+        }
+    }
+
+    fn prepare_first_slice(
+        &mut self,
+        nalu: &Nalu<'_>,
+        unit: Progress,
+        nalu_start: usize,
+        rest_start: usize,
+        checkpoint_needed: bool,
+    ) -> Result<(i32, bool, Pending), DecodeError> {
+        let (header, sps_id, pps_id, sps_gen, pps_gen) = match self.parser.parse_slice_full(nalu) {
+            Ok(parsed) => parsed,
+            Err(error) => return Err(from_parse(error)),
+        };
+        if !header.first_slice_segment_in_pic_flag {
+            return Err(DecodeError::Incomplete);
+        }
+        let (log2_poc, shown) = {
+            let Some(sps) = self.parser.sps(sps_id) else {
+                return Err(DecodeError::Parse(ParseError::MissingSps(sps_id)));
+            };
+            (sps.log2_max_pic_order_cnt_lsb_minus4, sps.visible_rectangle())
+        };
+        let (poc, update) = match self.tracker.derive(nalu, &header, log2_poc) {
+            Ok(derived) => derived,
+            Err(error) => return Err(from_parse(error)),
+        };
+        let Ok(count) = i32::try_from(poc.pic_order_cnt) else {
+            return Err(DecodeError::Parse(ParseError::Invalid("PicOrderCntVal")));
+        };
+        let reset_pool = match self.prepare_buffers(sps_id, pps_id) {
+            Ok(reset) => reset,
+            Err(error) => {
+                if error == ParseError::OutOfMemory {
+                    self.tracker.commit(update);
+                }
+                return Err(from_parse(error));
+            }
+        };
+        let pending = Pending {
+            unit,
+            nalu_start,
+            rest_start,
+            checkpoint_needed,
+            header,
+            sps_id,
+            pps_id,
+            sps_gen,
+            pps_gen,
+            nalu_kind: nalu.kind(),
+            nalu_is_irap: nalu.is_irap(),
+            poc,
+            update,
+            count,
+            shown,
+        };
+        Ok((count, reset_pool, pending))
+    }
+
+    fn prepare_buffers(&mut self, sps_id: u8, pps_id: u8) -> Result<bool, ParseError> {
+        let Some(sps) = self.parser.sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+        let Some(pps) = self.parser.pps(pps_id) else { return Err(ParseError::MissingPps(pps_id)) };
+        super::scope::check_sps(sps)?;
+        super::scope::check_pps(sps, pps)?;
+        if let Some(buffers) = &mut self.buffers {
+            if buffers.restart(sps, pps)? {
+                return Ok(false);
+            }
+        }
+        // Drop incompatible storage before returning so the caller also drops pooled frames
+        // before `new_frame` allocates the new grid.
+        self.buffers = None;
+        Ok(true)
+    }
+
+    fn start_and_decode_first(
+        &mut self,
+        nalu: &Nalu<'_>,
+        pending: Pending,
+        frame: &mut InterFrame,
+        slots: &FrameSlots<'_>,
+        ops: &mut CommitOps,
+    ) -> Result<Current, DecodeError> {
+        let identity = Identity::from_first(nalu, &pending.header, pending.sps_gen, pending.pps_gen);
+        let described = dpb::Picture {
+            nalu_type: pending.nalu_kind,
+            no_rasl_output_flag: pending.poc.no_rasl_output_flag,
+            pic_order_cnt_val: pending.count,
+            no_output_of_prior_pics_flag: pending.poc.no_output_of_prior_pics_flag,
+            pic_output_flag: pending.header.pic_output_flag,
+            short_term_ref_pic_set_size_bits: 0,
+        };
+        // Prepare DPB and commit POC even if the slice payload has syntax damage,
+        // but preserve DPB references if SliceData allocation runs out of memory.
+        let unescaped = SliceData::unescape(nalu);
+        if let Err(ParseError::OutOfMemory) = &unescaped {
+            self.tracker.commit(pending.update);
+            return Err(DecodeError::Parse(ParseError::OutOfMemory));
+        }
+        let Some(sps) = self.parser.sps(pending.sps_id) else {
+            return Err(DecodeError::Parse(ParseError::MissingSps(pending.sps_id)));
+        };
+        if pending.nalu_is_irap {
+            if let Err(fault) = self.dpb.configure_sps(MAX_FRAMES, sps) {
+                return Err(from_dpb(fault));
+            }
+        }
+        let (sets, prior) = match self.dpb.prepare_sps(described.nalu_type, pending.poc, &pending.header, sps) {
+            Ok(value) => value,
+            Err(fault) => return Err(from_dpb(fault)),
+        };
+        ops.push_list(&prior, &self.slot_meta);
+        self.tracker.commit(pending.update);
+        let (bytes, escapes) = match unescaped {
+            Ok(parts) => parts,
+            Err(error) => return Err(from_parse(error)),
+        };
+        let data = SliceData::from_parts(pending.header, bytes, escapes);
+        let mut current = Current {
+            identity,
+            described,
+            sets,
+            references: None,
+            shown: pending.shown,
+            tag: pending.unit.tag,
+        };
+        self.decode_segment(&data, &mut current, frame, slots)?;
+        Ok(current)
+    }
+
+    fn later_nalu(
+        &mut self,
+        nalu: &Nalu<'_>,
+        unit: &mut Progress,
+        frame: &mut InterFrame,
+        slots: &FrameSlots<'_>,
+        ops: &mut CommitOps,
+    ) {
+        let kind = nalu.kind();
+        if nalu.layer() != 0 || kind == nal::VPS {
+            return;
+        }
+        if !nalu.is_slice() {
+            match self.parser.parse_unit(nalu, nalu.data().len()) {
+                Ok(ParsedUnit::EndOfSequence) => {
+                    self.finish_picture(unit, frame, ops);
+                    unit.ended = true;
+                    self.tracker.end_of_sequence();
+                }
+                Ok(ParsedUnit::EndOfBitstream) => {
+                    self.finish_picture(unit, frame, ops);
+                    unit.ended = true;
+                    self.tracker.end_of_bitstream();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if unit.failed.is_none() {
+                        unit.failed = Some(from_parse(error));
+                    }
+                }
+            }
+            return;
+        }
+        unit.picture = true;
+        if unit.ended {
+            unit.irap |= nalu.is_irap();
+            unit.fail(DecodeError::Parse(ParseError::Invalid("slice segment after the end of its sequence")));
+            return;
+        }
+        if unit.current.is_none() && unit.lost.is_none() && self.dpb.should_skip_rasl(kind) {
+            match self.refused {
+                Some(error) => unit.fail(error),
+                None => unit.skipped = true,
+            }
+            return;
+        }
+        unit.irap |= nalu.is_irap();
+        if unit.lost.is_some() || unit.failed.is_some() {
+            unit.current = None;
+            return;
+        }
+        let decoded = if unit.skipped {
+            Err(DecodeError::Parse(ParseError::Invalid("nal_unit_type")))
+        } else {
+            self.later_slice(nalu, &mut unit.current, frame, slots)
+        };
+        match decoded {
+            Ok(()) => {}
+            Err(DecodeError::Unsupported(what)) => unit.fail(DecodeError::Unsupported(what)),
+            Err(error) => {
+                unit.lost = Some(error);
+                unit.current = None;
+            }
+        }
+    }
+
+    fn later_slice(
+        &mut self,
+        nalu: &Nalu<'_>,
+        current: &mut Option<Current>,
+        frame: &mut InterFrame,
+        slots: &FrameSlots<'_>,
+    ) -> Result<(), DecodeError> {
+        let (header, _, _, sps_gen, pps_gen) = match self.parser.parse_slice_full(nalu) {
+            Ok(parsed) => parsed,
+            Err(error) => return Err(from_parse(error)),
+        };
+        let Some(current) = current.as_mut() else {
+            return Err(DecodeError::Incomplete);
+        };
+        if header.first_slice_segment_in_pic_flag {
+            return Err(DecodeError::Parse(ParseError::Invalid("first_slice_segment_in_pic_flag")));
+        }
+        if let Err(error) = current.identity.check(nalu, &header, sps_gen, pps_gen) {
+            return Err(from_parse(error));
+        }
+        let data = match SliceData::new(nalu, header) {
+            Ok(data) => data,
+            Err(error) => return Err(from_parse(error)),
+        };
+        self.decode_segment(&data, current, frame, slots)
+    }
+
+    fn decode_segment(
+        &mut self,
+        data: &SliceData,
+        current: &mut Current,
+        frame: &mut InterFrame,
+        slots: &FrameSlots<'_>,
+    ) -> Result<(), DecodeError> {
+        let Some(buffers) = &mut self.buffers else {
+            return Err(DecodeError::Incomplete);
+        };
+        if !data.header().dependent_slice_segment_flag {
+            let refs = match SliceRefs::from_dpb(
+                &buffers.picture,
+                data.header(),
+                current.described.pic_order_cnt_val,
+                &self.dpb,
+                &current.sets,
+            ) {
+                Ok(refs) => refs,
+                Err(Ok(parse)) => return Err(from_parse(parse)),
+                Err(Err(fault)) => return Err(from_dpb(fault)),
+            };
+            current.references = Some(refs);
+        }
+        let Some(refs) = &current.references else {
+            return Err(DecodeError::Incomplete);
+        };
+        let mut segment = match buffers.picture.segment(data) {
+            Ok(segment) => segment,
+            Err(error) => return Err(from_parse(error)),
+        };
+        let limit = buffers.picture.params().grid.len() as usize;
+        'units: for _ in 0..=limit {
+            let more = match buffers.picture.unit(&mut segment, &mut buffers.unit) {
+                Ok(more) => more,
+                Err(error) => return Err(from_parse(error)),
+            };
+            if !more {
+                break;
+            }
+            if let Err(error) = buffers.inter.predict_ctu(refs, &buffers.unit, frame, slots) {
+                return Err(from_parse(error));
+            }
+            if let Err(error) = buffers.reconstruction.unit(&buffers.unit, frame) {
+                return Err(from_parse(error));
+            }
+            if let Err(error) = buffers.filter.unit(&refs.slice, &buffers.inter, &buffers.unit) {
+                return Err(from_parse(error));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_picture(&mut self, unit: &mut Progress, frame: &mut InterFrame, ops: &mut CommitOps) {
+        if let Some(current) = unit.current.take() {
+            match self.store_picture(current, frame, ops) {
+                Ok(()) => {
+                    if unit.irap {
+                        unit.irap = false;
+                        self.refused = None;
+                    }
+                }
+                Err(error) => unit.lost = Some(error),
+            }
+        }
+        self.finish_irap(unit, ops);
+    }
+
+    fn finish_irap(&mut self, unit: &mut Progress, ops: &mut CommitOps) {
+        if unit.irap {
+            unit.irap = false;
+            self.refused = match unit.failed {
+                Some(DecodeError::Unsupported(what)) => Some(DecodeError::Unsupported(what)),
+                _ => None,
+            };
+            let flushed = self.dpb.lose_irap_frames();
+            ops.push_list(&flushed, &self.slot_meta);
+        }
+    }
+
+    fn store_picture(&mut self, current: Current, frame: &mut InterFrame, ops: &mut CommitOps) -> Result<(), DecodeError> {
+        let Some(buffers) = &mut self.buffers else {
+            return Err(DecodeError::Incomplete);
+        };
+        if !buffers.picture.is_complete() {
+            return Err(DecodeError::Incomplete);
+        }
+        if let Err(error) = buffers.filter.apply(frame) {
+            return Err(from_parse(error));
+        }
+        frame.extend();
+        let (slot, output) = match self.dpb.store_frames(current.described.pic_order_cnt_val, current.described.pic_output_flag) {
+            Ok(stored) => stored,
+            Err(fault) => return Err(from_dpb(fault)),
+        };
+        if (slot as usize) < 17 {
+            self.slot_meta[slot as usize] = SlotMeta { shown: current.shown, tag: current.tag, is_current: true };
+        }
+        ops.push_list(&output, &self.slot_meta);
+        Ok(())
+    }
+}

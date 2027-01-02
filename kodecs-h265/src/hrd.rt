@@ -74,6 +74,31 @@ pub struct Hrd {
     pub sub_layers: [Option<SubLayerHrd>; MAX_SUB_LAYERS],
 }
 
+impl SubLayerHrd {
+    pub(crate) fn copy(&self) -> Result<SubLayerHrd, ParseError>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(SubLayerHrd {
+            fixed_pic_rate_general_flag: self.fixed_pic_rate_general_flag,
+            fixed_pic_rate_within_cvs_flag: self.fixed_pic_rate_within_cvs_flag,
+            elemental_duration_in_tc_minus1: self.elemental_duration_in_tc_minus1,
+            low_delay_hrd_flag: self.low_delay_hrd_flag,
+            cpb_cnt_minus1: self.cpb_cnt_minus1,
+            nal: crate::error::copied(&self.nal)?,
+            vcl: crate::error::copied(&self.vcl)?,
+        })
+    }
+}
+
+fn copy_layer(layer: &Option<SubLayerHrd>) -> Result<Option<SubLayerHrd>, ParseError>
+    ensures { (it : _) → result ≡ Ok it → it ≡ layer.now }
+{
+    match layer {
+        Some(it) => Ok(Some(it.copy()?)),
+        None => Ok(None),
+    }
+}
+
 /// What all sub-layers have in common, which an HRD can take from the one before it.
 #[derive(Clone, Copy, Drop)]
 pub(crate) struct Common {
@@ -187,6 +212,35 @@ impl Hrd {
             sub_layers[i] = Some(SubLayerHrd::read(r, &common, check)?);
         }
         Ok(Hrd::new(common, sub_layers))
+    }
+
+    pub(crate) fn copy(&self) -> Result<Hrd, ParseError>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Hrd {
+            nal_hrd_parameters_present_flag: self.nal_hrd_parameters_present_flag,
+            vcl_hrd_parameters_present_flag: self.vcl_hrd_parameters_present_flag,
+            sub_pic_hrd_params_present_flag: self.sub_pic_hrd_params_present_flag,
+            tick_divisor_minus2: self.tick_divisor_minus2,
+            du_cpb_removal_delay_increment_length_minus1: self.du_cpb_removal_delay_increment_length_minus1,
+            sub_pic_cpb_params_in_pic_timing_sei_flag: self.sub_pic_cpb_params_in_pic_timing_sei_flag,
+            dpb_output_delay_du_length_minus1: self.dpb_output_delay_du_length_minus1,
+            bit_rate_scale: self.bit_rate_scale,
+            cpb_size_scale: self.cpb_size_scale,
+            cpb_size_du_scale: self.cpb_size_du_scale,
+            initial_cpb_removal_delay_length_minus1: self.initial_cpb_removal_delay_length_minus1,
+            au_cpb_removal_delay_length_minus1: self.au_cpb_removal_delay_length_minus1,
+            dpb_output_delay_length_minus1: self.dpb_output_delay_length_minus1,
+            sub_layers: [
+                copy_layer(&self.sub_layers[0])?,
+                copy_layer(&self.sub_layers[1])?,
+                copy_layer(&self.sub_layers[2])?,
+                copy_layer(&self.sub_layers[3])?,
+                copy_layer(&self.sub_layers[4])?,
+                copy_layer(&self.sub_layers[5])?,
+                copy_layer(&self.sub_layers[6])?,
+            ],
+        })
     }
 
     pub(crate) fn try_clone(&self) -> Result<Hrd, ParseError> {

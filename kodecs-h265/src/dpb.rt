@@ -5,13 +5,17 @@
 //! follows 8.3.2, 8.3.4 and C.5.2, and is deliberately bounded to the sixteen
 //! pictures allowed by Annex A.
 
+use core::array::from_fn;
+
 use crate::poc::PocOutput;
 use crate::rps::ShortTermRefPicSet;
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
 use std::marker::Model;
 
-const MAX_FRAMES: usize = 16;
+pub const MAX_FRAMES: usize = 16;
+/// The largest active reference list in the syntax (7.4.7).
+pub const MAX_LIST: usize = 32;
 /// A full buffer and the current picture have a slot each, so no more go out at once.
 const SLOTS: usize = 17;
 
@@ -149,11 +153,68 @@ pub struct RefPicSet {
     pub lt_foll: RefSet,
 }
 
+#[non_exhaustive]
 #[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
 pub enum Fault {
     MissingReference,
     Range,
     Capacity,
+}
+
+/// Frames in output order, which are the first `len` of `frames`.
+#[derive(Clone, Copy, Drop)]
+pub struct FrameList {
+    pub len: usize,
+    pub frames: [Frame; SLOTS],
+}
+
+impl FrameList {
+    fn from_slots(before: &Frames, slots: &Fixed<u8, SLOTS>) -> FrameList {
+        let mut out = [NO_FRAME; SLOTS];
+        let mut len = 0usize;
+        'slots: for &slot in slots.as_slice() {
+            'find: for &frame in before.as_slice() {
+                if frame.slot == slot {
+                    if len < SLOTS {
+                        out[len] = frame;
+                        len += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        FrameList { len, frames: out }
+    }
+
+    pub fn as_slice(&self) -> &[Frame] {
+        if self.len < SLOTS { &self.frames[..self.len] } else { &self.frames }
+    }
+}
+
+/// A picture submitted to [`Dpb::store_picture`].
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct Picture {
+    /// The VCL NAL unit type that began the picture.
+    pub nalu_type: u8,
+    /// `NoRaslOutputFlag` derived for the picture.
+    pub no_rasl_output_flag: bool,
+    /// The derived `PicOrderCntVal`.
+    pub pic_order_cnt_val: i32,
+    /// `NoOutputOfPriorPicsFlag` derived for the picture.
+    pub no_output_of_prior_pics_flag: bool,
+    /// Whether `pic_output_flag` requests output.
+    pub pic_output_flag: bool,
+    /// The short-term RPS syntax size copied into VA's picture parameters.
+    pub short_term_ref_pic_set_size_bits: u32,
+}
+
+/// A picture and its caller-owned handle.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Entry<H> {
+    pub slot: u8,
+    pub poc: i32,
+    pub reference: Reference,
+    pub handle: H,
 }
 
 fn empty_rps() -> RefPicSet
@@ -446,18 +507,22 @@ impl Core {
         if storage == 0 || storage > MAX_FRAMES {
             return Err(Fault::Range);
         }
-        self.storage = storage;
-        self.configure_sequence(sequence)
+        self.configure_with_storage(storage, sequence)
     }
 
     fn configure_sequence(&mut self, sequence: &Sequence) -> Result<(), Fault> {
+        self.configure_with_storage(self.storage, sequence)
+    }
+
+    fn configure_with_storage(&mut self, storage: usize, sequence: &Sequence) -> Result<(), Fault> {
         let buffering = sequence.max_dec_pic_buffering_minus1 as usize + 1;
         let reorder = sequence.max_num_reorder_pics;
         if buffering > MAX_FRAMES || reorder as usize >= buffering {
             return Err(Fault::Range);
         }
+        self.storage = storage;
         // The signal triggers bumping, but a level can allow more storage.
-        self.size = sequence.max_dpb_size.max(buffering).min(self.storage.max(buffering)).min(MAX_FRAMES);
+        self.size = sequence.max_dpb_size.max(buffering).min(storage.max(buffering)).min(MAX_FRAMES);
         self.buffering = buffering;
         self.reorder = reorder;
         self.max_latency_increase_plus1 = sequence.max_latency_increase_plus1;
@@ -475,6 +540,110 @@ impl Core {
 
     pub fn frame(&self, index: usize) -> Option<Frame> {
         self.frames.as_slice().get(index).copied()
+    }
+
+    /// Finds a live frame by its slot index.
+    pub fn frame_by_slot(&self, slot: u8) -> Option<Frame> {
+        'frames: for &frame in self.frames.as_slice() {
+            if frame.slot == slot {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    /// Bitmask of currently live slots (`bit i` set iff slot `i` is held).
+    pub fn held_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        'frames: for &frame in self.frames.as_slice() {
+            if frame.slot < 17 {
+                mask |= 1u32 << frame.slot as u32;
+            }
+        }
+        mask
+    }
+
+    /// Applies the storage, buffering, reorder and latency limits of an SPS.
+    pub fn configure_sps(&mut self, storage: usize, sps: &Sps) -> Result<(), Fault> {
+        let sequence = Sequence::new(sps, 0)?;
+        self.configure(storage, &sequence)
+    }
+
+    /// Applies 8.3.2 and C.5.2.2 against `sps`, returning the RPS and every bumped frame's pre-transition metadata.
+    pub fn prepare_sps(&mut self, kind: u8, poc: PocOutput, header: &SliceHeader, sps: &Sps)
+        -> Result<(RefPicSet, FrameList), Fault>
+    {
+        let sequence = Sequence::new(sps, header.curr_rps_idx)?;
+        let before = self.frames;
+        let (rps, slots) = self.prepare(kind, poc, header, &sequence)?;
+        let mut fixed = Fixed::new(0);
+        'copy: for &slot in slots.as_slice() {
+            if fixed.len() < SLOTS {
+                fixed.push(slot);
+            }
+        }
+        Ok((rps, FrameList::from_slots(&before, &fixed)))
+    }
+
+    /// Flushes any output left after a lost IRAP, returning each bumped frame's pre-transition metadata.
+    pub fn lose_irap_frames(&mut self) -> FrameList {
+        let before = self.frames;
+        let slots = self.lost_irap();
+        let mut fixed = Fixed::new(0);
+        'copy: for &slot in slots.as_slice() {
+            if fixed.len() < SLOTS {
+                fixed.push(slot);
+            }
+        }
+        FrameList::from_slots(&before, &fixed)
+    }
+
+    /// Flushes every waiting picture in monotonic POC order, returning each bumped frame's pre-transition metadata.
+    pub fn flush_frames(&mut self) -> FrameList {
+        let before = self.frames;
+        let slots = self.flush();
+        let mut fixed = Fixed::new(0);
+        'copy: for &slot in slots.as_slice() {
+            if fixed.len() < SLOTS {
+                fixed.push(slot);
+            }
+        }
+        FrameList::from_slots(&before, &fixed)
+    }
+
+    /// C.5.2.3. Stores a decoded picture and returns its slot plus each bumped frame's metadata.
+    pub fn store_frames(&mut self, poc: i32, output: bool) -> Result<(u8, FrameList), Fault> {
+        let before = self.frames;
+        let (slot, slots) = self.store(poc, output)?;
+        let current = Frame { slot, poc, reference: Reference::ShortTerm, waiting: output, latency: 0 };
+        let mut out = [NO_FRAME; SLOTS];
+        let mut len = 0usize;
+        'slots: for &out_slot in slots.as_slice() {
+            if out_slot == slot {
+                if len < SLOTS {
+                    out[len] = current;
+                    len += 1;
+                }
+            } else {
+                'find: for &frame in before.as_slice() {
+                    if frame.slot == out_slot {
+                        if len < SLOTS {
+                            out[len] = frame;
+                            len += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((slot, FrameList { len, frames: out }))
+    }
+
+    /// C.5.2.4. Removes the earliest waiting picture and returns its pre-bump metadata.
+    pub fn bump_frame(&mut self) -> Option<Frame> {
+        let frame = earliest(&self.frames)?;
+        self.frames = pruned(&shown(&self.frames, frame.slot));
+        Some(frame)
     }
 
     /// Applies the reference picture set's markings and drops frames that are
@@ -679,5 +848,95 @@ impl Core {
         self.frames.push(Frame { slot, poc, reference: Reference::ShortTerm, waiting: output, latency: 0 });
         let out = self.output(false, false);
         Ok((slot, Slots::of(&out)))
+    }
+}
+
+/// The H.265 decoded picture buffer with caller-owned handles by slot, for native Rattle consumers.
+#[derive(Drop)]
+pub struct Dpb<H: Drop> {
+    core: Core,
+    handles: [Option<H>; SLOTS],
+}
+
+impl<H: Drop> Dpb<H> {
+    pub fn new() -> Dpb<H> {
+        Dpb { core: Core::new(), handles: from_fn(|_| None) }
+    }
+
+    pub fn configure(&mut self, storage: usize, sps: &Sps) -> Result<(), Fault> {
+        self.core.configure_sps(storage, sps)
+    }
+
+    pub fn clear(&mut self) {
+        self.core.clear();
+        'slots: for i in 0..SLOTS {
+            self.handles[i] = None;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.core.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.core.len() == 0
+    }
+
+    pub fn core(&self) -> &Core {
+        &self.core
+    }
+
+    pub fn handle(&self, slot: u8) -> Option<&H> {
+        self.handles.get(slot as usize)?.as_ref()
+    }
+
+    pub fn should_skip_rasl(&self, nalu_type: u8) -> bool {
+        self.core.should_skip_rasl(nalu_type)
+    }
+
+    pub fn lists(&self, rps: &RefPicSet, header: &SliceHeader) -> Result<[Slots; 2], Fault> {
+        self.core.lists(rps, header)
+    }
+
+    fn release(&mut self) {
+        let mask = self.core.held_mask();
+        'slots: for i in 0..SLOTS {
+            if mask & (1u32 << i as u32) == 0 {
+                self.handles[i] = None;
+            }
+        }
+    }
+
+    pub fn prepare_picture(
+        &mut self,
+        picture: Picture,
+        poc: PocOutput,
+        header: &SliceHeader,
+        sps: &Sps,
+    ) -> Result<(RefPicSet, FrameList), Fault> {
+        let result = self.core.prepare_sps(picture.nalu_type, poc, header, sps)?;
+        self.release();
+        Ok(result)
+    }
+
+    pub fn lose_irap(&mut self) -> FrameList {
+        let out = self.core.lose_irap_frames();
+        self.release();
+        out
+    }
+
+    pub fn drain(&mut self) -> FrameList {
+        let out = self.core.flush_frames();
+        self.release();
+        out
+    }
+
+    pub fn store_picture(&mut self, picture: Picture, handle: H) -> Result<(u8, FrameList), Fault> {
+        let (slot, out) = self.core.store_frames(picture.pic_order_cnt_val, picture.pic_output_flag)?;
+        if let Some(cell) = self.handles.get_mut(slot as usize) {
+            *cell = Some(handle);
+        }
+        self.release();
+        Ok((slot, out))
     }
 }

@@ -3,9 +3,8 @@
 use core::array::from_fn;
 
 use rbsp::bits::{BitReader, MAX_BYTES};
-use rbsp::escape::unescape;
 use crate::error::{copied, ParseError};
-use crate::nal::{self, Nalu};
+use crate::nal::{self, Nalu, Units};
 use crate::pps::Pps;
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
@@ -28,10 +27,22 @@ pub struct CheckedPps {
     ghost within: { specs.PpsWithin pps },
 }
 
+impl CheckedSps {
+    fn copy(&self) -> Result<CheckedSps, ParseError> {
+        Ok(CheckedSps { sps: self.sps.copy()? })
+    }
+}
+
+impl CheckedPps {
+    fn copy(&self) -> Result<CheckedPps, ParseError> {
+        Ok(CheckedPps { pps: self.pps.copy()? })
+    }
+}
+
 /// The public snapshot comes from the same bytes, since a copy of the checked one could abort without memory.
 pub fn checked_sps(nalu: &Nalu<'_>) -> Result<(CheckedSps, Sps), ParseError> {
     let sps = Sps::parse(nalu)?;
-    let view = Sps::parse(nalu)?;
+    let view = sps.copy()?;
     Ok((CheckedSps { sps }, view))
 }
 
@@ -51,13 +62,13 @@ pub fn checked_pps(payload: &[u8], sps: &CheckedSps) -> Result<(CheckedPps, Pps,
     let checked = read_pps(&mut r, sps)?;
     let syntax = copied(r.read_bytes())?;
     checked.pps.finish(r)?;
-    let view = read_pps(&mut BitReader::new(&syntax)?, sps)?.pps;
+    let view = checked.pps.copy()?;
     Ok((checked, view, syntax))
 }
 
 pub fn reread_pps(syntax: &[u8], sps: &CheckedSps) -> Result<(CheckedPps, Pps), ParseError> {
     let checked = read_pps(&mut BitReader::new(syntax)?, sps)?;
-    let view = read_pps(&mut BitReader::new(syntax)?, sps)?.pps;
+    let view = checked.pps.copy()?;
     Ok((checked, view))
 }
 
@@ -105,178 +116,657 @@ pub fn parse_slice(nalu: &Nalu<'_>, sps: &CheckedSps, pps: &CheckedPps) -> Resul
     }
 }
 
-/// Interpreter-only store. Rust owns the live stream's tables.
+#[derive(Drop)]
+struct StoredSps {
+    checked: CheckedSps,
+    generation: u64,
+}
+
+impl StoredSps {
+    fn copy(&self) -> Result<StoredSps, ParseError> {
+        Ok(StoredSps { checked: self.checked.copy()?, generation: self.generation })
+    }
+}
+
 #[derive(Drop)]
 struct StoredPps {
     checked: CheckedPps,
     syntax: Vec<u8>,
+    sps_id: u8,
     stale: bool,
+    generation: u64,
+}
+
+impl StoredPps {
+    fn copy(&self) -> Result<StoredPps, ParseError> {
+        Ok(StoredPps {
+            checked: self.checked.copy()?,
+            syntax: copied(&self.syntax)?,
+            sps_id: self.sps_id,
+            stale: self.stale,
+            generation: self.generation,
+        })
+    }
 }
 
 #[derive(Drop)]
-enum CasePps {
-    /// Its SPS, which didn't come yet, and its payload.
+enum PpsSlot {
+    /// Its SPS, which didn't come yet, and its unescaped payload.
     Pending(u8, Vec<u8>),
     Parsed(StoredPps),
 }
 
-#[derive(Drop)]
-pub(crate) struct CaseParser {
-    vps: [Option<Vps>; 16],
-    sps: [Option<CheckedSps>; 16],
-    pps: [Option<CasePps>; 64],
+impl PpsSlot {
+    fn copy(&self) -> Result<PpsSlot, ParseError> {
+        match self {
+            PpsSlot::Pending(sps_id, payload) => Ok(PpsSlot::Pending(*sps_id, copied(payload)?)),
+            PpsSlot::Parsed(stored) => Ok(PpsSlot::Parsed(stored.copy()?)),
+        }
+    }
 }
 
-impl CaseParser {
-    pub(crate) fn new() -> CaseParser {
-        CaseParser { vps: from_fn(|_| None), sps: from_fn(|_| None), pps: from_fn(|_| None) }
+/// Outcome for one pending PPS when its SPS arrives.
+#[derive(Drop)]
+enum PendingOutcome {
+    Parsed(StoredPps),
+    Dropped,
+}
+
+/// A parsed NAL unit from [`Parser::parse_unit`], naming stored parameter sets by id.
+#[derive(Drop)]
+pub enum ParsedUnit {
+    Vps(u8),
+    Sps(u8),
+    Pps(u8),
+    PendingPps(u8, u8),
+    Slice { header: SliceHeader, sps_id: u8, pps_id: u8, sps_gen: u64, pps_gen: u64 },
+    EndOfSequence,
+    EndOfBitstream,
+    Unsupported,
+    Other,
+}
+
+/// A parsed NAL unit with owned snapshots for the thin Rust `Arc` shell.
+#[derive(Drop)]
+pub enum SnapshotUnit {
+    Vps(u8, Vps),
+    Sps(u8, Sps, Vec<(u8, Option<Pps>)>),
+    Pps(u8, Pps),
+    PendingPps(u8, u8),
+    Slice { header: SliceHeader, sps_id: u8, pps_id: u8, refreshed: Option<Pps> },
+    EndOfSequence,
+    EndOfBitstream,
+    Unsupported,
+    Other,
+}
+
+/// The parameter sets a stream has sent, by id.
+#[derive(Drop)]
+pub struct Parser {
+    max_bytes: usize,
+    vps: [Option<Vps>; 16],
+    sps: [Option<StoredSps>; 16],
+    pps: [Option<PpsSlot>; 64],
+    next_gen: u64,
+}
+
+impl Parser {
+    pub fn new(max_bytes: usize) -> Parser {
+        Parser {
+            max_bytes,
+            vps: from_fn(|_| None),
+            sps: from_fn(|_| None),
+            pps: from_fn(|_| None),
+            next_gen: 1,
+        }
     }
 
-    pub(crate) fn vps(&self, id: u8) -> Option<&Vps> {
+    pub fn max_nal_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn copy(&self) -> Result<Parser, ParseError> {
+        let mut vps: [Option<Vps>; 16] = from_fn(|_| None);
+        'vps: for i in 0..16usize {
+            if let Some(it) = &self.vps[i] {
+                vps[i] = Some(it.copy()?);
+            }
+        }
+        let mut sps: [Option<StoredSps>; 16] = from_fn(|_| None);
+        'sps: for i in 0..16usize {
+            if let Some(it) = &self.sps[i] {
+                sps[i] = Some(it.copy()?);
+            }
+        }
+        let mut pps: [Option<PpsSlot>; 64] = from_fn(|_| None);
+        'pps: for i in 0..64usize {
+            if let Some(it) = &self.pps[i] {
+                pps[i] = Some(it.copy()?);
+            }
+        }
+        Ok(Parser { max_bytes: self.max_bytes, vps, sps, pps, next_gen: self.next_gen })
+    }
+
+    pub fn has_vps(&self, id: u8) -> bool {
+        self.vps(id).is_some()
+    }
+
+    pub fn has_sps(&self, id: u8) -> bool {
+        self.sps(id).is_some()
+    }
+
+    pub fn has_pps(&self, id: u8) -> bool {
+        self.pps(id).is_some()
+    }
+
+    pub fn vps(&self, id: u8) -> Option<&Vps> {
         self.vps.get(id as usize)?.as_ref()
     }
 
-    pub(crate) fn sps(&self, id: u8) -> Option<&Sps> {
-        self.checked_sps(id).map(|it| &it.sps)
+    pub fn sps(&self, id: u8) -> Option<&Sps> {
+        self.stored_sps(id).map(|it| &it.checked.sps)
     }
 
-    pub(crate) fn pps(&self, id: u8) -> Option<&Pps> {
+    pub fn pps(&self, id: u8) -> Option<&Pps> {
         match self.pps.get(id as usize)?.as_ref()? {
-            CasePps::Parsed(stored) if !stored.stale => {
-                let pps = &stored.checked.pps;
-                self.checked_sps(pps.seq_parameter_set_id)?;
-                Some(pps)
+            PpsSlot::Parsed(stored) if !stored.stale => {
+                self.stored_sps(stored.sps_id)?;
+                Some(&stored.checked.pps)
             }
             _ => None,
         }
     }
 
-    fn checked_sps(&self, id: u8) -> Option<&CheckedSps> {
+    fn stored_sps(&self, id: u8) -> Option<&StoredSps> {
         self.sps.get(id as usize)?.as_ref()
     }
 
-    fn set_vps(&mut self, id: u8, vps: Option<Vps>) {
-        if let Some(slot) = self.vps.get_mut(id as usize) {
-            *slot = vps;
-        }
+    fn bump_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.next_gen
     }
 
-    fn set_sps(&mut self, id: u8, sps: Option<CheckedSps>) {
-        if let Some(slot) = self.sps.get_mut(id as usize) {
-            *slot = sps;
+    /// The bytes that every pending PPS but `id` holds.
+    fn pending_bytes(&self, id: u8) -> usize {
+        let mut sum = 0usize;
+        'slots: for i in 0..64usize {
+            if i == id as usize {
+                continue;
+            }
+            if let Some(PpsSlot::Pending(_, payload)) = &self.pps[i] {
+                sum = sum.saturating_add(payload.len());
+            }
         }
-    }
-
-    fn set_pps(&mut self, id: u8, pps: Option<CasePps>) {
-        if let Some(slot) = self.pps.get_mut(id as usize) {
-            *slot = pps;
-        }
+        sum
     }
 
     fn admit(&self, nalu: &Nalu<'_>) -> Result<(), ParseError> {
-        if nalu.layer() == 0 { Ok(()) } else { Err(ParseError::Unsupported("a layer above the base layer")) }
+        if nalu.data().len() > self.max_bytes {
+            return Err(ParseError::Budget);
+        }
+        if nalu.layer() != 0 {
+            return Err(ParseError::Unsupported("a layer above the base layer"));
+        }
+        Ok(())
     }
 
-    /// Stores a VPS and gives its id. A wrong one removes the one that it would replace.
-    pub(crate) fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+    /// Stores a VPS and returns its id. A wrong one removes the one that it would replace.
+    pub fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::VPS)?;
         self.admit(nalu)?;
         match Vps::parse(nalu) {
             Ok(vps) => {
                 let id = vps.video_parameter_set_id;
-                self.set_vps(id, Some(vps));
+                if let Some(slot) = self.vps.get_mut(id as usize) {
+                    *slot = Some(vps);
+                }
                 Ok(id)
             }
             Err(error) => {
                 if let Some(first) = nalu.payload().first() {
-                    self.set_vps(*first / 16, None);
+                    if let Some(slot) = self.vps.get_mut((*first / 16) as usize) {
+                        *slot = None;
+                    }
                 }
                 Err(error)
             }
         }
     }
 
-    /// Stores an SPS and gives its id. A wrong one removes the one that it would replace.
-    pub(crate) fn parse_sps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
-        nalu.expect(nal::SPS)?;
+    pub fn parse_vps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Vps), ParseError> {
+        nalu.expect(nal::VPS)?;
         self.admit(nalu)?;
-        match Sps::parse(nalu) {
-            Ok(sps) => {
-                let id = sps.seq_parameter_set_id;
-                let sps = CheckedSps { sps };
-                'waiting: for i in 0..64u8 {
-                    self.activate(i, id, &sps);
+        let parsed = match Vps::parse(nalu) {
+            Ok(vps) => match vps.copy() {
+                Ok(view) => Ok((vps, view)),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        match parsed {
+            Ok((vps, view)) => {
+                let id = vps.video_parameter_set_id;
+                if let Some(slot) = self.vps.get_mut(id as usize) {
+                    *slot = Some(vps);
                 }
-                self.set_sps(id, Some(sps));
-                Ok(id)
+                Ok((id, view))
             }
             Err(error) => {
-                if let Ok(id) = Sps::peek_id(nalu) {
-                    self.set_sps(id, None);
+                if let Some(first) = nalu.payload().first() {
+                    if let Some(slot) = self.vps.get_mut((*first / 16) as usize) {
+                        *slot = None;
+                    }
                 }
                 Err(error)
             }
         }
     }
 
-    /// Reads a PPS that waited for this SPS, and drops one that is wrong. One that was read before is read again when a slice needs it.
-    fn activate(&mut self, id: u8, named: u8, sps: &CheckedSps) {
-        let Some(slot) = self.pps.get_mut(id as usize) else { return };
-        let read = match slot {
-            Some(CasePps::Pending(waits_for, payload)) if *waits_for == named => match checked_pps(payload, sps) {
-                Ok((checked, _, syntax)) => Some(CasePps::Parsed(StoredPps { checked, syntax, stale: false })),
-                Err(_) => None,
-            },
-            Some(CasePps::Parsed(stored)) => {
-                if stored.checked.pps.seq_parameter_set_id == named {
-                    stored.stale = true;
+    /// Stores an SPS, and reads each PPS that waited for it. A malformed one of those is dropped
+    /// without failing the SPS; allocation failure leaves every stored set unchanged.
+    pub fn parse_sps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+        nalu.expect(nal::SPS)?;
+        self.admit(nalu)?;
+        let sps = match Sps::parse(nalu) {
+            Ok(sps) => sps,
+            Err(error) => {
+                if let Ok(id) = Sps::peek_id(nalu) {
+                    if let Some(slot) = self.sps.get_mut(id as usize) {
+                        *slot = None;
+                    }
                 }
-                return;
+                return Err(error);
             }
-            _ => return,
         };
-        *slot = read;
+        let id = sps.seq_parameter_set_id;
+        let checked = CheckedSps { sps };
+        let mut activated: [Option<PendingOutcome>; 64] = from_fn(|_| None);
+        'waiting: for i in 0..64usize {
+            let Some(PpsSlot::Pending(sps_id, payload)) = &self.pps[i] else { continue };
+            if *sps_id != id {
+                continue;
+            }
+            let outcome = match read_stored_pps(payload, &checked, id) {
+                Ok(stored) => PendingOutcome::Parsed(stored),
+                Err(ParseError::OutOfMemory) => return Err(ParseError::OutOfMemory),
+                Err(_) => PendingOutcome::Dropped,
+            };
+            activated[i] = Some(outcome);
+        }
+        self.commit_sps(id, checked, activated);
+        Ok(id)
     }
 
-    /// Stores a PPS and gives its id. A wrong one removes the one that it would replace, and one before its SPS waits for it.
-    pub(crate) fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+    pub fn parse_sps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Sps, Vec<(u8, Option<Pps>)>), ParseError> {
+        nalu.expect(nal::SPS)?;
+        self.admit(nalu)?;
+        let (checked, view) = match checked_sps(nalu) {
+            Ok(value) => value,
+            Err(error) => {
+                if let Ok(id) = Sps::peek_id(nalu) {
+                    if let Some(slot) = self.sps.get_mut(id as usize) {
+                        *slot = None;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let id = view.seq_parameter_set_id;
+        let mut activated: [Option<PendingOutcome>; 64] = from_fn(|_| None);
+        let mut views = Vec::new();
+        'waiting: for i in 0..64usize {
+            let Some(PpsSlot::Pending(sps_id, payload)) = &self.pps[i] else { continue };
+            if *sps_id != id {
+                continue;
+            }
+            let (outcome, pps_view) = match checked_pps(payload, &checked) {
+                Ok((pps_checked, pps_view, syntax)) => (
+                    PendingOutcome::Parsed(StoredPps { checked: pps_checked, syntax, sps_id: id, stale: false, generation: 0 }),
+                    Some(pps_view),
+                ),
+                Err(ParseError::OutOfMemory) => return Err(ParseError::OutOfMemory),
+                Err(_) => (PendingOutcome::Dropped, None),
+            };
+            if views.try_push((i as u8, pps_view)).is_err() {
+                return Err(ParseError::OutOfMemory);
+            }
+            activated[i] = Some(outcome);
+        }
+        self.commit_sps(id, checked, activated);
+        Ok((id, view, views))
+    }
+
+    fn commit_sps(&mut self, id: u8, checked: CheckedSps, mut activated: [Option<PendingOutcome>; 64]) {
+        'stale: for i in 0..64usize {
+            if let Some(PpsSlot::Parsed(stored)) = &mut self.pps[i] {
+                if stored.sps_id == id {
+                    stored.stale = true;
+                }
+            }
+        }
+        'apply: for i in 0..64usize {
+            if let Some(outcome) = activated[i].take() {
+                match outcome {
+                    PendingOutcome::Parsed(mut stored) => {
+                        stored.generation = self.bump_gen();
+                        self.pps[i] = Some(PpsSlot::Parsed(stored));
+                    }
+                    PendingOutcome::Dropped => {
+                        self.pps[i] = None;
+                    }
+                }
+            }
+        }
+        let same_gen = match self.sps.get(id as usize) {
+            Some(Some(old)) if old.checked.sps == checked.sps => Some(old.generation),
+            _ => None,
+        };
+        let generation = match same_gen {
+            Some(generation) => generation,
+            None => self.bump_gen(),
+        };
+        if let Some(slot) = self.sps.get_mut(id as usize) {
+            *slot = Some(StoredSps { checked, generation });
+        }
+    }
+
+    /// Stores a PPS and returns its id. One whose SPS hasn't come yet waits for it.
+    pub fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
         nalu.expect(nal::PPS)?;
         self.admit(nalu)?;
         let id = Pps::peek_id(nalu)?;
-        match self.read_whole_pps(nalu) {
-            Ok(stored) => {
-                self.set_pps(id, Some(stored));
+        match self.read_pps_slot(id, nalu) {
+            Ok(slot) => {
+                self.commit_pps(id, slot);
                 Ok(id)
             }
             Err(error) => {
-                self.set_pps(id, None);
+                if let Some(slot) = self.pps.get_mut(id as usize) {
+                    *slot = None;
+                }
                 Err(error)
             }
         }
     }
 
-    fn read_whole_pps(&self, nalu: &Nalu<'_>) -> Result<CasePps, ParseError> {
-        let (named, payload) = pps_syntax(nalu)?;
-        let Some(sps) = self.checked_sps(named) else { return Ok(CasePps::Pending(named, payload)) };
-        let (checked, _, syntax) = checked_pps(&payload, sps)?;
-        Ok(CasePps::Parsed(StoredPps { checked, syntax, stale: false }))
+    pub fn parse_pps_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(u8, Option<Pps>, u8), ParseError> {
+        nalu.expect(nal::PPS)?;
+        self.admit(nalu)?;
+        let id = Pps::peek_id(nalu)?;
+        let read = match self.read_pps_slot(id, nalu) {
+            Ok(PpsSlot::Parsed(stored)) => match stored.checked.pps.copy() {
+                Ok(view) => Ok((PpsSlot::Parsed(stored), Some(view), 0u8)),
+                Err(error) => Err(error),
+            },
+            Ok(PpsSlot::Pending(sps_id, payload)) => Ok((PpsSlot::Pending(sps_id, payload), None, sps_id)),
+            Err(error) => Err(error),
+        };
+        match read {
+            Ok((slot, view, pending_sps)) => {
+                self.commit_pps(id, slot);
+                Ok((id, view, pending_sps))
+            }
+            Err(error) => {
+                if let Some(slot) = self.pps.get_mut(id as usize) {
+                    *slot = None;
+                }
+                Err(error)
+            }
+        }
     }
 
-    pub(crate) fn parse_slice(&mut self, nalu: &Nalu<'_>) -> Result<SliceHeader, ParseError> {
-        self.admit(nalu)?;
-        let id = slice_pps_id(nalu)?;
-        let stored = match self.pps.get_mut(id as usize) {
-            Some(Some(CasePps::Parsed(stored))) => stored,
-            Some(Some(CasePps::Pending(named, _))) => return Err(ParseError::MissingSps(*named)),
-            _ => return Err(ParseError::MissingPps(id)),
+    fn commit_pps(&mut self, id: u8, slot: PpsSlot) {
+        let slot = match slot {
+            PpsSlot::Parsed(mut stored) => {
+                let same_gen = match self.pps.get(id as usize) {
+                    Some(Some(PpsSlot::Parsed(old))) if old.checked.pps == stored.checked.pps => Some(old.generation),
+                    _ => None,
+                };
+                stored.generation = match same_gen {
+                    Some(generation) => generation,
+                    None => self.bump_gen(),
+                };
+                PpsSlot::Parsed(stored)
+            }
+            pending => pending,
         };
-        let named = stored.checked.pps.seq_parameter_set_id;
-        let Some(Some(sps)) = self.sps.get(named as usize) else { return Err(ParseError::MissingSps(named)) };
-        if stored.stale {
-            let (checked, _) = reread_pps(&stored.syntax, sps)?;
+        if let Some(dst) = self.pps.get_mut(id as usize) {
+            *dst = Some(slot);
+        }
+    }
+
+    fn read_pps_slot(&self, id: u8, nalu: &Nalu<'_>) -> Result<PpsSlot, ParseError> {
+        let (sps_id, payload) = pps_syntax(nalu)?;
+        if let Some(sps) = self.stored_sps(sps_id) {
+            return Ok(PpsSlot::Parsed(read_stored_pps(&payload, &sps.checked, sps_id)?));
+        }
+        if payload.len() > self.max_bytes.saturating_sub(self.pending_bytes(id)) {
+            return Err(ParseError::Budget);
+        }
+        Ok(PpsSlot::Pending(sps_id, payload))
+    }
+
+    /// Parses a slice header without mutating the parser when its PPS is already fresh.
+    pub fn slice_needs_refresh(&self, nalu: &Nalu<'_>) -> bool {
+        if !nalu.is_slice() || nalu.data().len() > self.max_bytes || nalu.layer() != 0 {
+            return false;
+        }
+        let Ok(pps_id) = slice_pps_id(nalu) else { return false };
+        match self.pps.get(pps_id as usize) {
+            Some(Some(PpsSlot::Parsed(stored))) => stored.stale,
+            _ => false,
+        }
+    }
+
+    pub fn parse_slice_fresh(&self, nalu: &Nalu<'_>) -> Result<(SliceHeader, u8, u8), ParseError> {
+        if !nalu.is_slice() {
+            return Err(ParseError::NalType(nalu.kind()));
+        }
+        self.admit(nalu)?;
+        let pps_id = slice_pps_id(nalu)?;
+        let stored = match self.pps.get(pps_id as usize) {
+            Some(Some(PpsSlot::Parsed(stored))) => stored,
+            Some(Some(PpsSlot::Pending(sps_id, _))) => return Err(ParseError::MissingSps(*sps_id)),
+            _ => return Err(ParseError::MissingPps(pps_id)),
+        };
+        let sps_id = stored.sps_id;
+        let Some(sps) = self.stored_sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+        let header = parse_slice(nalu, &sps.checked, &stored.checked)?;
+        Ok((header, sps_id, pps_id))
+    }
+
+    pub fn parse_slice(&mut self, nalu: &Nalu<'_>) -> Result<SliceHeader, ParseError> {
+        let (header, _, _, _, _) = self.parse_slice_full(nalu)?;
+        Ok(header)
+    }
+
+    pub fn parse_slice_full(&mut self, nalu: &Nalu<'_>) -> Result<(SliceHeader, u8, u8, u64, u64), ParseError> {
+        if !nalu.is_slice() {
+            return Err(ParseError::NalType(nalu.kind()));
+        }
+        self.admit(nalu)?;
+        let pps_id = slice_pps_id(nalu)?;
+        let (sps_id, stale) = match self.pps.get(pps_id as usize) {
+            Some(Some(PpsSlot::Parsed(stored))) => (stored.sps_id, stored.stale),
+            Some(Some(PpsSlot::Pending(sps_id, _))) => return Err(ParseError::MissingSps(*sps_id)),
+            _ => return Err(ParseError::MissingPps(pps_id)),
+        };
+        if self.stored_sps(sps_id).is_none() {
+            return Err(ParseError::MissingSps(sps_id));
+        }
+        if stale {
+            self.refresh_pps(pps_id, sps_id)?;
+        }
+        let Some(sps) = self.stored_sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+        let Some(Some(PpsSlot::Parsed(pps))) = self.pps.get(pps_id as usize) else {
+            return Err(ParseError::MissingPps(pps_id));
+        };
+        let header = parse_slice(nalu, &sps.checked, &pps.checked)?;
+        Ok((header, sps_id, pps_id, sps.generation, pps.generation))
+    }
+
+    pub fn parse_slice_snapshot(&mut self, nalu: &Nalu<'_>) -> Result<(SliceHeader, u8, u8, Option<Pps>), ParseError> {
+        if !nalu.is_slice() {
+            return Err(ParseError::NalType(nalu.kind()));
+        }
+        self.admit(nalu)?;
+        let pps_id = slice_pps_id(nalu)?;
+        let (sps_id, stale) = match self.pps.get(pps_id as usize) {
+            Some(Some(PpsSlot::Parsed(stored))) => (stored.sps_id, stored.stale),
+            Some(Some(PpsSlot::Pending(sps_id, _))) => return Err(ParseError::MissingSps(*sps_id)),
+            _ => return Err(ParseError::MissingPps(pps_id)),
+        };
+        if self.stored_sps(sps_id).is_none() {
+            return Err(ParseError::MissingSps(sps_id));
+        }
+        let refreshed = if stale {
+            Some(self.refresh_pps_snapshot(pps_id, sps_id)?)
+        } else {
+            None
+        };
+        let Some(sps) = self.stored_sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+        let Some(Some(PpsSlot::Parsed(pps))) = self.pps.get(pps_id as usize) else {
+            return Err(ParseError::MissingPps(pps_id));
+        };
+        let header = parse_slice(nalu, &sps.checked, &pps.checked)?;
+        Ok((header, sps_id, pps_id, refreshed))
+    }
+
+    fn refresh_pps(&mut self, id: u8, sps_id: u8) -> Result<(), ParseError> {
+        let checked = {
+            let Some(sps) = self.stored_sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+            let Some(Some(PpsSlot::Parsed(stored))) = self.pps.get(id as usize) else {
+                return Err(ParseError::MissingPps(id));
+            };
+            read_pps(&mut BitReader::new(&stored.syntax)?, &sps.checked)?
+        };
+        let same_gen = match self.pps.get(id as usize) {
+            Some(Some(PpsSlot::Parsed(stored))) if stored.checked.pps == checked.pps => Some(stored.generation),
+            _ => None,
+        };
+        let generation = match same_gen {
+            Some(generation) => generation,
+            None => self.bump_gen(),
+        };
+        if let Some(Some(PpsSlot::Parsed(stored))) = self.pps.get_mut(id as usize) {
             stored.checked = checked;
             stored.stale = false;
+            stored.generation = generation;
         }
-        parse_slice(nalu, sps, &stored.checked)
+        Ok(())
     }
+
+    fn refresh_pps_snapshot(&mut self, id: u8, sps_id: u8) -> Result<Pps, ParseError> {
+        let (checked, view) = {
+            let Some(sps) = self.stored_sps(sps_id) else { return Err(ParseError::MissingSps(sps_id)) };
+            let Some(Some(PpsSlot::Parsed(stored))) = self.pps.get(id as usize) else {
+                return Err(ParseError::MissingPps(id));
+            };
+            reread_pps(&stored.syntax, &sps.checked)?
+        };
+        let same_gen = match self.pps.get(id as usize) {
+            Some(Some(PpsSlot::Parsed(stored))) if stored.checked.pps == checked.pps => Some(stored.generation),
+            _ => None,
+        };
+        let generation = match same_gen {
+            Some(generation) => generation,
+            None => self.bump_gen(),
+        };
+        if let Some(Some(PpsSlot::Parsed(stored))) = self.pps.get_mut(id as usize) {
+            stored.checked = checked;
+            stored.stale = false;
+            stored.generation = generation;
+        }
+        Ok(view)
+    }
+
+    pub fn parse_unit(&mut self, nalu: &Nalu<'_>, raw_bytes: usize) -> Result<ParsedUnit, ParseError> {
+        if raw_bytes > self.max_bytes || nalu.data().len() > self.max_bytes {
+            return Err(ParseError::Budget);
+        }
+        let kind = nalu.kind();
+        if kind == nal::VPS {
+            Ok(ParsedUnit::Vps(self.parse_vps(nalu)?))
+        } else if kind == nal::SPS {
+            Ok(ParsedUnit::Sps(self.parse_sps(nalu)?))
+        } else if kind == nal::PPS {
+            let id = self.parse_pps(nalu)?;
+            match self.pps.get(id as usize) {
+                Some(Some(PpsSlot::Parsed(_))) => Ok(ParsedUnit::Pps(id)),
+                Some(Some(PpsSlot::Pending(sps_id, _))) => Ok(ParsedUnit::PendingPps(id, *sps_id)),
+                _ => Err(ParseError::MissingPps(id)),
+            }
+        } else if kind == nal::END_OF_SEQUENCE {
+            Ok(ParsedUnit::EndOfSequence)
+        } else if kind == nal::END_OF_BITSTREAM {
+            Ok(ParsedUnit::EndOfBitstream)
+        } else if nalu.is_slice() {
+            let (header, sps_id, pps_id, sps_gen, pps_gen) = self.parse_slice_full(nalu)?;
+            Ok(ParsedUnit::Slice { header, sps_id, pps_id, sps_gen, pps_gen })
+        } else if kind < 32 {
+            Ok(ParsedUnit::Unsupported)
+        } else {
+            Ok(ParsedUnit::Other)
+        }
+    }
+
+    pub fn parse_unit_snapshot(&mut self, nalu: &Nalu<'_>, raw_bytes: usize) -> Result<SnapshotUnit, ParseError> {
+        if raw_bytes > self.max_bytes || nalu.data().len() > self.max_bytes {
+            return Err(ParseError::Budget);
+        }
+        let kind = nalu.kind();
+        if kind == nal::VPS {
+            let (id, vps) = self.parse_vps_snapshot(nalu)?;
+            Ok(SnapshotUnit::Vps(id, vps))
+        } else if kind == nal::SPS {
+            let (id, sps, views) = self.parse_sps_snapshot(nalu)?;
+            Ok(SnapshotUnit::Sps(id, sps, views))
+        } else if kind == nal::PPS {
+            let (id, view, pending_sps) = self.parse_pps_snapshot(nalu)?;
+            match view {
+                Some(pps) => Ok(SnapshotUnit::Pps(id, pps)),
+                None => Ok(SnapshotUnit::PendingPps(id, pending_sps)),
+            }
+        } else if kind == nal::END_OF_SEQUENCE {
+            Ok(SnapshotUnit::EndOfSequence)
+        } else if kind == nal::END_OF_BITSTREAM {
+            Ok(SnapshotUnit::EndOfBitstream)
+        } else if nalu.is_slice() {
+            let (header, sps_id, pps_id, refreshed) = self.parse_slice_snapshot(nalu)?;
+            Ok(SnapshotUnit::Slice { header, sps_id, pps_id, refreshed })
+        } else if kind < 32 {
+            Ok(SnapshotUnit::Unsupported)
+        } else {
+            Ok(SnapshotUnit::Other)
+        }
+    }
+
+    pub fn parse(&mut self, nal: &[u8]) -> Result<ParsedUnit, ParseError> {
+        let nalu = Nalu::new(nal, self.max_bytes)?;
+        self.parse_unit(&nalu, nal.len())
+    }
+
+    pub fn next<'a>(&mut self, stream: &'a [u8]) -> (Result<Option<(Nalu<'a>, ParsedUnit)>, ParseError>, &'a [u8]) {
+        let mut units = Units::new(stream);
+        let next = units.next(self.max_bytes);
+        let left = units.left();
+        let rest = &stream[stream.len().saturating_sub(left)..];
+        let nalu = match next {
+            Ok(Some(nalu)) => nalu,
+            Ok(None) => return (Ok(None), rest),
+            Err(error) => return (Err(error), rest),
+        };
+        match self.parse_unit(&nalu, nalu.data().len()) {
+            Ok(unit) => (Ok(Some((nalu, unit))), rest),
+            Err(error) => (Err(error), rest),
+        }
+    }
+}
+
+fn read_stored_pps(payload: &[u8], sps: &CheckedSps, sps_id: u8) -> Result<StoredPps, ParseError> {
+    let mut r = BitReader::new(payload)?;
+    let checked = read_pps(&mut r, sps)?;
+    let syntax = copied(r.read_bytes())?;
+    checked.pps.finish(r)?;
+    Ok(StoredPps { checked, syntax, sps_id, stale: false, generation: 0 })
 }

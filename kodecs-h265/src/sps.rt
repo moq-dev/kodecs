@@ -379,6 +379,26 @@ pub struct SpsSccExtension {
 }
 
 impl SpsSccExtension {
+    pub(crate) fn copy(&self) -> Result<SpsSccExtension, ParseError>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(SpsSccExtension {
+            curr_pic_ref_enabled_flag: self.curr_pic_ref_enabled_flag,
+            palette_mode_enabled_flag: self.palette_mode_enabled_flag,
+            palette_max_size: self.palette_max_size,
+            delta_palette_max_predictor_size: self.delta_palette_max_predictor_size,
+            palette_predictor_initializers_present_flag: self.palette_predictor_initializers_present_flag,
+            num_palette_predictor_initializers_minus1: self.num_palette_predictor_initializers_minus1,
+            palette_predictor_initializer: [
+                crate::error::copied(&self.palette_predictor_initializer[0])?,
+                crate::error::copied(&self.palette_predictor_initializer[1])?,
+                crate::error::copied(&self.palette_predictor_initializer[2])?,
+            ],
+            motion_vector_resolution_control_idc: self.motion_vector_resolution_control_idc,
+            intra_boundary_filtering_disabled_flag: self.intra_boundary_filtering_disabled_flag,
+        })
+    }
+
     fn inferred() -> SpsSccExtension
         ensures { specs.ScreenWithin result }
     {
@@ -619,6 +639,69 @@ pub struct Sps {
 }
 
 impl Sps {
+    pub(crate) fn copy(&self) -> Result<Sps, ParseError>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        Ok(Sps {
+            video_parameter_set_id: self.video_parameter_set_id,
+            max_sub_layers_minus1: self.max_sub_layers_minus1,
+            temporal_id_nesting_flag: self.temporal_id_nesting_flag,
+            profile_tier_level: self.profile_tier_level,
+            seq_parameter_set_id: self.seq_parameter_set_id,
+            chroma_format_idc: self.chroma_format_idc,
+            separate_colour_plane_flag: self.separate_colour_plane_flag,
+            pic_width_in_luma_samples: self.pic_width_in_luma_samples,
+            pic_height_in_luma_samples: self.pic_height_in_luma_samples,
+            conformance_window: self.conformance_window,
+            bit_depth_luma_minus8: self.bit_depth_luma_minus8,
+            bit_depth_chroma_minus8: self.bit_depth_chroma_minus8,
+            log2_max_pic_order_cnt_lsb_minus4: self.log2_max_pic_order_cnt_lsb_minus4,
+            sub_layer_ordering_info_present_flag: self.sub_layer_ordering_info_present_flag,
+            max_dec_pic_buffering_minus1: self.max_dec_pic_buffering_minus1,
+            max_num_reorder_pics: self.max_num_reorder_pics,
+            max_latency_increase_plus1: self.max_latency_increase_plus1,
+            log2_min_luma_coding_block_size_minus3: self.log2_min_luma_coding_block_size_minus3,
+            log2_diff_max_min_luma_coding_block_size: self.log2_diff_max_min_luma_coding_block_size,
+            log2_min_luma_transform_block_size_minus2: self.log2_min_luma_transform_block_size_minus2,
+            log2_diff_max_min_luma_transform_block_size: self.log2_diff_max_min_luma_transform_block_size,
+            max_transform_hierarchy_depth_inter: self.max_transform_hierarchy_depth_inter,
+            max_transform_hierarchy_depth_intra: self.max_transform_hierarchy_depth_intra,
+            scaling_list_enabled: self.scaling_list_enabled,
+            scaling_list: self.scaling_list,
+            amp_enabled_flag: self.amp_enabled_flag,
+            sample_adaptive_offset_enabled_flag: self.sample_adaptive_offset_enabled_flag,
+            pcm: self.pcm,
+            short_term_ref_pic_set: crate::error::copied(&self.short_term_ref_pic_set)?,
+            long_term_ref_pics: self.long_term_ref_pics,
+            temporal_mvp_enabled_flag: self.temporal_mvp_enabled_flag,
+            strong_intra_smoothing_enabled_flag: self.strong_intra_smoothing_enabled_flag,
+            vui: match &self.vui {
+                Some(it) => Some(it.copy()?),
+                None => None,
+            },
+            extension_present_flag: self.extension_present_flag,
+            range: self.range,
+            multilayer_extension: self.multilayer_extension,
+            three_d_extension: self.three_d_extension,
+            scc: match &self.scc {
+                Some(it) => Some(it.copy()?),
+                None => None,
+            },
+            extension_4bits: self.extension_4bits,
+            min_cb_log2_size_y: self.min_cb_log2_size_y,
+            ctb_log2_size_y: self.ctb_log2_size_y,
+            ctb_size_y: self.ctb_size_y,
+            pic_height_in_ctbs_y: self.pic_height_in_ctbs_y,
+            pic_width_in_ctbs_y: self.pic_width_in_ctbs_y,
+            pic_size_in_ctbs_y: self.pic_size_in_ctbs_y,
+            chroma_array_type: self.chroma_array_type,
+            wp_offset_half_range_y: self.wp_offset_half_range_y,
+            wp_offset_half_range_c: self.wp_offset_half_range_c,
+            max_tb_log2_size_y: self.max_tb_log2_size_y,
+            pic_size_in_samples_y: self.pic_size_in_samples_y,
+        })
+    }
+
     /// Reads a whole NAL unit.
     pub fn parse(nalu: &Nalu<'_>) -> Result<Sps, ParseError>
         ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }

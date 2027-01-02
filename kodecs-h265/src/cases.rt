@@ -3,7 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::decode::ctu::Ctu;
+use crate::decode::ctu::{Coefficient, Ctu};
 use crate::decode::inter::{self, Inter, InterFrame, InterSlice};
 use crate::decode::intra;
 use crate::decode::layout::{zeros, Layout};
@@ -14,7 +14,7 @@ use crate::decode::transform::{chroma_qp, Block, Factors, Kind};
 use crate::dpb::{Core, Sequence};
 use crate::error::ParseError;
 use crate::nal::{self, Nalu, Units};
-use crate::parser::CaseParser;
+use crate::parser::Parser;
 use crate::poc::{au_boundary, PocTracker};
 use crate::record;
 use crate::scaling::ScalingLists;
@@ -44,7 +44,7 @@ impl Hasher for Fnv {
 /// A hash of all that an Annex B stream says.
 pub fn stream_cases(bytes: &[u8]) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    let mut parser = CaseParser::new();
+    let mut parser = Parser::new(MAX_BYTES);
     let mut independent: Option<SliceHeader> = None;
     let mut tracker = PocTracker::new();
     let mut units = Units::new(bytes);
@@ -81,15 +81,7 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
     let transform_skip = seed & 8 != 0;
     let cu_qp_delta = seed & 16 != 0;
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    let vps = crate::write::write_vps(93, seed + 1, 1);
-    let sps = crate::write::write_sps(crate::write::SpsFields {
-        coded_width: 1280,
-        coded_height: 736,
-        visible_width: 1278,
-        visible_height: 734,
-        level_idc: 93,
-        num: seed + 1,
-        den: 1,
+    let tools = crate::write::Tools {
         log2_min_cb: min_cb,
         log2_ctb: ctb,
         log2_min_tb: min_tb,
@@ -99,16 +91,26 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
         amp,
         sao,
         temporal_mvp,
-        colour_primaries: 6,
-        transfer_characteristics: 1,
-        matrix_coeffs: 6,
-        full_range: seed & 32 != 0,
-    });
-    let pps = crate::write::write_pps(transform_skip, cu_qp_delta, ctb - min_cb);
-    let slice = crate::write::write_slice(1, if seed & 64 != 0 { 0 } else { 1 }, seed, temporal_mvp, sao);
+        transform_skip,
+        cu_qp_delta,
+    };
+    let vps = crate::write::VpsBuilder::new(93).framerate_ratio(seed + 1, 1).build();
+    let sps = crate::write::SpsBuilder::new(93, tools)
+        .resolution(1280, 736, 1278, 734)
+        .framerate_ratio(seed + 1, 1)
+        .colour(6, 1, 6, seed & 32 != 0)
+        .build();
+    let pps = crate::write::PpsBuilder::new(tools).build();
+    let slice_type = if seed & 64 != 0 { SliceType::B } else { SliceType::P };
+    let slice = crate::write::SliceHeaderBuilder::new(1, slice_type, tools)
+        .count(seed)
+        .build();
     'headers: for header in [&vps, &sps, &pps, &slice] {
         match header {
-            Ok(bytes) => bytes.as_slice().hash(&mut hash),
+            Ok(encoded) => {
+                encoded.bit_length.hash(&mut hash);
+                encoded.bytes.as_slice().hash(&mut hash);
+            }
             Err(error) => error.hash(&mut hash),
         }
     }
@@ -117,7 +119,7 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
 
 fn unit(
     nalu: &Nalu<'_>,
-    parser: &mut CaseParser,
+    parser: &mut Parser,
     independent: &mut Option<SliceHeader>,
     tracker: &mut PocTracker,
     hash: &mut Fnv,
@@ -189,7 +191,7 @@ fn unit(
     }
 }
 
-fn picture(nalu: &Nalu<'_>, header: &SliceHeader, parser: &CaseParser, tracker: &mut PocTracker, hash: &mut Fnv) {
+fn picture(nalu: &Nalu<'_>, header: &SliceHeader, parser: &Parser, tracker: &mut PocTracker, hash: &mut Fnv) {
     if !header.first_slice_segment_in_pic_flag {
         return;
     }
@@ -222,7 +224,7 @@ fn slice(header: SliceHeader, independent: &mut Option<SliceHeader>, hash: &mut 
 /// actual output slots and all live marks, including those kept after output.
 pub fn dpb_cases(bytes: &[u8]) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    let mut parser = CaseParser::new();
+    let mut parser = Parser::new(MAX_BYTES);
     let mut tracker = PocTracker::new();
     let mut core = Core::new();
     let mut units = Units::new(bytes);
@@ -296,7 +298,7 @@ pub fn dpb_cases(bytes: &[u8]) -> u64 {
 /// the headers say, over noise in the first and residuals that are missing.
 pub fn decode_cases(bytes: &[u8]) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    let mut parser = CaseParser::new();
+    let mut parser = Parser::new(MAX_BYTES);
     let Ok(mut ctu) = Ctu::new() else { return 0 };
     let mut picture: Option<Picture> = None;
     let mut motion: Option<Moving> = None;
@@ -365,16 +367,18 @@ pub fn kernel_cases(bytes: &[u8]) -> u64 {
     let mut block = Block::new();
     block.start(log2_size);
     let factors = Factors::new(ScalingLists::inferred());
-    'levels: for i in 0..byte(9) % 64 {
-        random.write(&[i]);
+    let count = (byte(9) % 64) as usize;
+    let mut levels = [Coefficient { at: 0, value: 0 }; 63];
+    'levels: for i in 0..count {
+        random.write(&[i as u8]);
         let at = (random.0 >> 24 & 0x3ff) as u16 & (n as u16 - 1) * 33;
-        let level = ((random.0 >> 40 & 0xffff) as i32 - 0x8000) as i16 >> (byte(10) % 16) as u32;
-        if flags & 8 != 0 {
-            block.set(at, level);
-        } else {
-            block.scale(at, level, factors.at(log2_size, i as usize % 6, at), chroma_qp(byte(11) as i32));
-        }
+        let value = ((random.0 >> 40 & 0xffff) as i32 - 0x8000) as i16 >> (byte(10) % 16) as u32;
+        levels[i] = Coefficient { at, value };
     }
+    let matrix = byte(8) as usize % 6;
+    let qp = chroma_qp(byte(11) as i32);
+    let listed = if flags & 2 != 0 { Some(&factors) } else { None };
+    block.fill(&levels[..count], listed, matrix, qp, flags & 8 != 0);
     block.invert(match flags >> 4 & 3 { 0 => Kind::Cosine, 1 => Kind::Sine, 2 => Kind::Skip, _ => Kind::Bypass });
     block.add(&mut samples, n).hash(&mut hash);
     samples.hash(&mut hash);

@@ -1,29 +1,18 @@
-//! [`Decoder`]: access units in, pictures out in output order.
+//! [`Decoder`]: thin safe `Arc` frame-pool and output shell over [`api::Decoder`].
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use super::{CodingTreeUnit, Filter, Frame, Inter, Picture, Reconstruction, References, SliceData};
-use crate::dpb::{self, Dpb, Entry, MAX_FRAMES, RefPicSet};
-use crate::{Nalu, ParseError, Parser, PocTracker, Pps, Rect, SliceHeader, Sps, Unit, Units};
+pub use crate::api::DecodeError;
+use crate::dpb::{self, MAX_FRAMES};
+use crate::{ParseError, Rect, api};
 
 /// The largest NAL unit a [`Decoder`] takes: far more than any picture of level 6.2 needs.
+#[cfg(test)]
 pub(super) const MAX_NAL_BYTES: usize = 1 << 26;
 
-/// Why a [`Decoder`] refuses a stream, or lost a picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DecodeError {
-	/// The syntax is malformed or over a budget.
-	Parse(ParseError),
-	/// The stream needs something outside of the decoder's scope.
-	Unsupported(&'static str),
-	/// The decoded picture buffer lacks a reference picture, or can't hold what the stream asks.
-	Dpb(dpb::Error),
-	/// The access unit ended before all of its picture came.
-	Incomplete,
-}
+const SLOTS: usize = MAX_FRAMES + 1;
 
 impl fmt::Display for DecodeError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,6 +61,15 @@ pub struct AccessUnit {
 	/// Why the unit's picture is lost, if it is: it never comes out. A leading picture that is left out because the picture it
 	/// follows doesn't start the stream, or was lost, isn't lost itself.
 	pub lost: Option<DecodeError>,
+}
+
+impl AccessUnit {
+	fn from_api(unit: api::AccessUnit) -> Self {
+		Self {
+			picture: unit.picture,
+			lost: unit.lost,
+		}
+	}
 }
 
 /// A borrowed plane of 8-bit samples.
@@ -128,7 +126,7 @@ pub struct Yuv420<'a> {
 /// A decoded picture, whose samples the decoder shares while it predicts others from them. Cloning it copies none.
 #[derive(Clone)]
 pub struct DecodedPicture {
-	frame: Arc<Frame>,
+	frame: Arc<api::InterFrame>,
 	/// The part of the frame that is shown (7.4.3.2.1).
 	shown: Rect,
 	tag: u64,
@@ -169,10 +167,12 @@ impl DecodedPicture {
 				(self.shown.min.x >> shift) as usize,
 				(self.shown.min.y >> shift) as usize,
 			);
-			let (origin, stride) = self.frame.layout(component != 0);
+			let layout = self.frame.layout(component != 0);
+			let (stride, padding) = (layout.stride() as usize, layout.padding() as usize);
+			let origin = padding * stride + padding;
 			let start = origin + top * stride + left;
 			PlaneRef {
-				data: &self.frame.plane(component)[start..start + (height - 1) * stride + width],
+				data: &self.frame.component(component)[start..start + (height - 1) * stride + width],
 				stride,
 				width,
 				height,
@@ -183,174 +183,6 @@ impl DecodedPicture {
 			cb: plane(1),
 			cr: plane(2),
 		}
-	}
-}
-
-/// What every slice segment of a picture has in common with its first (7.4.2.2 and 7.4.7.1).
-struct Identity {
-	nalu_type: u8,
-	temporal_id: u8,
-	sps: Arc<Sps>,
-	pps: Arc<Pps>,
-	header: SliceHeader,
-}
-
-impl Identity {
-	/// Refuses a segment of another picture, saying what differs.
-	fn check(&self, nalu: &Nalu<'_>, header: &SliceHeader, sps: &Arc<Sps>, pps: &Arc<Pps>) -> Result<(), ParseError> {
-		let first = &self.header;
-		let same = |same: bool, what: &'static str| if same { Ok(()) } else { Err(ParseError::Invalid(what)) };
-		same(nalu.kind() == self.nalu_type, "nal_unit_type")?;
-		same(nalu.temporal_id() == self.temporal_id, "nuh_temporal_id_plus1")?;
-		same(
-			header.pic_parameter_set_id == first.pic_parameter_set_id,
-			"slice_pic_parameter_set_id",
-		)?;
-		// Repeating a parameter set changes nothing, but one of the same id can say something else.
-		same(
-			Arc::ptr_eq(sps, &self.sps) || *sps == self.sps,
-			"seq_parameter_set_rbsp",
-		)?;
-		same(
-			Arc::ptr_eq(pps, &self.pps) || *pps == self.pps,
-			"pic_parameter_set_rbsp",
-		)?;
-		same(
-			header.no_output_of_prior_pics_flag == first.no_output_of_prior_pics_flag,
-			"no_output_of_prior_pics_flag",
-		)?;
-		if header.dependent_slice_segment_flag {
-			// The rest is that of the independent segment before it.
-			return Ok(());
-		}
-		same(header.pic_output_flag == first.pic_output_flag, "pic_output_flag")?;
-		same(
-			header.pic_order_cnt_lsb == first.pic_order_cnt_lsb,
-			"slice_pic_order_cnt_lsb",
-		)?;
-		let (set, wanted) = (&header.short_term_ref_pic_set, &first.short_term_ref_pic_set);
-		same(
-			header.short_term_ref_pic_set_sps_flag == first.short_term_ref_pic_set_sps_flag
-				&& header.short_term_ref_pic_set_idx == first.short_term_ref_pic_set_idx
-				&& header.curr_rps_idx == first.curr_rps_idx
-				// How each segment writes the set may differ, but not the pictures in it.
-				&& set.num_negative_pics == wanted.num_negative_pics
-				&& set.num_positive_pics == wanted.num_positive_pics
-				&& set.used_by_curr_pic_s0 == wanted.used_by_curr_pic_s0
-				&& set.used_by_curr_pic_s1 == wanted.used_by_curr_pic_s1
-				&& set.delta_poc_s0 == wanted.delta_poc_s0
-				&& set.delta_poc_s1 == wanted.delta_poc_s1,
-			"short_term_ref_pic_set",
-		)?;
-		same(
-			header.num_long_term_sps == first.num_long_term_sps
-				&& header.num_long_term_pics == first.num_long_term_pics
-				&& header.poc_lsb_lt == first.poc_lsb_lt
-				&& header.used_by_curr_pic_lt == first.used_by_curr_pic_lt
-				&& header.delta_poc_msb_present_flag == first.delta_poc_msb_present_flag
-				&& header.delta_poc_msb_cycle_lt == first.delta_poc_msb_cycle_lt,
-			"long_term_ref_pics",
-		)?;
-		same(
-			header.temporal_mvp_enabled_flag == first.temporal_mvp_enabled_flag,
-			"slice_temporal_mvp_enabled_flag",
-		)
-	}
-}
-
-/// How far an access unit is.
-struct Progress {
-	tag: u64,
-	/// Whether it held slices.
-	picture: bool,
-	/// Whether it held an IRAP picture that the picture buffer doesn't have.
-	irap: bool,
-	/// Whether its slices are of a leading picture that is left out.
-	skipped: bool,
-	/// Whether its sequence ended, so that no slice may follow.
-	ended: bool,
-	current: Option<Current>,
-	/// Why its picture is lost.
-	lost: Option<DecodeError>,
-	/// What is wrong with more than its picture.
-	failed: Option<DecodeError>,
-}
-
-impl Progress {
-	/// Drops the picture for an error that is about more than it, of which the first counts.
-	fn fail(&mut self, error: impl Into<DecodeError>) {
-		self.failed.get_or_insert(error.into());
-		self.current = None;
-	}
-}
-
-/// The picture of the access unit that is being decoded.
-struct Current {
-	identity: Identity,
-	described: dpb::Picture,
-	sets: RefPicSet,
-	/// What the current slice predicts from, once there is one.
-	references: Option<References>,
-	shown: Rect,
-	tag: u64,
-}
-
-/// Reused across pictures on the same grid, including after a lost or incomplete picture.
-struct Buffers {
-	picture: Picture,
-	inter: Inter,
-	reconstruction: Reconstruction,
-	filter: Filter,
-	unit: CodingTreeUnit,
-	/// The back is the current picture. Other entries may still be in the DPB, waiting
-	/// for output or held by the caller. Only an exclusive Arc is writable.
-	frames: VecDeque<Arc<Frame>>,
-}
-
-impl Buffers {
-	fn new(sps: &Sps, pps: &Pps) -> Result<Self, ParseError> {
-		let picture = Picture::new(sps, pps)?;
-		Ok(Self {
-			inter: Inter::new(&picture)?,
-			reconstruction: Reconstruction::new(sps, pps)?,
-			filter: Filter::new(&picture)?,
-			unit: CodingTreeUnit::new()?,
-			picture,
-			frames: VecDeque::new(),
-		})
-	}
-
-	/// Start from an empty picture even when only the parameter sets changed.
-	fn restart(&mut self, sps: &Sps, pps: &Pps) -> Result<bool, ParseError> {
-		if !self.picture.0.restart(sps.clone(), pps.clone())? {
-			return Ok(false);
-		}
-		self.inter.0.restart();
-		self.reconstruction.0.restart(sps.clone(), pps.clone());
-		self.filter.0.restart(&self.picture.0);
-		Ok(true)
-	}
-
-	fn acquire(&mut self, count: i32) -> Result<(), ParseError> {
-		if let Some((index, frame)) = self
-			.frames
-			.iter_mut()
-			.enumerate()
-			.find_map(|(i, frame)| Arc::get_mut(frame).map(|frame| (i, frame)))
-		{
-			frame.0.restart(count);
-			self.frames.swap(index, self.frames.len() - 1);
-		} else {
-			let frame = Frame::new(&self.picture, count)?;
-			// Room for the DPB plus the picture being shown and the one being decoded.
-			// An application keeping more pictures must not grow the pool without bound.
-			if self.frames.len() == MAX_FRAMES + 2 {
-				self.frames.pop_front();
-			}
-			self.frames.try_reserve(1).map_err(|_| ParseError::OutOfMemory)?;
-			self.frames.push_back(Arc::new(frame));
-		}
-		Ok(())
 	}
 }
 
@@ -401,12 +233,11 @@ impl Buffers {
 /// being lost, as 8.1.3 says. So are those that follow an IRAP picture that is lost, which also ends prediction from any picture
 /// before it.
 pub struct Decoder {
-	parser: Parser,
-	tracker: PocTracker,
-	dpb: Dpb<DecodedPicture>,
-	buffers: Option<Box<Buffers>>,
-	/// Why the last IRAP picture was refused, if it is outside of the decoder's scope. So are its leading pictures.
-	refused: Option<DecodeError>,
+	core: Box<api::Decoder>,
+	/// Frame pool for the active grid. The back holds the current picture; only an exclusive `Arc` is writable.
+	frames: VecDeque<Arc<api::InterFrame>>,
+	/// Shared handles for the 17 DPB slots owned by `core`.
+	dpb_frames: Box<[Option<Arc<api::InterFrame>>; SLOTS]>,
 	/// Pictures ready for output, in order.
 	out: VecDeque<DecodedPicture>,
 	/// The picture that [`next_picture`](Self::next_picture) last returned.
@@ -423,11 +254,9 @@ impl Decoder {
 	/// Starts without any parameter sets or pictures.
 	pub fn new() -> Self {
 		Self {
-			parser: Parser::new(MAX_NAL_BYTES),
-			tracker: PocTracker::new(),
-			dpb: Dpb::new(),
-			buffers: None,
-			refused: None,
+			core: Box::new(api::Decoder::new()),
+			frames: VecDeque::new(),
+			dpb_frames: Default::default(),
 			out: VecDeque::new(),
 			shown: None,
 		}
@@ -444,298 +273,83 @@ impl Decoder {
 	/// stream is outside of the decoder's scope, which is [`DecodeError::Unsupported`]. The picture never comes out then, but
 	/// for one that was already complete. The unit's other parameter sets still count, so repeating them is enough to recover.
 	pub fn decode_access_unit(&mut self, annex_b: &[u8], tag: u64) -> Result<AccessUnit, DecodeError> {
-		// A start code opens the unit, with any zero bytes before it (B.1.1).
-		if !matches!(annex_b.iter().position(|&byte| byte != 0), Some(at @ 2..) if annex_b[at] == 1) {
-			return Err(ParseError::Invalid("annex_b_start_code").into());
-		}
-		let mut unit = Progress {
-			tag,
-			picture: false,
-			irap: false,
-			skipped: false,
-			ended: false,
-			current: None,
-			lost: None,
-			failed: None,
-		};
-		let mut units = Units::new(annex_b);
-		let mut checkpoint = None;
-		loop {
-			match units.next(MAX_NAL_BYTES) {
-				Ok(Some(nalu)) => {
-					// Only a later segment can run out of memory after start. Remember
-					// the references and output position if another NAL can follow.
-					if !unit.picture && nalu.layer() == 0 && nalu.is_slice() && !nalu.is_irap() && units.left() != 0 {
-						checkpoint = Some((self.dpb.checkpoint(), self.out.len()));
-					}
-					self.nalu(nalu, &mut unit);
-					if unit.lost == Some(DecodeError::Parse(ParseError::OutOfMemory))
-						&& let Some((dpb, queued)) = checkpoint.take()
-					{
-						self.dpb.restore(dpb);
-						self.out.truncate(queued);
+		match self.core.start_access_unit(annex_b, tag) {
+			api::StartAction::Done(result, ops) => {
+				self.apply_ops(ops);
+				result.map(AccessUnit::from_api)
+			}
+			api::StartAction::NeedFrame { poc, reset_pool } => {
+				if reset_pool {
+					self.frames.clear();
+				}
+				if let Err(error) = self.acquire_frame(poc) {
+					let (result, ops) = self.core.finish_after_frame_error(annex_b, error);
+					self.apply_ops(ops);
+					return result.map(AccessUnit::from_api);
+				}
+				let target = self
+					.frames
+					.back_mut()
+					.and_then(Arc::get_mut)
+					.ok_or(DecodeError::Incomplete)?;
+				let mut refs = api::FrameSlots::empty();
+				for (slot, frame) in self.dpb_frames.iter().enumerate() {
+					if let Some(frame) = frame {
+						refs = refs.with(slot, frame);
 					}
 				}
-				Ok(None) => break,
-				Err(error) => {
-					unit.fail(error);
-					break;
-				}
-			}
-		}
-		self.finish(&mut unit);
-		match unit.failed {
-			Some(error) => Err(error),
-			None => Ok(AccessUnit {
-				picture: unit.picture,
-				lost: unit.lost,
-			}),
-		}
-	}
-
-	/// Takes the next NAL unit of an access unit.
-	fn nalu(&mut self, nalu: Nalu<'_>, unit: &mut Progress) {
-		let kind = nalu.kind();
-		// Higher layers are of extensions (F.8.1.1), and nothing here depends on a VPS, so one that is damaged doesn't matter.
-		if nalu.layer() != 0 || kind == 32 {
-			return;
-		}
-		if !nalu.is_slice() {
-			let raw_bytes = nalu.data().len();
-			match self.parser.parse_unit(nalu, raw_bytes) {
-				Ok(Unit::EndOfSequence { .. }) => {
-					self.finish(unit);
-					unit.ended = true;
-					self.tracker.end_of_sequence();
-				}
-				Ok(Unit::EndOfBitstream { .. }) => {
-					self.finish(unit);
-					unit.ended = true;
-					self.tracker.end_of_bitstream();
-				}
-				Ok(_) => {}
-				// What was decoded so far doesn't depend on it.
-				Err(error) => {
-					unit.failed.get_or_insert(error.into());
-				}
-			}
-			return;
-		}
-		unit.picture = true;
-		if unit.ended {
-			// It is of another picture, which the tag isn't of.
-			unit.irap |= nalu.is_irap();
-			unit.fail(ParseError::Invalid("slice segment after the end of its sequence"));
-			return;
-		}
-		// Only a whole picture is left out: one that already started has no such segment.
-		if unit.current.is_none() && unit.lost.is_none() && self.dpb.should_skip_rasl(kind) {
-			match self.refused {
-				Some(error) => unit.fail(error),
-				None => unit.skipped = true,
-			}
-			return;
-		}
-		unit.irap |= nalu.is_irap();
-		// The slices may be of a parameter set that is damaged, rather than the one before it.
-		if unit.lost.is_some() || unit.failed.is_some() {
-			unit.current = None;
-			return;
-		}
-		let decoded = if unit.skipped {
-			Err(ParseError::Invalid("nal_unit_type").into())
-		} else {
-			self.slice(nalu, &mut unit.current, unit.tag)
-		};
-		match decoded {
-			Ok(()) => {}
-			Err(error @ DecodeError::Unsupported(_)) => unit.fail(error),
-			Err(error) => {
-				unit.lost = Some(error);
-				unit.current = None;
+				let (result, ops) = self.core.finish_access_unit(annex_b, target, &refs);
+				self.apply_ops(ops);
+				result.map(AccessUnit::from_api)
 			}
 		}
 	}
 
-	/// Decodes a slice segment.
-	fn slice(&mut self, nalu: Nalu<'_>, current: &mut Option<Current>, tag: u64) -> Result<(), DecodeError> {
-		let raw_bytes = nalu.data().len();
-		let Unit::Slice { nalu, header, sps, pps } = self.parser.parse_unit(nalu, raw_bytes)? else {
-			return Err(ParseError::Invalid("nal_unit_type").into());
-		};
-		let (current, data) = match current {
-			Some(_) if header.first_slice_segment_in_pic_flag => {
-				return Err(ParseError::Invalid("first_slice_segment_in_pic_flag").into());
-			}
-			Some(current) => {
-				current.identity.check(&nalu, &header, &sps, &pps)?;
-				(current, SliceData::new(&nalu, &header)?)
-			}
-			None if header.first_slice_segment_in_pic_flag => {
-				let (picture, data) = self.start(&nalu, header.clone(), sps, pps, tag)?;
-				(current.insert(picture), data)
-			}
-			None => return Err(DecodeError::Incomplete),
-		};
-		let Current {
-			described,
-			sets,
-			references,
-			..
-		} = current;
-		let Buffers {
-			picture,
-			inter,
-			reconstruction,
-			filter,
-			unit,
-			frames,
-		} = self.buffers.as_deref_mut().ok_or(DecodeError::Incomplete)?;
-		let frame = frames
-			.back_mut()
-			.and_then(Arc::get_mut)
-			.ok_or(DecodeError::Incomplete)?;
-		if !header.dependent_slice_segment_flag {
-			let lists = self.dpb.lists(sets, &header)?.map(|list| {
-				let shared = |entry: Entry<DecodedPicture>| Entry {
-					slot: entry.slot,
-					poc: entry.poc,
-					reference: entry.reference,
-					handle: entry.handle.frame,
-				};
-				list.into_iter().map(|entry| entry.map(shared)).collect()
-			});
-			*references = Some(References::new(picture, &header, described.pic_order_cnt_val, lists)?);
-		}
-		let references = references.as_ref().ok_or(DecodeError::Incomplete)?;
-		let mut segment = picture.segment(&data)?;
-		while segment.read(unit)? {
-			inter.predict(references, unit, frame)?;
-			reconstruction.unit(unit, frame)?;
-			filter.unit(references, inter, unit)?;
-		}
-		Ok(())
-	}
-
-	/// Starts the picture of its first slice segment, which updates the picture buffer (C.5.2.2).
-	fn start(
-		&mut self,
-		nalu: &Nalu<'_>,
-		header: SliceHeader,
-		sps: Arc<Sps>,
-		pps: Arc<Pps>,
-		tag: u64,
-	) -> Result<(Current, SliceData), DecodeError> {
-		let (poc, update) = self
-			.tracker
-			.derive(nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4)?;
-		let count = i32::try_from(poc.pic_order_cnt).map_err(|_| ParseError::Invalid("PicOrderCntVal"))?;
-		// Acquire the first segment and every picture buffer before C.5.2.2 can
-		// release a reference or output a picture. A lost picture still advances POC.
-		self.allocate(&sps, &pps, count).inspect_err(|error| {
-			if *error == ParseError::OutOfMemory {
-				self.tracker.commit(update);
-			}
-		})?;
-		let data = SliceData::new(nalu, &header);
-		if let Err(error @ ParseError::OutOfMemory) = data {
-			self.tracker.commit(update);
-			return Err(error.into());
-		}
-		// A malformed payload still has a valid slice header. Apply its normal
-		// reference and POC transitions before reporting the lost picture.
-		if nalu.is_irap() {
-			self.dpb.configure(MAX_FRAMES, &sps)?;
-		}
-		let described = dpb::Picture {
-			nalu_type: nalu.kind(),
-			no_rasl_output_flag: poc.no_rasl_output_flag,
-			pic_order_cnt_val: count,
-			no_output_of_prior_pics_flag: poc.no_output_of_prior_pics_flag,
-			pic_output_flag: header.pic_output_flag,
-			short_term_ref_pic_set_size_bits: 0,
-		};
-		let (sets, prior) = self.dpb.prepare_picture(described, poc, &header, &sps)?;
-		self.out.extend(prior.into_iter().map(|entry| entry.handle));
-		// The counts of later pictures follow this one's even if it is lost.
-		self.tracker.commit(update);
-		Ok((
-			Current {
-				described,
-				sets,
-				references: None,
-				shown: sps.visible_rectangle(),
-				tag,
-				identity: Identity {
-					nalu_type: nalu.kind(),
-					temporal_id: nalu.temporal_id(),
-					sps,
-					pps,
-					header,
-				},
-			},
-			data?,
-		))
-	}
-
-	fn allocate(&mut self, sps: &Sps, pps: &Pps, count: i32) -> Result<(), ParseError> {
-		if let Some(buffers) = &mut self.buffers
-			&& buffers.restart(sps, pps)?
+	fn acquire_frame(&mut self, poc: i32) -> Result<(), ParseError> {
+		if let Some((index, frame)) = self
+			.frames
+			.iter_mut()
+			.enumerate()
+			.find_map(|(i, frame)| Arc::get_mut(frame).map(|frame| (i, frame)))
 		{
-			buffers.acquire(count)?;
+			frame.restart(poc);
+			let last = self.frames.len() - 1;
+			self.frames.swap(index, last);
 		} else {
-			// Free incompatible storage first, so even a retry after OOM does
-			// not require two grids to fit at once. Live output and DPB frames
-			// have their own handles.
-			self.buffers = None;
-			let mut buffers = Box::new(Buffers::new(sps, pps)?);
-			buffers.acquire(count)?;
-			self.buffers = Some(buffers);
+			if self.frames.len() < MAX_FRAMES + 2 {
+				self.frames.try_reserve(1).map_err(|_| ParseError::OutOfMemory)?;
+			}
+			let frame = self.core.new_frame(poc)?;
+			if self.frames.len() == MAX_FRAMES + 2 {
+				self.frames.pop_front();
+			}
+			self.frames.push_back(Arc::new(frame));
 		}
 		Ok(())
 	}
 
-	/// Ends the access unit's picture, if one is left.
-	fn finish(&mut self, unit: &mut Progress) {
-		if let Some(current) = unit.current.take() {
-			match self.store(current) {
-				Ok(()) => {
-					if std::mem::take(&mut unit.irap) {
-						self.refused = None;
-					}
-				}
-				Err(error) => unit.lost = Some(error),
+	fn apply_ops(&mut self, ops: api::CommitOps) {
+		for output in &ops.outputs[..ops.len] {
+			let frame = match output.source {
+				api::OutputSource::Current => self.frames.back().cloned(),
+				api::OutputSource::DpbSlot(slot) => self.dpb_frames[usize::from(slot)].clone(),
+			};
+			if let Some(frame) = frame {
+				self.out.push_back(DecodedPicture {
+					frame,
+					shown: output.shown,
+					tag: output.tag,
+				});
 			}
 		}
-		// Nothing after an IRAP picture may refer to what came before it, even if it is lost.
-		if std::mem::take(&mut unit.irap) {
-			self.refused = unit.failed.filter(|error| matches!(error, DecodeError::Unsupported(_)));
-			self.out
-				.extend(self.dpb.lose_irap().into_iter().map(|entry| entry.handle));
+		if let Some(slot) = ops.stored_slot {
+			self.dpb_frames[usize::from(slot)] = self.frames.back().cloned();
 		}
-	}
-
-	/// Filters a picture that is complete, and gives it to the picture buffer (C.5.2.3).
-	fn store(&mut self, current: Current) -> Result<(), DecodeError> {
-		let Current {
-			described, shown, tag, ..
-		} = current;
-		let buffers = self.buffers.as_deref_mut().ok_or(DecodeError::Incomplete)?;
-		if !buffers.picture.is_complete() {
-			return Err(DecodeError::Incomplete);
+		for (slot, handle) in self.dpb_frames.iter_mut().enumerate() {
+			if ops.live_mask & (1u32 << slot) == 0 {
+				*handle = None;
+			}
 		}
-		let shared = buffers.frames.back_mut().ok_or(DecodeError::Incomplete)?;
-		let frame = Arc::get_mut(shared).ok_or(DecodeError::Incomplete)?;
-		buffers.filter.apply(frame)?;
-		frame.extend();
-		let picture = DecodedPicture {
-			frame: Arc::clone(shared),
-			shown,
-			tag,
-		};
-		let output = self.dpb.store_picture(described, picture)?;
-		self.out.extend(output.into_iter().map(|entry| entry.handle));
-		Ok(())
 	}
 
 	/// The next picture in output order, if one is ready, borrowed until the next call.
@@ -747,13 +361,9 @@ impl Decoder {
 	/// Ends the stream, releasing every picture held for output to [`next_picture`](Self::next_picture). Another may follow, and
 	/// has to start with an IRAP picture.
 	pub fn flush(&mut self) {
-		self.out.extend(self.dpb.drain().into_iter().map(|entry| entry.handle));
-		self.tracker.reset();
-		// The DPB is empty. Keep only a frame to show and one to decode into
-		// across streams. Queued and borrowed pictures keep their own Arcs.
-		if let Some(buffers) = &mut self.buffers {
-			buffers.frames.truncate(2);
-		}
+		let ops = self.core.flush();
+		self.apply_ops(ops);
+		self.frames.truncate(2);
 	}
 }
 

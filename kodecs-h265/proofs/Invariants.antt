@@ -248,8 +248,17 @@ decode-syntax-impl-Syntax-a-transform_tree = record {
   quarters = λ now. (now.self.old.qp ≤ 51) × (now.self.old.qp_predicted ≤ 51) × (now.self.old.qp_delta ≤ 51);
 }
 
-abbrev pub decode-slice-impl-SliceData-new {𝓁} : given.decode-slice-impl-SliceData-new-given {𝓁, _}
-decode-slice-impl-SliceData-new = record { bytes = λ now. (length now.bytes ≤ now.i) × (now.zeros ≤ now.i) }
+abbrev pub decode-slice-impl-SliceData-unescape {𝓁} : given.decode-slice-impl-SliceData-unescape-given {𝓁, _}
+decode-slice-impl-SliceData-unescape = record { bytes = λ now. (length now.bytes ≤ now.i) × (now.zeros ≤ now.i) }
+
+abbrev pub decode-decoder-impl-Decoder-start_access_unit {𝓁} : given.decode-decoder-impl-Decoder-start_access_unit-given {𝓁, _}
+decode-decoder-impl-Decoder-start_access_unit = record { nalus = λ now. ⊤; nalus-measure = λ now. length now.units.rest.now }
+
+abbrev pub decode-decoder-impl-Decoder-finish_after_frame_error {𝓁} : given.decode-decoder-impl-Decoder-finish_after_frame_error-given {𝓁, _}
+decode-decoder-impl-Decoder-finish_after_frame_error = record { nalus = λ now. ⊤; nalus-measure = λ now. length now.units.rest.now }
+
+abbrev pub decode-decoder-impl-Decoder-finish_access_unit {𝓁} : given.decode-decoder-impl-Decoder-finish_access_unit-given {𝓁, _}
+decode-decoder-impl-Decoder-finish_access_unit = record { nalus = λ now. ⊤; nalus-measure = λ now. length now.units.rest.now }
 
 abbrev pub decode-slice-impl-Picture-segment {𝓁} : given.decode-slice-impl-Picture-segment-given {𝓁, _}
 decode-slice-impl-Picture-segment = record { header = λ now. ⊤; header-measure = λ now. length now.data.escapes - now.escape }

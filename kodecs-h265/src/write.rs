@@ -1,87 +1,35 @@
 //! Typed builders for the proven H.265 hardware-encoder headers.
 
-use crate::{ParseError, Pps, SliceHeader, SliceType, Sps, Vps, api};
+use std::fmt;
 use std::num::NonZeroU32;
 
-const TRAIL_R: u8 = 1;
-const IDR_W_RADL: u8 = 19;
-const SLICE_B: u8 = 0;
-const SLICE_P: u8 = 1;
-const SLICE_I: u8 = 2;
+pub use crate::api::{Tools, WriteError};
+use crate::{Pps, SliceHeader, SliceType, Sps, Vps, api};
 
 /// A packed Annex-B header and the number of bits VA-API should consume.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedHeader {
-	bytes: Vec<u8>,
-	bit_length: u32,
-}
+pub struct EncodedHeader(api::EncodedHeader);
 
 impl EncodedHeader {
 	/// The complete Annex-B NAL, including its four-byte start code.
 	pub fn bytes(&self) -> &[u8] {
-		&self.bytes
+		&self.0.bytes
 	}
 
 	/// Takes ownership of the complete Annex-B NAL.
 	pub fn into_bytes(self) -> Vec<u8> {
-		self.bytes
+		self.0.bytes
 	}
 
 	/// The complete Annex-B length in bits, including the start code, emulation-prevention
 	/// bytes, and RBSP trailing bits or slice header byte alignment.
 	pub fn bit_length(&self) -> u32 {
-		self.bit_length
+		self.0.bit_length
 	}
 }
 
-/// The coding tools and block sizes represented in the H.265 syntax headers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tools {
-	pub log2_min_cb: u32,
-	pub log2_ctb: u32,
-	pub log2_min_tb: u32,
-	pub log2_max_tb: u32,
-	pub depth_inter: u32,
-	pub depth_intra: u32,
-	pub amp: bool,
-	pub sao: bool,
-	pub temporal_mvp: bool,
-	pub transform_skip: bool,
-	pub cu_qp_delta: bool,
-}
-
-impl Tools {
-	fn check(self) -> Result<(), WriteError> {
-		if !(3..=6).contains(&self.log2_min_cb)
-			|| self.log2_min_cb > self.log2_ctb
-			|| !(3..=6).contains(&self.log2_ctb)
-			|| !(2..=5).contains(&self.log2_min_tb)
-			|| self.log2_min_tb > self.log2_max_tb
-			|| self.log2_max_tb > self.log2_ctb.min(5)
-			|| self.log2_min_tb >= self.log2_min_cb
-			|| self.depth_inter > 3
-			|| self.depth_intra > 3
-		{
-			return Err(WriteError::Range);
-		}
-		Ok(())
-	}
-}
-
-/// A header configuration outside the supported Main-profile syntax.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WriteError {
-	/// A field cannot be represented by the constrained syntax.
-	Range,
-	/// Coded dimensions are invalid or cannot be cropped to the visible dimensions.
-	Dimensions,
-	/// Allocating the header failed.
-	OutOfMemory,
-}
-
-impl std::fmt::Display for WriteError {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for WriteError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(match self {
 			Self::Range => "H.265 header field is outside the supported range",
 			Self::Dimensions => "invalid H.265 coded dimensions or crop",
@@ -92,264 +40,165 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-fn write_error(error: ParseError) -> WriteError {
-	match error {
-		ParseError::OutOfMemory => WriteError::OutOfMemory,
-		_ => WriteError::Range,
-	}
-}
-
-fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
-	let bytes = written.map_err(write_error)?;
-	let bit_length = bytes.len() as u32 * 8;
-	Ok(EncodedHeader { bytes, bit_length })
-}
-
 /// Builds the VPS used by the low-latency Main-profile writer.
-#[derive(Clone, Copy, Debug)]
-pub struct VpsBuilder {
-	level_idc: u8,
-	framerate: (NonZeroU32, NonZeroU32),
+#[derive(Clone, Copy)]
+pub struct VpsBuilder(api::VpsBuilder);
+
+impl fmt::Debug for VpsBuilder {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("VpsBuilder").finish_non_exhaustive()
+	}
 }
 
 impl VpsBuilder {
 	pub fn new(level_idc: u8) -> Self {
-		Self {
-			level_idc,
-			framerate: (NonZeroU32::MIN, NonZeroU32::MIN),
-		}
+		Self(api::VpsBuilder::new(level_idc))
 	}
 
 	/// Whole frames per second.
 	pub fn framerate(self, framerate: NonZeroU32) -> Self {
-		self.framerate_ratio(framerate, NonZeroU32::MIN)
+		Self(self.0.framerate(framerate.get()))
 	}
 
 	/// Signal exactly `num / den` frames per second, preserving both clock fields.
-	pub fn framerate_ratio(mut self, num: NonZeroU32, den: NonZeroU32) -> Self {
-		self.framerate = (num, den);
-		self
+	pub fn framerate_ratio(self, num: NonZeroU32, den: NonZeroU32) -> Self {
+		Self(self.0.framerate_ratio(num.get(), den.get()))
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
-		if self.level_idc == 0 {
-			return Err(WriteError::Range);
-		}
-		let (num, den) = self.framerate;
-		encoded(api::write_vps(self.level_idc, num.get(), den.get()))
+		self.0.build().map(EncodedHeader)
 	}
 
 	/// Build the typed VPS without packing a NAL unit.
 	pub fn syntax(self) -> Result<Vps, WriteError> {
-		let (num, den) = self.framerate;
-		api::build_vps(self.level_idc, num.get(), den.get()).map_err(write_error)
+		self.0.syntax()
 	}
 }
 
 /// Builds the SPS and VUI used by the low-latency Main-profile writer.
-#[derive(Clone, Copy, Debug)]
-pub struct SpsBuilder {
-	level_idc: u8,
-	framerate: (NonZeroU32, NonZeroU32),
-	coded: (u32, u32),
-	visible: (u32, u32),
-	tools: Tools,
-	colour_primaries: u8,
-	transfer_characteristics: u8,
-	matrix_coeffs: u8,
-	full_range: bool,
+#[derive(Clone, Copy)]
+pub struct SpsBuilder(api::SpsBuilder);
+
+impl fmt::Debug for SpsBuilder {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SpsBuilder").finish_non_exhaustive()
+	}
 }
 
 impl SpsBuilder {
 	pub fn new(level_idc: u8, tools: Tools) -> Self {
-		Self {
-			level_idc,
-			framerate: (NonZeroU32::MIN, NonZeroU32::MIN),
-			coded: (0, 0),
-			visible: (0, 0),
-			tools,
-			colour_primaries: 1,
-			transfer_characteristics: 1,
-			matrix_coeffs: 1,
-			full_range: false,
-		}
+		Self(api::SpsBuilder::new(level_idc, tools))
 	}
 
 	/// Coded dimensions must be multiples of the minimum coding block size
 	/// (`1 << tools.log2_min_cb`). The 4:2:0 crop must be even on each axis.
-	pub fn resolution(mut self, coded_width: u32, coded_height: u32, visible_width: u32, visible_height: u32) -> Self {
-		self.coded = (coded_width, coded_height);
-		self.visible = (visible_width, visible_height);
-		self
+	pub fn resolution(self, coded_width: u32, coded_height: u32, visible_width: u32, visible_height: u32) -> Self {
+		Self(
+			self.0
+				.resolution(coded_width, coded_height, visible_width, visible_height),
+		)
 	}
 
 	/// Whole frames per second.
 	pub fn framerate(self, framerate: NonZeroU32) -> Self {
-		self.framerate_ratio(framerate, NonZeroU32::MIN)
+		Self(self.0.framerate(framerate.get()))
 	}
 
 	/// Signal exactly `num / den` frames per second, preserving both clock fields.
-	pub fn framerate_ratio(mut self, num: NonZeroU32, den: NonZeroU32) -> Self {
-		self.framerate = (num, den);
-		self
+	pub fn framerate_ratio(self, num: NonZeroU32, den: NonZeroU32) -> Self {
+		Self(self.0.framerate_ratio(num.get(), den.get()))
 	}
 
-	pub fn colour(mut self, primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> Self {
-		self.colour_primaries = primaries;
-		self.transfer_characteristics = transfer;
-		self.matrix_coeffs = matrix;
-		self.full_range = full_range;
-		self
+	pub fn colour(self, primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> Self {
+		Self(self.0.colour(primaries, transfer, matrix, full_range))
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
-		encoded(api::write_sps(self.fields()?))
+		self.0.build().map(EncodedHeader)
 	}
 
 	/// Build the typed SPS without packing a NAL unit. Checks the parser's level,
 	/// transform hierarchy and picture size limits as well as the wire fields.
 	pub fn syntax(self) -> Result<Sps, WriteError> {
-		api::build_sps(self.fields()?).map_err(write_error)
+		self.0.syntax()
 	}
 
+	#[cfg(test)]
 	fn fields(self) -> Result<api::SpsFields, WriteError> {
-		self.tools.check()?;
-		if self.level_idc == 0 {
-			return Err(WriteError::Range);
-		}
-		let alignment = 1u32 << self.tools.log2_min_cb;
-		if self.coded.0 == 0
-			|| self.coded.1 == 0
-			|| self.visible.0 == 0
-			|| self.visible.1 == 0
-			|| self.visible.0 > self.coded.0
-			|| self.visible.1 > self.coded.1
-			|| !(self.coded.0 - self.visible.0).is_multiple_of(2)
-			|| !(self.coded.1 - self.visible.1).is_multiple_of(2)
-			|| self.coded.0 > u32::from(u16::MAX)
-			|| self.coded.1 > u32::from(u16::MAX)
-			|| !self.coded.0.is_multiple_of(alignment)
-			|| !self.coded.1.is_multiple_of(alignment)
-		{
-			return Err(WriteError::Dimensions);
-		}
-		let (num, den) = self.framerate;
-		Ok(api::SpsFields {
-			coded_width: self.coded.0,
-			coded_height: self.coded.1,
-			visible_width: self.visible.0,
-			visible_height: self.visible.1,
-			level_idc: self.level_idc,
-			num: num.get(),
-			den: den.get(),
-			log2_min_cb: self.tools.log2_min_cb,
-			log2_ctb: self.tools.log2_ctb,
-			log2_min_tb: self.tools.log2_min_tb,
-			log2_max_tb: self.tools.log2_max_tb,
-			depth_inter: self.tools.depth_inter,
-			depth_intra: self.tools.depth_intra,
-			amp: self.tools.amp,
-			sao: self.tools.sao,
-			temporal_mvp: self.tools.temporal_mvp,
-			colour_primaries: self.colour_primaries,
-			transfer_characteristics: self.transfer_characteristics,
-			matrix_coeffs: self.matrix_coeffs,
-			full_range: self.full_range,
-		})
+		self.0.fields()
 	}
 }
 
 /// Builds the PPS used by the low-latency Main-profile writer.
-#[derive(Clone, Copy, Debug)]
-pub struct PpsBuilder {
-	tools: Tools,
+#[derive(Clone, Copy)]
+pub struct PpsBuilder(api::PpsBuilder);
+
+impl fmt::Debug for PpsBuilder {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("PpsBuilder").finish_non_exhaustive()
+	}
 }
 
 impl PpsBuilder {
 	pub fn new(tools: Tools) -> Self {
-		Self { tools }
+		Self(api::PpsBuilder::new(tools))
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
-		encoded(api::write_pps(
-			self.tools.transform_skip,
-			self.tools.cu_qp_delta,
-			self.depth()?,
-		))
+		self.0.build().map(EncodedHeader)
 	}
 
 	/// Build the typed PPS without packing a NAL unit.
 	pub fn syntax(self) -> Result<Pps, WriteError> {
-		api::build_pps(self.tools.transform_skip, self.tools.cu_qp_delta, self.depth()?).map_err(write_error)
-	}
-
-	fn depth(self) -> Result<u32, WriteError> {
-		self.tools.check()?;
-		Ok(self.tools.log2_ctb - self.tools.log2_min_cb)
+		self.0.syntax()
 	}
 }
 
 /// Builds an IDR, P, or generalized-B one-slice header.
-#[derive(Clone, Copy, Debug)]
-pub struct SliceHeaderBuilder {
-	nal_type: u8,
-	slice_type: SliceType,
-	count: u32,
-	tools: Tools,
+#[derive(Clone, Copy)]
+pub struct SliceHeaderBuilder(api::SliceHeaderBuilder);
+
+impl fmt::Debug for SliceHeaderBuilder {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SliceHeaderBuilder").finish_non_exhaustive()
+	}
 }
 
 impl SliceHeaderBuilder {
 	pub fn new(nal_type: u8, slice_type: SliceType, tools: Tools) -> Self {
-		Self {
-			nal_type,
-			slice_type,
-			count: 0,
-			tools,
-		}
+		Self(api::SliceHeaderBuilder::new(nal_type, slice_type, tools))
 	}
 
-	pub fn count(mut self, count: u32) -> Self {
-		self.count = count;
-		self
+	pub fn count(self, count: u32) -> Self {
+		Self(self.0.count(count))
 	}
 
 	/// Build the typed header without packing a NAL unit or requiring slice data.
 	pub fn syntax(self) -> Result<SliceHeader, WriteError> {
-		self.tools.check()?;
-		api::build_slice(
-			self.nal_type,
-			self.slice_type,
-			self.count,
-			self.tools.temporal_mvp,
-			self.tools.sao,
-		)
-		.map_err(write_error)
+		self.0.syntax()
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
-		self.tools.check()?;
-		if self.nal_type != IDR_W_RADL && self.nal_type != TRAIL_R {
-			return Err(WriteError::Range);
-		}
-		let slice_type = match self.slice_type {
-			SliceType::B => SLICE_B,
-			SliceType::P => SLICE_P,
-			SliceType::I => SLICE_I,
-		};
-		encoded(api::write_slice(
-			self.nal_type,
-			slice_type,
-			self.count,
-			self.tools.temporal_mvp,
-			self.tools.sao,
-		))
+		self.0.build().map(EncodedHeader)
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{Parser, Unit};
+	use crate::{ParseError, Parser, Unit};
+
+	const TRAIL_R: u8 = 1;
+	const IDR_W_RADL: u8 = 19;
+
+	fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
+		let bytes = written.map_err(|error| match error {
+			ParseError::OutOfMemory => WriteError::OutOfMemory,
+			_ => WriteError::Range,
+		})?;
+		let bit_length = bytes.len() as u32 * 8;
+		Ok(EncodedHeader(api::EncodedHeader { bytes, bit_length }))
+	}
 
 	fn tools() -> Tools {
 		Tools {
