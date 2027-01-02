@@ -256,8 +256,8 @@ fn exact_pass_decodes() {
 			let frame = Frame::new(width, height, n, &mut rng);
 			let src = Source::new(frame.planes(), (width, height)).unwrap();
 			let mut au = Vec::new();
-			let coded = encoder.attempt(
-				&src,
+			let coded = encoder.attempt_single(
+				src.as_view(),
 				n == 0,
 				n as u32,
 				qp,
@@ -269,7 +269,8 @@ fn exact_pass_decodes() {
 					&Marking::Sliding
 				},
 				true,
-				&|_, _| false,
+				f64::INFINITY,
+				&[],
 				&mut au,
 			);
 			assert!(coded.is_ok());
@@ -1718,6 +1719,229 @@ fn adapts_to_flat_areas() {
 			// The lowest rate needs QP 51 throughout, and the highest QP 0.
 			let ends = [60_000, 60_000_000].contains(&bitrate.get());
 			assert!(spread || ends, "{bitrate}: flat macroblocks take no lower QP");
+		}
+	}
+}
+
+/// 1, 2, 4, and 8 threads produce bit-identical Annex B output and reconstructions across every
+/// profile, including tight-bitrate `Stop::Over` rate-control retries and `I_PCM` / `Stop::Overflow`
+/// exact-pass retries.
+#[test]
+fn multithread_bit_identity_with_retries_and_overflow() {
+	let (width, height) = (192, 128);
+	// Tight bitrate cut from still to full noise forces repeated `Stop::Over` retries on IDRs and P frames.
+	let cut = clip("cut", width, height, 12);
+	for profile in PROFILES {
+		let mut config = Config::new(width as u32, height as u32, (1, 1));
+		config.profile = profile;
+		config.rate = Rate::Constant {
+			bitrate: NonZeroU32::new(100_000).unwrap(),
+		};
+		let mut encoders: [Encoder; 4] = [1, 2, 4, 8].map(|threads| {
+			Encoder::new(Config {
+				threads: NonZeroUsize::new(threads).unwrap(),
+				..config
+			})
+			.unwrap()
+		});
+		for (n, frame) in cut.iter().enumerate() {
+			let key = n == 6;
+			let mut expected = Vec::new();
+			encoders[0].encode(frame.planes(), key, &mut expected).unwrap();
+			let want_recon = samples(encoders[0].reconstruction().planes());
+			for (idx, encoder) in encoders[1..].iter_mut().enumerate() {
+				let mut got = Vec::new();
+				encoder.encode(frame.planes(), key, &mut got).unwrap();
+				assert_eq!(got, expected, "{profile:?} retry frame {n} on slot {idx}");
+				assert_eq!(
+					samples(encoder.reconstruction().planes()),
+					want_recon,
+					"{profile:?} retry recon frame {n} on slot {idx}"
+				);
+			}
+		}
+	}
+
+	// QP 0 with alternating flat/noise frames exercises `I_PCM` and `Stop::Overflow` exact fallback.
+	let mut rng = Rng::new(42);
+	let noise_frames: Vec<_> = (0..4)
+		.map(|n| {
+			let mut frame = Frame::new(width, height, n, &mut rng);
+			for plane in &mut frame.planes {
+				for (i, sample) in plane.iter_mut().enumerate() {
+					*sample = if (i / 16 + n) % 3 == 0 { 128 } else { rng.next() as u8 };
+				}
+			}
+			frame
+		})
+		.collect();
+	for profile in PROFILES {
+		let mut config = Config::new(width as u32, height as u32, (30, 1));
+		config.profile = profile;
+		config.rate = Rate::Quantizer(0);
+		let mut encoders: [Encoder; 4] = [1, 2, 4, 8].map(|threads| {
+			Encoder::new(Config {
+				threads: NonZeroUsize::new(threads).unwrap(),
+				..config
+			})
+			.unwrap()
+		});
+		for (n, frame) in noise_frames.iter().enumerate() {
+			let mut expected = Vec::new();
+			encoders[0].encode(frame.planes(), n == 0, &mut expected).unwrap();
+			for (idx, encoder) in encoders[1..].iter_mut().enumerate() {
+				let mut got = Vec::new();
+				encoder.encode(frame.planes(), n == 0, &mut got).unwrap();
+				assert_eq!(got, expected, "{profile:?} qp0 frame {n} on slot {idx}");
+			}
+		}
+	}
+}
+
+/// `threads = 1` and single-row frames never start a pool; multi-threaded encoders start their
+/// pool lazily on the first valid encode and join every worker thread when dropped at any point.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn encoder_pool_lifecycle_and_drop_joins_threads() {
+	let frame = Frame::new(128, 64, 0, &mut Rng::new(11));
+	let bad = Frame::new(64, 64, 0, &mut Rng::new(12));
+
+	// Single-threaded encoder stays completely free of a worker pool.
+	let mut single = Encoder::new(Config::new(128, 64, (30, 1))).unwrap();
+	assert!(single.pool_live_workers().is_none());
+	single.encode(frame.planes(), false, &mut Vec::new()).unwrap();
+	assert!(single.pool_live_workers().is_none());
+
+	// 16x16 caps effective parallelism to 1, so no pool starts even when `threads = 8`.
+	let small_frame = Frame::new(16, 16, 0, &mut Rng::new(13));
+	let mut small_cfg = Config::new(16, 16, (30, 1));
+	small_cfg.threads = NonZeroUsize::new(8).unwrap();
+	let mut small = Encoder::new(small_cfg).unwrap();
+	small.encode(small_frame.planes(), false, &mut Vec::new()).unwrap();
+	assert!(small.pool_live_workers().is_none());
+
+	// Multi-threaded encoder: lazy init, stays unstarted across validation errors, joins on drop.
+	let mut cfg = Config::new(128, 64, (30, 1));
+	cfg.profile = Profile::Main;
+	cfg.threads = NonZeroUsize::new(4).unwrap();
+	let mut enc = Encoder::new(cfg).unwrap();
+	assert!(enc.pool_live_workers().is_none(), "pool must start lazily");
+	assert_eq!(enc.encode(bad.planes(), false, &mut Vec::new()), Err(Error::Range));
+	assert!(enc.pool_live_workers().is_none(), "invalid frame must not start pool");
+
+	// Drop before any valid encode.
+	drop(enc);
+
+	// Drop after encoding frames and after an error following valid encodes.
+	let mut enc = Encoder::new(cfg).unwrap();
+	enc.encode(frame.planes(), false, &mut Vec::new()).unwrap();
+	let live = enc.pool_live_workers().expect("pool started on first encode");
+	assert_eq!(live.load(Ordering::Acquire), 3);
+	enc.encode(frame.planes(), false, &mut Vec::new()).unwrap();
+	assert_eq!(enc.encode(bad.planes(), false, &mut Vec::new()), Err(Error::Range));
+	assert_eq!(live.load(Ordering::Acquire), 3);
+	drop(enc);
+	assert_eq!(live.load(Ordering::Acquire), 0, "dropping Encoder joins every thread");
+}
+
+/// Creating and dropping many multi-threaded encoders never leaks threads or hangs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn create_and_drop_many_encoders() {
+	let frame = Frame::new(256, 128, 0, &mut Rng::new(77));
+	let mut out = Vec::new();
+	for i in 0..32 {
+		let threads = if i % 2 == 0 { 4 } else { 8 };
+		let mut cfg = Config::new(256, 128, (30, 1));
+		cfg.profile = PROFILES[i % 3];
+		cfg.threads = NonZeroUsize::new(threads).unwrap();
+		let mut enc = Encoder::new(cfg).unwrap();
+		out.clear();
+		enc.encode(frame.planes(), false, &mut out).unwrap();
+		let live = enc.pool_live_workers().expect("pool started");
+		assert_eq!(live.load(Ordering::Acquire), threads - 1);
+		drop(enc);
+		assert_eq!(live.load(Ordering::Acquire), 0, "iteration {i}");
+	}
+}
+
+/// Failing to start the first, a middle, or the last worker thread keeps the workers that did
+/// start (down to the caller alone), encodes IDRs, P frames, and rate-control retries bit-identical
+/// to `threads = 1`, and joins every started thread on `Drop`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn encode_pool_spawn_failure_encodes_with_started_workers() {
+	let (width, height) = (192, 128);
+	// Cut from still to noise at a tight bitrate forces `Stop::Over` rate-control retries.
+	let frames = clip("cut", width, height, 10);
+
+	for profile in PROFILES {
+		let mut base_cfg = Config::new(width as u32, height as u32, (1, 1));
+		base_cfg.profile = profile;
+		base_cfg.rate = Rate::Constant {
+			bitrate: NonZeroU32::new(100_000).unwrap(),
+		};
+
+		let mut single = Encoder::new(base_cfg).unwrap();
+		let expected: Vec<(Vec<u8>, Vec<u8>)> = frames
+			.iter()
+			.enumerate()
+			.map(|(n, frame)| {
+				let mut au = Vec::new();
+				single.encode(frame.planes(), n == 5, &mut au).unwrap();
+				(au, samples(single.reconstruction().planes()))
+			})
+			.collect();
+
+		let mut mt_cfg = base_cfg;
+		mt_cfg.threads = NonZeroUsize::new(4).unwrap();
+
+		// 3 background workers: fail first (0), middle (1), and last (2).
+		for fail_at in [0usize, 1, 2] {
+			let mut enc = Encoder::new(mt_cfg).unwrap();
+			let attempts = Arc::new(AtomicUsize::new(0));
+			let live = Arc::new(AtomicUsize::new(0));
+			let attempts_ref = Arc::clone(&attempts);
+			let live_ref = Arc::clone(&live);
+			enc.try_init_pool_with_spawner(move |body| {
+				let idx = attempts_ref.fetch_add(1, Ordering::AcqRel);
+				if idx == fail_at {
+					return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN"));
+				}
+				let live_thread = Arc::clone(&live_ref);
+				live_thread.fetch_add(1, Ordering::AcqRel);
+				std::thread::Builder::new().spawn(move || {
+					struct Guard(Arc<AtomicUsize>);
+					impl Drop for Guard {
+						fn drop(&mut self) {
+							self.0.fetch_sub(1, Ordering::AcqRel);
+						}
+					}
+					let _g = Guard(live_thread);
+					body();
+				})
+			})
+			.expect("thread start failure must keep started workers instead of failing");
+
+			assert_eq!(attempts.load(Ordering::Acquire), fail_at + 1);
+			let pool_live = enc.pool_live_workers().expect("pool initialized");
+			assert_eq!(pool_live.load(Ordering::Acquire), fail_at);
+			assert_eq!(live.load(Ordering::Acquire), fail_at);
+
+			for (n, (frame, (want_au, want_recon))) in frames.iter().zip(&expected).enumerate() {
+				let mut got = Vec::new();
+				enc.encode(frame.planes(), n == 5, &mut got).unwrap();
+				assert_eq!(&got, want_au, "{profile:?} fail_at={fail_at} frame={n}");
+				assert_eq!(
+					&samples(enc.reconstruction().planes()),
+					want_recon,
+					"{profile:?} fail_at={fail_at} recon frame={n}"
+				);
+			}
+
+			drop(enc);
+			assert_eq!(pool_live.load(Ordering::Acquire), 0);
+			assert_eq!(live.load(Ordering::Acquire), 0);
 		}
 	}
 }

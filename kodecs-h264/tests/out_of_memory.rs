@@ -380,6 +380,141 @@ fn encoder_starts_without_memory() {
 	}
 }
 
+/// A multi-threaded encoder handles OOM at every fallible allocation — during `Encoder::new`,
+/// during lazy pool initialization on frame 0, and during steady-state multi-threaded frames —
+/// leaving output and encoder state unchanged so retrying produces a bit-identical stream.
+#[test]
+fn multithreaded_encoder_retries_a_failed_frame() {
+	const MT_WIDTH: usize = 128;
+	const MT_HEIGHT: usize = 64;
+	// Under every plane, source buffer, and wavefront `Grid<Coded>` (4864 B at 8x4 MBs), over
+	// stdlib `Box`/`Arc` headers in the Rust shell.
+	const POOL_ALLOC: usize = PICTURE;
+
+	let luma_mt = |n: usize| -> Vec<u8> {
+		(0..MT_WIDTH * MT_HEIGHT)
+			.map(|at| {
+				let (x, y) = (at % MT_WIDTH + n, at / MT_WIDTH);
+				((x * 5) ^ (y * 3)) as u8
+			})
+			.collect()
+	};
+	let mt_config = |profile: Coding| {
+		let mut cfg = Config::new(MT_WIDTH as u32, MT_HEIGHT as u32, (30, 1));
+		cfg.max_num_ref_frames = 4;
+		cfg.profile = profile;
+		cfg.threads = std::num::NonZeroUsize::new(4).unwrap();
+		if profile == Coding::High {
+			cfg.adaptive_quantization = true;
+			cfg.rate = Rate::Constant {
+				bitrate: 300_000.try_into().unwrap(),
+			};
+		}
+		cfg
+	};
+	let encode_mt = |encoder: &mut Encoder, n: usize, control: FrameControl, out: &mut Vec<u8>| -> Result<(), Error> {
+		let (y, c) = (luma_mt(n), [128u8; MT_WIDTH * MT_HEIGHT / 4]);
+		let half = PlaneRef {
+			data: &c,
+			stride: MT_WIDTH / 2,
+			width: MT_WIDTH / 2,
+			height: MT_HEIGHT / 2,
+		};
+		let frame = Yuv420 {
+			y: PlaneRef {
+				data: &y,
+				stride: MT_WIDTH,
+				width: MT_WIDTH,
+				height: MT_HEIGHT,
+			},
+			cb: half,
+			cr: half,
+		};
+		encoder.encode_control(frame, control, out).map(|_| ())
+	};
+
+	let slot = LongTermSlot::new(0).unwrap();
+	for profile in [Coding::ConstrainedBaseline, Coding::Main, Coding::High] {
+		// Fail allocations during Encoder::new with threads = 4.
+		for skip in 0..6 {
+			let (result, failed) = failing(PLANE, skip, || Encoder::new(mt_config(profile)).err());
+			assert_eq!(
+				(result, failed),
+				(Some(Error::OutOfMemory), true),
+				"mt new {profile:?}, {skip}"
+			);
+		}
+
+		// Fail every fallible allocation >= POOL_ALLOC on frame 0 (lazy pool init) and frames 1..3.
+		for failed_frame in 0..3 {
+			let mut failures = 0usize;
+			for skip in 0.. {
+				let mut encoders = [(); 2].map(|()| Encoder::new(mt_config(profile)).unwrap());
+				let mut streams = [Vec::new(), Vec::new()];
+				let mut hit = false;
+				for n in 0..6 {
+					let marked = encoders[1].long_term(slot);
+					if n == failed_frame {
+						let tried = if n == 0 {
+							FrameControl::Normal
+						} else {
+							marked.map_or(FrameControl::Keyframe, FrameControl::Recover)
+						};
+						let before = streams[0].clone();
+						let before_tag = encoders[0].reconstruction().tag();
+						let (y, c) = (luma_mt(n), [128u8; MT_WIDTH * MT_HEIGHT / 4]);
+						let half = PlaneRef {
+							data: &c,
+							stride: MT_WIDTH / 2,
+							width: MT_WIDTH / 2,
+							height: MT_HEIGHT / 2,
+						};
+						let frame = Yuv420 {
+							y: PlaneRef {
+								data: &y,
+								stride: MT_WIDTH,
+								width: MT_WIDTH,
+								height: MT_HEIGHT,
+							},
+							cb: half,
+							cr: half,
+						};
+						let (result, failed) = failing(POOL_ALLOC, skip, || {
+							encoders[0].encode_control(frame, tried, &mut streams[0])
+						});
+						if !failed {
+							result.unwrap();
+							break;
+						}
+						hit = true;
+						failures += 1;
+						assert_eq!(
+							result.unwrap_err(),
+							Error::OutOfMemory,
+							"mt {profile:?} frame {n}, {skip}"
+						);
+						assert_eq!(streams[0], before);
+						assert_eq!(encoders[0].reconstruction().tag(), before_tag);
+					}
+					let control = match n {
+						1 => FrameControl::MarkLongTerm(slot),
+						4 => FrameControl::Recover(marked.expect("marked")),
+						_ => FrameControl::Normal,
+					};
+					for (encoder, stream) in encoders.iter_mut().zip(&mut streams) {
+						encode_mt(encoder, n, control, stream).unwrap();
+					}
+				}
+				if !hit {
+					break;
+				}
+				assert_eq!(streams[0], streams[1], "mt {profile:?} frame {failed_frame}, {skip}");
+			}
+			assert!(failures > 0, "mt {profile:?} frame {failed_frame} hit no allocations");
+		}
+	}
+}
+
 /// A picture there was no memory for is reported lost, and the next IDR picture decodes.
 #[test]
 fn decoder_loses_the_picture() {

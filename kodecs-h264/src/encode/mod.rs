@@ -19,7 +19,10 @@ pub use colour::{ColourDescription, ColourPrimaries, MatrixCoefficients, Signal,
 pub use rate::Rate;
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::ops::ControlFlow;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, PoisonError};
 
 use crate::Yuv420;
@@ -39,8 +42,13 @@ use bits::Bits;
 use cabac::Overflow;
 use halves::Halves;
 use kernels::INTRA;
-use macroblock::{Coder, Source, Step};
+#[cfg(not(target_arch = "wasm32"))]
+use macroblock::OwnedSource;
+use macroblock::{Coded, Coder, Source, SourceView, Step};
 use rate::Control;
+use rows::Around;
+#[cfg(not(target_arch = "wasm32"))]
+use rows::{Grid, OrderedQueue, Pool, Task};
 use scroll::Scroll;
 use slice::{Row, Slice};
 
@@ -118,7 +126,16 @@ pub struct Config {
 	/// ```
 	pub video_signal: Option<Signal>,
 	/// The threads each [`Encoder::encode`] call works on, its own among them. Any number codes
-	/// the same stream, more of them in less time. The default is 1, which starts none.
+	/// the same stream, more of them in less time. The default is 1, which starts no threads and
+	/// allocates no worker pool.
+	///
+	/// With more than one thread on native targets, the encoder lazily starts `threads - 1`
+	/// persistent worker threads on the first `encode` call, keeps reusable wavefront grids and row
+	/// buffers across frames (at 1080p on 8 threads, roughly 8 MiB of reused buffers and 7 idle
+	/// threads per live encoder), and joins every thread on `Drop`. If the system refuses to start
+	/// a worker thread, encoding continues with the threads that did start (down to the caller
+	/// alone) rather than failing the frame. On `wasm32`, encoding always runs single-threaded
+	/// without a pool.
 	///
 	/// More than a picture's rows of macroblocks, or half its columns, find no work and aren't
 	/// started, so [`available_parallelism`](std::thread::available_parallelism) is safe to pass.
@@ -265,7 +282,7 @@ pub struct Encoder {
 	/// The picture coded next, unless [`encode_control`](Self::encode_control) has yet to allocate it.
 	pic: Option<Picture>,
 	/// The reference pictures `dpb` holds, newest first.
-	references: Vec<Reference>,
+	references: Vec<Arc<Reference>>,
 	/// Long-term slots hold the stable frame tag they acknowledge.
 	long_term: [Option<LongTermReference>; 16],
 	/// The long-term index limit last signalled to the decoder.
@@ -282,8 +299,87 @@ pub struct Encoder {
 	idr_pic_id: u32,
 	mbs: Mbs,
 	frames: u64,
-	/// What each thread codes a row with.
-	workers: Vec<Worker>,
+	/// Effective worker thread count (1 on `wasm32` or single-threaded configs).
+	threads: usize,
+	/// Scratch buffers for single-threaded encoding and exact CABAC overflow retries.
+	worker: Worker,
+	/// Reusable two-row neighbor buffer for the single-threaded fast path.
+	prev_coded: Vec<Coded>,
+	cur_coded: Vec<Coded>,
+	/// Persistent worker pool and reusable frame/wavefront storage, lazily started when `threads > 1`.
+	#[cfg(not(target_arch = "wasm32"))]
+	pool: Option<EncodePool>,
+}
+
+/// Reusable heap slot for large per-attempt coding tables (`Bits`, `States`, adapted `Step`s),
+/// keeping `Arc<AttemptTask>` small and avoiding per-attempt large infallible allocations.
+#[cfg(not(target_arch = "wasm32"))]
+struct AttemptParams {
+	uniform: Step,
+	adapted: Option<[Step; macroblock::MAX_ADAPT]>,
+	bits: Bits,
+	init_states: Option<cabac::States>,
+}
+
+/// Persistent multi-threaded resources held by [`Encoder`] only when `threads > 1`.
+#[cfg(not(target_arch = "wasm32"))]
+struct EncodePool {
+	pool: Pool<Mb>,
+	source: Arc<OwnedSource>,
+	coded_grid: Arc<Grid<Coded>>,
+	complexity_grid: Arc<Grid<[i32; 2]>>,
+	free_rows: Vec<Row>,
+	free_planes: Vec<[Plane; 3]>,
+	params_buf: Vec<AttemptParams>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EncodePool {
+	fn new(threads: usize, width_mbs: usize, height_mbs: usize, cabac: bool) -> Result<Self, Error> {
+		Self::new_with_spawner(threads, width_mbs, height_mbs, cabac, |f| {
+			std::thread::Builder::new().name("kodecs-h264".into()).spawn(f)
+		})
+	}
+
+	fn new_with_spawner(
+		threads: usize,
+		width_mbs: usize,
+		height_mbs: usize,
+		cabac: bool,
+		spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+	) -> Result<Self, Error> {
+		let source = Arc::new(OwnedSource::allocate(width_mbs, height_mbs)?);
+		let coded_grid = Arc::new(Grid::new(width_mbs, height_mbs)?);
+		let complexity_grid = Arc::new(Grid::new(width_mbs, height_mbs)?);
+		let slots = (2 * threads).min(threads + 4).min(height_mbs).max(threads);
+		let width = 16 * width_mbs;
+		let mut free_rows = Vec::new();
+		free_rows.try_reserve_exact(slots).map_err(|_| Error::OutOfMemory)?;
+		for _ in 0..slots {
+			free_rows.push(Row::new(cabac));
+		}
+		let mut free_planes = Vec::new();
+		free_planes.try_reserve_exact(slots).map_err(|_| Error::OutOfMemory)?;
+		for _ in 0..slots {
+			free_planes.push([
+				Plane::allocate(width, 16)?,
+				Plane::allocate(width / 2, 8)?,
+				Plane::allocate(width / 2, 8)?,
+			]);
+		}
+		let mut params_buf = Vec::new();
+		params_buf.try_reserve_exact(1).map_err(|_| Error::OutOfMemory)?;
+		let pool = Pool::new_with_spawner(threads - 1, Mb::new, spawn)?;
+		Ok(Self {
+			pool,
+			source,
+			coded_grid,
+			complexity_grid,
+			free_rows,
+			free_planes,
+			params_buf,
+		})
+	}
 }
 
 struct Reference {
@@ -314,6 +410,18 @@ struct Worker {
 	row: Row,
 	/// The macroblock being written.
 	mb: Mb,
+}
+
+/// Per-attempt slice and quantization setup shared by the single- and multi-threaded paths.
+struct AttemptSetup {
+	header: NaluHeader,
+	params: [SliceParams; 1],
+	ctx: Context,
+	uniform: Step,
+	adapted: Option<[Step; macroblock::MAX_ADAPT]>,
+	slice: Slice,
+	states: Option<cabac::States>,
+	bits: Bits,
 }
 
 impl Encoder {
@@ -395,21 +503,33 @@ impl Encoder {
 			.build()?;
 		let format = Format::new(&sps)?;
 		let width = 16 * width_mbs as usize;
-		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
-		let worker = || {
-			Ok(Worker {
-				planes: [
-					Plane::allocate(width, 16)?,
-					Plane::allocate(width / 2, 8)?,
-					Plane::allocate(width / 2, 8)?,
-				],
-				row: Row::new(cabac),
-				mb: Mb::new(),
-			})
+		let threads = if cfg!(target_arch = "wasm32") {
+			1
+		} else {
+			rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get())
 		};
-		let workers = std::iter::repeat_with(worker)
-			.take(threads)
-			.collect::<Result<_, Error>>()?;
+		let worker = Worker {
+			planes: [
+				Plane::allocate(width, 16)?,
+				Plane::allocate(width / 2, 8)?,
+				Plane::allocate(width / 2, 8)?,
+			],
+			row: Row::new(cabac),
+			mb: Mb::new(),
+		};
+		let mut fractional = Vec::new();
+		fractional
+			.try_reserve_exact(height_mbs as usize)
+			.map_err(|_| Error::OutOfMemory)?;
+		fractional.resize(height_mbs as usize, 0);
+		let mut prev_coded = Vec::new();
+		prev_coded
+			.try_reserve_exact(width_mbs as usize)
+			.map_err(|_| Error::OutOfMemory)?;
+		let mut cur_coded = Vec::new();
+		cur_coded
+			.try_reserve_exact(width_mbs as usize)
+			.map_err(|_| Error::OutOfMemory)?;
 		let mut dpb = Dpb::new(Late::Refuse);
 		dpb.configure(&DpbLimits::new(&sps)?);
 		Ok(Self {
@@ -422,7 +542,7 @@ impl Encoder {
 			dpb,
 			spare_picture: None,
 			spare_halves: None,
-			fractional: vec![0; height_mbs as usize],
+			fractional,
 			// MaxVmvR in quarter samples (Table A-1).
 			max_vmv: 4 * match level {
 				Level::L1 | Level::L1B => 64,
@@ -437,7 +557,12 @@ impl Encoder {
 			pps,
 			mbs: Mbs::default(),
 			frames: 0,
-			workers,
+			threads,
+			worker,
+			prev_coded,
+			cur_coded,
+			#[cfg(not(target_arch = "wasm32"))]
+			pool: None,
 		})
 	}
 
@@ -512,7 +637,7 @@ impl Encoder {
 		out: &mut Vec<u8>,
 	) -> Result<Encoded, Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
-		let mut src = Source::new(frame, (self.config.width as usize, self.config.height as usize))?;
+		let size = (self.config.width as usize, self.config.height as usize);
 		let idr = self.frames == 0 || matches!(control, FrameControl::Keyframe);
 		let mark_long = match control {
 			FrameControl::MarkLongTerm(slot) => Some(slot),
@@ -521,6 +646,13 @@ impl Encoder {
 		let recover = match control {
 			FrameControl::Recover(reference) => Some(reference),
 			_ => None,
+		};
+		// Validate frame planes before touching any encoder state or starting a pool.
+		let mut single_src = if self.threads == 1 {
+			Some(Source::new(frame, size)?)
+		} else {
+			macroblock::validate_frame(frame, size)?;
+			None
 		};
 		if let Some(reference) = recover {
 			let Some(current) = self.long_term[usize::from(reference.slot.0)] else {
@@ -604,23 +736,77 @@ impl Encoder {
 		let mut indices = [0; 16];
 		let order = &mut indices[..active_refs];
 		self.reference_order(frame_num, order, modification.as_deref())?;
-		let (mut qp, complexity, room) = match &self.spend {
-			Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
-			Spend::Rate(control) => {
-				let reference = order.first().map(|&index| {
-					let reference = &self.references[index];
-					(&reference.picture, src.rendered.then_some(&reference.scroll))
-				});
-				let complexity =
-					macroblock::complexity(&mut src, reference, (width_mbs, height_mbs), self.workers.len());
-				let total = *complexity.last().expect("a row of macroblocks");
-				let (qp, room) = control.plan(idr, src.rendered, total);
-				(qp, complexity, room)
+
+		#[cfg(not(target_arch = "wasm32"))]
+		let use_pool = self.threads > 1;
+		#[cfg(target_arch = "wasm32")]
+		let use_pool = false;
+
+		let (mut qp, complexity, room, rendered) = if use_pool {
+			#[cfg(not(target_arch = "wasm32"))]
+			{
+				if self.pool.is_none() {
+					self.pool = Some(EncodePool::new(
+						self.threads,
+						width_mbs,
+						height_mbs,
+						self.pps.entropy_coding_mode,
+					)?);
+				}
+				let pool = self.pool.as_mut().expect("initialized pool");
+				let rendered = {
+					let src = Arc::get_mut(&mut pool.source).expect("sole owner of source");
+					src.load(frame, size)?;
+					src.rendered
+				};
+				let (qp, complexity, room) = match &self.spend {
+					Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
+					Spend::Rate(control) => {
+						let reference = order.first().map(|&index| Arc::clone(&self.references[index]));
+						let complexity = macroblock::complexity_parallel(
+							&pool.pool,
+							&mut self.worker.mb,
+							&mut pool.source,
+							&mut pool.complexity_grid,
+							reference,
+							(width_mbs, height_mbs),
+						)?;
+						let total = *complexity.last().expect("a row of macroblocks");
+						let (qp, room) = control.plan(idr, rendered, total);
+						(qp, complexity, room)
+					}
+				};
+				if self.config.adaptive_quantization && matches!(self.spend, Spend::Rate(_)) && qp < 51 {
+					Arc::get_mut(&mut pool.source)
+						.expect("sole owner of source")
+						.adapt((width_mbs, height_mbs))?;
+				}
+				(qp, complexity, room, rendered)
 			}
+			#[cfg(target_arch = "wasm32")]
+			unreachable!()
+		} else {
+			let src = single_src.as_mut().expect("single-threaded source");
+			let (qp, complexity, room) = match &self.spend {
+				Spend::Fixed(qp) => (*qp, Vec::new(), f64::INFINITY),
+				Spend::Rate(control) => {
+					let reference = order.first().map(|&index| {
+						let reference = &self.references[index];
+						(&reference.picture, src.rendered.then_some(&reference.scroll))
+					});
+					let complexity = macroblock::complexity_single(src, reference, (width_mbs, height_mbs))?;
+					let total = *complexity.last().expect("a row of macroblocks");
+					let (qp, room) = control.plan(idr, src.rendered, total);
+					(qp, complexity, room)
+				}
+			};
+			if self.config.adaptive_quantization && matches!(self.spend, Spend::Rate(_)) && qp < 51 {
+				src.adapt((width_mbs, height_mbs))?;
+			}
+			let rendered = src.rendered;
+			(qp, complexity, room, rendered)
 		};
-		if self.config.adaptive_quantization && matches!(self.spend, Spend::Rate(_)) && qp < 51 {
-			src.adapt((width_mbs, height_mbs))?;
-		}
+
 		if self.pic.is_none() {
 			self.pic = Some(Picture::new(&Format::new(&self.sps)?, self.frames)?);
 		}
@@ -629,22 +815,38 @@ impl Encoder {
 		loop {
 			// QP rises on each retry, so this ends by QP 51.
 			let limit = if qp < 51 { room } else { f64::INFINITY };
-			// The first rows can cost far more than their complexity says, so an overrun stops the
-			// picture only once half the complexity is coded, putting its bits at most twice too high.
-			let over = |rows: usize, bits: usize| {
-				bits as f64 > limit && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
+			let coded = if use_pool {
+				#[cfg(not(target_arch = "wasm32"))]
+				{
+					self.picture_parallel(
+						idr,
+						frame_num,
+						qp,
+						order,
+						modification.as_deref(),
+						&marking,
+						limit,
+						&complexity,
+						out,
+					)
+				}
+				#[cfg(target_arch = "wasm32")]
+				unreachable!()
+			} else {
+				let src = single_src.as_ref().expect("single-threaded source");
+				self.picture_single(
+					src.as_view(),
+					idr,
+					frame_num,
+					qp,
+					order,
+					modification.as_deref(),
+					&marking,
+					limit,
+					&complexity,
+					out,
+				)
 			};
-			let coded = self.picture(
-				&src,
-				idr,
-				frame_num,
-				qp,
-				order,
-				modification.as_deref(),
-				&marking,
-				over,
-				out,
-			);
 			let rows = coded.inspect_err(|_| out.truncate(start))?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
@@ -658,7 +860,7 @@ impl Encoder {
 				control.commit(idr, complexity[complexity.len() - 1], qp, bits);
 				break;
 			}
-			qp = Control::retry(idr, src.rendered, qp, bits, room, retries);
+			qp = Control::retry(idr, rendered, qp, bits, room, retries);
 			retries += 1;
 			out.truncate(start);
 		}
@@ -670,11 +872,11 @@ impl Encoder {
 		halves.reset(&self.fractional, width_mbs);
 		self.references.insert(
 			0,
-			Reference {
+			Arc::new(Reference {
 				picture: self.pic.take().expect("working picture"),
 				halves,
 				scroll: Scroll::default(),
-			},
+			}),
 		);
 		self.dpb = next_dpb;
 		if idr {
@@ -772,7 +974,9 @@ impl Encoder {
 		for reference in references.drain(..) {
 			if tags.contains(&reference.picture.tag()) {
 				kept.push(reference);
-			} else if self.spare_picture.is_none() {
+			} else if self.spare_picture.is_none()
+				&& let Ok(reference) = Arc::try_unwrap(reference)
+			{
 				self.spare_picture = Some(reference.picture);
 				self.spare_halves = Some(reference.halves);
 			}
@@ -785,24 +989,36 @@ impl Encoder {
 		}
 	}
 
-	/// Codes `src` at `qp` into the picture, appending its access unit to `out`. Stops after the first
-	/// row of macroblocks where `over`, given the rows coded and their bits, is true, writing nothing
-	/// and returning both.
+	/// Codes `src` at `qp` on one thread, retrying with exact CABAC states on overflow.
 	#[expect(clippy::too_many_arguments, reason = "a picture's parameters and row budget")]
-	fn picture(
+	fn picture_single(
 		&mut self,
-		src: &Source<'_>,
+		src: SourceView<'_>,
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
 		order: &[usize],
 		modification: Option<&[Modification]>,
 		marking: &Marking,
-		over: impl Fn(usize, usize) -> bool + Sync,
+		limit: f64,
+		complexity: &[u64],
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
-		let mut attempt =
-			|exact| self.attempt(src, idr, frame_num, qp, order, modification, marking, exact, &over, out);
+		let mut attempt = |exact| {
+			self.attempt_single(
+				src,
+				idr,
+				frame_num,
+				qp,
+				order,
+				modification,
+				marking,
+				exact,
+				limit,
+				complexity,
+				out,
+			)
+		};
 		let coded = match attempt(false) {
 			// Rare: a macroblock near the most bits it may take, after rows that taught CABAC to expect another.
 			Err(Stop::Overflow) => attempt(true),
@@ -816,25 +1032,63 @@ impl Encoder {
 		}
 	}
 
-	/// [`picture`](Self::picture), stopping too at a macroblock CABAC takes too many bits for, unless `exact`.
-	///
-	/// Rows analysed at once can't know the states CABAC reaches at the end of the one above, so they
-	/// judge which macroblocks to code as `I_PCM` by the slice's first states. With `exact`, one thread
-	/// analyses each row once the rows above are written, from the states they left.
-	#[expect(clippy::too_many_arguments, reason = "a picture's parameters, and how to attempt it")]
-	fn attempt(
+	/// Codes the frame loaded in `self.pool.source` at `qp` across the persistent worker pool,
+	/// falling back to a single-threaded exact pass on CABAC overflow.
+	#[cfg(not(target_arch = "wasm32"))]
+	#[expect(clippy::too_many_arguments, reason = "a picture's parameters and row budget")]
+	fn picture_parallel(
 		&mut self,
-		src: &Source<'_>,
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
 		order: &[usize],
 		modification: Option<&[Modification]>,
 		marking: &Marking,
-		exact: bool,
-		over: &(impl Fn(usize, usize) -> bool + Sync),
+		limit: f64,
+		complexity: &[u64],
 		out: &mut Vec<u8>,
-	) -> Result<(), Stop> {
+	) -> Result<Option<(usize, usize)>, Error> {
+		let coded =
+			match self.attempt_parallel(idr, frame_num, qp, order, modification, marking, limit, complexity, out) {
+				Err(Stop::Overflow) => {
+					let source = Arc::clone(&self.pool.as_ref().expect("initialized pool").source);
+					self.attempt_single(
+						source.as_view(),
+						idr,
+						frame_num,
+						qp,
+						order,
+						modification,
+						marking,
+						true,
+						limit,
+						complexity,
+						out,
+					)
+				}
+				coded => coded,
+			};
+		match coded {
+			Ok(()) => Ok(None),
+			Err(Stop::Over(rows, bits)) => Ok(Some((rows, bits))),
+			Err(Stop::Failed(err)) => Err(err),
+			Err(Stop::Overflow) => unreachable!("exact states count a macroblock's bits exactly"),
+		}
+	}
+
+	/// Builds the slice header, resets picture state, and prepares per-attempt coding parameters.
+	#[expect(clippy::too_many_arguments, reason = "a picture's parameters")]
+	fn prepare_attempt(
+		&mut self,
+		rendered: bool,
+		lower_empty: bool,
+		idr: bool,
+		frame_num: u32,
+		qp: u8,
+		order: &[usize],
+		modification: Option<&[Modification]>,
+		marking: &Marking,
+	) -> Result<AttemptSetup, Stop> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
 		let header = header(idr);
 		let kind = if idr { SliceType::I } else { SliceType::P };
@@ -872,28 +1126,76 @@ impl Encoder {
 			left: [-1; 8],
 			top: [-1; 8],
 		};
-		let (weight, rounding) = if src.rendered && qp > MIN_RENDERED_QP {
+		let (weight, rounding) = if rendered && qp > MIN_RENDERED_QP {
 			RENDERED
 		} else {
 			(1.0, INTRA)
 		};
-		let error = ERROR[usize::from(src.rendered)];
+		let error = ERROR[usize::from(rendered)];
 		let step = |qp| Step::new(qp, weight, error, rounding);
 		let uniform = step(qp);
 		// QP 51 is the last resort for a picture that must be small, even in flat areas.
-		let adapted = (qp < 51 && !src.lower.is_empty())
+		let adapted = (qp < 51 && !lower_empty)
 			.then(|| std::array::from_fn::<_, { macroblock::MAX_ADAPT }, _>(|i| step(qp.saturating_sub(i as u8 + 1))));
-		let mut slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into())?;
+		let slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into())?;
 		let states = slice.states();
 		let bits = states.as_ref().map_or_else(
 			|| Bits::cavlc(ctx.refs[0]),
 			|states| Bits::cabac(ctx.p, ctx.transform_8x8, ctx.refs[0], states),
 		);
-		let states = Mutex::new(states);
+		Ok(AttemptSetup {
+			header,
+			params,
+			ctx,
+			uniform,
+			adapted,
+			slice,
+			states,
+			bits,
+		})
+	}
+
+	/// Single-threaded attempt with a reusable two-row neighbor buffer (no `OnceLock`, `Mutex`, or
+	/// thread pool). Also used for `exact` CABAC overflow retries.
+	#[expect(clippy::too_many_arguments, reason = "a picture's parameters, and how to attempt it")]
+	fn attempt_single(
+		&mut self,
+		src: SourceView<'_>,
+		idr: bool,
+		frame_num: u32,
+		qp: u8,
+		order: &[usize],
+		modification: Option<&[Modification]>,
+		marking: &Marking,
+		exact: bool,
+		limit: f64,
+		complexity: &[u64],
+		out: &mut Vec<u8>,
+	) -> Result<(), Stop> {
+		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
+		let AttemptSetup {
+			header,
+			params,
+			ctx,
+			uniform,
+			adapted,
+			mut slice,
+			mut states,
+			bits,
+		} = self.prepare_attempt(
+			src.rendered,
+			src.lower.is_empty(),
+			idr,
+			frame_num,
+			qp,
+			order,
+			modification,
+			marking,
+		)?;
 		// Resolve each index once per attempt, outside the macroblock loop.
 		let mut ordered;
 		let references: &[&Reference] = if let Some(&first) = order.first() {
-			ordered = [&self.references[first]; 16];
+			ordered = [&*self.references[first]; 16];
 			for (slot, &index) in ordered.iter_mut().zip(order) {
 				*slot = &self.references[index];
 			}
@@ -901,78 +1203,376 @@ impl Encoder {
 		} else {
 			&[]
 		};
-		let threads = if exact { 1 } else { self.workers.len() };
-		// The last macroblock's before the row.
+		let pic = self.pic.as_mut().expect("working picture");
 		let mut last_qp = qp;
-		let stopped = rows::run(
-			&mut self.workers[..threads],
-			width_mbs,
-			height_mbs,
-			|worker, row| {
-				// One thread does better to interpolate each band just before it reads it.
-				if !idr && threads > 1 {
-					for reference in references {
-						reference.halves.fill(&reference.picture.planes[0]);
-					}
-				}
-				let mut coder = Coder {
-					src,
-					references,
-					y: row.y,
-					planes: &mut worker.planes,
-					step: &uniform,
-					bits: &bits,
-					max_vmv: self.max_vmv,
-					high: self.pps.transform_8x8_mode,
+		self.prev_coded.clear();
+		for y in 0..height_mbs {
+			self.cur_coded.clear();
+			self.worker.row.clear(states.as_ref());
+			let mut coder = Coder {
+				src: &src,
+				references,
+				y,
+				planes: &mut self.worker.planes,
+				step: &uniform,
+				bits: &bits,
+				max_vmv: self.max_vmv,
+				high: self.pps.transform_8x8_mode,
+			};
+			for mx in 0..width_mbs {
+				let around = Around {
+					a: mx.checked_sub(1).map(|x| &self.cur_coded[x]),
+					b: self.prev_coded.get(mx),
+					c: self.prev_coded.get(mx + 1),
+					d: mx.checked_sub(1).and_then(|x| self.prev_coded.get(x)),
 				};
-				worker
-					.row
-					.clear(states.lock().unwrap_or_else(PoisonError::into_inner).as_ref());
-				for mx in 0..width_mbs {
-					let around = row.around()?;
-					if let Some(steps) = &adapted {
-						coder.step = match src.lower[row.y * width_mbs + mx] {
-							0 => &uniform,
-							n => &steps[usize::from(n - 1)],
+				if let Some(steps) = &adapted {
+					coder.step = match src.lower[y * width_mbs + mx] {
+						0 => &uniform,
+						n => &steps[usize::from(n - 1)],
+					};
+				}
+				let coded = coder.write(mx, &around, &ctx, &mut self.worker.mb, &mut self.worker.row)?;
+				self.cur_coded.push(coded);
+			}
+			match slice.append(&ctx, &self.worker.row) {
+				Ok(Ok(())) => {}
+				Ok(Err(Overflow)) => return Err(Stop::Overflow),
+				Err(err) => return Err(Stop::Failed(err)),
+			}
+			if exact {
+				states = slice.states();
+			}
+			let (rows, bits) = (y + 1, slice.bits());
+			if over_budget(limit, complexity, rows, bits) {
+				return Err(Stop::Over(rows, bits));
+			}
+			self.fractional[y] = self.cur_coded.iter().filter(|coded| coded.fractional()).count();
+			for (addr, coded) in (y * width_mbs..).zip(&self.cur_coded) {
+				coded.store(addr, &mut last_qp, &mut pic.motion, &mut self.mbs);
+			}
+			for (plane, coded) in pic.planes.iter_mut().zip(&self.worker.planes) {
+				let samples = coded.height * coded.stride;
+				plane.data[(PAD + y * coded.height) * plane.stride..][..samples]
+					.copy_from_slice(&coded.data[PAD * coded.stride..][..samples]);
+			}
+			deblock::row(&mut pic.planes, &pic.motion, &self.mbs, &params, y);
+			std::mem::swap(&mut self.prev_coded, &mut self.cur_coded);
+		}
+		if idr {
+			self.sps.write(3, out)?;
+			self.pps.write(3, out)?;
+		}
+		nal(header, &slice.finish(width_mbs * height_mbs)?, out)?;
+		Ok(())
+	}
+
+	/// Multi-threaded attempt on the persistent worker pool with decoupled non-blocking CABAC and
+	/// deblock ordered drains.
+	#[cfg(not(target_arch = "wasm32"))]
+	#[expect(clippy::too_many_arguments, reason = "a picture's parameters, and how to attempt it")]
+	fn attempt_parallel(
+		&mut self,
+		idr: bool,
+		frame_num: u32,
+		qp: u8,
+		order: &[usize],
+		modification: Option<&[Modification]>,
+		marking: &Marking,
+		limit: f64,
+		complexity: &[u64],
+		out: &mut Vec<u8>,
+	) -> Result<(), Stop> {
+		struct CabacState {
+			slice: Slice,
+			broke: Option<Stop>,
+		}
+
+		struct DeblockState {
+			pic: Picture,
+			mbs: Mbs,
+			fractional: Vec<usize>,
+			last_qp: u8,
+		}
+
+		enum DeblockSlot {
+			Ready([Plane; 3]),
+			Failed([Plane; 3]),
+		}
+
+		struct AttemptTask {
+			source: Arc<OwnedSource>,
+			references: Vec<Arc<Reference>>,
+			grid: Arc<Grid<Coded>>,
+			width_mbs: usize,
+			idr: bool,
+			ctx: Context,
+			params: [SliceParams; 1],
+			attempt: Vec<AttemptParams>,
+			max_vmv: i32,
+			high: bool,
+			limit: f64,
+			complexity: Vec<u64>,
+			claimed: AtomicUsize,
+			stop: AtomicBool,
+			cabac_queue: OrderedQueue<(Row, Result<(), Error>), Row>,
+			cabac_state: Mutex<CabacState>,
+			deblock_queue: OrderedQueue<DeblockSlot, [Plane; 3]>,
+			deblock_state: Mutex<DeblockState>,
+		}
+
+		impl Task<Mb> for AttemptTask {
+			fn run(&self, mb: &mut Mb) {
+				if !self.idr {
+					for reference in &self.references {
+						if let Err(err) = reference.halves.fill(&reference.picture.planes[0], &self.stop) {
+							let mut st = self.cabac_state.lock().unwrap_or_else(PoisonError::into_inner);
+							if st.broke.is_none() {
+								st.broke = Some(Stop::Failed(err));
+							}
+							drop(st);
+							self.abort();
+							return;
+						}
+					}
+				}
+				let mut ordered;
+				let refs: &[&Reference] = if let Some(first) = self.references.first() {
+					ordered = [&**first; 16];
+					for (slot, reference) in ordered.iter_mut().zip(&self.references) {
+						*slot = reference;
+					}
+					&ordered[..self.references.len()]
+				} else {
+					&[]
+				};
+				let view = self.source.as_view();
+				let attempt = &self.attempt[0];
+				loop {
+					let Some(mut row_buf) = self.cabac_queue.acquire(&self.stop) else {
+						return;
+					};
+					let Some(mut planes) = self.deblock_queue.acquire(&self.stop) else {
+						self.cabac_queue.release(row_buf);
+						return;
+					};
+					let y = self.claimed.fetch_add(1, Ordering::Relaxed);
+					let Some(mut row) = self.grid.row(y, &self.stop) else {
+						self.cabac_queue.release(row_buf);
+						self.deblock_queue.release(planes);
+						return;
+					};
+					row_buf.clear(attempt.init_states.as_ref());
+					let mut coder = Coder {
+						src: &view,
+						references: refs,
+						y,
+						planes: &mut planes,
+						step: &attempt.uniform,
+						bits: &attempt.bits,
+						max_vmv: self.max_vmv,
+						high: self.high,
+					};
+					let mut coded = Some(Ok(()));
+					for mx in 0..self.width_mbs {
+						let Some(around) = row.around() else {
+							coded = None;
+							break;
 						};
+						if let Some(steps) = &attempt.adapted {
+							coder.step = match self.source.lower[y * self.width_mbs + mx] {
+								0 => &attempt.uniform,
+								n => &steps[usize::from(n - 1)],
+							};
+						}
+						match coder.write(mx, &around, &self.ctx, mb, &mut row_buf) {
+							Ok(mb_coded) => row.push(mb_coded),
+							Err(err) => {
+								coded = Some(Err(err));
+								break;
+							}
+						}
 					}
-					match coder.write(mx, &around, &ctx, &mut worker.mb, &mut worker.row) {
-						Ok(coded) => row.push(coded),
-						Err(err) => return Some(Err(err)),
-					}
+					drop(row);
+					let Some(result) = coded else {
+						self.cabac_queue.release(row_buf);
+						self.deblock_queue.release(planes);
+						return;
+					};
+					let deblock_slot = if result.is_ok() {
+						DeblockSlot::Ready(planes)
+					} else {
+						DeblockSlot::Failed(planes)
+					};
+					// Publish to deblock first so another thread can deblock this row while this
+					// thread drains CABAC, then opportunistically drain deblock as well.
+					self.deblock_queue.submit(y, deblock_slot);
+					self.cabac_queue
+						.submit_and_drain(y, (row_buf, result), &self.stop, |dy, (row_buf, coded)| {
+							let mut st = self.cabac_state.lock().unwrap_or_else(PoisonError::into_inner);
+							match coded.and_then(|()| st.slice.append(&self.ctx, &row_buf)) {
+								Ok(Ok(())) => {
+									let (rows, bits) = (dy + 1, st.slice.bits());
+									if over_budget(self.limit, &self.complexity, rows, bits) {
+										st.broke = Some(Stop::Over(rows, bits));
+										drop(st);
+										self.abort();
+										return (Some(row_buf), false);
+									}
+									(Some(row_buf), true)
+								}
+								Ok(Err(Overflow)) => {
+									st.broke = Some(Stop::Overflow);
+									drop(st);
+									self.abort();
+									(Some(row_buf), false)
+								}
+								Err(err) => {
+									st.broke = Some(Stop::Failed(err));
+									drop(st);
+									self.abort();
+									(Some(row_buf), false)
+								}
+							}
+						});
+					self.deblock_queue.try_drain(&self.stop, |dy, slot| {
+						let planes = match slot {
+							DeblockSlot::Ready(planes) => planes,
+							DeblockSlot::Failed(planes) => return (Some(planes), false),
+						};
+						let mut st = self.deblock_state.lock().unwrap_or_else(PoisonError::into_inner);
+						let DeblockState {
+							pic,
+							mbs,
+							fractional,
+							last_qp,
+						} = &mut *st;
+						fractional[dy] = self.grid.row_done(dy).filter(|coded| coded.fractional()).count();
+						for (addr, coded) in (dy * self.width_mbs..).zip(self.grid.row_done(dy)) {
+							coded.store(addr, last_qp, &mut pic.motion, mbs);
+						}
+						for (plane, coded) in pic.planes.iter_mut().zip(&planes) {
+							let samples = coded.height * coded.stride;
+							plane.data[(PAD + dy * coded.height) * plane.stride..][..samples]
+								.copy_from_slice(&coded.data[PAD * coded.stride..][..samples]);
+						}
+						// Recycle planes immediately before deblocking so waiting workers don't stall.
+						self.deblock_queue.release(planes);
+						deblock::row(&mut pic.planes, &pic.motion, mbs, &self.params, dy);
+						(None, true)
+					});
 				}
-				Some(Ok(()))
-			},
-			|worker, row, coded| {
-				match coded.and_then(|()| slice.append(&ctx, &worker.row)) {
-					Ok(Ok(())) => {}
-					Ok(Err(Overflow)) => return ControlFlow::Break(Stop::Overflow),
-					Err(err) => return ControlFlow::Break(Stop::Failed(err)),
-				}
-				if exact {
-					*states.lock().unwrap_or_else(PoisonError::into_inner) = slice.states();
-				}
-				let (rows, bits) = (row.y + 1, slice.bits());
-				if over(rows, bits) {
-					return ControlFlow::Break(Stop::Over(rows, bits));
-				}
-				self.fractional[row.y] = row.done().filter(|coded| coded.fractional()).count();
-				for (addr, coded) in (row.y * width_mbs..).zip(row.done()) {
-					coded.store(addr, &mut last_qp, &mut pic.motion, &mut self.mbs);
-				}
-				for (plane, coded) in pic.planes.iter_mut().zip(&worker.planes) {
-					let samples = coded.height * coded.stride;
-					plane.data[(PAD + row.y * coded.height) * plane.stride..][..samples]
-						.copy_from_slice(&coded.data[PAD * coded.stride..][..samples]);
-				}
-				// The row below predicts from its own copy of this one's unfiltered samples.
-				deblock::row(&mut pic.planes, &pic.motion, &self.mbs, &params, row.y);
-				ControlFlow::Continue(())
-			},
-		);
-		if let ControlFlow::Break(stopped) = stopped {
+			}
+
+			fn abort(&self) {
+				self.cabac_queue.abort(&self.stop);
+				self.deblock_queue.abort(&self.stop);
+			}
+		}
+
+		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
+		let (rendered, lower_empty) = {
+			let source = &self.pool.as_ref().expect("initialized pool").source;
+			(source.rendered, source.lower.is_empty())
+		};
+		let AttemptSetup {
+			header,
+			params,
+			ctx,
+			uniform,
+			adapted,
+			slice,
+			states: init_states,
+			bits,
+		} = self.prepare_attempt(rendered, lower_empty, idr, frame_num, qp, order, modification, marking)?;
+		let mut references = Vec::new();
+		references
+			.try_reserve_exact(order.len())
+			.map_err(|_| Error::OutOfMemory)?;
+		for &index in order {
+			references.push(Arc::clone(&self.references[index]));
+		}
+		let mut complexity_copy = Vec::new();
+		complexity_copy
+			.try_reserve_exact(complexity.len())
+			.map_err(|_| Error::OutOfMemory)?;
+		complexity_copy.extend_from_slice(complexity);
+
+		// Allocate queue slot vectors before taking `self.pool`, so OOM leaves all owned buffers intact.
+		let mut cabac_queue = OrderedQueue::new(height_mbs, Vec::new())?;
+		let mut deblock_queue = OrderedQueue::new(height_mbs, Vec::new())?;
+		// Take `self.pool` for the duration of the attempt: on normal return it is restored with
+		// all buffers intact; on panic unwind it drops cleanly (joining every thread) rather than
+		// leaving `self.pool` with depleted buffer lists.
+		let mut pool = self.pool.take().expect("initialized pool");
+		cabac_queue.load_free(std::mem::take(&mut pool.free_rows));
+		deblock_queue.load_free(std::mem::take(&mut pool.free_planes));
+		let mut attempt = std::mem::take(&mut pool.params_buf);
+		attempt.clear();
+		attempt.push(AttemptParams {
+			uniform,
+			adapted,
+			bits,
+			init_states,
+		});
+
+		let task = Arc::new(AttemptTask {
+			source: Arc::clone(&pool.source),
+			references,
+			grid: Arc::clone(&pool.coded_grid),
+			width_mbs,
+			idr,
+			ctx,
+			params,
+			attempt,
+			max_vmv: self.max_vmv,
+			high: self.pps.transform_8x8_mode,
+			limit,
+			complexity: complexity_copy,
+			claimed: AtomicUsize::new(0),
+			stop: AtomicBool::new(false),
+			cabac_queue,
+			cabac_state: Mutex::new(CabacState { slice, broke: None }),
+			deblock_queue,
+			deblock_state: Mutex::new(DeblockState {
+				pic: self.pic.take().expect("working picture"),
+				mbs: std::mem::take(&mut self.mbs),
+				fractional: std::mem::take(&mut self.fractional),
+				last_qp: qp,
+			}),
+		});
+		let task = pool.pool.execute(&mut self.worker.mb, task);
+		let mut task = Arc::try_unwrap(task).ok().expect("all workers finished");
+		let claimed = task.claimed.load(Ordering::Relaxed);
+		let (cabac_next, free_rows) = task.cabac_queue.reclaim(|(row_buf, _)| Some(row_buf));
+		let (deblock_next, free_planes) = task.deblock_queue.reclaim(|slot| match slot {
+			DeblockSlot::Ready(planes) | DeblockSlot::Failed(planes) => Some(planes),
+		});
+		let CabacState { slice, broke } = task.cabac_state.into_inner().expect("cabac state");
+		let DeblockState {
+			pic, mbs, fractional, ..
+		} = task.deblock_state.into_inner().expect("deblock state");
+		task.attempt.clear();
+		pool.params_buf = task.attempt;
+		drop(task.source);
+		drop(task.references);
+		drop(task.grid);
+
+		self.pic = Some(pic);
+		self.mbs = mbs;
+		self.fractional = fractional;
+		pool.free_rows = free_rows;
+		pool.free_planes = free_planes;
+		Arc::get_mut(&mut pool.coded_grid)
+			.expect("sole owner of coded grid")
+			.reset(claimed);
+		self.pool = Some(pool);
+
+		if let Some(stopped) = broke {
 			return Err(stopped);
 		}
+		debug_assert_eq!(cabac_next, height_mbs, "every row must drain through CABAC");
+		debug_assert_eq!(deblock_next, height_mbs, "every row must drain through deblock");
 
 		if idr {
 			self.sps.write(3, out)?;
@@ -991,6 +1591,34 @@ impl Encoder {
 			.or(self.pic.as_ref())
 			.expect("a reference after every frame, and a working picture before the first")
 	}
+
+	#[cfg(all(test, not(target_arch = "wasm32")))]
+	fn pool_live_workers(&self) -> Option<Arc<AtomicUsize>> {
+		self.pool.as_ref().map(|pool| pool.pool.live_workers())
+	}
+
+	#[cfg(all(test, not(target_arch = "wasm32")))]
+	fn try_init_pool_with_spawner(
+		&mut self,
+		spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+	) -> Result<(), Error> {
+		if self.threads > 1 && self.pool.is_none() {
+			let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
+			self.pool = Some(EncodePool::new_with_spawner(
+				self.threads,
+				width_mbs,
+				height_mbs,
+				self.pps.entropy_coding_mode,
+				spawn,
+			)?);
+		}
+		Ok(())
+	}
+}
+
+/// Whether `rows` rows spending `bits` exceed `limit` once at least half of `complexity` is coded.
+fn over_budget(limit: f64, complexity: &[u64], rows: usize, bits: usize) -> bool {
+	bits as f64 > limit && !complexity.is_empty() && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
 }
 
 /// The NAL unit header of a picture's slice. Every picture is a reference.

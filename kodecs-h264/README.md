@@ -128,10 +128,13 @@ wire `level_idc` via `Sps::effective_level`).
   the slides, and took about 1.3 times as long.
   `reconstruction()` returns the deblocked picture. Tests compare it bit for
   bit with this decoder, FFmpeg, and OpenH264. `Config::threads`, 1 by default,
-  codes rows of macroblocks at once on that many threads, started by each call
-  and gone when it returns: the same bytes in less time. On a 64-core Arm server,
-  1080p camera video encoded 1.9 times as fast on 2 threads, 3.4 on 4, and
-  5.8 on 8.
+  codes rows of macroblocks at once on that many threads: the same bytes in less
+  time. With `threads > 1` on native targets, the encoder lazily starts
+  `threads - 1` persistent worker threads on the first `encode` call, reuses
+  their wavefront grids and row buffers across frames, and joins every thread on
+  `Drop` (at 1080p on 8 threads, about 8 MiB of reusable buffers and 7 idle
+  threads per live encoder). `threads = 1` and `wasm32` allocate no pool and
+  start no threads.
 
 - `dpb::Dpb<H>` is the decoded picture buffer alone, for a decoder that leaves
   the samples to hardware, as `kodecs-vaapi` does. It marks references (8.2.5),

@@ -5,8 +5,10 @@
 mod high;
 mod inter;
 
-use std::convert::Infallible;
-use std::ops::ControlFlow;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::decode::intra::{self, Edges};
 use crate::decode::macroblock::{Context, Kind, Mb, raster};
@@ -22,7 +24,9 @@ use super::bits::{Bits, SCALE};
 use super::cabac::{self, Neighbour};
 use super::intra::Predictions;
 use super::kernels::{self, Block, Levels, Quant};
-use super::rows::{self, Around};
+use super::rows::Around;
+#[cfg(not(target_arch = "wasm32"))]
+use super::rows::{Grid, Pool, Task};
 use super::scroll::Scroll;
 use super::slice::Row;
 use super::transform::{quant_chroma_dc, quant_luma_dc};
@@ -54,9 +58,224 @@ struct Padded<'a> {
 	stride: usize,
 }
 
+/// Read-only view of one macroblock-padded plane, whether borrowed from [`Source`] or reused
+/// from [`OwnedSource`].
+#[derive(Debug, Clone, Copy)]
+struct PlaneView<'a> {
+	frame: Block<'a>,
+	whole: (usize, usize),
+	right: &'a [u8],
+	below: &'a [u8],
+	stride: usize,
+}
+
+impl<'a> PlaneView<'a> {
+	#[inline(always)]
+	fn block(&self, x: usize, y: usize) -> Block<'a> {
+		let (data, x, y, stride) = if y >= self.whole.1 {
+			(self.below, x, y - self.whole.1, self.stride)
+		} else if x >= self.whole.0 {
+			(self.right, x - self.whole.0, y, self.stride - self.whole.0)
+		} else {
+			(self.frame.data, x, y, self.frame.stride)
+		};
+		Block {
+			data: &data[y * stride + x..],
+			stride,
+		}
+	}
+}
+
+/// Read-only view of either a borrowed [`Source`] (single-threaded / `wasm32`) or a reused
+/// [`OwnedSource`] (persistent multi-threaded pool).
+#[derive(Debug, Clone, Copy)]
+pub struct SourceView<'a> {
+	planes: [PlaneView<'a>; 3],
+	/// Whether the frame looks drawn by a computer.
+	pub rendered: bool,
+	/// QP reductions in raster order, empty when the frame uses a uniform QP.
+	pub lower: &'a [u8],
+	/// The whole-sample vector complexity found each macroblock at, if it searched.
+	pub motion: &'a [[i32; 2]],
+}
+
+impl<'a> SourceView<'a> {
+	/// The part of a macroblock from (`x`, `y`) of plane `index`.
+	#[inline(always)]
+	pub(super) fn block(&self, index: usize, x: usize, y: usize) -> Block<'a> {
+		self.planes[index].block(x, y)
+	}
+}
+
+/// A plane of an [`OwnedSource`], already padded to whole macroblocks.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct OwnedPlane {
+	data: Vec<u8>,
+	stride: usize,
+	height: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedPlane {
+	fn allocate(width_mbs: usize, height_mbs: usize, size: usize) -> Result<Self, Error> {
+		let stride = width_mbs.checked_mul(size).ok_or(Error::Range)?;
+		let height = height_mbs.checked_mul(size).ok_or(Error::Range)?;
+		let len = stride.checked_mul(height).ok_or(Error::Range)?;
+		let mut data = Vec::new();
+		data.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+		data.resize(len, 0);
+		Ok(Self { data, stride, height })
+	}
+
+	fn load(&mut self, plane: &PlaneRef<'_>) {
+		let stride = self.stride;
+		if plane.stride == stride && plane.width == stride {
+			self.data[..plane.height * stride].copy_from_slice(&plane.data[..plane.height * stride]);
+		} else {
+			for y in 0..plane.height {
+				let src = &plane.data[y * plane.stride..][..plane.width];
+				let dst = &mut self.data[y * stride..][..stride];
+				dst[..plane.width].copy_from_slice(src);
+				if plane.width < stride {
+					dst[plane.width..].fill(src[plane.width - 1]);
+				}
+			}
+		}
+		if plane.height < self.height {
+			let last = (plane.height - 1) * stride;
+			for y in plane.height..self.height {
+				self.data.copy_within(last..last + stride, y * stride);
+			}
+		}
+	}
+
+	#[inline]
+	fn as_view(&self) -> PlaneView<'_> {
+		PlaneView {
+			frame: Block {
+				data: &self.data,
+				stride: self.stride,
+			},
+			whole: (self.stride, self.height),
+			right: &[],
+			below: &[],
+			stride: self.stride,
+		}
+	}
+}
+
+/// Reusable macroblock-padded frame buffer shared across persistent worker threads.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(super) struct OwnedSource {
+	planes: [OwnedPlane; 3],
+	pub rendered: bool,
+	pub lower: Vec<u8>,
+	pub motion: Vec<[i32; 2]>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedSource {
+	pub fn allocate(width_mbs: usize, height_mbs: usize) -> Result<Self, Error> {
+		Ok(Self {
+			planes: [
+				OwnedPlane::allocate(width_mbs, height_mbs, 16)?,
+				OwnedPlane::allocate(width_mbs, height_mbs, 8)?,
+				OwnedPlane::allocate(width_mbs, height_mbs, 8)?,
+			],
+			rendered: false,
+			lower: Vec::new(),
+			motion: Vec::new(),
+		})
+	}
+
+	pub fn load(&mut self, frame: Yuv420<'_>, (width, height): (usize, usize)) -> Result<(), Error> {
+		validate_frame(frame, (width, height))?;
+		self.planes[0].load(&frame.y);
+		self.planes[1].load(&frame.cb);
+		self.planes[2].load(&frame.cr);
+		self.lower.clear();
+		self.motion.clear();
+		self.rendered = looks_rendered(&self.as_view(), (width.div_ceil(16), height.div_ceil(16)));
+		Ok(())
+	}
+
+	pub fn adapt(&mut self, (width, height): (usize, usize)) -> Result<(), Error> {
+		let view = SourceView {
+			planes: std::array::from_fn(|i| self.planes[i].as_view()),
+			rendered: self.rendered,
+			lower: &[],
+			motion: &[],
+		};
+		adapt_into(&view, (width, height), &mut self.lower)
+	}
+
+	#[inline]
+	pub fn as_view(&self) -> SourceView<'_> {
+		SourceView {
+			planes: std::array::from_fn(|i| self.planes[i].as_view()),
+			rendered: self.rendered,
+			lower: &self.lower,
+			motion: &self.motion,
+		}
+	}
+}
+
+pub(super) fn validate_frame(frame: Yuv420<'_>, (width, height): (usize, usize)) -> Result<(), Error> {
+	let Yuv420 { y, cb, cr } = frame;
+	for (index, plane) in [y, cb, cr].into_iter().enumerate() {
+		let shift = usize::from(index > 0);
+		let (width, height) = (width >> shift, height >> shift);
+		let span = (height - 1)
+			.checked_mul(plane.stride)
+			.and_then(|rows| rows.checked_add(width));
+		if (plane.width, plane.height) != (width, height)
+			|| plane.stride < width
+			|| span.is_none_or(|span| plane.data.len() < span)
+		{
+			return Err(Error::Range);
+		}
+	}
+	Ok(())
+}
+
+fn looks_rendered(src: &SourceView<'_>, (width, height): (usize, usize)) -> bool {
+	let sampled = (0..width * height).step_by(SAMPLED);
+	let total = sampled.len();
+	let repeating = sampled.filter(|n| src.block(0, 16 * (n % width), 16 * (n / width)).drawn());
+	2 * repeating.count() > total
+}
+
+fn adapt_into(src: &SourceView<'_>, (width, height): (usize, usize), lower: &mut Vec<u8>) -> Result<(), Error> {
+	lower.clear();
+	if src.rendered {
+		return Ok(());
+	}
+	let count = width * height;
+	let mut activity = Vec::new();
+	activity.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
+	for n in 0..count {
+		let block = src.block(0, 16 * (n % width), 16 * (n / width));
+		activity.push(f64::from(block.deviation() + NOISE).log2());
+	}
+	let mean = activity.iter().sum::<f64>() / count as f64;
+	if lower.capacity() < count {
+		lower
+			.try_reserve_exact(count - lower.len())
+			.map_err(|_| Error::OutOfMemory)?;
+	}
+	lower.extend(
+		activity
+			.into_iter()
+			.map(|value| (mean - value).clamp(0.0, MAX_ADAPT as f64).round() as u8),
+	);
+	Ok(())
+}
+
 impl<'a> Padded<'a> {
 	/// Pads `plane` to a multiple of `size` either way.
-	fn new(plane: &PlaneRef<'a>, size: usize) -> Self {
+	fn new(plane: &PlaneRef<'a>, size: usize) -> Result<Self, Error> {
 		let whole = (plane.width / size * size, plane.height / size * size);
 		let stride = plane.width.next_multiple_of(size);
 		let copy = |out: &mut Vec<u8>, y: usize, from: usize| {
@@ -66,14 +285,16 @@ impl<'a> Padded<'a> {
 		};
 		let (mut right, mut below) = (Vec::new(), Vec::new());
 		if stride > whole.0 {
-			right.reserve_exact(size * whole.1);
+			right
+				.try_reserve_exact(size * whole.1)
+				.map_err(|_| Error::OutOfMemory)?;
 			(0..whole.1).for_each(|y| copy(&mut right, y, whole.0));
 		}
 		if plane.height > whole.1 {
-			below.reserve_exact(stride * size);
+			below.try_reserve_exact(stride * size).map_err(|_| Error::OutOfMemory)?;
 			(whole.1..whole.1 + size).for_each(|y| copy(&mut below, y, 0));
 		}
-		Self {
+		Ok(Self {
 			frame: Block {
 				data: plane.data,
 				stride: plane.stride,
@@ -82,23 +303,25 @@ impl<'a> Padded<'a> {
 			right,
 			below,
 			stride,
+		})
+	}
+
+	#[inline]
+	fn as_view(&self) -> PlaneView<'_> {
+		PlaneView {
+			frame: self.frame,
+			whole: self.whole,
+			right: &self.right,
+			below: &self.below,
+			stride: self.stride,
 		}
 	}
 
 	/// The part of a macroblock from (`x`, `y`).
+	#[cfg(test)]
 	#[inline]
 	fn block(&self, x: usize, y: usize) -> Block<'_> {
-		let (data, x, y, stride) = if y >= self.whole.1 {
-			(&*self.below, x, y - self.whole.1, self.stride)
-		} else if x >= self.whole.0 {
-			(&*self.right, x - self.whole.0, y, self.stride - self.whole.0)
-		} else {
-			(self.frame.data, x, y, self.frame.stride)
-		};
-		Block {
-			data: &data[y * stride + x..],
-			stride,
-		}
+		self.as_view().block(x, y)
 	}
 }
 
@@ -116,67 +339,42 @@ const SAMPLED: usize = 17;
 impl<'a> Source<'a> {
 	/// The Y, Cb, and Cr planes of a frame of `width` by `height`, or `Range` where they aren't.
 	pub fn new(frame: Yuv420<'a>, (width, height): (usize, usize)) -> Result<Self, Error> {
+		validate_frame(frame, (width, height))?;
 		let Yuv420 { y, cb, cr } = frame;
-		for (index, plane) in [y, cb, cr].into_iter().enumerate() {
-			let shift = usize::from(index > 0);
-			let (width, height) = (width >> shift, height >> shift);
-			let span = (height - 1)
-				.checked_mul(plane.stride)
-				.and_then(|rows| rows.checked_add(width));
-			if (plane.width, plane.height) != (width, height)
-				|| plane.stride < width
-				|| span.is_none_or(|span| plane.data.len() < span)
-			{
-				return Err(Error::Range);
-			}
-		}
 		let mut src = Self {
-			planes: [Padded::new(&y, 16), Padded::new(&cb, 8), Padded::new(&cr, 8)],
+			planes: [Padded::new(&y, 16)?, Padded::new(&cb, 8)?, Padded::new(&cr, 8)?],
 			rendered: false,
 			lower: Vec::new(),
 			motion: Vec::new(),
 		};
-		src.rendered = src.looks_rendered((width.div_ceil(16), height.div_ceil(16)));
+		src.rendered = looks_rendered(&src.as_view(), (width.div_ceil(16), height.div_ceil(16)));
 		Ok(src)
-	}
-
-	/// Whether the frame looks drawn by a computer, as a screen capture does, rather than by a camera:
-	/// in most macroblocks, half the samples repeat the one to their left. A sensor's noise leaves few
-	/// repeats. On the raw sources, at least 84% of each captured frame's macroblocks have that many,
-	/// even scaled down, and at most 0.1% of each camera frame's.
-	///
-	/// Counts one macroblock in [`SAMPLED`] of `width` by `height`.
-	fn looks_rendered(&self, (width, height): (usize, usize)) -> bool {
-		let sampled = (0..width * height).step_by(SAMPLED);
-		let total = sampled.len();
-		let repeating = sampled.filter(|n| self.block(0, 16 * (n % width), 16 * (n / width)).drawn());
-		2 * repeating.count() > total
 	}
 
 	/// Flat macroblocks show more error. Compute how far to lower their QPs just once,
 	/// before rate control can retry the picture. Rendered frames keep a uniform QP.
 	pub fn adapt(&mut self, (width, height): (usize, usize)) -> Result<(), Error> {
-		if self.rendered {
-			return Ok(());
+		let view = SourceView {
+			planes: std::array::from_fn(|i| self.planes[i].as_view()),
+			rendered: self.rendered,
+			lower: &[],
+			motion: &[],
+		};
+		adapt_into(&view, (width, height), &mut self.lower)
+	}
+
+	#[inline]
+	pub fn as_view(&self) -> SourceView<'_> {
+		SourceView {
+			planes: std::array::from_fn(|i| self.planes[i].as_view()),
+			rendered: self.rendered,
+			lower: &self.lower,
+			motion: &self.motion,
 		}
-		let count = width * height;
-		let mut activity = Vec::new();
-		activity.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
-		for n in 0..count {
-			let block = self.block(0, 16 * (n % width), 16 * (n / width));
-			activity.push(f64::from(block.deviation() + NOISE).log2());
-		}
-		let mean = activity.iter().sum::<f64>() / count as f64;
-		self.lower.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
-		self.lower.extend(
-			activity
-				.into_iter()
-				.map(|value| (mean - value).clamp(0.0, MAX_ADAPT as f64).round() as u8),
-		);
-		Ok(())
 	}
 
 	/// The part of a macroblock from (`x`, `y`) of plane `index`.
+	#[cfg(test)]
 	#[inline]
 	fn block(&self, index: usize, x: usize, y: usize) -> Block<'_> {
 		self.planes[index].block(x, y)
@@ -196,56 +394,164 @@ fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
 	}
 }
 
-/// A frame's luma complexity, the SATD rate control predicts its bits from. Each macroblock takes the
-/// least of its diagonal 4x4 blocks' SATD against their means, a cheap stand-in for intra prediction,
-/// and, with `reference`, its SATD against the reference at the best of a whole-sample search: zero
-/// motion, the left and upper macroblocks' vectors, and the reference's own there, refined a sample at a
-/// time while that helps, or with a [`Scroll`], one where it doesn't. The diagonal is a quarter of its
-/// blocks: rate control learns how this estimate scales to bits, so it needn't count every one.
-///
-/// Leaves the vectors in [`Source::motion`], and returns the sum so far after each row of macroblocks,
-/// the last the frame's, working on `threads` threads.
-pub fn complexity(
+/// Single-threaded [`complexity`] without synchronization or cell-grid overhead.
+pub fn complexity_single(
 	src: &mut Source<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(width_mbs, height_mbs): (usize, usize),
-	threads: usize,
-) -> Vec<u64> {
-	let mut sums = Vec::with_capacity(height_mbs);
+) -> Result<Vec<u64>, Error> {
+	let mut sums = Vec::new();
+	sums.try_reserve_exact(height_mbs).map_err(|_| Error::OutOfMemory)?;
+	let mut prev = Vec::new();
+	prev.try_reserve_exact(width_mbs).map_err(|_| Error::OutOfMemory)?;
+	let mut cur = Vec::new();
+	cur.try_reserve_exact(width_mbs).map_err(|_| Error::OutOfMemory)?;
 	let mut motion = Vec::new();
+	if reference.is_some() {
+		motion
+			.try_reserve_exact(width_mbs * height_mbs)
+			.map_err(|_| Error::OutOfMemory)?;
+	}
+	let view = src.as_view();
 	let mut total = 0;
-	let ControlFlow::Continue(()) = rows::run(
-		&mut vec![(); threads],
-		width_mbs,
-		height_mbs,
-		|(), row| {
-			let mut sum = 0;
-			for mx in 0..width_mbs {
-				let around = row.around()?;
-				let vectors = [around.a, around.b].map(|mv| mv.copied().unwrap_or_default());
-				let (cost, mv) = estimate(src, reference, (16 * mx, 16 * row.y), vectors);
-				sum += u64::from(cost);
-				row.push(mv);
-			}
-			Some(sum)
-		},
-		|(), row, sum| {
-			total += sum;
-			sums.push(total);
-			if reference.is_some() {
-				motion.extend(row.done());
-			}
-			ControlFlow::<Infallible>::Continue(())
-		},
-	);
+	for y in 0..height_mbs {
+		cur.clear();
+		let mut sum = 0u64;
+		for mx in 0..width_mbs {
+			let left = mx.checked_sub(1).map(|x| cur[x]).unwrap_or_default();
+			let upper = prev.get(mx).copied().unwrap_or_default();
+			let (cost, mv) = estimate(&view, reference, (16 * mx, 16 * y), [left, upper]);
+			sum += u64::from(cost);
+			cur.push(mv);
+		}
+		total += sum;
+		sums.push(total);
+		if reference.is_some() {
+			motion.extend_from_slice(&cur);
+		}
+		std::mem::swap(&mut prev, &mut cur);
+	}
 	src.motion = motion;
-	sums
+	Ok(sums)
+}
+
+/// Multi-threaded [`complexity`] on the persistent worker pool and reusable cell grid.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn complexity_parallel(
+	pool: &Pool<Mb>,
+	caller: &mut Mb,
+	source: &mut Arc<OwnedSource>,
+	grid: &mut Arc<Grid<[i32; 2]>>,
+	reference: Option<Arc<super::Reference>>,
+	(width_mbs, height_mbs): (usize, usize),
+) -> Result<Vec<u64>, Error> {
+	struct ComplexityTask {
+		source: Arc<OwnedSource>,
+		grid: Arc<Grid<[i32; 2]>>,
+		reference: Option<Arc<super::Reference>>,
+		width_mbs: usize,
+		claimed: AtomicUsize,
+		stop: AtomicBool,
+		row_sums: Vec<AtomicUsize>,
+	}
+
+	impl Task<Mb> for ComplexityTask {
+		fn run(&self, _worker: &mut Mb) {
+			let view = self.source.as_view();
+			let reference = self
+				.reference
+				.as_deref()
+				.map(|r| (&r.picture, view.rendered.then_some(&r.scroll)));
+			loop {
+				let y = self.claimed.fetch_add(1, Ordering::Relaxed);
+				let Some(mut row) = self.grid.row(y, &self.stop) else {
+					return;
+				};
+				let mut sum = 0usize;
+				for mx in 0..self.width_mbs {
+					let Some(around) = row.around() else { return };
+					let vectors = [around.a, around.b].map(|mv| mv.copied().unwrap_or_default());
+					let (cost, mv) = estimate(&view, reference, (16 * mx, 16 * y), vectors);
+					sum += cost as usize;
+					row.push(mv);
+				}
+				self.row_sums[y].store(sum, Ordering::Relaxed);
+			}
+		}
+
+		fn abort(&self) {
+			self.stop.store(true, Ordering::Release);
+		}
+	}
+
+	let mut sums = Vec::new();
+	sums.try_reserve_exact(height_mbs).map_err(|_| Error::OutOfMemory)?;
+	let mut row_sums = Vec::new();
+	row_sums.try_reserve_exact(height_mbs).map_err(|_| Error::OutOfMemory)?;
+	row_sums.resize_with(height_mbs, || AtomicUsize::new(0));
+	if reference.is_some() {
+		let src = Arc::get_mut(source).expect("sole owner of source");
+		let count = width_mbs * height_mbs;
+		if src.motion.capacity() < count {
+			src.motion
+				.try_reserve_exact(count - src.motion.len())
+				.map_err(|_| Error::OutOfMemory)?;
+		}
+	}
+
+	let has_ref = reference.is_some();
+	let task = Arc::new(ComplexityTask {
+		source: Arc::clone(source),
+		grid: Arc::clone(grid),
+		reference,
+		width_mbs,
+		claimed: AtomicUsize::new(0),
+		stop: AtomicBool::new(false),
+		row_sums,
+	});
+	struct GridReset<'a> {
+		grid: &'a mut Arc<Grid<[i32; 2]>>,
+		rows: usize,
+		done: bool,
+	}
+	impl Drop for GridReset<'_> {
+		fn drop(&mut self) {
+			if !self.done
+				&& let Some(grid) = Arc::get_mut(self.grid)
+			{
+				grid.reset(self.rows);
+			}
+		}
+	}
+	let mut reset_guard = GridReset {
+		grid,
+		rows: height_mbs,
+		done: false,
+	};
+	let task = pool.execute(caller, task);
+	let task = Arc::try_unwrap(task).ok().expect("all workers finished");
+	let mut total = 0u64;
+	for sum in &task.row_sums {
+		total += sum.load(Ordering::Relaxed) as u64;
+		sums.push(total);
+	}
+	drop(task);
+	reset_guard.done = true;
+	let grid_mut = Arc::get_mut(reset_guard.grid).expect("sole owner of complexity grid");
+	if has_ref {
+		let src = Arc::get_mut(source).expect("sole owner of source");
+		src.motion.clear();
+		grid_mut.reset_into(height_mbs, &mut src.motion);
+	} else {
+		grid_mut.reset(height_mbs);
+	}
+	Ok(sums)
 }
 
 /// The complexity of the macroblock at (`x0`, `y0`), and the vector it is at, given the left and upper
 /// macroblocks'.
 fn estimate(
-	src: &Source<'_>,
+	src: &SourceView<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(x0, y0): (usize, usize),
 	[left, upper]: [[i32; 2]; 2],
@@ -474,10 +780,9 @@ impl Step {
 /// What coding one row of a picture's macroblocks needs.
 pub struct Coder<'a> {
 	/// The frame being coded.
-	pub src: &'a Source<'a>,
+	pub src: &'a SourceView<'a>,
 	/// The picture a P picture predicts from.
 	pub references: &'a [&'a super::Reference],
-	/// Its half samples.
 	/// The row's index.
 	pub y: usize,
 	/// The row's reconstruction, before the deblocking filter, with the last samples of the row

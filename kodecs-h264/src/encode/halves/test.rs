@@ -17,8 +17,14 @@ fn blocks_match_the_interpolation() {
 				plane.extend();
 				// Interpolating each block of the second.
 				halves.reset(&vec![width / 16 * usize::from(n == 0); height / 16], width / 16);
+				#[cfg(not(target_arch = "wasm32"))]
 				if height == 48 {
-					std::thread::scope(|scope| (0..3).for_each(|_| _ = scope.spawn(|| halves.fill(&plane))));
+					let stop = AtomicBool::new(false);
+					std::thread::scope(|scope| {
+						(0..3).for_each(|_| {
+							_ = scope.spawn(|| halves.fill(&plane, &stop).unwrap());
+						});
+					});
 				}
 			}
 			let size = [(16, 16), (16, 8), (8, 16), (8, 8)][n / 16 % 4];

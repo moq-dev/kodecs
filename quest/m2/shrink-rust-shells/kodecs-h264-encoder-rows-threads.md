@@ -21,10 +21,8 @@ permanent Rust stand-in.
      Rattle's proved synchronization primitives (`Mutex`, `Condvar`, atomics,
      `std::thread`) with deterministic output ordering independent of thread
      count — preserving the persistent worker pool, reused row-wavefront
-     storage, and decoupled deblocking/CABAC from
-     [h264-encode-multicore-scaling](/quest/m2/physics-limits/h264-encode-multicore-scaling.md)
-     rather than re-introducing per-frame thread spawns, per-frame cell
-     allocations, or a global serial deblock mutex.
+     storage, and decoupled deblocking/CABAC rather than re-introducing per-frame
+     thread spawns, per-frame cell allocations, or a global serial deblock mutex.
    - Ensure `wasm32` builds compile cleanly on the single-threaded path without
      invoking thread spawn.
 2. **Delete `kodecs-h264/src/encode/rows.rs` and fold final `encode/mod.rs` dispatch into `.rt`**:
@@ -48,7 +46,6 @@ permanent Rust stand-in.
 ## Required
 
 - [kodecs-h264-encoder-macroblock-me](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-macroblock-me.md) - puts macroblock encoding inside `.rt` before moving row-parallel dispatch into `.rt`
-- [h264-encode-multicore-scaling](/quest/m2/physics-limits/h264-encode-multicore-scaling.md) - eliminates per-frame thread spawn, cell allocs, and global serial deblock lock so the Rattle port inherits the pooled safe architecture
 
 ## Waiting
 
