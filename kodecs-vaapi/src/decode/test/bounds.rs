@@ -413,7 +413,8 @@ fn an_h265_slice_with_a_missing_reference_is_refused() {
 
 		// The stream decodes whole from its next IDR picture.
 		let mut timestamps = Vec::new();
-		for (index, picture) in pictures.iter().enumerate() {
+		let picture_count = if cfg!(miri) { 4 } else { pictures.len() };
+		for (index, picture) in pictures.iter().take(picture_count).enumerate() {
 			let frames = decoder
 				.decode(picture, 10 + index as u64)
 				.unwrap_or_else(|e| panic!("picture {index}: {e:#}"));
@@ -421,7 +422,7 @@ fn an_h265_slice_with_a_missing_reference_is_refused() {
 		}
 		timestamps.extend(flushed(&mut decoder));
 		timestamps.sort_unstable();
-		assert_eq!(timestamps, (10..20).collect::<Vec<_>>());
+		assert_eq!(timestamps, (10..10 + picture_count as u64).collect::<Vec<_>>());
 	}
 }
 
@@ -575,7 +576,8 @@ fn h265_peak_live_surfaces(depth: usize) -> usize {
 	decoder.submit(&sets, 0).unwrap();
 	let mut out = Vec::new();
 	let mut timestamp = 1;
-	for _ in 0..4 {
+	let repeats = if cfg!(miri) { 2 } else { 4 };
+	for _ in 0..repeats {
 		for picture in &pictures {
 			while decoder.is_full() {
 				decoder.receive(&mut out).unwrap().unwrap();

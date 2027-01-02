@@ -24,7 +24,7 @@ weakening FFI `miri-*` gates (`kodecs-vaapi`, `kodecs-nvenc`, `kodecs-pipewire`,
 `tier = "gate"`); retiring `release-plz` (owned by
 [replace-release-plz-with-snek-release](/quest/m2/rattle-advanced-features/replace-release-plz-with-snek-release.md));
 or fixing `miri-vaapi` CPU and FFI Miri triggers (owned by
-[cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md)).
+cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers).
 
 ## Plan
 
@@ -92,5 +92,4 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 
 - [scope-release-workflow-and-parallelize-proving](/quest/m1/scope-release-workflow-and-parallelize-proving.md) - moves `Release / verify-rattle-package` off every `main` push to release commits
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
-- [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - optimizes the remaining blocking FFI Miri gates
 - [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - also touches `just/invariants.py:miri_errors()`

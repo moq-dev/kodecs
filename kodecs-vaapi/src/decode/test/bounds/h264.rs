@@ -624,8 +624,9 @@ fn type_zero_gaps_never_invent_an_lsb() {
 fn bounded_gap_calculation_matches_counting_every_frame() {
 	let offsets = [2, -4, 6];
 	let sps = Synthetic::new(64, true, cycle(offsets.to_vec())).sps;
-	for before in 0..16 {
-		for after in 0..16 {
+	let frame_nums: Vec<_> = if cfg!(miri) { vec![0, 1, 15] } else { (0..16).collect() };
+	for before in frame_nums.iter().copied() {
+		for after in frame_nums.iter().copied() {
 			let (inferred, _) = gap_pictures(&after_frame(before, 0), before, after, &sps).unwrap();
 			let mut all = Vec::new();
 			let mut poc = 0;
@@ -661,6 +662,7 @@ fn a_bounded_gap_walk_matches_the_full_walk() {
 		cycle(vec![i32::MAX, 1, -1, -i32::MAX]),
 		cycle((0..255).map(|i| (i % 7 - 3) * 1000).collect()),
 	];
+	let orders = if cfg!(miri) { &orders[..5] } else { &orders };
 	let mut outcomes = [0; 2];
 	for order in orders {
 		// The full walk of a wider frame_num takes Miri minutes.
@@ -676,7 +678,12 @@ fn a_bounded_gap_walk_matches_the_full_walk() {
 				(modulus / 2, 1),
 			] {
 				// The start of the stream, midway through type 2's range, and its last wrap.
-				for frame_num_offset in [0, 1 << 29, (1 << 30) - modulus] {
+				let offsets: &[u32] = if cfg!(miri) {
+					&[0, (1 << 30) - modulus]
+				} else {
+					&[0, 1 << 29, (1 << 30) - modulus]
+				};
+				for frame_num_offset in offsets.iter().copied() {
 					outcomes[usize::from(check_gap_walk(&sps, before, after, frame_num_offset.into()))] += 1;
 				}
 			}

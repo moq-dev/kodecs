@@ -789,13 +789,40 @@ miri-crates *crates:
 	if [[ $(uname -m) == aarch64 ]]; then
 		export RUSTFLAGS="${RUSTFLAGS:-} --cfg mir2rs_scalar"
 	fi
+	workers=${QUEST_WORKERS:-6}
+	[[ $workers =~ ^[1-9][0-9]*$ ]] || { echo "just miri: QUEST_WORKERS must be a positive integer" >&2; exit 2; }
 	crates=()
-	pids=()
+	statuses=$(mktemp -d)
+	trap 'rm -rf "$statuses"' EXIT
+	running=0
+	# Start a shard once the worker cap has room. Each wrapper records its status before exiting so
+	# wait -n can reap completed shards without losing the per-shard failure report.
+	spawn() {
+		local name=$1 index=${#crates[@]}
+		shift
+		while (( running >= workers )); do
+			wait -n || true
+			running=$((running - 1))
+		done
+		(
+			set +e
+			"$@"
+			status=$?
+			printf '%s\n' "$status" > "$statuses/$index"
+			exit "$status"
+		) &
+		crates+=("$name")
+		running=$((running + 1))
+	}
 	# Interprets a crate's tests in the background, each line naming the crate.
+	miri_run() {
+		local crate=$1
+		shift
+		cargo miri test --locked -p "$crate" "$@" 2>&1 | sed -u "s/^/[$crate] /"
+	}
 	miri() {
-		(cargo miri test --locked -p "$@" 2>&1 | sed -u "s/^/[$1] /") &
-		crates+=("$1")
-		pids+=("$!")
+		local crate=$1
+		spawn "$crate" miri_run "$@"
 	}
 	# Interprets a Rattle crate's tests as `miri` does, with mir2rs's portable loops in place of vector
 	# intrinsics, at each width: rattle PACKAGE CARGO_ARGUMENT... -- FILTER... [--skip FILTER]...
@@ -803,8 +830,14 @@ miri-crates *crates:
 	rattle() {
 		local crate=$1 target
 		for target in "${widths[@]}"; do
-			(RUSTFLAGS="--cfg mir2rs_scalar" cargo miri test --locked --target "$target" -p "$@" 2>&1 |
-				awk -v name="$crate ${target%%-*}" -v arguments="$*" '
+			spawn "$crate $target" rattle_run "$crate" "$target" "$@"
+		done
+	}
+	rattle_run() {
+		local crate=$1 target=$2
+		shift 2
+		RUSTFLAGS="--cfg mir2rs_scalar" cargo miri test --locked --target "$target" -p "$@" 2>&1 |
+			awk -v name="$crate ${target%%-*}" -v arguments="$*" '
 					BEGIN {
 						count = split(arguments, words, " ")
 						for (i = 1; i <= count && words[i] != "--"; i++) ;
@@ -816,10 +849,7 @@ miri-crates *crates:
 						for (it in wanted) { print "just miri: no " name " test passed for " it; failed = 1 }
 						if (!passed) { print "just miri: no " name " test passed"; failed = 1 }
 						exit failed
-					}') &
-			crates+=("$crate $target")
-			pids+=("$!")
-		done
+			}'
 	}
 	for crate in "$@"; do
 		case $crate in
@@ -970,13 +1000,15 @@ miri-crates *crates:
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- fuzz:: --skip "$leaky"
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode:: --skip "$leaky"
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode::test::bounds:: --skip "$leaky"
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode:: --skip decode::test::bounds:: --skip "$leaky"
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode:: \
-					--skip decode::test::bounds:: --skip "$leaky"
-				(MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-vaapi --lib -- "$leaky" 2>&1 |
-					awk '{ print "[kodecs-vaapi] " $0 } /test result: ok/ && /[1-9][0-9]* passed/ { passed=1 }
-						END { if (!passed) { print "just miri: no VA-API leaks_* test passed"; exit 1 } }') &
-				crates+=("$crate")
-				pids+=("$!")
+					--skip decode:: --skip "$leaky"
+				miri_leaks_vaapi() {
+					MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-vaapi --lib -- "$leaky" 2>&1 |
+						awk '{ print "[kodecs-vaapi] " $0 } /test result: ok/ && /[1-9][0-9]* passed/ { passed=1 }
+							END { if (!passed) { print "just miri: no VA-API leaks_* test passed"; exit 1 } }'
+				}
+				spawn "$crate" miri_leaks_vaapi
 				;;
 			# As for kodecs-pipewire.
 			kodecs-v4l) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-v4l ;;
@@ -1005,17 +1037,26 @@ miri-crates *crates:
 				# the fuzz regression replay, which reads its inputs from disk, as isolation refuses.
 				leaky=::leaks_
 				miri kodecs-nvenc -- --skip "$leaky"
-				(MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-nvenc --lib -- "$leaky" 2>&1 |
-					awk '{ print "[kodecs-nvenc] " $0 } /^test result: ok\. [1-9]/ { passed=1 }
-						END { if (!passed) { print "just miri: no NVENC leaks_* test passed"; exit 1 } }') &
-				crates+=("$crate")
-				pids+=("$!")
+				miri_leaks_nvenc() {
+					MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-nvenc --lib -- "$leaky" 2>&1 |
+						awk '{ print "[kodecs-nvenc] " $0 } /^test result: ok\. [1-9]/ { passed=1 }
+							END { if (!passed) { print "just miri: no NVENC leaks_* test passed"; exit 1 } }'
+				}
+				spawn "$crate" miri_leaks_nvenc
 				;;
 		esac
 	done
+	while (( running > 0 )); do
+		wait -n || true
+		running=$((running - 1))
+	done
 	failed=0
-	for i in "${!pids[@]}"; do
-		wait "${pids[i]}" || { echo "just miri: ${crates[i]} failed" >&2; failed=1; }
+	for i in "${!crates[@]}"; do
+		status_file="$statuses/$i"
+		if [[ ! -s $status_file ]] || { status=$(<"$status_file"); [[ $status != 0 ]]; }; then
+			echo "just miri: ${crates[i]} failed" >&2
+			failed=1
+		fi
 	done
 	exit "$failed"
 

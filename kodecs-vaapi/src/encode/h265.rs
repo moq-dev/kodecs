@@ -850,6 +850,24 @@ mod tests {
 		// leave the exhaustive generated-writer cases to Rattle's test matrix.
 		let min_cb_values: &[u32] = if cfg!(miri) { &[3] } else { &[3, 4, 5, 6] };
 		let depth_values: &[u32] = if cfg!(miri) { &[0, 3] } else { &[0, 1, 2, 3] };
+		let colours: &[(u8, u8, u8, bool)] = if cfg!(miri) { &colours[..2] } else { &colours };
+		let tool_flags: Vec<_> = if cfg!(miri) {
+			// Both extremes visit every conditional writer path while avoiding the redundant
+			// 2^5 combinations. Native and Rattle retain the exhaustive cross-product.
+			vec![(false, false, false, false, false), (true, true, true, true, true)]
+		} else {
+			(0..32)
+				.map(|bits| {
+					(
+						bits & 1 != 0,
+						bits & 2 != 0,
+						bits & 4 != 0,
+						bits & 8 != 0,
+						bits & 16 != 0,
+					)
+				})
+				.collect()
+		};
 		for &min_cb in min_cb_values {
 			let coded = (1280, 736u32.next_multiple_of(1 << min_cb));
 			let ctb_end = if cfg!(miri) { min_cb } else { 6 };
@@ -859,73 +877,54 @@ mod tests {
 					for max_tb in min_tb..=ctb.min(5) {
 						for &depth_inter in depth_values {
 							for &depth_intra in depth_values {
-								for amp in [false, true] {
-									for sao in [false, true] {
-										for temporal_mvp in [false, true] {
-											for transform_skip in [false, true] {
-												for cu_qp_delta in [false, true] {
-													let tools = Tools {
-														log2_min_cb: min_cb,
-														log2_ctb: ctb,
-														log2_min_tb: min_tb,
-														log2_max_tb: max_tb,
-														depth_inter,
-														depth_intra,
-														amp,
-														sao,
-														temporal_mvp,
-														transform_skip,
-														cu_qp_delta,
-														gpb: false,
-													};
-													let writer_tools = write_tools(tools);
-													let vps = VpsBuilder::new(93)
-														.framerate(NonZeroU32::new(30).unwrap())
-														.build()
-														.unwrap()
-														.into_bytes();
-													assert_eq!(vps, legacy_vps(93, 30));
-													for colour in colours {
-														let sps = SpsBuilder::new(93, writer_tools)
-															.resolution(coded.0, coded.1, visible.0, visible.1)
-															.framerate(NonZeroU32::new(30).unwrap())
-															.colour(colour.0, colour.1, colour.2, colour.3)
-															.build()
-															.unwrap()
-															.into_bytes();
-														assert_eq!(
-															sps,
-															legacy_sps(tools, coded, visible, 93, 30, colour)
-														);
-													}
-													let pps =
-														PpsBuilder::new(writer_tools).build().unwrap().into_bytes();
-													assert_eq!(pps, legacy_pps(tools));
-													for (nal_type, slice_type) in
-														[(IDR_W_RADL, SLICE_I), (TRAIL_R, SLICE_P), (TRAIL_R, SLICE_B)]
-													{
-														let actual_type = match slice_type {
-															SLICE_I => SliceType::I,
-															SLICE_P => SliceType::P,
-															_ => SliceType::B,
-														};
-														let slice = SliceHeaderBuilder::new(
-															nal_type,
-															actual_type,
-															writer_tools,
-														)
-														.count(17)
-														.build()
-														.unwrap()
-														.into_bytes();
-														assert_eq!(
-															slice,
-															legacy_slice(tools, nal_type, slice_type, 17)
-														);
-													}
-												}
-											}
-										}
+								for &(amp, sao, temporal_mvp, transform_skip, cu_qp_delta) in &tool_flags {
+									let tools = Tools {
+										log2_min_cb: min_cb,
+										log2_ctb: ctb,
+										log2_min_tb: min_tb,
+										log2_max_tb: max_tb,
+										depth_inter,
+										depth_intra,
+										amp,
+										sao,
+										temporal_mvp,
+										transform_skip,
+										cu_qp_delta,
+										gpb: false,
+									};
+									let writer_tools = write_tools(tools);
+									let vps = VpsBuilder::new(93)
+										.framerate(NonZeroU32::new(30).unwrap())
+										.build()
+										.unwrap()
+										.into_bytes();
+									assert_eq!(vps, legacy_vps(93, 30));
+									for colour in colours {
+										let sps = SpsBuilder::new(93, writer_tools)
+											.resolution(coded.0, coded.1, visible.0, visible.1)
+											.framerate(NonZeroU32::new(30).unwrap())
+											.colour(colour.0, colour.1, colour.2, colour.3)
+											.build()
+											.unwrap()
+											.into_bytes();
+										assert_eq!(sps, legacy_sps(tools, coded, visible, 93, 30, *colour));
+									}
+									let pps = PpsBuilder::new(writer_tools).build().unwrap().into_bytes();
+									assert_eq!(pps, legacy_pps(tools));
+									for (nal_type, slice_type) in
+										[(IDR_W_RADL, SLICE_I), (TRAIL_R, SLICE_P), (TRAIL_R, SLICE_B)]
+									{
+										let actual_type = match slice_type {
+											SLICE_I => SliceType::I,
+											SLICE_P => SliceType::P,
+											_ => SliceType::B,
+										};
+										let slice = SliceHeaderBuilder::new(nal_type, actual_type, writer_tools)
+											.count(17)
+											.build()
+											.unwrap()
+											.into_bytes();
+										assert_eq!(slice, legacy_slice(tools, nal_type, slice_type, 17));
 									}
 								}
 							}

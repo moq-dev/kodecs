@@ -183,8 +183,8 @@ exclude_units = ["kodecs-h264-reference"]
 cache = false
 run = "just semver $QUEST_UNITS"
 
-# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs every
-# suite daily to cover source changes in the codec crates they call.
+# Run Miri on FFI crate changes. Transitive codec sources are intentionally omitted and these tasks
+# stay uncached, while Nightly / Full Linux gate runs every suite daily over the complete workspace.
 [tests.miri-alsa]
 tier = "gate"
 os = ["linux"]
@@ -198,7 +198,8 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-mediacodec/"]
-inputs = [".gitattributes", "just/rattle.py", "snek.toml", "kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml"]
+cache = false
 run = "just miri kodecs-mediacodec"
 
 [tests.miri-mediafoundation]
@@ -222,16 +223,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vaapi/"]
-inputs = [
-    "kodecs-h264/",
-    "kodecs-h264-harness/",
-    "inputs/h264-conformance.txt",
-    "inputs/h264-clips.txt",
-    "inputs/h264-sources.txt",
-    "kodecs-h264/tests/data/",
-    "kodecs-h265/",
-    "rattle/rbsp/",
-]
+cache = false
 run = "just miri kodecs-vaapi"
 
 [tests.miri-v4l]
@@ -247,16 +239,7 @@ os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-nvenc/"]
 # Miri compiles the NVDEC integration tests even though it skips the GPU tests.
-inputs = [
-    "kodecs-h264/",
-    "kodecs-h264-harness/",
-    "inputs/h264-conformance.txt",
-    "inputs/h264-clips.txt",
-    "inputs/h264-sources.txt",
-    "kodecs-h264/tests/data/",
-    "kodecs-h265/",
-    "rattle/rbsp/",
-]
+cache = false
 run = "just miri kodecs-nvenc"
 
 # The portable modules, including the callback context, as Miri can't call Apple's frameworks.
@@ -265,7 +248,8 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-videotoolbox/"]
-inputs = [".gitattributes", "just/rattle.py", "snek.toml", "kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml"]
+cache = false
 run = "just miri kodecs-videotoolbox"
 
 [tests.miri-vkvideo]
@@ -273,7 +257,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vkvideo/"]
-inputs = ["kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
+cache = false
 run = "just miri kodecs-vkvideo"
 
 # Run Miri on the Rust that mir2rs makes of each Rattle crate, which no proof covers, for 64 and 32

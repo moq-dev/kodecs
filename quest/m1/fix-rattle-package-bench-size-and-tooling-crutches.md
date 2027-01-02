@@ -22,7 +22,7 @@ Non-goals: reversing the maintainer decision in
 (making `rattle-package` fast cuts Nightly and Release burn immediately and
 lets the maintainer re-evaluate tier placement later with measured numbers);
 modifying `kodecs-vaapi` Miri shards (owned by
-[cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md));
+the completed FFI Miri trigger-trim quest);
 or retiring `just/rattle.py` staging before `snek-v0.4.0` (owned by
 [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md)).
 
@@ -68,7 +68,7 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` root-causes & physics-limits aud
 3. **Fix `miri-mediafoundation` over-trigger in `quest.toml:195-201`**:
    - Remove `kodecs-h264/`, `kodecs-h265/`, and `rattle/rbsp/` from
      `[tests.miri-mediafoundation].inputs` (matching the other 5 FFI Miri tasks
-     in [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md))
+     in the completed FFI Miri trigger-trim quest)
      and set `cache = false` (uncached per `quest.toml:20`, covered daily by
      Nightly). Verify `quest test --tier gate --json` on a synthetic
      `kodecs-h264/` edit no longer selects `miri-mediafoundation`.
@@ -98,5 +98,5 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` root-causes & physics-limits aud
 ## Related
 
 - [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md) - re-tiers `rattle-package` and `miri-rattle-*`; this quest fixes `rattle-package`'s underlying CPU burn
-- [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - fixed the same `inputs` over-trigger on the other 5 FFI Miri tasks
+- the completed FFI Miri trigger-trim quest - fixed the same `inputs` over-trigger on the other 5 FFI Miri tasks
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - later retires `just/rattle.py` staging

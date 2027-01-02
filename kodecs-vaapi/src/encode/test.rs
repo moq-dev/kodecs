@@ -182,7 +182,12 @@ fn only_the_packed_headers_the_driver_takes_are_sent() {
 		(VA_ENC_PACKED_HEADER_SLICE, VAEncPackedHeaderSlice),
 	];
 	let picture = vec![0; 64 * 64 * 3 / 2];
-	for taken in 0..8 {
+	let taken_values: &[usize] = if cfg!(miri) {
+		&[0, 1, 3, 7]
+	} else {
+		&[0, 1, 2, 3, 4, 5, 6, 7]
+	};
+	for &taken in taken_values {
 		let offered: Vec<_> = (kinds.iter().enumerate())
 			.filter(|(index, _)| taken & (1 << index) != 0)
 			.map(|(_, &kind)| kind)

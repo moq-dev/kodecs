@@ -21,7 +21,7 @@ reuse a stale pass and `proofs_changed()` stays fail-closed); dropping
 moving tasks between Quest tiers (owned by
 [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md));
 or changing `kodecs-vaapi` Miri tests or FFI Miri trigger inputs (owned by
-[cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md)).
+cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers).
 
 ## Plan
 
@@ -98,6 +98,5 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` CPU-first CI audit):
 ## Related
 
 - [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md) - moves heavy zero-catch tasks to `tier = "nightly"`
-- [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - fixes FFI Miri `inputs` over-triggering and adds `QUEST_WORKERS` cap in `just miri`
 - [split-reference-gate-and-trim-redundant-builds](/quest/m1/split-reference-gate-and-trim-redundant-builds.md) - splits `reference` and trims redundant parity/clippy builds
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - retires `build.rs` `just/rattle.py emit`, enabling `just/rattle.py` removal from `invalidate_all` later

@@ -42,5 +42,4 @@ correctness.
 
 ## Related
 
-- [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - `m1` Miri trigger and CPU budget fix
 - [linux-vaapi-driver](/quest/m3/hw-rattle-drivers/linux-vaapi-driver.md) - Phase 2 rewrite of `libva` FFI and `bindings/libva.rs` into Rattle
