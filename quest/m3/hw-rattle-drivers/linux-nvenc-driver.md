@@ -4,9 +4,11 @@
 
 Replace the remaining Linux Rust FFI shell and 22.7 kLoC bindgen tables in
 `kodecs-nvenc` (`sys/linux_sys/{nvEncodeAPI,cuviddec,nvcuvid}.rs` 22,711 LOC
-with 10 C unions, `cuda.rs` 1,140 LOC, `cuda/device.rs` 309 LOC, `loader.rs`
-95 LOC, `encode.rs` 614 LOC, `decode.rs` 425 LOC, `decode/hardware.rs` 395
-LOC, and mock drivers — dropping `cudarc`, `libloading`, and `thiserror`) with
+with 10 C unions, `sys/{guid,version}.rs` ABI constants, `cuda.rs`,
+`cuda/device.rs`, `loader.rs`, `encode.rs`, `encode/session.rs`,
+`encode/config.rs` public types and preset, profile and VUI assignments,
+`result.rs` public errors and their named NVENC constants, `decode.rs`,
+`decode/state.rs` callbacks, `decode/hardware.rs`, and mock drivers) with
 a pure native Rattle zero-header driver core (runtime `dlopen` of `libcuda`,
 `libnvcuvid`, and `libnvidia-encode`, compact Rattle `#[repr(C)]` struct/union
 ABI declarations, zero build-time NVIDIA SDK headers or C compiler), published
@@ -25,6 +27,9 @@ weakening CUDA context/stream synchronization on error paths and `Drop`.
      bitfields directly in `.rt` with zero C compilation) and runtime `dlopen`
      of `libcuda.so.1`, `libnvcuvid.so.1`, and `libnvidia-encode.so.1`,
      recording all calls in `imports.axioms`.
+   - Move GUIDs, versions, C configuration writes and named error constants
+     with those declarations. Reuse the portable core's quantizer checks,
+     GOP and IDR period, bitrate scaling and status classification directly.
    - Port `cuda::Device`/`Buffer`, NVENC encode session (AVC, HEVC, and AV1
      once [nvenc-av1-encode](/quest/m3/nvenc-av1-encode.md) lands), NVDEC
      decode session (AVC, HEVC, AV1) including parser callbacks, and offline
@@ -42,10 +47,6 @@ weakening CUDA context/stream synchronization on error paths and `Drop`.
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just nvidia`, `just sanitize`, `just semver`, and `just rattle-package`.
-
-## Required
-
-- [kodecs-nvenc-core](/quest/m2/hw-portable-cores/kodecs-nvenc-core.md) - extracts NVENC/NVDEC state/config/GUID logic into `.rt` first
 
 ## Waiting
 

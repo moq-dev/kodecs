@@ -1,0 +1,18 @@
+[rs]
+no-interp-reason = "The typed driver callbacks and slot transitions run against the Rust mock drivers and history models."
+test-32bit = true
+targets = ["host", "asan", "wasm32", "armv7"]
+exports = [
+    "kodecs_nvenc::configure",
+    "kodecs_nvenc::quantizers",
+    "kodecs_nvenc::report",
+    "kodecs_nvenc::advance",
+    "kodecs_nvenc::scale_buffer",
+    "kodecs_nvenc::check_caps",
+    "kodecs_nvenc::layout",
+    "kodecs_nvenc::geometry",
+    "kodecs_nvenc::decode_fits",
+    "kodecs_nvenc::packet",
+    "kodecs_nvenc::sequence",
+    "kodecs_nvenc::picture",
+]

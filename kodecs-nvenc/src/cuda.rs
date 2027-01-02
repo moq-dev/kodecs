@@ -5,14 +5,14 @@ use std::{
 	fmt, mem,
 	ptr::NonNull,
 	sync::{
-		atomic::{AtomicBool, Ordering},
 		Arc, Mutex, OnceLock, Weak,
+		atomic::{AtomicBool, Ordering},
 	},
 };
 
 use cudarc::driver::{
-	sys::{CUmemorytype, CUresult, CUstream, CUDA_MEMCPY2D},
 	CudaContext,
+	sys::{CUDA_MEMCPY2D, CUmemorytype, CUresult, CUstream},
 };
 
 use crate::LoadError;
@@ -246,10 +246,6 @@ impl fmt::Display for Size {
 	}
 }
 
-/// The alignment of the rows this module allocates: a multiple of the four bytes NVENC
-/// registration requires, wide enough for the GPU to read rows in whole bursts.
-const PITCH_ALIGN: u32 = 256;
-
 /// NV12 device memory: [`height`](Self::height) luma rows, then half as many rows of interleaved
 /// chroma, all [`pitch`](Self::pitch) bytes apart.
 ///
@@ -393,8 +389,7 @@ impl Pinned {
 	}
 
 	pub(crate) fn with_device(device: Arc<dyn Device>, size: Size) -> Result<Self, Error> {
-		size.check_nv12()?;
-		let len = nv12_len(size, size.width)?;
+		let len = Layout::at(size, Some(size.width))?.len;
 		device.bind()?;
 		// SAFETY: the context is current, and the allocation is freed once, on drop.
 		let address = unsafe { device.alloc_host(len) }?;
@@ -497,6 +492,14 @@ impl Memory {
 		device.bind()?;
 		// SAFETY: the context is current, and the allocation is freed once, on drop.
 		let address = unsafe { device.alloc(len) }?;
+		if address == 0 {
+			return Err(Error::Invalid("CUDA returned a null device pointer".into()));
+		}
+		if address.checked_add(len as u64 - 1).is_none() {
+			// SAFETY: return the allocation before exposing its invalid byte range.
+			unsafe { device.free(address) };
+			return Err(Error::Invalid("NV12 device address range wraps".into()));
+		}
 		let device = device.clone();
 		Ok(Self::new(address, Allocation { device, address }))
 	}
@@ -958,18 +961,15 @@ impl fmt::Debug for Buffer {
 }
 
 impl Raw {
-	fn check(&self) -> Result<(), Error> {
-		self.size.check_nv12()?;
+	pub(crate) fn check(&self) -> Result<(), Error> {
 		if self.address == 0 {
 			return Err(Error::Invalid("the memory's address is null".into()));
 		}
-		if self.pitch < self.size.width {
-			return Err(Error::Invalid(format!(
-				"pitch {} is below the {} picture's width",
-				self.pitch, self.size
-			)));
+		let layout = Layout::at(self.size, Some(self.pitch))?;
+		if self.address.checked_add(layout.len as u64 - 1).is_none() {
+			return Err(Error::Invalid("NV12 device address range wraps".into()));
 		}
-		nv12_len(self.size, self.pitch).map(drop)
+		Ok(())
 	}
 }
 
@@ -1002,15 +1002,6 @@ impl Size {
 	}
 }
 
-/// The bytes both NV12 planes occupy, refused rather than wrapped when no allocation could hold
-/// them.
-fn nv12_len(size: Size, pitch: u32) -> Result<usize, Error> {
-	(pitch as usize)
-		.checked_mul(size.rows())
-		.filter(|len| isize::try_from(*len).is_ok())
-		.ok_or_else(|| Error::Invalid(format!("a {size} NV12 picture at pitch {pitch} is too large")))
-}
-
 /// How this module lays out a picture it allocates.
 #[derive(Debug, Clone, Copy)]
 struct Layout {
@@ -1021,13 +1012,23 @@ struct Layout {
 
 impl Layout {
 	fn new(size: Size) -> Result<Self, Error> {
-		size.check_nv12()?;
-		let pitch = size
-			.width
-			.checked_next_multiple_of(PITCH_ALIGN)
-			.ok_or_else(|| Error::Invalid(format!("{size} is too wide")))?;
-		let len = nv12_len(size, pitch)?;
-		Ok(Self { size, pitch, len })
+		Self::at(size, None)
+	}
+
+	fn at(size: Size, supplied: Option<u32>) -> Result<Self, Error> {
+		use crate::api::{LayoutError, layout};
+		let (pitch, bytes) = layout(size.width, size.height, supplied, isize::MAX as u64).map_err(|error| {
+			Error::Invalid(match error {
+				LayoutError::Size => format!("{size} is not an even, nonzero NV12 size"),
+				LayoutError::Pitch => format!("invalid NV12 pitch {supplied:?} for {size}"),
+				LayoutError::Length => format!("a {size} NV12 picture at pitch {supplied:?} is too large"),
+			})
+		})?;
+		Ok(Self {
+			size,
+			pitch,
+			len: bytes as usize,
+		})
 	}
 }
 
@@ -1120,12 +1121,12 @@ impl Buffers {
 
 impl Drop for Lease {
 	fn drop(&mut self) {
-		if let Some(free) = self.free.upgrade() {
-			if let Some(memory) = self.memory.take().filter(|memory| !memory.is_retired()) {
-				let mut free_memory = lock(&free.memory);
-				if free_memory.len() < free.capacity {
-					free_memory.push(memory);
-				}
+		if let Some(free) = self.free.upgrade()
+			&& let Some(memory) = self.memory.take().filter(|memory| !memory.is_retired())
+		{
+			let mut free_memory = lock(&free.memory);
+			if free_memory.len() < free.capacity {
+				free_memory.push(memory);
 			}
 		}
 	}

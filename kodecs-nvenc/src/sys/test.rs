@@ -1,4 +1,4 @@
-use super::cuviddec::{cudaVideoCodec, CUVIDDECODECAPS, CUVIDGETDECODESTATUS};
+use super::cuviddec::{CUVIDDECODECAPS, CUVIDGETDECODESTATUS, cudaVideoCodec};
 use super::nvcuvid::{CUAUDIOFORMAT, CUVIDEOFORMAT, CUVIDOPERATINGPOINTINFO};
 
 /// A `T` whose every byte the driver set to `0xff`, a value no NVDEC enum lists.

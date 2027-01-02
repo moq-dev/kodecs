@@ -3,20 +3,23 @@
 use core::ffi::{c_int, c_void};
 use std::{
 	any::Any,
-	panic::{catch_unwind, AssertUnwindSafe},
+	collections::VecDeque,
+	panic::{AssertUnwindSafe, catch_unwind},
 	sync::Arc,
 };
 
 use super::{
+	Codec, Config, Deinterlace, Error, Picture,
 	caps::{self, Coded},
-	hardware::{holds, Geometry, Hardware, Mode},
-	pool, Codec, Config, Deinterlace, Error, Picture,
+	hardware::{Geometry, Hardware, Mode},
+	pool,
 };
 use crate::{
+	api::{self, Available, Batch, Callback, FormatError, Refused, Reuse},
 	cuda::{self, Buffers, Device, Size, Stream},
 	cuvid,
 	sys::{
-		cuviddec::{cudaVideoChromaFormat, cudaVideoCodec, cudaVideoDeinterlaceMode, CUVIDPICPARAMS},
+		cuviddec::{CUVIDPICPARAMS, cudaVideoChromaFormat, cudaVideoCodec, cudaVideoDeinterlaceMode},
 		nvcuvid::{CUVIDEOFORMAT, CUVIDEOFORMATEX, CUVIDPARSERDISPINFO},
 	},
 };
@@ -31,17 +34,13 @@ pub(super) struct State {
 	active: Option<Active>,
 	/// Why the current format has no decoder.
 	refused: Option<Error>,
-	/// The timestamp of the access unit currently given to the parser.
-	current_timestamp: Option<u64>,
-	/// Each surface's timestamp, by the index the parser gives it.
-	timestamps: Vec<Option<u64>>,
-	/// The current call's pictures.
-	pictures: Vec<Picture>,
+	/// The validity mask in `batch` lets a sequence or flush forget all tags at once.
+	batch: Batch,
+	timestamps: [u64; 32],
+	/// Reuse the output queue across packets. A failed call discards its suffix.
+	pub(super) ready: VecDeque<Picture>,
 	/// The current call's first failure, which a callback can only signal to the parser.
 	failure: Option<Failure>,
-	decodes_this_call: usize,
-	displays_this_call: usize,
-	display_surface_limit: usize,
 }
 
 /// Why a callback failed.
@@ -67,6 +66,14 @@ struct Active {
 	failed: bool,
 }
 
+const EMPTY: Batch = Batch {
+	current: None,
+	valid: 0,
+	decodes: 0,
+	displays: 0,
+	peak: 0,
+};
+
 impl State {
 	pub(super) fn new(api: &'static cuvid::Api, device: Arc<dyn Device>, stream: Stream, config: Config) -> Self {
 		Self {
@@ -76,13 +83,10 @@ impl State {
 			config,
 			active: None,
 			refused: None,
-			current_timestamp: None,
-			timestamps: Vec::new(),
-			pictures: Vec::new(),
+			batch: EMPTY,
+			timestamps: [0; 32],
+			ready: VecDeque::new(),
 			failure: None,
-			decodes_this_call: 0,
-			displays_this_call: 0,
-			display_surface_limit: 0,
 		}
 	}
 
@@ -92,31 +96,26 @@ impl State {
 	}
 
 	/// Get ready for the callbacks of an access unit with `timestamp`, or of the end of the stream.
-	pub(super) fn begin(&mut self, timestamp: Option<u64>) -> Result<(), cuda::Error> {
-		self.decodes_this_call = 0;
-		self.displays_this_call = 0;
-		self.display_surface_limit = 0;
-		self.current_timestamp = timestamp;
+	pub(super) fn begin(&mut self, timestamp: Option<u64>) -> Result<usize, cuda::Error> {
+		self.batch = api::packet(self.batch, timestamp);
 		if timestamp.is_none() {
 			self.refused = None;
 		}
-		self.device.bind()
+		self.device.bind()?;
+		Ok(self.ready.len())
 	}
 
-	/// The pictures the callbacks copied out, or the first failure of theirs or the parser's. The
+	/// Keep the pictures or report the first failure of the callbacks or parser. The
 	/// parser calls back for nothing after a refused sequence header, so its reason stands until the
 	/// next one or the end of the stream.
-	pub(super) fn finish(&mut self, parsed: Result<(), cuda::Error>) -> Result<Vec<Picture>, Failure> {
-		let pictures = std::mem::take(&mut self.pictures);
-		if self.current_timestamp.is_none() {
-			self.timestamps.clear();
-		}
+	pub(super) fn finish(&mut self, start: usize, parsed: Result<(), cuda::Error>) -> Result<(), Failure> {
 		let failure = (self.failure.take())
 			.or(parsed.err().map(Failure::from))
 			.or(self.refused.clone().map(Failure::from));
 		let Some(failure) = failure else {
-			return Ok(pictures);
+			return Ok(());
 		};
+		self.ready.truncate(start);
 		if let Some(active) = &mut self.active {
 			active.failed = true;
 		}
@@ -130,8 +129,7 @@ impl State {
 	///
 	/// The context must be current, and the parser in its sequence callback.
 	unsafe fn sequence(&mut self, format: &CUVIDEOFORMAT, max: Size) -> Result<c_int, Error> {
-		self.timestamps.clear();
-		check_format(format)?;
+		let count = format.min_num_decode_surfaces;
 		let coded = Size::new(format.coded_width, format.coded_height);
 		let crop = format.display_area;
 		let geometry = Geometry::new(coded, [crop.left, crop.top, crop.right, crop.bottom], self.config.scale)?;
@@ -139,13 +137,37 @@ impl State {
 			codec: self.config.codec,
 			deinterlace: deinterlace_mode(self.config.deinterlace, format.progressive_sequence != 0),
 		};
-		let surface_count = usize::from(format.min_num_decode_surfaces.max(1));
-		if surface_count > 32 {
-			return Err(Error::Unsupported(format!(
-				"NVDEC requested {surface_count} decode surfaces, above the limit of 32"
-			)));
-		}
-		let surfaces = c_int::try_from(surface_count).expect("bounded NVDEC surface count fits c_int");
+		// The active decoder always belongs to this device and queue.
+		let active = self.active.as_ref().map(|a| Available {
+			surfaces: a.hardware.surfaces,
+			max: (a.hardware.max.width, a.hardware.max.height),
+			usable: !a.failed && !a.hardware.is_retired() && a.hardware.mode == mode,
+			same: a.geometry == geometry,
+		});
+		let pool = self
+			.config
+			.pool
+			.as_ref()
+			.map(|p| (p.max_size().width, p.max_size().height, pool::SURFACES));
+		let plan = api::sequence(
+			self.batch,
+			count,
+			format.bit_depth_luma_minus8,
+			format.bit_depth_chroma_minus8,
+			format.chroma_format == cudaVideoChromaFormat::cudaVideoChromaFormat_420,
+			mode.codec == Codec::Av1,
+			(coded.width, coded.height),
+			active,
+			pool,
+		)
+		.map_err(|error| match error {
+			FormatError::Depth => unsupported_format(format),
+			FormatError::Surfaces => Error::Unsupported(format!(
+				"NVDEC requested {count} decode surfaces, above the limit of 32"
+			)),
+		})?;
+		self.batch = plan.batch;
+		let surfaces = plan.surfaces;
 
 		// Even a decoder with room to spare refuses pictures below the GPU's minimum.
 		//
@@ -153,15 +175,15 @@ impl State {
 		unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(coded)) }?;
 		let queue_depth = self.config.queue_depth.get();
 		if let Some(active) = &mut self.active {
-			self.display_surface_limit = self
-				.display_surface_limit
-				.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2);
-			// SAFETY: as this function requires.
-			if !active.failed
-				&& !active.hardware.is_retired()
-				&& unsafe { active.adapt(&*self.device, mode, geometry, surfaces, queue_depth) }?
-			{
-				return Ok(active.hardware.surfaces);
+			match plan.reuse {
+				Reuse::Keep => return Ok(active.hardware.surfaces),
+				Reuse::Resize => {
+					// SAFETY: the context is current and the plan fits this decoder.
+					if unsafe { active.resize(geometry) }? {
+						return Ok(active.hardware.surfaces);
+					}
+				}
+				Reuse::Replace => {}
 			}
 		}
 		self.release();
@@ -176,12 +198,11 @@ impl State {
 		// A pooled decoder has room for the pool's largest picture and enough surfaces for any stream
 		// of its codec, so the next stream only reconfigures it. When the GPU cannot decode the pool's
 		// size, creating at that size would fail streams it can decode, so use no pool.
-		let pool = self.config.pool.as_ref().filter(|pool| {
-			pool::pools(mode.codec)
-				&& surfaces <= pool::SURFACES
-				&& holds(pool.max_size(), coded)
-				&& supports(pool.max_size()).is_ok()
-		});
+		let pool = self
+			.config
+			.pool
+			.as_ref()
+			.filter(|p| plan.pool && supports(p.max_size()).is_ok());
 		let hardware = match pool {
 			Some(pool) => {
 				let idle = pool
@@ -209,7 +230,6 @@ impl State {
 		};
 		// A pooled decoder has more surfaces than this sequence asked for, and later ones may use them.
 		let held = usize::try_from(hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2;
-		self.display_surface_limit = self.display_surface_limit.max(held);
 		let active = Active {
 			hardware,
 			geometry,
@@ -229,21 +249,12 @@ impl State {
 		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
-		if self.decodes_this_call >= 16 {
-			return Err(Error::Unsupported(
-				"too many NVDEC decode callbacks in one parse call".into(),
-			));
-		}
-		self.decodes_this_call += 1;
 		// SAFETY: the parser's parameters are valid for the callback.
-		let (index, second_field) = unsafe { ((*params).CurrPicIdx, (*params).second_field) };
-		let index = surface(index)?;
-		let surfaces = usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative");
-		if index >= surfaces {
-			return Err(Error::Unsupported(format!(
-				"NVDEC CurrPicIdx {index} is outside {surfaces} decode surfaces"
-			)));
-		}
+		let (raw, second) = unsafe { ((*params).CurrPicIdx, (*params).second_field) };
+		let surfaces = active.hardware.surfaces;
+		let (batch, index, stamp, lost) =
+			api::picture(self.batch, &self.timestamps, surfaces, raw, Callback::Decode(second))
+				.map_err(|why| refused(why, "CurrPicIdx", raw, surfaces))?;
 		// The surface may be one a queued copy of an earlier picture still reads.
 		if let Err(error) = active.hardware.wait_surface(index) {
 			self.refused = Some(Error::Cuda(error.clone()));
@@ -251,14 +262,13 @@ impl State {
 			return Err(error.into());
 		}
 		// SAFETY: as this function requires.
-		unsafe { active.hardware.decode(params) }?;
-		// A paired second field joins the first's picture, which keeps its own timestamp.
-		if second_field == 0 || self.timestamps.get(index).is_none_or(Option::is_none) {
-			if self.timestamps.len() <= index {
-				self.timestamps.resize(index + 1, None);
-			}
-			self.timestamps[index] = self.current_timestamp;
+		if let Err(error) = unsafe { active.hardware.decode(params) } {
+			// The driver may have overwritten the old picture before failing.
+			self.batch.valid = lost;
+			return Err(error.into());
 		}
+		self.batch = batch;
+		self.timestamps[index] = stamp;
 		Ok(())
 	}
 
@@ -272,33 +282,21 @@ impl State {
 		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
-		let surfaces = usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative");
-		let display_limit = self.display_surface_limit.max(surfaces + 2).min(34);
-		if self.displays_this_call >= display_limit {
-			return Err(Error::Unsupported(
-				"too many NVDEC display callbacks in one parse call".into(),
-			));
-		}
-		self.displays_this_call += 1;
-		let index = surface(info.picture_index)?;
-		if index >= surfaces {
-			return Err(Error::Unsupported(format!(
-				"NVDEC picture_index {index} is outside {surfaces} decode surfaces"
-			)));
-		}
-		let timestamp = match self.config.codec {
-			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
-			// earlier access unit decoded.
-			Codec::Av1 => self
-				.current_timestamp
-				.or_else(|| self.timestamps.get(index).copied().flatten())
-				.ok_or_else(no_sequence)?,
-			_ => self
-				.timestamps
-				.get_mut(index)
-				.and_then(Option::take)
-				.ok_or_else(no_sequence)?,
-		};
+		let surfaces = active.hardware.surfaces;
+		let raw = info.picture_index;
+		let (batch, index, timestamp, _) = api::picture(
+			self.batch,
+			&self.timestamps,
+			surfaces,
+			raw,
+			Callback::Display(self.config.codec == Codec::Av1),
+		)
+		.map_err(|why| refused(why, "picture_index", raw, surfaces))?;
+		self.ready.try_reserve(1).map_err(|_| cuda::Error::Call {
+			call: "NVDEC output queue allocation",
+			status: cuda::Status(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY as u32),
+		})?;
+		self.batch = batch;
 		let progressive = info.progressive_frame != 0 && self.config.deinterlace != Deinterlace::Always;
 		// SAFETY: as this function requires. The stream is this context's, and the buffers were made
 		// for the decoder's target size.
@@ -313,7 +311,7 @@ impl State {
 			self.refused = Some(Error::Cuda(buffer.as_ref().err().cloned().unwrap_or(retired)));
 			self.release();
 		}
-		self.pictures.push(Picture {
+		self.ready.push_back(Picture {
 			buffer: buffer?,
 			timestamp,
 		});
@@ -329,10 +327,12 @@ impl State {
 			return;
 		};
 		let drained = active.hardware.drain();
-		if active.pooled && !active.failed && drained.is_ok() {
-			if let Some(pool) = &self.config.pool {
-				pool.give(active.hardware);
-			}
+		if active.pooled
+			&& !active.failed
+			&& drained.is_ok()
+			&& let Some(pool) = &self.config.pool
+		{
+			pool.give(active.hardware);
 		}
 	}
 }
@@ -344,27 +344,11 @@ impl Drop for State {
 }
 
 impl Active {
-	/// Keep decoding with this decoder after a sequence header, reconfiguring it for another picture
-	/// size, or return false when it cannot.
-	///
 	/// # Safety
 	///
-	/// The context must be current, and the parser in its sequence callback.
-	unsafe fn adapt(
-		&mut self,
-		device: &dyn Device,
-		mode: Mode,
-		geometry: Geometry,
-		surfaces: c_int,
-		queue_depth: usize,
-	) -> Result<bool, cuda::Error> {
-		if !self.hardware.fits(device, mode, geometry.coded, surfaces, queue_depth) {
-			return Ok(false);
-		}
-		// Most keyframes repeat the same header.
-		if self.geometry == geometry {
-			return Ok(true);
-		}
+	/// The context must be current, the parser in its sequence callback,
+	/// and the new geometry must fit the active decoder.
+	unsafe fn resize(&mut self, geometry: Geometry) -> Result<bool, cuda::Error> {
 		// SAFETY: as this function requires.
 		if unsafe { self.hardware.reconfigure(geometry) }.is_err() {
 			// The new size may still work in a new decoder.
@@ -384,33 +368,27 @@ fn no_sequence() -> Error {
 	Error::Unsupported("a picture before its sequence header".into())
 }
 
-/// The index of a surface the parser names, which is negative only in error.
-fn surface(index: c_int) -> Result<usize, Error> {
-	usize::try_from(index).map_err(|_| no_sequence())
+fn refused(reason: Refused, name: &str, index: c_int, surfaces: c_int) -> Error {
+	Error::Unsupported(match reason {
+		Refused::Missing => return no_sequence(),
+		Refused::Index => format!("NVDEC {name} {index} is outside {surfaces} decode surfaces"),
+		Refused::DecodeBurst => "too many NVDEC decode callbacks in one parse call".into(),
+		Refused::DisplayBurst => "too many NVDEC display callbacks in one parse call".into(),
+		Refused::Surfaces => "invalid NVDEC surface count".into(),
+		Refused::Field => "invalid NVDEC second_field".into(),
+	})
 }
 
-fn check_format(format: &CUVIDEOFORMAT) -> Result<(), Error> {
-	let depth = bit_depth(format);
-	if format.chroma_format == cudaVideoChromaFormat::cudaVideoChromaFormat_420 && depth == 8 {
-		return Ok(());
-	}
+fn unsupported_format(format: &CUVIDEOFORMAT) -> Error {
+	let depth = 8 + u16::from(format.bit_depth_luma_minus8.max(format.bit_depth_chroma_minus8));
 	let chroma = match format.chroma_format {
 		cudaVideoChromaFormat::cudaVideoChromaFormat_Monochrome => "Monochrome",
 		cudaVideoChromaFormat::cudaVideoChromaFormat_420 => "Yuv420",
 		cudaVideoChromaFormat::cudaVideoChromaFormat_422 => "Yuv422",
 		cudaVideoChromaFormat::cudaVideoChromaFormat_444 => "Yuv444",
-		other => return Err(Error::Unsupported(format!("chroma format {other:?}"))),
+		other => return Error::Unsupported(format!("chroma format {other:?}")),
 	};
-	Err(Error::Unsupported(format!(
-		"{depth}-bit {chroma}, where only 8-bit Yuv420 fits NV12"
-	)))
-}
-
-fn bit_depth(format: &CUVIDEOFORMAT) -> u8 {
-	format
-		.bit_depth_luma_minus8
-		.max(format.bit_depth_chroma_minus8)
-		.saturating_add(8)
+	Error::Unsupported(format!("{depth}-bit {chroma}, where only 8-bit Yuv420 fits NV12"))
 }
 
 pub(super) fn deinterlace_mode(deinterlace: Deinterlace, progressive: bool) -> cudaVideoDeinterlaceMode {
@@ -434,8 +412,11 @@ unsafe fn max_size(format: *const CUVIDEOFORMAT) -> Size {
 		if (*format).codec != cudaVideoCodec::cudaVideoCodec_AV1 || (*format).seqhdr_data_length == 0 {
 			return coded;
 		}
-		let max = (*format.cast::<CUVIDEOFORMATEX>()).__bindgen_anon_1.av1;
-		Size::new(max.max_width.max(coded.width), max.max_height.max(coded.height))
+		// Only the two dimensions are needed. Do not read the trailing reserved bytes.
+		let extended = format.cast::<CUVIDEOFORMATEX>();
+		let width = (*extended).__bindgen_anon_1.av1.max_width;
+		let height = (*extended).__bindgen_anon_1.av1.max_height;
+		Size::new(width.max(coded.width), height.max(coded.height))
 	}
 }
 
@@ -445,15 +426,24 @@ unsafe fn max_size(format: *const CUVIDEOFORMAT) -> Size {
 /// # Safety
 ///
 /// `user` must be the live [`State`] the parser was created with, with no reference to it in use.
-unsafe fn guard(user: *mut c_void, body: impl FnOnce(&mut State) -> Result<c_int, Error>) -> c_int {
+unsafe fn guard(user: *mut c_void, sequence: bool, body: impl FnOnce(&mut State) -> Result<c_int, Error>) -> c_int {
 	// SAFETY: the caller vouches for `user`.
-	let state = unsafe { &mut *user.cast::<State>() };
+	let Some(state) = (unsafe { user.cast::<State>().as_mut() }) else {
+		return 0;
+	};
+	// A new format must still replace a failed decoder if the parser continues.
+	if state.failure.is_some() && !sequence {
+		return 0;
+	}
 	// A panic's half-done work is dropped: `finish` marks the decoder failed and the pictures go.
 	let failure = match catch_unwind(AssertUnwindSafe(|| body(state))) {
 		Ok(Ok(value)) => return value,
 		Ok(Err(error)) => Failure::Error(error),
 		Err(panic) => Failure::Panic(panic),
 	};
+	if let Some(active) = &mut state.active {
+		active.failed = true;
+	}
 	state.failure.get_or_insert(failure);
 	0
 }
@@ -463,8 +453,19 @@ pub(super) unsafe extern "C" fn sequence_callback(user: *mut c_void, format: *mu
 	// SAFETY: the parser passes its user pointer and a valid format, only during a parse call, when
 	// the decoder holds no reference to the state and has made the context current.
 	unsafe {
-		guard(user, |state| {
-			let result = state.sequence(&*format, max_size(format));
+		guard(user, true, |state| {
+			let result = match format.as_ref() {
+				Some(header)
+					if header.codec == state.config.codec.raw()
+						&& header.progressive_sequence <= 1
+						// Only AV1's `max_size` reads the data, which starts with two 4-byte sizes.
+						&& (header.codec != cudaVideoCodec::cudaVideoCodec_AV1
+							|| matches!(header.seqhdr_data_length, 0 | 8..=1024)) =>
+				{
+					state.sequence(header, max_size(format))
+				}
+				_ => Err(Error::Unsupported("invalid NVDEC sequence header".into())),
+			};
 			state.refused = result.as_ref().err().cloned();
 			if result.is_err() {
 				state.release();
@@ -477,15 +478,29 @@ pub(super) unsafe extern "C" fn sequence_callback(user: *mut c_void, format: *mu
 /// A parsed picture, in decode order.
 pub(super) unsafe extern "C" fn decode_callback(user: *mut c_void, params: *mut CUVIDPICPARAMS) -> c_int {
 	// SAFETY: as in `sequence_callback`.
-	unsafe { guard(user, |state| state.decode(params).map(|()| 1)) }
+	unsafe {
+		guard(user, false, |state| {
+			if params.is_null() {
+				return Err(Error::Unsupported("null NVDEC picture parameters".into()));
+			}
+			state.decode(params).map(|()| 1)
+		})
+	}
 }
 
 /// A decoded picture, in output order. A null `info` marks the end of the stream.
 pub(super) unsafe extern "C" fn display_callback(user: *mut c_void, info: *mut CUVIDPARSERDISPINFO) -> c_int {
 	// SAFETY: as in `sequence_callback`.
 	unsafe {
-		guard(user, |state| match info.as_ref() {
-			Some(info) => state.display(info).map(|()| 1),
+		guard(user, false, |state| match info.as_ref() {
+			Some(info)
+				if (0..=1).contains(&info.progressive_frame)
+					&& (0..=1).contains(&info.top_field_first)
+					&& matches!(info.repeat_first_field, -1..=2 | 4) =>
+			{
+				state.display(info).map(|()| 1)
+			}
+			Some(_) => Err(Error::Unsupported("invalid NVDEC display flags".into())),
 			None => Ok(1),
 		})
 	}

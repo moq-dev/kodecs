@@ -48,9 +48,9 @@ cache = false
 paths = [
     "rattle/**",
     "kodecs-aac/", "kodecs-aec/", "kodecs-alsa/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
-    "kodecs-mediacodec/", "kodecs-mediafoundation/", "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
+    "kodecs-mediacodec/", "kodecs-mediafoundation/", "kodecs-mp4/", "kodecs-mpegts/", "kodecs-nvenc/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
     "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
-    "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
+    "kodecs-vaapi/", "kodecs-videotoolbox/",
     "kodecs-vkvideo/", "kodecs-pipewire/",
     "kodecs-*-harness/", "kodecs-h264-reference/",
     # A changed manifest runs the harness tests, which build the codecs.
@@ -70,7 +70,7 @@ workspace = "cargo"
 cpu_features = true
 # Unpublished, or built on no Rattle crate, so release.yml does not package them either.
 exclude_units = [
-    "*-harness", "kodecs-h264-reference", "kodecs-nvenc",
+    "*-harness", "kodecs-h264-reference",
     "kodecs-v4l",
 ]
 inputs = [".gitattributes", "just/rattle.just", "just/rattle.py", "snek.toml"]
@@ -238,7 +238,9 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-nvenc/"]
+# The portable core also runs on armv7.
 # Miri compiles the NVDEC integration tests even though it skips the GPU tests.
+inputs = [".gitattributes", "just/rattle.py", "snek.toml"]
 cache = false
 run = "just miri kodecs-nvenc"
 

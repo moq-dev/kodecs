@@ -1,4 +1,5 @@
 use super::*;
+use crate::sys::nvEncodeAPI::NVENC_INFINITE_GOPLENGTH;
 
 const CONSTANT: Rate = Rate::Constant {
 	bitrate: NonZeroU32::new(1_000_000).unwrap(),
@@ -32,15 +33,20 @@ fn applied(config: &Config) -> NV_ENC_CONFIG {
 	settings.rcParams.set_enableExtLookahead(1);
 	// A preset may set one, which would hold a constant quality to it.
 	settings.rcParams.averageBitRate = 7;
-	config.apply(&mut settings);
+	config.apply(&mut settings, config.check().unwrap());
 	settings
 }
 
 /// No setting lets the driver hold a picture, and each keyframe is an IDR picture with its headers.
 #[test]
 fn every_session_returns_each_picture_and_repeats_headers() {
-	for gop in [None, NonZeroU32::new(60)] {
-		for codec in [Codec::H264(Profile::High), Codec::H265] {
+	for gop in [None, NonZeroU32::new(1), NonZeroU32::new(60), NonZeroU32::new(u32::MAX)] {
+		for codec in [
+			Codec::H264(Profile::Baseline),
+			Codec::H264(Profile::Main),
+			Codec::H264(Profile::High),
+			Codec::H265,
+		] {
 			let mut config = config(codec, CONSTANT);
 			config.gop = gop;
 			let settings = applied(&config);
@@ -181,4 +187,75 @@ fn impossible_configurations_are_refused() {
 	assert!(config.check().is_err());
 	config.size = Size::new(320, 0);
 	assert!(config.check().is_err());
+}
+
+/// Compare against the original Rust validation and VBV arithmetic, including
+/// values outside the range of a 32-bit intermediate.
+#[test]
+fn oracle_config() {
+	for low in [None, Some(0), Some(1), Some(51), Some(52)] {
+		for high in [None, Some(0), Some(1), Some(51), Some(52)] {
+			let (lo, hi) = (low.unwrap_or(1), high.unwrap_or(51));
+			assert_eq!(Qp::new(low, high).is_ok(), 0 < lo && lo <= hi && hi <= 51);
+		}
+	}
+	let mut c = config(Codec::H265, CONSTANT);
+	for width in [0, 1, 2, 1920, u32::MAX - 1, u32::MAX] {
+		for height in [0, 1, 2, 1080, u32::MAX - 1, u32::MAX] {
+			for depth in (1..=9).chain([usize::MAX]) {
+				c.size = Size::new(width, height);
+				c.queue_depth = NonZeroUsize::new(depth).unwrap();
+				let even = |n: u32| n != 0 && n.is_multiple_of(2);
+				assert_eq!(c.check().is_ok(), even(width) && even(height) && depth <= 8);
+			}
+		}
+	}
+	let values = [1, 2, 51, 65_536, 4_000_000, u32::MAX - 1, u32::MAX].map(|n| NonZeroU32::new(n).unwrap());
+	for bitrate in values {
+		for buffer in values {
+			for new in values {
+				let want = u128::from(buffer.get()) * u128::from(new.get()) / u128::from(bitrate.get());
+				let want = u32::try_from(want).ok().and_then(NonZeroU32::new);
+				for rate in [
+					Rate::Constant { bitrate, buffer },
+					Rate::Quality {
+						bitrate,
+						buffer,
+						level: QualityLevel(51),
+					},
+				] {
+					let actual = rate.at(new).ok().map(|mut r| {
+						let (bits, size) = r.parts();
+						assert_eq!(*bits, new);
+						*size
+					});
+					assert_eq!(actual, want);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "exhaustive sweep covered by the host suite")]
+fn oracle_quantizers() {
+	for low in 0..=u8::MAX {
+		let valid = |n| (1..=51).contains(&n);
+		assert_eq!(QualityLevel::new(low).is_ok(), valid(low));
+		assert_eq!(QpValue::new(low).is_ok(), valid(low));
+		for high in 0..=u8::MAX {
+			assert_eq!(
+				Qp::new(Some(low), Some(high)).is_ok(),
+				valid(low) && valid(high) && low <= high
+			);
+		}
+	}
+}
+
+#[test]
+fn unwind_safe() {
+	fn check<T: std::panic::RefUnwindSafe>() {}
+	check::<Config>();
+	check::<crate::api::Ring>();
+	check::<crate::api::Batch>();
 }

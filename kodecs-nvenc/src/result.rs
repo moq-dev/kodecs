@@ -129,12 +129,6 @@ impl EncodeError {
 		}
 	}
 
-	/// Attach what the driver says of the error, if it is known.
-	pub(crate) fn with_string(mut self, string: Option<String>) -> Self {
-		self.string = self.string.or(string);
-		self
-	}
-
 	/// Attach a cleanup failure without replacing the primary error.
 	pub(crate) fn with_cleanup(mut self, cleanup: Self) -> Self {
 		self.cleanup = Some(Box::new(cleanup));
@@ -179,17 +173,17 @@ impl Error for EncodeError {
 	}
 }
 
+// Keep the public error names tied to the bindings. Rattle selects the
+// index and decides whether it is safe to ask for the driver's last message.
 macro_rules! statuses {
 	($($code:ident => $kind:ident),+ $(,)?) => {
-		impl StatusExt for NVENCSTATUS {
-			fn result(self) -> Result<(), EncodeError> {
-				match self {
-					Self::NV_ENC_SUCCESS => Ok(()),
-					$(Self::$code => Err(EncodeError::new(ErrorKind::$kind, None)),)+
-					Self(raw) => Err(EncodeError::new(ErrorKind::Generic, Some(format!("unknown NVENC status {raw}")))),
-				}
-			}
-		}
+		const KINDS: [ErrorKind; 26] = [$(ErrorKind::$kind,)+];
+		const _: () = {
+			$(
+				assert!(ErrorKind::$kind as u32 == NVENCSTATUS::$code.0);
+				assert!(KINDS[NVENCSTATUS::$code.0 as usize - 1] as u32 == ErrorKind::$kind as u32);
+			)+
+		};
 	};
 }
 
@@ -225,4 +219,24 @@ statuses!(
 /// The driver's status as a `Result`, without the reason only an open session can give.
 pub(crate) trait StatusExt {
 	fn result(self) -> Result<(), EncodeError>;
+	fn with_message(self, message: impl FnOnce() -> Option<String>) -> Result<(), EncodeError>;
+}
+
+impl StatusExt for NVENCSTATUS {
+	fn result(self) -> Result<(), EncodeError> {
+		self.with_message(|| None)
+	}
+
+	fn with_message(self, message: impl FnOnce() -> Option<String>) -> Result<(), EncodeError> {
+		if self == Self::NV_ENC_SUCCESS {
+			return Ok(());
+		}
+		let Some((index, detail)) = crate::api::report(self.0) else {
+			return Err(EncodeError::new(
+				ErrorKind::Generic,
+				Some(format!("unknown NVENC status {}", self.0)),
+			));
+		};
+		Err(EncodeError::new(KINDS[index], if detail { message() } else { None }))
+	}
 }

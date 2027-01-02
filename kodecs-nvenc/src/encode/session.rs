@@ -1,26 +1,37 @@
 //! An open NVENC session and the driver calls [`Encoder`](super::Encoder) makes on it.
 
 use std::{
-	ffi::{c_char, c_int, c_void, CStr},
+	ffi::{CStr, c_char, c_int, c_void},
 	ptr, slice,
 	sync::{Arc, Mutex},
 };
 
-use super::{api::EncodeAPI, Error};
+use super::{Error, api::EncodeAPI};
 use crate::{
+	EncodeError, ErrorKind,
 	cuda::{self, Device},
 	result::StatusExt,
 	sys::nvEncodeAPI::{
-		GUID, NVENCAPI_VERSION, NVENCSTATUS, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS, NV_ENC_CAPS_PARAM,
-		NV_ENC_CAPS_PARAM_VER, NV_ENC_CONFIG, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER,
-		NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE, NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_RESOURCE_TYPE,
-		NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_MAP_INPUT_RESOURCE_VER,
-		NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PIC_TYPE,
-		NV_ENC_PRESET_CONFIG, NV_ENC_PRESET_CONFIG_VER, NV_ENC_REGISTER_RESOURCE, NV_ENC_REGISTER_RESOURCE_VER,
-		NV_ENC_TUNING_INFO,
+		GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CAPS_PARAM_VER, NV_ENC_CONFIG,
+		NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE,
+		NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_BITSTREAM_VER,
+		NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+		NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PIC_TYPE, NV_ENC_PRESET_CONFIG, NV_ENC_PRESET_CONFIG_VER,
+		NV_ENC_REGISTER_RESOURCE, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_TUNING_INFO, NVENCAPI_VERSION, NVENCSTATUS,
 	},
-	EncodeError, ErrorKind,
 };
+
+/// A bitstream the caller can retry copying until it unlocks the output.
+pub(super) struct Locked {
+	bytes: *const u8,
+	len: usize,
+	kind: NV_ENC_PIC_TYPE,
+}
+
+#[cfg(test)]
+std::thread_local! {
+	pub(super) static FAIL_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// A failed driver call.
 #[derive(Debug, Clone)]
@@ -32,6 +43,23 @@ pub(super) struct Failure {
 impl From<Failure> for Error {
 	fn from(Failure { call, error }: Failure) -> Self {
 		Self::Call { call, error }
+	}
+}
+
+/// The driver reported success, but `reason` makes its answer unusable.
+pub(super) fn invalid_handle(call: &'static str, reason: &str) -> Failure {
+	Failure {
+		call,
+		error: EncodeError::new(ErrorKind::InvalidPtr, Some(reason.into())),
+	}
+}
+
+/// Successful calls must return a usable handle.
+fn handle(call: &'static str, raw: *mut c_void) -> Result<*mut c_void, Failure> {
+	if raw.is_null() {
+		Err(invalid_handle(call, "the driver returned a null handle"))
+	} else {
+		Ok(raw)
 	}
 }
 
@@ -137,7 +165,7 @@ impl Session {
 			let error = match opened {
 				Ok(()) => {
 					return Ok(Self {
-						raw,
+						raw: handle("NvEncOpenEncodeSessionEx", raw)?,
 						api,
 						device,
 						role: Role::Opened,
@@ -186,17 +214,12 @@ impl Session {
 
 	/// Fail with `call`'s name and the driver's reason unless it succeeded.
 	pub(super) fn check(&self, call: &'static str, status: NVENCSTATUS) -> Result<(), Failure> {
-		status.result().map_err(|error| {
-			let error = match error.kind() {
-				// The kind says it all, and the message may be an earlier error's.
-				ErrorKind::LockBusy | ErrorKind::EncoderBusy | ErrorKind::NeedMoreInput | ErrorKind::OutOfMemory => {
-					error
-				}
-				// SAFETY: the session is open, and its message lasts until the next call on it.
-				_ => error.with_string(unsafe { message((self.api.get_last_error_string)(self.raw)) }),
-			};
-			Failure { call, error }
-		})
+		status
+			.with_message(|| {
+				// SAFETY: the session is open and this message lasts until the next call on it.
+				unsafe { message((self.api.get_last_error_string)(self.raw)) }
+			})
+			.map_err(|error| Failure { call, error })
 	}
 
 	pub(super) fn caps(&self, codec: GUID, cap: NV_ENC_CAPS) -> Result<c_int, Failure> {
@@ -244,48 +267,74 @@ impl Session {
 		self.check("NvEncCreateBitstreamBuffer", unsafe {
 			(self.api.create_bitstream_buffer)(self.raw, &mut params)
 		})?;
-		Ok(params.bitstreamBuffer)
+		handle("NvEncCreateBitstreamBuffer", params.bitstreamBuffer)
 	}
 
-	/// Wait for the picture the driver is encoding into `output`, append its bytes to `data`, and return
-	/// its type. A failure leaves `data` alone.
+	/// Copy a picture or discard it on drop. None keeps the output locked
+	/// for retry, with neither its contents nor the input mapping consumed.
 	///
 	/// # Safety
 	///
-	/// `output` must come from [`create_output`](Self::create_output) on this session, and hold a
-	/// picture the driver accepted and this has not returned yet.
-	pub(super) unsafe fn read(&self, output: *mut c_void, data: &mut Vec<u8>) -> Result<NV_ENC_PIC_TYPE, Failure> {
-		let mut lock = NV_ENC_LOCK_BITSTREAM {
-			version: NV_ENC_LOCK_BITSTREAM_VER,
-			outputBitstream: output,
-			// Leave doNotWait clear so the driver waits for the complete picture.
-			..Default::default()
-		};
-		// SAFETY: the session is open, and the caller vouches for `output`.
-		self.check("NvEncLockBitstream", unsafe {
-			(self.api.lock_bitstream)(self.raw, &mut lock)
-		})?;
-		let (bytes, len) = (lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
-		let start = data.len();
-		let picture = match len {
-			// An empty output may come with a null address, which a slice must not hold.
-			0 => Ok(lock.pictureType),
-			_ if bytes.is_null() => Err(Failure {
-				call: "NvEncLockBitstream",
-				error: EncodeError::new(ErrorKind::InvalidPtr, Some("the picture is at a null address".into())),
-			}),
-			_ => {
-				// SAFETY: the driver keeps `len` bytes there until the unlock below.
-				data.extend_from_slice(unsafe { slice::from_raw_parts(bytes, len) });
-				Ok(lock.pictureType)
+	/// `output` must hold an accepted picture. Any pending lock must belong to
+	/// that output on this session, and remain exclusive until unlocked here.
+	pub(super) unsafe fn read(
+		&self,
+		output: *mut c_void,
+		pending: &mut Option<Locked>,
+		mut data: Option<&mut Vec<u8>>,
+	) -> Result<Option<NV_ENC_PIC_TYPE>, Failure> {
+		let locked = match pending.take() {
+			Some(locked) => locked,
+			None => {
+				let mut lock = NV_ENC_LOCK_BITSTREAM {
+					version: NV_ENC_LOCK_BITSTREAM_VER,
+					outputBitstream: output,
+					// A blocking lock waits for the complete picture.
+					..Default::default()
+				};
+				// SAFETY: the session is open, and the caller vouches for `output`.
+				self.check("NvEncLockBitstream", unsafe {
+					(self.api.lock_bitstream)(self.raw, &mut lock)
+				})?;
+				Locked {
+					bytes: lock.bitstreamBufferPtr.cast(),
+					len: lock.bitstreamSizeInBytes as usize,
+					kind: lock.pictureType,
+				}
 			}
 		};
+		let Locked { bytes, len, kind } = locked;
+		let start = data.as_ref().map_or(0, |v| v.len());
+		let invalid =
+			len != 0 && (bytes.is_null() || len > isize::MAX as usize || bytes.addr().checked_add(len).is_none());
+		if !invalid
+			&& len != 0
+			&& let Some(out) = data.as_mut()
+		{
+			#[cfg(test)]
+			let reserve = if FAIL_RESERVE.replace(false) { usize::MAX } else { len };
+			#[cfg(not(test))]
+			let reserve = len;
+			if out.try_reserve(reserve).is_err() {
+				*pending = Some(locked);
+				return Ok(None);
+			}
+			// SAFETY: the driver keeps these bytes until unlock, including across retries.
+			out.extend_from_slice(unsafe { slice::from_raw_parts(bytes, len) });
+		}
 		// SAFETY: `output` was locked above, and nothing refers to its bytes any more.
 		self.check("NvEncUnlockBitstream", unsafe {
 			(self.api.unlock_bitstream)(self.raw, output)
 		})
-		.inspect_err(|_| data.truncate(start))?;
-		picture
+		.inspect_err(|_| {
+			if let Some(out) = data {
+				out.truncate(start);
+			}
+		})?;
+		if invalid {
+			return Err(invalid_handle("NvEncLockBitstream", "the picture is at a null address"));
+		}
+		Ok(Some(kind))
 	}
 
 	/// Register `buffer` as an input of pictures `width` pixels wide.
@@ -302,7 +351,10 @@ impl Session {
 			// NVENC looks for the chroma after this many rows, and encodes only the session's.
 			height: buffer.height(),
 			pitch: buffer.pitch(),
-			resourceToRegister: ptr::without_provenance_mut(buffer.address_raw() as usize),
+			resourceToRegister: ptr::without_provenance_mut(
+				usize::try_from(buffer.address_raw())
+					.map_err(|_| invalid_handle("NvEncRegisterResource", "the input's address exceeds a pointer"))?,
+			),
 			bufferFormat: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
 			..Default::default()
 		};
@@ -370,11 +422,11 @@ impl Drop for Session {
 			}
 			// SAFETY: nothing uses the session again.
 			unsafe { (self.api.destroy_encoder)(self.raw) };
-			if sessions.live == 0 {
-				if let Some(parked) = sessions.parked.take() {
-					// SAFETY: its encoder is gone, and nothing uses the session again.
-					unsafe { (parked.api.destroy_encoder)(parked.raw) };
-				}
+			if sessions.live == 0
+				&& let Some(parked) = sessions.parked.take()
+			{
+				// SAFETY: its encoder is gone, and nothing uses the session again.
+				unsafe { (parked.api.destroy_encoder)(parked.raw) };
 			}
 		});
 	}

@@ -2,15 +2,14 @@
 
 use std::{
 	num::{NonZeroU32, NonZeroUsize},
-	sync::{mpsc, Arc, Mutex},
+	sync::{Arc, Mutex, mpsc},
 };
 
 use kodecs_h264_harness::{
-	access_units,
+	Decoder as _, access_units,
 	conformance::{self, Archive, Stream},
 	kodecs::Kodecs,
 	source::Frame,
-	Decoder as _,
 };
 use kodecs_nvenc::{
 	cuda::{self, Size},

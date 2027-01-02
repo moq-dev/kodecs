@@ -13,6 +13,11 @@ fn seed(target: &str, name: &str) -> &'static [u8] {
 #[test]
 fn seeds_return_their_pictures() {
 	for (target, name, pictures) in [
+		("nvdec_h264", "decode_during_drain", 0),
+		("nvdec_h265", "decode_during_drain", 0),
+		("nvdec_av1", "bind_before_repeat", 1),
+		("nvdec_av1", "show_after_drain", 0),
+		("nvdec_av1", "repeated_header", 1),
 		("nvdec_h264", "reordered", 2),
 		("nvdec_h264", "flushed", 3),
 		("nvdec_h264", "resized", 3),

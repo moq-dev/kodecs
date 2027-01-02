@@ -11,13 +11,13 @@ use std::{
 use cudarc::driver::CudaContext;
 
 use super::{
+	Codec, Config, Error,
 	caps::{self, Coded},
 	hardware::{Geometry, Hardware, Mode},
 	state::deinterlace_mode,
-	Codec, Config, Error,
 };
 use crate::{
-	cuda::{self, lock, Device, Size},
+	cuda::{self, Device, Size, lock},
 	cuvid,
 };
 
@@ -89,7 +89,7 @@ struct Reservation<'a>(&'a Pool);
 
 impl Drop for Reservation<'_> {
 	fn drop(&mut self) {
-		lock(&self.0 .0.slots).opening -= 1;
+		lock(&self.0.0.slots).opening -= 1;
 	}
 }
 

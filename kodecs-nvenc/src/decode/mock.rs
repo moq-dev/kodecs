@@ -10,16 +10,16 @@ use std::{
 
 use super::ulong;
 use crate::{
-	cuda::{lock, mock::Mock, Size, Status},
+	cuda::{Size, Status, lock, mock::Mock},
 	cuvid::Api,
 	sys::{
 		cuviddec::{
-			cudaVideoChromaFormat, cudaVideoCodec, cudaVideoDeinterlaceMode, CUvideodecoder, CUVIDDECODECAPS,
-			CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
+			CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
+			CUvideodecoder, cudaVideoChromaFormat, cudaVideoCodec, cudaVideoDeinterlaceMode,
 		},
 		nvcuvid::{
-			CUvideopacketflags, CUvideoparser, CUVIDAV1SEQHDR, CUVIDEOFORMAT, CUVIDEOFORMATEX, CUVIDPARSERDISPINFO,
-			CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET,
+			CUVIDAV1SEQHDR, CUVIDEOFORMAT, CUVIDEOFORMATEX, CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS,
+			CUVIDSOURCEDATAPACKET, CUvideopacketflags, CUvideoparser,
 		},
 	},
 };
@@ -111,6 +111,8 @@ pub(super) struct Driver {
 	pub processed: Vec<CUVIDPROCPARAMS>,
 	/// The surface count the last sequence callback returned.
 	pub surfaces: c_int,
+	/// A malformed pitch to return on the next successful map.
+	pub bad_pitch: Option<u32>,
 	parsers: BTreeMap<usize, CUVIDPARSERPARAMS>,
 	objects: BTreeMap<usize, Object>,
 	/// Each output surface not yet unmapped, by address, with its decoder and the decode surface it
@@ -228,6 +230,11 @@ unsafe extern "C" fn parse_video_data(parser: CUvideoparser, packet: *mut CUVIDS
 			match event {
 				Event::Sequence(format) => {
 					let mut format = format.raw();
+					format.format.codec = params.CodecType;
+					if params.CodecType != cudaVideoCodec::cudaVideoCodec_AV1 {
+						// Only AV1 uses the header data, so a long one must not refuse another codec.
+						format.format.seqhdr_data_length = 4096;
+					}
 					let answer = params.pfnSequenceCallback.unwrap()(params.pUserData, (&raw mut format).cast());
 					driver(|driver| driver.surfaces = answer);
 					answer
@@ -398,7 +405,7 @@ unsafe extern "C" fn map_video_frame(
 		unsafe {
 			driver.processed.push(params.read());
 			*address = mapped;
-			*pitch = stride as c_uint;
+			*pitch = driver.bad_pitch.take().unwrap_or(stride as c_uint);
 		}
 		driver.mapped.insert(mapped, (decoder.addr(), index));
 		driver.peak.1 = driver.peak.1.max(driver.mapped.len());

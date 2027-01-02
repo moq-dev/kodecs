@@ -746,10 +746,10 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa | kodecs-mediacodec) targets+=("${widths[@]}") ;;
-			kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
+			kodecs-vaapi | kodecs-v4l | \
 				kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
-				kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
+				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
@@ -1033,6 +1033,7 @@ miri-crates *crates:
 				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-videotoolbox --lib -- --skip pps_id
 				;;
 			kodecs-nvenc)
+				rattle kodecs-nvenc --lib -- oracle_config oracle_status oracle_ring oracle_surfaces oracle_layout oracle_geometry bad_map_releases
 				# Only tests named leaks_* intentionally keep driver-visible memory alive. Among them is
 				# the fuzz regression replay, which reads its inputs from disk, as isolation refuses.
 				leaky=::leaks_

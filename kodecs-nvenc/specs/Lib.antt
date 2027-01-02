@@ -1,0 +1,6 @@
+pub mod Allows
+from Prim.Native.Nat use ℕ, ◌≤◌
+
+-- Finished pictures are a prefix of the live slots in the bounded ring.
+abbrev pub Ordered : (done held depth : ℕ) → Type 0
+Ordered done held depth = (done ≤ held) × (held ≤ depth) × (depth ≤ 8)

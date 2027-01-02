@@ -8,13 +8,13 @@ use std::{
 };
 
 use super::{
-	mock::{driver, API},
+	mock::{API, driver},
 	*,
 };
 use crate::{
-	cuda::{mock::Mock, Pinned},
+	cuda::{Pinned, mock::Mock},
 	fuzz::Bytes,
-	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_PARAMS_RC_MODE},
+	sys::nvEncodeAPI::{NV_ENC_PARAMS_RC_MODE, NVENCSTATUS},
 };
 
 /// The driver calls a script can fail. `eos` and `destroy_output` are absent as their status

@@ -111,3 +111,5 @@ sed -i '1i use super::cuviddec::*;\nuse cudarc::driver::sys::*;\ntype wchar_t = 
 sed -i '1i pub use super::super::version::*;\npub use super::super::guid::*;' nvEncodeAPI.rs
 # Layout tests hold only where the Linux offsets do (`c_ulong` is 32-bit on Windows).
 sed -i 's/^#\[test\]$/#[cfg(target_os = "linux")]\n#[test]/' cuviddec.rs nvcuvid.rs nvEncodeAPI.rs
+# Rust 2024 requires the ABI contract to be explicit.
+sed -i 's/^extern "C" {$/unsafe extern "C" {/' cuviddec.rs nvcuvid.rs nvEncodeAPI.rs

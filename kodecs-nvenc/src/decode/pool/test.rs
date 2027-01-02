@@ -1,7 +1,7 @@
 use super::{
 	super::{
-		mock::{decode, driver, reset, Event, Format, API},
 		Decoder,
+		mock::{API, Event, Format, decode, driver, reset},
 	},
 	*,
 };
@@ -75,9 +75,11 @@ fn streams_that_do_not_fit_get_their_own() {
 		..Format::new(64, 32)
 	};
 	stream(&device, &config(&small, Codec::Av1), av1);
-	assert!(!small
-		.prewarm_with(&API, &device.shared(), &config(&small, Codec::Av1))
-		.unwrap());
+	assert!(
+		!small
+			.prewarm_with(&API, &device.shared(), &config(&small, Codec::Av1))
+			.unwrap()
+	);
 	assert_eq!(small.idle(), 0);
 
 	// A pool of pictures the GPU cannot decode says so, and costs the streams it can nothing.

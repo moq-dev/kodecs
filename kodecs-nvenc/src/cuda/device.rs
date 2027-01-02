@@ -3,9 +3,9 @@
 use std::{ptr::NonNull, sync::Arc};
 
 use cudarc::driver::{
-	result::{self, DriverError},
-	sys::{self, CUcontext, CUevent, CUstream, CUDA_MEMCPY2D},
 	CudaContext,
+	result::{self, DriverError},
+	sys::{self, CUDA_MEMCPY2D, CUcontext, CUevent, CUstream},
 };
 
 use super::Error;
@@ -195,15 +195,18 @@ impl Device for CudaContext {
 	}
 
 	unsafe fn destroy_event(&self, event: CUevent) {
-		let _ = result::event::destroy(event);
+		// SAFETY: the caller gives up a live event in this context.
+		let _ = unsafe { result::event::destroy(event) };
 	}
 
 	unsafe fn record_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {
-		result::event::record(event, stream).map_err(|e| error("cuEventRecord", e))
+		// SAFETY: both handles belong to the current context.
+		unsafe { result::event::record(event, stream) }.map_err(|e| error("cuEventRecord", e))
 	}
 
 	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error> {
-		result::event::synchronize(event).map_err(|e| error("cuEventSynchronize", e))
+		// SAFETY: the caller keeps the recorded event live for the wait.
+		unsafe { result::event::synchronize(event) }.map_err(|e| error("cuEventSynchronize", e))
 	}
 
 	unsafe fn wait_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {

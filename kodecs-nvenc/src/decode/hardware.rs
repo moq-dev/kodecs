@@ -4,19 +4,19 @@ use core::ffi::{c_int, c_short, c_uint, c_ulong};
 use std::{
 	ptr,
 	sync::{
-		atomic::{AtomicBool, Ordering},
 		Arc,
+		atomic::{AtomicBool, Ordering},
 	},
 };
 
-use super::{ulong, Codec, Error};
+use super::{Codec, Error, ulong};
 use crate::{
-	cuda::{self, check, Buffers, Device, Event, PendingCopy, Size, Stream},
+	cuda::{self, Buffers, Device, Event, PendingCopy, Size, Stream, check},
 	cuvid,
 	sys::{
 		cuviddec::{
+			CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO, CUvideodecoder,
 			cudaVideoChromaFormat, cudaVideoCreateFlags, cudaVideoDeinterlaceMode, cudaVideoSurfaceFormat,
-			CUvideodecoder, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
 		},
 		nvcuvid::CUVIDPARSERDISPINFO,
 	},
@@ -37,7 +37,7 @@ pub(super) struct Geometry {
 	/// The part to display.
 	pub crop: Rect,
 	/// The whole output surface that part is scaled to.
-	target: Rect,
+	target: Size,
 }
 
 /// A rectangle as the driver takes it.
@@ -49,62 +49,36 @@ pub(super) struct Rect {
 	pub bottom: c_short,
 }
 
-impl Rect {
-	/// The rectangle, or `None` when it does not lie within `bounds` or a side does not fit the
-	/// driver's type.
-	pub(super) fn within(bounds: Size, [left, top, right, bottom]: [c_int; 4]) -> Option<Self> {
-		let ordered = left >= 0 && top >= 0 && left < right && top < bottom;
-		if !ordered || right.unsigned_abs() > bounds.width || bottom.unsigned_abs() > bounds.height {
-			return None;
-		}
-		Some(Self {
-			left: left.try_into().ok()?,
-			top: top.try_into().ok()?,
-			right: right.try_into().ok()?,
-			bottom: bottom.try_into().ok()?,
+impl Geometry {
+	/// Without a scale, discard the odd last row and column that NV12 cannot hold.
+	pub(super) fn new(coded: Size, crop: [c_int; 4], scale: Option<Size>) -> Result<Self, Error> {
+		let ([left, top, right, bottom], width, height) =
+			crate::api::geometry(coded.width, coded.height, crop, scale.map(|s| (s.width, s.height)))
+				.ok_or_else(|| Error::Unsupported(format!("a display area of {crop:?} in a {coded} picture")))?;
+		Ok(Self {
+			coded,
+			crop: Rect {
+				left,
+				top,
+				right,
+				bottom,
+			},
+			target: Size::new(width, height),
 		})
 	}
 
-	/// All of a surface of `size`, or `None` when the driver's type cannot hold it.
-	fn whole(size: Size) -> Option<Self> {
-		let side = |side: u32| c_int::try_from(side).ok();
-		Self::within(size, [0, 0, side(size.width)?, side(size.height)?])
-	}
-
-	fn size(self) -> Size {
-		let side = |from: c_short, to: c_short| u32::from(to.abs_diff(from));
-		Size::new(side(self.left, self.right), side(self.top, self.bottom))
-	}
-}
-
-impl Geometry {
-	/// Decode whole `coded` pictures, cropped to `crop` and scaled to `scale`, or left at the crop's
-	/// size, less an odd last row or column, which NV12 cannot hold.
-	pub(super) fn new(coded: Size, crop: [c_int; 4], scale: Option<Size>) -> Result<Self, Error> {
-		let invalid = || Error::Unsupported(format!("a display area of {crop:?} in a {coded} picture"));
-		let mut crop = Rect::within(coded, crop).ok_or_else(invalid)?;
-		let target = match scale {
-			Some(scale) => check_scale(scale)?,
-			None => {
-				let size = crop.size();
-				crop.right -= (size.width % 2) as c_short;
-				crop.bottom -= (size.height % 2) as c_short;
-				check_scale(crop.size()).map_err(|_| invalid())?
-			}
-		};
-		Ok(Self { coded, crop, target })
-	}
-
-	/// The size of the pictures that come out.
 	pub(super) fn output(self) -> Size {
-		self.target.size()
+		self.target
 	}
 }
 
-/// The output surface for pictures scaled to `size`, refused when NV12 or the driver cannot hold it.
-pub(super) fn check_scale(size: Size) -> Result<Rect, cuda::Error> {
+/// Reject an impossible scale at open, even before the parser knows the crop.
+pub(super) fn check_scale(size: Size) -> Result<(), cuda::Error> {
 	size.check_nv12()?;
-	Rect::whole(size).ok_or_else(|| cuda::Error::Invalid(format!("NVDEC cannot scale to {size}")))
+	if size.width > i16::MAX as u32 || size.height > i16::MAX as u32 {
+		return Err(cuda::Error::Invalid(format!("NVDEC cannot scale to {size}")));
+	}
+	Ok(())
 }
 
 /// An NVDEC decoder object and the copies out of it.
@@ -112,7 +86,7 @@ pub(super) struct Hardware {
 	object: Arc<Object>,
 	pub mode: Mode,
 	/// The largest coded picture it can be reconfigured for.
-	max: Size,
+	pub(super) max: Size,
 	/// The decode surfaces it was created with, which the parser cycles through.
 	pub surfaces: c_int,
 	/// The copies not known to be done, oldest first, with the decode surface each one reads. Each
@@ -166,7 +140,6 @@ impl Hardware {
 		queue_depth: usize,
 	) -> Result<Self, cuda::Error> {
 		let Geometry { coded, crop, target } = geometry;
-		let output = geometry.output();
 		let mut info = CUVIDDECODECREATEINFO {
 			ulWidth: ulong(coded.width),
 			ulHeight: ulong(coded.height),
@@ -179,8 +152,8 @@ impl Hardware {
 			ulMaxHeight: ulong(max.height),
 			OutputFormat: cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12,
 			DeinterlaceMode: mode.deinterlace,
-			ulTargetWidth: ulong(output.width),
-			ulTargetHeight: ulong(output.height),
+			ulTargetWidth: ulong(target.width),
+			ulTargetHeight: ulong(target.height),
 			// Keep one output surface available for decode while up to
 			// `queue_depth` mapped copies are still in flight.
 			ulNumOutputSurfaces: c_ulong::try_from(queue_depth + 1).expect("bounded queue depth fits C unsigned long"),
@@ -190,8 +163,8 @@ impl Hardware {
 		info.display_area.top = crop.top;
 		info.display_area.right = crop.right;
 		info.display_area.bottom = crop.bottom;
-		info.target_rect.right = target.right;
-		info.target_rect.bottom = target.bottom;
+		info.target_rect.right = target.width as i16;
+		info.target_rect.bottom = target.height as i16;
 
 		device.bind()?;
 		let mut raw = ptr::null_mut();
@@ -199,6 +172,9 @@ impl Hardware {
 		check("cuvidCreateDecoder", unsafe {
 			(api.create_decoder)(&mut raw, &mut info)
 		})?;
+		if raw.is_null() {
+			return Err(cuda::Error::Invalid("cuvidCreateDecoder returned a null handle".into()));
+		}
 		Ok(Self {
 			object: Arc::new(Object {
 				api,
@@ -240,7 +216,8 @@ impl Hardware {
 			&& self.mode == mode
 			&& self.queue_depth == queue_depth
 			&& self.surfaces >= surfaces
-			&& holds(self.max, coded)
+			&& coded.width <= self.max.width
+			&& coded.height <= self.max.height
 	}
 
 	/// Decode pictures of another `geometry`, which [`Self::fits`] accepted, from here on.
@@ -251,12 +228,11 @@ impl Hardware {
 	pub(super) unsafe fn reconfigure(&mut self, geometry: Geometry) -> Result<(), cuda::Error> {
 		self.drain()?;
 		let Geometry { coded, crop, target } = geometry;
-		let output = geometry.output();
 		let mut info = CUVIDRECONFIGUREDECODERINFO {
 			ulWidth: coded.width,
 			ulHeight: coded.height,
-			ulTargetWidth: output.width,
-			ulTargetHeight: output.height,
+			ulTargetWidth: target.width,
+			ulTargetHeight: target.height,
 			ulNumDecodeSurfaces: self.surfaces as c_uint,
 			..Default::default()
 		};
@@ -264,8 +240,8 @@ impl Hardware {
 		info.display_area.top = crop.top;
 		info.display_area.right = crop.right;
 		info.display_area.bottom = crop.bottom;
-		info.target_rect.right = target.right;
-		info.target_rect.bottom = target.bottom;
+		info.target_rect.right = target.width as i16;
+		info.target_rect.bottom = target.height as i16;
 		// SAFETY: the decoder is live with nothing mapped, and the caller vouches for the rest.
 		check("cuvidReconfigureDecoder", unsafe {
 			(self.object.api.reconfigure_decoder)(self.object.raw, &mut info)
@@ -328,6 +304,13 @@ impl Hardware {
 			object: self.object.clone(),
 			address,
 		};
+		// Keep the unmap guard live even when the driver gave us an invalid surface.
+		cuda::Raw {
+			address,
+			pitch,
+			size: buffers.size(),
+		}
+		.check()?;
 		// SAFETY: the surface holds NV12 of the target size at this pitch. A refused copy never
 		// runs, and otherwise the guard keeps both ends until it is done, or leaks them.
 		let copy = unsafe {
@@ -387,9 +370,4 @@ impl Drop for Mapped {
 			object.retired.store(true, Ordering::Release);
 		}
 	}
-}
-
-/// Whether a decoder created for pictures up to `max` has room for `coded` ones.
-pub(super) fn holds(max: Size, coded: Size) -> bool {
-	coded.width <= max.width && coded.height <= max.height
 }

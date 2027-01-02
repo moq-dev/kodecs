@@ -4,10 +4,12 @@
 //! the caller still holds. The mock itself fails on a surface used while mapped, or a decoder used
 //! or destroyed twice.
 
+use std::collections::VecDeque;
+
 use klaw::{Disabled, History, ReplayCx};
 
 use super::{
-	mock::{decode, driver, Driver, Event as Callback, Format, API},
+	mock::{API, Driver, Event as Callback, Format, decode, driver},
 	*,
 };
 use crate::cuda::mock::{Memory, Mock};
@@ -502,7 +504,7 @@ impl History for Model {
 		let mut it = Reference::new();
 		for &event in history {
 			replay.apply(event, &mut it, cx)?;
-			let ready = &replay.decoder.as_ref().unwrap().ready;
+			let ready = &replay.decoder.as_ref().unwrap().state.view().ready;
 			cx.require(
 				ready
 					.iter()

@@ -1,0 +1,309 @@
+//! NVENC output ring and NVDEC surface policy. No pointers, allocation or driver calls.
+#![total]
+#![never_panics]
+
+ghost { use Rattle.kodecs_nvenc.specs as specs };
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ring {
+    pub depth: usize,
+    pub head: usize,
+    pub held: usize,
+    pub done: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Invalid { Size, Depth, Period }
+
+#[derive(Clone, Copy, Drop)]
+pub enum LayoutError { Size, Pitch, Length }
+
+#[derive(Clone, Copy, Drop)]
+pub enum ScaleError { Buffer, Overflow }
+
+fn nv12(w: u32, h: u32) -> bool
+    ensures { result ≡ true → (0 < w) × (0 < h) × (w % 2 ≡ 0) × (h % 2 ≡ 0) }
+{
+    w != 0 && h != 0 && w % 2 == 0 && h % 2 == 0
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Setup {
+    pub ring: Ring,
+    pub period: u32,
+}
+
+/// One period drives both GOP and IDR. Without periodic keys, NVENC
+/// uses the infinite GOP sentinel, leaving explicit IDR requests enabled.
+pub fn configure(w: u32, h: u32, depth: usize, gop: Option<u32>) -> Result<Setup, Invalid>
+    ensures {
+        (s : _) → result ≡ Ok s →
+            (s.ring.depth ≡ depth) × (s.ring.head < s.ring.depth) × specs.Ordered s.ring.done s.ring.held s.ring.depth ×
+            (0 < s.period) × (gop ≡ None → s.period ≡ 4294967295) × ((p : _) → gop ≡ Some p → s.period ≡ p)
+    }
+{
+    if !nv12(w, h) { return Err(Invalid::Size); }
+    if depth == 0 || depth > 8 { return Err(Invalid::Depth); }
+    let ring = Ring { depth, head: 0, held: 0, done: 0 };
+    let period = gop.unwrap_or(4294967295);
+    if period == 0 { return Err(Invalid::Period); }
+    Ok(Setup { ring, period })
+}
+
+/// One interval covers both individual quality levels and optional QP
+/// bounds, including the ordering constraint when both are present.
+pub fn quantizers(lo: u8, hi: u8) -> bool
+    ensures { result ≡ true ↔ (0 < lo) × (lo ≤ hi) × (hi ≤ 51) }
+{
+    lo > 0 && lo <= hi && hi <= 51
+}
+
+/// Translate a non-success NVENC 12.1 status to its zero-based error
+/// entry and whether the driver's last message describes this failure.
+/// OOM, lock busy, need more input and encoder busy can leave stale text.
+pub fn report(code: u32) -> Option<(usize, bool)>
+    ensures {
+        (it : _) → result ≡ Some it → (it.0 < 26) × (it.0 + 1 ≡ code) ×
+            (code ≡ 10 → it.1 ≡ false) × (code ≡ 13 → it.1 ≡ false) ×
+            (code ≡ 17 → it.1 ≡ false) × (code ≡ 18 → it.1 ≡ false)
+    }
+{
+    if code == 0 || code > 26 { return None; }
+    let detail = code != 10 && code != 13 && code != 17 && code != 18;
+    Some(((code - 1) as usize, detail))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Action { Submit, Receive, Flush, Retire }
+
+/// Plan one driver operation. Commit its returned ring only on success. Flush
+/// saves output in place, so even after a failure Receive can drain that prefix.
+pub fn advance(mut r: Ring, action: Action) -> Option<(Ring, usize)>
+    ensures { (it : _) → result ≡ Some it → (it.1 < it.0.depth) × (it.0.head < it.0.depth) × specs.Ordered it.0.done it.0.held it.0.depth }
+{
+    if r.depth == 0 || r.depth > 8 || r.head >= r.depth || r.done > r.held || r.held > r.depth { return None; }
+    let offset = match action {
+        Action::Submit => {
+            if r.held == r.depth { return None; }
+            r.held += 1;
+            r.held - 1
+        }
+        Action::Receive => {
+            if r.held == 0 { return None; }
+            let slot = r.head;
+            r.head = (r.head + 1) % r.depth;
+            r.held -= 1;
+            if r.done > 0 { r.done -= 1; }
+            return Some((r, slot));
+        }
+        Action::Flush => {
+            if r.done == r.held { return None; }
+            r.done += 1;
+            r.done - 1
+        }
+        Action::Retire => {
+            if r.done == r.held { return None; }
+            r.held -= 1;
+            r.held
+        }
+    };
+    Some((r, (r.head + offset) % r.depth))
+}
+
+/// Always scale from the opening bitrate so rounding never accumulates.
+pub fn scale_buffer(buffer: u32, bitrate: u32, new: u32) -> Result<u32, ScaleError>
+    ensures { (n : _) → result ≡ Ok n → (0 < n) × (n ≤ 4294967295) }
+{
+    if bitrate == 0 { return Err(ScaleError::Buffer); }
+    let scaled = buffer as u64 * new as u64 / bitrate as u64;
+    if scaled == 0 { return Err(ScaleError::Buffer); }
+    if scaled > 4294967295 { return Err(ScaleError::Overflow); }
+    Ok(scaled as u32)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Limit { Below(u32, u32), Above(u32, u32), Malformed }
+
+fn minimum(n: i32) -> u32
+    ensures { (2 ≤ result) × (n ≤ℤ pos result) }
+{
+    if n <= 0 { 2 } else { let v = n as u32; v + v % 2 }
+}
+
+fn maximum(n: i32) -> u32
+    ensures { pos 0 <ℤ n → pos result ≡ n }
+{
+    if n <= 0 { 4294967295 } else { n as u32 }
+}
+
+/// A driver may report 0 or -1 for a limit it does not know.
+pub fn check_caps(w: u32, h: u32, lo: (i32, i32), hi: (i32, i32)) -> Result<(), Limit>
+    ensures { result ≡ Ok tt → (lo.0 ≤ℤ pos w) × (lo.1 ≤ℤ pos h) × (pos 0 <ℤ hi.0 → pos w ≤ℤ hi.0) × (pos 0 <ℤ hi.1 → pos h ≤ℤ hi.1) }
+{
+    if lo.0 < -1 || lo.1 < -1 || hi.0 < -1 || hi.1 < -1 { return Err(Limit::Malformed); }
+    let (x, y) = (minimum(lo.0), minimum(lo.1));
+    let (a, b) = (maximum(hi.0), maximum(hi.1));
+    if x > a || y > b { return Err(Limit::Malformed); }
+    if w > a || h > b { return Err(Limit::Above(a, b)); }
+    if w < x || h < y { return Err(Limit::Below(x, y)); }
+    Ok(())
+}
+
+/// NV12 rows align to 256 bytes on our allocations. External allocations
+/// supply their pitch. Check both planes against the consumer's isize::MAX.
+pub fn layout(w: u32, h: u32, supplied: Option<u32>, limit: u64) -> Result<(u32, u64), LayoutError>
+    ensures { (it : _) → result ≡ Ok it → (w ≤ it.0) × (it.1 ≤ limit) }
+{
+    if !nv12(w, h) { return Err(LayoutError::Size); }
+    let pitch = match supplied {
+        Some(value) => value,
+        None => w.checked_add(255).ok_or(LayoutError::Pitch)? / 256 * 256,
+    };
+    if pitch < w { return Err(LayoutError::Pitch); }
+    let rows = h as u64 + h as u64 / 2;
+    let bytes = rows.checked_mul(pitch as u64).ok_or(LayoutError::Length)?;
+    if bytes > limit { return Err(LayoutError::Length); }
+    Ok((pitch, bytes))
+}
+
+pub fn geometry(w: u32, h: u32, crop: [i32; 4], scale: Option<(u32, u32)>) -> Option<([i16; 4], u32, u32)>
+    ensures { (it : _) → result ≡ Some it → (0 < it.1) × (it.1 ≤ 32767) × (0 < it.2) × (it.2 ≤ 32767) }
+{
+    let (l, t, r, b) = (crop[0], crop[1], crop[2], crop[3]);
+    if l < 0 || t < 0 || r <= l || b <= t || r > 32767 || b > 32767 || r as u32 > w || b as u32 > h {
+        return None;
+    }
+    // Without scaling, discard an odd trailing row or column for NV12.
+    let (right, bottom, x, y) = match scale {
+        Some((x, y)) => (r, b, x, y),
+        None => {
+            let (x, y) = ((r - l) / 2 * 2, (b - t) / 2 * 2);
+            (l + x, t + y, x as u32, y as u32)
+        }
+    };
+    if !nv12(x, y) || x > 32767 || y > 32767 { return None; }
+    Some(([l as i16, t as i16, right as i16, bottom as i16], x, y))
+}
+
+/// cuviddec.h bounds CodedWidth*CodedHeight/256. A cropped lower
+/// bound can lie below the minimum even if the coded picture does not.
+pub fn decode_fits(w: u32, h: u32, exact: bool, min: (u16, u16), max: (u32, u32), blocks: u32) -> bool
+    ensures { result ≡ true → (w ≤ max.0) × (h ≤ max.1) × (w * h / 256 ≤ blocks) }
+{
+    w <= max.0 && h <= max.1 && w as u64 * h as u64 / 256 <= blocks as u64
+        && (!exact || (w >= min.0 as u32 && h >= min.1 as u32))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Batch {
+    pub current: Option<u64>,
+    pub valid: u32,
+    pub decodes: u8,
+    pub displays: u8,
+    pub peak: u8,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum FormatError { Depth, Surfaces }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Refused { Surfaces, DecodeBurst, DisplayBurst, Index, Missing, Field }
+
+/// The drain can display pending pictures. Its tags expire before the next
+/// packet, even if binding the device or draining the parser failed.
+pub fn packet(last: Batch, current: Option<u64>) -> Batch
+    ensures { (result.decodes ≡ 0) × (result.displays ≡ 0) × (last.current ≡ None → result.valid ≡ 0) }
+{
+    let valid = if last.current.is_none() { 0 } else { last.valid };
+    Batch { current, valid, decodes: 0, displays: 0, peak: 0 }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Available {
+    pub surfaces: i32,
+    pub max: (u32, u32),
+    pub usable: bool,
+    pub same: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Reuse { Keep, Resize, Replace }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Plan {
+    pub batch: Batch,
+    pub surfaces: i32,
+    pub reuse: Reuse,
+    pub pool: bool,
+}
+
+/// Plan the active decoder and its replacement together. Only an unchanged
+/// AV1 decoder can show an old picture across a repeated sequence header.
+pub fn sequence(mut batch: Batch, count: u8, luma: u8, chroma: u8, yuv420: bool, av1: bool,
+    coded: (u32, u32), active: Option<Available>, pool: Option<(u32, u32, i32)>) -> Result<Plan, FormatError>
+    ensures { (p : _) → result ≡ Ok p → (pos 1 ≤ℤ p.surfaces) × (p.surfaces ≤ℤ pos 32) × (av1 ≡ false → p.batch.valid ≡ 0) × (p.pool ≡ true → av1 ≡ false) }
+{
+    if !yuv420 || luma != 0 || chroma != 0 { return Err(FormatError::Depth); }
+    if count > 32 { return Err(FormatError::Surfaces); }
+    let surfaces = count.max(1) as i32;
+    let mut reuse = Reuse::Replace;
+    let mut keep = false;
+    if let Some(old) = active {
+        if old.surfaces < 1 || old.surfaces > 32 { return Err(FormatError::Surfaces); }
+        batch.peak = batch.peak.max(old.surfaces as u8);
+        if old.usable && surfaces <= old.surfaces && coded.0 <= old.max.0 && coded.1 <= old.max.1 {
+            if old.same {
+                reuse = Reuse::Keep;
+                keep = av1;
+            } else {
+                reuse = Reuse::Resize;
+            }
+        }
+    }
+    if !keep { batch.valid = 0; }
+    let pool = match pool {
+        Some(max) => !av1 && surfaces <= max.2 && coded.0 <= max.0 && coded.1 <= max.1,
+        None => false,
+    };
+    Ok(Plan { batch, surfaces, reuse, pool })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Callback { Decode(i32), Display(bool) }
+
+/// The timestamp array stays in place. A successful decode writes the
+/// returned tag only once the driver owns that picture. AV1 can show a
+/// surface repeatedly, including a final display during a drain.
+pub fn picture(mut batch: Batch, stamps: &[u64], surfaces: i32, index: i32, event: Callback) -> Result<(Batch, usize, u64, u32), Refused>
+    ensures { (it : _) → result ≡ Ok it → (it.1 < 32) × (it.1 < length stamps.now) × (it.0.decodes ≤ 16) × (it.0.displays ≤ 34) }
+{
+    if surfaces <= 0 || surfaces > 32 || batch.peak > 32 || batch.decodes > 16 || batch.displays > 34 { return Err(Refused::Surfaces); }
+    if index < 0 { return Err(Refused::Missing); }
+    let slot = index as usize;
+    if index >= surfaces || slot >= stamps.len() { return Err(Refused::Index); }
+    let bit = 1u32 << slot;
+    let known = batch.valid & bit != 0;
+    let lost = batch.valid & !bit;
+    let stamp = match event {
+        Callback::Decode(second) => {
+            if batch.decodes >= 16 { return Err(Refused::DecodeBurst); }
+            if second != 0 && second != 1 { return Err(Refused::Field); }
+            batch.decodes += 1;
+            batch.valid |= bit;
+            let tag = batch.current.ok_or(Refused::Missing)?;
+            if second == 1 && known { stamps[slot] } else { tag }
+        }
+        Callback::Display(av1) => {
+            if batch.displays >= batch.peak.max(surfaces as u8) + 2 { return Err(Refused::DisplayBurst); }
+            if !known { return Err(Refused::Missing); }
+            batch.displays += 1;
+            if av1 { batch.current.unwrap_or(stamps[slot]) } else {
+                batch.valid &= !bit;
+                stamps[slot]
+            }
+        }
+    };
+    Ok((batch, slot, stamp, lost))
+}
+
+fn main() -> u8 { 0 }

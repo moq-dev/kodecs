@@ -2,7 +2,6 @@
 
 use core::ffi::c_ulong;
 use std::{
-	collections::VecDeque,
 	fmt,
 	num::NonZeroUsize,
 	panic::resume_unwind,
@@ -13,13 +12,13 @@ use std::{
 use cudarc::driver::CudaContext;
 
 use crate::{
-	cuda::{self, check, Device, Size, Stream},
+	LoadError,
+	cuda::{self, Device, Size, Stream, check},
 	cuvid,
 	sys::{
 		cuviddec::cudaVideoCodec,
-		nvcuvid::{CUvideopacketflags, CUvideoparser, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET},
+		nvcuvid::{CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET, CUvideopacketflags, CUvideoparser},
 	},
-	LoadError,
 };
 
 mod caps;
@@ -212,8 +211,6 @@ pub struct Decoder {
 	parser: Result<Parser, cuda::Error>,
 	state: Shared,
 	codec: Codec,
-	/// Pictures waiting for [`Self::receive`].
-	ready: VecDeque<Picture>,
 }
 
 impl Decoder {
@@ -246,7 +243,6 @@ impl Decoder {
 			parser: Ok(unsafe { Parser::new(&state, config.codec) }?),
 			state,
 			codec: config.codec,
-			ready: VecDeque::new(),
 		})
 	}
 
@@ -281,7 +277,7 @@ impl Decoder {
 
 	/// Take the next picture in output order, or `None` until more input completes one.
 	pub fn receive(&mut self) -> Option<Picture> {
-		self.ready.pop_front()
+		self.state.get().ready.pop_front()
 	}
 
 	/// End the stream, so [`receive`](Self::receive) returns every picture still held. The next
@@ -320,13 +316,11 @@ impl Decoder {
 			Ok(parser) => parser,
 			Err(error) => return Err(Error::Ended(error.clone()).into()),
 		};
-		self.state.get().begin(timestamp)?;
+		let start = self.state.get().begin(timestamp)?;
 		// SAFETY: `begin` made the context current, the parser is live, and the packet's payload is
 		// borrowed for the call. No reference to the state is live while its callbacks take theirs.
 		let status = unsafe { (parser.api.parse_video_data)(parser.raw, packet) };
-		let pictures = self.state.get().finish(check("cuvidParseVideoData", status))?;
-		self.ready.extend(pictures);
-		Ok(())
+		self.state.get().finish(start, check("cuvidParseVideoData", status))
 	}
 }
 
@@ -334,7 +328,7 @@ impl fmt::Debug for Decoder {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("Decoder")
 			.field("codec", &self.codec)
-			.field("ready", &self.ready.len())
+			.field("ready", &self.state.view().ready.len())
 			.finish_non_exhaustive()
 	}
 }
@@ -346,6 +340,11 @@ struct Shared(NonNull<State>);
 impl Shared {
 	fn new(state: State) -> Self {
 		Self(NonNull::from(Box::leak(Box::new(state))))
+	}
+
+	fn view(&self) -> &State {
+		// SAFETY: the box is live, the parser is idle, and `get` requires exclusive access.
+		unsafe { self.0.as_ref() }
 	}
 
 	/// The state, between parser calls.
@@ -375,8 +374,7 @@ impl Parser {
 	///
 	/// The parser must drop before `state`.
 	unsafe fn new(state: &Shared, codec: Codec) -> Result<Self, cuda::Error> {
-		// SAFETY: no parser is running, and nothing else holds a reference.
-		let (api, device) = unsafe { state.0.as_ref() }.driver();
+		let (api, device) = state.view().driver();
 		let mut params = CUVIDPARSERPARAMS {
 			CodecType: codec.raw(),
 			// The sequence callback replaces it with what the stream needs.
@@ -395,6 +393,11 @@ impl Parser {
 		check("cuvidCreateVideoParser", unsafe {
 			(api.create_video_parser)(&mut raw, &mut params)
 		})?;
+		if raw.is_null() {
+			return Err(cuda::Error::Invalid(
+				"cuvidCreateVideoParser returned a null handle".into(),
+			));
+		}
 		Ok(Self { api, device, raw })
 	}
 }

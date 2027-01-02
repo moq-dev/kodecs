@@ -6,15 +6,15 @@ use std::{
 	collections::BTreeMap,
 	ptr::NonNull,
 	sync::{
-		atomic::{AtomicPtr, AtomicUsize, Ordering},
 		Arc, Mutex,
+		atomic::{AtomicPtr, AtomicUsize, Ordering},
 	},
 };
 
-use cudarc::driver::sys::{CUcontext, CUevent, CUmemorytype, CUstream, CUDA_MEMCPY2D};
+use cudarc::driver::sys::{CUDA_MEMCPY2D, CUcontext, CUevent, CUmemorytype, CUstream};
 
 use super::Status;
-use super::{lock, Buffer, Device, Error, Raw, Size};
+use super::{Buffer, Device, Error, Raw, Size, lock};
 
 /// The context every mock device has unless [`Mock::other`] gives it another.
 pub(crate) const CONTEXT: CUcontext = std::ptr::without_provenance_mut(0xc0de);
@@ -33,7 +33,9 @@ pub(crate) struct Mock {
 
 #[derive(Default)]
 pub(crate) struct Memory {
-	/// Live allocations by address, far enough apart that none can run into the next.
+	/// Monotonic mock addresses make use after free visible even after another allocation.
+	next_address: u64,
+	/// Live allocations by address.
 	allocations: BTreeMap<u64, Vec<u8>>,
 	/// Allocations ever made.
 	pub(crate) allocated: usize,
@@ -134,7 +136,9 @@ impl Mock {
 	pub(crate) fn hold(&self, bytes: Vec<u8>) -> u64 {
 		let mut memory = lock(&self.memory);
 		memory.allocated += 1;
-		let address = memory.allocated as u64 * (1 << 40);
+		// Keep small mock allocations representable by NVENC's pointer even on armv7.
+		let address = memory.next_address + 256;
+		memory.next_address = address + (bytes.len() as u64).next_multiple_of(256);
 		memory.allocations.insert(address, bytes);
 		address
 	}

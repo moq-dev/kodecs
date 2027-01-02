@@ -153,6 +153,10 @@ fn raw_memory_must_hold_nv12() {
 	raw.check().unwrap();
 	let refused = [
 		Raw { address: 0, ..raw },
+		Raw {
+			address: u64::MAX,
+			..raw
+		},
 		Raw { pitch: 63, ..raw },
 		Raw {
 			size: Size::new(0, 32),
@@ -382,5 +386,46 @@ fn leaks_on_a_failure_every_thread_sees() {
 		});
 		drop((buffer, host));
 		assert_eq!((device.live(), live_pinned(&device)), (1, 1));
+	}
+}
+
+/// Wider arithmetic checks both the packed and the driver-aligned layouts,
+/// including hosts on which even adding the chroma rows can overflow.
+#[test]
+fn oracle_layout() {
+	let sides = [
+		0,
+		1,
+		2,
+		254,
+		256,
+		258,
+		32768,
+		65536,
+		1 << 31,
+		u32::MAX - 255,
+		u32::MAX - 1,
+		u32::MAX,
+	];
+	for w in sides {
+		for h in sides {
+			let size = Size::new(w, h);
+			for supplied in [None, Some(w), Some(1), Some(u32::MAX)] {
+				let pitch = supplied.map_or_else(|| u128::from(w).div_ceil(256) * 256, u128::from);
+				let bytes = pitch * u128::from(h) * 3 / 2;
+				for limit in [i32::MAX as u64, i64::MAX as u64] {
+					let fits = w != 0
+						&& h != 0 && w % 2 == 0
+						&& h % 2 == 0 && pitch >= w.into()
+						&& pitch <= u32::MAX.into()
+						&& bytes <= limit.into();
+					let expected = fits.then_some((pitch as u32, bytes as u64));
+					assert_eq!(crate::api::layout(w, h, supplied, limit).ok(), expected);
+					if limit == isize::MAX as u64 && supplied.is_none() {
+						assert_eq!(Layout::new(size).ok().map(|l| (l.pitch, l.len as u64)), expected);
+					}
+				}
+			}
+		}
 	}
 }

@@ -3,12 +3,12 @@
 //! whatever it was doing. The inputs' memory is really allocated and freed, so running this under
 //! Miri also checks that nothing is used after that or leaked.
 
-use std::num::NonZeroUsize;
+use std::{collections::VecDeque, num::NonZeroUsize};
 
 use klaw::{Disabled, History, ReplayCx};
 
 use super::{
-	mock::{driver, Driver, API},
+	mock::{API, Driver, driver},
 	*,
 };
 use crate::{cuda::mock::Mock, sys::nvEncodeAPI::NVENCSTATUS};
@@ -285,11 +285,7 @@ impl Reference {
 		self.release(teardown == Some(Teardown::Unregister), |_, _| true);
 		self.queue.clear();
 		self.dropped = true;
-		if self.ended.is_none() {
-			self.depth
-		} else {
-			0
-		}
+		if self.ended.is_none() { self.depth } else { 0 }
 	}
 }
 

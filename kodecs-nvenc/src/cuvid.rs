@@ -15,10 +15,10 @@ use std::sync::OnceLock;
 use cudarc::driver::sys::CUresult;
 
 use crate::sys::cuviddec::{
-	CUvideodecoder, CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS,
-	CUVIDRECONFIGUREDECODERINFO,
+	CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
+	CUvideodecoder,
 };
-use crate::sys::nvcuvid::{CUvideoparser, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET};
+use crate::sys::nvcuvid::{CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET, CUvideoparser};
 
 use crate::cuda::Status;
 #[cfg(test)]

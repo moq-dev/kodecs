@@ -1,11 +1,11 @@
 use super::{
-	mock::{calls, driver, API},
+	mock::{API, calls, driver},
 	session::{Failure, Session},
 	*,
 };
 use crate::{
-	cuda::{mock::Mock, Buffers},
-	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID},
+	cuda::{Buffers, mock::Mock},
+	sys::nvEncodeAPI::{NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NVENCSTATUS},
 };
 use std::{num::NonZeroUsize, sync::Mutex};
 
@@ -719,7 +719,7 @@ fn an_ended_encoder_lets_the_process_exit() {
 		encoder.submit(Arc::new(input), Force::None).unwrap();
 	}
 	// SAFETY: the null output this asks the driver for is refused rather than waited on.
-	let failure = unsafe { encoder.session.read(ptr::null_mut(), &mut Vec::new()) }.unwrap_err();
+	let failure = unsafe { encoder.session.read(ptr::null_mut(), &mut None, None) }.unwrap_err();
 	encoder.end(failure);
 	assert!(matches!(encoder.receive(&mut Vec::new()), Err(Error::Ended { .. })));
 }
@@ -911,4 +911,144 @@ fn a_parked_encoder_releases_its_resources() {
 	assert_eq!(device.live(), 0);
 	drop(other);
 	assert_eq!(calls(), ["destroy_encoder", "destroy_encoder"]);
+}
+
+/// Run the same script on the original Rust FIFO and the proven ring. The
+/// driver echoes the submission number written into the selected output.
+#[test]
+fn oracle_ring() {
+	let device = Mock::new();
+	let mut seed = 0xc001cafeu32;
+	for depth in 1..=MAX_QUEUE_DEPTH {
+		driver(|d| *d = Default::default());
+		let mut encoder = open_ring(&device, depth);
+		driver(|d| d.echo = true);
+		let inputs: Vec<_> = (0..=depth).map(|_| buffer(&device)).collect();
+		let mut fifo = std::collections::VecDeque::new();
+		let mut place = 0u8;
+		for _ in 0..if cfg!(miri) { 8 } else { 1024 } {
+			seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+			match seed >> 29 {
+				0..=3 => {
+					let index = seed as usize % inputs.len();
+					let result = encoder.submit(inputs[index].clone(), Force::None);
+					if fifo.len() == depth {
+						assert!(matches!(result, Err(Error::QueueFull)));
+					} else if fifo.iter().any(|&(i, _)| i == index) {
+						assert!(matches!(result, Err(Error::Invalid(_))));
+					} else {
+						result.unwrap();
+						fifo.push_back((index, place));
+						place = place.wrapping_add(1);
+					}
+				}
+				4 => encoder.flush().unwrap(),
+				5 => {
+					let value = NonZeroU32::new(seed).unwrap();
+					let refuse = seed & 1 == 0;
+					if refuse {
+						fail("reconfigure", GENERIC);
+					}
+					let result = encoder.set_bitrate(value);
+					assert_eq!(result.is_ok(), !refuse);
+					driver(|d| {
+						let rc = d.settings.last().unwrap().1.rcParams;
+						assert_eq!((rc.averageBitRate, rc.vbvBufferSize), (seed, seed / 10));
+					});
+				}
+				_ => {
+					let mut data = Vec::new();
+					let result = encoder.receive(&mut data).unwrap();
+					if let Some((i, expected)) = fifo.pop_front() {
+						assert_eq!(data, [expected]);
+						assert!(Arc::ptr_eq(&result.unwrap().input, &inputs[i]));
+					} else {
+						assert!(result.is_none());
+					}
+				}
+			}
+			assert_eq!(encoder.is_full(), fifo.len() == depth);
+		}
+		drop(encoder);
+		driver(|d| assert!(d.is_idle()));
+	}
+}
+
+#[test]
+fn inconsistent_or_malformed_limits_refuse_the_session() {
+	for caps in [[i32::MIN, 0, 0, 0], [201, 49, 200, 4096], [0, 0, -2, i32::MAX]] {
+		assert!(matches!(open_within(Codec::H265, caps), Err(Error::Unsupported(_))));
+		assert_eq!(calls().last(), Some(&"destroy_encoder"));
+	}
+}
+
+#[test]
+fn leaks_when_the_driver_loses_an_input_handle() {
+	for operation in ["register", "map"] {
+		let device = Mock::new();
+		driver(|d| *d = Default::default());
+		let mut encoder = open(&device);
+		let input = buffer(&device);
+		driver(|d| d.null_handle = Some(operation));
+		assert!(matches!(encoder.submit(input.clone(),Force::None),
+			Err(Error::Ended { error, .. }) if error.kind() == ErrorKind::InvalidPtr
+				&& error.to_string().contains("null handle")));
+		assert!(input.address().is_err());
+		drop((encoder, input));
+		let calls = calls();
+		assert!(!calls.contains(&"encode") && !calls.contains(&"unregister"));
+		assert_eq!(device.live(), 1);
+	}
+}
+
+#[test]
+fn output_allocation_failure_keeps_the_reference_for_retry_or_drop() {
+	for flush in [false, true] {
+		for retry in [false, true] {
+			let device = Mock::new();
+			let mut encoder = open_ring(&device, 2);
+			driver(|d| d.echo = true);
+			encoder.submit(buffer(&device), Force::Idr).unwrap();
+			encoder.submit(buffer(&device), Force::None).unwrap();
+			let mut out = vec![42];
+			session::FAIL_RESERVE.set(true);
+			let result = if flush {
+				encoder.flush()
+			} else {
+				encoder.receive(&mut out).map(drop)
+			};
+			assert!(matches!(result,Err(Error::Call {error,..}) if error.kind() == ErrorKind::OutOfMemory));
+			assert!(encoder.is_full());
+			assert_eq!(out, [42]);
+			if retry {
+				if flush {
+					encoder.flush().unwrap();
+				}
+				assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+				assert!(!encoder.receive(&mut out).unwrap().unwrap().keyframe);
+				assert_eq!(out, [42, 0, 1]);
+			}
+			drop(encoder);
+			assert_eq!(calls().iter().filter(|&&c| c == "lock").count(), 2);
+			driver(|d| assert!(d.is_idle()));
+			assert_eq!(device.live(), 0);
+		}
+	}
+}
+
+#[test]
+fn oracle_status() {
+	let encoder = open(&Mock::new());
+	assert!(encoder.session.check("status", NVENCSTATUS(0)).is_ok());
+	for raw in (1..=27).chain([u32::MAX]) {
+		let failure = encoder.session.check("status", NVENCSTATUS(raw)).unwrap_err();
+		let error = failure.error;
+		if raw > 26 {
+			assert_eq!(error.kind(), ErrorKind::Generic);
+			assert_eq!(error.string(), Some(format!("unknown NVENC status {raw}").as_str()));
+		} else {
+			assert_eq!(error.kind() as u32, raw);
+			assert_eq!(error.string().is_some(), !matches!(raw, 10 | 13 | 17 | 18));
+		}
+	}
 }

@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use super::{Codec, Error};
 use crate::{
-	cuda::{check as check_status, lock, Device, Size},
+	cuda::{Device, Size, check as check_status, lock},
 	cuvid,
-	sys::cuviddec::{cudaVideoChromaFormat, cudaVideoSurfaceFormat, CUVIDDECODECAPS},
+	sys::cuviddec::{CUVIDDECODECAPS, cudaVideoChromaFormat, cudaVideoSurfaceFormat},
 };
 
 /// What is known of the coded size.
@@ -40,13 +40,14 @@ pub(super) unsafe fn check(api: &cuvid::Api, device: &dyn Device, codec: Codec, 
 		Coded::AtLeast(size) => (size, false),
 		Coded::Exact(size) => (size, true),
 	};
-	// cuviddec.h: CodedWidth*CodedHeight/256 must not exceed nMaxMBCount.
-	let macroblocks = u64::from(size.width) * u64::from(size.height) / 256;
-	let above =
-		size.width > caps.nMaxWidth || size.height > caps.nMaxHeight || macroblocks > u64::from(caps.nMaxMBCount);
-	// A picture cropped below the minimum may still be coded above it.
-	let below = exact && (size.width < caps.nMinWidth.into() || size.height < caps.nMinHeight.into());
-	if above || below {
+	if !crate::api::decode_fits(
+		size.width,
+		size.height,
+		exact,
+		(caps.nMinWidth, caps.nMinHeight),
+		(caps.nMaxWidth, caps.nMaxHeight),
+		caps.nMaxMBCount,
+	) {
 		return Err(Error::Unsupported(format!(
 			"{size} is outside this GPU's {codec:?} decode range of {}x{} to {}x{}, or {} macroblocks",
 			caps.nMinWidth, caps.nMinHeight, caps.nMaxWidth, caps.nMaxHeight, caps.nMaxMBCount

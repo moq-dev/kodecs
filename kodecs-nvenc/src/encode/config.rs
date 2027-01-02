@@ -9,12 +9,12 @@ use super::Error;
 use crate::{
 	cuda::Size,
 	sys::nvEncodeAPI::{
-		GUID, NVENC_INFINITE_GOPLENGTH, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG,
-		NV_ENC_CONFIG_H264_VUI_PARAMETERS, NV_ENC_H264_PROFILE_BASELINE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID,
-		NV_ENC_H264_PROFILE_MAIN_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID,
-		NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID,
-		NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_RC_PARAMS, NV_ENC_VUI_COLOR_PRIMARIES,
-		NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
+		GUID, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+		NV_ENC_H264_PROFILE_BASELINE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_H264_PROFILE_MAIN_GUID,
+		NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID,
+		NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID,
+		NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_RC_PARAMS, NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS,
+		NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
 	},
 };
 
@@ -123,7 +123,7 @@ impl QualityLevel {
 
 	/// Validate a constant-quality target.
 	pub fn new(value: u8) -> Result<Self, Error> {
-		if (1..=Self::MAX).contains(&value) {
+		if crate::api::quantizers(value, value) {
 			Ok(Self(value))
 		} else {
 			Err(Error::Invalid(format!(
@@ -150,7 +150,7 @@ impl QpValue {
 
 	/// Validate a quantizer value.
 	pub fn new(value: u8) -> Result<Self, Error> {
-		if (1..=Self::MAX).contains(&value) {
+		if crate::api::quantizers(value, value) {
 			Ok(Self(value))
 		} else {
 			Err(Error::Invalid(format!(
@@ -202,16 +202,13 @@ impl Rate {
 	/// The same rate at another bitrate, with the buffer lasting as long.
 	pub(super) fn at(mut self, new: NonZeroU32) -> Result<Self, Error> {
 		let (bitrate, buffer) = self.parts();
-		let scaled = u64::from(buffer.get()) * u64::from(new.get()) / u64::from(bitrate.get());
-		let scaled = NonZeroU32::new(u32::try_from(scaled).map_err(|_| {
-			Error::Invalid(format!(
-				"at {} bits per second the buffer exceeds {} bits",
-				new,
-				u32::MAX
-			))
-		})?)
-		.ok_or_else(|| Error::Invalid("the scaled buffer is zero".into()))?;
-		*buffer = scaled;
+		let scaled = crate::api::scale_buffer(buffer.get(), bitrate.get(), new.get()).map_err(|error| match error {
+			crate::api::ScaleError::Overflow => {
+				Error::Invalid(format!("at {new} bits per second the buffer exceeds {} bits", u32::MAX))
+			}
+			crate::api::ScaleError::Buffer => Error::Invalid("the scaled buffer is zero".into()),
+		})?;
+		*buffer = NonZeroU32::new(scaled).expect("scale_buffer proves a nonzero result");
 		*bitrate = new;
 		Ok(self)
 	}
@@ -250,12 +247,15 @@ impl Qp {
 
 	/// Validate inclusive quantizer bounds. `None` leaves that bound to NVENC.
 	pub fn new(min: Option<u8>, max: Option<u8>) -> Result<Self, Error> {
-		let min = min.map(QpValue::new).transpose()?;
-		let max = max.map(QpValue::new).transpose()?;
-		if min.zip(max).is_some_and(|(min, max)| min > max) {
-			return Err(Error::Invalid(format!("QP bounds {min:?} and {max:?} are not a range")));
+		if !crate::api::quantizers(min.unwrap_or(1), max.unwrap_or(Self::MAX)) {
+			return Err(Error::Invalid(format!(
+				"QP bounds {min:?} and {max:?} are not a range in 1..=51"
+			)));
 		}
-		Ok(Self { min, max })
+		Ok(Self {
+			min: min.map(QpValue),
+			max: max.map(QpValue),
+		})
 	}
 
 	/// The finest configured quantizer.
@@ -451,24 +451,27 @@ impl Config {
 	}
 
 	/// Refuse what no GPU could encode.
-	pub(super) fn check(&self) -> Result<(), Error> {
-		self.size
-			.check_nv12()
-			.map_err(|error| Error::Invalid(error.to_string()))?;
-		if self.queue_depth.get() > MAX_QUEUE_DEPTH {
-			return Err(Error::Invalid(format!(
+	pub(super) fn check(&self) -> Result<crate::api::Setup, Error> {
+		crate::api::configure(
+			self.size.width,
+			self.size.height,
+			self.queue_depth.get(),
+			self.gop.map(NonZeroU32::get),
+		)
+		.map_err(|error| match error {
+			crate::api::Invalid::Period => Error::Invalid("a zero IDR period".into()),
+			crate::api::Invalid::Size => Error::Invalid(format!("{} is not an even, nonzero NV12 size", self.size)),
+			crate::api::Invalid::Depth => Error::Invalid(format!(
 				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",
 				self.queue_depth
-			)));
-		}
-		Ok(())
+			)),
+		})
 	}
 
 	/// Set what this asks for in `config`, the driver's settings for the codec and preset.
-	pub(super) fn apply(&self, config: &mut NV_ENC_CONFIG) {
-		let gop = self.gop.map_or(NVENC_INFINITE_GOPLENGTH, NonZeroU32::get);
+	pub(super) fn apply(&self, config: &mut NV_ENC_CONFIG, setup: crate::api::Setup) {
 		config.profileGUID = self.codec.profile();
-		config.gopLength = gop;
+		config.gopLength = setup.period;
 		// Neither B pictures nor lookahead: the driver would hold pictures, which `encode` cannot
 		// return.
 		config.frameIntervalP = 1;
@@ -484,7 +487,7 @@ impl Config {
 				// for the integers it holds.
 				let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
 				h264.set_repeatSPSPPS(1);
-				h264.idrPeriod = gop;
+				h264.idrPeriod = setup.period;
 				self.color.apply(&mut h264.h264VUIParameters);
 				// Says pictures leave in decode order. Without it a decoder sizes its reorder buffer
 				// from the level, and Chrome's holds pictures for most of a GOP.
@@ -494,7 +497,7 @@ impl Config {
 				// SAFETY: as above.
 				let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
 				hevc.set_repeatSPSPPS(1);
-				hevc.idrPeriod = gop;
+				hevc.idrPeriod = setup.period;
 				self.color.apply(&mut hevc.hevcVUIParameters);
 			}
 		}

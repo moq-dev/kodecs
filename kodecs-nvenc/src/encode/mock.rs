@@ -4,17 +4,16 @@
 use std::{
 	cell::RefCell,
 	collections::BTreeMap,
-	ffi::{c_char, c_int, c_void, CStr},
+	ffi::{CStr, c_char, c_int, c_void},
 	ptr,
 };
 
 use super::api::EncodeAPI;
 use crate::sys::nvEncodeAPI::{
-	GUID, NVENCSTATUS, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CONFIG, NV_ENC_CREATE_BITSTREAM_BUFFER,
-	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_MAP_INPUT_RESOURCE,
-	NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OUTPUT_PTR, NV_ENC_PIC_FLAGS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_TYPE,
-	NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE,
-	NV_ENC_TUNING_INFO,
+	GUID, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CONFIG, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_INITIALIZE_PARAMS,
+	NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+	NV_ENC_OUTPUT_PTR, NV_ENC_PIC_FLAGS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_TYPE, NV_ENC_PRESET_CONFIG,
+	NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTER_RESOURCE, NV_ENC_REGISTERED_PTR, NV_ENC_TUNING_INFO, NVENCSTATUS,
 };
 
 /// What the scripted driver answers, and what it saw.
@@ -27,6 +26,8 @@ pub(super) struct Driver {
 	pub(super) fail_after: Option<(usize, &'static str, NVENCSTATUS)>,
 	/// Whether a failed open leaves a session behind.
 	pub(super) partial_open: bool,
+	/// The next successful resource call that loses its handle.
+	pub(super) null_handle: Option<&'static str>,
 	/// What capability queries return, 0 unless listed.
 	pub(super) caps: Vec<(NV_ENC_CAPS, c_int)>,
 	/// The codecs those queries named.
@@ -61,6 +62,7 @@ impl Default for Driver {
 			fail: Vec::new(),
 			fail_after: None,
 			partial_open: false,
+			null_handle: None,
 			caps: Vec::new(),
 			queried: Vec::new(),
 			settings: Vec::new(),
@@ -279,6 +281,10 @@ unsafe extern "C" fn register(_: *mut c_void, params: *mut NV_ENC_REGISTER_RESOU
 				params.registeredResource.addr(),
 				((address, params.width, params.height, params.pitch), false),
 			);
+			if driver.null_handle == Some("register") {
+				params.registeredResource = ptr::null_mut();
+				driver.null_handle = None;
+			}
 		}
 		status
 	})
@@ -305,7 +311,11 @@ unsafe extern "C" fn map(_: *mut c_void, params: *mut NV_ENC_MAP_INPUT_RESOURCE)
 			let input = driver.inputs.get_mut(&params.registeredResource.addr());
 			let (_, mapped) = input.expect("mapped an input that is not registered");
 			assert!(!std::mem::replace(mapped, true), "mapped an input twice");
-			params.mappedResource = params.registeredResource;
+			if driver.null_handle == Some("map") {
+				driver.null_handle = None;
+			} else {
+				params.mappedResource = params.registeredResource;
+			}
 		}
 		status
 	})

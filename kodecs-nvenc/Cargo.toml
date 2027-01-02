@@ -1,8 +1,7 @@
 [package]
 name = "kodecs-nvenc"
 version = "0.9.1"
-# Upstream's edition, kept so the vendored bindings stay close to it.
-edition = "2021"
+edition.workspace = true
 # Upstream's license: this is a fork of nvidia-video-codec-sdk.
 license = "MIT"
 rust-version.workspace = true
@@ -10,7 +9,13 @@ rust-version.workspace = true
 description = "NVENC and NVDEC bindings with runtime dynamic loading (dlopen only), forked from ViliamVadocz/nvidia-video-codec-sdk"
 repository.workspace = true
 readme = "README.md"
-exclude = ["link-driver.sh", "src/sys/linux_sys/bindgen.sh", "src/sys/headers"]
+# The NVDEC hardware test needs the unpublished conformance harness and its fixtures.
+include = [
+    "/build.rs", "/LICENSE", "/README.md", "/MIGRATE.md", "/CHANGELOG.md",
+    "/mir/**", "/proofs/**", "/snek.toml", "/specs/**",
+    "/src/**", "!/src/sys/headers/**", "!/src/sys/linux_sys/bindgen.sh",
+    "/examples/**", "/tests/nvenc.rs", "/tests/nvenc_concurrency.rs",
+]
 
 keywords = ["encoding", "nvidia", "nvenc", "cuda", "video"]
 categories = ["multimedia::encoding", "hardware-support"]

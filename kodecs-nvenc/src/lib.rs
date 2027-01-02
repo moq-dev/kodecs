@@ -22,6 +22,8 @@
 #![warn(missing_docs)]
 #![warn(unnameable_types)]
 
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

@@ -1,5 +1,5 @@
 use super::{
-	mock::{decode, driver, panic_in_copy, reset, Event, Format, API, BOB, WEAVE},
+	mock::{API, BOB, Event, Format, WEAVE, decode, driver, panic_in_copy, reset},
 	*,
 };
 use std::panic::AssertUnwindSafe;
@@ -312,11 +312,13 @@ fn open_refuses_what_cannot_decode() {
 		other => panic!("{other:?}"),
 	};
 	let config = Config::new(H264);
-	assert!(refused(Config {
-		size: Some(Size::new(4098, 32)),
-		..config.clone()
-	})
-	.contains("4098x32"));
+	assert!(
+		refused(Config {
+			size: Some(Size::new(4098, 32)),
+			..config.clone()
+		})
+		.contains("4098x32")
+	);
 	// Cropping may hide how large the coded picture is, so only a maximum is certain.
 	drop(open(
 		&device,
@@ -844,6 +846,152 @@ fn caps_display_callbacks_per_parse_call() {
 		.collect::<Vec<_>>();
 	let error = feed(&mut decoder, 0, &events).expect_err("display callback burst must be bounded");
 	assert!(matches!(error, Error::Unsupported(message) if message.contains("display callbacks")));
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn oracle_surfaces() {
+	let mut seed = 0x10203040u32;
+	for codec in [H264, Codec::H265, Codec::Av1] {
+		let device = reset();
+		let mut decoder = open(&device, &Config::new(codec));
+		let mut format = Format::new(64, 32);
+		format.surfaces = 32;
+		let mut slots = [None; 32];
+		feed(&mut decoder, 0, &[Sequence(format)]).unwrap();
+		for step in 0..if cfg!(miri) { 12 } else { 2048 } {
+			seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+			let i = (seed >> 16) as usize % slots.len();
+			let index = i as i32;
+			let time = u64::MAX - u64::from(seed);
+			let luma = step as u8;
+			match seed >> 27 {
+				0 | 1 => {
+					if seed & 1 == 0 {
+						decoder.flush().unwrap();
+					}
+					format.coded.width = 64 + (seed % 3) * 2;
+					feed(&mut decoder, time, &[Sequence(format)]).unwrap();
+					slots.fill(None);
+				}
+				2..=16 if slots[i].is_some() => {
+					let (stamp, pixel) = slots[i].unwrap();
+					let expected = if codec == Codec::Av1 {
+						time
+					} else {
+						slots[i] = None;
+						stamp
+					};
+					feed(&mut decoder, time, &[Display(index)]).unwrap();
+					assert_eq!(take(&mut decoder), [(expected, Size::new(64, 32), pixel)]);
+				}
+				_ => {
+					let second_field = seed & 1 == 0;
+					let first = slots[i].filter(|_| second_field).map(|(stamp, _)| stamp);
+					feed(
+						&mut decoder,
+						time,
+						&[Event::Decode {
+							index,
+							luma,
+							second_field,
+						}],
+					)
+					.unwrap();
+					slots[i] = Some((first.unwrap_or(time), luma));
+				}
+			}
+		}
+		drop(decoder);
+		assert_released(&device);
+	}
+}
+
+#[test]
+fn oracle_geometry() {
+	use hardware::Geometry;
+	let coded = Size::new(32768, 32768);
+	for left in [-1, 0, 1, 2, 32766, i32::MAX] {
+		for right in [i32::MIN, 0, 1, 2, 3, 32767, 32768, i32::MAX] {
+			for scale in [None, Some(Size::new(32, 16))] {
+				let crop = [left, 0, right, 17];
+				let actual = Geometry::new(coded, crop, scale)
+					.ok()
+					.map(|g| (i32::from(g.crop.right), g.output()));
+				let want = if left >= 0 && right > left && right <= 32767 {
+					let width = (right - left) & !1;
+					match scale {
+						Some(size) => Some((right, size)),
+						None if width > 0 => Some((left + width, Size::new(width as u32, 16))),
+						None => None,
+					}
+				} else {
+					None
+				};
+				assert_eq!(actual, want);
+			}
+		}
+	}
+}
+
+/// A successful map can still be unusable. Return it to NVDEC before the next decode.
+#[test]
+fn bad_map_releases_the_surface() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let format = Format::new(64, 32);
+	driver(|d| d.bad_pitch = Some(63));
+	assert!(matches!(
+		feed(&mut decoder, 1, &[Sequence(format), decode(0, 1), Display(0)]),
+		Err(Error::Cuda(cuda::Error::Invalid(_)))
+	));
+	driver(|d| assert!(d.mapped.is_empty()));
+	feed(&mut decoder, 2, &[decode(0, 2), Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(2, format.coded, 2)]);
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn av1_never_maps_a_stale_surface() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(Codec::Av1));
+	let sequence = Sequence(Format::new(64, 32));
+	feed(&mut decoder, 1, &[sequence, decode(0, 1)]).unwrap();
+	feed(&mut decoder, 2, &[sequence, Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(2, Size::new(64, 32), 1)]);
+	calls();
+	assert!(matches!(
+		feed(&mut decoder, 3, &[Sequence(Format::new(48, 32)), Display(0)]),
+		Err(Error::Unsupported(_))
+	));
+	assert!(!calls().contains(&"map"));
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn failed_decode_or_drain_invalidates_stale_pictures() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(Codec::Av1));
+	let sequence = Sequence(Format::new(64, 32));
+	feed(&mut decoder, 1, &[sequence, decode(0, 1), decode(1, 2)]).unwrap();
+	driver(|d| d.fail.push("decode"));
+	assert!(matches!(feed(&mut decoder, 2, &[decode(0, 3)]), Err(Error::Cuda(_))));
+	assert!(matches!(
+		feed(&mut decoder, 3, &[Display(0)]),
+		Err(Error::Unsupported(_))
+	));
+	// A failed decode on surface 0 does not affect surface 1.
+	feed(&mut decoder, 4, &[Display(1)]).unwrap();
+	cuda::lock(&device.memory).fail.push("bind");
+	assert!(matches!(decoder.flush(), Err(Error::Cuda(_))));
+	assert!(matches!(
+		feed(&mut decoder, 5, &[Display(1)]),
+		Err(Error::Unsupported(_))
+	));
+	assert_eq!(take(&mut decoder), [(4, Size::new(64, 32), 2)]);
 	drop(decoder);
 	assert_released(&device);
 }

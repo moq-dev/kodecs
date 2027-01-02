@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-	mock::{driver, reset_to, Event, Format, API},
+	mock::{API, Event, Format, driver, reset_to},
 	*,
 };
 use crate::{cuda::mock::Mock, fuzz::Bytes, sys::cuviddec::cudaVideoChromaFormat};
@@ -189,7 +189,11 @@ impl Fuzz<'_> {
 			assert!(self.faulted || expected, "{events:?} failed: {error}");
 			if !drained {
 				assert!(pictures.is_empty(), "a failed call returned pictures");
-				model.fail();
+				// A failed bind left the packet unparsed. All references
+				// survive unless flush replaced the parser.
+				if end || driver(|d| d.packets.is_empty()) {
+					model.fail();
+				}
 				return;
 			}
 		}
@@ -399,6 +403,9 @@ impl Model {
 				} => {
 					decodes += 1;
 					self.surface(index, &mut outcome);
+					if current.is_none() {
+						outcome.impossible = Some("a decode callback during drain");
+					}
 					if decodes > 16 {
 						outcome.impossible = Some("over 16 pictures in one access unit");
 					}
@@ -426,7 +433,7 @@ impl Model {
 			}
 		}
 		if current.is_none() {
-			self.slots.values_mut().for_each(|slot| slot.timestamp = None);
+			self.slots.clear();
 		}
 		outcome.certain &= outcome.impossible.is_none();
 		outcome
@@ -490,8 +497,14 @@ impl Model {
 		self.output = Some(self.scale.unwrap_or_else(|| Size::new(even(across), even(down))));
 		self.surfaces = format.surfaces.max(1).into();
 		self.known = true;
-		for slot in self.slots.values_mut() {
-			(slot.timestamp, slot.fresh) = (None, false);
+		if self.codec == Codec::Av1 {
+			// An unchanged decoder may keep its reference pictures. The
+			// driver can also replace it, so a display is no longer certain.
+			for slot in self.slots.values_mut() {
+				slot.fresh = false;
+			}
+		} else {
+			self.slots.clear();
 		}
 		Ok(())
 	}
@@ -499,6 +512,7 @@ impl Model {
 
 /// Scripts for H.264 and H.265. Each names a scenario [`crate::decode`]'s tests cover one at a time.
 pub(crate) const SEEDS: &[(&str, &[u8])] = &[
+	("decode_during_drain", &[0, 8, 0, 64, 32, 4, 0, 12, 1]),
 	// A 64x32 sequence of 4 surfaces, two pictures shown out of order, and a flush.
 	("reordered", &[0x01, 0x18, 0, 64, 32, 4, 0, 1, 9, 0x10, 12, 4, 0x04]),
 	// Pictures left for the flush, then a new stream reusing the decoder.
@@ -554,6 +568,12 @@ pub(crate) const SEEDS: &[(&str, &[u8])] = &[
 
 /// Scripts for AV1, which shows pictures again and declares a largest size.
 pub(crate) const AV1_SEEDS: &[(&str, &[u8])] = &[
+	(
+		"bind_before_repeat",
+		&[0, 16, 0, 64, 32, 4, 0, 1, 70, 0, 16, 0, 64, 32, 4, 0, 4],
+	),
+	("show_after_drain", &[0, 16, 0, 64, 32, 4, 0, 1, 4, 8, 4]),
+	("repeated_header", &[0, 16, 0, 64, 32, 4, 0, 1, 16, 0, 64, 32, 4, 0, 4]),
 	// One picture shown by three access units.
 	(
 		"shown_again",
