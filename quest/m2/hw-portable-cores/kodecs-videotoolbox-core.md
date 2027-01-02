@@ -39,4 +39,3 @@ changing public API conventions settled in
 ## Related
 
 - [videotoolbox-driver](/quest/m3/hw-rattle-drivers/videotoolbox-driver.md) - Phase 2 rewrite of `apple/*` into Rattle + C/ObjC shim
-- [kodecs-videotoolbox-trusted-publisher](/quest/m2/kodecs-videotoolbox-trusted-publisher.md) - `0.1.0` publish

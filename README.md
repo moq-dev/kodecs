@@ -116,8 +116,8 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, model tests, Miri, fuzz replay, GPU tests | MIT |
 | [kodecs-vkvideo](kodecs-vkvideo) | Encode AVC/HEVC with Vulkan Video, import Vulkan images and DMA-BUF | Linux, Windows (Vulkan 1.3) | Mock driver, Miri, fuzz replay, GPU round trips against kodecs-h264 and FFmpeg, Vulkan validation | MIT or Apache-2.0 |
 | [kodecs-mediacodec](kodecs-mediacodec) | Android MediaCodec H.264/H.265 encode and decode, with AHardwareBuffer-backed output | Android API 28+ | Unconditional sans-IO state tests, Android device tests | MIT OR Apache-2.0 |
-| [kodecs-mediafoundation](kodecs-mediafoundation) | Encode and decode AVC/HEVC from memory or Direct3D 11 textures | Windows | Fuzzed portable policy, live hardware tests | MIT or Apache-2.0 |
-| [kodecs-videotoolbox](kodecs-videotoolbox) | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing, decoder state and config tests, Miri, fuzz replay, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
+| [kodecs-mediafoundation](kodecs-mediafoundation) [↗](https://crates.io/crates/kodecs-mediafoundation "crates.io") | Encode and decode AVC/HEVC from memory or Direct3D 11 textures | Windows | Fuzzed portable policy, live hardware tests | MIT or Apache-2.0 |
+| [kodecs-videotoolbox](kodecs-videotoolbox) [↗](https://crates.io/crates/kodecs-videotoolbox "crates.io") | Apple VideoToolbox hardware H.264/H.265 encode and decode, I420 upload and retained NV12 surfaces | macOS, iOS | Portable framing, decoder state and config tests, Miri, fuzz replay, ignored Apple Silicon hardware round trips | MIT or Apache-2.0 |
 
 ## Browser lab
 

@@ -40,4 +40,3 @@ mediafoundation-uninit-ub.
 ## Related
 
 - [mediafoundation-driver](/quest/m3/hw-rattle-drivers/mediafoundation-driver.md) - Phase 2 rewrite of `mf/*` into Rattle + COM shim
-- [kodecs-mediafoundation-trusted-publisher](/quest/m2/kodecs-mediafoundation-trusted-publisher.md) - `0.1.0` publish

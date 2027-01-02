@@ -14,9 +14,8 @@ Rattle (`hw-portable-cores/`), close near-term codec/WASM vision gaps
 (`opus-perf-parity/`, `kodecs-yuv` Mitchell/Lanczos3 filters, `kodecs-h265`
 decode API graduation, `kodecs-mp4`/`kodecs-webrtc` WASM execution and size
 budgets), recover H.264 encoder speed, pool H.265 decoder buffers, share
-H.264/H.265 level tables, align the unpublished hardware APIs and then publish the remaining hardware crates (`kodecs-videotoolbox`,
-`kodecs-mediafoundation`, `kodecs-vkvideo`), and run recurring upstream syncs
-on their own schedule without waiting for `m1`.
+H.264/H.265 level tables, publish `kodecs-vkvideo`, and run recurring upstream
+syncs on their own schedule without waiting for `m1`.
 
 ## Plan
 

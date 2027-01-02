@@ -14,9 +14,7 @@ Non-goals: blocking `0.1.0` on [#956](https://github.com/moq-dev/kodecs/issues/9
 (the Android 10–11 API 29–30 Codec2 missing `stride`/`slice-height` caveat is
 already fail-closed with `Error::Codec` and documented in
 `kodecs-mediacodec/src/lib.rs:8-11`, `kodecs-mediacodec/README.md:3-4,31-36`,
-and `llms.txt:43`); or bundling other unpublished crates
-(`kodecs-mediafoundation`, `kodecs-videotoolbox`, `kodecs-vkvideo`,
-`kodecs-webrtc`).
+and `llms.txt:43`); or bundling other unpublished crates.
 
 ## Plan
 

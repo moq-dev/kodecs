@@ -29,14 +29,6 @@ name = "kodecs-mediacodec"
 release = false
 
 [[package]]
-name = "kodecs-mediafoundation"
-release = false
-
-[[package]]
-name = "kodecs-videotoolbox"
-release = false
-
-[[package]]
 name = "kodecs-webrtc"
 semver_check_features = [["default"], ["session"]]
 

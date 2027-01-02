@@ -56,19 +56,17 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
    - Verify `snek release` loads the full Cargo workspace via `cargo metadata`
      and skips Rattle checks for the 9 non-Rattle hardware FFI crates
      (`kodecs-alsa`, `kodecs-nvenc`, `kodecs-pipewire`, `kodecs-v4l`,
-     `kodecs-vaapi`, plus the `release = false` platform crates
-     `kodecs-mediacodec`, `kodecs-mediafoundation`, `kodecs-videotoolbox`,
-     `kodecs-vkvideo`), so `[release]` covers all 22 publishable crates
+     `kodecs-vaapi`, `kodecs-mediacodec`, `kodecs-mediafoundation`,
+     `kodecs-videotoolbox`, `kodecs-vkvideo`), so `[release]` covers all 22 publishable crates
      alongside the 13 published Rattle crates (`kodecs-aac`, `kodecs-aec`,
      `kodecs-flv`, `kodecs-h264`, `kodecs-h265`, `kodecs-mp4`, `kodecs-mpegts`,
      `kodecs-opus`, `kodecs-rtmp`, `kodecs-rtsp`, `kodecs-srt`, `kodecs-webrtc`,
      `kodecs-yuv`) while skipping the 6 `publish = false` harness/reference
      crates automatically.
    - Add `[release]` to root `snek.toml` using `kixel-ai/snek#819`'s schema:
-     - Exclude the 5 `release = false` crates currently listed in
-       `.release-plz.toml:26-46` (`kodecs-mediacodec`, `kodecs-mediafoundation`,
-       `kodecs-videotoolbox`, `kodecs-webrtc`, `kodecs-vkvideo`), plus any
-       additional `release = false` crate merged before Stage 1 runs.
+     - Exclude exactly the crates `.release-plz.toml` sets to
+       `release = false` when Stage 1 runs. Crates leave that list as their
+       `0.1.0` is published.
      - Scope semver feature sets to `[["default"]]` workspace-wide and
        `[["default"], ["session"]]` for `kodecs-webrtc` (matching
        `.release-plz.toml:14,40-42`), keeping every other non-default feature
@@ -97,22 +95,17 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 3. **Parity comparison against `release-plz`**:
    - Compare `snek release plan` and dry-run materialization/bump side-by-side
      against `release-plz` on the exact same `kodecs` commit and `Cargo.lock`:
-     - Across the **17 released crates** (all 22 publishable crates minus the
-       5 `release = false` exclusions, adjusted for any crate promoted or added
-       before Stage 1): planned crate versions, bump kinds, and inter-crate
+     - Across the **released crates** (every publishable crate that
+       `.release-plz.toml` does not set to `release = false`): planned crate versions, bump kinds, and inter-crate
        workspace dependency floor updates; Rattle `.rpkg.zst` interface diffs
        (`rpkg` schema v3) and `cargo-semver-checks` results across the
        configured feature sets; materialized generated Rust sources
        (`src/generated/**`), `mir/rpkg.sha256` / `mir/sources.sha256` /
        `manifest.sha256`, and unpacked `.crate` archive contents and checksums;
-       and downstream lockfile resolution across the 12 released Rattle crates
-       plus the 5 released Linux FFI crates (`kodecs-alsa`, `kodecs-nvenc`,
-       `kodecs-pipewire`, `kodecs-v4l`, `kodecs-vaapi`).
-     - Across the **5 excluded `release = false` crates** (Windows-only
-       `kodecs-mediafoundation`, Android-only `kodecs-mediacodec`, Apple-only
-       `kodecs-videotoolbox`, `kodecs-webrtc`, and `kodecs-vkvideo`, plus any
-       newer excluded crate): assert they are absent from both `release-plz`
-       and `snek release plan` output.
+       and downstream lockfile resolution across every released Rattle and FFI
+       crate.
+     - Across the **excluded `release = false` crates**: assert they are absent
+       from both `release-plz` and `snek release plan` output.
    - File upstream `kixel-ai/snek` issues for any parity discrepancy, schema
      bug, or false positive instead of adding `kodecs` workarounds.
 4. **Negative checks and verification**:
@@ -122,11 +115,8 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
        fail `snek release plan`.
      - Missing or stale MIR cache / missing materialization fails closed rather
        than silently skipping a crate.
-     - Excluded `release = false` crates (including Windows-only
-       `kodecs-mediafoundation`, Android-only `kodecs-mediacodec`, Apple-only
-       `kodecs-videotoolbox`, `kodecs-webrtc`, and `kodecs-vkvideo`) and
-       non-semver features (`internals`, `fuzz`, `kodecs-h265`'s `decode`) stay
-       excluded without false failures.
+     - Excluded `release = false` crates and non-semver features (`internals`,
+       `fuzz`, `kodecs-h265`'s `decode`) stay excluded without false failures.
    - Run `nix develop --command just ci` and
      `nix develop --command just rattle-package`.
 

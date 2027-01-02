@@ -113,9 +113,8 @@ Decided 2026-12-30 (orchestrator, `/quest-import` triage of
        on exported `.rt` types), `mir/rpkg.sha256`, `mir/sources.sha256`,
        `src/generated/manifest.sha256`, and offline build/test without `snek`.
      - **OIDC Trusted Publishing**: verify token exchange under
-       `environment: publish` and confirm `release = false` crates
-       (`kodecs-mediacodec`, `kodecs-mediafoundation`, `kodecs-videotoolbox`,
-       `kodecs-webrtc`, plus any newer excluded crate) are never attempted.
+       `environment: publish` and confirm the crates set to
+       `release = false` at cutover are never attempted.
      - **Duplicate-publish idempotency**: rerun `release.yml` /
        `snek release publish` on the already-published commit/tag and confirm
        it exits cleanly without failing on already-live versions.
