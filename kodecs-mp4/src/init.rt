@@ -128,8 +128,8 @@ pub fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     Ok(out)
 }
 
-pub fn init(brands: &[u8], tracks: Vec<InitTrack<'_>>) -> Result<Vec<u8>, Fault> {
-    if brands.len() < 8 || brands.len() % 4 != 0 { return Err(Fault::Invalid(FTYP)); }
+pub fn init(major: u32, minor: u32, compatible: &[u32], tracks: Vec<InitTrack<'_>>) -> Result<Vec<u8>, Fault> {
+    let size = (compatible.len() as u64).checked_mul(4).and_then(|n| n.checked_add(8)).ok_or(Fault::TooLarge(FTYP))?;
     let first = *tracks.first().ok_or(Fault::Invalid(TRAK))?;
     if first.id == 0 || first.timescale == 0 || first.kind > 2 { return Err(Fault::Invalid(TRAK)); }
     let mut ids = BTreeMap::new();
@@ -155,7 +155,10 @@ pub fn init(brands: &[u8], tracks: Vec<InitTrack<'_>>) -> Result<Vec<u8>, Fault>
     add(&mut movie, MVEX, mvex.as_slice())?;
     for track in tracks.iter() { add(&mut movie, TRAK, track_body(*track)?.as_slice())?; }
     let mut out = Vec::new();
-    add(&mut out, FTYP, brands)?;
+    append_header(&mut out, FTYP, size)?;
+    put(&mut out, major)?;
+    put(&mut out, minor)?;
+    for &brand in compatible { put(&mut out, brand)?; }
     add(&mut out, MOOV, movie.as_slice())?;
     Ok(out)
 }

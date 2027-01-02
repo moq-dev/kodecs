@@ -141,6 +141,7 @@ impl Recorded {
 
 #[derive(Drop)]
 pub struct Recording {
+    pub(crate) failed: bool,
     pub limits: Limits,
     pub reserved: u64,
     pub end: u64,
@@ -163,7 +164,7 @@ pub fn file_type(body: &[u8]) -> Result<(), Fault> {
 
 impl Recording {
     pub fn empty(limits: Limits) -> Self {
-        Self { limits, reserved: 0, end: 0, scale: 0, window: None, tracks: Vec::new(), ids: BTreeMap::new() }
+        Self { failed: false, limits, reserved: 0, end: 0, scale: 0, window: None, tracks: Vec::new(), ids: BTreeMap::new() }
     }
 
     pub fn start(init: &[u8], limits: Limits, window: Option<Window>) -> Result<(Self, Vec<u8>), Fault> {
@@ -256,6 +257,8 @@ impl Recording {
     // The prefix contains any new descriptions and, for late tracks, a
     // wrapper hiding the entire fragment from players of the growing file.
     pub fn append(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>, Fault> {
+        if self.failed { return Err(Fault::State); }
+        self.failed = true;
         let mut prefix = Vec::new();
         let mut rest = updates;
         // One limit covers all of a fragment's updates, as repair holds them together.
@@ -292,6 +295,7 @@ impl Recording {
         let at = self.end.checked_add(prefix.len() as u64).ok_or(Fault::Overflow)?;
         let body = at.checked_add(start).ok_or(Fault::Overflow)?;
         self.record(moof.body, at, body, payload)?;
+        self.failed = false;
         Ok(prefix)
     }
 

@@ -87,7 +87,7 @@ report is held until the sender and origin are known.
   Annex-B pictures delimited by markers or timestamp changes. H.264 uses the
   same receiver for modes 0 and 1 (RFC 6184 §7.1), including when a camera
   omits the mode or sends fragments despite declaring single NAL mode.
-  Parameter sets stay in place and are also returned as slices in wire order.
+  Parameter sets stay in place and are also returned as owned bytes in wire order.
   Random access means AVC IDR or zero-count recovery SEI, or HEVC BLA, IDR or
   CRA. The first slice must start the picture (no arbitrary slice order).
   Embedded H.264 Annex-B start codes are split and validated as separate NALs.
@@ -111,10 +111,13 @@ on error. Subsequent calls to both `rtp` and `rtcp` return `Error::State`.
 
 ## Verification
 
-The native Rattle modules for wire framing, authentication, SDP, sessions,
-RTP/RTCP, audio and video are proven to terminate and never panic on host, ASan, Wasm, and
-ARMv7 targets. Protocol behavior and resource limits are tested, not proven, and
-hashing, Base64, allocation, and the safe API shell remain Rust. Peer-controlled
+Rattle proves termination and panic freedom for the native MIR, including
+the session driver, SDP, media routing, Base64, MD5 and SHA-256. Tests compare
+the generated code against published vectors and Rust implementations.
+The Rust adapter wipes owned credentials, joined and padded messages, the
+SHA-256 schedule, chaining state and digest buffers on drop. Scalar compiler
+temporaries and plain request bytes returned to the caller remain outside this
+guarantee. Peer-controlled
 headers, body lengths, stream count, parameter sets, and staging bytes all have explicit
 limits. `mir/` records are checked in so the packed crate materializes generated
 Rust and builds offline without `snek`.

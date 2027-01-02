@@ -24,15 +24,15 @@ keywords = ["rtsp", "sdp", "streaming", "sans-io"]
 categories = ["multimedia", "network-programming", "parser-implementations"]
 
 [dependencies]
-base64 = "0.23"
 bytes = "1"
-md-5 = { version = "0.11", features = ["zeroize"] }
-sha2 = { version = "0.11", features = ["zeroize"] }
-zeroize = "1.9.2"
+volatile = "0.4.6"
 
 [dev-dependencies]
+base64 = "0.23"
 klaw = "0.8"
+md-5 = "0.11"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+sha2 = "0.11"
 
 [lints]
 workspace = true

@@ -53,7 +53,6 @@ any `specs/Allows.antt` proof or size budget.
 - [kodecs-rtmp-session-and-io](/quest/m2/shrink-rust-shells/kodecs-rtmp-session-and-io.md) - moves remaining RTMP logic into `.rt`
 - [kodecs-srt-remaining-protocol](/quest/m2/shrink-rust-shells/kodecs-srt-remaining-protocol.md) - moves remaining SRT protocol logic into `.rt`
 - [kodecs-webrtc-non-dtls-core](/quest/m2/shrink-rust-shells/kodecs-webrtc-non-dtls-core.md) - moves non-DTLS WebRTC logic into `.rt`
-- [kodecs-mp4-rtsp-aec-remaining](/quest/m2/shrink-rust-shells/kodecs-mp4-rtsp-aec-remaining.md) - moves remaining MP4/RTSP/AEC logic into `.rt`
 - [crypto-rind-and-rattle-dtls](/quest/m3/retire-rust-shells/crypto-rind-and-rattle-dtls.md) - removes RustCrypto and `dimpl` shells from SRT and WebRTC
 
 ## Waiting

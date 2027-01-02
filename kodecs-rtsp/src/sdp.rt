@@ -97,7 +97,20 @@ pub fn content_location(origin: &str, value: &str) -> Result<String, Error> {
 #[derive(Drop)]
 pub struct Description {
     pub control: String,
-    pub media: Vec<Media>,
+    pub(crate) media: Vec<Media>,
+}
+
+// Converting a Vec<Media> by value makes mir2rs collect into a second,
+// infallible allocation when the two element layouts differ. Transfer just
+// the owned fields of each stream into the adapter's pre-reserved vector.
+impl Description {
+    pub fn begin(&mut self) -> (String, usize) {
+        (core::mem::replace(&mut self.control, String::new()), self.media.len())
+    }
+
+    pub fn pop(&mut self) -> Option<Media> {
+        self.media.pop()
+    }
 }
 
 #[derive(Drop)]
@@ -114,9 +127,9 @@ pub struct Media {
 
 #[derive(Drop)]
 pub enum Codec {
-    H264(Vec<String>),
-    H265 { vps: Vec<String>, sps: Vec<String>, pps: Vec<String> },
-    Aac(Vec<u8>),
+    H264 { sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>> },
+    H265 { vps: Vec<Vec<u8>>, sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>> },
+    Aac { config: Vec<u8>, format: crate::rtp::Format },
     Opus { stereo: bool, fec: bool, minptime: Option<u16> },
     Unsupported,
 }
@@ -204,16 +217,52 @@ fn param<'a>(fmtp: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn sets(fmtp: &str, name: &str) -> Result<Vec<String>, Error> {
-    let mut out = Vec::new();
+// Strip repeated Annex-B markers once at each end, longest marker first.
+fn strip<'a>(bytes: &'a [u8], marker: &[u8]) -> &'a [u8] {
+    let mut rest = bytes;
+    for _ in bytes {
+        let Some(tail) = rest.strip_prefix(marker) else { break };
+        rest = tail;
+    }
+    for _ in bytes {
+        let Some(head) = rest.strip_suffix(marker) else { break };
+        rest = head;
+    }
+    rest
+}
+
+// AVC mixes SPS and PPS in one list. Each HEVC attribute names its NAL type.
+// Count malformed hints against the same limit as usable ones.
+fn sets(fmtp: &str, name: &str, hevc: Option<u8>, mut pps: Option<&mut Vec<Vec<u8>>>) -> Result<Vec<Vec<u8>>, Error> {
+    let mut primary = Vec::new();
+    let mut count = 0usize;
     for encoded in param(fmtp, name).unwrap_or("").split(',') {
         let set = encoded.trim_ascii();
-        if !set.is_empty() {
-            if out.len() >= MAX_STREAMS { return Err(Error::Limit); }
-            out.try_push(copy_text(set)?).map_err(|_| Error::OutOfMemory)?;
+        if set.is_empty() { continue; }
+        if count >= MAX_STREAMS { return Err(Error::Limit); }
+        count += 1;
+        let Some(mut bytes) = crate::base64::decode(set.as_bytes())? else { continue };
+        let unit = strip(strip(bytes.as_slice(), b"\0\0\0\x01"), b"\0\0\x01");
+        if unit.len() < 2 { continue; }
+        let target = if let Some(kind) = hevc {
+            if unit.len() <= 2 || unit[0] >> 1 != kind || unit[1] & 7 == 0 { continue; }
+            &mut primary
+        } else {
+            match unit[0] & 0x9f {
+                7 => &mut primary,
+                8 => &mut **pps.as_mut().ok_or(Error::State)?,
+                _ => continue,
+            }
+        };
+        let len = unit.len();
+        if len != bytes.len() {
+            let mut normalized = Vec::new();
+            normalized.try_extend_from_slice(unit).map_err(|_| Error::OutOfMemory)?;
+            bytes = normalized;
         }
+        target.try_push(bytes).map_err(|_| Error::OutOfMemory)?;
     }
-    Ok(out)
+    Ok(primary)
 }
 
 fn config(text: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -233,7 +282,7 @@ fn config(text: &str) -> Result<Option<Vec<u8>>, Error> {
 // AAC-hbr and AAC-lbr have fixed AU header layouts (RFC 3640 sections
 // 3.3.6 and 3.3.5). Accept omitted defaults but never interpret a different
 // layout as this one. The same check supplies the depacketizer's clock step.
-pub fn aac_format(fmtp: &str, config: &[u8], rate: u32) -> Option<crate::rtp::Format> {
+fn aac_format(fmtp: &str, config: &[u8], rate: u32) -> Option<crate::rtp::Format> {
     let mode = param(fmtp, "mode").unwrap_or("AAC-hbr");
     let lbr = mode.eq_ignore_ascii_case("AAC-lbr");
     if !lbr && !mode.eq_ignore_ascii_case("AAC-hbr") { return None; }
@@ -275,20 +324,26 @@ fn codec(m: &Media) -> Result<Codec, Error> {
             if !matches!(param(fmtp, "packetization-mode"), None | Some("0") | Some("1")) {
                 return Ok(Codec::Unsupported);
             }
-            return Ok(Codec::H264(sets(fmtp, "sprop-parameter-sets")?));
+            let mut pps = Vec::new();
+            let sps = sets(fmtp, "sprop-parameter-sets", None, Some(&mut pps))?;
+            return Ok(Codec::H264 { sps, pps });
         }
         if name.eq_ignore_ascii_case("H265") || name.eq_ignore_ascii_case("HEVC") {
             if param(fmtp, "sprop-max-don-diff").unwrap_or("0") != "0" ||
                 !param(fmtp, "tx-mode").unwrap_or("SRST").eq_ignore_ascii_case("SRST") {
                 return Ok(Codec::Unsupported);
             }
-            return Ok(Codec::H265 { vps: sets(fmtp, "sprop-vps")?,
-                sps: sets(fmtp, "sprop-sps")?, pps: sets(fmtp, "sprop-pps")? });
+            let vps = sets(fmtp, "sprop-vps", Some(32), None)?;
+            let sps = sets(fmtp, "sprop-sps", Some(33), None)?;
+            let pps = sets(fmtp, "sprop-pps", Some(34), None)?;
+            return Ok(Codec::H265 { vps, sps, pps });
         }
     } else if m.media.eq_ignore_ascii_case("audio") {
         if name.eq_ignore_ascii_case("mpeg4-generic") && m.clock_rate != 0 {
             if let Some(bytes) = config(param(fmtp, "config").unwrap_or(""))? {
-                if aac_format(fmtp, &bytes, m.clock_rate).is_some() { return Ok(Codec::Aac(bytes)); }
+                if let Some(format) = aac_format(fmtp, &bytes, m.clock_rate) {
+                    return Ok(Codec::Aac { config: bytes, format });
+                }
             }
         }
         if name.eq_ignore_ascii_case("opus") && m.clock_rate == 48000 && m.channels == Some(2) {

@@ -4,7 +4,7 @@
 //! control, limiting, delay changes, clock drift, and allocation behavior.
 //! Perceptual quality and downstream integration are reported by the repository's
 //! evaluation quest. The `mir2rs` generated runtime is private to this crate,
-//! with this safe Rust shell validating frames and exposing the public API.
+//! with this safe Rust shell owning storage and exposing the public API.
 #![warn(missing_docs)]
 #![expect(
 	clippy::allow_attributes,

@@ -13,7 +13,7 @@
 	)
 )]
 
-use crate::{Error, FourCC, Result, api};
+use crate::{Error, Result, api};
 mod demux;
 pub use demux::{Demux, Event, Sample};
 mod init;
@@ -45,24 +45,21 @@ pub enum Signal<'a> {
 /// Proven forward-only engine for transport code that wants explicit byte
 /// counts instead of callback events. After any error all calls return [Error::State].
 pub struct Stream {
-	inner: Option<api::Stream>,
+	inner: api::Stream,
 }
 
 impl Stream {
 	/// Start reading with explicit limits.
 	pub fn new(limits: Limits) -> Self {
 		Self {
-			inner: Some(api::Stream::new(limits.into(), false)),
+			inner: api::Stream::new(limits.into(), false),
 		}
 	}
 
 	/// Supply one track's `trex` defaults when reading standalone fragments.
 	/// Once defaults are supplied, only tracks with supplied defaults are emitted.
 	pub fn set_defaults(&mut self, defaults: crate::Defaults) -> Result<()> {
-		let mut inner = self.inner.take().ok_or(Error::State)?;
-		inner.set_defaults(defaults.into()).map_err(Error::fault)?;
-		self.inner = Some(inner);
-		Ok(())
+		self.inner.set_defaults(defaults.into()).map_err(Error::fault)
 	}
 
 	/// Consume a prefix of nonempty input. Inspect any borrowed metadata before
@@ -78,13 +75,11 @@ impl Stream {
 	/// # }
 	/// ```
 	pub fn step(&mut self, input: &[u8]) -> Result<(usize, Signal<'_>)> {
-		let mut inner = self.inner.take().ok_or(Error::State)?;
-		let (used, signal) = inner.step(input).map_err(Error::fault)?;
-		let inner = self.inner.insert(inner);
+		let (used, signal) = self.inner.step(input).map_err(Error::fault)?;
 		let signal = match signal {
 			api::Signal::More => Signal::More,
-			api::Signal::Init => Signal::Init(inner.metadata()),
-			api::Signal::Fragment => Signal::Fragment(inner.metadata()),
+			api::Signal::Init => Signal::Init(self.inner.metadata()),
+			api::Signal::Fragment => Signal::Fragment(self.inner.metadata()),
 			api::Signal::Data(stamp, end) => Signal::Data {
 				sample: stamp.map(Into::into),
 				bytes: used,
@@ -104,7 +99,7 @@ impl Stream {
 	/// # }
 	/// ```
 	pub fn finish(self) -> Result<()> {
-		self.inner.ok_or(Error::State)?.finish().map_err(Error::fault)
+		self.inner.finish().map_err(Error::fault)
 	}
 }
 
@@ -241,16 +236,14 @@ impl Mux {
 	/// An empty slice writes a duration-is-empty fragment. A per-sample
 	/// flags column must have exactly as many entries as `samples`.
 	pub fn fragment(&self, run: Run<'_>, samples: &[Input<'_>], mut emit: impl FnMut(&[u8])) -> Result<u64> {
-		if samples.len() as u64 > self.limits.samples {
-			return Err(Error::TooManyFragmentSamples(samples.len() as u64));
-		}
 		let (first_flags, per_sample) = match run.flags {
 			RunFlags::Inherited => (None, None),
 			RunFlags::First(flags) => (Some(flags), None),
-			RunFlags::PerSample(flags) if flags.len() == samples.len() => (None, Some(flags)),
-			RunFlags::PerSample(_) => return Err(Error::Invalid(FourCC::new(*b"trun"))),
+			RunFlags::PerSample(flags) => (None, Some(flags)),
 		};
+		api::check_run(samples.len(), per_sample, self.limits.into()).map_err(Error::fault)?;
 		let info = api::Run {
+			explicit_sizes: run.explicit_sizes,
 			id: run.defaults.id,
 			sequence: run.sequence,
 			base: run.decode_time,
@@ -260,19 +253,12 @@ impl Mux {
 		let mut rows = Vec::new();
 		rows.try_reserve_exact(samples.len())
 			.map_err(|_| Error::OutputOverflow)?;
-		for (index, entry) in samples.iter().enumerate() {
-			let bytes = u32::try_from(entry.data.len()).map_err(|_| Error::TooLarge(FourCC::new(*b"mdat")))?;
-			rows.push(api::Row {
-				fields: api::RunSample {
-					size: run.explicit_sizes.then_some(bytes),
-					duration: entry.duration,
-					flags: per_sample.and_then(|flags| flags.get(index).copied()),
-					composition: entry.composition,
-				},
-				bytes,
-			});
-		}
-		let written = api::fragment(info, rows, self.limits.into()).map_err(Error::fault)?;
+		rows.extend(samples.iter().map(|entry| api::Row {
+			bytes: entry.data.len(),
+			duration: entry.duration,
+			composition: entry.composition,
+		}));
+		let written = api::fragment(info, rows, per_sample, self.limits.into()).map_err(Error::fault)?;
 		emit(&written.header);
 		for entry in samples {
 			emit(entry.data);

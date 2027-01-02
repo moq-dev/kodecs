@@ -40,12 +40,20 @@ fn text_box(kind: u32) -> bool {
     matches!(kind, IDEN | CTIM | SETTINGS | PAYLOAD)
 }
 
-fn check_cue(data: &[u8]) -> Result<(), Fault> {
+#[derive(Clone, Copy, Drop)]
+pub struct Cue<'a> {
+    pub id: Option<&'a [u8]>,
+    pub settings: Option<&'a [u8]>,
+    pub origin: Option<&'a [u8]>,
+    pub text: &'a [u8],
+}
+
+fn check_cue(data: &[u8]) -> Result<Cue<'_>, Fault> {
     let mut rest = data;
-    let mut id = false;
-    let mut origin = false;
-    let mut settings = false;
-    let mut payload = false;
+    let mut id = None;
+    let mut origin = None;
+    let mut settings = None;
+    let mut payload = None;
     for _ in data {
         let Some(child) = crate::wire::next_box(rest, Some(VTT_CUE))? else { break };
         rest = child.rest;
@@ -60,14 +68,19 @@ fn check_cue(data: &[u8]) -> Result<(), Fault> {
             PAYLOAD => &mut payload,
             _ => return Err(Fault::Invalid(VTT_CUE)),
         };
-        if *seen { return Err(Fault::Invalid(VTT_CUE)); }
-        *seen = true;
+        if seen.is_some() { return Err(Fault::Invalid(VTT_CUE)); }
+        *seen = Some(child.body);
     }
-    if !payload { return Err(Fault::Invalid(VTT_CUE)); }
-    Ok(())
+    Ok(Cue { id, settings, origin, text: payload.ok_or(Fault::Invalid(VTT_CUE))? })
 }
 
-pub fn check_wvtt(data: &[u8]) -> Result<(), Fault> {
+// After validation, return one borrowed cue at a time, skipping comments.
+pub fn next_cue(data: &[u8]) -> Result<Option<(Cue<'_>, &[u8])>, Fault> {
+    let Some(item) = crate::wire::find(data, None, VTT_CUE)? else { return Ok(None) };
+    Ok(Some((check_cue(item.body)?, item.rest)))
+}
+
+pub fn check_wvtt(data: &[u8]) -> Result<u32, Fault> {
     let mut rest = data;
     let mut cues = 0u32;
     let mut empty = false;
@@ -93,7 +106,7 @@ pub fn check_wvtt(data: &[u8]) -> Result<(), Fault> {
         }
     }
     if cues == 0 && !empty && !comments { return Err(Fault::Invalid(WVTT)); }
-    Ok(())
+    Ok(cues)
 }
 
 pub fn stpp(data: &[u8]) -> Result<(), Fault> {

@@ -3,6 +3,10 @@
 
 pub mod wire;
 pub mod auth;
+pub mod md5;
+pub mod sha256;
+pub mod request;
+pub mod base64;
 pub mod sdp;
 pub mod session;
 pub mod rtp;

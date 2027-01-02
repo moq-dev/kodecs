@@ -161,6 +161,7 @@ pub struct Finish {
 
 impl Recording {
     pub fn finish(&self, marks: Vec<Mark<'_>>) -> Result<Finish, Fault> {
+        if self.failed { return Err(Fault::State); }
         let m = self.movie(false)?;
         let placed = place(self, &m, marks.as_slice())?;
         let tail = self.trailer(&m, placed.as_slice())?;
@@ -170,4 +171,30 @@ impl Recording {
         put_long(&mut mdat, self.end.checked_sub(self.reserved).ok_or(Fault::Overflow)?)?;
         Ok(Finish { offset: self.end, tail, reserved: self.reserved, mdat, reopen: false, kept: false })
     }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Command<'a> {
+    Skip,
+    Truncate(u64),
+    Write(u64, &'a [u8]),
+    Sync,
+}
+
+// A damaged reservation must be reopened durably before truncation. The size
+// and trailer must be durable before the final write hides the old index.
+pub fn operations<'a>(reopen: bool, kept: bool, reserved: u64, offset: u64, tail: &'a [u8],
+                      kind: &'a [u8], size: &'a [u8]) -> [Command<'a>; 9] {
+    use crate::chapter::Command::{Skip, Truncate, Write, Sync};
+    [
+        if reopen { Write(reserved, b"\0\0\0\x10free") } else { Skip },
+        if reopen { Sync } else { Skip },
+        if kept { Skip } else { Truncate(offset) },
+        if kept { Skip } else { Sync },
+        if kept { Skip } else { Write(offset, tail) },
+        Write(reserved.saturating_add(8), size),
+        Sync,
+        Write(reserved, kind),
+        Sync,
+    ]
 }

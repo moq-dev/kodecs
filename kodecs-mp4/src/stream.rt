@@ -441,6 +441,7 @@ pub enum Signal {
 
 #[derive(Drop)]
 pub struct Stream {
+    failed: bool,
     limits: Limits,
     standalone: bool,
     movie: BTreeMap<u32, MovieTrack>,
@@ -461,7 +462,7 @@ pub struct Stream {
 impl Stream {
     pub fn new(limits: Limits, standalone: bool) -> Self {
         Stream {
-            limits, standalone, movie: BTreeMap::new(), head: Vec::new(), buffer: Vec::new(),
+            failed: false, limits, standalone, movie: BTreeMap::new(), head: Vec::new(), buffer: Vec::new(),
             kind: 0, remaining: 0, span: 0, moof: 0, offset: 0, head_start: 0, eof: false, runs: Vec::new(), position: 0, left: 0,
         }
     }
@@ -469,6 +470,8 @@ impl Stream {
     /// Set defaults for a standalone fragment track without synthesizing an init.
     /// Once defaults are supplied, only tracks with supplied defaults are emitted.
     pub fn set_defaults(&mut self, d: Defaults) -> Result<(), Fault> {
+        if self.failed { return Err(Fault::State); }
+        self.failed = true;
         if d.id == 0 { return Err(Fault::Invalid(TFHD)); }
         let values = inherit(d, BARE.values)?;
         self.movie.try_put(d.id, MovieTrack {
@@ -480,6 +483,7 @@ impl Stream {
             movie: Some(d),
             emit: true,
         }).map_err(|_| Fault::OutOfMemory)?;
+        self.failed = false;
         Ok(())
     }
 
@@ -564,6 +568,13 @@ impl Stream {
     // Each call on nonempty input consumes bytes or reports a zero-sized sample
     // that advances the cursor without media bytes.
     pub fn step(&mut self, input: &[u8]) -> Result<(usize, Signal), Fault> {
+        if self.failed { return Err(Fault::State); }
+        let result = self.consume(input);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn consume(&mut self, input: &[u8]) -> Result<(usize, Signal), Fault> {
         if input.is_empty() { return Err(Fault::Truncated); }
         if self.remaining == 0 {
             if self.eof { return Err(Fault::TooLarge(MDAT)); }
@@ -600,6 +611,7 @@ impl Stream {
     }
 
     pub fn finish(&self) -> Result<(), Fault> {
+        if self.failed { return Err(Fault::State); }
         if !self.head.is_empty() { return Err(Fault::Truncated); }
         if !self.eof && self.remaining != 0 { return Err(Fault::ShortBody(self.kind)); }
         if !self.runs.is_empty() { return Err(Fault::ShortBody(MDAT)); }

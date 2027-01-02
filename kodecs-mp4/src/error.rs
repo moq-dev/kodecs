@@ -95,6 +95,7 @@ pub type Result<T> = core::result::Result<T, Error>;
 impl Error {
 	pub(crate) fn fault(value: Fault) -> Self {
 		match value {
+			Fault::State => Self::State,
 			Fault::Truncated => Self::Eof,
 			Fault::ShortBody(kind) => Self::Truncated(kind.into()),
 			Fault::Invalid(kind) => Self::Invalid(kind.into()),

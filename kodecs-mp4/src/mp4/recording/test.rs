@@ -399,3 +399,31 @@ fn recording_and_repair_refuse_encryption_and_auxiliary_data() {
 		assert!(matches!(repair(&file, &[]), Err(Error::Unsupported(k)) if k.as_bytes() == *kind));
 	}
 }
+
+// Compare the native command array to the previous Rust operation sequence,
+// including every durability barrier (contents alone cannot detect a lost sync).
+#[test]
+fn recording_operations_match_the_durable_write_order() {
+	use Operation::{Sync, Truncate, Write};
+	for reopen in [false, true] {
+		for kept in [false, true] {
+			let plan = Finish(api::Finish {
+				offset: 123,
+				tail: b"trailer".to_vec(),
+				reserved: 16,
+				mdat: b"\0\0\0\x01mdat\0\0\0\0\0\0\0k".to_vec(),
+				reopen,
+				kept,
+			});
+			let mut expected = Vec::new();
+			if reopen {
+				expected.extend([Write(16, b"\0\0\0\x10free"), Sync]);
+			}
+			if !kept {
+				expected.extend([Truncate(123), Sync, Write(123, b"trailer")]);
+			}
+			expected.extend([Write(24, b"\0\0\0\0\0\0\0k"), Sync, Write(16, b"\0\0\0\x01mdat"), Sync]);
+			assert_eq!(plan.operations().collect::<Vec<_>>(), expected);
+		}
+	}
+}

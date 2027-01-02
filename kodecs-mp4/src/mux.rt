@@ -9,8 +9,9 @@ pub fn put(out: &mut Vec<u8>, n: u32) -> Result<(), Fault> { append(out, &n.to_b
 
 #[derive(Clone, Copy, Drop)]
 pub struct Row {
-    pub fields: RunSample,
-    pub bytes: u32,
+    pub duration: Option<u32>,
+    pub composition: Option<i64>,
+    pub bytes: usize,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -20,6 +21,7 @@ pub struct Run {
     pub base: u64,
     pub defaults: Defaults,
     pub first_flags: Option<u32>,
+    pub explicit_sizes: bool,
 }
 
 fn shape(s: RunSample) -> u32 {
@@ -42,12 +44,31 @@ pub struct Written {
     pub next_dts: u64,
 }
 
-pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fault> {
+// Check both before the adapter reserves rows and for native callers.
+pub fn check_run(count: usize, per_sample: Option<&[u32]>, limits: Limits) -> Result<(), Fault> {
+    if count as u64 > limits.samples { return Err(Fault::FragmentLimit(count as u64)); }
+    if let Some(column) = per_sample {
+        if column.len() != count { return Err(Fault::Invalid(TRUN)); }
+    }
+    Ok(())
+}
+
+fn fields(row: Row, explicit: bool, per_sample: Option<&[u32]>, i: usize) -> Result<RunSample, Fault> {
+    let bytes = u32::try_from(row.bytes).map_err(|_| Fault::TooLarge(MDAT))?;
+    let flags = match per_sample {
+        Some(column) => Some(*column.get(i).ok_or(Fault::Invalid(TRUN))?),
+        None => None,
+    };
+    Ok(RunSample { size: if explicit { Some(bytes) } else { None },
+                   duration: row.duration, composition: row.composition, flags })
+}
+
+pub fn fragment(info: Run, rows: Vec<Row>, per_sample: Option<&[u32]>, limits: Limits) -> Result<Written, Fault> {
+    check_run(rows.len(), per_sample, limits)?;
     if info.id == 0 { return Err(Fault::Invalid(TFHD)); }
     let count = u32::try_from(rows.len()).map_err(|_| Fault::TooLarge(TRUN))?;
-    if count as u64 > limits.samples { return Err(Fault::TooLarge(TRUN)); }
     let mut flags = 1u32;
-    if !rows.is_empty() { flags = shape(rows[0].fields); }
+    if !rows.is_empty() { flags = shape(fields(rows[0], info.explicit_sizes, per_sample, 0)?); }
     if info.first_flags.is_some() && (flags & 0x400 != 0 || count == 0) { return Err(Fault::Invalid(TRUN)); }
     let defaults = Values {
         duration: info.defaults.duration.unwrap_or(0),
@@ -60,15 +81,15 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
     let mut signed = false;
     let mut wide = false;
     let mut n = count;
-    for row in rows.iter() {
-        let s = row.fields;
+    for (i, row) in rows.iter().enumerate() {
+        let s = fields(*row, info.explicit_sizes, per_sample, i)?;
         if shape(s) != flags { return Err(Fault::Invalid(TRUN)); }
         n = n.checked_sub(1).ok_or(Fault::Invalid(TRUN))?;
         if s.size.is_none() && info.defaults.size.is_none() { return Err(Fault::Invalid(TRUN)); }
         let value = resolve(s, defaults, next_dts)?;
         if value.size == 0 { return Err(Fault::EmptySample); }
         if s.duration == Some(0) && n != 0 { return Err(Fault::MissingDuration); }
-        if value.size != row.bytes { return Err(Fault::Invalid(MDAT)); }
+        if value.size as usize != row.bytes { return Err(Fault::Invalid(MDAT)); }
         payload = payload.checked_add(row.bytes as u64).ok_or(Fault::TooLarge(MDAT))?;
         if payload > limits.media { return Err(Fault::TooLarge(MDAT)); }
         next_dts = value.end;
@@ -127,8 +148,8 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
     put(&mut out, count)?;
     append(&mut out, &offset.to_be_bytes())?;
     optional(&mut out, info.first_flags)?;
-    for row in rows.iter() {
-        let s = row.fields;
+    for (i, row) in rows.iter().enumerate() {
+        let s = fields(*row, info.explicit_sizes, per_sample, i)?;
         optional(&mut out, s.duration)?;
         optional(&mut out, s.size)?;
         optional(&mut out, s.flags)?;

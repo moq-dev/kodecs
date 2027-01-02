@@ -59,6 +59,7 @@ impl<'a> TrunView<'a> {
 	pub(crate) fn iter(self) -> impl Iterator<Item = Result<api::RunSample>> + 'a {
 		(0..self.0.count).map(move |i| api::sample(self.0, i).map_err(Error::fault))
 	}
+	#[cfg(test)]
 	pub(crate) fn count(self) -> u32 {
 		self.0.count
 	}

@@ -79,7 +79,7 @@ fn filters_move_and_restart() {
 	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
 	let mut dsp = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
 	dsp.process_render(&[&[0.25; 160]]).unwrap();
-	let echo = dsp.echo.as_mut().unwrap();
+	let echo = &mut dsp.echo;
 	echo.paths[0].shift(2);
 	echo.cancellers[0].restart(&mut echo.paths);
 	// It has yet to learn an echo.
@@ -163,5 +163,164 @@ fn canceller_starts_over_after_an_overflow() {
 			}
 		}
 		assert!(found, "{bad}: the echo was not found again");
+	}
+}
+
+// The previous Rust driver is the oracle for ordering, state and telemetry.
+// Each generated kernel is called separately, as it was before the port.
+impl EchoStage {
+	/// Record one valid frame of render.
+	fn hear(&mut self, input: &[&[f32]]) -> Result<(), Error> {
+		let mut scratch = [0.0; 480];
+		for (plane, (bank, render)) in input.iter().zip(self.banks.iter_mut().zip(&mut self.renders)) {
+			let bands = &mut scratch[..plane.len()];
+			kernel(api::analyze(plane, bands, &mut bank.analysis, false))?;
+			kernel(render.push(&bands[..160]))?;
+		}
+		Ok(())
+	}
+
+	/// Cancel one frame in place, whose channels have `n` samples each in contiguous bands.
+	fn cancel(&mut self, bands: &mut [f32], n: usize, clipped: [bool; 2]) -> Result<(), Error> {
+		let healthy = self.cancellers.iter().any(Canceller::healthy);
+		let alignment = self.aligners[0].align(&self.renders, bands, n, healthy);
+		for render in &mut self.renders {
+			render.view(alignment.end);
+		}
+		if alignment.shift != 0 {
+			for path in &mut self.paths {
+				path.shift(alignment.shift);
+			}
+		}
+		let paths = self.paths.chunks_exact_mut(self.renders.len());
+		let channels = bands.chunks_exact_mut(n).zip(clipped);
+		for ((canceller, paths), (bands, clipped)) in self.cancellers.iter_mut().zip(paths).zip(channels) {
+			if alignment.reset {
+				canceller.restart(paths);
+			}
+			kernel(canceller.cancel(paths, &self.renders, bands, clipped))?;
+		}
+		Ok(())
+	}
+
+	/// Everything but whether the limiter saturated.
+	fn measure(&self) -> Telemetry {
+		let mut telemetry = Telemetry {
+			delay_ms: self.aligners[0].lag() as f32 / 16.0,
+			..Telemetry::default()
+		};
+		let (mut capture, mut residual, mut echo, mut render) = (0.0, 0.0, 0.0, 0.0);
+		for canceller in &self.cancellers {
+			let levels = canceller.levels();
+			capture += levels.capture;
+			residual += levels.residual;
+			echo += levels.echo;
+			render += levels.render;
+			telemetry.echo_saturated |= levels.saturated;
+		}
+		if echo > 0.0 {
+			telemetry.erle_db = decibels(capture, residual);
+			telemetry.echo_return_loss_db = decibels(render, echo);
+		}
+		telemetry
+	}
+}
+
+#[test]
+fn pipeline_matches_rust_driver() {
+	let rates = [FrameRate::Khz16, FrameRate::Khz32, FrameRate::Khz48];
+	let mut seed = 19_u32;
+	let mut random = || {
+		seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+		seed as i32 as f32 / 2147483648.0
+	};
+	for mask in 0..32 {
+		let layout = |i: usize| {
+			Stream::new(
+				rates[i % 3],
+				if i.is_multiple_of(2) {
+					Channels::Mono
+				} else {
+					Channels::Stereo
+				},
+			)
+		};
+		let render = layout(mask / 2);
+		let capture = layout(mask / 4);
+		let mut config = Config::render(render).capture(capture);
+		config.high_pass = mask & 1 != 0;
+		config.echo_cancellation = mask & 2 != 0;
+		config.noise_suppression = mask & 4 != 0;
+		config.agc = mask & 8 != 0;
+		config.limiter = mask & 16 != 0;
+		let mut processor = AudioProcessor::new(config).unwrap();
+		let mut echo = config
+			.echo_cancellation
+			.then(|| EchoStage::new(render, capture.channels).unwrap());
+		let mut banks = [BandSplitter::new(capture.rate), BandSplitter::new(capture.rate)];
+		let mut noise = [NoiseSuppressor::new(), NoiseSuppressor::new()];
+		let mut gain = Agc2::new();
+		let mut limiter = Limiter::new(capture.rate, capture.channels);
+		let n = capture.rate.frame_samples();
+		let count = capture.channels.count();
+		for _ in 0..3 {
+			let mut playback = [[0.0; 480]; 2];
+			let mut want = [[0.0; 480]; 2];
+			for x in playback.as_flattened_mut().iter_mut().chain(want.as_flattened_mut()) {
+				*x = random();
+			}
+			let r = render.rate.frame_samples();
+			let inputs = [&playback[0][..r], &playback[1][..r]];
+			let input = &inputs[..render.channels.count()];
+			processor.process_render(input).unwrap();
+			if let Some(e) = &mut echo {
+				e.hear(input).unwrap();
+			}
+			let mut got = want;
+			let [l, r] = &mut got;
+			let actual = processor
+				.process_capture(&mut [&mut l[..n], &mut r[..n]][..count])
+				.unwrap();
+			if config.high_pass || config.noise_suppression || echo.is_some() {
+				let mut scratch = [0.0; 960];
+				let bands = &mut scratch[..n * count];
+				for (i, channel) in bands.chunks_exact_mut(n).enumerate() {
+					banks[i].analyze(&want[i][..n], channel, config.high_pass).unwrap();
+				}
+				if let Some(e) = &mut echo {
+					e.cancel(bands, n, [api::clips(&want[0][..n]), api::clips(&want[1][..n])])
+						.unwrap();
+				}
+				for (i, channel) in bands.chunks_exact_mut(n).enumerate() {
+					if config.noise_suppression {
+						noise[i].apply(capture.rate, channel).unwrap();
+					}
+					banks[i].combine(channel, &mut want[i][..n]).unwrap();
+				}
+			}
+			let mut expected = echo.as_ref().map(EchoStage::measure).unwrap_or_default();
+			let [left, right] = &mut want;
+			if config.agc {
+				gain.process(&mut [&mut left[..n], &mut right[..n]][..count]).unwrap();
+			}
+			if config.limiter {
+				let mut silence = [0.0; 480];
+				let other = if count == 1 { &mut silence } else { right };
+				for (l, r) in left[..n]
+					.chunks_exact_mut(n / 10)
+					.zip(other[..n].chunks_exact_mut(n / 10))
+				{
+					expected.saturated |= api::limit(l, r, &mut limiter.state);
+				}
+			}
+			assert_eq!(actual, expected, "stages {mask}");
+			assert!(
+				got.as_flattened()
+					.iter()
+					.zip(want.as_flattened())
+					.all(|(a, b)| a.to_bits() == b.to_bits()),
+				"stages {mask}"
+			);
+		}
 	}
 }

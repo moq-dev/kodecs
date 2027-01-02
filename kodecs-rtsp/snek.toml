@@ -5,13 +5,18 @@ no-interp-reason = "The typed API has no byte-input driver yet. Cargo tests and 
 test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7"]
 exports = [
+  "kodecs_rtsp::request::digest",
+  "kodecs_rtsp::auth::header_value",
+  "kodecs_rtsp::base64::decode",
+  "kodecs_rtsp::base64::encode",
   "kodecs_rtsp::rtp::impl-Receiver::new",
   "kodecs_rtsp::rtp::impl-Receiver::rtp",
   "kodecs_rtsp::rtp::impl-Receiver::rtcp",
   "kodecs_rtsp::rtp::impl-Receiver::ignored",
   "kodecs_rtsp::auth::challenge",
   "kodecs_rtsp::sdp::describe",
-  "kodecs_rtsp::sdp::aac_format",
+  "kodecs_rtsp::sdp::impl-Description::begin",
+  "kodecs_rtsp::sdp::impl-Description::pop",
   "kodecs_rtsp::sdp::content_base",
   "kodecs_rtsp::session::impl-Driver::new",
   "kodecs_rtsp::session::impl-Driver::request",

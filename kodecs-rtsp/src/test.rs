@@ -1176,3 +1176,161 @@ proptest::proptest! {
 		prop_assert_eq!(observe(session(), &wire, &sizes), observe(session(), &wire, &[usize::MAX]));
 	}
 }
+
+// Run the same two passes as Session for the RFC examples, whose method is HTTP GET.
+impl Credentials {
+	fn authorization(&self, c: &api::Challenge, method: &str, uri: &str, nc: u32) -> String {
+		let write = |out: &mut [u8], scratch: &mut [u8]| {
+			api::header_value(
+				c.clone(),
+				self.login(),
+				method.as_bytes(),
+				uri.as_bytes(),
+				nc,
+				out,
+				scratch,
+			)
+			.unwrap()
+		};
+		let (size, workspace) = write(&mut [], &mut []);
+		let mut output = vec![0; size];
+		assert_eq!(write(&mut output, &mut vec![0; workspace]), (size, workspace));
+		String::from_utf8(output).unwrap()
+	}
+}
+
+fn digest<const N: usize>(data: &[u8]) -> [u8; N] {
+	let mut message = data.to_vec();
+	message.resize((data.len() + 9).div_ceil(64) * 64, 0x55);
+	let mut raw = [0; N];
+	api::digest(&mut message, data.len(), N == 32, &mut raw).unwrap();
+	raw
+}
+
+#[test]
+fn published_hash_vectors() {
+	// RFC 1321 appendix A.5 and FIPS 180-4 / NIST SHA-256 example.
+	assert_eq!(
+		digest::<16>(b"abc"),
+		[
+			0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72
+		]
+	);
+	assert_eq!(
+		digest::<32>(b"abc"),
+		[
+			0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03,
+			0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+		]
+	);
+}
+
+proptest! {
+	#[test]
+	fn native_credentials_match_rust_oracles(data in proptest::collection::vec(any::<u8>(),0..512)) {
+		use base64::{Engine as _,engine::general_purpose::{STANDARD,STANDARD_NO_PAD}};
+		use md5::{Digest,Md5};
+		use sha2::Sha256;
+		prop_assert_eq!(digest::<16>(&data), <[u8;16]>::from(Md5::digest(&data)));
+		prop_assert_eq!(digest::<32>(&data), <[u8;32]>::from(Sha256::digest(&data)));
+		let padded = STANDARD.encode(&data);
+		let mut encoded = vec![0;padded.len()];
+		api::encode(&data, &mut encoded).unwrap();
+		prop_assert_eq!(encoded, padded.as_bytes());
+		for bytes in [padded.as_bytes(), padded.trim_end_matches('=').as_bytes(), &data] {
+			let oracle = if bytes.ends_with(b"=") { STANDARD } else { STANDARD_NO_PAD };
+			prop_assert_eq!(api::decode(bytes).unwrap(), oracle.decode(bytes).ok());
+		}
+	}
+}
+
+#[test]
+fn session_short_buffers_do_not_commit_sequence_or_nonce() {
+	let mut driver = api::Driver::new("rtsp://camera/live", true).unwrap();
+	let credentials = Credentials::new("name", "pw", "cnonce").unwrap();
+	let login = Some(credentials.login());
+	let (n, _) = driver.request(0, login, &mut [], &mut []).unwrap().unwrap();
+	driver.request(0, login, &mut vec![0; n], &mut []).unwrap();
+	let challenge =
+		b"RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest realm=r, nonce=n, qop=auth\r\n\r\n";
+	assert_eq!(driver.receive(0, challenge).unwrap().0, challenge.len());
+	let (n, workspace) = driver.request(0, login, &mut [], &mut []).unwrap().unwrap();
+	let mut output = vec![0; n];
+	let mut scratch = vec![0; workspace];
+	assert!(driver.request(0, login, &mut output[..n - 1], &mut scratch).is_err());
+	assert!(
+		driver
+			.request(0, login, &mut output, &mut scratch[..workspace - 1])
+			.is_err()
+	);
+	assert_eq!(
+		driver.request(0, login, &mut output, &mut scratch),
+		Ok(Some((n, workspace)))
+	);
+	let text = str::from_utf8(&output).unwrap();
+	assert!(text.contains("\r\nCSeq: 2\r\n"));
+	assert!(text.contains("qop=auth, nc=00000001,"));
+	assert_eq!(driver.request(0, login, &mut [], &mut []), Ok(None));
+}
+
+// Retain the old Rust join/hash/quote algorithm as an independent wire oracle.
+proptest! {
+	#[test]
+	fn authorization_matches_rust(
+		user in "[a-zA-Z0-9é\\\\\"]{0,30}",
+		password in "[ -~]{0,100}",
+		cnonce in "[ -~]{1,20}",
+		algo in prop::sample::select(vec!["Basic", "MD5", "SHA-256", "MD5-sess", "SHA-256-sess"]),
+		auth in any::<bool>(),
+		nc in any::<u32>(),
+	) {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		use md5::{Digest, Md5};
+		use sha2::Sha256;
+		use std::fmt::Write as _;
+		let credentials = Credentials::new(&user, &password, &cnonce).unwrap();
+		let uri = "rtsp://cam/stream?channel=1";
+		let (challenge, expected) = if algo == "Basic" {
+			("Basic realm=r".to_owned(), format!("Basic {}",STANDARD.encode(format!("{user}:{password}"))))
+		} else {
+			let hex = |data: &[u8]| {
+				let mut result = String::new();
+				for b in data {
+					write!(result, "{b:02x}").unwrap();
+				}
+				result
+			};
+			let hash = |s: &str| if algo.starts_with("SHA-256") {
+				hex(&Sha256::digest(s))
+			} else {
+				hex(&Md5::digest(s))
+			};
+			let sess = algo.ends_with("-sess");
+			let mut ha1 = hash(&format!("{user}:r:{password}"));
+			if sess { ha1 = hash(&format!("{ha1}:n:{cnonce}")); }
+			let ha2 = hash(&format!("DESCRIBE:{uri}"));
+			let response = if auth {
+				hash(&format!("{ha1}:n:{nc:08x}:{cnonce}:auth:{ha2}"))
+			} else {
+				hash(&format!("{ha1}:n:{ha2}"))
+			};
+			let qop = if auth { ", qop=auth" } else { "" };
+			let mut header = format!(r#"Digest username={user:?}, realm="r", nonce="n", uri="{uri}", algorithm={algo}, response="{response}""#);
+			if auth { write!(&mut header, ", qop=auth, nc={nc:08x}").unwrap(); }
+			if auth || sess { write!(&mut header, ", cnonce={cnonce:?}").unwrap(); }
+			(format!("Digest realm=r, nonce=n, algorithm={algo}{qop}"), header)
+		};
+		let c = api::challenge(&challenge).unwrap();
+		prop_assert_eq!(credentials.authorization(&c, "DESCRIBE", uri, nc), expected);
+	}
+}
+
+#[test]
+fn session_basic_challenge_writes_the_standard_alphabet_and_padding() {
+	let c = api::challenge("Basic realm=camera").unwrap();
+	let credentials = Credentials::new("user", "pw", "c").unwrap();
+	assert_eq!(
+		credentials.authorization(&c, "DESCRIBE", "rtsp://cam/", 1),
+		"Basic dXNlcjpwdw=="
+	);
+}

@@ -1,0 +1,170 @@
+//! Ten-millisecond transactions. Check both channels, including the last sample,
+//! before changing any history. All large state is lent by the caller.
+use crate::adapt::Path;
+use crate::agc2::Controller;
+use crate::align::Aligner;
+use crate::bank::{analyze, synthesize};
+use crate::echo::{Canceller, clips};
+use crate::lanes::{real, sample};
+use crate::limiter::limit;
+use crate::ns::Suppressor;
+use crate::render::Render;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Invalid { Channels, Length, NonFinite, OutOfRange }
+
+// Compare magnitudes as unsigned bits, including signaling NaNs and signed zero.
+pub fn validate(frame: &[f32], n: usize, limit: f32) -> Result<(), Invalid> {
+    if frame.len() != n { return Err(Invalid::Length); }
+    let bound = limit.to_bits();
+    for x in frame {
+        let magnitude = x.to_bits() & 0x7fffffff;
+        if magnitude >= 0x7f800000 { return Err(Invalid::NonFinite); }
+        if magnitude > bound { return Err(Invalid::OutOfRange); }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Layout {
+    pub samples: usize,
+    pub channels: usize,
+}
+
+// Echo suppression and AGC multiply energies. Even unscaled 16-bit PCM fits.
+const POWER_LIMIT: f32 = 65536.0;
+
+pub fn planes(layout: Layout, count: usize, left: &[f32], right: &[f32], limit: f32) -> Result<(), Invalid> {
+    if count != layout.channels || (count != 1 && count != 2) { return Err(Invalid::Channels); }
+    let n = layout.samples;
+    if n != 160 && n != 320 && n != 480 { return Err(Invalid::Length); }
+    validate(left, n, limit)?;
+    validate(right, if count == 2 { n } else { 0 }, limit)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Bank {
+    pub analysis: [f32; 193],
+    pub synthesis: [f32; 189],
+}
+
+pub fn process_render(layout: Layout, count: usize, left: &[f32], right: &[f32],
+                      banks: &mut [Bank], renders: &mut [Render]) -> Result<(), Invalid> {
+    planes(layout, count, left, right, POWER_LIMIT)?;
+    if renders.is_empty() { return Ok(()); }
+    if banks.len() != count || renders.len() != count { return Err(Invalid::Channels); }
+    let mut scratch = [0.0; 480];
+    let bands = scratch.get_mut(..layout.samples).ok_or(Invalid::Length)?;
+    for i in 0..count {
+        let plane = if i == 0 { left } else { right };
+        if !analyze(plane, bands, &mut banks[i].analysis, false) { return Err(Invalid::Length); }
+        if !renders[i].push(bands.get(..160).ok_or(Invalid::Length)?) { return Err(Invalid::Length); }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Stages {
+    pub layout: Layout,
+    pub high_pass: bool,
+    pub noise: bool,
+    pub strength: f32,
+    pub agc: bool,
+    pub target: f32,
+    pub limiter: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Meters {
+    pub lag: u32,
+    pub capture: f32,
+    pub residual: f32,
+    pub echo: f32,
+    pub render: f32,
+    pub echo_saturated: bool,
+    pub saturated: bool,
+}
+
+fn cancel(bands: &mut [f32], n: usize, clipped: [bool; 2], renders: &mut [Render],
+          aligner: &mut Aligner, cancellers: &mut [Canceller], paths: &mut [Path], meters: &mut Meters) -> Result<(), Invalid> {
+    let healthy = cancellers.iter().any(|c| c.healthy());
+    let alignment = aligner.align(renders, bands, n, healthy);
+    for render in renders.iter_mut() { render.view(alignment.end); }
+    if alignment.shift != 0 {
+        for path in paths.iter_mut() { path.shift(alignment.shift); }
+    }
+    let width = renders.len();
+    for (i, c) in cancellers.iter_mut().enumerate() {
+        let start = i.checked_mul(width).ok_or(Invalid::Channels)?;
+        let row = paths.get_mut(start..start.saturating_add(width)).ok_or(Invalid::Channels)?;
+        let at = i.checked_mul(n).ok_or(Invalid::Length)?;
+        let channel = bands.get_mut(at..at.saturating_add(n)).ok_or(Invalid::Length)?;
+        if alignment.reset { c.restart(row); }
+        if !c.cancel(row, renders, channel, *clipped.get(i).ok_or(Invalid::Channels)?) { return Err(Invalid::Length); }
+        let levels = c.levels();
+        meters.capture = sample(real(meters.capture) + real(levels.capture));
+        meters.residual = sample(real(meters.residual) + real(levels.residual));
+        meters.echo = sample(real(meters.echo) + real(levels.echo));
+        meters.render = sample(real(meters.render) + real(levels.render));
+        meters.echo_saturated |= levels.saturated;
+    }
+    meters.lag = aligner.lag();
+    Ok(())
+}
+
+pub fn limit_frame(left: &mut [f32], right: &mut [f32], state: &mut [f32]) -> Result<bool, Invalid> {
+    let n = left.len();
+    if (n != 160 && n != 320 && n != 480) || (!right.is_empty() && right.len() != n) || state.len() != 98 {
+        return Err(Invalid::Length);
+    }
+    let mut silence = [0.0; 480];
+    let other = if right.is_empty() { &mut silence[..n] } else { right };
+    let block = n / 10;
+    let mut saturated = false;
+    for i in 0..10_usize {
+        let start = i * block;
+        let end = start + block;
+        let l = left.get_mut(start..end).ok_or(Invalid::Length)?;
+        let r = other.get_mut(start..end).ok_or(Invalid::Length)?;
+        saturated |= limit(l, r, state);
+    }
+    Ok(saturated)
+}
+
+pub fn process_capture(stages: Stages, count: usize, left: &mut [f32], right: &mut [f32],
+                       banks: &mut [Bank], renders: &mut [Render], aligners: &mut [Aligner],
+                       cancellers: &mut [Canceller], paths: &mut [Path], suppressors: &mut [Suppressor],
+                       controller: &mut Controller, limiter: &mut [f32]) -> Result<Meters, Invalid> {
+    planes(stages.layout, count, left, right, POWER_LIMIT)?;
+    let n = stages.layout.samples;
+    let echo = !aligners.is_empty();
+    if banks.len() < count || suppressors.len() < count || limiter.len() != 98 { return Err(Invalid::Channels); }
+    if echo && (renders.is_empty() || renders.len() > 2 || cancellers.len() != count ||
+            paths.len() != count.saturating_mul(renders.len())) { return Err(Invalid::Channels); }
+    let mut meters = Meters { lag: 0, capture: 0.0, residual: 0.0, echo: 0.0, render: 0.0,
+                              echo_saturated: false, saturated: false };
+    // The bank adds delay and ripple, so bypass it unless a stage needs bands.
+    if stages.high_pass || echo || stages.noise {
+        let mut scratch = [0.0; 960];
+        let bands = scratch.get_mut(..n.saturating_mul(count)).ok_or(Invalid::Length)?;
+        for i in 0..count {
+            let plane = if i == 0 { &left[..] } else { &right[..] };
+            let start = i.saturating_mul(n);
+            let channel = bands.get_mut(start..start.saturating_add(n)).ok_or(Invalid::Length)?;
+            if !analyze(plane, channel, &mut banks[i].analysis, stages.high_pass) { return Err(Invalid::Length); }
+        }
+        if let Some(aligner) = aligners.first_mut() {
+            cancel(bands, n, [clips(left), clips(right)], renders, aligner, cancellers, paths, &mut meters)?;
+        }
+        for i in 0..count {
+            let plane = if i == 0 { &mut left[..] } else { &mut right[..] };
+            let start = i.saturating_mul(n);
+            let channel = bands.get_mut(start..start.saturating_add(n)).ok_or(Invalid::Length)?;
+            if stages.noise && !suppressors[i].suppress(channel, stages.strength) { return Err(Invalid::Length); }
+            if !synthesize(channel, plane, &mut banks[i].synthesis) { return Err(Invalid::Length); }
+        }
+    }
+    if stages.agc && !controller.level(left, right, stages.target) { return Err(Invalid::Length); }
+    if stages.limiter { meters.saturated = limit_frame(left, right, limiter)?; }
+    Ok(meters)
+}

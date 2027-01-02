@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod edit;
 pub mod sample;
 pub mod index;
+pub mod file;
 pub mod stream;
 pub mod mux;
 pub mod text;

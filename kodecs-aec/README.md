@@ -145,8 +145,9 @@ resampler alone can't, so it is not transparent in the top 1 kHz of a 16 kHz str
 The numerical kernels in `src/*.rt`, the echo canceller among them, are translated by
 `snek`. Rattle proves that they never panic, so that every index and integer operation
 is in range, and that they terminate. It proves nothing about how well they cancel, nor
-that a float is finite. The Rust shell has no `unsafe` code. It checks the frame
-contract and finite inputs, and changes nothing on an error.
+that a float is finite. The native pipeline checks the shape and values of every
+plane before changing stream state. The safe Rust adapter owns the storage and
+reports `Error::OutOfMemory` if echo cancellation setup fails.
 
 What the canceller achieves is tested instead, in synthetic rooms: convergence, double
 talk, stereo, distortion and clipping, delays that jump, and clocks that drift. Noise

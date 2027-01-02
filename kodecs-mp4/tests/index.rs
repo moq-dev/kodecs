@@ -877,3 +877,64 @@ fn random_files_match_the_model() {
 	}
 	assert!(shown > 20_000, "{shown}");
 }
+
+// The previous Rust driver asked for all headers, then the movie, then each
+// fragment in file order. Model those requests from the independent box builder.
+#[test]
+fn seek_order_and_inspection_match_the_file_layout() {
+	for seed in 1..=128 {
+		let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed));
+		let mut file = Vec::new();
+		let mut headers = Vec::new();
+		let mut fragments = Vec::new();
+		let mut movie = 0..0;
+		let mut samples = Vec::new();
+		let count = rng.below(9);
+		let position = rng.below(count + 1);
+		let timescale = 1 + rng.below(90_000);
+		for i in 0..=count {
+			headers.push(file.len());
+			if i == position {
+				let start = file.len();
+				file.extend(moov(timescale, &[Track::audio(0)], &[[1, 1, 100, SIZE, 0]]));
+				movie = start..file.len();
+				continue;
+			}
+			file.extend(boxed(b"free", &vec![0; rng.below(32) as usize]));
+			let start = file.len();
+			headers.push(start);
+			let n = 1 + rng.below(8);
+			let offset = append(&mut file, n, None);
+			let end = offset as usize - 8;
+			headers.push(end);
+			fragments.push(start..end);
+			samples.extend((0..n).map(|i| offset + u64::from(i * SIZE)));
+			let fragment = kodecs_mp4::Fragment::parse(&file[start..end]).unwrap();
+			let tracks = fragment.tracks().collect::<Result<Vec<_>>>().unwrap();
+			assert_eq!(tracks.len(), 1);
+			assert_eq!(tracks[0].sample_count, u64::from(n));
+			assert_eq!(tracks[0].defaults.id, 1);
+		}
+		let init = kodecs_mp4::Init::parse(&file[movie.clone()]).unwrap();
+		assert_eq!(init.timescale, timescale);
+		let track = init.tracks().next().unwrap().unwrap();
+		assert_eq!(track.encoded(), Track::audio(0).trak());
+		let mut reader = Indexer::new(file.len() as u64);
+		let ranges = headers
+			.into_iter()
+			.map(|at| at..(at + 16).min(file.len()))
+			.chain([movie])
+			.chain(fragments);
+		for range in ranges {
+			assert_eq!(
+				reader.next_range(),
+				Some(range.start as u64..range.end as u64),
+				"seed {seed}"
+			);
+			reader.push(&file[range]).unwrap();
+		}
+		assert_eq!(reader.next_range(), None);
+		let index = reader.finish().unwrap();
+		assert_eq!(offsets(&index.tracks[0].samples), samples);
+	}
+}

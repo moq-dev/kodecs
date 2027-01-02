@@ -2,6 +2,7 @@
 
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Fault {
+    State,
     Truncated,
     ShortBody(u32),
     Invalid(u32),

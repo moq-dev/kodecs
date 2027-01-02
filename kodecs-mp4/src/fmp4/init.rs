@@ -66,19 +66,11 @@ pub struct InitTrack<'a> {
 impl Mux {
 	/// Synthesize an initialization segment with one opaque sample entry per track.
 	pub fn init(brands: Brands<'_>, tracks: &[InitTrack<'_>], mut emit: impl FnMut(&[u8])) -> Result<()> {
-		let mut raw = Vec::new();
-		let len = brands
-			.compatible
-			.len()
-			.checked_mul(4)
-			.and_then(|len| len.checked_add(8))
-			.ok_or(Error::OutputOverflow)?;
-		raw.try_reserve_exact(len).map_err(|_| Error::OutputOverflow)?;
-		raw.extend_from_slice(&brands.major.as_bytes());
-		raw.extend_from_slice(&brands.minor.to_be_bytes());
-		for brand in brands.compatible {
-			raw.extend_from_slice(&brand.as_bytes());
-		}
+		let mut compatible = Vec::new();
+		compatible
+			.try_reserve_exact(brands.compatible.len())
+			.map_err(|_| Error::OutOfMemory)?;
+		compatible.extend(brands.compatible.iter().copied().map(u32::from));
 		let mut native = Vec::new();
 		native.try_reserve(tracks.len()).map_err(|_| Error::OutputOverflow)?;
 		for track in tracks {
@@ -104,7 +96,7 @@ impl Mux {
 				media_start: track.media_start,
 			});
 		}
-		let bytes = api::init(&raw, native).map_err(Error::fault)?;
+		let bytes = api::init(brands.major.into(), brands.minor, &compatible, native).map_err(Error::fault)?;
 		emit(&bytes);
 		Ok(())
 	}

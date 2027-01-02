@@ -95,3 +95,14 @@ fn frame_contract() {
 	assert!(mic[15].abs() < 1e-6);
 	assert!(mic[16] > 0.0);
 }
+
+#[test]
+fn one_echo_frame_runs_the_complete_capture_pipeline() {
+	let stream = Stream::new(FrameRate::Khz16, Channels::Mono);
+	let mut processor = AudioProcessor::new(Config::render(stream).capture(stream)).unwrap();
+	let mut capture = [0.0; 160];
+	processor.process_render(&[&capture]).unwrap();
+	let meters = processor.process_capture(&mut [&mut capture]).unwrap();
+	assert_eq!(capture, [0.0; 160]);
+	assert_eq!(meters, Telemetry::default());
+}

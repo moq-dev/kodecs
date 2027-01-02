@@ -40,10 +40,6 @@ migrating H.264/H.265 harnesses (owned by
 
 - linux - run dual-backend (`mir2llvm` + `mir2rs`) Rattle harness suites, Miri, `snek bench --swole`, and `just ci`.
 
-## Required
-
-- [kodecs-mp4-rtsp-aec-remaining](/quest/m2/shrink-rust-shells/kodecs-mp4-rtsp-aec-remaining.md) - moves `kodecs-aec`'s `AudioProcessor` / `dsp.rs` pipeline into `.rt` so the `.rt` AEC harness calls it directly
-
 ## Waiting
 
 - kixel-ai/snek: [kixel-ai/snek#935](https://github.com/kixel-ai/snek/issues/935) (dual-backend `mir2llvm` + `mir2rs` `#[test]`/Miri/SIMD parity runner with `[foreign]` C libraries and `snek bench --swole`) and [kixel-ai/snek#869](https://github.com/kixel-ai/snek/issues/869) (hosted `[foreign]` linking) shipped in a `snek` release pinned in root `snek.toml`; verify with `gh issue view 935 869 -R kixel-ai/snek --json state` and `snek.toml`

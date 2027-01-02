@@ -67,7 +67,8 @@ pub enum Event<'a> {
 /// nonempty run and track defaults. No media survives a call to push.
 /// After any error all calls return [Error::State].
 pub struct Demux {
-	stream: super::Stream,
+	// A callback can unwind, and metadata inspection can reject a raw Stream event.
+	stream: Option<api::Stream>,
 }
 
 impl Default for Demux {
@@ -89,7 +90,7 @@ impl Demux {
 	/// Read with explicit metadata, sample-count and media limits.
 	pub fn with_limits(limits: super::Limits) -> Self {
 		Self {
-			stream: super::Stream::new(limits),
+			stream: Some(api::Stream::new(limits.into(), false)),
 		}
 	}
 
@@ -102,9 +103,7 @@ impl Demux {
 	/// precedes the first sample event for the fragment.
 	pub fn standalone(limits: super::Limits) -> Self {
 		Self {
-			stream: super::Stream {
-				inner: Some(api::Stream::new(limits.into(), true)),
-			},
+			stream: Some(api::Stream::new(limits.into(), true)),
 		}
 	}
 
@@ -113,13 +112,16 @@ impl Demux {
 	/// already retain the defaults. Once defaults are supplied, only tracks
 	/// with supplied defaults are emitted.
 	pub fn set_defaults(&mut self, defaults: crate::Defaults) -> Result<()> {
-		self.stream.set_defaults(defaults)
+		let mut inner = self.stream.take().ok_or(Error::State)?;
+		inner.set_defaults(defaults.into()).map_err(Error::fault)?;
+		self.stream = Some(inner);
+		Ok(())
 	}
 
 	/// Accept any split, including inside headers and samples. Earlier events
 	/// may already have been delivered on error.
 	pub fn push(&mut self, mut input: &[u8], mut emit: impl FnMut(Event<'_>)) -> Result<()> {
-		let mut inner = self.stream.inner.take().ok_or(Error::State)?;
+		let mut inner = self.stream.take().ok_or(Error::State)?;
 		while !input.is_empty() {
 			let (used, signal) = inner.step(input).map_err(Error::fault)?;
 			let (bytes, rest) = input.split_at_checked(used).ok_or(Error::Eof)?;
@@ -139,7 +141,7 @@ impl Demux {
 				}
 			}
 		}
-		self.stream.inner = Some(inner);
+		self.stream = Some(inner);
 		Ok(())
 	}
 
@@ -152,6 +154,6 @@ impl Demux {
 	/// reader.push(b"more", |_| {}).unwrap();
 	/// ```
 	pub fn finish(self) -> Result<()> {
-		self.stream.finish()
+		self.stream.ok_or(Error::State)?.finish().map_err(Error::fault)
 	}
 }

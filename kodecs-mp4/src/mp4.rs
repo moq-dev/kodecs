@@ -10,13 +10,8 @@
 		clippy::arithmetic_side_effects
 	)
 )]
-use crate::{
-	Error, FourCC, Fragment, Result, SampleEntry, api,
-	boxes::{id, required, siblings},
-	fmp4::Limits,
-	inspect::entries,
-};
-use std::{collections::HashMap, ops::Range};
+use crate::{Error, FourCC, Result, SampleEntry, api, fmp4::Limits, inspect::entries};
+use std::ops::Range;
 
 /// The samples of an MP4 file, plain or fragmented.
 ///
@@ -198,75 +193,14 @@ impl core::fmt::Display for UnsupportedEdit {
 ///     Ok(indexer.finish()?)
 /// }
 /// ```
-pub struct Indexer {
-	len: u64,
-	limits: api::Limits,
-	/// The bytes kept of the file's boxes, which `limits.metadata` bounds.
-	kept: u64,
-	step: Step,
-	movie: Option<Range<u64>>,
-	fragments: Vec<Range<u64>>,
-	media: Vec<api::Span>,
-	/// How many more samples the tracks may list.
-	budget: api::Budget,
-	tracks: Vec<(Track, api::Timeline)>,
-	by_id: HashMap<u32, Known>,
-	skipped: Vec<Skipped>,
-}
+pub struct Indexer(api::FileIndex);
 
 impl core::fmt::Debug for Indexer {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 		f.debug_struct("Indexer")
-			.field("len", &self.len)
-			.field("step", &self.step)
+			.field("next_range", &self.next_range())
 			.finish_non_exhaustive()
 	}
-}
-
-/// What the next range holds.
-#[derive(Clone, Copy, Debug)]
-enum Step {
-	/// The header of the box that starts here, or the few bytes after the last box.
-	Header(u64),
-	Movie,
-	/// The fragment of this number, or nothing after the last one.
-	Fragment(usize),
-	/// An error ended the index.
-	Failed,
-}
-
-impl Step {
-	/// The box after the one that ends here, or the movie once the file ends.
-	fn after(end: u64, len: u64) -> Self {
-		if end < len { Self::Header(end) } else { Self::Movie }
-	}
-}
-
-/// What the `moov` says of a track ID.
-#[derive(Default)]
-struct Known {
-	defaults: Option<api::Defaults>,
-	is_declared: bool,
-	/// The place in `tracks`, unless the track is left out.
-	index: Option<usize>,
-}
-
-/// Budget one more value and its heap bytes before allocating either.
-fn reserve<T>(list: &mut Vec<T>, kind: u32, extra: usize, kept: &mut u64, limit: u64) -> Result<()> {
-	charge(kind, size_of::<T>().saturating_add(extra), kept, limit)?;
-	list.try_reserve(1).map_err(|_| Error::OutOfMemory)
-}
-
-fn charge(kind: u32, size: usize, kept: &mut u64, limit: u64) -> Result<()> {
-	let total = u64::try_from(size).unwrap_or(u64::MAX).saturating_add(*kept);
-	if total > limit {
-		return Err(Error::MetadataTooLarge {
-			kind: kind.into(),
-			size: total,
-		});
-	}
-	*kept = total;
-	Ok(())
 }
 
 impl Indexer {
@@ -292,236 +226,63 @@ impl Indexer {
 	/// of all tracks together, which are never more than the file has bytes. `media` bounds the body
 	/// of each `mdat`.
 	pub fn with_limits(len: u64, limits: Limits) -> Self {
-		let limits = api::Limits::from(limits);
-		Self {
-			len,
-			limits,
-			kept: 0,
-			step: Step::after(0, len),
-			movie: None,
-			fragments: Vec::new(),
-			media: Vec::new(),
-			budget: api::Budget::new(len.min(limits.samples)),
-			tracks: Vec::new(),
-			by_id: HashMap::new(),
-			skipped: Vec::new(),
-		}
+		Self(api::FileIndex::new(len, limits.into()))
 	}
 
 	/// The bytes of the file to [`push`](Self::push) next, which is never an empty range, or `None` when it is time to
 	/// [`finish`](Self::finish) or a push failed.
 	pub fn next_range(&self) -> Option<Range<u64>> {
-		match self.step {
-			Step::Header(at) => Some(at..self.len.min(at.saturating_add(16))),
-			Step::Movie => self.movie.clone(),
-			Step::Fragment(number) => self.fragments.get(number).cloned(),
-			Step::Failed => None,
-		}
+		self.0.range().map(|span| span.start..span.end)
 	}
 
 	/// Take the bytes of [`next_range`](Self::next_range), all of them. An error ends the index.
 	pub fn push(&mut self, data: &[u8]) -> Result<()> {
-		let range = self.next_range().unwrap_or_default();
-		self.step = match core::mem::replace(&mut self.step, Step::Failed) {
-			Step::Failed => return Err(Error::State),
-			_ if u64::try_from(data.len()).ok() != range.end.checked_sub(range.start) => return Err(Error::Eof),
-			Step::Header(at) => self.header(at, data)?,
-			Step::Movie => {
-				self.movie(data)?;
-				Step::Fragment(0)
-			}
-			Step::Fragment(number) => {
-				self.fragment(range.start, data)?;
-				Step::Fragment(number.saturating_add(1))
-			}
-		};
-		Ok(())
+		self.0.push(data).map_err(Error::fault)
 	}
 
 	/// The index, or [Error::Eof] if a requested range is still outstanding.
-	pub fn finish(self) -> Result<Index> {
-		if matches!(self.step, Step::Failed) {
-			return Err(Error::State);
-		}
-		if self.next_range().is_some() {
-			return Err(Error::Eof);
-		}
-		if self.movie.is_none() {
-			return Err(Error::Missing(FourCC::new(*b"moov")));
-		}
+	pub fn finish(mut self) -> Result<Index> {
+		let (kept, omitted) = self.0.counts().map_err(Error::fault)?;
 		let mut tracks = Vec::new();
-		tracks
-			.try_reserve_exact(self.tracks.len())
-			.map_err(|_| Error::OutOfMemory)?;
-		for (mut track, timeline) in self.tracks {
-			track.samples = timeline.finish();
-			tracks.push(track);
+		let mut skipped = Vec::new();
+		tracks.try_reserve_exact(kept).map_err(|_| Error::OutOfMemory)?;
+		skipped.try_reserve_exact(omitted).map_err(|_| Error::OutOfMemory)?;
+		for _ in 0..kept {
+			let (track, samples) = self.0.take_track().map_err(Error::fault)?;
+			tracks.push(Track {
+				id: track.id,
+				timescale: track.timescale,
+				handler: track.handler.into(),
+				version: track.version,
+				entry: track.entry,
+				samples,
+				unsupported_edit: track.partial.map(|partial| match partial {
+					api::Partial::NoMedia => UnsupportedEdit::NoMedia,
+					api::Partial::Splice => UnsupportedEdit::Splice,
+					api::Partial::Rate => UnsupportedEdit::Rate,
+					api::Partial::MovieTimescale => UnsupportedEdit::MovieTimescale,
+				}),
+			});
 		}
-		Ok(Index {
-			tracks,
-			skipped: self.skipped,
-		})
-	}
-
-	fn header(&mut self, at: u64, data: &[u8]) -> Result<Step> {
-		let Some(top) = api::top(data, at, self.len).map_err(Error::fault)? else {
-			return Ok(Step::Movie);
-		};
-		let size = top.end.saturating_sub(top.payload);
-		let (kept, limit) = (&mut self.kept, self.limits.metadata);
-		match &top.kind.to_be_bytes() {
-			b"moov" | b"moof" if size > limit => {
-				return Err(Error::MetadataTooLarge {
-					kind: top.kind.into(),
-					size,
-				});
-			}
-			b"mdat" if size > self.limits.media => return Err(Error::TooLarge(top.kind.into())),
-			b"moov" => {
-				if self.movie.replace(at..top.end).is_some() {
-					return Err(Error::Duplicate(top.kind.into()));
-				}
-			}
-			// Read after the moov, which says what tracks they are for.
-			b"moof" => {
-				reserve(&mut self.fragments, top.kind, 0, kept, limit)?;
-				self.fragments.push(at..top.end);
-			}
-			b"mdat" if size > 0 => {
-				let span = api::Span {
-					start: top.payload,
-					end: top.end,
-				};
-				reserve(&mut self.media, top.kind, 0, kept, limit)?;
-				self.media.push(span);
-			}
-			_ => {}
+		for _ in 0..omitted {
+			let track = self.0.take_skipped().map_err(Error::fault)?;
+			skipped.push(Skipped {
+				id: track.id,
+				handler: track.handler.into(),
+				kind: track.kind.map(FourCC::from),
+				reason: match track.reason {
+					api::Skip::Handler => Skip::Handler,
+					api::Skip::Timescale => Skip::Timescale,
+					api::Skip::Descriptions => Skip::Descriptions,
+					api::Skip::Codec => Skip::Codec,
+					api::Skip::External => Skip::ExternalData,
+					api::Skip::EditList => Skip::EditList,
+				},
+			});
 		}
-		Ok(Step::after(top.end, self.len))
-	}
-
-	fn movie(&mut self, data: &[u8]) -> Result<()> {
-		let moov = required(data, None, b"moov")?;
-		let parent = id(b"moov");
-		let mvhd = required(moov, Some(parent), b"mvhd")?;
-		let timescale = api::any_timing(id(b"mvhd"), mvhd).map_err(Error::fault)?.value;
-		let mvex = api::unique(moov, Some(parent), id(b"mvex")).map_err(Error::fault)?;
-		for child in siblings(mvex.unwrap_or_default(), id(b"mvex"), Some(id(b"trex"))) {
-			let defaults = api::defaults(id(b"trex"), child?.body).map_err(Error::fault)?;
-			let known = self.known(defaults.id, id(b"trex"))?;
-			if known.defaults.replace(defaults).is_some() {
-				return Err(Error::Invalid(FourCC::new(*b"trex")));
-			}
-		}
-		for child in siblings(moov, parent, Some(id(b"trak"))) {
-			self.track(child?.body, timescale)?;
-		}
-		Ok(())
-	}
-
-	/// What is known of a track ID, which `kind` may be the first to name.
-	fn known(&mut self, track: u32, kind: u32) -> Result<&mut Known> {
-		if !self.by_id.contains_key(&track) {
-			charge(kind, size_of::<(u32, Known)>(), &mut self.kept, self.limits.metadata)?;
-			self.by_id.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-		}
-		Ok(self.by_id.entry(track).or_default())
-	}
-
-	fn track(&mut self, data: &[u8], movie_timescale: u32) -> Result<()> {
-		let track = api::declare(data, movie_timescale).map_err(Error::fault)?;
-		let trak = id(b"trak");
-		let index = self.tracks.len();
-		let known = self.known(track.id, trak)?;
-		if core::mem::replace(&mut known.is_declared, true) {
-			return Err(Error::Invalid(FourCC::new(*b"tkhd")));
-		}
-		let edit = match track.edit {
-			Ok(edit) => edit,
-			Err(reason) => {
-				let skipped = Skipped {
-					id: track.id,
-					handler: track.handler.into(),
-					kind: track.kind.map(FourCC::from),
-					reason: match reason {
-						api::Skip::Handler => Skip::Handler,
-						api::Skip::Timescale => Skip::Timescale,
-						api::Skip::Descriptions => Skip::Descriptions,
-						api::Skip::Codec => Skip::Codec,
-						api::Skip::External => Skip::ExternalData,
-						api::Skip::EditList => Skip::EditList,
-					},
-				};
-				let limit = self.limits.metadata;
-				reserve(&mut self.skipped, trak, 0, &mut self.kept, limit)?;
-				self.skipped.push(skipped);
-				return Ok(());
-			}
-		};
-		known.index = Some(index);
-		reserve(
-			&mut self.tracks,
-			trak,
-			track.entry.len(),
-			&mut self.kept,
-			self.limits.metadata,
-		)?;
-		let mut timeline = api::Timeline::new(edit, track.handler);
-		let media = api::Media {
-			len: self.len,
-			spans: &self.media,
-		};
-		timeline
-			.list(track.stbl, media, &mut self.budget)
-			.map_err(Error::fault)?;
-		let mut entry = Vec::new();
-		entry
-			.try_reserve_exact(track.entry.len())
-			.map_err(|_| Error::OutOfMemory)?;
-		entry.extend_from_slice(track.entry);
-		let track = Track {
-			id: track.id,
-			timescale: track.timescale,
-			handler: track.handler.into(),
-			unsupported_edit: edit.partial().map(|partial| match partial {
-				api::Partial::NoMedia => UnsupportedEdit::NoMedia,
-				api::Partial::Splice => UnsupportedEdit::Splice,
-				api::Partial::Rate => UnsupportedEdit::Rate,
-				api::Partial::MovieTimescale => UnsupportedEdit::MovieTimescale,
-			}),
-			samples: Vec::new(),
-			entry,
-			version: track.version,
-		};
-		self.tracks.push((track, timeline));
-		Ok(())
-	}
-
-	fn fragment(&mut self, start: u64, data: &[u8]) -> Result<()> {
-		let moof = Fragment::parse(data)?.moof;
-		let media = api::Media {
-			len: self.len,
-			spans: &self.media,
-		};
-		// Without a base offset, the data of a track fragment follows that of the previous one, even
-		// one whose track is left out.
-		let mut end = start;
-		for child in siblings(moof, id(b"moof"), Some(id(b"traf"))) {
-			let traf = child?.body;
-			let (header, time) = api::fragment_track(traf).map_err(Error::fault)?;
-			let base = api::fragment_base(header, start, end);
-			let known = self.by_id.get(&header.id);
-			let defaults = known.and_then(|known| known.defaults);
-			let track = known
-				.and_then(|known| known.index)
-				.and_then(|index| self.tracks.get_mut(index));
-			end = match track {
-				Some((_, timeline)) => timeline.fragment(traf, header, time, defaults, base, media, &mut self.budget),
-				None => api::fragment_end(traf, header, defaults, base),
-			}
-			.map_err(Error::fault)?;
-		}
-		Ok(())
+		tracks.reverse();
+		skipped.reverse();
+		Ok(Index { tracks, skipped })
 	}
 }
 

@@ -1,17 +1,11 @@
 //! Adapt the generated driver to Rust's time, byte and credential types.
 use crate::{
 	Credentials,
-	api::{self, Driver, Request, Signal},
-};
-use base64::{
-	Engine as _,
-	engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+	api::{self, Driver, Signal},
+	auth::Secret,
 };
 use bytes::Bytes;
-use std::{
-	fmt::{self, Write},
-	time::Duration,
-};
+use std::{fmt, time::Duration};
 
 pub use crate::api::Error;
 
@@ -110,6 +104,7 @@ pub struct Stream {
 	control: String,
 	fmtp: String,
 	codec: Codec,
+	format: Option<api::Format>,
 }
 
 impl Stream {
@@ -156,15 +151,9 @@ impl Stream {
 	/// Get a supported track from standalone SDP. For a live session, use
 	/// [`Event::Setup`] to know when the server has accepted the track.
 	pub fn track(&self) -> Option<Track> {
-		let format = match &self.codec {
-			Codec::H264 { .. } => api::Format::Avc,
-			Codec::H265 { .. } => api::Format::Hevc,
-			Codec::Aac(config) => api::aac_format(&self.fmtp, config, self.clock_rate)?,
-			Codec::Opus { .. } => api::Format::Opus,
-			Codec::Unsupported => return None,
-		};
+		let format = self.format?;
 		Some(Track {
-			stream: Box::new(self.clone()),
+			stream: self.clone(),
 			format,
 		})
 	}
@@ -173,7 +162,7 @@ impl Stream {
 /// A supported SDP stream with its validated depacketization parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
-	stream: Box<Stream>,
+	stream: Stream,
 	pub(crate) format: api::Format,
 }
 
@@ -221,61 +210,114 @@ impl Description {
 	/// [`Codec::Unsupported`]. Only a malformed session is an error.
 	pub fn parse(base: &str, body: &[u8]) -> Result<Self, Error> {
 		let text = std::str::from_utf8(body).map_err(|_| Error::Sdp)?;
-		Ok(from_api(api::describe(base, text)?))
+		from_api(api::describe(base, text)?)
 	}
 }
 
-// Parameter set hints are optional and also arrive in band, so one that does not
-// decode is dropped. The original text stays in `Stream::fmtp`.
-fn nal(text: &str) -> Option<Bytes> {
-	let engine = if text.ends_with('=') {
-		&STANDARD
+// Bytes::from(Vec) allocates a shared header when the Vec has spare capacity.
+// An exact boxed slice transfers the allocation directly without promotion.
+pub(crate) fn owned(data: Vec<u8>) -> Result<Bytes, Error> {
+	if data.len() == data.capacity() {
+		Ok(Bytes::from(data.into_boxed_slice()))
 	} else {
-		&STANDARD_NO_PAD
-	};
-	let mut unit = engine.decode(text).ok()?;
-	for marker in [&[0, 0, 0, 1][..], &[0, 0, 1][..]] {
-		while unit.starts_with(marker) {
-			unit.drain(..marker.len());
-		}
-		while unit.ends_with(marker) {
-			unit.truncate(unit.len() - marker.len());
-		}
+		copy_bytes(&data)
 	}
-	Some(Bytes::from(unit))
 }
 
-fn hevc(list: Vec<String>, kind: u8) -> Vec<Bytes> {
-	list.iter()
-		.filter_map(|item| nal(item))
-		.filter(|unit| unit.len() > 2 && unit[0] >> 1 == kind && unit[1] & 7 != 0)
-		.collect()
+pub(crate) fn copy_bytes(data: &[u8]) -> Result<Bytes, Error> {
+	let mut out = Vec::new();
+	out.try_reserve_exact(data.len()).map_err(|_| Error::OutOfMemory)?;
+	if out.capacity() != data.len() {
+		return Err(Error::OutOfMemory);
+	}
+	out.extend_from_slice(data);
+	Ok(Bytes::from(out.into_boxed_slice()))
 }
 
-fn from_api(desc: api::Description) -> Description {
+fn buffers(sets: Vec<Vec<u8>>) -> Result<Vec<Bytes>, Error> {
+	let mut out = Vec::new();
+	out.try_reserve_exact(sets.len()).map_err(|_| Error::OutOfMemory)?;
+	for set in sets {
+		out.push(owned(set)?);
+	}
+	Ok(out)
+}
+
+// A DESCRIBE event and the later SETUP event must independently own a
+// description. Bytes::clone can promote a boxed slice with an allocation.
+fn pending(stream: &Stream) -> Result<Option<Track>, Error> {
+	fn text(s: &str) -> Result<String, Error> {
+		let mut out = String::new();
+		out.try_reserve_exact(s.len()).map_err(|_| Error::OutOfMemory)?;
+		out.push_str(s);
+		Ok(out)
+	}
+	fn sets(input: &[Bytes]) -> Result<Vec<Bytes>, Error> {
+		let mut out = Vec::new();
+		out.try_reserve_exact(input.len()).map_err(|_| Error::OutOfMemory)?;
+		for nal in input {
+			out.push(copy_bytes(nal)?);
+		}
+		Ok(out)
+	}
+	let Some(format) = stream.format else { return Ok(None) };
+	let codec = match &stream.codec {
+		Codec::H264 { sps, pps } => Codec::H264 {
+			sps: sets(sps)?,
+			pps: sets(pps)?,
+		},
+		Codec::H265 { vps, sps, pps } => Codec::H265 {
+			vps: sets(vps)?,
+			sps: sets(sps)?,
+			pps: sets(pps)?,
+		},
+		Codec::Aac(config) => Codec::Aac(copy_bytes(config)?),
+		Codec::Opus { stereo, fec, minptime } => Codec::Opus {
+			stereo: *stereo,
+			fec: *fec,
+			minptime: *minptime,
+		},
+		Codec::Unsupported => return Err(Error::State),
+	};
+	Ok(Some(Track {
+		stream: Stream {
+			media: text(&stream.media)?,
+			encoding: text(&stream.encoding)?,
+			control: text(&stream.control)?,
+			fmtp: text(&stream.fmtp)?,
+			codec,
+			..*stream
+		},
+		format,
+	}))
+}
+
+fn from_api(mut desc: api::Description) -> Result<Description, Error> {
+	let (control, count) = desc.begin();
 	let mut streams = Vec::new();
-	for m in desc.media {
-		let codec = match m.codec {
-			api::Codec::H264(list) => {
-				let (mut sps, mut pps) = (Vec::new(), Vec::new());
-				for unit in list.iter().filter_map(|item| nal(item)).filter(|unit| unit.len() > 1) {
-					// The top bit is forbidden_zero_bit, so a set one matches neither.
-					match unit[0] & 0x9f {
-						7 => sps.push(unit),
-						8 => pps.push(unit),
-						_ => {}
-					}
-				}
-				Codec::H264 { sps, pps }
+	streams.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
+	while let Some(m) = desc.pop() {
+		let (codec, format) = match m.codec {
+			api::Codec::H264 { sps, pps } => (
+				Codec::H264 {
+					sps: buffers(sps)?,
+					pps: buffers(pps)?,
+				},
+				Some(api::Format::Avc),
+			),
+			api::Codec::H265 { vps, sps, pps } => (
+				Codec::H265 {
+					vps: buffers(vps)?,
+					sps: buffers(sps)?,
+					pps: buffers(pps)?,
+				},
+				Some(api::Format::Hevc),
+			),
+			api::Codec::Aac { config, format } => (Codec::Aac(owned(config)?), Some(format)),
+			api::Codec::Opus { stereo, fec, minptime } => {
+				(Codec::Opus { stereo, fec, minptime }, Some(api::Format::Opus))
 			}
-			api::Codec::H265 { vps, sps, pps } => Codec::H265 {
-				vps: hevc(vps, 32),
-				sps: hevc(sps, 33),
-				pps: hevc(pps, 34),
-			},
-			api::Codec::Aac(config) => Codec::Aac(config.into()),
-			api::Codec::Opus { stereo, fec, minptime } => Codec::Opus { stereo, fec, minptime },
-			api::Codec::Unsupported => Codec::Unsupported,
+			api::Codec::Unsupported => (Codec::Unsupported, None),
 		};
 		streams.push(Stream {
 			media: m.media,
@@ -286,12 +328,11 @@ fn from_api(desc: api::Description) -> Description {
 			control: m.control,
 			fmtp: m.fmtp,
 			codec,
+			format,
 		});
 	}
-	Description {
-		control: desc.control,
-		streams,
-	}
+	streams.reverse();
+	Ok(Description { control, streams })
 }
 
 /// One RTP-Info entry from the PLAY reply. `Debug` hides the URL path and query.
@@ -340,13 +381,6 @@ pub enum Event {
 	Closed,
 }
 
-// Indexed by the original SDP stream number, even when SETUP skips entries.
-enum Binding {
-	Skipped,
-	Pending(Track),
-	Active { rtp: u8, rtcp: u8 },
-}
-
 /// One RTSP connection. Drop the session on any protocol error.
 /// Use the same monotonic origin for every call. A clock that steps back
 /// stands still until it catches up.
@@ -355,7 +389,7 @@ pub struct Session {
 	credentials: Option<Credentials>,
 	failed: bool,
 	last: Instant,
-	bindings: Vec<Binding>,
+	pending: Vec<Option<Track>>,
 }
 
 impl Session {
@@ -366,7 +400,7 @@ impl Session {
 			credentials,
 			failed: false,
 			last: Instant::ZERO,
-			bindings: Vec::new(),
+			pending: Vec::new(),
 		})
 	}
 
@@ -381,38 +415,20 @@ impl Session {
 		if self.failed {
 			return Err(Error::State);
 		}
-		let now = self.advance(now)?;
-		let Some(Request {
-			method,
-			url,
-			cseq,
-			session,
-			channels,
-			challenge,
-			count,
-		}) = self.core.request(now)?
-		else {
+		let (time, now) = self.time(now)?;
+		let login = self.credentials.as_ref().map(Credentials::login);
+		let Some((size, workspace)) = self.core.request(now, login, &mut [], &mut [])? else {
+			self.last = time;
 			return Ok(None);
 		};
-		let mut out = format!("{method} {url} RTSP/1.0\r\nCSeq: {cseq}\r\n");
-		if method == "DESCRIBE" {
-			out.push_str("Accept: application/sdp\r\n");
-		}
-		if !session.is_empty() {
-			write!(out, "Session: {session}\r\n").unwrap();
-		}
-		if let Some((a, b)) = channels {
-			write!(out, "Transport: RTP/AVP/TCP;unicast;interleaved={a}-{b}\r\n").unwrap();
-		}
-		if let Some(c) = challenge {
-			let credentials = self.credentials.as_ref().ok_or(Error::Challenge)?;
-			let value = credentials.authorization(&c, &method, &url, count);
-			// Include the final blank line so the request never grows after copying credentials.
-			out.reserve("Authorization: \r\n\r\n".len() + value.len());
-			write!(out, "Authorization: {}\r\n", *value).unwrap();
-		}
-		out.push_str("\r\n");
-		Ok(Some(out.into()))
+		let mut request = Secret::buffer(size)?;
+		let mut scratch = Secret::buffer(workspace)?;
+		self.core
+			.request(now, login, &mut request.0, &mut scratch.0)?
+			.ok_or(Error::State)?;
+		self.last = time;
+		// This is the one copy handed to the caller as plain Bytes.
+		Ok(Some(Bytes::from(std::mem::take(&mut request.0).into_boxed_slice())))
 	}
 
 	/// Consume through one message or the end of this slice. Process any
@@ -422,49 +438,51 @@ impl Session {
 			return Err(Error::State);
 		}
 		self.failed = true;
-		let now = self.advance(now)?;
+		let (time, now) = self.time(now)?;
 		let (used, signal) = self.core.receive(now, input)?;
 		let event = match signal {
 			Signal::More => None,
 			Signal::Described(desc) => {
-				let description = from_api(desc);
-				self.bindings = description
-					.streams
-					.iter()
-					.map(|stream| stream.track().map_or(Binding::Skipped, Binding::Pending))
-					.collect();
+				let description = from_api(desc)?;
+				let mut tracks = Vec::new();
+				tracks
+					.try_reserve_exact(description.streams.len())
+					.map_err(|_| Error::OutOfMemory)?;
+				for stream in &description.streams {
+					tracks.push(pending(stream)?);
+				}
+				self.pending = tracks;
 				Some(Event::Described(description))
 			}
-			Signal::Setup { stream, rtp, rtcp } => {
-				let binding = self.bindings.get_mut(stream).ok_or(Error::State)?;
-				let Binding::Pending(track) = std::mem::replace(binding, Binding::Active { rtp, rtcp }) else {
-					return Err(Error::State);
-				};
+			Signal::Setup { stream } => {
+				let track = self
+					.pending
+					.get_mut(stream)
+					.and_then(Option::take)
+					.ok_or(Error::State)?;
 				Some(Event::Setup { stream, track })
 			}
-			Signal::Playing(info) => Some(Event::Playing(
-				info.into_iter()
-					.map(|o| Origin {
-						url: o.url,
-						sequence: o.sequence,
-						timestamp: o.timestamp,
-					})
-					.collect(),
-			)),
-			Signal::Frame {
-				stream,
-				channel,
-				payload,
-			} => {
-				let payload = payload.into();
-				Some(match self.bindings.get(stream) {
-					Some(Binding::Active { rtp, .. }) if *rtp == channel => Event::Rtp { stream, payload },
-					Some(Binding::Active { rtcp, .. }) if *rtcp == channel => Event::Rtcp { stream, payload },
-					_ => return Err(Error::State),
+			Signal::Playing(info) => {
+				let mut origins = Vec::new();
+				origins.try_reserve_exact(info.len()).map_err(|_| Error::OutOfMemory)?;
+				origins.extend(info.into_iter().map(|o| Origin {
+					url: o.url,
+					sequence: o.sequence,
+					timestamp: o.timestamp,
+				}));
+				Some(Event::Playing(origins))
+			}
+			Signal::Frame { stream, rtcp, payload } => {
+				let payload = owned(payload)?;
+				Some(if rtcp {
+					Event::Rtcp { stream, payload }
+				} else {
+					Event::Rtp { stream, payload }
 				})
 			}
 			Signal::Closed => Some(Event::Closed),
 		};
+		self.last = time;
 		*input = &input[used..];
 		self.failed = false;
 		Ok(event)
@@ -499,10 +517,9 @@ impl Session {
 		Ok(())
 	}
 
-	fn advance(&mut self, now: Instant) -> Result<u64, Error> {
+	fn time(&self, now: Instant) -> Result<(Instant, u64), Error> {
 		let now = self.last.max(now);
 		let millis = now.0.as_millis().try_into().map_err(|_| Error::Limit)?;
-		self.last = now;
-		Ok(millis)
+		Ok((now, millis))
 	}
 }

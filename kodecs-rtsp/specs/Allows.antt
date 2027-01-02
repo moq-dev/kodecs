@@ -7,6 +7,13 @@ from std.List use List, [], ◌∷◌
 abbrev pub allowances : List (String × Allowance)
 allowances = [
   ("", fallible_allocations),
+  ("md5", no_more),
+  ("sha256", no_more),
+  ("auth::Algorithm::impl-PartialEq", no_more),
+  ("session::Phase::impl-PartialEq", no_more),
+  ("request", no_more),
+  ("session::impl-Driver::request", no_more),
+  ("base64::encode", no_more),
   ("wire::Error::impl-Drop", no_more),
   ("wire::clean", no_more),
   ("wire::token", no_more),

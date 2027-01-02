@@ -1,0 +1,205 @@
+//! RFC 7616 and RFC 7617. One renderer for measuring and writing, with
+//! caller-owned, fixed-size buffers so secrets are never moved by a grow.
+use crate::auth::{Algorithm, Challenge};
+use crate::wire::Error;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Login<'a> {
+    pub user: &'a [u8],
+    pub password: &'a [u8],
+    pub cnonce: &'a [u8],
+}
+
+pub struct Writer<'a> {
+    pub data: &'a mut [u8],
+    pub at: usize,
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self);
+}
+
+impl Writer<'_> {
+    pub fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let end = self.at.checked_add(bytes.len()).ok_or(Error::Limit)?;
+        if !self.data.is_empty() {
+            if end > self.data.len() { return Err(Error::Limit); }
+            self.data[self.at..end].copy_from_slice(bytes);
+        }
+        self.at = end;
+        Ok(())
+    }
+
+    pub fn number(&mut self, value: u32) -> Result<(), Error> {
+        let mut n = value;
+        let mut digits = [0u8;10];
+        for i in 0..10usize {
+            digits[9-i] = b'0' + (n%10) as u8;
+            n /= 10;
+            if n == 0 { return self.put(&digits[9-i..]); }
+        }
+        Err(Error::Limit)
+    }
+
+    fn quote(&mut self, value: &[u8]) -> Result<(), Error> {
+        self.put(b"\"")?;
+        for &ch in value {
+            if ch == b'\\' || ch == b'"' { self.put(b"\\")?; }
+            self.put(&[ch])?;
+        }
+        self.put(b"\"")
+    }
+
+    fn join(&mut self, parts: &[&[u8]]) -> Result<(), Error> {
+        for (i, part) in parts.iter().enumerate() {
+            if i != 0 { self.put(b":")?; }
+            self.put(part)?;
+        }
+        Ok(())
+    }
+}
+
+const HEX: &[u8;16] = b"0123456789abcdef";
+
+fn hex(data: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    let mut w = Writer { data: out, at: 0 };
+    for &b in data { w.put(&[HEX[(b>>4) as usize], HEX[(b&15) as usize]])?; }
+    if w.at != w.data.len() { return Err(Error::State); }
+    Ok(())
+}
+
+fn padded(len: usize) -> Result<usize, Error> {
+    len.checked_add(9).ok_or(Error::Limit)?.div_ceil(64).checked_mul(64).ok_or(Error::Limit)
+}
+
+// Pad in place and compress directly into the output. The Rust owner wipes
+// message, schedule, chaining state and digest on both success and error.
+pub fn digest(message: &mut [u8], len: usize, sha: bool, raw: &mut [u8]) -> Result<(), Error> {
+    use core::slice::chunk_at_mut;
+    let size = padded(len)?;
+    let data = message.get_mut(..size).ok_or(Error::Limit)?;
+    let tail = data.get_mut(len..).ok_or(Error::Limit)?;
+    if tail.len() < 9 { return Err(Error::State); }
+    tail.fill(0);
+    tail[0] = 0x80;
+    let bits = (len as u64).wrapping_mul(8);
+    let end = tail.len()-8;
+    if sha {
+        if raw.len() != 32 { return Err(Error::State); }
+        *chunk_at_mut(tail, end) = bits.to_be_bytes();
+        let state: &mut [u8;32] = chunk_at_mut(raw, 0);
+        *state = [0x6a,0x09,0xe6,0x67,0xbb,0x67,0xae,0x85,0x3c,0x6e,0xf3,0x72,0xa5,0x4f,0xf5,0x3a,
+                  0x51,0x0e,0x52,0x7f,0x9b,0x05,0x68,0x8c,0x1f,0x83,0xd9,0xab,0x5b,0xe0,0xcd,0x19];
+        for i in 0..data.len()/64 { crate::sha256::block(state, chunk_at_mut(data, i*64)); }
+    } else {
+        if raw.len() != 16 { return Err(Error::State); }
+        *chunk_at_mut(tail, end) = bits.to_le_bytes();
+        let state: &mut [u8;16] = chunk_at_mut(raw, 0);
+        *state = [1,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10];
+        for chunk in data.as_chunks::<64>().0.iter() { crate::md5::block(state, chunk); }
+    }
+    Ok(())
+}
+
+fn hash(parts: &[&[u8]], sha256: bool, message: &mut [u8], raw: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
+    let mut w = Writer { data: message, at: 0 };
+    w.join(parts)?;
+    digest(w.data, w.at, sha256, raw)?;
+    hex(raw, out)
+}
+
+// Count before hashing. A1, session A1, A2 and the response share one message
+// buffer. The output of one hash can be part of the next one's input.
+fn response(c: &Challenge, login: Login<'_>, method: &[u8], uri: &[u8], nc: &[u8],
+            scratch: &mut [u8], output: &mut [u8]) -> Result<usize, Error> {
+    let sha256 = c.algorithm == Algorithm::Sha256;
+    let n = if sha256 { 64usize } else { 32usize };
+    let nonce = c.nonce.as_bytes();
+    let name = login.user;
+    let a1 = [name, c.realm.as_bytes(), login.password];
+    let mut count = Writer { data: &mut [], at: 0 };
+    count.join(&a1)?;
+    let mut longest = count.at;
+    count.at = 0;
+    count.join(&[method, uri])?;
+    longest = longest.max(count.at);
+    // The qop form bounds the unqualified and session hashes as well.
+    let dummy = [0u8;64];
+    let digest = &dummy[..n];
+    count.at = 0;
+    count.join(&[digest, nonce, nc, login.cnonce, b"auth", digest])?;
+    longest = longest.max(count.at);
+    let required = padded(longest)?.checked_add(3*n + n/2).ok_or(Error::Limit)?;
+    if output.is_empty() { return Ok(required); }
+    if scratch.len() != required { return Err(Error::State); }
+    let (raw, rest) = scratch.split_at_mut(n/2);
+    let (first, rest) = rest.split_at_mut(n);
+    let (session, rest) = rest.split_at_mut(n);
+    let (second, message) = rest.split_at_mut(n);
+    hash(&a1, sha256, message, raw, first)?;
+    if c.sess { hash(&[first, nonce, login.cnonce], sha256, message, raw, session)?; }
+    let ha1 = if c.sess { &session[..] } else { &first[..] };
+    hash(&[method, uri], sha256, message, raw, second)?;
+    if c.auth {
+        hash(&[ha1, nonce, nc, login.cnonce, b"auth", second], sha256, message, raw, output)?;
+    } else {
+        hash(&[ha1, nonce, second], sha256, message, raw, output)?;
+    }
+    Ok(required)
+}
+
+impl Writer<'_> {
+    // Reserve an exact field for Base64 or a hex digest without a temporary.
+    fn field(&mut self, len: usize) -> Result<&mut [u8], Error> {
+        let start = self.at;
+        self.at = start.checked_add(len).ok_or(Error::Limit)?;
+        if self.data.is_empty() { return Ok(&mut self.data[..]); }
+        self.data.get_mut(start..self.at).ok_or(Error::Limit)
+    }
+
+    pub fn authorization(&mut self, c: &Challenge, login: Login<'_>, method: &[u8], uri: &[u8], count: u32,
+                         scratch: &mut [u8]) -> Result<usize, Error> {
+        if c.algorithm == Algorithm::Basic {
+            self.put(b"Basic ")?;
+            let mut pair = Writer { data: scratch, at: 0 };
+            pair.join(&[login.user, login.password])?;
+            let len = pair.at.div_ceil(3).checked_mul(4).ok_or(Error::Limit)?;
+            let field = self.field(len)?;
+            if !field.is_empty() {
+                if pair.at != pair.data.len() { return Err(Error::State); }
+                crate::base64::encode(pair.data, field)?;
+            }
+            return Ok(pair.at);
+        }
+        let mut nc = [0u8; 8];
+        hex(&count.to_be_bytes(), &mut nc)?;
+        self.put(b"Digest username=")?;
+        self.quote(login.user)?;
+        self.put(b", realm=")?;
+        self.quote(c.realm.as_bytes())?;
+        self.put(b", nonce=")?;
+        self.quote(c.nonce.as_bytes())?;
+        self.put(b", uri=")?;
+        self.quote(uri)?;
+        let sha256 = c.algorithm == Algorithm::Sha256;
+        self.put(if sha256 { b", algorithm=SHA-256" } else { b", algorithm=MD5" })?;
+        if c.sess { self.put(b"-sess")?; }
+        self.put(b", response=\"")?;
+        let field = self.field(if sha256 { 64 } else { 32 })?;
+        let required = response(c, login, method, uri, &nc, scratch, field)?;
+        self.put(b"\"")?;
+        if c.auth {
+            self.put(b", qop=auth, nc=")?;
+            self.put(&nc)?;
+        }
+        if c.auth || c.sess {
+            self.put(b", cnonce=")?;
+            self.quote(login.cnonce)?;
+        }
+        if let Some(value) = c.opaque.as_ref() {
+            self.put(b", opaque=")?;
+            self.quote(value.as_bytes())?;
+        }
+        Ok(required)
+    }
+}

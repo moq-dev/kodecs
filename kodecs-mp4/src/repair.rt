@@ -40,6 +40,7 @@ enum Step {
     Terminal,
     Trailer,
     Done,
+    Failed,
 }
 
 #[derive(Drop)]
@@ -66,7 +67,7 @@ impl Recovery {
     }
 
     pub fn range(&self) -> Option<(u64, u64)> {
-        if self.start == self.end || matches!(self.step, Step::Done) { None } else { Some((self.start, self.end)) }
+        if self.start == self.end || matches!(self.step, Step::Done | Step::Failed) { None } else { Some((self.start, self.end)) }
     }
 
     fn request(&mut self, step: Step, start: u64, end: u64) -> Result<(), Fault> {
@@ -117,6 +118,13 @@ impl Recovery {
     }
 
     pub fn push(&mut self, data: &[u8]) -> Result<(), Fault> {
+        if matches!(self.step, Step::Failed) { return Err(Fault::State); }
+        let result = self.consume(data);
+        if result.is_err() { self.step = Step::Failed; }
+        result
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<(), Fault> {
         if self.end.checked_sub(self.start) != Some(data.len() as u64) { return Err(Fault::Truncated); }
         match self.step {
             Step::Type => {
@@ -220,10 +228,12 @@ impl Recovery {
                 Ok(())
             }
             Step::Done => Err(Fault::Truncated),
+            Step::Failed => Err(Fault::State),
         }
     }
 
     pub fn finish(&self, marks: Vec<Mark<'_>>) -> Result<Option<Finish>, Fault> {
+        if matches!(self.step, Step::Failed) { return Err(Fault::State); }
         if !matches!(self.step, Step::Done) { return Err(Fault::Truncated); }
         let preserve = marks.is_empty();
         let mut plan = self.file.finish(marks)?;

@@ -263,3 +263,45 @@ pub fn fragment_track(data: &[u8]) -> Result<(Defaults, Option<u64>), Fault> {
     }
     Ok((header, time))
 }
+
+// Inspection is lazy per track. Check every recognized table's extent, even
+// for columns that playback of this particular track will never consult.
+pub fn inspect_track(data: &[u8]) -> Result<(Track<'_>, u16, [i32; 9]), Fault> {
+    use crate::table::{CO64, CTTS, ELST, STCO, STSC, STSS, STSZ, STTS, table};
+    let t = track(data)?;
+    let (volume, matrix) = tkhd_layout(required(data, Some(TRAK), TKHD)?)?;
+    if let Some(edits) = t.edits { table(ELST, edits)?; }
+    let mut rest = t.stbl;
+    for _ in t.stbl {
+        let Some(item) = crate::wire::next_box(rest, Some(STBL))? else { break };
+        rest = item.rest;
+        if matches!(item.kind, STTS | CTTS | STSC | STSS | STSZ | STCO | CO64) {
+            table(item.kind, item.body)?;
+        }
+    }
+    Ok((t, volume, matrix))
+}
+
+pub fn inspect_movie(data: &[u8]) -> Result<(Timing, &[u8], Option<&[u8]>), Fault> {
+    let parent = Some(crate::record::MOOV);
+    let header = timing(MVHD, required(data, parent, MVHD)?)?;
+    let mvex = unique(data, parent, 0x6d766578)?.unwrap_or(&[]);
+    let chapters = match unique(data, parent, 0x75647461)? {
+        Some(udta) => unique(udta, Some(0x75647461), 0x6368706c)?,
+        None => None,
+    };
+    Ok((header, mvex, chapters))
+}
+
+pub fn inspect_fragment(data: &[u8]) -> Result<(Defaults, Option<u64>, u64), Fault> {
+    let (d, time) = fragment_track(data)?;
+    let mut count = 0u64;
+    let mut rest = data;
+    for _ in data {
+        let Some(run) = crate::wire::find(rest, Some(TRAF), crate::table::TRUN)? else { break };
+        rest = run.rest;
+        let t = crate::table::table(run.kind, run.body)?;
+        count = count.checked_add(t.count as u64).ok_or(Fault::TooLarge(TRAF))?;
+    }
+    Ok((d, time, count))
+}

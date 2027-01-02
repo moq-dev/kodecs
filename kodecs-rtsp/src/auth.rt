@@ -21,23 +21,6 @@ fn copy_text(value: &str) -> Result<String, Error> {
     Ok(out)
 }
 
-impl Challenge {
-    pub fn try_clone(&self) -> Result<Challenge, Error> {
-        Ok(Challenge {
-            algorithm: self.algorithm,
-            realm: copy_text(&self.realm)?,
-            nonce: copy_text(&self.nonce)?,
-            opaque: match self.opaque.as_ref() {
-                Some(value) => Some(copy_text(value)?),
-                None => None,
-            },
-            auth: self.auth,
-            stale: self.stale,
-            sess: self.sess,
-        })
-    }
-}
-
 #[derive(Drop)]
 struct Offer {
     scheme: String,
@@ -197,4 +180,11 @@ pub fn choose(headers: &[String]) -> Result<Challenge, Error> {
 pub fn challenge(line: &str) -> Result<Challenge, Error> {
     if line.len() > MAX_BYTES { return Err(Error::Limit); }
     choose(&[copy_text(line)?])
+}
+// Exercise just the header against published HTTP Digest examples.
+pub fn header_value(c: Challenge, login: crate::request::Login<'_>, method: &[u8], uri: &[u8], nc: u32,
+                    output: &mut [u8], scratch: &mut [u8]) -> Result<(usize, usize), Error> {
+    let mut w = crate::request::Writer { data: output, at: 0 };
+    let required = w.authorization(&c, login, method, uri, nc, scratch)?;
+    Ok((w.at, required))
 }

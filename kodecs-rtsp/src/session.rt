@@ -2,6 +2,7 @@
 //! so neither events nor writes can accumulate behind a slow caller.
 use crate::auth::{Algorithm, Challenge, choose};
 use crate::sdp::{Codec, Description, content_base, content_location, describe, resolve};
+use crate::request::{Login, Writer};
 use crate::wire::{Error, Header, MAX_BYTES, MAX_STREAMS, decimal, header, token};
 use core::slice::{are_bytes, words::find_byte};
 
@@ -22,17 +23,6 @@ struct Track {
 }
 
 #[derive(Drop)]
-pub struct Request {
-    pub method: String,
-    pub url: String,
-    pub cseq: u32,
-    pub session: String,
-    pub channels: Option<(u8, u8)>,
-    pub challenge: Option<Challenge>,
-    pub count: u32,
-}
-
-#[derive(Drop)]
 pub struct Origin {
     pub url: String,
     pub sequence: Option<u16>,
@@ -43,9 +33,9 @@ pub struct Origin {
 pub enum Signal {
     More,
     Described(Description),
-    Setup { stream: usize, rtp: u8, rtcp: u8 },
+    Setup { stream: usize },
     Playing(Vec<Origin>),
-    Frame { stream: usize, channel: u8, payload: Vec<u8> },
+    Frame { stream: usize, rtcp: bool, payload: Vec<u8> },
     Closed,
 }
 
@@ -197,10 +187,10 @@ impl Driver {
         Ok(())
     }
 
-    fn stream(&self, ch: u8) -> Option<usize> {
+    fn stream(&self, ch: u8) -> Option<(usize, bool)> {
         for track in &self.tracks {
             if let Some((a, b)) = track.channels {
-                if ch == a || ch == b { return Some(track.stream); }
+                if ch == a || ch == b { return Some((track.stream, ch == b)); }
             }
         }
         None
@@ -221,46 +211,76 @@ impl Driver {
         Err(Error::Channel)
     }
 
-    pub fn request(&mut self, now: u64) -> Result<Option<Request>, Error> {
+    // An empty destination is a sizing pass. Neither a short buffer nor
+    // allocation failure between the two passes consumes a CSeq or nonce.
+    pub fn request(&mut self, now: u64, login: Option<Login<'_>>, output: &mut [u8], scratch: &mut [u8])
+        -> Result<Option<(usize, usize)>, Error>
+    {
         if self.sent.is_some() || self.phase == Phase::Closed { return Ok(None); }
-        if self.phase == Phase::Streaming {
+        let phase = if self.phase == Phase::Streaming {
             if now < self.deadline.ok_or(Error::State)? { return Ok(None); }
-            self.phase = Phase::Keepalive;
-            self.deadline = None;
-        }
-        let mut channels = None;
-        let mut url = copy_text(&self.url)?;
-        let method = match self.phase {
-            Phase::Describe => "DESCRIBE",
+            Phase::Keepalive
+        } else { self.phase };
+        let mut url = self.url.as_bytes();
+        let method: &[u8] = match phase {
+            Phase::Describe => b"DESCRIBE",
             Phase::Setup => {
                 let track = self.tracks.get(self.next).ok_or(Error::State)?;
-                url = copy_text(&track.url)?;
-                channels = Some(self.available()?);
-                "SETUP"
+                url = track.url.as_bytes();
+                b"SETUP"
             }
-            Phase::Play => "PLAY",
-            Phase::Keepalive => "OPTIONS",
-            Phase::Teardown => "TEARDOWN",
+            Phase::Play => b"PLAY",
+            Phase::Keepalive => b"OPTIONS",
+            Phase::Teardown => b"TEARDOWN",
             _ => return Err(Error::State),
         };
         let cseq = self.cseq.checked_add(1).ok_or(Error::Limit)?;
-        let count = if self.challenge.is_some() { self.count.checked_add(1).ok_or(Error::Limit)? } else { self.count };
-        let challenge = match self.challenge.as_ref() {
-            Some(challenge) => Some(challenge.try_clone()?),
-            None => None,
-        };
-        let request = Request { method: copy_text(method)?, url, cseq,
-            session: copy_text(&self.id)?, channels, challenge, count };
-        self.cseq = cseq;
-        self.count = count;
-        self.sent = Some(now);
-        Ok(Some(request))
+        let mut count = self.count;
+        let mut w = Writer { data: output, at: 0 };
+        w.put(method)?;
+        w.put(b" ")?;
+        w.put(url)?;
+        w.put(b" RTSP/1.0\r\nCSeq: ")?;
+        w.number(cseq)?;
+        w.put(b"\r\n")?;
+        if phase == Phase::Describe { w.put(b"Accept: application/sdp\r\n")?; }
+        if !self.id.is_empty() {
+            w.put(b"Session: ")?;
+            w.put(self.id.as_bytes())?;
+            w.put(b"\r\n")?;
+        }
+        if phase == Phase::Setup {
+            let (rtp, rtcp) = self.available()?;
+            w.put(b"Transport: RTP/AVP/TCP;unicast;interleaved=")?;
+            w.number(rtp as u32)?;
+            w.put(b"-")?;
+            w.number(rtcp as u32)?;
+            w.put(b"\r\n")?;
+        }
+        let mut required = 0;
+        if let Some(c) = self.challenge.as_ref() {
+            count = count.checked_add(1).ok_or(Error::Limit)?;
+            w.put(b"Authorization: ")?;
+            required = w.authorization(c, login.ok_or(Error::Challenge)?, method, url, count, scratch)?;
+            w.put(b"\r\n")?;
+        }
+        w.put(b"\r\n")?;
+        if !w.data.is_empty() {
+            if w.at != w.data.len() { return Err(Error::State); }
+            self.phase = phase;
+            if phase == Phase::Keepalive { self.deadline = None; }
+            self.cseq = cseq;
+            self.count = count;
+            self.sent = Some(now);
+        }
+        Ok(Some((w.at, required)))
     }
 
     fn retry(&mut self, h: &Header) -> Result<Signal, Error> {
         if !self.authenticated || self.retried { return Err(Error::Status(401)); }
         let next = match choose(&h.challenges) {
             Ok(next) => next,
+            Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
             Err(e) => return Err(if self.challenge.is_some() { Error::Status(401) } else { e }),
         };
         if let Some(old) = self.challenge.as_ref() {
@@ -335,7 +355,7 @@ impl Driver {
                 let stream = track.stream;
                 self.next = self.next.checked_add(1).ok_or(Error::Limit)?;
                 if self.next == self.tracks.len() { self.phase = Phase::Play; }
-                Signal::Setup { stream, rtp, rtcp }
+                Signal::Setup { stream }
             }
             Phase::Play => {
                 self.phase = Phase::Streaming;
@@ -402,8 +422,8 @@ impl Driver {
                 let end = index.checked_add(need).ok_or(Error::Limit)?;
                 let payload = std::mem::take(&mut self.packet);
                 // Some cameras also send streams that were never set up.
-                let Some(stream) = self.stream(channel) else { used = end; continue; };
-                return Ok((end, Signal::Frame { stream, channel, payload }));
+                let Some((stream, rtcp)) = self.stream(channel) else { used = end; continue; };
+                return Ok((end, Signal::Frame { stream, rtcp, payload }));
             }
             if !self.packet.is_empty() {
                 if self.packet.len() > 1 || self.message.is_empty() || self.splices(byte) {

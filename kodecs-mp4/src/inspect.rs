@@ -12,7 +12,6 @@
 use crate::{
 	Error, FourCC, Result, api,
 	boxes::{id, required, siblings},
-	tables::*,
 };
 
 /// Movie header and borrowed track descriptions.
@@ -37,15 +36,7 @@ impl<'a> Init<'a> {
 	}
 
 	pub(crate) fn from_body(moov: &'a [u8]) -> Result<Self> {
-		let parent = Some(id(b"moov"));
-		let header = api::timing(id(b"mvhd"), required(moov, parent, b"mvhd")?).map_err(Error::fault)?;
-		let mvex = api::unique(moov, parent, id(b"mvex"))
-			.map_err(Error::fault)?
-			.unwrap_or_default();
-		let chapters = match api::unique(moov, parent, id(b"udta")).map_err(Error::fault)? {
-			Some(bytes) => api::unique(bytes, Some(id(b"udta")), id(b"chpl")).map_err(Error::fault)?,
-			None => None,
-		};
+		let (header, mvex, chapters) = api::inspect_movie(moov).map_err(Error::fault)?;
 		Ok(Self {
 			timescale: header.value,
 			duration: header.duration,
@@ -59,39 +50,7 @@ impl<'a> Init<'a> {
 	pub fn tracks(self) -> impl Iterator<Item = Result<Track<'a>>> {
 		siblings(self.moov, id(b"moov"), Some(id(b"trak"))).map(|child| {
 			let child = child?;
-			let track = api::track(child.body).map_err(Error::fault)?;
-			let tkhd = required(child.body, Some(id(b"trak")), b"tkhd")?;
-			let (volume, matrix) = api::tkhd_layout(tkhd).map_err(Error::fault)?;
-			if let Some(edits) = track.edits {
-				ElstView::new(edits)?;
-			}
-			for item in siblings(track.stbl, id(b"stbl"), None) {
-				let item = item?;
-				match &item.kind.to_be_bytes() {
-					b"stts" => {
-						SttsView::new(item.body)?;
-					}
-					b"ctts" => {
-						CttsView::new(item.body)?;
-					}
-					b"stsc" => {
-						StscView::new(item.body)?;
-					}
-					b"stss" => {
-						StssView::new(item.body)?;
-					}
-					b"stsz" => {
-						StszView::new(item.body)?;
-					}
-					b"stco" => {
-						StcoView::new(item.body)?;
-					}
-					b"co64" => {
-						Co64View::new(item.body)?;
-					}
-					_ => {}
-				}
-			}
+			let (track, volume, matrix) = api::inspect_track(child.body).map_err(Error::fault)?;
 			Ok(Track {
 				id: track.id,
 				timescale: track.media.value,
@@ -346,14 +305,7 @@ impl<'a> Fragment<'a> {
 	pub fn tracks(self) -> impl Iterator<Item = Result<FragmentTrack>> + 'a {
 		siblings(self.moof, id(b"moof"), Some(id(b"traf"))).map(|child| {
 			let data = child?.body;
-			let (d, decode_time) = api::fragment_track(data).map_err(Error::fault)?;
-			let mut sample_count = 0u64;
-			for run in siblings(data, id(b"traf"), Some(id(b"trun"))) {
-				let count = TrunView::new(run?.body)?.count();
-				sample_count = sample_count
-					.checked_add(u64::from(count))
-					.ok_or(Error::TooLarge(FourCC::new(*b"traf")))?;
-			}
+			let (d, decode_time, sample_count) = api::inspect_fragment(data).map_err(Error::fault)?;
 			Ok(FragmentTrack {
 				defaults: Defaults::inspect(d),
 				decode_time,

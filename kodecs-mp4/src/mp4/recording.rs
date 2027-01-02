@@ -29,14 +29,16 @@ pub struct Chapter<'a> {
 	pub title: &'a str,
 }
 
-fn marks<'a>(chapters: &[Chapter<'a>]) -> Vec<api::Mark<'a>> {
-	chapters
-		.iter()
-		.map(|c| api::Mark {
-			time: c.time.into(),
-			title: c.title.as_bytes(),
-		})
-		.collect()
+fn marks<'a>(chapters: &[Chapter<'a>]) -> Result<Vec<api::Mark<'a>>> {
+	let mut marks = Vec::new();
+	marks
+		.try_reserve_exact(chapters.len())
+		.map_err(|_| Error::OutOfMemory)?;
+	marks.extend(chapters.iter().map(|c| api::Mark {
+		time: c.time.into(),
+		title: c.title.as_bytes(),
+	}));
+	Ok(marks)
 }
 
 /// Records fragments as a playable, growing file and finishes it as a regular MP4.
@@ -46,7 +48,7 @@ fn marks<'a>(chapters: &[Chapter<'a>]) -> Vec<api::Mark<'a>> {
 /// file. After a [Self::fragment] error, further calls return [Error::State].
 /// [Repair] can recover up to the last complete fragment. You can
 /// correct a rejected chapter list and retry [Self::finish].
-pub struct Writer(Option<api::Recording>);
+pub struct Writer(api::Recording);
 
 impl Writer {
 	/// Start with an `ftyp` and fragmented `moov`, returning the writer and the
@@ -64,7 +66,7 @@ impl Writer {
 			end: w.end.into(),
 		});
 		let (recording, header) = api::Recording::start(init, limits.into(), window).map_err(Error::fault)?;
-		Ok((Self(Some(recording)), header))
+		Ok((Self(recording), header))
 	}
 
 	/// Index one `moof` followed by the header of a finite `mdat`. A complete
@@ -77,21 +79,13 @@ impl Writer {
 	/// The updates of one fragment share the metadata limit.
 	#[must_use = "append the returned prefix before the original fragment"]
 	pub fn fragment(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>> {
-		let mut recording = self.0.take().ok_or(Error::State)?;
-		let prefix = recording.append(fragment, updates).map_err(Error::fault)?;
-		self.0 = Some(recording);
-		Ok(prefix)
+		self.0.append(fragment, updates).map_err(Error::fault)
 	}
 
 	/// Build the final writes. Chapters outside the movie or window are dropped.
 	/// At a shared start the last title wins. Up to 255 chapters may remain.
 	pub fn finish(&self, chapters: &[Chapter<'_>]) -> Result<Finish> {
-		self.0
-			.as_ref()
-			.ok_or(Error::State)?
-			.finish(marks(chapters))
-			.map(Finish)
-			.map_err(Error::fault)
+		self.0.finish(marks(chapters)?).map(Finish).map_err(Error::fault)
 	}
 }
 
@@ -102,34 +96,29 @@ impl Writer {
 /// Rejected replacement chapters can be corrected and retried.
 /// A complete chapter trailer is kept only if the text,
 /// references and sample tables match the recovered recording byte for byte.
-pub struct Repair(Option<api::Recovery>);
+pub struct Repair(api::Recovery);
 
 impl Repair {
 	/// Begin with the file length and the writer's metadata and fragment limits.
 	pub fn new(len: u64, limits: Limits) -> Self {
-		Self(Some(api::Recovery::new(len, limits.into())))
+		Self(api::Recovery::new(len, limits.into()))
 	}
 
 	/// Next range to read, or `None` once ready to finish or after a failed push.
 	pub fn next_range(&self) -> Option<Range<u64>> {
-		self.0.as_ref()?.range().map(|(start, end)| start..end)
+		self.0.range().map(|(start, end)| start..end)
 	}
 
 	/// Supply all bytes of [Self::next_range]. An error ends recovery.
 	pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-		let mut recovery = self.0.take().ok_or(Error::State)?;
-		recovery.push(bytes).map_err(Error::fault)?;
-		self.0 = Some(recovery);
-		Ok(())
+		self.0.push(bytes).map_err(Error::fault)
 	}
 
 	/// Return the necessary writes, or `None` if already finished. Pass an empty
 	/// slice to keep verified chapters, or supply replacements.
 	pub fn finish(&self, chapters: &[Chapter<'_>]) -> Result<Option<Finish>> {
 		self.0
-			.as_ref()
-			.ok_or(Error::State)?
-			.finish(marks(chapters))
+			.finish(marks(chapters)?)
 			.map(|it| it.map(Finish))
 			.map_err(Error::fault)
 	}
@@ -159,21 +148,16 @@ impl Finish {
 	/// both the new trailer and the extended size durable before changing the
 	/// reserved `free` box into an `mdat`. The final write hides the old index.
 	pub fn operations(&self) -> impl Iterator<Item = Operation<'_>> {
-		use Operation::{Sync, Truncate, Write};
 		let p = &self.0;
 		let (kind, size) = p.mdat.split_at(8);
-		let reopen = p.reopen.then_some([Write(p.reserved, b"\0\0\0\x10free"), Sync]);
-		let replace = (!p.kept).then_some([Truncate(p.offset), Sync, Write(p.offset, &p.tail)]);
-		reopen
+		api::operations(p.reopen, p.kept, p.reserved, p.offset, &p.tail, kind, size)
 			.into_iter()
-			.flatten()
-			.chain(replace.into_iter().flatten())
-			.chain([
-				Write(p.reserved.saturating_add(8), size),
-				Sync,
-				Write(p.reserved, kind),
-				Sync,
-			])
+			.filter_map(|step| match step {
+				api::Command::Skip => None,
+				api::Command::Truncate(at) => Some(Operation::Truncate(at)),
+				api::Command::Write(at, data) => Some(Operation::Write(at, data)),
+				api::Command::Sync => Some(Operation::Sync),
+			})
 	}
 }
 

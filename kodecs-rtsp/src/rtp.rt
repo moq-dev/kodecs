@@ -13,7 +13,7 @@ pub enum Format {
 
 #[derive(Drop)]
 pub struct Output {
-    pub report: Option<Report>,
+    pub report: Option<SenderReport>,
     pub previous: Option<Unit>,
     pub units: Vec<Unit>,
 }
@@ -39,7 +39,7 @@ pub struct Parameter {
 }
 
 #[derive(Clone, Copy, Drop)]
-pub struct Report {
+pub struct SenderReport {
     pub ntp: u64,
     pub timestamp: i64,
 }
@@ -132,7 +132,7 @@ impl Receiver {
         clock.raw = raw;
         self.clock = Some(clock);
         if let Some((id, ntp, stamp)) = self.early.take() {
-            if id == source { report = Some(Report { ntp, timestamp: clock.extend(stamp)? }); }
+            if id == source { report = Some(SenderReport { ntp, timestamp: clock.extend(stamp)? }); }
         }
         let marker = typ & 128 != 0;
         let mut previous = None;
@@ -156,7 +156,7 @@ impl Receiver {
         Ok(Some(Output { report, previous, units: out }))
     }
 
-    pub fn rtcp(&mut self, data: &[u8]) -> Result<Vec<Report>, Error> {
+    pub fn rtcp(&mut self, data: &[u8]) -> Result<Vec<SenderReport>, Error> {
         if data.len() > MAX_BYTES { return Err(Error::Limit); }
         if data.is_empty() { return Err(Error::Rtcp); }
         let mut reports = Vec::new();
@@ -183,7 +183,7 @@ impl Receiver {
             let stamp = u32::from_be_bytes([m,n,o,p]);
             if let Some(clock) = self.clock {
                 if id == clock.source {
-                    reports.try_push(Report { ntp, timestamp: clock.extend(stamp)? }).map_err(|_| Error::OutOfMemory)?;
+                    reports.try_push(SenderReport { ntp, timestamp: clock.extend(stamp)? }).map_err(|_| Error::OutOfMemory)?;
                 }
             } else {
                 // Bound pre-roll to one mapping until a selected RTP packet

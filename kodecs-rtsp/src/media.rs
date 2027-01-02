@@ -1,23 +1,15 @@
 //! Map the generated receiver's buffers to shared byte slices and attach the caller's clock.
-use crate::{Error, Track, api};
+use crate::{
+	Error, Track, api,
+	client::{copy_bytes, owned},
+};
 use bytes::Bytes;
 use std::num::NonZeroUsize;
 
 /// One RTCP sender report in the same stream-relative timeline as [`Frame`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SenderReport {
-	/// Raw NTP Q32.32 seconds, including zero for senders without a clock.
-	pub ntp: u64,
-	/// Signed ticks since the first selected RTP packet.
-	pub timestamp: i64,
-}
-
-fn sender_report(value: api::Report) -> SenderReport {
-	SenderReport {
-		ntp: value.ntp,
-		timestamp: value.timestamp,
-	}
-}
+/// `ntp` is raw Q32.32 seconds, including zero for senders without a clock.
+/// `timestamp` is signed ticks since the first selected RTP packet.
+pub use api::SenderReport;
 
 /// A parameter set carried in-band, excluding the Annex-B start code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,14 +97,20 @@ impl<T: Copy> Depacketizer<T> {
 			frames: Vec::new(),
 		};
 		if let Some(output) = self.core.rtp(packet)? {
+			let count = output
+				.units
+				.len()
+				.checked_add(usize::from(output.previous.is_some()))
+				.ok_or(Error::Limit)?;
+			batch.frames.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
 			if let Some(unit) = output.previous {
-				batch.frames.push(frame(unit, self.last.ok_or(Error::State)?));
+				batch.frames.push(frame(unit, self.last.ok_or(Error::State)?)?);
+			}
+			for unit in output.units {
+				batch.frames.push(frame(unit, received)?);
 			}
 			self.last = Some(received);
-			batch
-				.frames
-				.extend(output.units.into_iter().map(|unit| frame(unit, received)));
-			batch.report = output.report.map(sender_report);
+			batch.report = output.report;
 		}
 		self.failed = false;
 		Ok(batch)
@@ -127,25 +125,26 @@ impl<T: Copy> Depacketizer<T> {
 		self.failed = true;
 		let reports = self.core.rtcp(packet)?;
 		self.failed = false;
-		Ok(reports.into_iter().map(sender_report).collect())
+		Ok(reports)
 	}
 }
 
-fn frame<T>(unit: api::Unit, received: T) -> Frame<T> {
-	let data = Bytes::from(unit.data);
-	let parameters = unit
-		.parameters
-		.into_iter()
-		.map(|set| {
-			let nal = data.slice(set.start..set.end);
-			match set.kind {
-				api::Kind::Vps => ParameterSet::Vps(nal),
-				api::Kind::Sps => ParameterSet::Sps(nal),
-				api::Kind::Pps => ParameterSet::Pps(nal),
-			}
-		})
-		.collect();
-	Frame {
+fn frame<T>(unit: api::Unit, received: T) -> Result<Frame<T>, Error> {
+	let mut parameters = Vec::new();
+	parameters
+		.try_reserve_exact(unit.parameters.len())
+		.map_err(|_| Error::OutOfMemory)?;
+	let data = owned(unit.data)?;
+	for set in unit.parameters {
+		// Slicing a promotable Bytes would allocate an infallible reference count.
+		let nal = copy_bytes(data.get(set.start..set.end).ok_or(Error::State)?)?;
+		parameters.push(match set.kind {
+			api::Kind::Vps => ParameterSet::Vps(nal),
+			api::Kind::Sps => ParameterSet::Sps(nal),
+			api::Kind::Pps => ParameterSet::Pps(nal),
+		});
+	}
+	Ok(Frame {
 		data,
 		timestamp: unit.timestamp,
 		received,
@@ -153,5 +152,5 @@ fn frame<T>(unit: api::Unit, received: T) -> Frame<T> {
 		random_access: unit.random_access,
 		samples: unit.samples,
 		parameters,
-	}
+	})
 }

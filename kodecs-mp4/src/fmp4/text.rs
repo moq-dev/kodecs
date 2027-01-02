@@ -41,51 +41,28 @@ pub fn write_wvtt(cues: &[Cue<'_>], out: &mut Vec<u8>) -> Result<()> {
 
 /// Validate a complete WebVTT sample made of `vttc` cue boxes or one empty `vtte` box.
 pub fn validate_wvtt(data: &[u8]) -> Result<()> {
-	api::check_wvtt(data).map_err(Error::fault)
+	api::check_wvtt(data).map(|_| ()).map_err(Error::fault)
 }
 
 /// Read the cues in a complete WebVTT sample without copying their text.
 /// `vtte` and `vtta` comment samples produce no cues.
 pub fn read_wvtt(data: &[u8]) -> Result<Vec<Cue<'_>>> {
-	validate_wvtt(data)?;
-	let mut rest = data;
+	fn utf8(data: &[u8]) -> Result<&str> {
+		core::str::from_utf8(data).map_err(|_| Error::Invalid(FourCC::new(*b"wvtt")))
+	}
+
+	let count = api::check_wvtt(data).map_err(Error::fault)?;
 	let mut cues = Vec::new();
-	while !rest.is_empty() {
-		let boxed = api::next_box(rest, None)
-			.map_err(Error::fault)?
-			.ok_or(Error::Invalid(FourCC::new(*b"wvtt")))?;
-		rest = boxed.rest;
-		if boxed.kind != u32::from_be_bytes(*b"vttc") {
-			continue;
-		}
-		let mut body = boxed.body;
-		let mut id = None;
-		let mut settings = None;
-		let mut origin = None;
-		let mut text = None;
-		while !body.is_empty() {
-			let child = api::next_box(body, Some(u32::from_be_bytes(*b"vttc")))
-				.map_err(Error::fault)?
-				.ok_or(Error::Invalid(FourCC::new(*b"vttc")))?;
-			body = child.rest;
-			let value = core::str::from_utf8(child.body).map_err(|_| Error::Invalid(FourCC::new(*b"wvtt")))?;
-			let slot = match child.kind {
-				0x6964_656e => &mut id,
-				0x7374_7467 => &mut settings,
-				0x6374_696d => &mut origin,
-				0x7061_796c => &mut text,
-				_ => return Err(Error::Invalid(FourCC::new(*b"vttc"))),
-			};
-			if slot.is_some() {
-				return Err(Error::Invalid(FourCC::new(*b"vttc")));
-			}
-			*slot = Some(value);
-		}
+	cues.try_reserve_exact(count as usize).map_err(|_| Error::OutOfMemory)?;
+	let mut rest = data;
+	for _ in 0..count {
+		let (cue, next) = api::next_cue(rest).map_err(Error::fault)?.ok_or(Error::State)?;
+		rest = next;
 		cues.push(Cue {
-			id,
-			settings,
-			origin,
-			text: text.ok_or(Error::Invalid(FourCC::new(*b"payl")))?,
+			id: cue.id.map(utf8).transpose()?,
+			settings: cue.settings.map(utf8).transpose()?,
+			origin: cue.origin.map(utf8).transpose()?,
+			text: utf8(cue.text)?,
 		});
 	}
 	Ok(cues)

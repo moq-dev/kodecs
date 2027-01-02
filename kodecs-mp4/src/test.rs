@@ -1089,3 +1089,38 @@ fn fmp4_stream_signals_borrow_metadata() {
 	stream.finish().unwrap();
 	assert_eq!(seen, ["init", "fragment", "data"]);
 }
+
+#[test]
+fn webvtt_borrows_fields_in_any_order_and_skips_comments() {
+	use crate::fmp4::text::{Cue, read_wvtt};
+	let comment = boxed(b"vtta", b"comment");
+	let payload = boxed(b"payl", "café".as_bytes());
+	let mut sample = comment.clone();
+	let mut expected = Vec::new();
+	for mask in 0..8 {
+		let mut body = payload.clone();
+		if mask & 1 != 0 {
+			body.extend(boxed(b"sttg", b"line:50%"));
+		}
+		if mask & 2 != 0 {
+			body.extend(boxed(b"ctim", b"00:00:01.000"));
+		}
+		if mask & 4 != 0 {
+			body.extend(boxed(b"iden", b""));
+		}
+		sample.extend(boxed(b"vttc", &body));
+		sample.extend(&comment);
+		expected.push(Cue {
+			text: "café",
+			settings: (mask & 1 != 0).then_some("line:50%"),
+			origin: (mask & 2 != 0).then_some("00:00:01.000"),
+			id: (mask & 4 != 0).then_some(""),
+		});
+	}
+	let actual = read_wvtt(&sample).unwrap();
+	assert_eq!(actual, expected);
+	assert!(actual.iter().all(|c| sample.as_ptr_range().contains(&c.text.as_ptr())));
+	for bad in [boxed(b"payl", &[0xff]), payload.repeat(2), boxed(b"iden", b"x")] {
+		assert!(read_wvtt(&boxed(b"vttc", &bad)).is_err());
+	}
+}

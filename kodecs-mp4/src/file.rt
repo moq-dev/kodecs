@@ -1,0 +1,234 @@
+//! Seekable MP4 indexing. Scan headers once, then the movie, then fragments in
+//! file order. No payload is retained and all tracks spend one sample budget.
+use crate::edit::Partial;
+use crate::index::{Budget, Media, Sample, Skip, Span, Timeline, declare, fragment_base, fragment_end, top};
+use crate::metadata::{Defaults, MVHD, TKHD, any_timing, defaults, fragment_track, sequence};
+use crate::record::{MOOV, TRAK};
+use crate::stream::{Limits, MDAT, MOOF};
+use crate::wire::{Fault, copy, find, push, required, unique};
+use std::collections::BTreeMap;
+use core::mem::size_of;
+
+const MVEX: u32 = 0x6d766578;
+const TREX: u32 = 0x74726578;
+const MFHD: u32 = 0x6d666864;
+const TRAF: u32 = 0x74726166;
+
+#[derive(Clone, Copy, Drop)]
+enum Step { Header(u64), Movie, Fragment(usize), Failed }
+
+fn after(end: u64, len: u64) -> Step {
+    if end < len { Step::Header(end) } else { Step::Movie }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Known {
+    defaults: Option<Defaults>,
+    declared: bool,
+    index: Option<usize>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Omitted {
+    pub id: u32,
+    pub handler: u32,
+    pub kind: Option<u32>,
+    pub reason: Skip,
+}
+
+#[derive(Drop)]
+pub struct TrackInfo {
+    pub id: u32,
+    pub timescale: u32,
+    pub handler: u32,
+    pub partial: Option<Partial>,
+    pub entry: Vec<u8>,
+    pub version: u8,
+}
+
+#[derive(Drop)]
+pub struct FileIndex {
+    len: u64,
+    limits: Limits,
+    kept: u64,
+    step: Step,
+    movie: Option<Span>,
+    fragments: Vec<Span>,
+    media: Vec<Span>,
+    budget: Budget,
+    tracks: Vec<(TrackInfo, Timeline)>,
+    // Use the same compact ID-to-slot map as Recording. Only the slots
+    // carry defaults, so splitting a tree node never copies those records.
+    by_id: BTreeMap<u32, usize>,
+    slots: Vec<Known>,
+    skipped: Vec<Omitted>,
+}
+
+// Charge before any allocation, including the entry copy and the first sample.
+fn charge(kept: &mut u64, limit: u64, kind: u32, size: usize) -> Result<(), Fault>
+    ensures { result ≡ Ok tt → kept.new ≤ limit }
+{
+    let total = kept.saturating_add(size as u64);
+    if total > limit { return Err(Fault::MetadataLimit(kind, total)); }
+    *kept = total;
+    Ok(())
+}
+
+impl FileIndex {
+    pub fn new(len: u64, limits: Limits) -> Self {
+        Self {
+            len, limits, kept: 0, step: after(0, len), movie: None, fragments: Vec::new(), media: Vec::new(),
+            budget: Budget::new(len.min(limits.samples)), tracks: Vec::new(), by_id: BTreeMap::new(), slots: Vec::new(), skipped: Vec::new(),
+        }
+    }
+
+    pub fn range(&self) -> Option<Span> {
+        match self.step {
+            Step::Header(start) => Some(Span { start, end: self.len.min(start.saturating_add(16)) }),
+            Step::Movie => self.movie,
+            Step::Fragment(i) => self.fragments.get(i).copied(),
+            Step::Failed => None,
+        }
+    }
+
+    // A failed push permanently closes the handle. In particular no partial
+    // timeline or metadata from a failed allocation can be drained.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), Fault> {
+        let range = self.range().unwrap_or(Span { start: 0, end: 0 });
+        let current = core::mem::replace(&mut self.step, Step::Failed);
+        if matches!(current, Step::Failed) { return Err(Fault::State); }
+        if range.end.checked_sub(range.start) != Some(data.len() as u64) { return Err(Fault::Truncated); }
+        self.step = match current {
+            Step::Header(at) => self.header(at, data)?,
+            Step::Movie => { self.read_movie(data)?; Step::Fragment(0) }
+            Step::Fragment(i) => { self.fragment(range.start, data)?; Step::Fragment(i.saturating_add(1)) }
+            Step::Failed => return Err(Fault::State),
+        };
+        Ok(())
+    }
+
+    fn header(&mut self, at: u64, data: &[u8]) -> Result<Step, Fault> {
+        let Some(h) = top(data, at, self.len)? else { return Ok(Step::Movie) };
+        let size = h.end.saturating_sub(h.payload);
+        let limit = self.limits.metadata;
+        if (h.kind == MOOV || h.kind == MOOF) && size > limit { return Err(Fault::MetadataLimit(h.kind, size)); }
+        if h.kind == MDAT && size > self.limits.media { return Err(Fault::TooLarge(MDAT)); }
+        let span = Span { start: at, end: h.end };
+        if h.kind == MOOV {
+            if self.movie.is_some() { return Err(Fault::Duplicate(MOOV)); }
+            self.movie = Some(span);
+        } else if h.kind == MOOF || (h.kind == MDAT && size > 0) {
+            charge(&mut self.kept, limit, h.kind, size_of::<Span>())?;
+            if h.kind == MOOF { push(&mut self.fragments, span)?; }
+            else { push(&mut self.media, Span { start: h.payload, end: h.end })?; }
+        }
+        Ok(after(h.end, self.len))
+    }
+
+    fn slot(&mut self, id: u32, kind: u32, extra: usize) -> Result<usize, Fault> {
+        if let Some(i) = self.by_id.get(&id) {
+            if kind == TRAK && self.slots.get(*i).ok_or(Fault::State)?.declared { return Err(Fault::Invalid(TKHD)); }
+            charge(&mut self.kept, self.limits.metadata, kind, extra)?;
+            return Ok(*i);
+        }
+        // Charge a full 64-bit slot even on 32-bit hosts.
+        let bytes = size_of::<(u32, u64)>().saturating_add(size_of::<Known>());
+        charge(&mut self.kept, self.limits.metadata, kind, bytes)?;
+        charge(&mut self.kept, self.limits.metadata, kind, extra)?;
+        let i = self.slots.len();
+        push(&mut self.slots, Known { defaults: None, declared: false, index: None })?;
+        self.by_id.try_put(id, i).map_err(|_| Fault::OutOfMemory)?;
+        Ok(i)
+    }
+
+    fn read_movie(&mut self, data: &[u8]) -> Result<(), Fault> {
+        let moov = required(data, None, MOOV)?;
+        let scale = any_timing(MVHD, required(moov, Some(MOOV), MVHD)?)?.value;
+        let mvex = unique(moov, Some(MOOV), MVEX)?.unwrap_or(&[]);
+        let mut rest = mvex;
+        for _ in mvex {
+            let Some(child) = find(rest, Some(MVEX), TREX)? else { break };
+            rest = child.rest;
+            let d = defaults(TREX, child.body)?;
+            let slot = self.slot(d.id, TREX, 0)?;
+            let known = self.slots.get_mut(slot).ok_or(Fault::State)?;
+            if known.defaults.is_some() { return Err(Fault::Invalid(TREX)); }
+            known.defaults = Some(d);
+        }
+        let mut rest = moov;
+        for _ in moov {
+            let Some(child) = find(rest, Some(MOOV), TRAK)? else { break };
+            rest = child.rest;
+            let t = declare(child.body, scale)?;
+            let bytes = match t.edit {
+                // Include the output sample vector header (pointer, length,
+                // capacity), charged at 64 bits per word on both targets.
+                Ok(_) => size_of::<(TrackInfo, Timeline)>()
+                    .saturating_add(size_of::<[u64; 3]>()).saturating_add(t.entry.len()),
+                Err(_) => size_of::<Omitted>(),
+            };
+            let slot = self.slot(t.id, TRAK, bytes)?;
+            let known = self.slots.get_mut(slot).ok_or(Fault::State)?;
+            known.declared = true;
+            match t.edit {
+                Err(reason) => {
+                    push(&mut self.skipped, Omitted { id: t.id, handler: t.handler, kind: t.kind, reason })?;
+                }
+                Ok(edit) => {
+                    known.index = Some(self.tracks.len());
+                    let mut timeline = Timeline::new(edit, t.handler);
+                    let media = Media { len: self.len, spans: self.media.as_slice() };
+                    timeline.list(t.stbl, media, &mut self.budget)?;
+                    let info = TrackInfo { id: t.id, timescale: t.timescale, handler: t.handler, partial: edit.partial(),
+                                          entry: copy(t.entry)?, version: t.version };
+                    push(&mut self.tracks, (info, timeline))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fragment(&mut self, start: u64, data: &[u8]) -> Result<(), Fault> {
+        let moof = required(data, None, MOOF)?;
+        sequence(required(moof, Some(MOOF), MFHD)?)?;
+        let media = Media { len: self.len, spans: self.media.as_slice() };
+        let mut end = start;
+        let mut rest = moof;
+        for _ in moof {
+            let Some(child) = find(rest, Some(MOOF), TRAF)? else { break };
+            rest = child.rest;
+            let (header, time) = fragment_track(child.body)?;
+            let base = fragment_base(header, start, end);
+            let known = self.by_id.get(&header.id).and_then(|i| self.slots.get(*i)).copied();
+            let defaults = known.and_then(|k| k.defaults);
+            // Even an omitted track determines the next implicit base offset.
+            end = match known.and_then(|k| k.index) {
+                Some(i) => {
+                    let t = self.tracks.get_mut(i).ok_or(Fault::State)?;
+                    t.1.fragment(child.body, header, time, defaults, base, media, &mut self.budget)?
+                }
+                None => fragment_end(child.body, header, defaults, base)?,
+            };
+        }
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Result<(usize, usize), Fault> {
+        if matches!(self.step, Step::Failed) { return Err(Fault::State); }
+        if self.range().is_some() { return Err(Fault::Truncated); }
+        if self.movie.is_none() { return Err(Fault::Missing(MOOV)); }
+        Ok((self.tracks.len(), self.skipped.len()))
+    }
+
+    // Drain in reverse order. Each sample vector changes owner exactly once.
+    pub fn take_track(&mut self) -> Result<(TrackInfo, Vec<Sample>), Fault> {
+        self.counts()?;
+        let (track, timeline) = self.tracks.pop().ok_or(Fault::State)?;
+        Ok((track, timeline.finish()))
+    }
+
+    pub fn take_skipped(&mut self) -> Result<Omitted, Fault> {
+        self.counts()?;
+        self.skipped.pop().ok_or(Fault::State)
+    }
+}

@@ -4,6 +4,11 @@ test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 avx2 = true
 exports = [
+  "kodecs_aec::pipeline::validate",
+  "kodecs_aec::pipeline::planes",
+  "kodecs_aec::pipeline::limit_frame",
+  "kodecs_aec::pipeline::process_render",
+  "kodecs_aec::pipeline::process_capture",
   "kodecs_aec::bank::analyze",
   "kodecs_aec::bank::synthesize",
   "kodecs_aec::resample::resample",

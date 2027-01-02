@@ -12,6 +12,7 @@ mod fft;
 mod lanes;
 pub mod limiter;
 pub mod ns;
+pub mod pipeline;
 pub mod render;
 pub mod resample;
 mod suppress;
