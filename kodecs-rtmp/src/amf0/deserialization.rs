@@ -26,25 +26,32 @@ pub enum Value<'a> {
 }
 
 /// A validated sequence of AMF0 values, iterated in encoded order.
-#[derive(Clone, Copy, Debug)]
-pub struct Values<'a> {
-	bytes: &'a [u8],
-	count: usize,
-}
+#[derive(Clone, Copy)]
+pub struct Values<'a>(api::Values<'a>);
 
 /// The validated properties of an AMF0 object, iterated as `(name, value)` pairs in
 /// encoded order, duplicates included.
-#[derive(Clone, Copy, Debug)]
-pub struct Properties<'a> {
-	bytes: &'a [u8],
+#[derive(Clone, Copy)]
+pub struct Properties<'a>(api::Properties<'a>);
+
+impl std::fmt::Debug for Values<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Values")
+			.field("bytes", &self.0.remaining())
+			.field("count", &self.len())
+			.finish()
+	}
+}
+
+impl std::fmt::Debug for Properties<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Properties")
+			.field("bytes", &self.0.remaining())
+			.finish()
+	}
 }
 
 impl<'a> Values<'a> {
-	#[cfg(test)]
-	fn wire(self) -> api::Values<'a> {
-		api::Values::resume(self.bytes, self.count)
-	}
-
 	/// Validate the entire message, including fields no caller will read.
 	pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
 		api::Values::decode(bytes)
@@ -74,20 +81,17 @@ impl<'a> Values<'a> {
 	}
 
 	pub(crate) fn from_wire(values: api::Values<'a>) -> Self {
-		Self {
-			bytes: values.remaining(),
-			count: values.len(),
-		}
+		Self(values)
 	}
 
 	/// Whether all top-level values have been read.
 	pub fn is_empty(&self) -> bool {
-		self.count == 0
+		self.len() == 0
 	}
 
 	/// How many top-level values remain unread.
 	pub fn len(&self) -> usize {
-		self.count
+		self.0.len()
 	}
 }
 
@@ -95,10 +99,7 @@ impl<'a> Iterator for Values<'a> {
 	type Item = Value<'a>;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		let mut values = api::Values::resume(self.bytes, self.count);
-		let value = values.next().expect("validated AMF0 sequence")?;
-		*self = Self::from_wire(values);
-		Some(Value::from_wire(value))
+		self.0.next().map(Value::from_wire)
 	}
 }
 
@@ -106,9 +107,7 @@ impl<'a> Iterator for Properties<'a> {
 	type Item = (&'a str, Value<'a>);
 
 	fn next(&mut self) -> Option<Self::Item> {
-		let mut properties = api::Properties::resume(self.bytes);
-		let property = properties.next().expect("validated AMF0 properties")?;
-		self.bytes = properties.remaining();
+		let property = self.0.next()?;
 		Some((property.name(), Value::from_wire(property.value())))
 	}
 }
@@ -117,10 +116,7 @@ impl<'a> Properties<'a> {
 	/// The value of the last property named `name`, as a peer's later duplicate overrides
 	/// an earlier one.
 	pub fn get(self, name: &str) -> Option<Value<'a>> {
-		api::Properties::resume(self.bytes)
-			.get(name)
-			.expect("validated AMF0 properties")
-			.map(Value::from_wire)
+		self.0.get(name).map(Value::from_wire)
 	}
 }
 
@@ -132,8 +128,8 @@ impl<'a> Value<'a> {
 			Self::Number(number) => api::Value::Number(number.to_bits()),
 			Self::Boolean(value) => api::Value::Boolean(value),
 			Self::Utf8String(text) => api::Value::Utf8String(text),
-			Self::Object(properties) => api::Value::Object(api::Properties::resume(properties.bytes)),
-			Self::StrictArray(items) => api::Value::StrictArray(items.wire()),
+			Self::Object(properties) => api::Value::Object(properties.0),
+			Self::StrictArray(items) => api::Value::StrictArray(items.0),
 			Self::Null => api::Value::Null,
 			Self::Undefined => api::Value::Undefined,
 		}
@@ -144,9 +140,7 @@ impl<'a> Value<'a> {
 			api::Value::Number(bits) => Self::Number(f64::from_bits(bits)),
 			api::Value::Boolean(value) => Self::Boolean(value),
 			api::Value::Utf8String(text) => Self::Utf8String(text),
-			api::Value::Object(properties) => Self::Object(Properties {
-				bytes: properties.remaining(),
-			}),
+			api::Value::Object(properties) => Self::Object(Properties(properties)),
 			api::Value::StrictArray(values) => Self::StrictArray(Values::from_wire(values)),
 			api::Value::Null => Self::Null,
 			api::Value::Undefined => Self::Undefined,

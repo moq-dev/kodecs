@@ -1,5 +1,5 @@
 //! The client has one outstanding transaction, then one active stream.
-use crate::amf0::{Amf0Error, EncodeError, Value, Values, Properties, Writer};
+use crate::amf0::{EncodeError, Value, Values, Properties, Writer};
 use crate::assembler::Assembler;
 use crate::capabilities::{exact_u32, number};
 use crate::link::{begin_command, Link, Reply};
@@ -73,11 +73,11 @@ fn failed(code: &[u8]) -> bool {
         || contains(code, "Rejected".as_bytes()) || contains(code, "Unauthorized".as_bytes())
 }
 
-fn field<'a>(props: Option<Properties<'a>>, key: &str) -> Result<Option<&'a str>, Amf0Error> {
+fn field<'a>(props: Option<Properties<'a>>, key: &str) -> Option<&'a str> {
     if let Some(object) = props {
-        if let Some(Value::Utf8String(text)) = object.get(key)? { return Ok(Some(text)); }
+        if let Some(Value::Utf8String(text)) = object.get(key) { return Some(text); }
     }
-    Ok(None)
+    None
 }
 
 fn complete(code: &str) -> bool { code.as_bytes() == "NetStream.Play.Complete".as_bytes() }
@@ -85,10 +85,10 @@ fn complete(code: &str) -> bool { code.as_bytes() == "NetStream.Play.Complete".a
 // A malformed script tag still crosses as raw data.
 pub fn playback_end(data: &[u8]) -> bool {
     let Ok(mut values) = Values::decode(data) else { return false };
-    let Ok(Some(Value::Utf8String(name))) = values.next() else { return false };
+    let Some(Value::Utf8String(name)) = values.next() else { return false };
     if name.as_bytes() != "onPlayStatus".as_bytes() { return false; }
-    let Ok(Some(Value::Object(props))) = values.next() else { return false };
-    match field(Some(props), "code") { Ok(Some(code)) => complete(code), _ => false }
+    let Some(Value::Object(props)) = values.next() else { return false };
+    match field(Some(props), "code") { Some(code) => complete(code), None => false }
 }
 
 impl ClientSession {
@@ -143,7 +143,7 @@ impl ClientSession {
                 ClientEvent::Nothing
             }
             Route::Command(name, id, object, args) => {
-                match self.handle(stream, name, id, args).map_err(|error| Fault::Amf0(error))? {
+                match self.handle(stream, name, id, args) {
                     ClientAction::Ignore => ClientEvent::Nothing,
                     ClientAction::Create => {
                         create(link, now)?;
@@ -172,53 +172,53 @@ impl ClientSession {
     }
 
     fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
-        -> Result<ClientAction<'a>, Amf0Error>
+        -> ClientAction<'a>
     {
         let expected: u32 = match self.awaiting() { Call::Connect => CONNECT, Call::Create => CREATE, _ => 0 };
         let key = name.as_bytes();
         if key == "_result".as_bytes() {
-            if exact_u32(id) != Some(expected) { return Ok(ClientAction::Ignore); }
+            if exact_u32(id) != Some(expected) { return ClientAction::Ignore; }
             match self.phase {
                 Phase::Connecting => {
                     self.phase = Phase::Creating;
-                    return Ok(ClientAction::Create);
+                    return ClientAction::Create;
                 }
                 Phase::Creating => {
-                    let Some(Value::Number(bits)) = args.next()? else { return Ok(ClientAction::NoStreamId) };
-                    let Some(number) = exact_u32(bits) else { return Ok(ClientAction::NoStreamId) };
+                    let Some(Value::Number(bits)) = args.next() else { return ClientAction::NoStreamId };
+                    let Some(number) = exact_u32(bits) else { return ClientAction::NoStreamId };
                     self.stream = number;
                     self.phase = Phase::Requesting;
-                    return Ok(ClientAction::Request(number, self.play));
+                    return ClientAction::Request(number, self.play);
                 }
-                _ => return Ok(ClientAction::Ignore),
+                _ => return ClientAction::Ignore,
             }
         }
         let error = key == "_error".as_bytes();
         if error {
-            if exact_u32(id) != Some(expected) { return Ok(ClientAction::Ignore); }
-        } else if key != "onStatus".as_bytes() { return Ok(ClientAction::Ignore); }
-        let props = match args.next()? { Some(Value::Object(obj)) => Some(obj), _ => None };
-        let code = match field(props, "code")? {
+            if exact_u32(id) != Some(expected) { return ClientAction::Ignore; }
+        } else if key != "onStatus".as_bytes() { return ClientAction::Ignore; }
+        let props = match args.next() { Some(Value::Object(obj)) => Some(obj), _ => None };
+        let code = match field(props, "code") {
             Some(code) => code,
             None if error => "",
-            None => return Ok(ClientAction::NoStatusCode),
+            None => return ClientAction::NoStatusCode,
         };
-        let description = field(props, "description")?.unwrap_or("");
-        if error || field(props, "level")?.unwrap_or("").as_bytes() == "error".as_bytes() || failed(code.as_bytes()) {
-            if let Phase::Active = self.phase { return Ok(ClientAction::Failed(code, description)); }
-            return Ok(ClientAction::Refused(self.awaiting(), code, description));
+        let description = field(props, "description").unwrap_or("");
+        if error || field(props, "level").unwrap_or("").as_bytes() == "error".as_bytes() || failed(code.as_bytes()) {
+            if let Phase::Active = self.phase { return ClientAction::Failed(code, description); }
+            return ClientAction::Refused(self.awaiting(), code, description);
         }
         if complete(code) {
-            return Ok(if self.media(stream) { ClientAction::End } else { ClientAction::Ignore });
+            return if self.media(stream) { ClientAction::End } else { ClientAction::Ignore };
         }
         let start = if self.play { "NetStream.Play.Start" } else { "NetStream.Publish.Start" };
         if code.as_bytes() == start.as_bytes() {
             if let Phase::Requesting = self.phase {
                 self.phase = Phase::Active;
-                return Ok(ClientAction::Accepted);
+                return ClientAction::Accepted;
             }
-        } else if let Phase::Active = self.phase { return Ok(ClientAction::Status(code, description)); }
-        Ok(ClientAction::Ignore)
+        } else if let Phase::Active = self.phase { return ClientAction::Status(code, description); }
+        ClientAction::Ignore
     }
 }
 

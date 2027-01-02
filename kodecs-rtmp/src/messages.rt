@@ -169,8 +169,8 @@ pub fn command_body(kind: u8, data: &[u8]) -> Option<&[u8]> {
 
 pub fn command<'a>(data: &'a [u8]) -> Result<Option<(&'a str, u64, Value<'a>, Values<'a>)>, Amf0Error> {
     let mut values = Values::decode(data)?;
-    let Some(Value::Utf8String(name)) = values.next()? else { return Ok(None) };
-    let Some(Value::Number(id)) = values.next()? else { return Ok(None) };
-    let Some(object) = values.next()? else { return Ok(None) };
+    let Some(Value::Utf8String(name)) = values.next() else { return Ok(None) };
+    let Some(Value::Number(id)) = values.next() else { return Ok(None) };
+    let Some(object) = values.next() else { return Ok(None) };
     Ok(Some((name, id, object, values)))
 }

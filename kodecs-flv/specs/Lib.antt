@@ -1,4 +1,7 @@
 -- What the contracts of the media core say about the wire.
+from native.List use drop, take
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from RattleGenerated.Prelude use true, ◌≤◌, ◌≡◌
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, List, [], cond, length, ℕ, ℤ, ◌%◌, ◌+◌, ◌/◌, ◌&&◌, ◌||◌, ◌∷◌, ◌++◌
 from Rattle.core.specs.Numbers.Int use Within, unsigned
@@ -22,16 +25,50 @@ triple n = [ n / 65536 % 256, n / 256 % 256, n % 256 ]
 abbrev pub Offset : ℤ → Type 0
 Offset = Within (pos 8388607)
 
--- Everything before a payload of `size` bytes. The codec, id, offset and size can
--- be told from it, so a reader and a writer that both hold to it invert each other.
-abbrev pub track : media-Tracks → (codec : List ℕ) → (id : ℕ) → (cts : ℤ) → (size : ℕ) → List ℕ
-track tracks codec id cts size =
-    let offset = cond (has_offset tracks codec) (triple (unsigned 32 cts)) [] in
-    let sized = triple (length offset + size) in
-    head tracks.layout sized ++ offset
+abbrev pub prefix : media-Tracks → List ℕ → ℕ → ℕ → List ℕ
+prefix tracks codec id size = head tracks.layout (triple size)
   where
     head : media-Layout → List ℕ → List ℕ
     head media-Layout.Single _ = []
     head media-Layout.OneTrack _ = [ id ]
     head media-Layout.ManyTracks sized = id ∷ sized
     head media-Layout.ManyCodecs sized = codec ++ (id ∷ sized)
+
+-- Everything before a payload of `size` bytes. The codec, id, offset and size can
+-- be told from it, so a reader and a writer that both hold to it invert each other.
+abbrev pub track : media-Tracks → (codec : List ℕ) → (id : ℕ) → (cts : ℤ) → (size : ℕ) → List ℕ
+track tracks codec id cts size =
+    let offset = cond (has_offset tracks codec) (triple (unsigned 32 cts)) [] in
+    prefix tracks codec id (length offset + size) ++ offset
+
+-- A pure record parser. Only the codec and extent control where parsing can resume.
+
+abbrev pub header : media-Layout → ℕ
+header media-Layout.Single = 0
+header media-Layout.OneTrack = 1
+header media-Layout.ManyTracks = 4
+header media-Layout.ManyCodecs = 8
+
+abbrev pub codec_of : media-Tracks → List ℕ → List ℕ
+codec_of tracks bytes = pick tracks.layout
+  where
+    pick : media-Layout → List ℕ
+    pick media-Layout.ManyCodecs = take 4 bytes
+    pick _ = tracks.codec
+
+abbrev pub stop : media-Layout → List ℕ → ℕ
+stop media-Layout.Single bytes = length bytes
+stop media-Layout.OneTrack bytes = length bytes
+stop media-Layout.ManyTracks bytes = 4 + of_big_endian (take 3 (drop 1 bytes))
+stop media-Layout.ManyCodecs bytes = 8 + of_big_endian (take 3 (drop 5 bytes))
+
+abbrev pub Fits : media-Tracks → List ℕ → Type 0
+Fits tracks bytes =
+    let end = stop tracks.layout bytes in
+    (length bytes ≤ 16777215) × (header tracks.layout ≤ length bytes)
+    × (end ≤ length bytes)
+    × (has_offset tracks (codec_of tracks bytes) ≡ true → header tracks.layout + 3 ≤ end)
+
+pub data Records (tracks : media-Tracks) : List ℕ → Type 0 where
+  done : (bytes : List ℕ) → length bytes ≡ 0 → Records tracks bytes
+  more : (bytes : List ℕ) → Fits tracks bytes → Records tracks (drop (stop tracks.layout bytes) bytes) → Records tracks bytes

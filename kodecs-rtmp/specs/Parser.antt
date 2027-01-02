@@ -1,0 +1,56 @@
+-- A parser is a language of exact prefixes. A successful read must consume one
+-- such prefix. Conversely, on *every* suffix it must leave that suffix intact.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from native.List use length, take
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from RattleGenerated.Prelude use Bool, List, [], true, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+abbrev pub Parser : Type 1
+Parser = Bytes → Type 0
+
+abbrev pub Reads : Parser → Bytes → Bytes → Bool → Type 0
+Reads p input rest ok =
+    (ok ≡ true → (b : Bytes) × p b × (input ≡ b ++ rest))
+    × ((b tail : Bytes) → p b → input ≡ b ++ tail → (ok ≡ true) × (rest ≡ tail))
+
+abbrev pub Text : Parser
+Text b = (n s : Bytes) × (length n ≡ 2) × (length s ≡ of_big_endian n) × IsUtf8 s × (b ≡ n ++ s)
+
+abbrev pub end : Bytes
+end = [ 0, 0, 9 ]
+
+-- Keep the count exact for strict arrays. ECMA counts are advisory.
+mutual
+  pub data Value : ℕ → Bytes → Type 0 where
+    number : {d : ℕ} (b : Bytes) → length b ≡ 8 → Value d (0 ∷ b)
+    boolean : {d : ℕ} (b : Bytes) → length b ≡ 1 → Value d (1 ∷ b)
+    text : {d : ℕ} (b : Bytes) → Text b → Value d (2 ∷ b)
+    object : {d : ℕ} (b : Bytes) → d < 64 → Fields (d + 1) b → Value d (3 ∷ (b ++ end))
+    null : {d : ℕ} → Value d [ 5 ]
+    undefined : {d : ℕ} → Value d [ 6 ]
+    ecma : {d : ℕ} (n b : Bytes) → length n ≡ 4 → d < 64 → Fields (d + 1) b → Value d (8 ∷ (n ++ (b ++ end)))
+    array : {d : ℕ} (n b : Bytes) → length n ≡ 4 → d < 64 → Items (d + 1) (of_big_endian n) b → Value d (10 ∷ (n ++ b))
+  pub data Items : ℕ → ℕ → Bytes → Type 0 where
+    empty : {d : ℕ} → Items d 0 []
+    item : {d n : ℕ} (b bs : Bytes) → Value d b → Items d n bs → Items d (n + 1) (b ++ bs)
+  pub data Fields : ℕ → Bytes → Type 0 where
+    closed : {d : ℕ} → Fields d []
+    field : {d : ℕ} (name b bs : Bytes) → Text name → Value d b → take 3 (name ++ b) ≢ end
+        → Fields d bs → Fields d (name ++ (b ++ bs))
+
+abbrev pub Object : ℕ → Parser
+Object d input = (b : Bytes) × Fields (d + 1) b × (input ≡ b ++ end)
+
+abbrev pub Array : ℕ → Parser
+Array d input = (n b : Bytes) × (length n ≡ 4) × Items (d + 1) (of_big_endian n) b × (input ≡ n ++ b)
+
+-- What the checked prefix adds to any completion, and what remains of
+-- any complete parse. Only objects need a delimiter to recognize the end.
+abbrev pub Through : Parser → Parser → Bytes → Bytes → Bytes → Type 0
+Through p q delimiter input rest =
+    ((b tail : Bytes) → q b → rest ≡ b ++ tail → (x : Bytes) × p x × (input ≡ x ++ tail))
+    × ((x tail : Bytes) → p x → input ≡ x ++ (delimiter ++ tail)
+        → (b : Bytes) × q b × (rest ≡ b ++ (delimiter ++ tail)))

@@ -8,7 +8,7 @@ from Rattle.kodecs_rtmp.crate.given use link-frame-given
 from Rattle.kodecs_rtmp.crate.given use
     amf0-encode-size-type, amf0-encode_array-given, amf0-encode_array-size-type, amf0-encode_object-given,
     amf0-encode_object-size-type, amf0-impl-Properties-a-get-given, amf0-impl-Reader-a-elements-given,
-    amf0-impl-Reader-a-elements-size-type, amf0-impl-Reader-a-number-given, amf0-impl-Reader-a-properties-given,
+    amf0-impl-Reader-a-elements-size-type, amf0-impl-Reader-a-properties-given,
     amf0-impl-Reader-a-properties-size-type, amf0-impl-Reader-a-value-size-type, amf0-impl-Values-a-decode-given,
     cases-amf0_encoded-given, cases-decode_chunks-given, cases-handshake-given, cases-put_properties-given,
     cases-put_properties-size-type, cases-put_value-size-type, cases-put_values-given, cases-put_values-size-type,
@@ -16,7 +16,9 @@ from Rattle.kodecs_rtmp.crate.given use
     chunk-follow-given, assembler-unchunk-given, assembler-impl-Assembler-trim-given, assembler-impl-Assembler-append-given,
     amf0-impl-Writer-ends-given
 from Rattle.kodecs_rtmp.specs use Sound
-from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
+from Rattle.kodecs_rtmp.specs.Parser use Through, Fields, Items, end
+from std.List use []
+from RattleGenerated.Prelude use ℕ, ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
 
 -- ---- AMF0: a container at depth 64 is refused, so each step into one is a step towards 0
 
@@ -38,15 +40,10 @@ amf0-encode_object-size properties depth out = 2 * (65 - depth) - 1
 abbrev pub amf0-encode_array-size {𝓁} : amf0-encode_array-size-type {𝓁}
 amf0-encode_array-size values depth out = 2 * (65 - depth) - 1
 
-abbrev pub amf0-impl-Reader-a-number {𝓁} : amf0-impl-Reader-a-number-given {𝓁, _}
-amf0-impl-Reader-a-number = record {
-  bytes = λ now. (now.i ≤ now.count) × (now.value < 256 ^ now.i);
-  bytes-measure = λ now. now.count - now.i;
-}
-
 abbrev pub amf0-impl-Reader-a-properties {𝓁} : amf0-impl-Reader-a-properties-given {𝓁, _}
 amf0-impl-Reader-a-properties = record {
-  properties = λ now. length now.self.old.rest.now ≤ length now.args.self.old.rest.now;
+  properties = λ now. (length now.self.old.rest.now ≤ length now.args.self.old.rest.now)
+    × Through (Fields (now.depth + 1)) (Fields (now.depth + 1)) end now.args.self.old.rest.now now.self.old.rest.now;
   properties-measure = λ now. length now.self.rest.now;
 }
 
@@ -54,13 +51,15 @@ abbrev pub amf0-impl-Reader-a-elements {𝓁} : amf0-impl-Reader-a-elements-give
 amf0-impl-Reader-a-elements = record {
   elements = λ now.
     (length now.self.old.rest.now ≤ length now.start.now)
-    × (length now.start.now ≤ length now.args.self.old.rest.now);
+    × (length now.start.now ≤ length now.args.self.old.rest.now)
+    × Through (Items (now.depth + 1) now.count) (Items (now.depth + 1) now.left) [] now.start.now now.self.old.rest.now;
   elements-measure = λ now. now.left;
 }
 
 abbrev pub amf0-impl-Values-a-decode {𝓁} : amf0-impl-Values-a-decode-given {𝓁, _}
 amf0-impl-Values-a-decode = record {
-  values = λ now. now.count + length now.reader.rest.now ≤ length now.bytes.now;
+  values = λ now. (now.count + length now.reader.rest.now ≤ length now.bytes.now)
+    × ((n : ℕ) → Items 0 n now.reader.rest.now → Items 0 (now.count + n) now.bytes.now);
   values-measure = λ now. length now.reader.rest.now;
 }
 

@@ -1,0 +1,236 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Replay ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_rtmp.specs.Parser use
+    Bytes, Parser, Reads, Value, Items, Fields, Text, Object, Array, Through, end,
+    number, boolean, text, object, null, undefined, ecma, array, empty, item, closed, field
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from native.List use
+    drop, take, length, take-append-drop, take-append_of_le, drop-append_of_le, take_of_length-le, drop_of_length-le
+from std.List use append_assoc
+from std.Path use ap, sym, subst, ◌∙◌
+from RattleGenerated.Prelude use
+    List, [], true, false, Bool, ℕ, refl, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌
+from Rattle.kodecs_rtmp.crate.needs use
+    amf0-impl-Values-a-decode-values-preserved-goal, amf0-impl-Values-a-decode-invariant_of-result-goal,
+    amf0-impl-Reader-a-properties-invariant_of-result-goal, amf0-impl-Reader-a-elements-invariant_of-result-goal,
+    amf0-impl-Reader-a-elements-elements-preserved-goal,
+    amf0-impl-Reader-a-elements-returns-in_err-value-clause-parsed-goal,
+    amf0-impl-Reader-a-elements-returns-clause-parsed-goal,
+    amf0-impl-Reader-a-properties-properties-preserved-goal,
+    amf0-impl-Reader-a-properties-returns-in_err-string-clause-parsed-goal,
+    amf0-impl-Reader-a-properties-returns-in_err-value-clause-parsed-goal,
+    amf0-impl-Reader-a-properties-returns-then-ends-clause-parsed-goal,
+    amf0-impl-Reader-a-string-returns-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_0-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_1-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_2-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_3-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_5-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_6-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_8-clause-parsed-goal,
+    amf0-impl-Reader-a-value-returns-in_10-clause-parsed-goal
+
+-- Restriction to a container's own bytes preserves its parse.
+cut : (b t : Bytes) → take (length b) (b ++ t) ≡ b
+cut b t = take-append_of_le (length b) b t omega ∙ take_of_length-le b omega
+
+after : (b t : Bytes) → drop (length b) (b ++ t) ≡ t
+after b t = drop-append_of_le (length b) b t omega ∙ ap (λ x. x ++ t) (drop_of_length-le b omega)
+
+
+ecma_body : {d : ℕ} {x tail rest : Bytes} → Value d x → x ++ tail ≡ 8 ∷ rest
+    → (b : Bytes) × Fields (d + 1) b × (drop 4 rest ≡ (b ++ end) ++ tail)
+ecma_body {tail = tail} (ecma n b size depth fs) eq =
+    (b, fs, grind (after n ((b ++ end) ++ tail), append_assoc))
+ecma_body _ eq = absurd cc
+
+uncons : {d n : ℕ} {x : Bytes} → Items d n x → 0 < n
+    → (b bs : Bytes) × Value d b × Items d (n - 1) bs × (x ≡ b ++ bs)
+uncons empty positive = absurd omega
+uncons (item b bs v vs) positive = (b, bs, v, grind auto, refl)
+
+mutual
+  lower : {d e : ℕ} {b : Bytes} → e ≤ d → Value d b → Value e b
+  lower le (number b h) = number b h
+  lower le (boolean b h) = boolean b h
+  lower le (text b h) = text b h
+  lower le (object b h f) = object b omega (lower_fields omega f)
+  lower le null = null
+  lower le undefined = undefined
+  lower le (ecma n b w h f) = ecma n b w omega (lower_fields omega f)
+  lower le (array n b w h vs) = array n b w omega (lower_items omega vs)
+
+  lower_items : {d e n : ℕ} {b : Bytes} → e ≤ d → Items d n b → Items e n b
+  lower_items le empty = empty
+  lower_items le (item b bs v vs) = item b bs (lower le v) (lower_items le vs)
+
+  lower_fields : {d e : ℕ} {b : Bytes} → e ≤ d → Fields d b → Fields e b
+  lower_fields le closed = closed
+  lower_fields le (field name b bs t v h fs) = field name b bs t (lower le v) h (lower_fields le fs)
+
+pub amf0-impl-Reader-a-string-returns-clause-parsed {𝓁} : amf0-impl-Reader-a-string-returns-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-string-returns-clause-parsed k =
+    let n = take 2 k.args.self.old.rest.now in
+    let s = k.in_ok-take.field-0.now in
+    (λ ok. (n ++ s, (n, s, grind auto, grind auto, grind auto, refl),
+        grind (auto, take-append-drop, append_assoc)), grind (auto, cut, after, append_assoc))
+
+pub amf0-impl-Reader-a-value-returns-in_0-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_0-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_0-clause-parsed k =
+    let b = take 8 k.borrow-byte.new.rest.now in
+    (λ _. (0 ∷ b, number b (grind auto), grind (auto, take-append-drop)), grind (auto, after))
+
+pub amf0-impl-Reader-a-value-returns-in_1-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_1-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_1-clause-parsed k =
+    (λ _. (1 ∷ [ k.in_ok-byte.field-0 ], boolean _ refl, grind auto), grind (auto, after))
+
+pub amf0-impl-Reader-a-value-returns-in_2-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_2-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_2-clause-parsed k =
+    (λ _. let (b, t, eq) = k.string.ensures.parsed.0 (grind) in
+        (2 ∷ b, text b t, grind auto), grind auto)
+
+pub amf0-impl-Reader-a-value-returns-in_5-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_5-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_5-clause-parsed k = (λ _. ([ 5 ], null, grind auto), grind auto)
+
+pub amf0-impl-Reader-a-value-returns-in_6-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_6-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_6-clause-parsed k = (λ _. ([ 6 ], undefined, grind auto), grind auto)
+
+pub amf0-impl-Reader-a-value-returns-in_3-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_3-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_3-clause-parsed k =
+    (λ ok. let (x, (b, f, is), eq) = k.properties.ensures.parsed.0 ok in
+        (3 ∷ (b ++ end), object b (grind auto) f, grind auto), grind auto)
+
+pub amf0-impl-Reader-a-value-returns-in_8-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_8-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_8-clause-parsed k =
+    let n = k.in_ok-take.field-0.now in
+    (λ ok. let (x, (b, f, is), eq) = k.properties-in_8.ensures.parsed.0 ok in
+        (8 ∷ (n ++ (b ++ end)), ecma n b (grind auto) (grind auto) f, grind (auto, take-append-drop, append_assoc)),
+        λ x tail v eq.
+            let (b, fs, skip) = ecma_body {tail = tail} {rest = k.borrow-byte.new.rest.now} v (grind auto) in
+            k.properties-in_8.ensures.parsed.1 (b ++ end) tail (b, fs, refl) (grind auto))
+
+
+pub amf0-impl-Reader-a-value-returns-in_10-clause-parsed {𝓁} : amf0-impl-Reader-a-value-returns-in_10-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-value-returns-in_10-clause-parsed k =
+    (λ ok. let (x, (n, b, w, vs, is), eq) = k.elements.ensures.parsed.0 ok in
+        (10 ∷ (n ++ b), array n b w (grind auto) vs, grind auto), grind auto)
+
+-- No valid property can be confused with the object terminator.
+width : {d : ℕ} {name b : Bytes} → Text name → Value d b → 3 ≤ length (name ++ b)
+width name value = grind auto
+
+prefix : {d : ℕ} {name b : Bytes} → Text name → Value d b → (tail : Bytes)
+    → take 3 (name ++ (b ++ tail)) ≡ take 3 (name ++ b)
+prefix {name = name} {b = b} t v tail =
+    ap (take 3) (sym (append_assoc name b tail)) ∙ take-append_of_le 3 (name ++ b) tail (width t v)
+
+next_field : {d : ℕ} {x tail : Bytes} → Fields d x → take 3 (x ++ (end ++ tail)) ≢ end
+    → (name b bs : Bytes) × Text name × Value d b × Fields d bs × (x ≡ name ++ (b ++ bs))
+next_field closed different = absurd (different refl)
+next_field (field key b bs t v _ fs) _ = (key, b, bs, t, v, fs, refl)
+
+ended : {d : ℕ} {x tail rest : Bytes} → Fields d x → x ++ (end ++ tail) ≡ end ++ rest → rest ≡ tail
+ended closed eq = cc
+ended {tail = tail} (field name b bs t v diff fs) eq =
+    absurd (diff (grind (append_assoc, prefix t v (bs ++ (end ++ tail)))))
+
+-- The part already read can be prepended to any suffix of valid items.
+pub amf0-impl-Reader-a-elements-elements-preserved {𝓁} : amf0-impl-Reader-a-elements-elements-preserved-goal {𝓁}
+amf0-impl-Reader-a-elements-elements-preserved k =
+    let through = k.elements.invariant.2 in
+    let (b, v, is) = k.value.ensures.parsed.0 (grind) in
+    (grind auto, grind auto,
+        (λ bs tail vs rest. through.0 (b ++ bs) tail (grind (item b bs v vs)) (grind append_assoc),
+         λ x tail all input.
+            let (before, old, eq) = through.1 x tail all input in
+            let (a, bs, it, vs, split) = uncons old k.elements-test.is in
+            (bs, grind auto, (k.value.ensures.parsed.1 a (bs ++ tail) it (grind append_assoc)).1)))
+
+
+pub amf0-impl-Reader-a-elements-returns-in_err-value-clause-parsed {𝓁} : amf0-impl-Reader-a-elements-returns-in_err-value-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-elements-returns-in_err-value-clause-parsed k =
+    (grind, λ x tail parsed eq.
+        let (n, b, w, vs, is) = parsed in
+        let (before, old, left) = k.elements.invariant.2.1 b tail
+            (grind (auto, cut, append_assoc)) (grind (auto, after, append_assoc)) in
+        absurd (grind (auto, append_assoc, old, left)))
+
+pub amf0-impl-Reader-a-elements-returns-clause-parsed {𝓁} : amf0-impl-Reader-a-elements-returns-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-elements-returns-clause-parsed k =
+    let n = take 4 k.args.self.old.rest.now in
+    let (b, vs, eq) = k.elements.invariant.2.0 [] k.elements.self.rest.now
+        (grind (auto, empty {d = k.args.depth + 1})) refl in
+    (λ _. (n ++ b, (n, b, grind auto, grind auto, refl), grind (auto, take-append-drop, append_assoc)),
+     λ x tail parsed input.
+        let (num, bs, w, items, is) = parsed in
+        let (before, old, left) = k.elements.invariant.2.1 bs tail
+            (grind (auto, cut, append_assoc)) (grind (auto, after, append_assoc)) in
+        grind (auto, old, left))
+
+pub amf0-impl-Reader-a-properties-properties-preserved {𝓁} : amf0-impl-Reader-a-properties-properties-preserved-goal {𝓁}
+amf0-impl-Reader-a-properties-properties-preserved k =
+    let through = k.properties.invariant.1 in
+    let (name, t, first) = k.string.ensures.parsed.0 (grind) in
+    let (b, v, next) = k.value.ensures.parsed.0 (grind) in
+    let not_end = k.ends.ensures.no k.if-ends.is in
+    let different : take 3 (name ++ b) ≢ end = grind (prefix t v k.borrow-value.new.rest.now) in
+    (grind auto,
+        (λ bs tail fs rest. through.0 (name ++ (b ++ bs)) tail (field name b bs t v different fs) (grind append_assoc),
+         λ x tail all input.
+            let (before, old, eq) = through.1 x tail all input in
+            let (key, a, bs, txt, it, fs, split) = next_field {tail = tail} old (grind) in
+            let read = k.string.ensures.parsed.1 key (a ++ (bs ++ (end ++ tail))) txt (grind append_assoc) in
+            (bs, fs, (k.value.ensures.parsed.1 a (bs ++ (end ++ tail)) it read.1).1)))
+
+
+pub amf0-impl-Reader-a-properties-returns-in_err-string-clause-parsed {𝓁} : amf0-impl-Reader-a-properties-returns-in_err-string-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-properties-returns-in_err-string-clause-parsed k =
+    (grind, λ x tail parsed eq.
+        let (b, fs, is) = parsed in
+        let (before, old, left) = k.properties.invariant.1.1 b tail fs (grind append_assoc) in
+        absurd (grind (auto, old, left, append_assoc)))
+
+pub amf0-impl-Reader-a-properties-returns-in_err-value-clause-parsed {𝓁} : amf0-impl-Reader-a-properties-returns-in_err-value-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-properties-returns-in_err-value-clause-parsed k =
+    (grind, λ x tail parsed eq.
+        let (b, fs, is) = parsed in
+        let (before, old, left) = k.properties.invariant.1.1 b tail fs (grind append_assoc) in
+        absurd (grind (auto, old, left, append_assoc)))
+
+pub amf0-impl-Reader-a-properties-returns-then-ends-clause-parsed {𝓁} : amf0-impl-Reader-a-properties-returns-then-ends-clause-parsed-goal {𝓁}
+amf0-impl-Reader-a-properties-returns-then-ends-clause-parsed k =
+    let through = k.properties.invariant.1 in
+    let (b, fs, eq) = through.0 [] k.properties.self.rest.now closed refl in
+    (λ _. (b ++ end, (b, fs, refl), grind (auto, append_assoc)),
+     λ x tail parsed input.
+        let (bs, fields, is) = parsed in
+        let (before, old, left) = through.1 bs tail fields (grind append_assoc) in
+        (refl, ended {tail = tail} old (grind auto)))
+
+-- At the exact end of each container we can close the loop invariant
+-- with an empty completion. The child starts afresh at depth zero.
+pub amf0-impl-Reader-a-properties-invariant_of-result {𝓁} : amf0-impl-Reader-a-properties-invariant_of-result-goal {𝓁}
+amf0-impl-Reader-a-properties-invariant_of-result k =
+    let tail = k.properties.self.rest.now in
+    let (b, fs, eq) = k.properties.invariant.1.0 [] tail closed refl in
+    record { valid = lower_fields {d = k.args.depth + 1} omega (grind (auto, cut b tail)) }
+
+pub amf0-impl-Reader-a-elements-invariant_of-result {𝓁} : amf0-impl-Reader-a-elements-invariant_of-result-goal {𝓁}
+amf0-impl-Reader-a-elements-invariant_of-result k =
+    let tail = k.elements.self.rest.now in
+    let (b, vs, eq) = k.elements.invariant.2.0 [] tail (grind (auto, empty {d = k.args.depth + 1})) refl in
+    record { valid = lower_items {d = k.args.depth + 1} omega (grind (auto, cut b tail)) }
+
+pub amf0-impl-Values-a-decode-values-preserved {𝓁} : amf0-impl-Values-a-decode-values-preserved-goal {𝓁}
+amf0-impl-Values-a-decode-values-preserved k =
+    let (b, v, eq) = k.value.ensures.parsed.0 (grind) in
+    (grind auto, λ n tail.
+        let all = k.values.invariant.1 (n + 1) (grind (item b _ v tail)) in
+        grind (auto, all))
+
+pub amf0-impl-Values-a-decode-invariant_of-result {𝓁} : amf0-impl-Values-a-decode-invariant_of-result-goal {𝓁}
+amf0-impl-Values-a-decode-invariant_of-result k =
+    let all = k.values.invariant.1 0 (grind (auto, empty {d = 0})) in
+    record { valid = grind (auto, all) }

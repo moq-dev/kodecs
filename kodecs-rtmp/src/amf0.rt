@@ -2,6 +2,10 @@
 //! allocates while it reads.
 use core::mem;
 
+ghost { use Rattle.kodecs_rtmp.specs.Parser as p };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+ghost { from native.List use take, drop };
+
 /// Containers nest at most this deep.
 pub const MAX_DEPTH: usize = 64;
 
@@ -49,6 +53,7 @@ pub enum Value<'a> {
 pub struct Values<'a> {
     bytes: &'a [u8],
     count: usize,
+    ghost valid: { p.Items 0 count bytes.now },
 }
 
 /// A value of an object, and its name.
@@ -72,16 +77,10 @@ impl<'a> Property<'a> {
 #[derive(Clone, Copy, Drop)]
 pub struct Properties<'a> {
     bytes: &'a [u8],
+    ghost valid: { p.Fields 0 bytes.now },
 }
 
 impl<'a> Values<'a> {
-    /// Resume an immutable view kept by the Rust iterator between calls.
-    pub fn resume(bytes: &'a [u8], count: usize) -> Values<'a>
-        ensures { (result.bytes.now ≡ bytes.now) × (result.count ≡ count) }
-    {
-        Values { bytes, count }
-    }
-
     pub fn remaining(&self) -> &'a [u8]
         ensures { result.now ≡ self.now.bytes.now }
     {
@@ -108,63 +107,54 @@ impl<'a> Values<'a> {
         self.count
     }
 
-    /// The next value, or `None` after the last. `decode` has read it before, so it is never an error, which is tested and
-    /// not proven.
-    pub fn next(&mut self) -> Result<Option<Value<'a>>, Amf0Error>
+    /// The cursor invariant supplies an exact prefix and suffix to the parser.
+    /// Its reverse implication rules out the error arm, including at a reset depth.
+    pub fn next(&mut self) -> Option<Value<'a>>
+        ensures empty { result ≡ None → self.old.count ≡ 0 }
         ensures fewer {
-            (value : _) → result ≡ Ok (Some value)
+            (value : _) → result ≡ Some value
             → (self.new.count + 1 ≡ self.old.count) × (length self.new.bytes.now < length self.old.bytes.now)
         }
     {
-        if self.count == 0 {
-            return Ok(None);
-        }
+        if self.count == 0 { return None; }
         let mut reader = Reader { rest: self.bytes };
-        let value = reader.value(0)?;
+        let Ok(value) = reader.value(0) else { unreachable!() };
         self.bytes = reader.rest;
         self.count -= 1;
-        Ok(Some(value))
+        Some(value)
     }
 }
 
 impl<'a> Properties<'a> {
-    /// Resume an immutable view kept by the Rust iterator between calls.
-    pub fn resume(bytes: &'a [u8]) -> Properties<'a>
-        ensures { result.bytes.now ≡ bytes.now }
-    {
-        Properties { bytes }
-    }
-
     pub fn remaining(&self) -> &'a [u8]
         ensures { result.now ≡ self.now.bytes.now }
     {
         self.bytes
     }
 
-    /// The next name and value, or `None` after the last. Like [`Values::next`], it is never an error.
-    pub fn next(&mut self) -> Result<Option<Property<'a>>, Amf0Error>
-        ensures fewer { (value : _) → result ≡ Ok (Some value) → length self.new.bytes.now < length self.old.bytes.now }
+    /// A nonempty validated suffix always contains both a name and a value.
+    pub fn next(&mut self) -> Option<Property<'a>>
+        ensures empty { result ≡ None → length self.old.bytes.now ≡ 0 }
+        ensures fewer { (value : _) → result ≡ Some value → length self.new.bytes.now < length self.old.bytes.now }
     {
-        if self.bytes.is_empty() {
-            return Ok(None);
-        }
+        if self.bytes.is_empty() { return None; }
         let mut reader = Reader { rest: self.bytes };
-        let name = reader.string()?;
-        let value = reader.value(0)?;
+        let Ok(name) = reader.string() else { unreachable!() };
+        let Ok(value) = reader.value(0) else { unreachable!() };
         self.bytes = reader.rest;
-        Ok(Some(Property { name, value }))
+        Some(Property { name, value })
     }
 
     /// The last value of this name, as a later duplicate overrides an earlier one.
-    pub fn get(self, name: &str) -> Result<Option<Value<'a>>, Amf0Error> {
+    pub fn get(self, name: &str) -> Option<Value<'a>> {
         let mut rest = self;
         let mut found = None;
-        'properties: while let Some(Property { name: key, value }) = rest.next()? {
+        'properties: while let Some(Property { name: key, value }) = rest.next() {
             if key.as_bytes() == name.as_bytes() {
                 found = Some(value);
             }
         }
-        Ok(found)
+        found
     }
 }
 
@@ -181,6 +171,11 @@ impl<'a> Reader<'a> {
             → (length value.now ≡ count) × (count + length self.new.rest.now ≡ length self.old.rest.now)
         }
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures split {
+            (value : _) → result ≡ Ok value → (value.now ≡ take count self.old.rest.now)
+            × (self.new.rest.now ≡ drop count self.old.rest.now)
+        }
+        ensures short { (e : _) → result ≡ Err e → length self.old.rest.now < count }
     {
         match self.rest.split_at_checked(count) {
             Some((value, rest)) => {
@@ -194,28 +189,37 @@ impl<'a> Reader<'a> {
     fn byte(&mut self) -> Result<u8, Amf0Error>
         ensures took { (value : _) → result ≡ Ok value → length self.new.rest.now < length self.old.rest.now }
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures split { (b : _) → result ≡ Ok b → self.old.rest.now ≡ b ∷ self.new.rest.now }
+        ensures short { (e : _) → result ≡ Err e → length self.old.rest.now ≡ 0 }
     {
         Ok(self.take(1)?[0])
     }
 
     /// A number of `count` bytes, with the most significant first.
     fn number(&mut self, count: usize) -> Result<u64, Amf0Error>
-        requires { count ≤ 8 }
+        requires { (count ≡ 2) ⊎ (count ≡ 4) ⊎ (count ≡ 8) }
         ensures fits { (value : _) → result ≡ Ok value → value < 256 ^ count }
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures split {
+            (n : _) → result ≡ Ok n → (n ≡ of_big_endian (take count self.old.rest.now))
+            × (self.new.rest.now ≡ drop count self.old.rest.now) × (count ≤ length self.old.rest.now)
+        }
+        ensures short { (e : _) → result ≡ Err e → length self.old.rest.now < count }
     {
         let bytes = self.take(count)?;
-        let mut value: u64 = 0;
-        let mut i = 0;
-        'bytes: while i < count {
-            value = value * 256 + bytes[i] as u64;
-            i += 1;
-        }
+        let value = match count {
+            2 => u16::from_be_bytes([bytes[0], bytes[1]]) as u64,
+            4 => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+            _ => u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
+        };
         Ok(value)
     }
 
     fn string(&mut self) -> Result<&'a str, Amf0Error>
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures parsed {
+            p.Reads p.Text self.old.rest.now self.new.rest.now (elim result [ Ok _ ↦ true | Err _ ↦ false ])
+        }
     {
         let count = self.number(2)? as usize;
         match core::str::from_utf8(self.take(count)?) {
@@ -227,6 +231,8 @@ impl<'a> Reader<'a> {
     /// Whether an object ends here, which it then passes.
     fn ends(&mut self) -> bool
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures yes { result ≡ true → self.old.rest.now ≡ p.end ++ self.new.rest.now }
+        ensures no { result ≡ false → (self.new.rest.now ≡ self.old.rest.now) × (take 3 self.old.rest.now ≢ p.end) }
     {
         match self.rest {
             &[0, 0, OBJECT_END, ref rest @ ..] => {
@@ -242,6 +248,9 @@ impl<'a> Reader<'a> {
         requires { depth ≤ 64 }
         ensures took { (value : _) → result ≡ Ok value → length self.new.rest.now < length self.old.rest.now }
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures parsed {
+            p.Reads (p.Value depth) self.old.rest.now self.new.rest.now (elim result [ Ok _ ↦ true | Err _ ↦ false ])
+        }
     {
         let marker = self.byte()?;
         let is_container = marker == OBJECT || marker == ECMA_ARRAY || marker == STRICT_ARRAY;
@@ -267,6 +276,9 @@ impl<'a> Reader<'a> {
     fn properties(&mut self, depth: usize) -> Result<Value<'a>, Amf0Error>
         requires { depth < 64 }
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures parsed {
+            p.Reads (p.Object depth) self.old.rest.now self.new.rest.now (elim result [ Ok _ ↦ true | Err _ ↦ false ])
+        }
     {
         let start = self.rest;
         'properties: loop {
@@ -282,6 +294,9 @@ impl<'a> Reader<'a> {
     fn elements(&mut self, depth: usize) -> Result<Value<'a>, Amf0Error>
         requires { depth < 64 }
         ensures shorter { length self.new.rest.now ≤ length self.old.rest.now }
+        ensures parsed {
+            p.Reads (p.Array depth) self.old.rest.now self.new.rest.now (elim result [ Ok _ ↦ true | Err _ ↦ false ])
+        }
     {
         let count = self.number(4)? as usize;
         let start = self.rest;
@@ -344,15 +359,9 @@ fn encode_object(properties: Properties<'_>, depth: usize, out: &mut Vec<u8>) ->
 {
     begin_object(out)?;
     let mut rest = properties;
-    'properties: loop {
-        match rest.next() {
-            Ok(Some(Property { name, value })) => {
-                encode_string(name, out)?;
-                encode(value, depth + 1, out)?;
-            }
-            Ok(None) => break,
-            Err(error) => return Err(EncodeError::Invalid(error)),
-        }
+    'properties: while let Some(Property { name, value }) = rest.next() {
+        encode_string(name, out)?;
+        encode(value, depth + 1, out)?;
     }
     end_object(out)?;
     Ok(())
@@ -365,13 +374,10 @@ fn encode_array(values: Values<'_>, depth: usize, out: &mut Vec<u8>) -> Result<(
     let count = u32::try_from(values.count).unwrap_or(u32::MAX);
     begin_array(count, out)?;
     let mut rest = values;
-    'values: loop {
-        match rest.next() {
-            Ok(Some(value)) => encode(value, depth + 1, out)?,
-            Ok(None) => return Ok(()),
-            Err(error) => return Err(EncodeError::Invalid(error)),
-        }
+    'values: while let Some(value) = rest.next() {
+        encode(value, depth + 1, out)?;
     }
+    Ok(())
 }
 
 pub fn encode_string(text: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {

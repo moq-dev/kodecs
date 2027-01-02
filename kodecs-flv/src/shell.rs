@@ -1,6 +1,5 @@
 use crate::api::{
-	self, Layout, Record, header, read_track, tag, write_audio, write_header, write_script, write_tag, write_track,
-	write_video,
+	self, Layout, Record, header, tag, write_audio, write_header, write_script, write_tag, write_track, write_video,
 };
 
 /// Why FLV bytes or fields were refused.
@@ -360,10 +359,22 @@ pub enum Tracks<'a, D: Payload<'a> = &'a [u8]> {
 #[derive(Clone, Copy, Debug)]
 pub struct TrackList<'a, T>(Source<'a, T>);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum Source<'a, T> {
 	Slice(&'a [T]),
-	Wire { header: api::Tracks, bytes: &'a [u8] },
+	Wire(api::Cursor<'a>),
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Source<'_, T> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Slice(tracks) => f.debug_tuple("Slice").field(tracks).finish(),
+			Self::Wire(cursor) => {
+				let mut cursor = *cursor;
+				f.debug_list().entries(std::iter::from_fn(|| cursor.next())).finish()
+			}
+		}
+	}
 }
 
 impl<'a, T: DecodeTrack<'a>> TrackList<'a, T> {
@@ -384,18 +395,13 @@ impl<'a, T: DecodeTrack<'a>> TrackList<'a, T> {
 				*tracks = rest;
 				Some(*first)
 			}
-			Source::Wire { header, bytes } => {
-				if bytes.is_empty() {
-					return None;
-				}
-				let record = read_track(*header, bytes).expect("validated immutable records");
-				let (data, tail) = bytes.split_at(record.end);
-				*bytes = tail;
+			Source::Wire(cursor) => {
+				let (record, payload) = cursor.next()?;
 				Some(T::decode_track(
 					record.id,
 					FourCC(record.codec),
 					record.composition_time,
-					&data[record.start..],
+					payload,
 				))
 			}
 		})
@@ -473,9 +479,14 @@ mod sealed {
 use sealed::{DecodeTrack, Payload};
 
 /// Borrow the records that the core validated.
-fn parse_tracks<'a, D: Payload<'a>>(header: api::Tracks, first: Record, bytes: &'a [u8]) -> Tracks<'a, D> {
+fn parse_tracks<'a, D: Payload<'a>>(
+	header: api::Tracks,
+	cursor: api::Cursor<'a>,
+	first: Record,
+	payload: &'a [u8],
+) -> Tracks<'a, D> {
 	let codec = FourCC(header.codec);
-	let data = D::decode(first.composition_time, &bytes[first.start..first.end]);
+	let data = D::decode(first.composition_time, payload);
 	match header.layout {
 		Layout::Single => Tracks::Single { codec, data },
 		Layout::OneTrack => Tracks::OneTrack {
@@ -485,10 +496,10 @@ fn parse_tracks<'a, D: Payload<'a>>(header: api::Tracks, first: Record, bytes: &
 		},
 		Layout::ManyTracks => Tracks::ManyTracks {
 			codec,
-			tracks: TrackList(Source::Wire { header, bytes }),
+			tracks: TrackList(Source::Wire(cursor)),
 		},
 		Layout::ManyCodecs => Tracks::ManyCodecs {
-			tracks: TrackList(Source::Wire { header, bytes }),
+			tracks: TrackList(Source::Wire(cursor)),
 		},
 	}
 }
@@ -574,11 +585,10 @@ pub enum AudioPacket<'a> {
 impl<'a> AudioMessage<'a> {
 	/// Validate a complete bare audio body, borrowing all payloads.
 	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
-		let (audio, header, start, first) = api::audio(body).map_err(Error::from_core)?;
-		let bytes = &body[start..];
+		let (audio, header, cursor, first, payload) = api::audio(body).map_err(Error::from_core)?;
 		Ok(match audio {
 			api::Audio::Legacy(flags, packet) => {
-				let data = &bytes[first.start..first.end];
+				let data = payload;
 				Self::Legacy {
 					flags: flags.try_into()?,
 					packet: match packet {
@@ -589,7 +599,7 @@ impl<'a> AudioMessage<'a> {
 				}
 			}
 			api::Audio::Enhanced(packet) => {
-				let tracks = parse_tracks(header, first, bytes);
+				let tracks = parse_tracks(header, cursor, first, payload);
 				Self::Enhanced(match packet {
 					api::AudioPacket::SequenceStart => AudioPacket::SequenceStart(tracks),
 					api::AudioPacket::CodedFrames => AudioPacket::CodedFrames(tracks),
@@ -696,11 +706,10 @@ pub enum VideoPacket<'a> {
 impl<'a> VideoMessage<'a> {
 	/// Validate a complete bare video body, borrowing all payloads.
 	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
-		let (video, header, start, first) = api::video(body).map_err(Error::from_core)?;
-		let bytes = &body[start..];
+		let (video, header, cursor, first, payload) = api::video(body).map_err(Error::from_core)?;
 		let (frame, packet) = match video {
 			api::Video::Legacy(frame, packet) => {
-				let data = CodedFrame::decode(first.composition_time, &bytes[first.start..first.end]);
+				let data = CodedFrame::decode(first.composition_time, payload);
 				return Ok(Self::Legacy {
 					frame_type: frame.try_into()?,
 					packet: match packet {
@@ -715,27 +724,27 @@ impl<'a> VideoMessage<'a> {
 		Ok(Self::Enhanced(match packet {
 			api::VideoPacket::SequenceStart => VideoPacket::SequenceStart {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, first, bytes),
+				tracks: parse_tracks(header, cursor, first, payload),
 			},
 			api::VideoPacket::CodedFrames => VideoPacket::CodedFrames {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, first, bytes),
+				tracks: parse_tracks(header, cursor, first, payload),
 			},
 			api::VideoPacket::SequenceEnd => VideoPacket::SequenceEnd {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, first, bytes),
+				tracks: parse_tracks(header, cursor, first, payload),
 			},
 			api::VideoPacket::CodedFramesX => VideoPacket::CodedFramesX {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, first, bytes),
+				tracks: parse_tracks(header, cursor, first, payload),
 			},
 			api::VideoPacket::Metadata => VideoPacket::Metadata {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, first, bytes),
+				tracks: parse_tracks(header, cursor, first, payload),
 			},
 			api::VideoPacket::Mpeg2TsSequenceStart => VideoPacket::Mpeg2TsSequenceStart {
 				frame_type: frame.try_into()?,
-				tracks: parse_tracks(header, first, bytes),
+				tracks: parse_tracks(header, cursor, first, payload),
 			},
 		}))
 	}

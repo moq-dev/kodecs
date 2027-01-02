@@ -49,5 +49,4 @@ harnesses (owned by
 
 ## Related
 
-- [amf0-flv-cursor-replay](/quest/m2/rattle-advanced-features/amf0-flv-cursor-replay.md) - strengthens AMF0 cursor replay proofs in the same crate
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the final thin adapter

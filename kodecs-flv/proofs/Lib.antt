@@ -3,5 +3,31 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from native.List use elements
+from Rattle.kodecs_flv.specs use done, more, Records, Fits, stop
+from Rattle.kodecs_flv.types use media-Tracks
+from RattleGenerated.Prelude use List, ℕ, length, drop, ◌≤◌
+from Rattle.kodecs_flv.crate.needs use media-check_tracks-records-init-goal, media-check_tracks-records-preserved-goal, media-check_tracks-invariant_of-result-goal
 
 pub ruleset default_tactic = (auto, elements)
+
+-- The checked prefix turns any proof of the remaining suffix into one of the entire packet.
+pub media-check_tracks-records-init {𝓁} : media-check_tracks-records-init-goal {𝓁}
+media-check_tracks-records-init known =
+    let step = known.check_track-end.ensures.parsed _ known.in_ok-end.is in
+    (grind auto, λ tail. more _ step.0 (grind (tail, step)))
+
+pub media-check_tracks-records-preserved {𝓁} : media-check_tracks-records-preserved-goal {𝓁}
+media-check_tracks-records-preserved known =
+    let step = known.check_track.ensures.parsed _ known.in_ok-check_track.is in
+    (grind auto, λ tail. known.records.invariant.1 (more _ step.0 (grind (tail, step))))
+
+pub media-check_tracks-invariant_of-result {𝓁} : media-check_tracks-invariant_of-result-goal {𝓁}
+media-check_tracks-invariant_of-result known = record {
+    valid = known.records.invariant.1 (done _ (grind auto));
+}
+
+pub uncons : {t : media-Tracks} {bs : List ℕ} → Records t bs → 1 ≤ length bs
+    → Fits t bs × Records t (drop (stop t.layout bs) bs)
+uncons (done _ empty) positive = absurd omega
+uncons (more _ fits rest) _ = (fits, rest)
+pub ruleset media-impl-Cursor-default_tactic = (auto, uncons)

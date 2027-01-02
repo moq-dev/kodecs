@@ -4,7 +4,7 @@ version = "0.2.1"
 description = "Sans-IO FLV and enhanced RTMP tag parsing and writing"
 readme = "README.md"
 license.workspace = true
-include = ["/build.rs", "/src/**", "/mir/**", "/proofs/**", "/snek.toml", "/specs/**", "/README.md", "/LICENSE*"]
+include = ["/benches/**", "/build.rs", "/src/**", "/mir/**", "/proofs/**", "/snek.toml", "/specs/**", "/README.md", "/LICENSE*"]
 keywords = ["flv", "rtmp", "demux", "mux"]
 categories = ["multimedia::video", "parser-implementations"]
 edition.workspace = true
@@ -13,6 +13,11 @@ rust-version.workspace = true
 
 [dev-dependencies]
 klaw = "0.8"
+swole = "0.3.0"
+
+[[bench]]
+name = "tracks"
+harness = false
 
 [lints]
 workspace = true

@@ -94,7 +94,7 @@ pub fn merge(target: &mut Codecs, source: Codecs) -> Result<(), Amf0Error> {
 fn object(mut rest: Properties<'_>, accepted: Option<u32>, out: &mut Codecs) -> Result<(), Amf0Error> {
     let mut entries = Vec::new();
     entries.try_reserve(MAX_ENTRIES).map_err(|_| Amf0Error::OutOfMemory)?;
-    'properties: while let Some(prop) = rest.next()? {
+    'properties: while let Some(prop) = rest.next() {
         if entries.len() >= MAX_ENTRIES { return Ok(()); }
         entries.try_push(prop).map_err(|_| Amf0Error::OutOfMemory)?;
     }
@@ -169,7 +169,7 @@ pub fn fourcc(value: Value<'_>, accepted: Option<u32>) -> Result<Codecs, Amf0Err
     match value {
         Value::Object(props) => object(props, accepted, &mut out)?,
         Value::StrictArray(mut items) if accepted.is_none() && items.len() <= MAX_ENTRIES => {
-            'items: while let Some(item) = items.next()? {
+            'items: while let Some(item) = items.next() {
                 if let Value::Utf8String(name) = item { add(name.as_bytes(), &mut out)?; }
             }
         }

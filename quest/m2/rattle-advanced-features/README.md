@@ -94,7 +94,6 @@ Shared rules for every child quest:
 
 - [opus-box-no-more](/quest/m2/rattle-advanced-features/opus-box-no-more.md) - retire temporary `State<T>` shim and prove Opus `no_more` directly over `Box`, waiting on [rattle#144](https://github.com/kixel-ai/rattle/issues/144)
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
-- [amf0-flv-cursor-replay](/quest/m2/rattle-advanced-features/amf0-flv-cursor-replay.md) - prove replay of validated AMF0 and FLV cursors
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - `snek-v0.4.0` pin bump, multi-root `crates = [...]` (`kixel-ai/snek#825`), and `just/rattle.py` staging retirement
 - [h265-export-parameter-set-methods](/quest/m2/rattle-advanced-features/h265-export-parameter-set-methods.md) - make `Hrd.sub_layers` `[Option<SubLayerHrd>; 7]` so `kodecs-h265` exports parameter-set `&self` / `&Sps` methods directly from Rattle on pinned `snek-v0.3.0`
 - [snek-release-plan-shadow](/quest/m2/rattle-advanced-features/snek-release-plan-shadow.md) - Stage 1 non-publishing `snek release plan` shadow CI gate on top of `bump-snek-v0-4-0-multi-root` (`snek-v0.4.0`, including `kixel-ai/snek#819`/`#859`)

@@ -24,10 +24,10 @@ pub struct ConnectedInfo {
 }
 
 /// Text that isn't empty.
-fn named<'a>(props: Properties<'a>, name: &str) -> Result<Option<&'a str>, Amf0Error> {
-    match props.get(name)? {
-        Some(Value::Utf8String(text)) if !text.is_empty() => Ok(Some(text)),
-        _ => Ok(None),
+fn named<'a>(props: Properties<'a>, name: &str) -> Option<&'a str> {
+    match props.get(name) {
+        Some(Value::Utf8String(text)) if !text.is_empty() => Some(text),
+        _ => None,
     }
 }
 
@@ -35,7 +35,7 @@ fn named<'a>(props: Properties<'a>, name: &str) -> Result<Option<&'a str>, Amf0E
 fn decodable(listed: &Codecs, props: Properties<'_>, map: &str) -> Result<Codecs, Amf0Error> {
     let mut codecs = Codecs { any: listed.any, list: Vec::new() };
     codecs.list.try_extend_from_slice(listed.list.as_slice()).map_err(|_| Amf0Error::OutOfMemory)?;
-    if let Some(value) = props.get(map)? {
+    if let Some(value) = props.get(map) {
         merge(&mut codecs, fourcc(value, Some(CAN_DECODE))?)?;
     }
     Ok(codecs)
@@ -44,35 +44,35 @@ fn decodable(listed: &Codecs, props: Properties<'_>, map: &str) -> Result<Codecs
 /// Reads the object of `connect`. `None` if it names no application.
 pub fn connect_info<'a>(object: Value<'a>) -> Result<Option<ConnectInfo<'a>>, Amf0Error> {
     let Value::Object(props) = object else { return Ok(None) };
-    let Some(app) = named(props, "app")? else { return Ok(None) };
-    let encoding = match props.get("objectEncoding")? {
+    let Some(app) = named(props, "app") else { return Ok(None) };
+    let encoding = match props.get("objectEncoding") {
         Some(Value::Number(bits)) => bits,
         _ => 0,
     };
-    let listed = match props.get("fourCcList")? {
+    let listed = match props.get("fourCcList") {
         Some(list) => fourcc(list, None)?,
         None => Codecs { any: false, list: Vec::new() },
     };
     Ok(Some(ConnectInfo {
         app,
         // Only this has the name of the host in plain RTMP, for servers that route by it.
-        tc_url: named(props, "tcUrl")?,
+        tc_url: named(props, "tcUrl"),
         encoding,
-        caps: mask(props.get("capsEx")?),
+        caps: mask(props.get("capsEx")),
         video: decodable(&listed, props, "videoFourCcInfoMap")?,
         audio: decodable(&listed, props, "audioFourCcInfoMap")?,
     }))
 }
 
-fn advertised<'a>(props: Properties<'a>, name: &str) -> Result<Option<Value<'a>>, Amf0Error> {
-    match props.get(name)? {
-        Some(Value::Null | Value::Undefined) | None => Ok(None),
-        value => Ok(value),
+fn advertised<'a>(props: Properties<'a>, name: &str) -> Option<Value<'a>> {
+    match props.get(name) {
+        Some(Value::Null | Value::Undefined) | None => None,
+        value => value,
     }
 }
 
 fn accepted(props: Properties<'_>, name: &str) -> Result<Option<Codecs>, Amf0Error> {
-    match advertised(props, name)? {
+    match advertised(props, name) {
         Some(value) => Ok(Some(fourcc(value, Some(CAN_DECODE | CAN_FORWARD))?)),
         None => Ok(None),
     }
@@ -83,10 +83,10 @@ pub fn connected_info(object: Value<'_>) -> Result<ConnectedInfo, Amf0Error> {
     let Value::Object(props) = object else { return Ok(ConnectedInfo { caps: 0, video: None, audio: None }) };
     let video = match accepted(props, "videoFourCcInfoMap")? {
         Some(codecs) => Some(codecs),
-        None => match advertised(props, "fourCcList")? {
+        None => match advertised(props, "fourCcList") {
             Some(list) => Some(fourcc(list, None)?),
             None => None,
         },
     };
-    Ok(ConnectedInfo { caps: mask(props.get("capsEx")?), video, audio: accepted(props, "audioFourCcInfoMap")? })
+    Ok(ConnectedInfo { caps: mask(props.get("capsEx")), video, audio: accepted(props, "audioFourCcInfoMap")? })
 }

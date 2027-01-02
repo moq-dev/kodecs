@@ -11,7 +11,7 @@ exports = [
   "kodecs_flv::media::video",
   "kodecs_flv::media::write_audio",
   "kodecs_flv::media::write_video",
-  "kodecs_flv::media::read_track",
+  "kodecs_flv::media::impl-Cursor-a::next",
   "kodecs_flv::media::write_track",
   "kodecs_flv::script::script",
   "kodecs_flv::script::write_script",

@@ -2,9 +2,9 @@
 //!
 //! A message is a shared header and then one or more track records. The bare
 //! payload of a legacy message reads as the record of a single track.
-use crate::file::{Error, triple, word};
+use crate::file::{Error, triple};
 
-ghost { from native.List use take };
+ghost { from native.List use take, drop };
 ghost { use Rattle.kodecs_flv.specs as specs };
 
 /// The low nibble of `Legacy` holds the nominal SoundRate, SoundSize and SoundType.
@@ -99,10 +99,9 @@ fn enhanced(data: &[u8], outer: u8) -> Result<(u8, Layout, [u8; 4], usize), Erro
     Ok((data[1] % 16, layout, [data[2], data[3], data[4], data[5]], start))
 }
 
-/// Validate a complete bare audio message. The records start at the returned
-/// offset, which the first record's own offsets are relative to.
-pub fn audio(body: &[u8]) -> Result<(Audio, Tracks, usize, Record), Error>
-    ensures { (it : _) → result ≡ Ok it → (it.3.start ≤ it.3.end) × (it.2 + it.3.end ≤ length body.now) }
+/// Validate a complete bare audio message, returning the cursor and first payload.
+pub fn audio<'a>(body: &'a [u8]) -> Result<(Audio, Tracks, Cursor<'a>, Record, &'a [u8]), Error>
+    ensures { (it : _) → result ≡ Ok it → (it.2.tracks ≡ it.1) × (it.3.start ≤ it.3.end) × (it.3.end ≤ length it.2.bytes.now) }
 {
     if body.len() > 0xffffff { return Err(Error::TooLarge); }
     if body.is_empty() { return Err(Error::Short); }
@@ -132,8 +131,8 @@ pub fn audio(body: &[u8]) -> Result<(Audio, Tracks, usize, Record), Error>
         _ => return Err(Error::UnsupportedCodec),
     };
     let tracks = Tracks { layout, codec, offsets: false };
-    let record = check_tracks(tracks, body.split_at(start).1)?;
-    Ok((audio, tracks, start, record))
+    let (cursor, record, payload) = check_tracks(tracks, body.split_at(start).1)?;
+    Ok((audio, tracks, cursor, record, payload))
 }
 
 /// E-RTMP v2 ignores FrameType for Metadata. Otherwise 5 carries a command
@@ -147,8 +146,8 @@ fn check_frame(video: Video) -> Result<(), Error> {
 }
 
 /// Validate a complete bare video message, like `audio`.
-pub fn video(body: &[u8]) -> Result<(Video, Tracks, usize, Record), Error>
-    ensures { (it : _) → result ≡ Ok it → (it.3.start ≤ it.3.end) × (it.2 + it.3.end ≤ length body.now) }
+pub fn video<'a>(body: &'a [u8]) -> Result<(Video, Tracks, Cursor<'a>, Record, &'a [u8]), Error>
+    ensures { (it : _) → result ≡ Ok it → (it.2.tracks ≡ it.1) × (it.3.start ≤ it.3.end) × (it.3.end ≤ length it.2.bytes.now) }
 {
     if body.len() > 0xffffff { return Err(Error::TooLarge); }
     if body.is_empty() { return Err(Error::Short); }
@@ -165,9 +164,9 @@ pub fn video(body: &[u8]) -> Result<(Video, Tracks, usize, Record), Error>
         let video = Video::Legacy(frame, packet);
         check_frame(video)?;
         let tracks = Tracks { layout: Layout::Single, codec: AVC, offsets: true };
-        let record = check_tracks(tracks, body.split_at(2).1)?;
+        let (cursor, record, payload) = check_tracks(tracks, body.split_at(2).1)?;
         if packet != LegacyAvc::CodedFrames && record.composition_time != 0 { return Err(Error::CompositionTime); }
-        return Ok((video, tracks, 2, record));
+        return Ok((video, tracks, cursor, record, payload));
     }
     let (code, layout, codec, start) = enhanced(body, 6)?;
     let packet = match code {
@@ -182,8 +181,8 @@ pub fn video(body: &[u8]) -> Result<(Video, Tracks, usize, Record), Error>
     let video = Video::Enhanced(frame, packet);
     check_frame(video)?;
     let tracks = Tracks { layout, codec, offsets: packet == VideoPacket::CodedFrames };
-    let record = check_tracks(tracks, body.split_at(start).1)?;
-    Ok((video, tracks, start, record))
+    let (cursor, record, payload) = check_tracks(tracks, body.split_at(start).1)?;
+    Ok((video, tracks, cursor, record, payload))
 }
 
 fn write_enhanced(high: u8, outer: u8, code: u8, tracks: Tracks) -> ([u8; 6], usize)
@@ -273,54 +272,117 @@ fn has_offset(tracks: Tracks, codec: [u8; 4]) -> bool
     tracks.offsets && (codec == AVC || codec == HEVC || codec == VVC)
 }
 
-/// Split a record from the remaining bytes. Its size field includes any composition time.
-pub fn read_track(tracks: Tracks, data: &[u8]) -> Result<Record, Error>
-    ensures within { (it : _) → result ≡ Ok it → (it.start ≤ it.end) × (it.end ≤ length data.now) }
-    ensures advances { (it : _) → result ≡ Ok it → 1 ≤ length data.now → 1 ≤ it.end }
-    ensures exact {
-        (it : _) → result ≡ Ok it
-        → take it.start data.now ≡ specs.track tracks it.codec it.id it.composition_time (it.end - it.start)
-    }
-    ensures signed { (it : _) → result ≡ Ok it → specs.Offset it.composition_time }
+fn header(layout: Layout) -> usize
+    ensures { result ≡ specs.header layout }
 {
-    if data.len() > 0xffffff { return Err(Error::TooLarge); }
-    let (codec, id, mut start, end) = match tracks.layout {
-        Layout::Single => (tracks.codec, 0, 0, data.len()),
-        Layout::OneTrack => {
-            if data.is_empty() { return Err(Error::Short); }
-            (tracks.codec, data[0], 1, data.len())
-        }
-        Layout::ManyTracks => {
-            if data.len() < 4 { return Err(Error::Short); }
-            (tracks.codec, data[0], 4, 4 + triple(data.split_at(1).1)? as usize)
-        }
+    match layout {
+        Layout::Single => 0,
+        Layout::OneTrack => 1,
+        Layout::ManyTracks => 4,
+        Layout::ManyCodecs => 8,
+    }
+}
+
+/// Read only the fixed part. Even a size that points outside the message is safe here.
+fn prefix(tracks: Tracks, data: &[u8]) -> ([u8; 4], u8, usize)
+    requires { specs.header tracks.layout ≤ length data.now }
+    ensures fields { (result.0 ≡ specs.codec_of tracks data.now) × (result.2 ≡ specs.stop tracks.layout data.now) }
+    ensures sized { specs.header tracks.layout ≤ result.2 }
+    ensures bytes {
+        take (specs.header tracks.layout) data.now ≡
+        specs.prefix tracks result.0 result.1 (result.2 - specs.header tracks.layout)
+    }
+{
+    match tracks.layout {
+        Layout::Single => (tracks.codec, 0, data.len()),
+        Layout::OneTrack => (tracks.codec, data[0], data.len()),
+        Layout::ManyTracks => (tracks.codec, data[0], 4 + triple(data.split_at(1).1) as usize),
         Layout::ManyCodecs => {
-            let codec = word(data)?.to_be_bytes();
-            if data.len() < 8 { return Err(Error::Short); }
-            (codec, data[4], 8, 8 + triple(data.split_at(5).1)? as usize)
+            let codec = [data[0], data[1], data[2], data[3]];
+            (codec, data[4], 8 + triple(data.split_at(5).1) as usize)
         }
-    };
-    if end > data.len() { return Err(Error::Short); }
+    }
+}
+
+#[inline]
+fn read_track(tracks: Tracks, data: &[u8]) -> Record
+    requires { specs.Fits tracks data.now }
+    ensures within { (result.start ≤ result.end) × (result.end ≤ length data.now) }
+    ensures advances { 1 ≤ length data.now → 1 ≤ result.end }
+    ensures parsed { result.end ≡ specs.stop tracks.layout data.now }
+    ensures exact {
+        take result.start data.now ≡ specs.track tracks result.codec result.id result.composition_time (result.end - result.start)
+    }
+    ensures signed { specs.Offset result.composition_time }
+{
+    let mut start = header(tracks.layout);
+    let (codec, id, end) = prefix(tracks, data);
     let mut composition_time = 0;
     if has_offset(tracks, codec) {
-        if start + 3 > end { return Err(Error::Short); }
         let sign = if data[start] >= 128 { 255 } else { 0 };
         composition_time = i32::from_be_bytes([sign, data[start], data[start + 1], data[start + 2]]);
         start += 3;
     }
-    Ok(Record { id, codec, composition_time, start, end })
+    Record { id, codec, composition_time, start, end }
 }
 
-/// Validate every record before any is exposed, returning the first.
-fn check_tracks(tracks: Tracks, data: &[u8]) -> Result<Record, Error>
-    ensures { (it : _) → result ≡ Ok it → (it.start ≤ it.end) × (it.end ≤ length data.now) }
+#[inline]
+fn check_track(tracks: Tracks, data: &[u8]) -> Result<usize, Error>
+    requires { length data.now ≤ 16777215 }
+    ensures parsed { (end : _) → result ≡ Ok end → specs.Fits tracks data.now × (end ≡ specs.stop tracks.layout data.now) }
+    ensures within { (end : _) → result ≡ Ok end → (end ≤ length data.now) × (1 ≤ length data.now → 1 ≤ end) }
 {
-    let first = read_track(tracks, data)?;
-    let mut rest = data.split_at(first.end).1;
-    'records: while !rest.is_empty() {
-        rest = rest.split_at(read_track(tracks, rest)?.end).1;
+    let start = header(tracks.layout);
+    if data.len() < start { return Err(Error::Short); }
+    let (codec, _, end) = prefix(tracks, data);
+    if end > data.len() { return Err(Error::Short); }
+    if has_offset(tracks, codec) && start + 3 > end { return Err(Error::Short); }
+    Ok(end)
+}
+
+/// The immutable header and exactly the unconsumed suffix of a validated packet.
+#[derive(Clone, Copy, Drop)]
+pub struct Cursor<'a> {
+    tracks: Tracks,
+    bytes: &'a [u8],
+    ghost valid: { specs.Records tracks bytes.now },
+}
+
+impl<'a> Cursor<'a> {
+    #[inline]
+    pub fn next(&mut self) -> Option<(Record, &'a [u8])>
+        ensures empty { result ≡ None → length self.old.bytes.now ≡ 0 }
+        ensures parsed {
+            (it : _) → result ≡ Some it → (self.new.tracks ≡ self.old.tracks)
+            × (self.new.bytes.now ≡ drop it.0.end self.old.bytes.now)
+            × (it.1.now ≡ drop it.0.start (take it.0.end self.old.bytes.now))
+        }
+    {
+        if self.bytes.is_empty() { return None; }
+        let record = read_track(self.tracks, self.bytes);
+        let (data, rest) = self.bytes.split_at(record.end);
+        self.bytes = rest;
+        Some((record, data.split_at(record.start).1))
     }
-    Ok(first)
+}
+
+/// Validate every record before exposing the first, even when it has an empty payload.
+#[inline]
+fn check_tracks<'a>(tracks: Tracks, data: &'a [u8]) -> Result<(Cursor<'a>, Record, &'a [u8]), Error>
+    requires { length data.now ≤ 16777215 }
+    ensures {
+        (it : _) → result ≡ Ok it → (it.0.tracks ≡ tracks) × (it.0.bytes.now ≡ data.now)
+        × (it.1.start ≤ it.1.end) × (it.1.end ≤ length data.now)
+    }
+{
+    let end = check_track(tracks, data)?;
+    let mut rest = data.split_at(end).1;
+    'records: while !rest.is_empty() {
+        rest = rest.split_at(check_track(tracks, rest)?).1;
+    }
+    let first = read_track(tracks, data);
+    let payload = data.split_at(first.end).0.split_at(first.start).1;
+    Ok((Cursor { tracks, bytes: data }, first, payload))
 }
 
 /// Encode what precedes a record's payload, given how much of the body is

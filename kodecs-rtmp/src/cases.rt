@@ -1,6 +1,6 @@
 //! Interpreter traces for the permanent wire vectors, including network read boundaries.
 
-use crate::amf0::{self, Amf0Error, EncodeError, Properties, Value, Values, MAX_DEPTH};
+use crate::amf0::{self, Amf0Error, Properties, Value, Values, MAX_DEPTH};
 use crate::assembler::{Assembler, Slab};
 use crate::chunk::{ChunkError, Run};
 use crate::handshake::{Handshake, HandshakeError, RANDOM};
@@ -82,16 +82,10 @@ pub fn amf0(bytes: &[u8]) -> Trace {
 pub fn amf0_encoded(bytes: &[u8]) -> Option<Trace> {
     let mut rest = Values::decode(bytes).ok()?;
     let mut out = Vec::new();
-    'values: loop {
-        match rest.next() {
-            Ok(Some(value)) => match amf0::encode(value, 0, &mut out) {
-                Ok(()) => {}
-                Err(EncodeError::StringTooLong | EncodeError::Invalid(_) | EncodeError::OutOfMemory) => return None,
-            },
-            Ok(None) => return Some(Trace { bytes: out }),
-            Err(_) => return None,
-        }
+    'values: while let Some(value) = rest.next() {
+        amf0::encode(value, 0, &mut out).ok()?;
     }
+    Some(Trace { bytes: out })
 }
 
 fn put_error(error: Amf0Error, out: &mut Vec<u8>) {
@@ -109,12 +103,8 @@ fn put_values(values: Values<'_>, depth: usize, out: &mut Vec<u8>)
 {
     put(out, u32::try_from(values.len()).unwrap_or(u32::MAX));
     let mut rest = values;
-    'values: loop {
-        match rest.next() {
-            Ok(Some(value)) => put_value(value, depth, out),
-            Ok(None) => return,
-            Err(error) => return put_error(error, out),
-        }
+    'values: while let Some(value) = rest.next() {
+        put_value(value, depth, out);
     }
 }
 
@@ -123,28 +113,19 @@ fn put_properties(properties: Properties<'_>, depth: usize, out: &mut Vec<u8>)
 {
     let mut rest = properties;
     let mut first = None;
-    'properties: loop {
-        match rest.next() {
-            Ok(Some(property)) => {
-                let (name, value) = (property.name(), property.value());
-                let _ = out.try_push(1);
-                put_bytes(out, name.as_bytes());
-                put_value(value, depth, out);
-                if first.is_none() {
-                    first = Some(name);
-                }
-            }
-            Ok(None) => break,
-            Err(error) => return put_error(error, out),
-        }
+    'properties: while let Some(property) = rest.next() {
+        let (name, value) = (property.name(), property.value());
+        let _ = out.try_push(1);
+        put_bytes(out, name.as_bytes());
+        put_value(value, depth, out);
+        if first.is_none() { first = Some(name); }
     }
     let _ = out.try_push(0);
     if let Some(name) = first {
         // Another one of this name may follow it.
         match properties.get(name) {
-            Ok(Some(value)) => { let _ = out.try_push(tag(value)); },
-            Ok(None) => { let _ = out.try_push(255); },
-            Err(error) => put_error(error, out),
+            Some(value) => { let _ = out.try_push(tag(value)); },
+            None => { let _ = out.try_push(255); },
         }
     }
 }

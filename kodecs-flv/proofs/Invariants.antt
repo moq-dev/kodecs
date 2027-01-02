@@ -3,6 +3,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.kodecs_flv.specs use Records
 from Rattle.kodecs_flv.crate.given use media-check_tracks-given, script-check_argument-given
 from RattleGenerated.Prelude use length, ⊤, ◌*◌, ◌+◌, ◌≤◌
 
@@ -17,6 +18,6 @@ script-check_argument = record {
 -- Each record of a nonempty rest takes at least a byte.
 abbrev pub media-check_tracks {𝓁} : media-check_tracks-given {𝓁, _}
 media-check_tracks = record {
-  records = λ _. ⊤;
+  records = λ now. (length now.rest.now ≤ 16777215) × (Records now.tracks now.rest.now → Records now.tracks now.«data».now);
   records-measure = λ now. length now.rest;
 }

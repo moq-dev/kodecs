@@ -4,9 +4,7 @@ test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7"]
 exports = [
   "kodecs_rtmp::amf0::impl-Values-a::remaining",
-  "kodecs_rtmp::amf0::impl-Values-a::resume",
   "kodecs_rtmp::amf0::impl-Properties-a::remaining",
-  "kodecs_rtmp::amf0::impl-Properties-a::resume",
   "kodecs_rtmp::amf0::impl-Values-a::decode",
   "kodecs_rtmp::amf0::impl-Values-a::len",
   "kodecs_rtmp::amf0::impl-Values-a::next",

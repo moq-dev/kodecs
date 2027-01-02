@@ -1,6 +1,6 @@
 //! One connection creates one message stream. A refused call leaves the
 //! current stream alone. Only a close of that exact stream is terminal.
-use crate::amf0::{Amf0Error, EncodeError, Value, Values, Writer};
+use crate::amf0::{EncodeError, Value, Values, Writer};
 use crate::assembler::Assembler;
 use crate::capabilities::{exact_u32, seconds};
 use crate::link::{begin_command, Link, Reply};
@@ -104,7 +104,7 @@ impl ServerSession {
                 ServerEvent::Nothing
             }
             Route::Command(name, id, object, args) => {
-                match self.handle(stream, name, id, args).map_err(|error| Fault::Amf0(error))? {
+                match self.handle(stream, name, id, args) {
                     ServerAction::Ignore => ServerEvent::Nothing,
                     ServerAction::RepeatedConnect => return Err(Fault::RepeatedConnect),
                     ServerAction::Connect => ServerEvent::Connect(id, object),
@@ -144,20 +144,20 @@ impl ServerSession {
     }
 
     fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
-        -> Result<ServerAction<'a>, Amf0Error>
+        -> ServerAction<'a>
     {
         let key = name.as_bytes();
         if key == "connect".as_bytes() {
-            if !matches!(self.phase, Phase::Started) { return Ok(ServerAction::RepeatedConnect); }
+            if !matches!(self.phase, Phase::Started) { return ServerAction::RepeatedConnect; }
             self.phase = Phase::Connected;
-            return Ok(ServerAction::Connect);
+            return ServerAction::Connect;
         }
         if key == "createStream".as_bytes() {
             if !matches!(self.phase, Phase::Connected) {
-                return Ok(ServerAction::Refuse("NetConnection.Call.Failed", "one stream is allowed after connect", id, 0));
+                return ServerAction::Refuse("NetConnection.Call.Failed", "one stream is allowed after connect", id, 0);
             }
             self.phase = Phase::Created;
-            return Ok(ServerAction::Created);
+            return ServerAction::Created;
         }
         if key == "publish".as_bytes() || key == "play".as_bytes() {
             return self.request(stream, key == "publish".as_bytes(), id, args);
@@ -165,7 +165,7 @@ impl ServerSession {
         let close = if key == "closeStream".as_bytes() {
             stream == STREAM
         } else if key == "deleteStream".as_bytes() {
-            match args.next()? {
+            match args.next() {
                 Some(Value::Number(bits)) => exact_u32(bits) == Some(STREAM),
                 _ => false,
             }
@@ -173,50 +173,50 @@ impl ServerSession {
         if close {
             if let Phase::Requested = self.phase {
                 self.phase = Phase::Closed;
-                return Ok(ServerAction::End);
+                return ServerAction::End;
             }
             if let Phase::Created = self.phase {
-                return Ok(ServerAction::Refuse("NetStream.Call.Failed", "stream has not started", 0, STREAM));
+                return ServerAction::Refuse("NetStream.Call.Failed", "stream has not started", 0, STREAM);
             }
         }
-        Ok(ServerAction::Ignore)
+        ServerAction::Ignore
     }
 
     fn request<'a>(&mut self, stream: u32, publish: bool, id: u64, mut args: Values<'a>)
-        -> Result<ServerAction<'a>, Amf0Error>
+        -> ServerAction<'a>
     {
         let failed = if publish { "NetStream.Publish.Failed" } else { "NetStream.Play.Failed" };
-        let Some(Value::Utf8String(key)) = args.next()? else {
-            return Ok(if publish {
+        let Some(Value::Utf8String(key)) = args.next() else {
+            return if publish {
                 ServerAction::Refuse("NetStream.Publish.BadName", "Invalid publish arguments", id, stream)
-            } else { ServerAction::Refuse(failed, "Invalid play arguments", id, stream) });
+            } else { ServerAction::Refuse(failed, "Invalid play arguments", id, stream) };
         };
         if matches!(self.phase, Phase::Handshake | Phase::Started) {
             let why = if publish { "Can't publish before connecting" } else { "Can't play before connecting" };
-            return Ok(ServerAction::Refuse(failed, why, id, stream));
+            return ServerAction::Refuse(failed, why, id, stream);
         }
         if stream != STREAM || !matches!(self.phase, Phase::Created) {
-            return Ok(ServerAction::Refuse(failed, "create one stream before requesting publish or play", id, stream));
+            return ServerAction::Refuse(failed, "create one stream before requesting publish or play", id, stream);
         }
         let request = if publish {
-            let Some(Value::Utf8String(name)) = args.next()? else {
-                return Ok(ServerAction::Refuse(failed, "Invalid publish arguments", id, stream));
+            let Some(Value::Utf8String(name)) = args.next() else {
+                return ServerAction::Refuse(failed, "Invalid publish arguments", id, stream);
             };
             let Some(kind) = mode(name) else {
-                return Ok(ServerAction::Refuse(failed, "Invalid publish mode given", id, stream));
+                return ServerAction::Refuse(failed, "Invalid publish mode given", id, stream);
             };
             ServerAction::Publish(key, kind)
         } else {
-            let start = match args.next()? {
+            let start = match args.next() {
                 Some(Value::Number(0xbff0_0000_0000_0000)) => Start::Live,
                 value => match duration(value) { Some(n) => Start::Recorded(n), _ => Start::Either },
             };
-            let length = duration(args.next()?);
-            let reset = matches!(args.next()?, Some(Value::Boolean(true)));
+            let length = duration(args.next());
+            let reset = matches!(args.next(), Some(Value::Boolean(true)));
             ServerAction::Play(key, start, length, reset)
         };
         self.phase = Phase::Requested;
-        Ok(request)
+        request
     }
 }
 

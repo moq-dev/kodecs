@@ -88,7 +88,7 @@ sanitize:
 # - H.265 decode: run `just fetch` first, then `-p kodecs-h264-reference --features h265-bench --bench h265_decode`
 # - Opus: `-p kodecs-opus-harness --bench opus` for end-to-end throughput (`-p kodecs-opus` times `kernels` only)
 # - AAC / AEC: `-p kodecs-aac-harness` (`decode`, `encode`), `-p kodecs-aec-harness` (`aec`)
-# - Protocols/containers: `-p kodecs-mpegts`, `-p kodecs-rtmp`, `-p kodecs-srt`, `-p kodecs-webrtc`
+# - Protocols/containers: `-p kodecs-flv --bench tracks`, `-p kodecs-mpegts`, `-p kodecs-rtmp`, `-p kodecs-srt`, `-p kodecs-webrtc`
 [positional-arguments]
 [doc("Run benchmarks, optionally against a baseline commit.")]
 bench *args:
