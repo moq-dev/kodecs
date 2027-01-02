@@ -40,7 +40,7 @@ internals = []
 # Itself with `internals`, which the kernel benchmarks read, so `swole` builds them unasked.
 kodecs-opus = { path = ".", features = ["internals"] }
 # Must speak the wire protocol of the swole CLI flake.nix pins.
-swole = "0.3.0"
+swole = "0.6.1"
 
 [[bench]]
 name = "kernels"

@@ -1,0 +1,18 @@
+{
+  "schema_version": 6,
+  "mode": "bench",
+  "base": "base-sha",
+  "clock_overhead_ns": 18,
+  "benchmarks": {
+    "faster": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":94}},"windows":{"base":{"window":"sample"},"head":{"window":"sample"}},"change":{"value":0.94,"lower":0.93,"upper":0.95,"unit":"head/base","verdict":"faster"}},
+    "slower": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":106}},"windows":{"base":{"window":"sample"},"head":{"window":"sample"}},"change":{"value":1.06,"lower":1.05,"upper":1.07,"unit":"head/base","verdict":"slower"}},
+    "unchanged": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":100}},"windows":{"base":{"window":"sample"},"head":{"window":"sample"}},"change":{"value":1.0,"lower":0.995,"upper":1.005,"unit":"head/base","verdict":"unchanged"}},
+    "inconclusive": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":101}},"windows":{"base":{"window":"sample"},"head":{"window":"sample"}},"change":{"value":1.01,"lower":0.97,"upper":1.04,"unit":"head/base","verdict":"inconclusive"}},
+    "timer": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":100}},"change":{"verdict":"unresolved","reason":"timer_changed"}},
+    "mixed": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":110}},"windows":{"base":{"window":"sample"},"head":{"window":"call"}},"change":{"value":1.1,"lower":1.0,"upper":1.2,"unit":"head/base","verdict":"unresolved","reason":"mixed_window"}},
+    "short": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":110}},"windows":{"base":{"window":"call"},"head":{"window":"call"}},"change":{"value":1.1,"lower":1.0,"upper":1.2,"unit":"head/base","verdict":"unresolved","reason":"short_per_call_window"}},
+    "throughput": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":110}},"windows":{"base":{"window":"sample"},"head":{"window":"sample"}},"change":{"value":1.1,"lower":1.0,"upper":1.2,"unit":"head/base","verdict":"unresolved","reason":"throughput_changed"}},
+    "added": {"head":{"time":{"unit":"ns","value":100}}},
+    "removed": {"base":{"time":{"unit":"ns","value":100}}}
+  }
+}

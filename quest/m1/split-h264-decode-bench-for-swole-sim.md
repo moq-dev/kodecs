@@ -25,7 +25,7 @@ Decided 2027-01-01 (orchestrator, `/quest-import` triage of
 - ✅ **Home crate: `kodecs-h264-harness`, not `kodecs-h264`**: `kodecs-h264` is
   a zero-dep published crate with no `swole`, `benches/`, or clip/zip loader;
   `kodecs-h264-harness` already holds `clip`, `Kodecs`, `Packet`,
-  `access_units`, `Decoder`, `swole = "0.3.0"` in `[dev-dependencies]`, and
+  `access_units`, `Decoder`, `swole` in `[dev-dependencies]`, and
   `benches/{kernels,parser}.rs` with zero C/FFmpeg/`libnuma` deps (rejected:
   polluting `kodecs-h264` with benchmark or clip-loading deps).
 - ✅ **Move, do not duplicate `kodecs` and `kodecs_packets`**: Nightly
@@ -67,7 +67,7 @@ Decided 2027-01-01 (orchestrator, `/quest-import` triage of
      `kodecs-h264-harness/Cargo.toml`.
    - Move `kodecs` and `kodecs_packets`
      (`kodecs-h264-reference/benches/decode.rs:122-140`) plus their
-     `LATENCY` / `LATENCY_MAX` / `DELAY_MAX` `swole::Counter` emissions into
+     `LATENCY` counter and `LATENCY_MAX` / `DELAY_MAX` peaks into
      `kodecs-h264-harness/benches/decode.rs`, leaving `openh264` and `ffmpeg`
      (`kodecs-h264-reference/benches/decode.rs:142-150`) in
      `kodecs-h264-reference/benches/decode.rs`.
@@ -105,8 +105,8 @@ Decided 2027-01-01 (orchestrator, `/quest-import` triage of
 5. **Verification**:
    - Run a real `swole sim` invocation on
      `-p kodecs-h264-harness --bench decode` covering both `kodecs` and
-     `kodecs_packets`, verifying `Instant::now()`, `swole::Counter`
-     (`LATENCY`, `LATENCY_MAX`, `DELAY_MAX`), and
+     `kodecs_packets`, verifying `Instant::now()`, `swole::Counter` (`LATENCY`),
+     `swole::Peak` (`LATENCY_MAX`, `DELAY_MAX`), and
      `${XDG_CACHE_HOME:-~/.cache}/kodecs/` clip loading work cleanly under
      SwoleSim with repeatable instruction counts and zero `libnuma` link
      dependencies.
@@ -120,7 +120,7 @@ Decided 2027-01-01 (orchestrator, `/quest-import` triage of
 ## Hosts
 
 - linux - run `just ci`, `just reference`, and verify `scripts/bench-report.sh`.
-- x86_64 - run `swole sim` on `-p kodecs-h264-harness --bench decode` (SwoleSim is x86-64 Linux only).
+- x86_64 - run `swole sim` on `-p kodecs-h264-harness --bench decode` for the x86-64 decode path.
 
 ## Closes
 
@@ -129,5 +129,4 @@ Decided 2027-01-01 (orchestrator, `/quest-import` triage of
 ## Related
 
 - [h264-decode-perf-recovery](/quest/m1/h264-decode-perf-recovery.md) - `#937` H.264 decode optimization quest that immediately benefits from deterministic whole-clip `swole sim` / `swole inspect`
-- [bump-swole-v0-5-0](/quest/m1/bump-swole-v0-5-0.md) - `#816` `Peak` vs `Counter` migration (`LATENCY_MAX`, `DELAY_MAX`) and `scripts/bench-report.sh` audit will span both `kodecs-h264-harness/benches/decode.rs` and `kodecs-h264-reference/benches/decode.rs`
 - [kixel-ai/swole#622](https://github.com/kixel-ai/swole/issues/622) - upstream issue closed as out of scope for SwoleSim's frozen kernel-emulation boundary

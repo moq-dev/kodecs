@@ -1,0 +1,9 @@
+{
+  "schema_version": 6,
+  "mode": "bench",
+  "base": "base-sha",
+  "clock_overhead_ns": 0,
+  "benchmarks": {
+    "short": {"base":{"time":{"unit":"ns","value":100}},"head":{"time":{"unit":"ns","value":110}},"windows":{"base":{"window":"call"},"head":{"window":"call"}},"change":{"value":1.1,"lower":1,"upper":1.2,"unit":"head/base","verdict":"unresolved","reason":"short_per_call_window"}}
+  }
+}

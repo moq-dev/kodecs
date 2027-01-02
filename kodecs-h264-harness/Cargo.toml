@@ -19,7 +19,7 @@ rawzip = "0.5.3"
 # The conformance tests run every kernel set, and the kernel benchmarks time each kernel.
 kodecs-h264 = { path = "../kodecs-h264", features = ["internals"] }
 # Must speak the wire protocol of the swole CLI flake.nix pins.
-swole = "0.3.0"
+swole = "0.6.1"
 
 [[bench]]
 name = "kernels"

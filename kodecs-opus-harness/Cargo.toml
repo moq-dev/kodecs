@@ -26,7 +26,7 @@ cc = "1.12.0"
 # tests/sse2.rs turns AVX2 off.
 kodecs-opus = { path = "../kodecs-opus", features = ["internals"] }
 # Must speak the wire protocol of the swole CLI flake.nix pins.
-swole = "0.3.0"
+swole = "0.6.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Only the benchmarks run it. `__internals` exposes the dispatch cap that times its scalar code, and

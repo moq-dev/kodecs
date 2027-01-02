@@ -651,8 +651,8 @@ jobs:
           path: ${{ runner.temp }}/bench.json
           if-no-files-found: error
 
-  # Reports even when a shard failed, then fails on any benchmark no shard timed. It lists every
-  # verdict but fails on none, as identical trees can still read as slower
+  # Report even when a shard failed. Fail on invalid schema 6 reports or missing timings.
+  # Verdicts are informational because identical trees can still read as slower
   # (https://github.com/kixel-ai/swole/issues/434).
   bench-report:
     name: Report Rust benchmarks
@@ -663,6 +663,10 @@ jobs:
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bench-report-*
@@ -674,46 +678,7 @@ jobs:
           BENCH_BASE: ${{ needs.bench-plan.outputs.base }}
           MATRIX: ${{ needs.bench-plan.outputs.matrix }}
         run: |
-          shopt -s nullglob
-          reports=("$RUNNER_TEMP"/reports/*/bench.json)
-          # Added and removed benchmarks have no change. An unresolved ratio is diagnostic
-          # only, even when its interval excludes 1.
-          jq -nr --arg base "$BENCH_BASE" --argjson matrix "$MATRIX" '
-            [inputs] as $reports
-            | if any($reports[]; .schema_version != 4 or .mode != "bench"
-                or (.benchmarks | type != "object" or length == 0) or (.base // "") != $base) then
-                error("expected nonempty swole bench reports (schema 4) against the planned base")
-              else . end
-            | ([$matrix.include[].benchmarks[]] | sort) as $listed
-            | ([$reports[].benchmarks | keys[]] | sort) as $timed
-            | ($listed - $timed) as $missing
-            | ($timed - $listed) as $extra
-            | if ($timed | length) != ($timed | unique | length) then error("a benchmark was timed twice")
-              elif ($extra | length) > 0 then error("timed unlisted benchmarks: \($extra)")
-              else . end
-            | [$reports[].benchmarks | to_entries[]
-              | select(.value.base and .value.head)
-              | .value.change as $change
-              | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
-                  error("invalid change for \(.key)")
-                elif $change.verdict == "unchanged" then empty
-                elif ($change.verdict | IN("slower", "faster")) then
-                  "- `\(.key)` · \($change.verdict) · \($change.value)× [\($change.lower), \($change.upper)]"
-                elif $change.verdict == "unresolved" then
-                  [.value.windows.base.window, .value.windows.head.window] as $windows
-                  | if $change.reason == "mixed_window" and ($windows | sort) == ["call", "sample"] then
-                      "- `\(.key)` · unresolved · mixed timing windows (\($windows | join(" → ")))"
-                    elif $change.reason == "short_per_call_window" and $windows == ["call", "call"] then
-                      "- `\(.key)` · unresolved · per-call timing too close to clock resolution"
-                    else error("invalid unresolved change for \(.key)") end
-                else error("invalid verdict for \(.key)") end
-              ] as $changes
-            | (if ($changes | length) > 0 then
-                "Benchmark changes (head/base, 95% interval)\n", $changes[], ""
-              else empty end),
-              "Timed \($timed | length) of \($listed | length) benchmarks in \($reports | length) of \($matrix.include | length) shards.",
-              (if ($missing | length) > 0 then "\nNot timed:\n", ($missing[] | "- `\(.)`") else empty end)
-          ' "${reports[@]}" < /dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+          bash .github/bench-report.sh
           if grep -q '^Not timed:$' "$GITHUB_STEP_SUMMARY"; then
             echo "::error::Some benchmarks were not timed; see the summary."
             exit 1

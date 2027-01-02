@@ -10,7 +10,7 @@ upstream sources, each published on crates.io under its own version line.
 m0 holds urgent work: broken landing, CI, or publishing, and fixes that cannot wait.
 m1 holds immediate correctness, live-streaming quality/performance, and
 verification gates: H.264 live rate-control burst/overshoot and decode speed
-recovery, fail-closed MIR/materialized-Rust freshness, `swole v0.5.0`,
+recovery, fail-closed MIR/materialized-Rust freshness,
 `kodecs-h264/src/lib.rt`, audit-driven partial reverts and soundness fixes, and
 CI cost.
 m2 holds adopting advanced Rattle and AnTT capabilities

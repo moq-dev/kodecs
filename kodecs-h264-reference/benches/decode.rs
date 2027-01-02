@@ -23,7 +23,7 @@ use std::time::Instant;
 use kodecs_h264_harness::kodecs::{Kodecs, Packet};
 use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
-use swole::{Counter, bench};
+use swole::{Counter, Peak, bench};
 
 /// Conformance streams every decoder here decodes bit for bit: Baseline CAVLC, Main CABAC
 /// with B-frames and weighted prediction, and High, from QCIF to 720x480.
@@ -42,8 +42,8 @@ fn clips() -> Vec<&'static str> {
 }
 
 static LATENCY: Counter = Counter::new("latency_ns");
-static LATENCY_MAX: Counter = Counter::new("latency_max_ns");
-static DELAY_MAX: Counter = Counter::new("delay_units_max");
+static LATENCY_MAX: Peak = Peak::new("latency_max_ns");
+static DELAY_MAX: Peak = Peak::new("delay_units_max");
 
 /// A stream and its access units.
 struct Clip {
@@ -103,8 +103,8 @@ impl Latency {
 		// Pictures only the end of the stream released waited for every unit after their own.
 		self.receive(decoder);
 		LATENCY.add(self.total / self.pictures.max(1) as u64);
-		LATENCY_MAX.add(self.worst);
-		DELAY_MAX.add(self.delay as u64);
+		LATENCY_MAX.record(self.worst);
+		DELAY_MAX.record(self.delay as u64);
 		self.pictures
 	}
 }

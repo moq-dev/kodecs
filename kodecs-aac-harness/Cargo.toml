@@ -12,7 +12,7 @@ rust-version.workspace = true
 kodecs-aac = { path = "../kodecs-aac", features = ["internals"] }
 
 [dev-dependencies]
-swole = "0.3.0"
+swole = "0.6.1"
 
 [lints]
 workspace = true

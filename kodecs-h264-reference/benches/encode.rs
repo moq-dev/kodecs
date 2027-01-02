@@ -28,7 +28,7 @@ use kodecs_h264_harness::source::{self, Source};
 use kodecs_h264_reference::lineup::{self, Codec, Mode, PRESETS, Threads};
 use kodecs_h264_reference::openh264;
 use kodecs_h264_reference::x264::Preset;
-use swole::{Counter, bench};
+use swole::{Counter, Peak, bench};
 
 /// A benchmark's encoder, mode, source, and threads, named `<codec>[-qp|-intra]/<source>/<1|N|all>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,8 +107,8 @@ fn frames(case: Case) -> u64 {
 
 static LATENCY_FIRST: Counter = Counter::new("latency_first_ns");
 static LATENCY_LAST: Counter = Counter::new("latency_last_ns");
-static LATENCY_MAX: Counter = Counter::new("latency_max_ns");
-static DELAY_MAX: Counter = Counter::new("delay_frames_max");
+static LATENCY_MAX: Peak = Peak::new("latency_max_ns");
+static DELAY_MAX: Peak = Peak::new("delay_frames_max");
 
 #[bench(args = cases(), setup = load, items = frames)]
 fn speed(loaded: &Loaded) -> usize {
@@ -144,8 +144,8 @@ fn speed(loaded: &Loaded) -> usize {
 	let count = units.max(1) as u64;
 	LATENCY_FIRST.add(first / count);
 	LATENCY_LAST.add(last / count);
-	LATENCY_MAX.add(worst);
-	DELAY_MAX.add(delay as u64);
+	LATENCY_MAX.record(worst);
+	DELAY_MAX.record(delay as u64);
 	units
 }
 
