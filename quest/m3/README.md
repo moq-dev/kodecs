@@ -4,8 +4,7 @@
 
 1. Expand `kodecs`'s existing hardware video backends with ready-to-design
    codec capabilities demanded by `VISION.md` and downstream `moq-dev/moq`:
-   NVIDIA Ada+ AV1 hardware encoding in `kodecs-nvenc` (`moq-dev/moq#12147`)
-   and Vulkan Video H.264/H.265 hardware decoding in `kodecs-vkvideo` over the
+   Vulkan Video H.264/H.265 hardware decoding in `kodecs-vkvideo` over the
    shared proven `kodecs-h264` and `kodecs-h265` DPBs.
 2. Complete the repo-wide migration off hand-written Rust onto native Rattle
    and `snek` (while continuing to publish offline crates.io packages via

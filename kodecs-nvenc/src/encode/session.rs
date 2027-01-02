@@ -222,6 +222,60 @@ impl Session {
 			.map_err(|error| Failure { call, error })
 	}
 
+	/// Supported codec GUIDs reported by the driver for this session.
+	pub(super) fn encode_guids(&self) -> Result<Vec<GUID>, Failure> {
+		self.collect_guids(
+			"NvEncGetEncodeGUIDCount",
+			"NvEncGetEncodeGUIDs",
+			"the driver returned more GUIDs than requested",
+			// SAFETY: the session is open, and `count` is valid for the call.
+			|count| unsafe { (self.api.get_encode_guid_count)(self.raw, count) },
+			// SAFETY: the session is open, and `buf` has `size` initialized elements.
+			|buf, size, returned| unsafe { (self.api.get_encode_guids)(self.raw, buf, size, returned) },
+		)
+	}
+
+	/// Supported profile GUIDs reported by the driver for `codec`.
+	pub(super) fn profile_guids(&self, codec: GUID) -> Result<Vec<GUID>, Failure> {
+		self.collect_guids(
+			"NvEncGetEncodeProfileGUIDCount",
+			"NvEncGetEncodeProfileGUIDs",
+			"the driver returned more profile GUIDs than requested",
+			// SAFETY: the session is open, and `count` is valid for the call.
+			|count| unsafe { (self.api.get_encode_profile_guid_count)(self.raw, codec, count) },
+			// SAFETY: the session is open, and `buf` has `size` initialized elements.
+			|buf, size, returned| unsafe { (self.api.get_encode_profile_guids)(self.raw, codec, buf, size, returned) },
+		)
+	}
+
+	fn collect_guids(
+		&self,
+		count_call: &'static str,
+		list_call: &'static str,
+		overflow_reason: &str,
+		get_count: impl FnOnce(*mut u32) -> NVENCSTATUS,
+		get_list: impl FnOnce(*mut GUID, u32, *mut u32) -> NVENCSTATUS,
+	) -> Result<Vec<GUID>, Failure> {
+		let mut count = 0;
+		self.check(count_call, get_count(&mut count))?;
+		if count == 0 {
+			return Ok(Vec::new());
+		}
+		let capacity = usize::try_from(count).map_err(|_| super::allocation(list_call))?;
+		let mut guids = Vec::new();
+		guids
+			.try_reserve_exact(capacity)
+			.map_err(|_| super::allocation(list_call))?;
+		guids.resize(capacity, GUID::default());
+		let mut returned = 0;
+		self.check(list_call, get_list(guids.as_mut_ptr(), count, &mut returned))?;
+		if returned > count {
+			return Err(invalid_handle(list_call, overflow_reason));
+		}
+		guids.truncate(returned as usize);
+		Ok(guids)
+	}
+
 	pub(super) fn caps(&self, codec: GUID, cap: NV_ENC_CAPS) -> Result<c_int, Failure> {
 		let mut param = NV_ENC_CAPS_PARAM {
 			version: NV_ENC_CAPS_PARAM_VER,

@@ -290,6 +290,7 @@ impl Reference {
 }
 
 struct Model {
+	codec: Codec,
 	depth: usize,
 	/// Whether driver calls fail, which can leak what the driver may still use.
 	faults: bool,
@@ -333,7 +334,7 @@ impl Replay {
 			buffer: NonZeroU32::new(100_000).unwrap(),
 		};
 		let framerate = Framerate::new(NonZeroU32::new(30).unwrap(), NonZeroU32::MIN);
-		let mut config = Config::new(Codec::H264(Profile::High), SIZE, framerate, rate, Color::BT601);
+		let mut config = Config::new(model.codec, SIZE, framerate, rate, Color::BT601);
 		config.queue_depth = NonZeroUsize::new(model.depth).unwrap();
 		Self {
 			encoder: Some(Encoder::with_driver(&API, device.shared(), &config).unwrap()),
@@ -413,11 +414,24 @@ impl Replay {
 				});
 				cx.require(result == expected, "set_bitrate matches the reference");
 				if result.is_ok() {
-					let settings = driver(|driver| driver.settings.last().unwrap().1);
+					let (params, settings) = driver(|driver| *driver.settings.last().unwrap());
 					cx.require(
 						settings.rcParams.averageBitRate == RETUNED,
 						"the driver takes the bitrate",
 					);
+					if encoder.config.codec == Codec::Av1 {
+						// SAFETY: AV1 sessions populate the AV1 codec config arm.
+						let av1 = unsafe { settings.encodeCodecConfig.av1Config };
+						cx.require(
+							params.encodeGUID == crate::sys::nvEncodeAPI::NV_ENC_CODEC_AV1_GUID
+								&& av1.repeatSeqHdr() == 1
+								&& av1.outputAnnexBFormat() == 0
+								&& av1.chromaFormatIDC() == 1
+								&& av1.inputPixelBitDepthMinus8() == 0
+								&& av1.pixelBitDepthMinus8() == 0,
+							"AV1 reconfigure preserves sequence header and format settings",
+						);
+					}
 				}
 			}
 			Event::Replace(index) => {
@@ -586,9 +600,9 @@ impl History for Model {
 /// the drop, and leaves the goals to deeper searches.
 const MIRI_EVENTS: usize = 2;
 
-fn check(depth: usize, faults: bool, events: usize) {
+fn check(codec: Codec, depth: usize, faults: bool, events: usize) {
 	let started = std::time::Instant::now();
-	let search = klaw::history(Model { depth, faults });
+	let search = klaw::history(Model { codec, depth, faults });
 	if cfg!(miri) {
 		search.up_to(MIRI_EVENTS).check().unwrap();
 		return;
@@ -611,32 +625,45 @@ fn check(depth: usize, faults: bool, events: usize) {
 		search = search.cover("received a finished picture after the end", |_, it| it.salvaged);
 	}
 	let stats = search.check().unwrap().stats;
-	println!("depth {depth}, faults {faults}: {stats:?} in {:?}", started.elapsed());
+	println!(
+		"{codec} depth {depth}, faults {faults}: {stats:?} in {:?}",
+		started.elapsed()
+	);
 }
 
 #[test]
 fn a_queue_of_one() {
-	check(1, false, 7);
+	check(Codec::H264(Profile::High), 1, false, 7);
 }
 
 #[test]
 fn a_queue_of_two() {
-	check(2, false, 7);
+	check(Codec::H264(Profile::High), 2, false, 7);
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "a deeper queue only adds histories")]
 fn a_queue_of_three() {
-	check(3, false, 7);
+	check(Codec::H264(Profile::High), 3, false, 7);
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "the queued one takes the same paths")]
 fn leaks_only_what_a_failure_loses() {
-	check(1, true, 6);
+	check(Codec::H264(Profile::High), 1, true, 6);
 }
 
 #[test]
 fn leaks_only_what_a_failure_loses_from_a_queue() {
-	check(2, true, 6);
+	check(Codec::H264(Profile::High), 2, true, 6);
+}
+
+#[test]
+fn av1_a_queue_of_two() {
+	check(Codec::Av1, 2, false, 7);
+}
+
+#[test]
+fn leaks_only_what_a_failure_loses_from_a_queue_av1() {
+	check(Codec::Av1, 2, true, 6);
 }

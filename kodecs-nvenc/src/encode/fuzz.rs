@@ -14,12 +14,15 @@ use super::{
 use crate::{
 	cuda::{Pinned, mock::Mock},
 	fuzz::Bytes,
-	sys::nvEncodeAPI::{NV_ENC_PARAMS_RC_MODE, NVENCSTATUS},
+	sys::nvEncodeAPI::{
+		NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
+		NV_ENC_PARAMS_RC_MODE, NVENCSTATUS,
+	},
 };
 
 /// The driver calls a script can fail. `eos` and `destroy_output` are absent as their status
 /// goes nowhere.
-const DRIVER_CALLS: [&str; 14] = [
+const DRIVER_CALLS: [&str; 18] = [
 	"open",
 	"caps",
 	"preset",
@@ -34,6 +37,10 @@ const DRIVER_CALLS: [&str; 14] = [
 	"unregister",
 	"reconfigure",
 	"destroy_encoder",
+	"guid_count",
+	"guids",
+	"profile_count",
+	"profiles",
 ];
 
 /// The CUDA calls a script can fail.
@@ -179,7 +186,8 @@ impl Fuzz<'_> {
 		ControlFlow::Continue(())
 	}
 
-	/// Fails a coming call. Bits 0-3 of the next byte pick it, bit 4 says it is a CUDA one, and
+	/// Fails a coming call. Bits 0-3 of the next byte pick it (with bit 6 of the status byte
+	/// selecting `profile_count`/`profiles` for slots 14..=15), bit 4 says it is a CUDA one, and
 	/// otherwise bits 5-7 how many of the same name succeed first.
 	fn fault(&mut self) {
 		self.faulted = true;
@@ -189,8 +197,14 @@ impl Fuzz<'_> {
 			self.device.refuse(DEVICE_CALLS[call % DEVICE_CALLS.len()]);
 			return;
 		}
-		let call = DRIVER_CALLS[call % DRIVER_CALLS.len()];
-		let status = STATUSES[usize::from(self.input.byte()) % STATUSES.len()];
+		let status_byte = self.input.byte();
+		let index = if call >= 14 && status_byte & 64 != 0 {
+			call + 2
+		} else {
+			call
+		};
+		let call = DRIVER_CALLS[index];
+		let status = STATUSES[usize::from(status_byte) % STATUSES.len()];
 		driver(|driver| {
 			driver.partial_open = !driver.partial_open;
 			driver.fail_after = Some(((byte >> 5).into(), call, status));
@@ -202,12 +216,22 @@ impl Fuzz<'_> {
 		self.encoders[slot] = None;
 		let size = Size::new(self.input.byte().into(), self.input.byte().into());
 		let flags = self.input.byte();
-		let codec = match flags & 3 {
-			0 => Codec::H265,
-			1 => Codec::H264(Profile::Baseline),
-			2 => Codec::H264(Profile::Main),
-			_ => Codec::H264(Profile::High),
+		// High nibble 0..=8 picks H.264/H.265 with depth 1..=9 (one past MAX_QUEUE_DEPTH);
+		// 9..=15 picks AV1 with depths spanning 1..=8 and 9.
+		let high_nibble = flags >> 4;
+		let is_av1 = high_nibble >= 9;
+		let codec = if is_av1 {
+			Codec::Av1
+		} else {
+			match flags & 3 {
+				0 => Codec::H265,
+				1 => Codec::H264(Profile::Baseline),
+				2 => Codec::H264(Profile::Main),
+				_ => Codec::H264(Profile::High),
+			}
 		};
+		let av1_missing_codec = is_av1 && (flags & 1 != 0);
+		let av1_missing_profile = is_av1 && (flags & 2 != 0);
 		let limited = flags & 4 != 0;
 		let bits = self.rate();
 		let buffer = self.rate();
@@ -221,19 +245,46 @@ impl Fuzz<'_> {
 		};
 		let framerate = Framerate::new(self.rate(), NonZeroU32::MIN);
 		let mut config = Config::new(codec, size, framerate, rate, Color::infer(size.height));
-		// Up to one past the limit.
-		config.queue_depth = NonZeroUsize::new(usize::from(flags >> 4) % (MAX_QUEUE_DEPTH + 1) + 1).unwrap();
+		let depth = if is_av1 {
+			[1, 2, 3, 4, 6, 8, MAX_QUEUE_DEPTH + 1][usize::from(high_nibble - 9)]
+		} else {
+			usize::from(high_nibble) + 1
+		};
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
 
 		let (low, high) = match limited {
 			true => (Size::new(34, 18), Size::new(128, 96)),
 			false => (Size::new(2, 2), Size::new(u32::MAX, u32::MAX)),
 		};
-		let valid = size.width.is_multiple_of(2)
+		let supported = !av1_missing_codec && !av1_missing_profile;
+		let config_valid = size.width != 0
+			&& size.height != 0
+			&& size.width.is_multiple_of(2)
 			&& size.height.is_multiple_of(2)
-			&& (low.width..=high.width).contains(&size.width)
-			&& (low.height..=high.height).contains(&size.height)
 			&& config.queue_depth.get() <= MAX_QUEUE_DEPTH;
-		driver(|driver| driver.caps = if limited { LIMITS.to_vec() } else { Vec::new() });
+		let valid = config_valid
+			&& supported
+			&& (low.width..=high.width).contains(&size.width)
+			&& (low.height..=high.height).contains(&size.height);
+		driver(|driver| {
+			driver.caps = if limited { LIMITS.to_vec() } else { Vec::new() };
+			driver.encode_guids = if av1_missing_codec {
+				vec![NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID]
+			} else {
+				vec![NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CODEC_AV1_GUID]
+			};
+			if let Some((_, profiles)) = driver
+				.profile_guids
+				.iter_mut()
+				.find(|(guid, _)| *guid == NV_ENC_CODEC_AV1_GUID)
+			{
+				*profiles = if av1_missing_profile {
+					Vec::new()
+				} else {
+					vec![NV_ENC_AV1_PROFILE_MAIN_GUID]
+				};
+			}
+		});
 		match Encoder::with_driver(&API, self.device.shared(), &config) {
 			Ok(encoder) => {
 				assert!(valid, "opened {config:?}");
@@ -246,7 +297,12 @@ impl Fuzz<'_> {
 					partial: false,
 				});
 			}
-			Err(error) => assert!(!valid || self.faulted, "refused {config:?}: {error}"),
+			Err(error) => {
+				if config_valid && !supported && !self.faulted {
+					assert!(matches!(error, Error::Unsupported(_)), "expected Unsupported: {error}");
+				}
+				assert!(!valid || self.faulted, "refused {config:?}: {error}");
+			}
 		}
 	}
 
@@ -475,8 +531,30 @@ fn assert_settings(config: &Config, bitrate: NonZeroU32) -> NV_ENC_CONFIG {
 		(config.size.width, config.size.height)
 	);
 	assert_eq!(params.frameRateNum, config.framerate.numerator.get());
+	assert_eq!(params.encodeGUID, config.codec.guid());
+	assert_eq!(settings.profileGUID, config.codec.profile());
 	// Either would make the driver hold pictures.
 	assert_eq!((settings.frameIntervalP, settings.rcParams.enableLookahead()), (1, 0));
+	if config.codec == Codec::Av1 {
+		assert_eq!(
+			(params.darWidth, params.darHeight),
+			(config.size.width, config.size.height)
+		);
+		// SAFETY: AV1 sessions populate the AV1 codec config arm.
+		let av1 = unsafe { settings.encodeCodecConfig.av1Config };
+		assert_eq!(
+			av1.level,
+			crate::sys::nvEncodeAPI::NV_ENC_LEVEL::NV_ENC_LEVEL_AV1_AUTOSELECT.0
+		);
+		assert_eq!(av1.outputAnnexBFormat(), 0);
+		assert_eq!(av1.disableSeqHdr(), 0);
+		assert_eq!(av1.repeatSeqHdr(), 1);
+		assert_eq!(av1.enableIntraRefresh(), 0);
+		assert_eq!(av1.chromaFormatIDC(), 1);
+		assert_eq!(av1.inputPixelBitDepthMinus8(), 0);
+		assert_eq!(av1.pixelBitDepthMinus8(), 0);
+		assert_eq!(av1.idrPeriod, settings.gopLength);
+	}
 	let rc = &settings.rcParams;
 	match config.rate {
 		Rate::Constant { .. } => {
@@ -542,6 +620,22 @@ pub(crate) const SEEDS: &[(&str, &[u8])] = &[
 		"limited",
 		&[
 			0x01, 32, 16, 0x07, 0, 1, 0, 1, 0, 1, 0x01, 64, 32, 0x07, 0, 1, 0, 1, 0, 1, 0x02, 0x05,
+		],
+	),
+	// An AV1 session with queue depth 2, a forced keyframe, and a dynamic bitrate change.
+	(
+		"av1",
+		&[
+			0x01, 64, 32, 0xa0, 10, 100, 8, 100, 0, 30, 0x02, 0x44, 0x09, 9, 200, 0x05, 0x05,
+		],
+	),
+	// Odd-size AV1 rejected as Invalid before GUID probing, then pre-Ada GPU without AV1 codec
+	// GUID, missing AV1 profile GUID, and finally a supported Ada AV1 open.
+	(
+		"av1_pre_ada",
+		&[
+			0x01, 63, 32, 0x91, 10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x91, 10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x92,
+			10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x90, 10, 100, 8, 100, 0, 30, 0x04, 0x05,
 		],
 	),
 ];

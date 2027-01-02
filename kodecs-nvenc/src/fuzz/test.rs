@@ -33,6 +33,8 @@ fn seeds_return_their_pictures() {
 		("nvenc_session", "shared", 2),
 		("nvenc_session", "uploaded", 1),
 		("nvenc_session", "limited", 1),
+		("nvenc_session", "av1", 2),
+		("nvenc_session", "av1_pre_ada", 1),
 	] {
 		let body = TARGETS.iter().find(|known| known.name == target).unwrap().run;
 		assert_eq!(body(seed(target, name)), pictures, "{target} {name}");

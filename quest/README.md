@@ -24,8 +24,8 @@ crates into proven `.rt` cores (`hw-portable-cores/`), pushing codec
 quality/WASM/perf frontiers (`opus-perf-parity/`, `kodecs-yuv` filters,
 `kodecs-h265` decode graduation, `mp4`/`webrtc` WASM budgets), remaining
 hardware `0.1.0` publishes, and recurring upstream syncs.
-m3 holds ready-to-design hardware codec expansions (`kodecs-nvenc` AV1 encode,
-`kodecs-vkvideo` H.264/H.265 decode) and the full Rust-retirement milestones
+m3 holds ready-to-design hardware codec expansions (`kodecs-vkvideo`
+H.264/H.265 decode) and the full Rust-retirement milestones
 gated on upstream `kixel-ai/rattle` and `kixel-ai/snek` capabilities: retiring
 remaining thin Rust crate shells, crypto/DTLS over `kixel-ai/rind`, and
 `wasm-bindgen` web demos via `snek js` (`retire-rust-shells/`), rewriting all

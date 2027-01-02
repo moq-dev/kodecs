@@ -33,16 +33,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264 or H.265. Every keyframe
-carries its parameter sets. There are no B pictures or lookahead, so no picture waits
-for a later one. A GPU that cannot do what `Config` asks says why, such as the smallest
-size it encodes.
+`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264, H.265, or AV1 (Main
+profile, low-overhead OBUs, requiring an Ada or newer GPU). Every keyframe carries its
+parameter sets or AV1 sequence header OBU. There are no B pictures or lookahead, so no
+picture waits for a later one. Optional quantizer bounds use `Qp::new` (1..=51) for H.264
+and H.265 and `Qp::av1` (0..=255, nonzero ceiling) for AV1, sent to NVENC unchanged; wrong-scale
+bounds are refused with `encode::Error::Invalid` before opening a session. A GPU that cannot do
+what `Config` asks says why—such as refusing `Codec::Av1` with `encode::Error::Unsupported` on
+pre-Ada GPUs, or reporting the smallest size it encodes.
 
 `submit` starts a picture and `receive` blocks until the oldest is ready. To keep several
 pictures in flight, raise `Config::queue_depth` above one and receive a picture whenever
 the queue fills. After the last submission, call `receive` until it returns `None`. Waiting
 until the queue fills holds completed pictures, so latency-sensitive callers should receive sooner
-or use a smaller queue depth. The driver can still split H.265 pictures across multiple NVENC engines.
+or use a smaller queue depth. The driver can still split H.265 or AV1 pictures across multiple NVENC engines.
 
 `decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
 `cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::submit` takes one
@@ -74,9 +78,12 @@ and [13.0 release notes](https://docs.nvidia.com/video-technologies/video-codec-
 were checked against `moq-video`'s consumers:
 
 - AV1 hierarchical B-frames, UHQ iterative encoding, additional profiles and
-  multiview support do not serve the current low-latency H.264/H.265 NV12
+  multiview support do not serve the current low-latency H.264/H.265/AV1 NV12
   encoder. It disables B-frames and keeps the low-latency tuning's default of
-  no lookahead. AV1 encode and Main10 are tracked as separate work.
+  no lookahead. 8-bit Main AV1 encode is supported on Ada+ GPUs (hardware
+  `KODECS_NVENC_REQUIRE_AV1=1 just nvidia` round-trip verification on an Ada+
+  GPU and pre-Ada refusal verification on a pre-Ada GPU are pending before
+  release); Main10 remains separate work.
 - Decode statistics, multiview metadata and sample-app seeking have no current
   consumer in `decode::Decoder`.
 - Application-owned CUDA arrays could remove the decoder's device-to-device

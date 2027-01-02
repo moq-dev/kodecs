@@ -1,4 +1,4 @@
-//! H.264 and H.265 encoding on NVENC, from [`cuda::Buffer`]s.
+//! H.264, H.265, and AV1 encoding on NVENC, from [`cuda::Buffer`]s.
 
 use std::{ffi::c_void, fmt, mem, num::NonZeroU32, ptr, sync::Arc};
 
@@ -216,6 +216,7 @@ impl Encoder {
 		let setup = config.check()?;
 		let ring = setup.ring;
 		let mut session = Session::open(api, device.clone())?;
+		check_codec(&session, config)?;
 		check_size(&session, config)?;
 		let mut settings = session.preset(config.codec.guid(), config.preset.guid(), TUNING)?;
 		config.apply(&mut settings, setup);
@@ -305,7 +306,9 @@ impl Encoder {
 			outputBitstream: output,
 			bufferFmt: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
 			pictureStruct: NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME,
-			// Unlike `pictureType`, the flag works while the driver decides picture types.
+			// Unlike `pictureType`, the flag works while the driver decides picture types. For AV1
+			// as well as H.264 and H.265, `codecPicParams` stays zeroed so forced keyframes never
+			// start gradual intra refresh (`av1PicParams.forceIntraRefreshWithFrameCnt == 0`).
 			encodePicFlags: match force {
 				Force::None => 0,
 				Force::Idr => NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR.0,
@@ -347,8 +350,8 @@ impl Encoder {
 		self.ring.held == self.ring.depth
 	}
 
-	/// Wait for the oldest submitted picture and append its access unit, as Annex B, to `out`. Returns
-	/// `None` when nothing is left to receive.
+	/// Wait for the oldest submitted picture and append its access unit (Annex B for H.264/H.265,
+	/// low-overhead OBUs for AV1) to `out`. Returns `None` when nothing is left to receive.
 	///
 	/// Clear `out` first to reuse it for each picture.
 	///
@@ -596,6 +599,11 @@ const TUNING: NV_ENC_TUNING_INFO = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LA
 
 /// The parameters of a session for `config`, pointing at its `settings`.
 fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE_PARAMS {
+	// For AV1, `darWidth`/`darHeight` specify the render size (square pixels matching encode size).
+	let (dar_width, dar_height) = match config.codec {
+		Codec::Av1 => (config.size.width, config.size.height),
+		Codec::H264(_) | Codec::H265 => (0, 0),
+	};
 	NV_ENC_INITIALIZE_PARAMS {
 		version: NV_ENC_INITIALIZE_PARAMS_VER,
 		encodeGUID: config.codec.guid(),
@@ -603,6 +611,8 @@ fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_IN
 		tuningInfo: TUNING,
 		encodeWidth: config.size.width,
 		encodeHeight: config.size.height,
+		darWidth: dar_width,
+		darHeight: dar_height,
 		frameRateNum: config.framerate.numerator.get(),
 		frameRateDen: config.framerate.denominator.get(),
 		// The driver decides picture types, which the low-latency presets are tuned for.
@@ -610,6 +620,33 @@ fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_IN
 		encodeConfig: ptr::from_mut(settings),
 		..Default::default()
 	}
+}
+
+/// Refuse a codec or profile this GPU does not support before querying caps or presets.
+fn check_codec(session: &Session, config: &Config) -> Result<(), Error> {
+	let codec = config.codec;
+	let guids = session.encode_guids()?;
+	if !guids.contains(&codec.guid()) {
+		return Err(Error::Unsupported(format!("this GPU does not encode {codec}")));
+	}
+	let profiles = match session.profile_guids(codec.guid()) {
+		Ok(profiles) => profiles,
+		Err(failure)
+			if matches!(
+				failure.error.kind(),
+				ErrorKind::InvalidParam | ErrorKind::UnsupportedParam
+			) =>
+		{
+			return Err(Error::Unsupported(format!("this GPU does not encode {codec}")));
+		}
+		Err(failure) => return Err(failure.into()),
+	};
+	if !profiles.contains(&codec.profile()) {
+		return Err(Error::Unsupported(format!(
+			"this GPU does not support the requested {codec} profile"
+		)));
+	}
+	Ok(())
 }
 
 /// Refuse a codec or size the GPU does not encode, which the driver refuses without a reason.

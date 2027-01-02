@@ -3,22 +3,25 @@
 use std::{
 	fmt,
 	num::{NonZeroU32, NonZeroUsize},
+	ptr,
 };
 
 use super::Error;
 use crate::{
 	cuda::Size,
 	sys::nvEncodeAPI::{
-		GUID, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+		GUID, NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BFRAME_REF_MODE, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
+		NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_CONFIG_AV1, NV_ENC_CONFIG_H264_VUI_PARAMETERS,
 		NV_ENC_H264_PROFILE_BASELINE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_H264_PROFILE_MAIN_GUID,
-		NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID,
-		NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID,
-		NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_RC_PARAMS, NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS,
-		NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
+		NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_LEVEL, NV_ENC_NUM_REF_FRAMES, NV_ENC_PARAMS_RC_MODE,
+		NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID,
+		NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_RC_PARAMS,
+		NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC,
+		NV_ENC_VUI_VIDEO_FORMAT,
 	},
 };
 
-/// The bitstream format to encode, 8-bit 4:2:0 as Annex B.
+/// The bitstream format to encode, 8-bit 4:2:0 (Annex B for H.264 and H.265, low-overhead OBUs for AV1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
@@ -26,6 +29,8 @@ pub enum Codec {
 	H264(Profile),
 	/// H.265 (HEVC), Main profile.
 	H265,
+	/// AV1, Main profile (8-bit 4:2:0). Needs an Ada or newer GPU.
+	Av1,
 }
 
 impl Codec {
@@ -33,15 +38,17 @@ impl Codec {
 		match self {
 			Self::H264(_) => NV_ENC_CODEC_H264_GUID,
 			Self::H265 => NV_ENC_CODEC_HEVC_GUID,
+			Self::Av1 => NV_ENC_CODEC_AV1_GUID,
 		}
 	}
 
-	fn profile(self) -> GUID {
+	pub(super) fn profile(self) -> GUID {
 		match self {
 			Self::H264(Profile::Baseline) => NV_ENC_H264_PROFILE_BASELINE_GUID,
 			Self::H264(Profile::Main) => NV_ENC_H264_PROFILE_MAIN_GUID,
 			Self::H264(Profile::High) => NV_ENC_H264_PROFILE_HIGH_GUID,
 			Self::H265 => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+			Self::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
 		}
 	}
 }
@@ -51,6 +58,7 @@ impl fmt::Display for Codec {
 		f.write_str(match self {
 			Self::H264(_) => "H.264",
 			Self::H265 => "H.265",
+			Self::Av1 => "AV1",
 		})
 	}
 }
@@ -140,15 +148,15 @@ impl QualityLevel {
 	}
 }
 
-/// A quantizer value from 1, the finest, to 51.
+/// A quantizer value sent to NVENC (1..=51 for H.264 and H.265; 0..=255 from [`Qp::av1`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QpValue(u8);
 
 impl QpValue {
-	/// The largest quantizer NVENC accepts.
+	/// The largest H.264/H.265 quantizer NVENC accepts.
 	pub const MAX: u8 = 51;
 
-	/// Validate a quantizer value.
+	/// Validate an H.264/H.265 quantizer value on the 1..=51 scale.
 	pub fn new(value: u8) -> Result<Self, Error> {
 		if crate::api::quantizers(value, value) {
 			Ok(Self(value))
@@ -234,27 +242,69 @@ impl Rate {
 	}
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum QpScale {
+	#[default]
+	Any,
+	Standard,
+	Av1,
+}
+
 /// Bounds on the quantizer of every picture. Without one, NVENC picks.
+///
+/// Use [`Qp::new`] (1..=51) for [`Codec::H264`] and [`Codec::H265`], and [`Qp::av1`] (0..=255,
+/// nonzero ceiling) for [`Codec::Av1`]. Bounds are sent to NVENC unchanged without rescaling, and
+/// passing bounds on the wrong scale for the configured codec is refused with [`Error::Invalid`]
+/// before opening a session. Leaving [`Qp::default`] unset works for every codec.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Qp {
 	min: Option<QpValue>,
 	max: Option<QpValue>,
+	scale: QpScale,
 }
 
 impl Qp {
-	/// The coarsest quantizer.
+	/// The coarsest H.264/H.265 quantizer.
 	pub const MAX: u8 = QpValue::MAX;
 
-	/// Validate inclusive quantizer bounds. `None` leaves that bound to NVENC.
+	/// The coarsest AV1 quantizer index.
+	pub const AV1_MAX: u8 = u8::MAX;
+
+	/// Validate inclusive H.264/H.265 quantizer bounds on the 1..=51 scale. `None` leaves that
+	/// bound to NVENC.
 	pub fn new(min: Option<u8>, max: Option<u8>) -> Result<Self, Error> {
 		if !crate::api::quantizers(min.unwrap_or(1), max.unwrap_or(Self::MAX)) {
 			return Err(Error::Invalid(format!(
 				"QP bounds {min:?} and {max:?} are not a range in 1..=51"
 			)));
 		}
+		let scale = match (min, max) {
+			(None, None) => QpScale::Any,
+			_ => QpScale::Standard,
+		};
 		Ok(Self {
 			min: min.map(QpValue),
 			max: max.map(QpValue),
+			scale,
+		})
+	}
+
+	/// Validate inclusive AV1 quantizer index bounds on AV1's 0..=255 scale with a nonzero ceiling.
+	/// `None` leaves that bound to NVENC (`min` defaults to 0, `max` to 255).
+	pub fn av1(min: Option<u8>, max: Option<u8>) -> Result<Self, Error> {
+		if !crate::api::av1_quantizers(min.unwrap_or(0), max.unwrap_or(Self::AV1_MAX)) {
+			return Err(Error::Invalid(format!(
+				"AV1 QP bounds {min:?} and {max:?} are not a range in 0..=255 with a nonzero ceiling"
+			)));
+		}
+		let scale = match (min, max) {
+			(None, None) => QpScale::Any,
+			_ => QpScale::Av1,
+		};
+		Ok(Self {
+			min: min.map(QpValue),
+			max: max.map(QpValue),
+			scale,
 		})
 	}
 
@@ -271,10 +321,13 @@ impl Qp {
 	}
 
 	fn apply(self, rc: &mut NV_ENC_RC_PARAMS) {
-		let every = |qp: QpValue| NV_ENC_QP {
-			qpInterP: qp.get().into(),
-			qpInterB: qp.get().into(),
-			qpIntra: qp.get().into(),
+		let every = |qp: QpValue| {
+			let value = u32::from(qp.get());
+			NV_ENC_QP {
+				qpInterP: value,
+				qpInterB: value,
+				qpIntra: value,
+			}
 		};
 		if let Some(min) = self.min {
 			rc.set_enableMinQP(1);
@@ -365,30 +418,50 @@ impl Color {
 		}
 	}
 
-	fn apply(self, vui: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
+	fn primaries(self) -> NV_ENC_VUI_COLOR_PRIMARIES {
 		type P = NV_ENC_VUI_COLOR_PRIMARIES;
-		type T = NV_ENC_VUI_TRANSFER_CHARACTERISTIC;
-		type M = NV_ENC_VUI_MATRIX_COEFFS;
-		vui.videoSignalTypePresentFlag = 1;
-		vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-		vui.videoFullRangeFlag = self.full_range.into();
-		vui.colourDescriptionPresentFlag = 1;
-		vui.colourPrimaries = match self.primaries {
+		match self.primaries {
 			Primaries::Smpte170m => P::NV_ENC_VUI_COLOR_PRIMARIES_SMPTE170M,
 			Primaries::Bt470bg => P::NV_ENC_VUI_COLOR_PRIMARIES_BT470BG,
 			Primaries::Bt709 => P::NV_ENC_VUI_COLOR_PRIMARIES_BT709,
 			Primaries::Bt2020 => P::NV_ENC_VUI_COLOR_PRIMARIES_BT2020,
-		};
-		vui.transferCharacteristics = match self.transfer {
+		}
+	}
+
+	fn transfer(self) -> NV_ENC_VUI_TRANSFER_CHARACTERISTIC {
+		type T = NV_ENC_VUI_TRANSFER_CHARACTERISTIC;
+		match self.transfer {
 			Transfer::Bt709 => T::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
 			Transfer::Pq => T::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084,
 			Transfer::Hlg => T::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_ARIB_STD_B67,
-		};
-		vui.colourMatrix = match self.matrix {
+		}
+	}
+
+	fn matrix(self) -> NV_ENC_VUI_MATRIX_COEFFS {
+		type M = NV_ENC_VUI_MATRIX_COEFFS;
+		match self.matrix {
 			Matrix::Bt601 => M::NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M,
 			Matrix::Bt709 => M::NV_ENC_VUI_MATRIX_COEFFS_BT709,
 			Matrix::Bt2020 => M::NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL,
-		};
+		}
+	}
+
+	fn apply(self, vui: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
+		vui.videoSignalTypePresentFlag = 1;
+		vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+		vui.videoFullRangeFlag = self.full_range.into();
+		vui.colourDescriptionPresentFlag = 1;
+		vui.colourPrimaries = self.primaries();
+		vui.transferCharacteristics = self.transfer();
+		vui.colourMatrix = self.matrix();
+	}
+
+	fn apply_av1(self, av1: &mut NV_ENC_CONFIG_AV1) {
+		av1.colorPrimaries = self.primaries();
+		av1.transferCharacteristics = self.transfer();
+		av1.matrixCoefficients = self.matrix();
+		av1.colorRange = u32::from(self.full_range);
+		av1.chromaSamplePosition = 0;
 	}
 }
 
@@ -422,7 +495,7 @@ pub struct Config {
 	/// With one, each picture is received before the next is submitted. More let NVENC start a picture
 	/// as soon as the last is done. Submit up to this depth, then drain with blocking
 	/// [`Encoder::receive`](super::Encoder::receive) calls. A GPU with several NVENC engines can still
-	/// split an H.265 picture between them.
+	/// split an H.265 or AV1 picture between them.
 	pub queue_depth: NonZeroUsize,
 }
 
@@ -452,11 +525,18 @@ impl Config {
 
 	/// Refuse what no GPU could encode.
 	pub(super) fn check(&self) -> Result<crate::api::Setup, Error> {
+		let scale = match self.qp.scale {
+			QpScale::Any => crate::api::QpScale::Any,
+			QpScale::Standard => crate::api::QpScale::Standard,
+			QpScale::Av1 => crate::api::QpScale::Av1,
+		};
 		crate::api::configure(
 			self.size.width,
 			self.size.height,
 			self.queue_depth.get(),
 			self.gop.map(NonZeroU32::get),
+			self.codec == Codec::Av1,
+			scale,
 		)
 		.map_err(|error| match error {
 			crate::api::Invalid::Period => Error::Invalid("a zero IDR period".into()),
@@ -465,6 +545,15 @@ impl Config {
 				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",
 				self.queue_depth
 			)),
+			crate::api::Invalid::Scale => match self.codec {
+				Codec::Av1 => {
+					Error::Invalid("AV1 requires QP bounds from Qp::av1 (0..=255), not Qp::new (1..=51)".into())
+				}
+				Codec::H264(_) | Codec::H265 => Error::Invalid(format!(
+					"{} requires QP bounds from Qp::new (1..=51), not Qp::av1 (0..=255)",
+					self.codec
+				)),
+			},
 		})
 	}
 
@@ -499,6 +588,32 @@ impl Config {
 				hevc.set_repeatSPSPPS(1);
 				hevc.idrPeriod = setup.period;
 				self.color.apply(&mut hevc.hevcVUIParameters);
+			}
+			Codec::Av1 => {
+				// SAFETY: as above.
+				let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
+				av1.level = NV_ENC_LEVEL::NV_ENC_LEVEL_AV1_AUTOSELECT.0;
+				av1.tier = NV_ENC_LEVEL::NV_ENC_TIER_AV1_0.0;
+				av1.set_outputAnnexBFormat(0);
+				av1.set_disableSeqHdr(0);
+				av1.set_repeatSeqHdr(1);
+				av1.set_enableIntraRefresh(0);
+				av1.set_chromaFormatIDC(1);
+				av1.set_inputPixelBitDepthMinus8(0);
+				av1.set_pixelBitDepthMinus8(0);
+				av1.set_enableCustomTileConfig(0);
+				av1.set_enableFilmGrainParams(0);
+				av1.idrPeriod = setup.period;
+				av1.intraRefreshPeriod = 0;
+				av1.intraRefreshCnt = 0;
+				av1.numTileColumns = 0;
+				av1.numTileRows = 0;
+				av1.tileWidths = ptr::null_mut();
+				av1.tileHeights = ptr::null_mut();
+				av1.filmGrainParams = ptr::null_mut();
+				av1.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE::NV_ENC_BFRAME_REF_MODE_DISABLED;
+				av1.numBwdRefs = NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_AUTOSELECT;
+				self.color.apply_av1(av1);
 			}
 		}
 	}

@@ -18,6 +18,10 @@ const CANDIDATES: &[&str] = &["libnvidia-encode.so.1", "libnvidia-encode.so"];
 const CANDIDATES: &[&str] = &[];
 
 // `NVENCSTATUS` is an integer newtype, so every status the driver returns is valid.
+type GetEncodeGuidCount = unsafe extern "C" fn(*mut c_void, *mut u32) -> NVENCSTATUS;
+type GetEncodeGuids = unsafe extern "C" fn(*mut c_void, *mut GUID, u32, *mut u32) -> NVENCSTATUS;
+type GetEncodeProfileGuidCount = unsafe extern "C" fn(*mut c_void, GUID, *mut u32) -> NVENCSTATUS;
+type GetEncodeProfileGuids = unsafe extern "C" fn(*mut c_void, GUID, *mut GUID, u32, *mut u32) -> NVENCSTATUS;
 type GetEncodeCaps = unsafe extern "C" fn(*mut c_void, GUID, *mut NV_ENC_CAPS_PARAM, *mut c_int) -> NVENCSTATUS;
 type GetEncodePresetConfigEx =
 	unsafe extern "C" fn(*mut c_void, GUID, GUID, NV_ENC_TUNING_INFO, *mut NV_ENC_PRESET_CONFIG) -> NVENCSTATUS;
@@ -69,6 +73,14 @@ pub(crate) struct EncodeAPI {
 	pub reconfigure_encoder: ReconfigureEncoder,
 	#[doc(alias = "NvEncDestroyEncoder")]
 	pub destroy_encoder: DestroyEncoder,
+	#[doc(alias = "NvEncGetEncodeGUIDCount")]
+	pub get_encode_guid_count: GetEncodeGuidCount,
+	#[doc(alias = "NvEncGetEncodeGUIDs")]
+	pub get_encode_guids: GetEncodeGuids,
+	#[doc(alias = "NvEncGetEncodeProfileGUIDCount")]
+	pub get_encode_profile_guid_count: GetEncodeProfileGuidCount,
+	#[doc(alias = "NvEncGetEncodeProfileGUIDs")]
+	pub get_encode_profile_guids: GetEncodeProfileGuids,
 	#[doc(alias = "NvEncGetEncodeCaps")]
 	pub get_encode_caps: GetEncodeCaps,
 	#[doc(alias = "NvEncGetEncodePresetConfigEx")]
@@ -143,6 +155,10 @@ impl EncodeAPI {
 			reconfigure_encoder: required!(nvEncReconfigureEncoder),
 			destroy_encoder: required!(nvEncDestroyEncoder),
 
+			get_encode_guid_count: required!(nvEncGetEncodeGUIDCount),
+			get_encode_guids: required!(nvEncGetEncodeGUIDs),
+			get_encode_profile_guid_count: required!(nvEncGetEncodeProfileGUIDCount),
+			get_encode_profile_guids: required!(nvEncGetEncodeProfileGUIDs),
 			get_encode_caps: required!(nvEncGetEncodeCaps),
 			get_encode_preset_config_ex: required!(nvEncGetEncodePresetConfigEx),
 			create_bitstream_buffer: required!(nvEncCreateBitstreamBuffer),
