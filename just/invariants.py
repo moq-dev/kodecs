@@ -18,7 +18,7 @@ UNCERTIFIED = {
 }
 
 # Rattle crates that never allocate, so their specs/Allows.antt may only say no_more.
-ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-flv", "kodecs-yuv"}
+ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-yuv"}
 
 # Rattle crates that allocate only in the items they name, so their root entry stays no_more.
 ROOT_NO_MORE = {"kodecs-opus", "rattle/rbsp"}
@@ -164,7 +164,8 @@ def miri_errors(files, tests):
         crate, _, name = path.rpartition("/")
         short = crate.rpartition("/")[2].removeprefix("kodecs-")
         if name == "snek.toml" and crate:
-            gates[crate] = f"miri-rattle-{short}"
+            # A hardware crate runs its core and FFI in the same two-width gate.
+            gates[crate] = f"miri-{short}" if FFI.fullmatch(crate) else f"miri-rattle-{short}"
         elif name == "Cargo.toml" and FFI.fullmatch(crate) and not crate.endswith(("-harness", "-reference")):
             gates[crate] = f"miri-{short}"
     for crate, gate in sorted(gates.items()):

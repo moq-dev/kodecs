@@ -111,6 +111,9 @@ fn too_early(config: kodecs_alsa::PlaybackConfig<i16>) {
 	reason = "bindgen output follows the C headers"
 )]
 mod alsa;
+
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
 mod loader;
 use loader::loaded;
 pub use loader::{LoadError, load, load_from};
@@ -190,3 +193,6 @@ mod mock;
 pub mod pcm;
 pub use pcm::{Capture, CaptureBuilder, CaptureConfig, Playback, PlaybackBuilder, PlaybackConfig};
 pub mod poll;
+
+#[cfg(test)]
+mod test;

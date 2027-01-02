@@ -1,0 +1,102 @@
+#![total]
+#![never_panics]
+
+use core::slice::are_bytes;
+ghost { use Rattle.kodecs_alsa.specs as specs };
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum LayoutError { UnknownFormat, Mismatch }
+
+// SND_PCM_FORMAT_S8..U20_BE and SPECIAL..DSD_U32_BE. The two reserved
+// codes are unknown even when the access mode is also wrong.
+pub fn layout(format: i32, expected: i32, access: u32) -> Result<(), LayoutError>
+    ensures { (ok : _) → result ≡ Ok ok → (format ≡ expected) × (access ≡ 3) }
+{
+    if format < 0 || (format > 28 && format < 31) || format > 52 {
+        return Err(LayoutError::UnknownFormat);
+    }
+    if format != expected || access != 3 { return Err(LayoutError::Mismatch); }
+    Ok(())
+}
+
+// Count samples directly. No multiplication by a sample or frame size,
+// even for the largest slice on a 32-bit host.
+pub fn frames(samples: usize, channels: u32) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → specs.Whole samples channels n }
+    ensures complete { 0 < channels → samples % channels ≡ 0 → result ≡ Some (samples / channels) }
+{
+    let width = channels as usize;
+    if width == 0 || samples % width != 0 { return None; }
+    Some(samples / width)
+}
+
+// A C int or a signed frame count. Never negate MIN or narrow a wide error.
+pub fn failure(code: i64, range: i32) -> Option<i32>
+    ensures success { pos 0 ≤ℤ code → result ≡ None }
+    ensures overflow { code <ℤ pos 0 -ℤ pos 2147483647 → result ≡ Some range }
+    ensures exact { pos 0 -ℤ pos 2147483647 ≤ℤ code → code <ℤ pos 0 → result ≡ Some (pos 0 -ℤ code) }
+{
+    if code >= 0 { return None; }
+    if code < -2147483647 { return Some(range); }
+    Some(-code as i32)
+}
+
+// snd_pcm_recover takes the original negative code, including non-xruns.
+pub fn recovery(errno: i32) -> Option<i32>
+    ensures invalid { errno ≤ℤ pos 0 → result ≡ None }
+    ensures valid { pos 0 <ℤ errno → result ≡ Some (pos 0 -ℤ errno) }
+{
+    if errno > 0 { Some(-errno) } else { None }
+}
+
+// Both time ABIs initialize the first eight bytes. Only time64 overwrites
+// the sentinel in the low nanosecond word of the next slot.
+pub fn timestamp(first: i64, nanos: u32, big: bool) -> (i64, u32)
+    ensures wide { nanos < 4294967295 → (result.0 ≡ first) × (result.1 ≡ nanos) }
+    ensures narrow { nanos ≡ 4294967295 → specs.Time32 first big result.0 result.1 }
+{
+    if nanos != u32::MAX { return (first, nanos); }
+    let low = (first.cast_unsigned() % 0x1_0000_0000) as u32;
+    let high = (first.cast_unsigned() >> 32) as u32;
+    let (sec, ns) = if big { (high, low) } else { (low, high) };
+    (sec.cast_signed() as i64, ns)
+}
+
+// ALSA's IOID hint, with no string allocation. Missing or unknown hints
+// leave the direction unspecified.
+pub fn ioid(value: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.direction value.now }
+{
+    are_bytes(value);
+    if value == b"Input" { Some(true) }
+    else if value == b"Output" { Some(false) }
+    else { None }
+}
+
+// "hw:" + optional sign + at most ten decimal digits + NUL. Fill from
+// the right so the suffix is ready to pass to snd_ctl_open.
+pub fn card_name(index: i32) -> ([u8; 15], usize)
+    ensures { result.1 ≤ 10 }
+{
+    let mut bytes = [0u8; 15];
+    let mut n = index.unsigned_abs();
+    let mut start = 0usize;
+    for i in 0..10usize {
+        bytes[13 - i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            start = 10 - i;
+            if index < 0 {
+                bytes[start + 2] = b'-';
+                start -= 1;
+            }
+            bytes[start] = b'h';
+            bytes[start + 1] = b'w';
+            bytes[start + 2] = b':';
+            break;
+        }
+    }
+    (bytes, start)
+}
+
+fn main() -> u8 { 0 }

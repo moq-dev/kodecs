@@ -2,7 +2,7 @@
 use super::{Card, Direction, error::*, pcm::Info};
 use crate::alsa;
 use libc::c_int;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 
 /// [snd_ctl_pcm_next_device](https://www.alsa-project.org/alsa-doc/alsa-lib/control_8c.html#accbb0be6e5ca7361ffec0ea304ed1b05) wrapper.
 ///
@@ -56,8 +56,9 @@ impl Ctl {
 
 	/// Open the control handle for `c`, as `hw:<index>`.
 	pub fn from_card(c: &Card, nonblock: bool) -> Result<Ctl> {
-		let s = std::format!("hw:{}", c.get_index());
-		Ctl::open(&CString::new(s).unwrap(), nonblock)
+		let (name, start) = crate::api::card_name(c.get_index());
+		let name = CStr::from_bytes_with_nul(&name[start..]).map_err(|_| Error::invalid("card name"))?;
+		Ctl::open(name, nonblock)
 	}
 
 	/// Describe one subdevice of a PCM device on this card in the given direction.

@@ -1,5 +1,5 @@
 //! PCM streams, parameter negotiation and timestamped status.
-use crate::alsa;
+use crate::{alsa, api};
 pub(crate) mod timestamp;
 pub use timestamp::Timestamp;
 
@@ -253,11 +253,10 @@ impl<D, S: IoFormat> Config<D, S> {
 		let (mut format, mut access) = (0, 0);
 		acheck!(snd_pcm_hw_params_get_format(self.hw.0, &mut format))?;
 		acheck!(snd_pcm_hw_params_get_access(self.hw.0, &mut access))?;
-		if Format::from_c_int(format, "snd_pcm_hw_params_get_format")? != S::FORMAT
-			|| access != alsa::SND_PCM_ACCESS_RW_INTERLEAVED
-		{
-			return Err(Error::unsupported("installed PCM layout"));
-		}
+		api::layout(format, S::FORMAT as c_int, access).map_err(|error| match error {
+			api::LayoutError::UnknownFormat => Error::unsupported("snd_pcm_hw_params_get_format"),
+			api::LayoutError::Mismatch => Error::unsupported("installed PCM layout"),
+		})?;
 		let channels = NonZeroU32::new(self.get_channels()?).ok_or_else(|| Error::unsupported("zero PCM channels"))?;
 		let rate = self.get_rate()?;
 		Ok(Stream {
@@ -542,11 +541,9 @@ impl<D, S: IoFormat> Stream<D, S> {
 	}
 
 	fn frames(&self, samples: usize) -> Result<UFrames> {
-		let channels = self.channels() as usize;
-		if !samples.is_multiple_of(channels) {
-			return Err(Error::invalid("partial PCM frame"));
-		}
-		Ok((samples / channels) as UFrames)
+		api::frames(samples, self.channels())
+			.map(|n| n as UFrames)
+			.ok_or_else(|| Error::invalid("partial PCM frame"))
 	}
 
 	/// Start the stream: [`State::Prepared`] becomes [`State::Running`].
@@ -597,12 +594,12 @@ impl<D, S: IoFormat> Stream<D, S> {
 	/// resumes or prepares it on suspend (`ESTRPIPE`), and accepts an interrupted
 	/// call (`EINTR`). Other errors propagate. Set `silent` to suppress ALSA diagnostics.
 	pub fn recover(&mut self, err: Error, silent: bool) -> Result<()> {
-		match err {
-			Error::Alsa(_, errno) if errno > 0 => {
-				acheck!(snd_pcm_recover(self.pcm.0, -errno, silent.into())).map(|_| ())
-			}
-			err => Err(err),
+		if let Error::Alsa(_, errno) = err
+			&& let Some(code) = api::recovery(errno)
+		{
+			return acheck!(snd_pcm_recover(self.pcm.0, code, silent.into())).map(|_| ());
 		}
+		Err(err)
 	}
 
 	/// Wait until the stream is ready, returning `false` on timeout.

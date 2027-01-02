@@ -1,0 +1,13 @@
+[rs]
+no-interp-reason = "Cargo and two-width Miri compare the typed PCM API to Rust oracles and a mock driver."
+test-32bit = true
+targets = ["host", "asan", "armv7"]
+exports = [
+  "kodecs_alsa::layout",
+  "kodecs_alsa::frames",
+  "kodecs_alsa::failure",
+  "kodecs_alsa::recovery",
+  "kodecs_alsa::timestamp",
+  "kodecs_alsa::ioid",
+  "kodecs_alsa::card_name",
+]

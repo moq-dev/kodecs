@@ -11,7 +11,10 @@ authors = [
 ]
 repository.workspace = true
 readme = "README.md"
-exclude = ["bindgen.sh"]
+include = [
+    "/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**",
+    "/examples/**", "/tests/**", "/README.md", "/MIGRATE.md", "/CHANGELOG.md", "/LICENSE*",
+]
 
 keywords = ["alsa", "audio", "pcm", "linux"]
 categories = ["multimedia::audio", "os::linux-apis"]

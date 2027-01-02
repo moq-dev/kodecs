@@ -60,22 +60,26 @@ pub struct Hint {
 }
 
 impl Hint {
-	fn get_str(p: *const c_void, name: &CStr) -> Option<String> {
+	fn get<T>(p: *const c_void, name: &CStr, read: impl FnOnce(&str) -> T) -> Option<T> {
 		let c = unsafe { crate::loaded().snd_device_name_get_hint(p, name.as_ptr()) };
 		// SAFETY: ALSA returns null or a string it allocated for the caller.
-		unsafe { from_alloc("snd_device_name_get_hint", c) }.ok()
+		unsafe { from_alloc("snd_device_name_get_hint", c, read) }.ok()
 	}
 
 	fn new(p: *const c_void) -> Hint {
-		let d = Hint::get_str(p, c"IOID").and_then(|x| match &*x {
-			"Input" => Some(Direction::Capture),
-			"Output" => Some(Direction::Playback),
-			_ => None,
-		});
+		let direction = Self::get(p, c"IOID", |id| crate::api::ioid(id.as_bytes()))
+			.flatten()
+			.map(|capture| {
+				if capture {
+					Direction::Capture
+				} else {
+					Direction::Playback
+				}
+			});
 		Hint {
-			name: Hint::get_str(p, c"NAME"),
-			desc: Hint::get_str(p, c"DESC"),
-			direction: d,
+			name: Self::get(p, c"NAME", str::to_owned),
+			desc: Self::get(p, c"DESC", str::to_owned),
+			direction,
 		}
 	}
 }

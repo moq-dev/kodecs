@@ -52,7 +52,6 @@ types matching identical bit layouts.)
 
 ## Required
 
-- [kodecs-alsa-core](/quest/m2/hw-portable-cores/kodecs-alsa-core.md) - extracts portable ALSA PCM/timestamp logic into `.rt` first
 - [kodecs-v4l-core](/quest/m2/hw-portable-cores/kodecs-v4l-core.md) - extracts portable V4L2 format/layout/M2M queue logic into `.rt` first
 
 ## Waiting

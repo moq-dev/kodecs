@@ -339,6 +339,8 @@
             pkgs.release-plz
             pkgs.cargo-semver-checks
           ] ++ snek-tools;
+          # The offline kodecs-alsa archive tests load libasound and its PipeWire plugin.
+          env = ffi-env;
           shellHook = cargo-shim;
         };
 

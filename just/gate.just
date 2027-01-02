@@ -738,7 +738,7 @@ miri-crates *crates:
 	targets=()
 	for crate in "$@"; do
 		case $crate in
-			kodecs-alsa) targets+=("$narrow") ;;
+			kodecs-alsa) targets+=("${widths[@]}") ;;
 			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
 				kodecs-videotoolbox | kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mp4 | kodecs-mpegts | \
@@ -928,13 +928,10 @@ miri-crates *crates:
 				;;
 			kodecs-yuv) rattle kodecs-yuv --test conversion ;;
 			kodecs-alsa)
-				# Frame counts are C longs, so 32 bits too. The fuzz regression replay reads its inputs
-				# from disk, which isolation refuses. Miri runs a binary's tests one at a time, so split
-				# off the slowest.
-				for width in "" "$narrow"; do
-					MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-alsa ${width:+--target "$width"} --lib -- every_call_can_fail
-					MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-alsa ${width:+--target "$width"} -- --skip every_call_can_fail
-				done
+				# Exercise both C long widths through the core and the mock. Regression replay
+				# reads its inputs from disk. Give the slow fault sweep its own shard.
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-alsa --lib -- every_call_can_fail
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-alsa -- --skip every_call_can_fail
 				;;
 			# Miri runs a binary's tests one at a time, so split them.
 			kodecs-mediacodec)

@@ -47,7 +47,7 @@ phase = "fast"
 cache = false
 paths = [
     "rattle/**",
-    "kodecs-aac/", "kodecs-aec/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
+    "kodecs-aac/", "kodecs-aec/", "kodecs-alsa/", "kodecs-flv/", "kodecs-h264/", "kodecs-h265/",
     "kodecs-mp4/", "kodecs-mpegts/", "kodecs-opus/", "kodecs-rtmp/", "kodecs-rtsp/",
     "kodecs-srt/", "kodecs-webrtc/", "kodecs-yuv/",
     "kodecs-mediacodec/", "kodecs-mediafoundation/", "kodecs-nvenc/", "kodecs-vaapi/", "kodecs-videotoolbox/",
@@ -71,7 +71,7 @@ cpu_features = true
 # Unpublished, or built on no Rattle crate, so release.yml does not package them either.
 exclude_units = [
     "*-harness", "kodecs-h264-reference", "kodecs-nvenc",
-    "kodecs-alsa", "kodecs-pipewire", "kodecs-v4l",
+    "kodecs-pipewire", "kodecs-v4l",
 ]
 inputs = [".gitattributes", "just/rattle.just", "just/rattle.py", "snek.toml"]
 run = "just rattle-package $QUEST_UNITS"
@@ -147,11 +147,18 @@ kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "
 kodecs-opus-harness = ["inputs/opus.txt"]
 kodecs-rbsp-harness = ["rattle/rbsp/"]
 
+# A PipeWire-only change does not prepare ALSA's MIR in the fast phase.
+[tests.test-host-alsa]
+tier = "gate"
+paths = ["kodecs-alsa/"]
+inputs = ["clippy.toml"]
+run = "just test-host kodecs-alsa"
+
 [tests.test-host]
 tier = "gate"
-paths = ["kodecs-alsa/", "kodecs-pipewire/"]
+paths = ["kodecs-pipewire/"]
 inputs = ["clippy.toml"]
-run = "just test-host"
+run = "just test-host kodecs-pipewire"
 
 [tests.doctest]
 tier = "gate"
@@ -182,6 +189,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-alsa/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml"]
 run = "just miri kodecs-alsa"
 
 [tests.miri-mediacodec]

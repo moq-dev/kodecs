@@ -50,7 +50,7 @@ macro_rules! acheck {
     ($f:ident ( $($arg:expr),* )) => {{
         crate::loader::api().map_err(Error::from).and_then(|api| {
             let r = unsafe { api.$f($($arg),*) };
-            if r < 0 { Err(Error::new(stringify!($f), crate::error::errno(r))) } else { Ok(r) }
+            crate::error::from_code(stringify!($f), r)
         })
     }}
 }
@@ -66,18 +66,13 @@ macro_rules! acreate {
     }}
 }
 
-/// The errno for a negative ALSA return value, which is `-errno`.
-///
-/// `ERANGE` stands in for a value that has no `c_int` errno, such as `MIN`, which cannot be negated.
-pub(crate) fn errno(r: impl Into<i64>) -> c_int {
-	r.into()
-		.checked_neg()
-		.and_then(|errno| c_int::try_from(errno).ok())
-		.unwrap_or(libc::ERANGE)
-}
-
-pub(crate) fn from_code(func: &'static str, r: i32) -> Result<i32> {
-	if r < 0 { Err(Error::new(func, errno(r))) } else { Ok(r) }
+/// Preserve successful C ints and signed frame counts at their original width.
+/// Errors whose positive magnitude doesn't fit in a C int become ERANGE.
+pub(crate) fn from_code<T: Copy + Into<i64>>(func: &'static str, code: T) -> Result<T> {
+	match crate::api::failure(code.into(), libc::ERANGE) {
+		Some(errno) => Err(Error::new(func, errno)),
+		None => Ok(code),
+	}
 }
 
 #[cfg(test)]
@@ -97,14 +92,14 @@ pub(crate) unsafe fn from_const<'a>(func: &'static str, p: *const c_char) -> Res
 		.map_err(|_| Error::new(func, libc::EILSEQ))
 }
 
-/// Copy a string libasound allocated for the caller, then free it, on failure included.
+/// Read a string libasound allocated for the caller, then free it even on a decoding error.
 ///
 /// # Safety
 ///
 /// `p` must be null or an owned, NUL-terminated string from the C allocator, which this call frees:
 /// nothing may use it afterwards.
-pub(crate) unsafe fn from_alloc(func: &'static str, p: *mut c_char) -> Result<String> {
-	let value = unsafe { from_const(func, p) }.map(str::to_owned);
+pub(crate) unsafe fn from_alloc<T>(func: &'static str, p: *mut c_char, read: impl FnOnce(&str) -> T) -> Result<T> {
+	let value = unsafe { from_const(func, p) }.map(read);
 	unsafe { libc::free(p.cast()) };
 	value
 }

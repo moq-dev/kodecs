@@ -1,5 +1,11 @@
 # Migrating kodecs-alsa
 
+## Building with the Rattle PCM core
+
+The public PCM API is unchanged. Git checkouts now need the workspace's
+Python and `snek` tools. See [Building](README.md#building) for setup and
+the alignment and SSE2 requirements of the generated Rust.
+
 ## kodecs-alsa 0.3 -> 0.4
 
 The PCM API is direction-, format- and state-typed.

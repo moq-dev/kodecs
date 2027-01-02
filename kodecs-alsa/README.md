@@ -15,6 +15,18 @@ See the [migration guide](MIGRATE.md) for the breaking API changes.
 
 The safe wrappers are adapted from alsa-rs under MIT or Apache-2.0. The crate includes the upstream license notices. [Upstream repository](https://github.com/diwic/alsa-rs)
 
+## Building
+
+The published crate includes the generated Rust and builds offline with plain
+Cargo once dependencies are cached. Git builds use Python 3.11+ and the
+workspace's pinned `snek` to fetch verified MIR or use a locally proven copy.
+Run `nix develop --command just rattle-check` before building from Git.
+
+The generated PCM core supports 32-bit and 64-bit Linux. It requires matching
+alignment for `u64` and `f64` (4 or 8 bytes on 32-bit, 8 bytes on 64-bit).
+32-bit x86 requires SSE2. The Linux gate tests the generated Rust and mock
+driver under Miri on x86-64 and Armv7.
+
 ## Upstream
 
 Adapted from alsa-rs 0.11.0

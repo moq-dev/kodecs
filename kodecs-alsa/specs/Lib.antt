@@ -1,0 +1,24 @@
+pub mod Allows
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from RattleGenerated.Prelude use ℕ, ℤ, ◌%◌, ◌/◌, ◌<◌, ◌≡◌, Bool, List, [], ◌∷◌, cond, true, false, Option, Some, None
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+
+-- A transfer never rounds a partial interleaved frame down.
+abbrev pub Whole : (samples channels frames : ℕ) → Type 0
+Whole samples channels frames =
+    (0 < channels) × (samples % channels ≡ 0) × (frames ≡ samples / channels)
+
+-- Only the exact, case-sensitive IOID strings "Input" and "Output".
+abbrev pub direction : List ℕ → Option Bool
+direction hint =
+    let same = list_eq (λ x y. is_eq (nat_cmp x y)) hint in
+    cond (same [ 73, 110, 112, 117, 116 ]) (Some true)
+        (cond (same [ 79, 117, 116, 112, 117, 116 ]) (Some false) None)
+
+-- In memory a signed seconds word precedes an unsigned nanoseconds word.
+abbrev pub Time32 : ℤ → Bool → ℤ → ℕ → Type 0
+Time32 first big sec ns =
+    let bits = unsigned 64 first in
+    let low = bits % 4294967296 in
+    let high = bits / 4294967296 in
+    (sec ≡ signed 32 (cond big high low)) × (ns ≡ cond big low high)

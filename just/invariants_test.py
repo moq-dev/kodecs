@@ -162,10 +162,12 @@ class Invariants(unittest.TestCase):
     def test_miri_gates(self):
         for crate in ("kodecs-alsa", "kodecs-new-harness", "kodecs-new-reference"):
             self.write(f"{crate}/Cargo.toml", "")
-        self.write("quest.toml", RATTLE_GATES + MIRI + miri("kodecs-alsa"))
+        self.write("quest.toml", RATTLE_GATES + MIRI)
         self.fails()
         self.write("quest.toml", RATTLE_GATES)
-        self.fails(*(f"{crate}: add a [tests.miri-" for crate in sorted([*RATTLE, "kodecs-alsa"])))
+        self.fails(*(f"{crate}: add a [tests.miri-" for crate in RATTLE))
+        # The FFI and Rattle halves must share one ALSA gate.
+        other = "".join(miri(crate) for crate in RATTLE if crate != "kodecs-alsa")
         good = miri("kodecs-alsa")
         for bad in (
             good.replace('"gate"', '"nightly"'),
@@ -173,7 +175,7 @@ class Invariants(unittest.TestCase):
             good.replace("just miri kodecs-alsa", "just miri kodecs-v4l"),
         ):
             self.assertNotEqual(bad, good)
-            self.write("quest.toml", RATTLE_GATES + MIRI + bad)
+            self.write("quest.toml", RATTLE_GATES + other + bad)
             self.fails("kodecs-alsa: add a [tests.miri-alsa]")
 
     def test_miri_gates_are_stale(self):
