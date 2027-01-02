@@ -59,7 +59,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 - linux - run `just rattle-prove`, ARM64/x86-64 `h265_decode` benchmarks, `bench-size.sh --check-budgets`, `just reference`, `just ci`, and `just rattle-package`.
 - x86_64 - measure x86-64 `avx2-roots` decode speed and native binary sizes.
-
-## Related
-
-- [h265-export-parameter-set-methods](/quest/m2/rattle-advanced-features/h265-export-parameter-set-methods.md) - sibling `kodecs-h265` Rattle export quest

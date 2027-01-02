@@ -70,8 +70,8 @@ pub struct Hrd {
     pub au_cpb_removal_delay_length_minus1: u8,
     /// `dpb_output_delay_length_minus1`.
     pub dpb_output_delay_length_minus1: u8,
-    /// One per sub-layer, up to 7.
-    pub sub_layers: Vec<SubLayerHrd>,
+    /// One per signalled sub-layer in order, then `None`. All are `None` for an inferred HRD.
+    pub sub_layers: [Option<SubLayerHrd>; MAX_SUB_LAYERS],
 }
 
 /// What all sub-layers have in common, which an HRD can take from the one before it.
@@ -136,15 +136,21 @@ impl Common {
     }
 }
 
+fn empty_layers() -> [Option<SubLayerHrd>; MAX_SUB_LAYERS]
+    ensures { result ≡ [ None, None, None, None, None, None, None ] }
+{
+    [None, None, None, None, None, None, None]
+}
+
 impl Hrd {
     /// What E.3.2 infers without an HRD.
     pub(crate) fn inferred() -> Hrd
         ensures { specs.HrdWithin result }
     {
-        Hrd::new(Common::inferred(), Vec::new())
+        Hrd::new(Common::inferred(), empty_layers())
     }
 
-    fn new(common: Common, sub_layers: Vec<SubLayerHrd>) -> Hrd
+    fn new(common: Common, sub_layers: [Option<SubLayerHrd>; MAX_SUB_LAYERS]) -> Hrd
         ensures { (result.nal_hrd_parameters_present_flag ≡ common.nal) × (result.vcl_hrd_parameters_present_flag ≡ common.vcl) }
         ensures { result.sub_layers ≡ sub_layers }
     {
@@ -176,18 +182,19 @@ impl Hrd {
         ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it }
     {
         ensure((max_sub_layers_minus1 as usize) < MAX_SUB_LAYERS, "max_sub_layers_minus1")?;
-        let mut sub_layers = Vec::new();
-        'sub_layers: for i in 0..max_sub_layers_minus1 as u32 + 1 {
-            sub_layers.try_push(SubLayerHrd::read(r, &common, check)?).map_err(|_| ParseError::OutOfMemory)?;
+        let mut sub_layers = empty_layers();
+        'sub_layers: for i in 0..max_sub_layers_minus1 as usize + 1 {
+            sub_layers[i] = Some(SubLayerHrd::read(r, &common, check)?);
         }
         Ok(Hrd::new(common, sub_layers))
     }
 
     pub(crate) fn try_clone(&self) -> Result<Hrd, ParseError> {
-        let mut sub_layers = Vec::new();
-        'sub_layers: for it in self.sub_layers.iter() {
-            let copy = SubLayerHrd { nal: copied(&it.nal)?, vcl: copied(&it.vcl)?, ..*it };
-            sub_layers.try_push(copy).map_err(|_| ParseError::OutOfMemory)?;
+        let mut sub_layers = empty_layers();
+        'sub_layers: for i in 0..MAX_SUB_LAYERS {
+            if let Some(it) = &self.sub_layers[i] {
+                sub_layers[i] = Some(SubLayerHrd { nal: copied(&it.nal)?, vcl: copied(&it.vcl)?, ..*it });
+            }
         }
         Ok(Hrd { sub_layers, ..*self })
     }

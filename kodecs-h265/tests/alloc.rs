@@ -1,6 +1,6 @@
-//! Common slice headers reuse no heap allocation after parameter sets are loaded.
+//! Parameter-set queries and common slice headers allocate nothing once parameter sets are loaded.
 
-use kodecs_h265::{Parser, Units};
+use kodecs_h265::{Parser, Point, SpsMetadata, Units};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -53,5 +53,37 @@ fn common_slice_header_does_not_allocate() {
 	for _ in 0..8 {
 		parser.parse_slice(&slice).unwrap();
 	}
+	assert_eq!(ALLOCATIONS.with(Cell::get), before);
+}
+
+#[test]
+fn parameter_set_queries_borrow_hrd_buffers() {
+	let bytes = include_bytes!("data/main_200x130_wpp_slices_5f.h265");
+	let mut parser = Parser::new(bytes.len());
+	let mut units = Units::new(bytes);
+	let mut metadata = None;
+	let pps = loop {
+		let nalu = units.next(bytes.len()).unwrap().unwrap();
+		match nalu.kind() {
+			33 => {
+				parser.parse_sps(&nalu).unwrap();
+				metadata = Some(SpsMetadata::parse(&nalu).unwrap());
+			}
+			34 => break parser.parse_pps(&nalu).unwrap(),
+			_ => {}
+		}
+	};
+	let pps = parser.pps(pps).unwrap();
+	let sps = parser.sps(pps.seq_parameter_set_id).unwrap();
+	let metadata = metadata.unwrap();
+	let hrd = sps.vui.as_ref().unwrap().hrd.as_ref().unwrap();
+	assert!(!hrd.sub_layers[0].as_ref().unwrap().nal.is_empty());
+
+	let before = ALLOCATIONS.with(Cell::get);
+	let rect = sps.visible_rectangle();
+	assert_eq!(rect.max, Point { x: 200, y: 130 });
+	assert_eq!(metadata.visible_rectangle(), rect);
+	assert_eq!(sps.max_dpb_size(), 16);
+	assert_eq!(pps.scaling_lists(&sps), None);
 	assert_eq!(ALLOCATIONS.with(Cell::get), before);
 }

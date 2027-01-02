@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{CheckedPps, CheckedSps, Nalu, ParseError, Pps, SliceHeader, Sps, SpsMetadata, Units, Vps};
+use crate::{CheckedPps, CheckedSps, Nalu, ParseError, Pps, SliceHeader, Sps, Units, Vps};
 
 const VPS: u8 = 32;
 const SPS: u8 = 33;
@@ -429,53 +429,5 @@ fn expect_kind(nalu: &Nalu<'_>, kind: u8) -> Result<(), ParseError> {
 		Ok(())
 	} else {
 		Err(ParseError::NalType(nalu.kind()))
-	}
-}
-
-impl Sps {
-	/// The part of the picture that is shown (7.4.3.2.1).
-	pub fn visible_rectangle(&self) -> crate::Rect {
-		crate::api::visible_rectangle(
-			self.chroma_array_type,
-			self.pic_width_in_luma_samples,
-			self.pic_height_in_luma_samples,
-			self.conformance_window,
-		)
-	}
-
-	/// `MaxDpbSize` (A-2).
-	pub fn max_dpb_size(&self) -> usize {
-		crate::api::max_dpb_size(
-			self.profile_tier_level.general_level_idc,
-			self.profile_tier_level.general,
-			self.scc.as_ref().is_some_and(|it| it.curr_pic_ref_enabled_flag),
-			self.pic_size_in_samples_y,
-		)
-	}
-}
-
-impl SpsMetadata {
-	/// The part of the picture that is shown (7.4.3.2.1), using catalog fields
-	/// that remain available when VUI parsing fails.
-	pub fn visible_rectangle(&self) -> crate::Rect {
-		// `ChromaArrayType` (7.4.3.2.1).
-		let chroma_array_type = if self.separate_colour_plane_flag {
-			0
-		} else {
-			self.chroma_format_idc
-		};
-		crate::api::visible_rectangle(
-			chroma_array_type,
-			self.pic_width_in_luma_samples,
-			self.pic_height_in_luma_samples,
-			self.conformance_window,
-		)
-	}
-}
-
-impl Pps {
-	/// Resolves HEVC's scaling-list fall-back rule (7.4.3.3.1).
-	pub fn scaling_lists(&self, sps: &Sps) -> Option<crate::ScalingLists> {
-		crate::api::scaling_lists(sps.scaling_list_enabled, self.scaling_list, sps.scaling_list)
 	}
 }

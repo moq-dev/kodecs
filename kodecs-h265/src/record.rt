@@ -61,7 +61,10 @@ pub(crate) fn hash_hrd(it: &Hrd, hash: &mut Fnv) {
     dpb_output_delay_length_minus1.hash(hash);
     sub_layers.len().hash(hash);
     'sub_layers: for it in sub_layers.iter() {
-        hash_sub_layer(it, hash);
+        variant(it.is_some(), hash);
+        if let Some(it) = it {
+            hash_sub_layer(it, hash);
+        }
     }
 }
 

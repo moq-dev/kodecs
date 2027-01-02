@@ -3,9 +3,8 @@
 ## Goal
 
 Move all remaining production Rust logic in `kodecs-h265`
-(`decode/decoder.rs` 635 LOC, `write.rs` 577 LOC, `parser.rs` 478 LOC,
-`dpb.rs` 428 LOC, `decode.rs` 290 LOC, `decode/inter.rs` 137 LOC,
-`decode/mc.rs` 48 LOC) into `kodecs-h265`'s proven native Rattle core
+(`decode/decoder.rs`, `write.rs`, `parser.rs`, `dpb.rs`, `decode.rs`,
+`decode/inter.rs`, `decode/mc.rs`) into `kodecs-h265`'s proven native Rattle core
 (`#![total]`, `#![never_panics]`, `specs/Allows.antt`, zero `unsafe` in `.rt`),
 preserving 136/136 ITU-T H.265.1 MD5 parity, 11/11 Main 10 refusals, OOM
 atomicity, and buffer pooling.
@@ -47,7 +46,6 @@ or expanding scope beyond progressive 8-bit 4:2:0 Main profile.
 
 ## Required
 
-- [h265-export-parameter-set-methods](/quest/m2/rattle-advanced-features/h265-export-parameter-set-methods.md) - makes `Hrd.sub_layers` shallow and deletes the Rust wrapper methods in `parser.rs` first
 - [h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md) - lands decoder buffer pooling and `avx2-roots` in `decode/decoder.rs` before porting it
 
 ## Related

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `Hrd::sub_layers` is now `[Option<SubLayerHrd>; 7]` instead of
+  `Vec<SubLayerHrd>`. Signalled layers occupy the first slots in order.
+  Unused slots are `None`, including all seven for an inferred HRD.
+  Iterate with `hrd.sub_layers.iter().flatten()` and use `.count()` on that
+  iterator for the number of layers. For a particular temporal ID, use
+  `hrd.sub_layers.get(id).and_then(Option::as_ref)`.
 - After an SPS is repeated, replaced or evicted, `Parser::pps(id)` returns
   `None` until the PPS is read against the current SPS. Parse a referring
   slice or send the PPS again to refresh it.

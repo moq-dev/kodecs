@@ -64,7 +64,7 @@ vps-impl-Hrds-read = record {
 
 abbrev pub hrd-impl-Hrd-read {𝓁} : given.hrd-impl-Hrd-read-given {𝓁, _}
 hrd-impl-Hrd-read = record {
-  sub_layers = λ now. Reads now.r.old × (length now.sub_layers ≡ now.i)
+  sub_layers = λ now. Reads now.r.old × (length now.sub_layers ≡ 7)
       × LayersWithin now.common.nal now.common.vcl now.sub_layers
 }
 

@@ -20,7 +20,11 @@ allowances = [
   ("parser::slice_pps_id", no_more),
   ("slice::SliceType::impl-PartialEq", no_more),
   ("sps::impl-Sps::max_dpb_size", no_more),
-  ("sps::max_dpb_size", no_more),
+  ("sps::impl-Sps::visible_rectangle", no_more),
+  ("sps::impl-SpsMetadata::visible_rectangle", no_more),
+  ("sps::visible_rectangle", no_more),
+  ("sps::window_units", no_more),
+  ("pps::impl-Pps::scaling_lists", no_more),
   -- The decoder allocates when a picture starts and for each NAL unit. Its units need no memory.
   ("decode", no_more),
   ("decode::ctu::impl-Ctu::new", fallible_allocations),

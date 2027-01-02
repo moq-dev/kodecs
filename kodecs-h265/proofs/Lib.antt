@@ -24,7 +24,7 @@ from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-g
     write-impl-BitWriter-trailing-loop-left-smaller-goal
 from Rattle.kodecs_h265.specs use Below, HrdWithin, HrdsWithin, LayersWithin, SetWithin, SetsWithin, SubLayerWithin, Upto15
 from Rattle.kodecs_h265.types use hrd-Hrd, hrd-SubLayerHrd, rps-ShortTermRefPicSet
-from RattleGenerated.Prelude use Some, inl, inr
+from RattleGenerated.Prelude use Option, Some, inl, inr
 from native.List use get_elem?, replicate, set, take, length-set
 from native.Nat use div-mul-le_self, le-div_iff_mul-le, pow-suc, suc-mul
 from std.Bool use Bool
@@ -89,9 +89,12 @@ each_at P [] i x _ is = absurd (grind only is)
 each_at P (y ∷ ys) zero x all is = subst P (some-injective _ _ is) all.0
 each_at P (y ∷ ys) (suc i) x all is = each_at P ys i x all.1 is
 
-pub layers_snoc : (nal vcl : Bool) (all : List hrd-SubLayerHrd) (it : hrd-SubLayerHrd)
-    → LayersWithin nal vcl all → SubLayerWithin nal vcl it → LayersWithin nal vcl (all ++ (it ∷ []))
-layers_snoc nal vcl = snoc (SubLayerWithin nal vcl)
+pub layers_set : (nal vcl : Bool) (all : List (Option hrd-SubLayerHrd)) (i : ℕ) (it : hrd-SubLayerHrd)
+    → LayersWithin nal vcl all → SubLayerWithin nal vcl it → LayersWithin nal vcl (set all i (Some it))
+unfolding set
+layers_set nal vcl [] i it _ few = tt
+layers_set nal vcl (first ∷ rest) zero it within few = (few, within.1)
+layers_set nal vcl (first ∷ rest) (suc i) it within few = (within.0, layers_set nal vcl rest i it within.1 few)
 
 pub hrds_snoc : (all : List hrd-Hrd) (it : hrd-Hrd) → HrdsWithin all → HrdWithin it → HrdsWithin (all ++ (it ∷ []))
 hrds_snoc = snoc HrdWithin
@@ -138,7 +141,7 @@ below_repeated limit it (suc count) few = (few, below_repeated limit it count fe
 pub ruleset decode-default_tactic = (with_powers, below_at, below_set, below_repeated)
 
 pub ruleset default_tactic =
-    (with_powers, next_tile, tile_end, layers_snoc, hrds_snoc, sets_snoc, sets_at, below_snoc,
+    (with_powers, next_tile, tile_end, layers_set, hrds_snoc, sets_snoc, sets_at, below_snoc,
         upto_at, upto_set, upto_zeros, joining, zeroing, written_next,
         shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append, waiting_length)
 

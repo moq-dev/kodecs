@@ -9,7 +9,7 @@ from Rattle.kodecs_h265.types use
 from Rattle.core.specs.Sequences.Array use Each
 from Rattle.core.specs.Traits.Cmp use nat_cmp
 from Rattle.std.specs.Collections.BTree use entries, lookup
-from RattleGenerated.Prelude use None, Some, min
+from RattleGenerated.Prelude use None, Option, Some, min, ⊤
 from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌, ◌≤ℤ◌
 from native.List use length
 from std.Bool use Bool, false, true
@@ -40,12 +40,16 @@ SubLayerWithin nal vcl it =
     (it.cpb_cnt_minus1 ≤ 31) × (length it.nal ≡ buffers nal it.cpb_cnt_minus1)
     × (length it.vcl ≡ buffers vcl it.cpb_cnt_minus1)
 
-abbrev pub LayersWithin : (nal vcl : Bool) → List hrd-SubLayerHrd → Type 0
-LayersWithin nal vcl = Each (SubLayerWithin nal vcl)
+abbrev pub LayerWithin : (nal vcl : Bool) → Option hrd-SubLayerHrd → Type 0
+LayerWithin _ _ None = ⊤
+LayerWithin nal vcl (Some it) = SubLayerWithin nal vcl it
+
+abbrev pub LayersWithin : (nal vcl : Bool) → List (Option hrd-SubLayerHrd) → Type 0
+LayersWithin nal vcl = Each (LayerWithin nal vcl)
 
 abbrev pub HrdWithin : hrd-Hrd → Type 0
 HrdWithin it =
-    (length it.sub_layers ≤ 7)
+    (length it.sub_layers ≡ 7)
     × LayersWithin it.nal_hrd_parameters_present_flag it.vcl_hrd_parameters_present_flag it.sub_layers
 
 abbrev pub HrdsWithin : List hrd-Hrd → Type 0

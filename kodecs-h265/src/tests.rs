@@ -196,7 +196,7 @@ fn rust_parser_replays_all_recorded_streams() {
 		// above as the wire-level oracle.
 		digest.write(&rust_stream_cases(&input).to_le_bytes());
 	}
-	assert_eq!(digest.finish(), 0xfb6c_2646_dba0_cb45);
+	assert_eq!(digest.finish(), 0x1e3a_3030_0907_8ed1);
 }
 
 fn sps_from(bytes: &[u8]) -> Result<Sps, ParseError> {
@@ -537,6 +537,8 @@ fn vectors_read_their_fields() {
 	assert_eq!(hdr10.bit_depth_luma_minus8, 2);
 	assert_eq!(hdr10.profile_tier_level.general.profile_idc, 2);
 	let vui = hdr10.vui.as_ref().unwrap();
+	assert!(vui.hrd.is_none());
+	assert!(vui.hrd_parameters.sub_layers.iter().all(Option::is_none));
 	assert_eq!(
 		(
 			vui.video_signal.unwrap().colour_primaries,
@@ -552,9 +554,10 @@ fn vectors_read_their_fields() {
 	let vui = pyramid.vui.as_ref().unwrap();
 	let timing = vui.timing.as_ref().unwrap();
 	assert_eq!((timing.num_units_in_tick, timing.time_scale), (1, 25));
-	assert!(vui.hrd.as_ref().unwrap().nal_hrd_parameters_present_flag);
-	assert_eq!(vui.hrd.as_ref().unwrap().sub_layers.len(), 1);
-	assert_eq!(vui.hrd.as_ref().unwrap().sub_layers[0].nal.len(), 1);
+	let hrd = vui.hrd.as_ref().unwrap();
+	assert!(hrd.nal_hrd_parameters_present_flag);
+	assert_eq!(hrd.sub_layers[0].as_ref().unwrap().nal.len(), 1);
+	assert!(hrd.sub_layers[1..].iter().all(Option::is_none));
 
 	let anamorphic = sps_from(vectors::SPS_ANAMORPHIC).unwrap();
 	let rect = anamorphic.visible_rectangle();
@@ -643,6 +646,10 @@ fn any_sps_has_a_window() {
 		(metadata.visible_rectangle(), sps.visible_rectangle()),
 		(nothing, nothing)
 	);
+
+	// Separate planes use one luma sample per window unit even if callers set a subsampled format.
+	metadata.separate_colour_plane_flag = true;
+	assert_eq!(metadata.visible_rectangle().min.y, 1 << 31);
 }
 
 #[test]
@@ -839,6 +846,71 @@ fn escape(rbsp: &[u8]) -> Vec<u8> {
 /// An SPS NAL unit holding `fields`, with its trailing bits and emulation prevention.
 fn synthetic(fields: &[&[Field]]) -> Vec<u8> {
 	[&[0x42, 0x01][..], &escape(&rbsp(fields).0)].concat()
+}
+
+/// E.2.2 signals one schedule per temporal ID, including the highest.
+#[test]
+fn sub_layers_of_an_hrd() {
+	let stream = |highest: u32, last_cpb_minus1: u32| {
+		let mut head = HEAD.to_vec();
+		head[1] = U(3, highest.into());
+		head[15] = U(1, 0); // Only the highest sub-layer signals ordering.
+		if highest > 0 {
+			head.insert(7, U(16, 0)); // No sub-layer profiles or levels, including padding.
+		}
+		let mut hrd = vec![
+			U(1, 1),
+			U(8, 0), // VUI without signal or display fields
+			U(1, 1),
+			U(32, 1),
+			U(32, 25),
+			U(1, 0), // timing
+			U(1, 1),
+			U(1, 1),
+			U(1, 1),
+			U(1, 0),
+			U(23, 0), // NAL and VCL, no sub-picture timing
+		];
+		for i in 0..=highest {
+			let count_minus1 = if i == highest { last_cpb_minus1 } else { 0 };
+			hrd.extend([U(1, 1), Ue(i), Ue(count_minus1)]);
+			for rate in [i, i + 10] {
+				for size in 0..=count_minus1 {
+					hrd.extend([Ue(rate), Ue(size), U(1, 0)]);
+				}
+			}
+		}
+		synthetic(&[&head, BLOCKS, &[U(1, 0)], &END[..5], &hrd, &[U(2, 0)]])
+	};
+
+	for highest in 0..7 {
+		let sps = sps_from(&stream(highest, 31)).unwrap();
+		let vui = sps.vui.unwrap();
+		let hrd = vui.hrd.unwrap();
+		assert_eq!(hrd, vui.hrd_parameters);
+		for (i, slot) in hrd.sub_layers.iter().enumerate() {
+			let i = i as u32;
+			if i > highest {
+				assert!(slot.is_none());
+				continue;
+			}
+			let layer = slot.as_ref().unwrap();
+			let count = if i == highest { 32 } else { 1 };
+			assert_eq!((layer.nal.len(), layer.vcl.len()), (count, count));
+			assert_eq!(layer.nal[0].bit_rate_value_minus1, i);
+			assert_eq!(layer.vcl[0].bit_rate_value_minus1, i + 10);
+		}
+	}
+	let bad = stream(6, 32);
+	let error = ParseError::Range(32, 0, 31);
+	assert_eq!(sps_from(&bad), Err(error));
+	let metadata = SpsMetadata::parse(&Nalu::new(&bad, MAX_BYTES).unwrap()).unwrap();
+	assert_eq!(metadata.vui, Err(error));
+	assert_eq!(metadata.visible_rectangle().max, Point { x: 64, y: 64 });
+	assert_eq!(
+		sps_from(&stream(7, 0)),
+		Err(ParseError::Invalid("sps_max_sub_layers_minus1"))
+	);
 }
 
 /// Every branch the vectors leave out: PCM, long-term pictures, a VUI with sub-picture HRD
