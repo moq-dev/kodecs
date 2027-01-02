@@ -41,24 +41,17 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 
 Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1026`/`#1050`/`#1051`):
 
-- ✅ **Split hardware-crate Miri tiering by who wrote the `unsafe` (handwritten
-  FFI/callback `unsafe` in `tier = "gate"`, `mir2rs`-only Rattle tests in
-  `tier = "nightly"` + mandatory pre-publish in `.github/workflows/release.yml`),
-  not blindly by crate or width** (rejected: keeping two-width `mir2rs` Miri in
-  `tier = "gate"` across all 9 hardware crates as `m2/hw-portable-cores/` lands,
-  which contradicts `#1020`'s handwritten-`unsafe`-only gate principle).
-  - `kodecs-alsa`: **both widths** stay in `tier = "gate"` (its `armv7` run
-    exercises handwritten FFI with 32-bit C types).
-  - `kodecs-videotoolbox`: **64-bit** stays in `tier = "gate"` (covers
-    handwritten callback `unsafe` in `src/sink.rs:44`), while `armv7` `mir2rs`
-    moves to `tier = "nightly"` + pre-publish.
-  - `kodecs-mediafoundation`: **both widths** move to `tier = "nightly"` +
-    pre-publish (zero Linux FFI compiled on Linux; already omitted from the
-    maintainer's FFI gate list).
-  - `kodecs-v4l`, `kodecs-nvenc`, `kodecs-mediacodec`, `kodecs-vaapi`,
-    `kodecs-vkvideo`, `kodecs-pipewire`: handwritten FFI/mock tests stay in
-    `tier = "gate"`; `mir2rs`-only Rattle tests run in `tier = "nightly"` +
-    pre-publish.
+- ✅ **Keep all 8 maintainer-named FFI `miri-*` suites (`kodecs-vaapi`,
+  `kodecs-nvenc`, `kodecs-pipewire`, `kodecs-alsa`, `kodecs-v4l`,
+  `kodecs-vkvideo`, `kodecs-mediacodec`, `kodecs-videotoolbox`) intact in
+  `tier = "gate"`, move `miri-mediafoundation` (omitted from the maintainer's
+  FFI gate list; compiles zero Linux FFI) to `tier = "nightly"` alongside the
+  14 `miri-rattle-*` suites, and place any newly split `mir2rs`-only Rattle
+  Miri suites from `m2/hw-portable-cores/` in `tier = "nightly"` + mandatory
+  pre-publish in `.github/workflows/release.yml`** (rejected: moving
+  `kodecs-videotoolbox` out of `tier = "gate"` without a maintainer decision;
+  keeping Linux-zero-FFI `miri-mediafoundation` or new `mir2rs`-only hardware
+  Rattle suites in `tier = "gate"`).
 
 1. **Re-tier `quest.toml` tasks and remove unnecessary `cpu_features`**:
    - Change `tier = "gate"` → `tier = "nightly"` (with `cache = true` so
@@ -68,6 +61,13 @@ Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1026`/`#1050`/`#1051`
        `cpu_features = true` (offline `.crate` packaging verifies archive
        completeness, not host ISA dispatch).
      - All 14 `[tests.miri-rattle-*]` tasks (`quest.toml:252-361`).
+     - `[tests.miri-mediafoundation]` (`quest.toml:203-209`), which runs only
+       portable `mir2rs` Rattle tests on Linux with zero Windows COM FFI.
+   - Keep all 8 maintainer-named FFI `miri-*` tasks (`vaapi`, `nvenc`,
+     `pipewire`, `alsa`, `v4l`, `vkvideo`, `mediacodec`, `videotoolbox`) in
+     `tier = "gate"`; future `m2/hw-portable-cores/` PRs keep handwritten FFI
+     Miri in `tier = "gate"` and put separate `mir2rs`-only Rattle Miri tasks
+     in `tier = "nightly"`.
    - Remove `cpu_features = true` from `[tests.doctest]` (`quest.toml:151-160`)
      so doctest passes share across hosts with different CPU feature sets.
    - Keep `[tests.semver]` (`quest.toml:162-170`) in `tier = "gate"` and keep

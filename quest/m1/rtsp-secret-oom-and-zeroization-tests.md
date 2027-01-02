@@ -21,22 +21,21 @@ after `#1015` and `#1049`:
    test binary or mechanical `Secret::drop` zeroization verification.
 
 Non-goals: adding stack-frame secret wiping inside Rattle MIR (file upstream
-on `kixel-ai/rattle` if needed, rather than adding Rust workarounds); or
-breaking `kodecs-rtsp` semver unintentionally (`Credentials` remains `Clone`
-only if semver requires it — prefer `Arc<Secret>` so `Credentials::clone()` is
-O(1), infallible, never copies secret bytes on the heap, and wipes once on last
-drop!).
+on `kixel-ai/rattle` if needed, rather than adding Rust workarounds); or using
+`Arc::new` (which is infallible on stable Rust and would move the OOM abort
+from `clone()` to `Credentials::new()`).
 
 ## Plan
 
-1. **Replace `Vec`-cloning `Secret` with `Arc`-backed or `Box<[u8]>` exact storage (`src/auth.rs`)**:
-   - Store credential buffers inside `Arc<Secret>` (preserving `Clone` on
-     `Credentials` with zero secret byte copies and zero OOM abort on `clone()`!)
-     and wipe `0..self.0.capacity()` (or convert from `Vec` into `Box<[u8]>`
-     when exact sizing matches, without rejecting allocator usable-size
-     slack in `Secret::buffer`).
-   - Also remove the brittle `capacity() != len` rejection in `client.rs:210`
-     while keeping exact-size `try_reserve_exact`.
+1. **Remove infallible `#[derive(Clone)]` from `Secret` / `Credentials` and fix capacity check (`src/auth.rs`, `src/client.rs`)**:
+   - Remove `#[derive(Clone)]` from `Secret` and `Credentials` (clean `0.x`
+     break marked `!`) and expose a fallible `Credentials::try_clone(&self) ->
+     Result<Self, Error>` backed by `Secret::buffer`, so neither
+     `Credentials::new` nor cloning can ever abort on OOM.
+   - Drop the brittle `bytes.capacity() != len` rejection in `Secret::buffer`
+     and `client.rs:210` (keep `try_reserve_exact(len)` and wipe the full
+     backing storage `0..self.0.capacity()` on `Drop`, or convert exact `Vec`
+     into `Box<[u8]>` without aborting).
 2. **Poison `Session` on non-OOM errors in `Session::transmit` (`src/client.rs:387-409`)**:
    - Keep `Error::OutOfMemory` retryable (preserving `phase`/`cseq`/`count`
      atomicity from `#1049`), and set `self.failed = true` on non-OOM protocol

@@ -37,8 +37,13 @@ harnesses (owned by
    - Run `just rattle-prove` on Linux and commit refreshed `kodecs-rtmp/mir/`
      records.
    - Record before/after `just bench origin/main` timings (`client_send`,
-     `server_send`, `connect_properties`, `amf0::properties`) in PR
-     `## Validation`, confirming parity with the [single-queue baseline](https://github.com/moq-dev/kodecs/pull/1023).
+     `server_send`, `connect_properties`, `amf0::properties`, AND
+     `rtmp_client_receive` at 1/16/256 KiB plus a 16×1 KiB coalesced read
+     batch, resolving `#1070`'s `+20.5%` / `+23.3%` small-client-receive
+     regression before landing) in PR `## Validation`, confirming parity with
+     the [single-queue baseline](https://github.com/moq-dev/kodecs/pull/1023)
+     without retaining whole coalesced reads for one small frame or weakening
+     fallible OOM behavior.
    - Run `nix develop --command just ci`, `just interop`,
      `just miri kodecs-rtmp`, `just semver kodecs-rtmp`, and
      `just rattle-package kodecs-rtmp`.
@@ -47,6 +52,11 @@ harnesses (owned by
 
 - linux - run `just rattle-prove`, `just bench`, `just ci`, `just interop`, `just miri kodecs-rtmp`, `just semver kodecs-rtmp`, and `just rattle-package kodecs-rtmp`.
 
+## Closes
+
+- [#1070](https://github.com/moq-dev/kodecs/issues/1070)
+
 ## Related
 
+- [rtmp-amf0-fast-replay-and-connect](/quest/m2/rtmp-amf0-fast-replay-and-connect.md) - follows up with `#1030` AMF0 fast replay and single-pass `connect_info`
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the final thin adapter

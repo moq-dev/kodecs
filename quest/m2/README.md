@@ -13,7 +13,7 @@ cores out of the hardware crates into native Rattle (`hw-portable-cores/`),
 close near-term codec/WASM/API vision gaps (`opus-perf-parity/`,
 `physics-limits/` across `rbsp`/H.264/H.265/YUV/AEC/AAC/WebRTC/containers/
 hardware pipelines, `kodecs-h265` borrow/strict-`Units` cleanup and decode API
-graduation, H.26x slim `lib.rt`, RTMP AMF0 replay and client receive recovery,
+graduation, H.26x slim `lib.rt`, RTMP AMF0 fast replay,
 hardware video API convergence across all 6 video crates, `kodecs-yuv` BGR/UYVY
 formats, `kodecs-mp4`/`kodecs-webrtc` WASM execution and size budgets), recover
 H.264 encoder speed, pool H.265 decoder buffers, share H.264/H.265 level tables,

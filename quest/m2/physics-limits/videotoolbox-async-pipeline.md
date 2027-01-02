@@ -59,7 +59,14 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` root-causes & physics-limits aud
      use-after-free or surface leaks under Miri (portable callback queue) and
      Apple Silicon hardware stress tests.
    - Break `0.1.0 -> 0.2.0` cleanly with a `!` commit message and zero compat
-     shims.
+     shims, adopting the converged hardware video API convention recorded in
+     [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md):
+     - `submit` / `receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>>` /
+       `flush` (with `Encoded { timestamp: u64, keyframe: bool }`),
+     - `NonZeroU32` bitrate and dimensions, `FrameRate`, `keyframe: bool`, and
+       `Range::{Limited, Full}` (renaming `Range::Video` to `Range::Limited`),
+     - plus a compile-time API shape test in `kodecs-videotoolbox/tests/` so
+       the hardware crates cannot drift apart again.
 3. **Stream Annex B unit validation without intermediate Vec allocations (`#1035`, `framing.rs` / `.rt`)**:
    - Stop collecting all NAL slices into an intermediate `Vec<&[u8]>` (and
      intermediate `Vec<Nalu>` for H.265) before checking the first unit in
@@ -88,4 +95,5 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` root-causes & physics-limits aud
 
 ## Related
 
+- [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md) - shared hardware video API convention across all 6 video crates
 - [#1012](https://github.com/moq-dev/kodecs/issues/1012) - shared strict H.265 Annex B iterator in `kodecs-h265`

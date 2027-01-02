@@ -26,7 +26,7 @@ extracting remaining portable state/framing/codec logic out of the hardware
 crates into proven `.rt` cores (`hw-portable-cores/`), pushing codec
 quality/WASM/perf frontiers (`opus-perf-parity/`, `physics-limits/`,
 `kodecs-h265` borrow/strict-`Units` cleanup and decode graduation, H.26x slim
-`lib.rt`, RTMP AMF0/receive recovery, hardware video API convergence, YUV
+`lib.rt`, RTMP AMF0 fast replay, hardware video API convergence, YUV
 BGR/UYVY, `mp4`/`webrtc` WASM budgets), and recurring upstream syncs.
 m3 holds ready-to-design hardware codec expansions (`kodecs-nvenc` AV1 encode,
 `kodecs-vkvideo` H.264/H.265 decode) and the full Rust-retirement milestones

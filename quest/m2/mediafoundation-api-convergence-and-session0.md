@@ -75,3 +75,4 @@ Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1010` and `#1045`):
 - [nvenc-vaapi-vkvideo-pipeline](/quest/m2/physics-limits/nvenc-vaapi-vkvideo-pipeline.md) - converges `nvenc`, `vaapi`, and `vkvideo` encode onto the same convention
 - [mediacodec-async-and-simd-nv12](/quest/m2/physics-limits/mediacodec-async-and-simd-nv12.md) - converges `mediacodec` onto the same convention
 - [videotoolbox-async-pipeline](/quest/m2/physics-limits/videotoolbox-async-pipeline.md) - converges `videotoolbox` onto the same convention
+- [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) - converges `vkvideo` decode onto the same convention

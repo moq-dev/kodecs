@@ -45,8 +45,13 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
      explicit `isize::MAX` addressability guards, and fence/semaphore
      synchronization so every error path and `Drop` fences in-flight GPU work
      before freeing or reusing surfaces (`AGENTS.md` hardware/FFI rule).
-   - Support NV12 CPU download (cropped to visible conformance window) and
-     preserve caller timestamps cleanly through reorder and `flush()`.
+   - Support NV12 CPU download (cropped to visible conformance window), expose
+     the converged async `submit` / `receive` / `flush` decode API convention
+     recorded in
+     [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md)
+     (preserving caller `u64` timestamps cleanly through reorder and `flush()`,
+     using `FrameRate`, `NonZeroU32` dimensions, and `Range::{Limited, Full}`
+     with a compile-time API shape test).
 3. **Offline mock, Miri, fuzz, and live GPU verification**:
    - Extend `kodecs-vkvideo/src/mock.rs` and `fuzz/` to exercise H.264 and
      H.265 decode command recording, DPB slot lifecycles, driver error
@@ -61,3 +66,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 ## Hosts
 
 - linux - run `just ci`, `just miri kodecs-vkvideo`, and `just vkvideo` on a Vulkan Video-capable GPU with validation layers.
+
+## Related
+
+- [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md) - shared hardware video API convention across all 6 video crates
