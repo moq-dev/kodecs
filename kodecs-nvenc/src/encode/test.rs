@@ -1283,7 +1283,7 @@ fn av1_is_refused_on_pre_ada_without_leaks() {
 
 /// An AV1 error mid-queue retires unfinished inputs, keeps already-flushed output, and closes cleanly.
 #[test]
-fn av1_error_path_cleanup_fences_and_retires_in_flight() {
+fn leaks_av1_lost_picture_and_retires_its_input() {
 	let device = Mock::new();
 	driver(|driver| driver.reset());
 	let mut cfg = config();

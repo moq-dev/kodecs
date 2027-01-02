@@ -664,6 +664,6 @@ fn av1_a_queue_of_two() {
 }
 
 #[test]
-fn av1_leaks_only_what_a_failure_loses_from_a_queue() {
+fn leaks_only_what_a_failure_loses_from_a_queue_av1() {
 	check(Codec::Av1, 2, true, 6);
 }
