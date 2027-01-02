@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(kodecs-h265)* decode intra pictures with proven Rattle transforms and prediction ([#911](https://github.com/moq-dev/kodecs/pull/911))
 - *(kodecs-h265)* [**breaking**] let a PPS come before its SPS, over a shared CABAC engine ([#904](https://github.com/moq-dev/kodecs/pull/904))
 - [**breaking**] make pre-release error enums non-exhaustive and check kodecs-webrtc session semver ([#905](https://github.com/moq-dev/kodecs/pull/905))
+- *(kodecs-h265)* opt-in software decoder for progressive 8-bit 4:2:0 Main-profile streams, bit-exact on every such ITU-T H.265.1 version 1 stream.
 
 ### Fixed
 
@@ -32,10 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement proven Rattle HEVC inter motion compensation, AMVP/merge, and DPB integration ([#910](https://github.com/moq-dev/kodecs/pull/910))
 - Restore RefUnwindSafe across Rattle-backed crates and add auto-trait guards ([#845](https://github.com/moq-dev/kodecs/pull/845))
 - Unify dual Rattle workspace layouts to top-level kodecs-* crates ([#894](https://github.com/moq-dev/kodecs/pull/894))
-
-### Added
-
-- *(kodecs-h265)* opt-in software decoder for progressive 8-bit 4:2:0 Main-profile streams, bit-exact on every such ITU-T H.265.1 version 1 stream.
 
 ## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.5.0...kodecs-h265-v0.6.0) - 2026-12-29
 

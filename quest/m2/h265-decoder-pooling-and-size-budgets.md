@@ -62,5 +62,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 ## Related
 
-- [h264-h265-parser-oom-atomicity](/quest/m1/h264-h265-parser-oom-atomicity.md) - `m1` `kodecs-h265` stale `Parser::pps()` fix
 - [h265-export-parameter-set-methods](/quest/m2/rattle-advanced-features/h265-export-parameter-set-methods.md) - sibling `kodecs-h265` Rattle export quest

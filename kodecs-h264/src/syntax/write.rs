@@ -135,6 +135,12 @@ impl SpsBuilder {
 		self
 	}
 
+	/// `gaps_in_frame_num_value_allowed_flag`, false by default.
+	pub fn gaps_in_frame_num_allowed(mut self, enabled: bool) -> Self {
+		self.sps.gaps_in_frame_num_allowed = enabled;
+		self
+	}
+
 	/// `direct_8x8_inference_flag`.
 	pub fn direct_8x8_inference(mut self, direct: bool) -> Self {
 		self.sps.direct_8x8_inference = direct;

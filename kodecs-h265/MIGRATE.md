@@ -1,5 +1,11 @@
 # Migrating kodecs-h265
 
+## Unreleased
+
+- After an SPS is repeated, replaced or evicted, `Parser::pps(id)` returns
+  `None` until the PPS is read against the current SPS. Parse a referring
+  slice or send the PPS again to refresh it.
+
 ## kodecs-h265 0.6 -> 0.7
 
 - `VpsBuilder::framerate` and `SpsBuilder::framerate` now take
@@ -72,7 +78,7 @@ unchanged.
   with `vps(id)`, `sps(id)` and `pps(id)`, which return owned copies. To find
   the SPS for a PPS use `parser.sps(pps.seq_parameter_set_id)`. Every repeated
   SPS marks its PPSs for reparse on the next referring slice, even if the SPS
-  is unchanged. `pps(id)` alone can still return the previous interpretation.
+  is unchanged.
 - Replace `parse_slice_header(nalu)` with `parse_slice(&nalu)`. Keep the NAL
   alongside the returned `SliceHeader` in place of `Slice`. Match `header.type_`
   against `SliceType::{I, P, B}`. Call `header.inherit(&independent)` only when

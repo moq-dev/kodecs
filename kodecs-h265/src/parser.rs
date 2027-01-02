@@ -161,11 +161,14 @@ impl Parser {
 			.and_then(|it| it.as_ref().map(|it| Arc::clone(&it.parsed)))
 	}
 
-	/// The PPS of this id, or `None` while it waits for its SPS.
+	/// The PPS of this id, if read against the current SPS. Replacing or evicting
+	/// the SPS hides the PPS until a referring slice or a new PPS refreshes it.
 	pub fn pps(&self, id: u8) -> Option<Arc<Pps>> {
 		match self.state.pps.get(id as usize)?.as_ref()? {
-			PpsSlot::Parsed(stored) => Some(Arc::clone(&stored.parsed)),
-			PpsSlot::Pending { .. } => None,
+			PpsSlot::Parsed(stored) if !stored.stale && self.state.sps[stored.sps_id as usize].is_some() => {
+				Some(Arc::clone(&stored.parsed))
+			}
+			_ => None,
 		}
 	}
 

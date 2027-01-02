@@ -142,8 +142,12 @@ impl CaseParser {
 
     pub(crate) fn pps(&self, id: u8) -> Option<&Pps> {
         match self.pps.get(id as usize)?.as_ref()? {
-            CasePps::Parsed(stored) => Some(&stored.checked.pps),
-            CasePps::Pending(_, _) => None,
+            CasePps::Parsed(stored) if !stored.stale => {
+                let pps = &stored.checked.pps;
+                self.checked_sps(pps.seq_parameter_set_id)?;
+                Some(pps)
+            }
+            _ => None,
         }
     }
 

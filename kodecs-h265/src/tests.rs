@@ -1355,16 +1355,19 @@ fn parameter_sets_bind() {
 	let first = parser.pps(id).unwrap();
 	let original = parser.clone();
 	parser.parse_slice(idr).unwrap();
-	// The same SPS again keeps the PPS.
+	// Even an identical SPS defers re-reading the PPS until a slice needs it.
 	parser.parse_sps(sps).unwrap();
+	assert!(parser.pps(id).is_none());
 	parser.parse_slice(idr).unwrap();
 	assert_eq!(parser.pps(0).unwrap(), first);
 
 	// A different SPS of the same id rebinds it.
 	parser.parse_sps(&Nalu::new(vectors::SPS, MAX_BYTES).unwrap()).unwrap();
+	assert!(parser.pps(id).is_none());
 	// The 64x64 picture's header happens to read against the 1280x720 SPS too.
 	parser.parse_slice(idr).unwrap();
 	let rebound = parser.pps(0).unwrap();
+	assert!(!Arc::ptr_eq(&first, &rebound));
 	assert_eq!(
 		parser
 			.sps(rebound.seq_parameter_set_id)
@@ -1388,6 +1391,24 @@ fn parameter_sets_bind() {
 	parser.parse_sps(sps).unwrap();
 	assert!(Arc::ptr_eq(&staged_sps, &staged.sps(0).unwrap()));
 	assert!(Arc::ptr_eq(&staged_pps, &staged.pps(0).unwrap()));
+}
+
+/// On a PPS error both case drivers record the lookup of PPS 0. Two equally
+/// short PPSs fail with Eof, but only the one with a readable id evicts it.
+#[test]
+fn case_parsers_only_report_a_current_pps() {
+	let start = &[0, 0, 1][..];
+	let initial = [start, vectors::SPS, start, vectors::PPS].concat();
+	let repeated = [start, vectors::SPS].concat();
+	let damaged = [start, vectors::SPS, &[0, 0, 0, 0xff]].concat();
+	for (update, visible) in [(&[][..], true), (&repeated[..], false), (&damaged[..], false)] {
+		let probe = |byte| [&initial[..], update, start, &[0x44, 1, byte]].concat();
+		let unknown_id = probe(0x01);
+		let id_zero = probe(0x80);
+		for run in [rust_stream_cases, stream_cases] {
+			assert_eq!(run(&unknown_id) != run(&id_zero), visible);
+		}
+	}
 }
 
 /// A PPS before its SPS waits for it, and reads as it does after it.
@@ -1489,12 +1510,14 @@ fn pps_survives_an_incompatible_sps() {
 		0
 	);
 	for _ in 0..2 {
+		assert!(parser.pps(0).is_none());
 		assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::Range(1, 0, 0));
 	}
-	assert_eq!(parser.pps(0), Some(stored));
+	assert!(parser.pps(0).is_none());
 
 	parser.parse_sps(sps).unwrap();
 	assert_eq!(parser.parse_slice(idr).unwrap(), header);
+	assert_eq!(parser.pps(0), Some(stored));
 }
 
 /// A forbidden byte sequence (7.4.1) after a parameter set's id still removes the stored set of
@@ -1521,11 +1544,13 @@ fn damage_after_the_syntax_it_needs() {
 	assert_eq!(Sps::peek_id(&bad_sps).unwrap(), 0);
 	assert!(parser.parse_sps(&bad_sps).is_err());
 	assert!(parser.sps(0).is_none());
+	assert!(parser.pps(0).is_none());
 	assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::MissingSps(0));
-	// Its PPS survives until the SPS returns.
-	assert!(parser.pps(0).is_some());
+	// The syntax survives, but the PPS is visible only after a successful re-read.
 	parser.parse_sps(sps).unwrap();
+	assert!(parser.pps(0).is_none());
 	assert_eq!(parser.parse_slice(idr).unwrap(), header);
+	assert!(parser.pps(0).is_some());
 
 	let bad_pps = damaged(pps);
 	let bad_pps = Nalu::new(&bad_pps, MAX_BYTES).unwrap();

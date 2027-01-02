@@ -343,12 +343,13 @@ impl Encoder {
 		} else {
 			LOG2_MAX_FRAME_NUM
 		};
-		let mut sps = SpsBuilder::new(profile, level)
+		let sps = SpsBuilder::new(profile, level)
 			.constraint_flags(constraints)
 			.resolution(config.width, config.height)
 			.log2_max_frame_num(log2_max_frame_num)
 			.pic_order_cnt(PicOrderCnt::Decode)
 			.max_num_ref_frames(config.max_num_ref_frames)
+			.gaps_in_frame_num_allowed(config.max_num_ref_frames > 1)
 			.vui(Vui {
 				aspect_ratio: None,
 				overscan_appropriate: None,
@@ -375,7 +376,6 @@ impl Encoder {
 				}),
 			})
 			.build()?;
-		sps.gaps_in_frame_num_allowed = config.max_num_ref_frames > 1;
 		// Start at the configured QP or the midpoint. Retunes code deltas from this same PPS.
 		let init_qp = match spend {
 			Spend::Fixed(qp) => qp,
@@ -567,6 +567,18 @@ impl Encoder {
 		if recover.is_some() {
 			next_dpb.flush(&mut Vec::new());
 		}
+		// Finish the staged DPB update before writing bytes or committing rate control.
+		let tag = self.frames;
+		next_dpb.store(
+			DpbPicture {
+				// memory_management_control_operation 5 starts the numbers over (7.4.3).
+				frame_num: if recover.is_some() { 0 } else { frame_num },
+				poc: order_count(tag),
+				mark,
+			},
+			Some(tag),
+			&mut Vec::new(),
+		)?;
 		let active_refs = if idr {
 			0
 		} else if recover.is_some() {
@@ -640,22 +652,11 @@ impl Encoder {
 			out.truncate(start);
 		}
 		self.pic.as_mut().expect("working picture").extend();
-		let tag = self.frames;
 		let mut halves = self
 			.spare_halves
 			.take()
 			.unwrap_or_else(|| Halves::new(&self.pic.as_ref().expect("working picture").planes[0]));
 		halves.reset(&self.fractional, width_mbs);
-		next_dpb.store(
-			DpbPicture {
-				// memory_management_control_operation 5 starts the numbers over (7.4.3).
-				frame_num: if recover.is_some() { 0 } else { frame_num },
-				poc: order_count(self.frames),
-				mark,
-			},
-			Some(tag),
-			&mut Vec::new(),
-		)?;
 		self.references.insert(
 			0,
 			Reference {

@@ -24,7 +24,9 @@ code while preserving `UnwindSafe` and `RefUnwindSafe` for the handle container.
 - `Parser::parse` and `Parser::next` return typed `Unit` values carrying the
   parameter sets used by each slice. Cloning a parser shares its parameter sets
   through `Arc`. A PPS is read again on demand after every update to its SPS,
-  even an identical one. `SliceHeader::header_bit_size` locates the slice data.
+  even an identical one. `Parser::pps(id)` returns `None` while the SPS is
+  missing or the PPS still needs to be read against it.
+  `SliceHeader::header_bit_size` locates the slice data.
 - `Sps::three_d_extension` is an `Option<()>` marker for the skipped SPS 3D
   extension syntax.
 - `Decoder::decode_access_unit` takes a picture's NAL units, from a peer you don't

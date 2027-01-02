@@ -44,5 +44,4 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 ## Related
 
-- [h264-h265-parser-oom-atomicity](/quest/m1/h264-h265-parser-oom-atomicity.md) - also extends `SpsBuilder`
 - [vkvideo-alignment-and-h265-gate](/quest/m1/vkvideo-alignment-and-h265-gate.md) - `m1` fixes in the same `kodecs-vkvideo` files

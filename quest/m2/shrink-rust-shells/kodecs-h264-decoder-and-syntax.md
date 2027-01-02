@@ -59,7 +59,6 @@ conformance; or regressing decode speed.
 ## Required
 
 - [h264-decode-perf-recovery](/quest/m1/h264-decode-perf-recovery.md) - establishes the post-recovery decode speed baseline in the same decoder files
-- [h264-h265-parser-oom-atomicity](/quest/m1/h264-h265-parser-oom-atomicity.md) - fixes parser OOM atomicity in `syntax/parser.rs` before porting it
 
 ## Related
 

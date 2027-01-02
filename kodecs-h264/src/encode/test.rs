@@ -567,6 +567,7 @@ fn requested_keys_and_predictions() {
 				assert!(rest.is_empty());
 				assert_eq!(encoded.keyframe, nal.type_ == NaluType::SliceIdr);
 				assert_eq!(sps.max_num_ref_frames, 1);
+				assert!(!sps.gaps_in_frame_num_allowed);
 				let restriction = sps.vui.as_ref().unwrap().restriction.unwrap();
 				assert_eq!(restriction.max_dec_frame_buffering, 1);
 				assert_ne!(nal.ref_idc, 0);
@@ -617,9 +618,10 @@ fn multi_reference_round_trip() {
 			encoder.encode(frame.planes(), false, &mut au).unwrap();
 			let mut rest = au.as_slice();
 			while let Some(unit) = parser.next(&mut rest).unwrap() {
-				if let Unit::Slice { header, .. } = unit
+				if let Unit::Slice { header, sps, .. } = unit
 					&& n > 1
 				{
+					assert!(sps.gaps_in_frame_num_allowed);
 					assert!(header.num_ref_idx_l0_active >= 2);
 				}
 			}
@@ -760,6 +762,34 @@ fn full_long_term_buffer_refuses_a_normal_frame() {
 	let before = encoder.reconstruction().tag();
 	assert_eq!(encoder.encode(next.planes(), false, &mut au), Err(Error::Reference));
 	assert_eq!(encoder.reconstruction().tag(), before);
+}
+
+#[test]
+fn rejected_dpb_store_preserves_output_and_rate_control() {
+	let mut config = Config::new(32, 16, (30, 1));
+	config.max_num_ref_frames = 2;
+	config.rate = Rate::Constant {
+		bitrate: NonZeroU32::new(30_000).unwrap(),
+	};
+	let mut rng = Rng::new(32);
+	let first = Frame::new(32, 16, 0, &mut rng);
+	let next = Frame::new(32, 16, 1, &mut rng);
+	let encode = |reject| {
+		let mut encoder = Encoder::new(config).unwrap();
+		let mut out = Vec::new();
+		encoder.encode(first.planes(), false, &mut out).unwrap();
+		if reject {
+			// Force a duplicate short-term frame number with space left in the DPB.
+			let before = out.clone();
+			encoder.frame_num = 0;
+			assert_eq!(encoder.encode(next.planes(), false, &mut out), Err(Error::Reference));
+			assert_eq!(out, before);
+			encoder.frame_num = 1;
+		}
+		encoder.encode(next.planes(), false, &mut out).unwrap();
+		out
+	};
+	assert_eq!(encode(true), encode(false));
 }
 
 #[test]

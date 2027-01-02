@@ -49,7 +49,6 @@ or expanding scope beyond progressive 8-bit 4:2:0 Main profile.
 
 - [h265-export-parameter-set-methods](/quest/m2/rattle-advanced-features/h265-export-parameter-set-methods.md) - makes `Hrd.sub_layers` shallow and deletes the Rust wrapper methods in `parser.rs` first
 - [h265-decoder-pooling-and-size-budgets](/quest/m2/h265-decoder-pooling-and-size-budgets.md) - lands decoder buffer pooling and `avx2-roots` in `decode/decoder.rs` before porting it
-- [h264-h265-parser-oom-atomicity](/quest/m1/h264-h265-parser-oom-atomicity.md) - fixes `Parser::pps()` OOM/stale state before porting `parser.rs`
 
 ## Related
 
