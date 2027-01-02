@@ -22,7 +22,7 @@ use crate::{
 
 /// The driver calls a script can fail. `eos` and `destroy_output` are absent as their status
 /// goes nowhere.
-const DRIVER_CALLS: [&str; 16] = [
+const DRIVER_CALLS: [&str; 18] = [
 	"open",
 	"caps",
 	"preset",
@@ -39,6 +39,8 @@ const DRIVER_CALLS: [&str; 16] = [
 	"destroy_encoder",
 	"guid_count",
 	"guids",
+	"profile_count",
+	"profiles",
 ];
 
 /// The CUDA calls a script can fail.
@@ -184,7 +186,8 @@ impl Fuzz<'_> {
 		ControlFlow::Continue(())
 	}
 
-	/// Fails a coming call. Bits 0-3 of the next byte pick it, bit 4 says it is a CUDA one, and
+	/// Fails a coming call. Bits 0-3 of the next byte pick it (with bit 6 of the status byte
+	/// selecting `profile_count`/`profiles` for slots 14..=15), bit 4 says it is a CUDA one, and
 	/// otherwise bits 5-7 how many of the same name succeed first.
 	fn fault(&mut self) {
 		self.faulted = true;
@@ -194,8 +197,14 @@ impl Fuzz<'_> {
 			self.device.refuse(DEVICE_CALLS[call % DEVICE_CALLS.len()]);
 			return;
 		}
-		let call = DRIVER_CALLS[call % DRIVER_CALLS.len()];
-		let status = STATUSES[usize::from(self.input.byte()) % STATUSES.len()];
+		let status_byte = self.input.byte();
+		let index = if call >= 14 && status_byte & 64 != 0 {
+			call + 2
+		} else {
+			call
+		};
+		let call = DRIVER_CALLS[index];
+		let status = STATUSES[usize::from(status_byte) % STATUSES.len()];
 		driver(|driver| {
 			driver.partial_open = !driver.partial_open;
 			driver.fail_after = Some(((byte >> 5).into(), call, status));
@@ -207,7 +216,10 @@ impl Fuzz<'_> {
 		self.encoders[slot] = None;
 		let size = Size::new(self.input.byte().into(), self.input.byte().into());
 		let flags = self.input.byte();
-		let is_av1 = flags & 0x80 != 0;
+		// High nibble 0..=8 picks H.264/H.265 with depth 1..=9 (one past MAX_QUEUE_DEPTH);
+		// 9..=15 picks AV1 with depths spanning 1..=8 and 9.
+		let high_nibble = flags >> 4;
+		let is_av1 = high_nibble >= 9;
 		let codec = if is_av1 {
 			Codec::Av1
 		} else {
@@ -233,21 +245,27 @@ impl Fuzz<'_> {
 		};
 		let framerate = Framerate::new(self.rate(), NonZeroU32::MIN);
 		let mut config = Config::new(codec, size, framerate, rate, Color::infer(size.height));
-		let depth_bits = if is_av1 { (flags >> 4) & 7 } else { flags >> 4 };
-		// Up to one past the limit for non-AV1, and 1..=8 for AV1.
-		config.queue_depth = NonZeroUsize::new(usize::from(depth_bits) % (MAX_QUEUE_DEPTH + 1) + 1).unwrap();
+		let depth = if is_av1 {
+			[1, 2, 3, 4, 6, 8, MAX_QUEUE_DEPTH + 1][usize::from(high_nibble - 9)]
+		} else {
+			usize::from(high_nibble) + 1
+		};
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
 
 		let (low, high) = match limited {
 			true => (Size::new(34, 18), Size::new(128, 96)),
 			false => (Size::new(2, 2), Size::new(u32::MAX, u32::MAX)),
 		};
 		let supported = !av1_missing_codec && !av1_missing_profile;
-		let valid = supported
+		let config_valid = size.width != 0
+			&& size.height != 0
 			&& size.width.is_multiple_of(2)
 			&& size.height.is_multiple_of(2)
-			&& (low.width..=high.width).contains(&size.width)
-			&& (low.height..=high.height).contains(&size.height)
 			&& config.queue_depth.get() <= MAX_QUEUE_DEPTH;
+		let valid = config_valid
+			&& supported
+			&& (low.width..=high.width).contains(&size.width)
+			&& (low.height..=high.height).contains(&size.height);
 		driver(|driver| {
 			driver.caps = if limited { LIMITS.to_vec() } else { Vec::new() };
 			driver.encode_guids = if av1_missing_codec {
@@ -280,7 +298,7 @@ impl Fuzz<'_> {
 				});
 			}
 			Err(error) => {
-				if !supported && !self.faulted {
+				if config_valid && !supported && !self.faulted {
 					assert!(matches!(error, Error::Unsupported(_)), "expected Unsupported: {error}");
 				}
 				assert!(!valid || self.faulted, "refused {config:?}: {error}");
@@ -604,15 +622,16 @@ pub(crate) const SEEDS: &[(&str, &[u8])] = &[
 	(
 		"av1",
 		&[
-			0x01, 64, 32, 0x90, 10, 100, 8, 100, 0, 30, 0x02, 0x44, 0x09, 9, 200, 0x05, 0x05,
+			0x01, 64, 32, 0xa0, 10, 100, 8, 100, 0, 30, 0x02, 0x44, 0x09, 9, 200, 0x05, 0x05,
 		],
 	),
-	// Pre-Ada GPU without AV1 codec GUID, then missing AV1 profile GUID, then supported Ada AV1 open.
+	// Odd-size AV1 rejected as Invalid before GUID probing, then pre-Ada GPU without AV1 codec
+	// GUID, missing AV1 profile GUID, and finally a supported Ada AV1 open.
 	(
 		"av1_pre_ada",
 		&[
-			0x01, 64, 32, 0x81, 10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x82, 10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x80,
-			10, 100, 8, 100, 0, 30, 0x04, 0x05,
+			0x01, 63, 32, 0x91, 10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x91, 10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x92,
+			10, 100, 8, 100, 0, 30, 0x01, 64, 32, 0x90, 10, 100, 8, 100, 0, 30, 0x04, 0x05,
 		],
 	),
 ];

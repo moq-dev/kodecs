@@ -44,7 +44,7 @@ smallest size it encodes.
 pictures in flight, raise `Config::queue_depth` above one and receive a picture whenever
 the queue fills. After the last submission, call `receive` until it returns `None`. Waiting
 until the queue fills holds completed pictures, so latency-sensitive callers should receive sooner
-or use a smaller queue depth. The driver can still split H.265 pictures across multiple NVENC engines.
+or use a smaller queue depth. The driver can still split H.265 or AV1 pictures across multiple NVENC engines.
 
 `decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
 `cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::submit` takes one
@@ -78,9 +78,10 @@ were checked against `moq-video`'s consumers:
 - AV1 hierarchical B-frames, UHQ iterative encoding, additional profiles and
   multiview support do not serve the current low-latency H.264/H.265/AV1 NV12
   encoder. It disables B-frames and keeps the low-latency tuning's default of
-  no lookahead. 8-bit Main AV1 encode is supported on Ada+ GPUs (requiring an
-  Ada or newer GPU for `just nvidia` AV1 round-trip verification, while pre-Ada
-  GPUs verify clean `Unsupported` refusal); Main10 remains separate work.
+  no lookahead. 8-bit Main AV1 encode is supported on Ada+ GPUs (hardware
+  `KODECS_NVENC_REQUIRE_AV1=1 just nvidia` round-trip verification on an Ada+
+  GPU and pre-Ada refusal verification on a pre-Ada GPU are pending before
+  release); Main10 remains separate work.
 - Decode statistics, multiview metadata and sample-app seeking have no current
   consumer in `decode::Decoder`.
 - Application-owned CUDA arrays could remove the decoder's device-to-device

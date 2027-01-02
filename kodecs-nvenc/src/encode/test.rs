@@ -1096,6 +1096,7 @@ fn av1_session_encodes_forces_idr_and_reconfigures() {
 	let mut cfg = config();
 	cfg.codec = Codec::Av1;
 	cfg.gop = NonZeroU32::new(60);
+	cfg.qp = Qp::new(Some(20), Some(40)).unwrap();
 	cfg.color = Color::BT709;
 	let mut encoder = Encoder::with_driver(&API, device.shared(), &cfg).unwrap();
 	assert_eq!(
@@ -1123,6 +1124,10 @@ fn av1_session_encodes_forces_idr_and_reconfigures() {
 		assert_eq!(settings.frameIntervalP, 1);
 		assert_eq!(settings.rcParams.enableLookahead(), 0);
 		assert_eq!(settings.rcParams.averageBitRate, bitrate);
+		assert_eq!(settings.rcParams.enableMinQP(), 1);
+		assert_eq!(settings.rcParams.enableMaxQP(), 1);
+		assert_eq!(settings.rcParams.minQP.qpIntra, 100);
+		assert_eq!(settings.rcParams.maxQP.qpIntra, 200);
 		// SAFETY: AV1 sessions populate `av1Config`.
 		let av1 = unsafe { settings.encodeCodecConfig.av1Config };
 		assert_eq!(

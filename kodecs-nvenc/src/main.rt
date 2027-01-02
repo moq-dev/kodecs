@@ -58,6 +58,15 @@ pub fn quantizers(lo: u8, hi: u8) -> bool
     lo > 0 && lo <= hi && hi <= 51
 }
 
+/// Map an H.264/H.265 quantizer (1..=51) linearly onto AV1's 0..=255
+/// qindex scale (`qp * 5`), hitting 255 at the coarsest bound (51).
+pub fn av1_qp(qp: u8) -> Option<u8>
+    ensures { (q : _) → result ≡ Some q → (5 ≤ q) × (q ≤ 255) × (q ≡ qp * 5) }
+{
+    if !quantizers(qp, qp) { return None; }
+    Some(qp * 5)
+}
+
 /// Translate a non-success NVENC 12.1 status to its zero-based error
 /// entry and whether the driver's last message describes this failure.
 /// OOM, lock busy, need more input and encoder busy can leave stale text.

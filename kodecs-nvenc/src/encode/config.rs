@@ -243,6 +243,9 @@ impl Rate {
 }
 
 /// Bounds on the quantizer of every picture. Without one, NVENC picks.
+///
+/// For [`Codec::Av1`], configured 1..=51 bounds map linearly by 5× onto AV1's 0..=255 quantizer
+/// index (`5..=255`). Leaving [`Qp::default`] unset lets NVENC use the full AV1 range.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Qp {
 	min: Option<QpValue>,
@@ -278,11 +281,18 @@ impl Qp {
 		self.max
 	}
 
-	fn apply(self, rc: &mut NV_ENC_RC_PARAMS) {
-		let every = |qp: QpValue| NV_ENC_QP {
-			qpInterP: qp.get().into(),
-			qpInterB: qp.get().into(),
-			qpIntra: qp.get().into(),
+	fn apply(self, codec: Codec, rc: &mut NV_ENC_RC_PARAMS) {
+		let scale = |qp: QpValue| match codec {
+			Codec::Av1 => crate::api::av1_qp(qp.get()).expect("QpValue is in 1..=51"),
+			Codec::H264(_) | Codec::H265 => qp.get(),
+		};
+		let every = |qp: QpValue| {
+			let value = u32::from(scale(qp));
+			NV_ENC_QP {
+				qpInterP: value,
+				qpInterB: value,
+				qpIntra: value,
+			}
 		};
 		if let Some(min) = self.min {
 			rc.set_enableMinQP(1);
@@ -450,7 +460,7 @@ pub struct Config {
 	/// With one, each picture is received before the next is submitted. More let NVENC start a picture
 	/// as soon as the last is done. Submit up to this depth, then drain with blocking
 	/// [`Encoder::receive`](super::Encoder::receive) calls. A GPU with several NVENC engines can still
-	/// split an H.265 picture between them.
+	/// split an H.265 or AV1 picture between them.
 	pub queue_depth: NonZeroUsize,
 }
 
@@ -506,7 +516,7 @@ impl Config {
 		config.rcParams.set_enableLookahead(0);
 		config.rcParams.set_enableExtLookahead(0);
 		self.rate.apply(&mut config.rcParams);
-		self.qp.apply(&mut config.rcParams);
+		self.qp.apply(self.codec, &mut config.rcParams);
 		// Every periodic keyframe is an IDR picture carrying its own parameter sets, so a decoder can
 		// start at any.
 		match self.codec {

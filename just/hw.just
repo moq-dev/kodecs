@@ -59,7 +59,8 @@ vkvideo:
 	fi
 
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
-# decode of every ITU H.264 stream in scope.
+# decode of every ITU H.264 stream in scope. Set KODECS_NVENC_REQUIRE_AV1=1 to fail loudly when
+# the host GPU is pre-Ada instead of exercising the pre-Ada AV1 refusal path.
 [doc("Test NVENC and NVDEC on NVIDIA hardware.")]
 nvidia: (fetch-tests "kodecs-nvenc")
 	#!/usr/bin/env bash

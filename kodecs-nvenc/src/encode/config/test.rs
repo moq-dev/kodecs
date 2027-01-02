@@ -137,25 +137,34 @@ fn rates_become_rate_control() {
 	assert_eq!(rc(quality()), (Mode::NV_ENC_PARAMS_RC_VBR, 0, 4_000_000, 400_000, 30));
 }
 
-/// Each bound is set alone, for every picture type.
+/// Each bound is set alone, for every picture type, scaled onto AV1's 0..=255 qindex for AV1.
 #[test]
 fn qp_bounds_are_independent() {
-	for qp in [
-		Qp::default(),
-		Qp::new(Some(20), None).unwrap(),
-		Qp::new(None, Some(40)).unwrap(),
-		Qp::new(Some(20), Some(40)).unwrap(),
-	] {
-		let mut config = config(Codec::H265, quality());
-		config.qp = qp;
-		config.check().unwrap();
-		let rc = applied(&config).rcParams;
-		let bound = |enabled, bound: NV_ENC_QP| {
-			assert_eq!((bound.qpInterP, bound.qpInterB), (bound.qpIntra, bound.qpIntra));
-			(enabled == 1).then_some(bound.qpIntra as u8)
-		};
-		assert_eq!(bound(rc.enableMinQP(), rc.minQP), qp.min().map(QpValue::get));
-		assert_eq!(bound(rc.enableMaxQP(), rc.maxQP), qp.max().map(QpValue::get));
+	for (codec, scale) in [(Codec::H265, 1u8), (Codec::Av1, 5u8)] {
+		for qp in [
+			Qp::default(),
+			Qp::new(Some(20), None).unwrap(),
+			Qp::new(None, Some(40)).unwrap(),
+			Qp::new(Some(1), Some(51)).unwrap(),
+			Qp::new(Some(20), Some(40)).unwrap(),
+		] {
+			let mut config = config(codec, quality());
+			config.qp = qp;
+			config.check().unwrap();
+			let rc = applied(&config).rcParams;
+			let bound = |enabled, bound: NV_ENC_QP| {
+				assert_eq!((bound.qpInterP, bound.qpInterB), (bound.qpIntra, bound.qpIntra));
+				(enabled == 1).then_some(bound.qpIntra as u8)
+			};
+			assert_eq!(
+				bound(rc.enableMinQP(), rc.minQP),
+				qp.min().map(|value| value.get() * scale)
+			);
+			assert_eq!(
+				bound(rc.enableMaxQP(), rc.maxQP),
+				qp.max().map(|value| value.get() * scale)
+			);
+		}
 	}
 }
 
@@ -268,6 +277,10 @@ fn oracle_config() {
 			assert_eq!(Qp::new(low, high).is_ok(), 0 < lo && lo <= hi && hi <= 51);
 		}
 	}
+	for qp in [0u8, 1, 20, 40, 51, 52, u8::MAX] {
+		let want = (1..=51).contains(&qp).then(|| qp * 5);
+		assert_eq!(crate::api::av1_qp(qp), want);
+	}
 	let mut c = config(Codec::H265, CONSTANT);
 	for width in [0, 1, 2, 1920, u32::MAX - 1, u32::MAX] {
 		for height in [0, 1, 2, 1080, u32::MAX - 1, u32::MAX] {
@@ -312,6 +325,7 @@ fn oracle_quantizers() {
 		let valid = |n| (1..=51).contains(&n);
 		assert_eq!(QualityLevel::new(low).is_ok(), valid(low));
 		assert_eq!(QpValue::new(low).is_ok(), valid(low));
+		assert_eq!(crate::api::av1_qp(low), valid(low).then(|| low * 5));
 		for high in 0..=u8::MAX {
 			assert_eq!(
 				Qp::new(Some(low), Some(high)).is_ok(),
