@@ -1,0 +1,174 @@
+//! SPA format negotiation. Do not materialize a Value tree from a peer:
+//! decode just the properties used by each parser, but check all framing.
+use crate::pod::{FRACTION, ID, INT, LONG, RECTANGLE, Leaf, leaf, object, pair, property, word};
+
+const FORMAT: u32 = 0x40003;
+const AUDIO: u32 = 0x10000;
+const VIDEO: u32 = 0x20000;
+const MODIFIER: u32 = 4;
+const FIXATION_REQUIRED: u32 = 8;
+const DONT_FIXATE: u32 = 16;
+const UNPOSITIONED: u32 = 1;
+
+fn properties(bytes: &[u8], big: bool) -> Option<&[u8]> {
+    let (kind, _, rest) = object(bytes, big)?;
+    if kind == FORMAT { Some(rest) } else { None }
+}
+
+fn id(kind: u32, body: &[u8], big: bool) -> Option<u32> {
+    let Leaf::Scalar(ID, data) = leaf(kind, body, true, big)? else { return None };
+    word(data, big)
+}
+
+/// Media type and subtype are the first occurrences of these keys.
+pub fn media(bytes: &[u8], big: bool) -> Option<(u32, u32)> {
+    let mut rest = properties(bytes, big)?;
+    let mut kind = None;
+    let mut subtype = None;
+    'props: while !rest.is_empty() {
+        let (key, _, f, tail) = property(rest, big)?;
+        rest = tail;
+        if key == 1 && kind.is_none() { kind = Some(id(f.kind, f.data, big)?); }
+        if key == 2 && subtype.is_none() { subtype = Some(id(f.kind, f.data, big)?); }
+    }
+    Some((kind?, subtype?))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Audio {
+    pub format: u32,
+    pub rate: u32,
+    pub channels: u32,
+    pub flags: u32,
+    pub position: [u32; 64],
+}
+
+fn natural(bytes: &[u8], big: bool) -> Option<u32> {
+    let n = word(bytes, big)?;
+    if n > 0x7fffffff { None } else { Some(n) }
+}
+
+fn channels_from(data: &[u8], big: bool) -> Option<[u32; 64]> {
+    let mut out = [0; 64];
+    for i in 0..64 {
+        if 4 * i >= data.len() { break; }
+        out[i] = word(data.get(4 * i..)?, big)?;
+    }
+    Some(out)
+}
+
+pub fn audio(bytes: &[u8], big: bool, format: u32, rate: u32, channels: u32) -> Option<Audio>
+    ensures { (a : _) → result ≡ Some a → (a.channels ≤ 64) × (a.flags ≤ 1) }
+{
+    let mut rest = properties(bytes, big)?;
+    let mut raw = Audio { format, rate, channels, flags: UNPOSITIONED, position: [0; 64] };
+    let mut positions = None;
+    'props: while !rest.is_empty() {
+        let (key, _, f, tail) = property(rest, big)?;
+        rest = tail;
+        if key <= AUDIO || key > AUDIO + 5 { continue; }
+        match (key - AUDIO, leaf(f.kind, f.data, true, big)?) {
+            (1, Leaf::Scalar(ID, data)) => raw.format = word(data, big)?,
+            (3, Leaf::Scalar(INT, data)) => raw.rate = natural(data, big)?,
+            (4, Leaf::Scalar(INT, data)) => raw.channels = natural(data, big)?,
+            (5, Leaf::Array(ID, data)) => positions = Some(data),
+            _ => {}
+        }
+    }
+    if raw.channels > 64 { return None; }
+    if let Some(data) = positions {
+        if data.len() == 4 * raw.channels as usize {
+            raw.flags = 0;
+            raw.position = channels_from(data, big)?;
+        }
+    }
+    Some(raw)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum AudioProperty {
+    Skip,
+    Id(u32, u32),
+    Int(u32, u32),
+    Positions(u32, usize),
+}
+
+/// At most six properties. The caller owns the public position array and
+/// the two Vecs required by its From<AudioInfoRaw> API.
+pub fn offer(format: u32, rate: u32, channels: u32, flags: u32) -> [AudioProperty; 6] {
+    let mut props = [AudioProperty::Skip; 6];
+    props[0] = AudioProperty::Id(1, 1);
+    props[1] = AudioProperty::Id(2, 1);
+    if format != 0 { props[2] = AudioProperty::Id(AUDIO + 1, format); }
+    if rate != 0 { props[3] = AudioProperty::Int(AUDIO + 3, rate); }
+    if channels != 0 {
+        props[4] = AudioProperty::Int(AUDIO + 4, channels);
+        if flags & UNPOSITIONED == 0 {
+            props[5] = AudioProperty::Positions(AUDIO + 5, channels as usize);
+        }
+    }
+    props
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Video {
+    pub flags: u32,
+    pub format: Option<u32>,
+    pub modifier: Option<u64>,
+    pub size: Option<(u32, u32)>,
+    pub framerate: Option<(u32, u32)>,
+    pub max_framerate: Option<(u32, u32)>,
+    pub views: Option<u32>,
+    pub interlace_mode: Option<u32>,
+    pub pixel_aspect_ratio: Option<(u32, u32)>,
+    pub multiview_mode: Option<u32>,
+    pub multiview_flags: Option<u32>,
+    pub chroma_site: Option<u32>,
+    pub color_range: Option<u32>,
+    pub color_matrix: Option<u32>,
+    pub transfer_function: Option<u32>,
+    pub color_primaries: Option<u32>,
+}
+
+pub fn video(bytes: &[u8], big: bool) -> Option<Video> {
+    let mut rest = properties(bytes, big)?;
+    let mut raw = Video {
+        flags: 0, format: None, modifier: None, size: None, framerate: None, max_framerate: None,
+        views: None, interlace_mode: None, pixel_aspect_ratio: None, multiview_mode: None, multiview_flags: None,
+        chroma_site: None, color_range: None, color_matrix: None, transfer_function: None, color_primaries: None,
+    };
+    'props: while !rest.is_empty() {
+        let (key, flags, f, tail) = property(rest, big)?;
+        rest = tail;
+        if key <= VIDEO || key > VIDEO + 15 { continue; }
+        let field = key - VIDEO;
+        if field == 2 {
+            raw.flags |= MODIFIER;
+            if flags & DONT_FIXATE != 0 { raw.flags |= FIXATION_REQUIRED; }
+        }
+        let Leaf::Scalar(kind, data) = leaf(f.kind, f.data, true, big)? else { continue };
+        match (field, kind) {
+            (1, ID) => raw.format = Some(word(data, big)?),
+            (2, LONG) => {
+                let (a, b) = pair(data, big)?;
+                let (hi, lo) = if big { (a, b) } else { (b, a) };
+                raw.modifier = Some((hi as u64) << 32 | lo as u64);
+            }
+            (3, RECTANGLE) => raw.size = Some(pair(data, big)?),
+            (4, FRACTION) => raw.framerate = Some(pair(data, big)?),
+            (5, FRACTION) => raw.max_framerate = Some(pair(data, big)?),
+            (6, INT) => raw.views = Some(word(data, big)?),
+            (7, ID) => raw.interlace_mode = Some(word(data, big)?),
+            (8, FRACTION) => raw.pixel_aspect_ratio = Some(pair(data, big)?),
+            (9, ID) => raw.multiview_mode = Some(word(data, big)?),
+            (10, ID) => raw.multiview_flags = Some(word(data, big)?),
+            (11, ID) => raw.chroma_site = Some(word(data, big)?),
+            (12, ID) => raw.color_range = Some(word(data, big)?),
+            (13, ID) => raw.color_matrix = Some(word(data, big)?),
+            (14, ID) => raw.transfer_function = Some(word(data, big)?),
+            (15, ID) => raw.color_primaries = Some(word(data, big)?),
+            _ => {}
+        }
+    }
+    Some(raw)
+}

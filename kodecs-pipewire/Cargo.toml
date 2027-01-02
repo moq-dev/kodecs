@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Linux PipeWire streaming, registry, and SPA types with runtime-loaded libpipewire"
 authors = ["The pipewire-rs Contributors", "Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
-exclude = ["bindgen.sh", "pipewire.h", "wrapper.h"]
+include = ["/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**", "/README.md", "/LICENSE", "/MIGRATE.md", "/CHANGELOG.md", "/examples/**", "/tests/**", "/fuzz/regressions/**"]
 
 keywords = ["pipewire", "audio", "video", "spa", "linux"]
 categories = ["multimedia", "os::linux-apis"]

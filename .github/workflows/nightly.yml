@@ -61,6 +61,7 @@ jobs:
   # The FFI crates' live tests under AddressSanitizer and LeakSanitizer, against PipeWire, ALSA's
   # null PCM, vivid, and vicodec.
   sanitize:
+    needs: mir-ready
     name: Sanitizers
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'

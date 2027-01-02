@@ -337,7 +337,10 @@
             pkgs.jq
             pkgs.release-plz
             pkgs.cargo-semver-checks
-          ] ++ snek-tools;
+          ]
+          ++ snek-tools
+          # Archive verification starts a private daemon for kodecs-pipewire.
+          ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire;
           # The offline kodecs-alsa archive tests load libasound and its PipeWire plugin.
           env = ffi-env;
           shellHook = cargo-shim;

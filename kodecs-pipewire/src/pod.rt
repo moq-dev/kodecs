@@ -1,0 +1,248 @@
+//! SPA pods are native-endian. Pass the Rust target's byte order explicitly:
+//! the verified MIR has a little-endian machine model.
+
+ghost { from native.List use get_or };
+
+pub const NONE: u32 = 1;
+pub const BOOL: u32 = 2;
+pub const ID: u32 = 3;
+pub const INT: u32 = 4;
+pub const LONG: u32 = 5;
+pub const FLOAT: u32 = 6;
+pub const DOUBLE: u32 = 7;
+pub const STRING: u32 = 8;
+pub const BYTES: u32 = 9;
+pub const RECTANGLE: u32 = 10;
+pub const FRACTION: u32 = 11;
+pub const ARRAY: u32 = 13;
+pub const OBJECT: u32 = 15;
+pub const FD: u32 = 18;
+pub const CHOICE: u32 = 19;
+
+pub fn word(bytes: &[u8], big: bool) -> Option<u32> {
+    if bytes.len() < 4 { return None; }
+    let b = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+}
+
+pub fn pair(bytes: &[u8], big: bool) -> Option<(u32, u32)> {
+    Some((word(bytes, big)?, word(bytes.get(4..)?, big)?))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Frame<'a> {
+    pub kind: u32,
+    pub data: &'a [u8],
+    pub size: usize,
+}
+
+pub fn frame(bytes: &[u8], big: bool) -> Option<Frame<'_>>
+    ensures { (f : _) → result ≡ Some f → specs.Frame (length bytes.now) (length f.data.now) f.size }
+{
+    let (len, kind) = pair(bytes, big)?;
+    let n = len as usize;
+    let end = n.checked_add(8)?;
+    let size = end.checked_add((8 - n % 8) % 8)?;
+    if size > bytes.len() { return None; }
+    Some(Frame { kind, data: bytes.get(8..end)?, size })
+}
+
+pub fn object(bytes: &[u8], big: bool) -> Option<(u32, u32, &[u8])>
+    ensures { (o : _) → result ≡ Some o → 16 + length o.2.now ≤ length bytes.now }
+{
+    let f = frame(bytes, big)?;
+    if f.kind != OBJECT { return None; }
+    let (kind, id) = pair(f.data, big)?;
+    Some((kind, id, f.data.get(8..)?))
+}
+
+/// Inspect the outer frame only. PortConfig, for example, may contain a Format object.
+pub fn property(bytes: &[u8], big: bool) -> Option<(u32, u32, Frame<'_>, &[u8])>
+    ensures { (p : _) → result ≡ Some p → 16 + length p.3.now ≤ length bytes.now }
+{
+    let (key, flags) = pair(bytes, big)?;
+    let body = bytes.get(8..)?;
+    let f = frame(body, big)?;
+    Some((key, flags, f, body.get(f.size..)?))
+}
+
+fn width(kind: u32) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (4 ≤ n) × (n ≤ 8) }
+{
+    match kind {
+        BOOL | ID | INT | FLOAT => Some(4),
+        LONG | DOUBLE | FD | RECTANGLE | FRACTION => Some(8),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Leaf<'a> {
+    Empty,
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Scalar(u32, &'a [u8]),
+    Array(u32, &'a [u8]),
+    Choice(u32, u32, Selection<'a>),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Selection<'a> {
+    Fixed(&'a [u8]),
+    Range(&'a [u8], &'a [u8], &'a [u8]),
+    Step(&'a [u8], &'a [u8], &'a [u8], &'a [u8]),
+    Enum(&'a [u8], &'a [u8]),
+    Flags(&'a [u8], &'a [u8]),
+}
+
+fn simple(kind: u32, data: &[u8], big: bool) -> Option<Leaf<'_>>
+    ensures { kind ≡ 15 → result ≡ None }
+{
+    if kind == OBJECT { return None; }
+    Some(match kind {
+        NONE if data.is_empty() => Leaf::Empty,
+        STRING => {
+            let (&nul, text) = data.split_last()?;
+            if nul != 0 || text.contains(&0) { return None; }
+            Leaf::Text(core::str::from_utf8(text).ok()?)
+        }
+        BYTES => Leaf::Bytes(data),
+        ARRAY => {
+            let (size, child) = pair(data, big)?;
+            let values = data.get(8..)?;
+            if size == 0 || size as usize != width(child)? || values.len() % size as usize != 0 { return None; }
+            Leaf::Array(child, values)
+        }
+        _ => {
+            if data.len() != width(kind)? { return None; }
+            Leaf::Scalar(kind, data)
+        }
+    })
+}
+
+/// Choices can hold only fixed-width elements. A negotiated fixed choice may
+/// also hold one array (PipeWire wraps channel positions this way).
+pub fn leaf(kind: u32, data: &[u8], fixed: bool, big: bool) -> Option<Leaf<'_>>
+    ensures { kind ≡ 15 → result ≡ None }
+{
+    if kind != CHOICE { return simple(kind, data, big); }
+    let (choice, flags) = pair(data, big)?;
+    let (size, child) = pair(data.get(8..)?, big)?;
+    let values = data.get(16..)?;
+    let n = size as usize;
+    if n == 0 || values.len() % n != 0 { return None; }
+    if fixed && choice == 0 {
+        return simple(child, values.get(..n)?, big);
+    }
+    if n != width(child)? { return None; }
+    let default = values.get(..n)?;
+    let rest = values.get(n..)?;
+    let selection = match choice {
+        0 => Selection::Fixed(default),
+        1 | 2 => {
+            let min = rest.get(..n)?;
+            let max = rest.get(n..2 * n)?;
+            if choice == 1 { Selection::Range(default, min, max) }
+            else { Selection::Step(default, min, max, rest.get(2 * n..3 * n)?) }
+        }
+        3 => Selection::Enum(default, rest),
+        4 => Selection::Flags(default, rest),
+        _ => return None,
+    };
+    Some(Leaf::Choice(child, flags, selection))
+}
+
+/// All lengths in the public API count elements or bytes, never padding.
+#[derive(Clone, Copy, Drop)]
+pub enum Shape<'a> {
+    Empty,
+    Scalar(u32),
+    Text(&'a str),
+    Bytes(usize),
+    Array(u32, usize),
+    Choice(u32, u32, u32, usize),
+    Object(u32, u32, usize),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Header {
+    pub words: [u32; 8],
+    pub used: usize,
+    pub size: usize,
+}
+
+/// The complete prefix in native words, and the space to reserve including padding.
+/// No recursive object serializer: properties must be leaves.
+pub fn header(shape: Shape<'_>, property: Option<(u32, u32)>) -> Option<Header>
+    ensures bounded { (h : _) → result ≡ Some h → property ≡ None → specs.Frame h.size (get_or h.words 0 0) h.size }
+    ensures prop { (h : _) (p : _) → result ≡ Some h → property ≡ Some p → specs.Frame h.size (8 + get_or h.words 2 0) h.size }
+    ensures prefix { (h : _) → result ≡ Some h → (h.used ≤ 8) × (4 * h.used ≤ h.size) }
+{
+    let mut words = [0u32; 8];
+    let base = if let Some((key, flags)) = property {
+        words[0] = key;
+        words[1] = flags;
+        2usize
+    } else { 0usize };
+    let (kind, used, len) = match shape {
+        Shape::Empty => (NONE, 2, 0),
+        Shape::Scalar(kind) => (kind, 2, width(kind)?),
+        Shape::Text(text) => {
+            if text.as_bytes().contains(&0) { return None; }
+            (STRING, 2, text.len().checked_add(1)?)
+        }
+        Shape::Bytes(len) => (BYTES, 2, len),
+        Shape::Array(child, count) => {
+            let n = width(child)?;
+            words[base + 2] = n as u32;
+            words[base + 3] = child;
+            (ARRAY, 4, count.checked_mul(n)?.checked_add(8)?)
+        }
+        Shape::Choice(child, choice, flags, count) => {
+            let n = width(child)?;
+            words[base + 2] = choice;
+            words[base + 3] = flags;
+            words[base + 4] = n as u32;
+            words[base + 5] = child;
+            (CHOICE, 6, count.checked_mul(n)?.checked_add(16)?)
+        }
+        Shape::Object(kind, id, bytes) => {
+            if base != 0 || bytes % 8 != 0 { return None; }
+            words[2] = kind;
+            words[3] = id;
+            (OBJECT, 4, bytes.checked_add(8)?)
+        }
+    };
+    if len > u32::MAX as usize { return None; }
+    words[base] = len as u32;
+    words[base + 1] = kind;
+    let size = len.checked_add(8 + 4 * base)?.checked_add((8 - len % 8) % 8)?;
+    Some(Header { words, used: used + base, size })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Decoded<'a> {
+    Object(u32, u32, &'a [u8]),
+    Value(Leaf<'a>),
+}
+
+/// One dispatch per decoded frame, independent of its element count.
+pub fn decode(bytes: &[u8], big: bool) -> Option<(Decoded<'_>, &[u8])>
+    ensures { (p : _) → result ≡ Some p → 8 + length p.1.now ≤ length bytes.now }
+{
+    let f = frame(bytes, big)?;
+    let value = if f.kind == OBJECT {
+        let (kind, id) = pair(f.data, big)?;
+        Decoded::Object(kind, id, f.data.get(8..)?)
+    } else {
+        Decoded::Value(leaf(f.kind, f.data, false, big)?)
+    };
+    Some((value, bytes.get(f.size..)?))
+}
+
+pub fn decode_property(bytes: &[u8], big: bool) -> Option<(u32, u32, Leaf<'_>, &[u8])>
+    ensures { (p : _) → result ≡ Some p → 16 + length p.3.now ≤ length bytes.now }
+{
+    let (key, flags, f, rest) = property(bytes, big)?;
+    Some((key, flags, leaf(f.kind, f.data, false, big)?, rest))
+}

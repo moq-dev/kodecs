@@ -1,0 +1,20 @@
+//! A cursor's offsets are relative to different headers. Validate both and
+//! the complete padded image before handing a byte range to the caller.
+use crate::pod::word;
+
+pub fn bitmap(bytes: &[u8], id: u32, offset: u32, big: bool) -> Option<(usize, usize)>
+    ensures { (p : _) → result ≡ Some p → (offset + 20 ≤ p.0) × (p.0 ≤ p.1) × (p.1 ≤ length bytes.now) }
+{
+    if id == 0 || offset < 28 { return None; }
+    let image = bytes.get(offset as usize..)?;
+    let format = word(image, big)?;
+    let height = word(image.get(8..)?, big)?;
+    let stride = i32::from_le_bytes(word(image.get(12..)?, big)?.to_le_bytes());
+    let start = word(image.get(16..)?, big)?;
+    if format == 0 || start < 20 { return None; }
+    let at = (offset as usize).checked_add(start as usize)?;
+    let size = (height as usize).checked_mul(stride.unsigned_abs() as usize)?;
+    let end = at.checked_add(size)?;
+    if end > bytes.len() { return None; }
+    Some((at, end))
+}

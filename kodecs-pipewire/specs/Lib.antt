@@ -1,0 +1,38 @@
+pub mod Allows
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use List, Some, None, Option, ◌⊎◌, ◌++◌, [], ◌∷◌
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.kodecs_pipewire.types use lease-Entry
+from native.List use get_elem?
+
+-- One complete frame. Padding belongs to the frame but not its payload.
+abbrev pub Frame : (input body consumed : ℕ) → Type 0
+Frame input body consumed =
+    (8 + body ≤ consumed) × (consumed < 16 + body) × (consumed % 8 ≡ 0) × (consumed ≤ input)
+
+-- A successful lease issues exactly the next ticket and adds one live buffer.
+abbrev pub Acquired : (before after ticket next next′ : ℕ) → Type 0
+Acquired before after ticket next next′ =
+    (after ≡ before + 1) × (ticket ≡ next) × (next′ ≡ next + 1)
+
+
+abbrev pub Inserted : List lease-Entry → List lease-Entry → ℕ → ℕ → Type 0
+Inserted before after address ticket =
+    after ≡ before ++ [ record { address = address; ticket = ticket } ]
+
+abbrev pub Matched : List lease-Entry → ℕ → Option ℕ → ℕ → Type 0
+Matched entries address ticket at =
+    (entry : lease-Entry) × (get_elem? entries at ≡ Some entry)
+    × (entry.address ≡ address) × (ticket ≡ None ⊎ ticket ≡ Some entry.ticket)
+
+abbrev pub Missing : List lease-Entry → ℕ → Option ℕ → ℕ → Type 0
+Missing entries address ticket limit =
+    (at : ℕ) → at < limit → Matched entries address ticket at → ⊥
+
+-- Only the matching entry is removed, with the last element taking its place.
+abbrev pub Released : List lease-Entry → List lease-Entry → ℕ → Option ℕ → Type 0
+Released before after address ticket =
+    (at : ℕ) × (entry : lease-Entry) × (get_elem? before at ≡ Some entry)
+    × (entry.address ≡ address) × (ticket ≡ None ⊎ ticket ≡ Some entry.ticket)
+    × (after ≡ swap_remove before at entry)

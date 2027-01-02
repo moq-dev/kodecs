@@ -1,163 +1,139 @@
-use super::{CanonicalFixedSizedPod as Fixed, ChoiceValue, Value, ValueArray, frame::Codec, frame::invalid};
-use crate::spa::{
-	sys,
-	utils::{Choice, ChoiceEnum},
+use super::{
+	CanonicalFixedSizedPod as Fixed, ChoiceValue, Value, ValueArray,
+	frame::{Codec, Word, invalid, oom},
 };
-use std::io::Result;
-fn word(out: &mut Vec<u8>, value: u32) {
-	out.extend(value.to_ne_bytes());
+use crate::{
+	api::{self, Header, Shape},
+	spa::{
+		sys,
+		utils::{Choice, ChoiceEnum},
+	},
+};
+use std::io::{Result, Write};
+
+/// Grow the final aligned buffer, zeroing padding and string terminators.
+fn append(words: &mut Vec<Word>, count: usize) -> Result<&mut [u8]> {
+	let start = words.len();
+	let end = start.checked_add(count).ok_or_else(invalid)?;
+	words.try_reserve(count).map_err(oom)?;
+	words.resize(end, Word([0; 8]));
+	Ok(bytes_mut(words.get_mut(start..).ok_or_else(invalid)?))
 }
-fn array<T: Fixed + Codec>(out: &mut Vec<u8>, values: &[T]) {
-	word(out, T::SIZE as u32);
-	word(out, T::TYPE);
-	for value in values {
-		value.encode(out);
+
+fn bytes_mut(added: &mut [Word]) -> &mut [u8] {
+	// SAFETY: Word is exactly eight initialized bytes with no padding. The
+	// exclusive borrow ends before the next append can move the allocation.
+	unsafe { std::slice::from_raw_parts_mut(added.as_mut_ptr().cast(), size_of_val(added)) }
+}
+
+fn prefix(mut out: &mut [u8], header: Header) -> Result<&mut [u8]> {
+	for word in header.words.get(..header.used).ok_or_else(invalid)? {
+		out.write_all(&word.to_ne_bytes())?;
 	}
+	Ok(out)
 }
-fn choice<T: Fixed + Codec>(out: &mut Vec<u8>, choice: &Choice<T>) {
+
+/// An optional property prefix is reserved and written together with its value's header.
+type Destination<'a> = (&'a mut Vec<Word>, Option<(u32, u32)>);
+
+fn begin<'a>((out, property): Destination<'a>, shape: Shape<'_>) -> Result<&'a mut [u8]> {
+	let header = api::header(shape, property).ok_or_else(invalid)?;
+	prefix(append(out, header.size / 8)?, header)
+}
+
+fn scalar<T: Fixed + Codec>(out: Destination<'_>, value: T) -> Result<()> {
+	value.encode(&mut begin(out, Shape::Scalar(T::TYPE))?)
+}
+
+fn array<T: Fixed + Codec>(out: Destination<'_>, values: &[T]) -> Result<()> {
+	let mut data = begin(out, Shape::Array(T::TYPE, values.len()))?;
+	for value in values {
+		value.encode(&mut data)?;
+	}
+	Ok(())
+}
+
+fn choice<T: Fixed + Codec>(out: Destination<'_>, choice: &Choice<T>) -> Result<()> {
 	use ChoiceEnum::*;
-	let kind = match choice.1 {
-		None(_) => sys::SPA_CHOICE_None,
-		Range { .. } => sys::SPA_CHOICE_Range,
-		Step { .. } => sys::SPA_CHOICE_Step,
-		Enum { .. } => sys::SPA_CHOICE_Enum,
-		Flags { .. } => sys::SPA_CHOICE_Flags,
-	};
-	word(out, kind);
-	word(out, choice.0.bits());
-	word(out, T::SIZE as u32);
-	word(out, T::TYPE);
-	match &choice.1 {
-		None(v) => v.encode(out),
-		Range { default, min, max } => {
-			for v in [default, min, max] {
-				v.encode(out)
-			}
-		}
+	let (kind, default, rest): (_, _, &[T]) = match &choice.1 {
+		None(v) => (sys::SPA_CHOICE_None, v, &[]),
+		Range { default, min, max } => (sys::SPA_CHOICE_Range, default, &[*min, *max]),
 		Step {
 			default,
 			min,
 			max,
 			step,
-		} => {
-			for v in [default, min, max, step] {
-				v.encode(out)
-			}
+		} => (sys::SPA_CHOICE_Step, default, &[*min, *max, *step]),
+		Enum { default, alternatives } => (sys::SPA_CHOICE_Enum, default, alternatives),
+		Flags { default, flags } => (sys::SPA_CHOICE_Flags, default, flags),
+	};
+	let count = rest.len().checked_add(1).ok_or_else(invalid)?;
+	let mut data = begin(out, Shape::Choice(T::TYPE, kind, choice.0.bits(), count))?;
+	default.encode(&mut data)?;
+	for value in rest {
+		value.encode(&mut data)?;
+	}
+	Ok(())
+}
+
+// All three public enums have the same fixed-width variants.
+macro_rules! fixed {
+	($ty:ident, $v:expr, $func:ident, $out:expr, $($name:ident),+) => {
+		match $v { $($ty::$name(v) => $func($out, v),)+ }
+	};
+}
+
+fn leaf(out: Destination<'_>, value: &Value) -> Result<()> {
+	match value {
+		Value::None => {
+			begin(out, Shape::Empty)?;
+			Ok(())
 		}
-		Enum {
-			default,
-			alternatives: vs,
-		}
-		| Flags { default, flags: vs } => {
-			default.encode(out);
-			for v in vs {
-				v.encode(out)
-			}
-		}
+		Value::String(s) => begin(out, Shape::Text(s))?.write_all(s.as_bytes()),
+		Value::Bytes(b) => begin(out, Shape::Bytes(b.len()))?.write_all(b),
+		Value::Object(_) => Err(invalid()),
+		Value::Bool(v) => scalar(out, *v),
+		Value::Int(v) => scalar(out, *v),
+		Value::Long(v) => scalar(out, *v),
+		Value::Id(v) => scalar(out, *v),
+		Value::Fraction(v) => scalar(out, *v),
+		Value::Rectangle(v) => scalar(out, *v),
+		Value::Float(v) => scalar(out, *v),
+		Value::Double(v) => scalar(out, *v),
+		Value::Fd(v) => scalar(out, *v),
+		Value::ValueArray(v) => fixed!(
+			ValueArray, v, array, out, Bool, Int, Long, Id, Fraction, Rectangle, Float, Double, Fd
+		),
+		Value::Choice(v) => fixed!(
+			ChoiceValue,
+			v,
+			choice,
+			out,
+			Bool,
+			Int,
+			Long,
+			Id,
+			Fraction,
+			Rectangle,
+			Float,
+			Double,
+			Fd
+		),
 	}
 }
-/// Append one native-endian frame, padded to eight bytes.
-pub(super) fn frame(out: &mut Vec<u8>, value: &Value) -> Result<()> {
-	let start = out.len();
-	out.extend([0; 8]);
-	let kind = match value {
-		Value::None => sys::SPA_TYPE_None,
-		Value::String(s) => {
-			if s.as_bytes().contains(&0) {
-				return Err(invalid());
-			}
-			out.extend(s.as_bytes());
-			out.push(0);
-			sys::SPA_TYPE_String
+
+pub(super) fn frame(value: &Value) -> Result<Vec<Word>> {
+	let mut out = Vec::new();
+	if let Value::Object(o) = value {
+		append(&mut out, 2)?;
+		for p in &o.properties {
+			leaf((&mut out, Some((p.key, p.flags.bits()))), &p.value)?;
 		}
-		Value::Bytes(b) => {
-			out.extend(b);
-			sys::SPA_TYPE_Bytes
-		}
-		Value::Object(o) => {
-			word(out, o.type_);
-			word(out, o.id);
-			for p in &o.properties {
-				if matches!(p.value, Value::Object(_)) {
-					return Err(invalid());
-				}
-				word(out, p.key);
-				word(out, p.flags.bits());
-				frame(out, &p.value)?;
-			}
-			sys::SPA_TYPE_Object
-		}
-		Value::Bool(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Bool
-		}
-		Value::Int(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Int
-		}
-		Value::Long(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Long
-		}
-		Value::Id(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Id
-		}
-		Value::Fraction(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Fraction
-		}
-		Value::Rectangle(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Rectangle
-		}
-		Value::Float(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Float
-		}
-		Value::Double(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Double
-		}
-		Value::Fd(v) => {
-			v.encode(out);
-			sys::SPA_TYPE_Fd
-		}
-		Value::ValueArray(v) => {
-			match v {
-				ValueArray::Bool(v) => array(out, v),
-				ValueArray::Int(v) => array(out, v),
-				ValueArray::Long(v) => array(out, v),
-				ValueArray::Id(v) => array(out, v),
-				ValueArray::Fraction(v) => array(out, v),
-				ValueArray::Rectangle(v) => array(out, v),
-				ValueArray::Float(v) => array(out, v),
-				ValueArray::Double(v) => array(out, v),
-				ValueArray::Fd(v) => array(out, v),
-			}
-			sys::SPA_TYPE_Array
-		}
-		Value::Choice(v) => {
-			match v {
-				ChoiceValue::Bool(v) => choice(out, v),
-				ChoiceValue::Int(v) => choice(out, v),
-				ChoiceValue::Long(v) => choice(out, v),
-				ChoiceValue::Id(v) => choice(out, v),
-				ChoiceValue::Fraction(v) => choice(out, v),
-				ChoiceValue::Rectangle(v) => choice(out, v),
-				ChoiceValue::Float(v) => choice(out, v),
-				ChoiceValue::Double(v) => choice(out, v),
-				ChoiceValue::Fd(v) => choice(out, v),
-			}
-			sys::SPA_TYPE_Choice
-		}
-	};
-	// `out` holds `start` bytes, then this frame's header, then its body.
-	let (_, frame) = out.split_at_mut_checked(start).ok_or_else(invalid)?;
-	let (header, body) = frame.split_first_chunk_mut::<8>().ok_or_else(invalid)?;
-	let len = u32::try_from(body.len()).map_err(|_| invalid())?;
-	header[..4].copy_from_slice(&len.to_ne_bytes());
-	header[4..].copy_from_slice(&kind.to_ne_bytes());
-	out.resize(out.len().checked_next_multiple_of(8).ok_or_else(invalid)?, 0);
-	Ok(())
+		let body = out.get(2..).ok_or_else(invalid)?;
+		let header = api::header(Shape::Object(o.type_, o.id, size_of_val(body)), None).ok_or_else(invalid)?;
+		prefix(bytes_mut(&mut out), header)?;
+	} else {
+		leaf((&mut out, None), value)?;
+	}
+	Ok(out)
 }

@@ -1,0 +1,22 @@
+[rs]
+no-interp-reason = "Cargo and Miri compare the generated core with SPA wire fixtures and the lease model."
+test-32bit = true
+targets = ["host", "asan", "armv7"]
+exports = [
+  "kodecs_pipewire::format::media",
+  "kodecs_pipewire::format::video",
+  "kodecs_pipewire::format::audio",
+  "kodecs_pipewire::format::offer",
+  "kodecs_pipewire::lease::impl-Leases::new",
+  "kodecs_pipewire::lease::impl-Leases::acquire",
+  "kodecs_pipewire::lease::impl-Leases::release",
+  "kodecs_pipewire::lease::impl-Leases::count",
+  "kodecs_pipewire::pod::frame",
+  "kodecs_pipewire::pod::object",
+  "kodecs_pipewire::pod::property",
+  "kodecs_pipewire::pod::leaf",
+  "kodecs_pipewire::pod::decode",
+  "kodecs_pipewire::pod::decode_property",
+  "kodecs_pipewire::meta::bitmap",
+  "kodecs_pipewire::pod::header",
+]

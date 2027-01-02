@@ -1,0 +1,75 @@
+//! Only the loop owns this table. An address is an identity, never a pointer to dereference.
+
+#[derive(Clone, Copy, Drop)]
+struct Entry {
+    address: usize,
+    ticket: u64,
+}
+
+#[derive(Drop)]
+pub struct Leases {
+    next: u64,
+    live: Vec<Entry>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Refused {
+    Busy,
+    Exhausted,
+    OutOfMemory,
+}
+
+impl Leases {
+    pub fn new() -> Leases
+        ensures { (result.next ≡ 0) × (length result.live ≡ 0) }
+    {
+        Leases { next: 0, live: Vec::new() }
+    }
+
+    pub fn count(&self) -> usize
+        ensures { result ≡ length self.now.live }
+    {
+        self.live.len()
+    }
+
+    fn find(&self, address: usize, ticket: Option<u64>) -> Option<usize>
+        ensures found { (i : _) → result ≡ Some i → specs.Matched self.now.live address ticket i }
+        ensures inside { (i : _) → result ≡ Some i → i < length self.now.live }
+        ensures missed { result ≡ None → specs.Missing self.now.live address ticket (length self.now.live) }
+    {
+        'entries: for i in 0..self.live.len() {
+            let entry = self.live[i];
+            if entry.address == address && (ticket.is_none() || ticket == Some(entry.ticket)) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn acquire(&mut self, address: usize) -> Result<u64, Refused>
+        ensures added { (t : _) → result ≡ Ok t → specs.Acquired (length self.old.live) (length self.new.live) t self.old.next self.new.next }
+        ensures fresh { (t : _) → result ≡ Ok t → specs.Missing self.old.live address None (length self.old.live) }
+        ensures appended { (t : _) → result ≡ Ok t → specs.Inserted self.old.live self.new.live address t }
+        ensures kept { (e : _) → result ≡ Err e → self.new ≡ self.old }
+    {
+        if self.find(address, None).is_some() { return Err(Refused::Busy); }
+        let ticket = self.next;
+        let next = ticket.checked_add(1).ok_or(Refused::Exhausted)?;
+        self.live.try_push(Entry { address, ticket }).map_err(|_| Refused::OutOfMemory)?;
+        self.next = next;
+        Ok(ticket)
+    }
+
+    /// Removal revokes the current occupant. A return must also match its generation.
+    pub fn release(&mut self, address: usize, ticket: Option<u64>) -> bool
+        ensures matched { result ≡ true → specs.Released self.old.live self.new.live address ticket }
+        ensures missed { result ≡ false → specs.Missing self.old.live address ticket (length self.old.live) }
+        ensures removed { result ≡ true → length self.new.live + 1 ≡ length self.old.live }
+        ensures stale { result ≡ false → self.new ≡ self.old }
+        ensures next { self.new.next ≡ self.old.next }
+    {
+        let Some(i) = self.find(address, ticket) else { return false };
+        self.live.swap_remove(i);
+        true
+    }
+}

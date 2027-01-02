@@ -155,3 +155,58 @@ fn inline_cursor_and_crop() {
 	assert_eq!(regions.len(), 1);
 	assert_eq!(regions[0].region.size.width, 640);
 }
+
+#[test]
+fn typed_errors_and_atomic_format_updates() {
+	let words = |w: &[u32]| w.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>();
+	let format = SpaTypes::ObjectParamFormat.as_raw();
+	let rate = F::AudioRate.as_raw();
+	let channels = F::AudioChannels.as_raw();
+	// A valid rate followed by an invalid channel count. An error must not commit the rate.
+	let bytes = words(&[56, 15, format, 3, rate, 0, 4, 4, 48000, 0, channels, 0, 4, 4, 65, 0]);
+	let mut audio = AudioInfoRaw::new();
+	audio.set_rate(8000);
+	let before = audio;
+	let pod = PodBuf::from_bytes(&bytes).unwrap();
+	assert_eq!(audio.parse(&pod).unwrap_err().raw_os_error(), libc::EINVAL);
+	assert_eq!(audio, before);
+
+	// A malformed fixed choice, with a partial trailing element after its default.
+	let bytes = words(&[48, 15, format, 3, rate, 0, 21, 19, 0, 0, 4, 4, 48000, 0]);
+	let pod = PodBuf::from_bytes(&bytes).unwrap();
+	assert_eq!(audio.parse(&pod).unwrap_err().raw_os_error(), libc::EINVAL);
+	assert_eq!(audio, before);
+	assert_eq!(
+		PodDeserializer::deserialize_any_from(&bytes).unwrap_err().kind(),
+		std::io::ErrorKind::InvalidData
+	);
+
+	// Framing a nested object never decodes it. Other properties are still readable.
+	let nested = words(&[56, 15, format, 3, 123, 0, 8, 15, format, 3, rate, 0, 4, 4, 48000, 0]);
+	let pod = PodBuf::from_bytes(&nested).unwrap();
+	let object = pod.as_object().unwrap();
+	assert!(object.find_prop(Id(123)).unwrap().value().is_err());
+	assert_eq!(object.find_prop(Id(rate)).unwrap().value().unwrap(), Value::Int(48000));
+	audio.parse(&pod).unwrap();
+	assert_eq!(audio.rate(), 48000);
+	assert!(PodDeserializer::deserialize_any_from(&nested).is_err());
+
+	// The owned decoder accepts any address. A borrowed pod must be aligned.
+	let mut shifted = [0; 80];
+	let start = shifted.as_ptr().align_offset(8) + 1;
+	shifted[start..start + bytes.len()].copy_from_slice(&bytes);
+	assert!(Pod::from_bytes(&shifted[start..]).is_none());
+	assert!(PodBuf::from_bytes(&shifted[start..]).is_some());
+}
+
+#[test]
+fn cursor_sizes_do_not_wrap() {
+	for (stride, height, expected) in [(-4i32, 2, Some(8)), (i32::MIN, 2, None), (4, u32::MAX, None)] {
+		let bytes: Vec<_> = [1, 0, 0, 0, 0, 0, 28, 1, 1, height, stride as u32, 20, 0, 0]
+			.into_iter()
+			.flat_map(u32::to_ne_bytes)
+			.collect();
+		let cursor = meta::MetaCursor::from_bytes(&bytes).unwrap();
+		assert_eq!(cursor.bitmap().map(|(_, bitmap)| bitmap.len()), expected);
+	}
+}

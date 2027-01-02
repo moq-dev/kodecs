@@ -321,12 +321,13 @@ set -eu
 [[ $XDG_CACHE_HOME == "$HOME/cache" ]]
 case "$*" in
     "miri --version") echo miri ;;
-    "miri setup --print-sysroot --target x86_64-unknown-linux-gnu")
-        dir=$MIRI_SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu
+    "miri setup --print-sysroot --target "*)
+        dir=$MIRI_SYSROOT/lib/rustlib/$5
         [[ ! -e $dir/partial ]]
         mkdir -p "$dir"
         if [[ $MODE != incomplete ]]; then touch "$dir/.rustc-build-sysroot-hash"; fi
         if [[ $MODE == wrong ]]; then echo elsewhere; else echo "$MIRI_SYSROOT"; fi ;;
+    "miri test "*armv7-unknown-linux-gnueabihf) echo "$MIRI_SYSROOT" >> "$HOME/narrow" ;;
     "miri test "*) echo "$MIRI_SYSROOT" >> "$HOME/tested" ;;
     *) exit 1 ;;
 esac
@@ -359,13 +360,14 @@ exec "$@"
             (host / ".rustc-build-sysroot-hash").unlink()
             (host / "partial").touch()
             sibling = targets / "armv7-unknown-linux-gnueabihf"
-            sibling.mkdir()
+            self.assertTrue(sibling.is_dir())
             (sibling / "keep").touch()
             run("first", "incomplete")
             run("first", "wrong")
             run("first")
             run("second")
             self.assertTrue((sibling / "keep").exists())
+            self.assertEqual((root / "narrow").read_text(), tested.read_text())
             one, repeated, other = tested.read_text().splitlines()
             self.assertEqual(one, repeated)
             self.assertNotEqual(one, other)

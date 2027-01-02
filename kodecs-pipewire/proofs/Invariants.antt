@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_pipewire.crate.given use format-media-given, format-audio-given, format-video-given
+from RattleGenerated.Prelude use length, ⊤, ◌≤◌
+from Rattle.kodecs_pipewire.crate.given use lease-impl-Leases-find-given
+from Rattle.kodecs_pipewire.specs use Missing
+
+abbrev pub lease-impl-Leases-find {𝓁} : lease-impl-Leases-find-given {𝓁, _}
+lease-impl-Leases-find = record {
+  entries = λ now. Missing now.args.self.now.live now.args.address now.args.ticket now.i;
+}
+
+-- Every property consumes at least a key/flags pair and an eight-byte frame.
+abbrev pub format-media {𝓁} : format-media-given {𝓁, _}
+format-media = record {
+  props = λ _. ⊤;
+  props-measure = λ now. length now.rest;
+}
+
+abbrev pub format-audio {𝓁} : format-audio-given {𝓁, _}
+format-audio = record {
+  props = λ now. now.raw.flags ≤ 1;
+  props-measure = λ now. length now.rest;
+}
+
+abbrev pub format-video {𝓁} : format-video-given {𝓁, _}
+format-video = record {
+  props = λ _. ⊤;
+  props-measure = λ now. length now.rest;
+}

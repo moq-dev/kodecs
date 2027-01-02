@@ -210,7 +210,17 @@ fn encode(value: &Value) -> Vec<u8> {
 }
 
 thread_local! {
+	#[cfg(test)]
+	static FAIL_AT: Cell<Option<usize>> = const { Cell::new(None) };
 	static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Refuse this thread's nth allocation, also covering realloc through GlobalAlloc's default.
+#[cfg(test)]
+pub(crate) fn refuse<T>(n: usize, run: impl FnOnce() -> T) -> (bool, T) {
+	FAIL_AT.set(Some(n));
+	let result = run();
+	(FAIL_AT.replace(None).is_none(), result)
 }
 
 /// A global allocator that forwards to [`System`] and tracks the live and peak bytes of threads
@@ -221,6 +231,17 @@ pub struct Counting;
 // recursively and isolates concurrent tests on other threads.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+		#[cfg(test)]
+		if FAIL_AT
+			.try_with(|at| {
+				let Some(left) = at.get() else { return false };
+				at.set(left.checked_sub(1));
+				left == 0
+			})
+			.unwrap_or(false)
+		{
+			return std::ptr::null_mut();
+		}
 		// SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
 		let ptr = unsafe { System.alloc(layout) };
 		if !ptr.is_null() {

@@ -32,7 +32,7 @@ These parts no longer follow upstream, so read its changes to them and apply any
   until it drops, and the channel is an eventfd.
 - **Stream buffers** (`stream`, `buffer`, `spa/buffer`): dequeued only in `process`, and kept past it
   only as a `Lease`.
-- **PODs** (`spa/pod`, `spa/param/format_utils.rs`): written in Rust over byte slices.
+- **PODs**: Rattle checks lengths, padding, nesting, typed payloads and format negotiation. Rust owns the aligned storage and public values. The lease table and cursor image bounds also run in Rattle. Git builds use the pinned development shell. The published crate contains generated Rust and builds with Cargo alone.
 - **Loading** (`loader.rs`): `libpipewire` is opened at runtime.
 
 Only regenerating the checked-in FFI definitions requires PipeWire development headers and bindgen. Run `bindgen.sh` with the include directory holding `spa-0.2` and `pipewire-0.3`.

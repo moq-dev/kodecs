@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
 	Error,
+	api::{Leases, Refused},
 	channel::{Receiver, Sender, channel},
 	spa::buffer::{Chunk, Data, DataFlags, DataType},
 	sys::pw_buffer,
@@ -118,40 +119,53 @@ impl Plane {
 
 /// Names one lease for its stream's lifetime, unlike its buffer, whose address the next pool reuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ticket(u64);
+pub(crate) struct Ticket {
+	generation: u64,
+	// Carry the original pointer and its provenance back to the loop. The
+	// table uses only its address, and never reconstructs a pointer from it.
+	buffer: NonNull<pw_buffer>,
+}
+
+// SAFETY: a ticket is opaque off-loop. Only the owning loop can reclaim it,
+// and only after matching both the generation and the still-live address.
+unsafe impl Send for Ticket {}
+// SAFETY: sharing a ticket never gives access to the pointee.
+unsafe impl Sync for Ticket {}
 
 /// The leases out on one stream's buffers.
 ///
 /// Only the stream's thread touches this. A dropped [`Lease`] sends its [`Ticket`] to the
 /// receiver [`new`](Self::new) returns, which that thread passes to [`reclaim`](Self::reclaim).
 pub(crate) struct Pool {
-	state: RefCell<State>,
+	state: RefCell<Leases>,
 	returns: Sender<Ticket>,
-}
-
-#[derive(Default)]
-struct State {
-	next: u64,
-	/// The buffers out and not removed since, at most one entry each.
-	leased: Vec<(Ticket, NonNull<pw_buffer>)>,
 }
 
 impl Pool {
 	pub(crate) fn new() -> Result<(Self, Receiver<Ticket>), Error> {
 		let (returns, returned) = channel()?;
-		let state = RefCell::default();
+		let state = RefCell::new(Leases::new());
 		Ok((Self { state, returns }, returned))
 	}
 
 	/// Lease a dequeued buffer, which its caller must no longer queue once this succeeds.
 	pub(super) fn lease(&self, buffer: NonNull<pw_buffer>, datas: &[Data]) -> Result<Lease, Error> {
-		let planes = datas.iter().map(Plane::new).collect::<Result<_, _>>()?;
-		let mut state = self.state.borrow_mut();
-		debug_assert!(state.leased.iter().all(|&(_, leased)| leased != buffer));
-		let ticket = Ticket(state.next);
-		// Never repeats: a lease a nanosecond would take centuries to wrap.
-		state.next = state.next.wrapping_add(1);
-		state.leased.push((ticket, buffer));
+		let mut planes = Vec::new();
+		planes.try_reserve_exact(datas.len()).map_err(|_| Error::NoMemory)?;
+		for data in datas {
+			planes.push(Plane::new(data)?);
+		}
+		// The last fallible step. On error the planes close and Buffer::drop queues the buffer.
+		let generation = self
+			.state
+			.borrow_mut()
+			.acquire(buffer.addr().get())
+			.map_err(|e| match e {
+				Refused::Busy => crate::spa::utils::result::Error::new(libc::EBUSY).into(),
+				Refused::Exhausted => crate::spa::utils::result::Error::new(libc::EOVERFLOW).into(),
+				Refused::OutOfMemory => Error::NoMemory,
+			})?;
+		let ticket = Ticket { generation, buffer };
 		Ok(Lease {
 			planes,
 			ticket,
@@ -161,22 +175,20 @@ impl Pool {
 
 	#[cfg(test)]
 	pub(super) fn leased(&self) -> usize {
-		self.state.borrow().leased.len()
+		self.state.borrow().count()
 	}
 
 	/// Forget a buffer libpipewire is about to free, so its lease queues nothing.
 	pub(crate) fn remove(&self, buffer: *mut pw_buffer) {
-		self.state
-			.borrow_mut()
-			.leased
-			.retain(|&(_, leased)| leased.as_ptr() != buffer);
+		self.state.borrow_mut().release(buffer.addr(), None);
 	}
 
 	/// The buffer a dropped lease gives back, still dequeued, or `None` once it was removed.
 	pub(crate) fn reclaim(&self, ticket: Ticket) -> Option<NonNull<pw_buffer>> {
-		let mut state = self.state.borrow_mut();
-		let index = state.leased.iter().position(|&(leased, _)| leased == ticket)?;
-		Some(state.leased.swap_remove(index).1)
+		self.state
+			.borrow_mut()
+			.release(ticket.buffer.addr().get(), Some(ticket.generation))
+			.then_some(ticket.buffer)
 	}
 }
 

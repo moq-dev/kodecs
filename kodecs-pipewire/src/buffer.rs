@@ -110,8 +110,10 @@ impl<D: Direction> Buffer<'_, D> {
 	/// On an output stream, dropping the lease submits the buffer with the chunks set before this.
 	///
 	/// # Errors
-	/// [`Error::SpaError`] with the errno when a descriptor cannot be duplicated, such as at
-	/// `RLIMIT_NOFILE`, which queues the buffer back at once.
+	/// Returns [`Error::NoMemory`] if the planes or lease table cannot be allocated.
+	/// Returns [`Error::SpaError`] if a descriptor cannot be duplicated, the buffer is already
+	/// leased (`EBUSY`), or the stream has exhausted its lease numbers (`EOVERFLOW`).
+	/// Every error queues the buffer back at once.
 	pub fn lease(self) -> Result<Lease, Error> {
 		let lease = self.stream.pool().lease(self.buf, self.datas())?;
 		// The lease queues it now.

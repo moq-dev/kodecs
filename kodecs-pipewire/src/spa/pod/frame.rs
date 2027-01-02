@@ -1,9 +1,16 @@
 use super::{PropertyFlags, Value, deserialize::leaf};
+use crate::api;
 use crate::spa::{
 	sys,
 	utils::{Fd, Fraction, Id, Rectangle},
 };
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Result, Write};
+
+pub(super) const BIG: bool = cfg!(target_endian = "big");
+
+pub(super) fn oom(_: std::collections::TryReserveError) -> Error {
+	ErrorKind::OutOfMemory.into()
+}
 
 pub(super) fn invalid() -> Error {
 	ErrorKind::InvalidData.into()
@@ -17,11 +24,11 @@ impl Pod {
 	/// Borrow the first complete frame, or `None` without one or if `bytes` is not eight-byte
 	/// aligned, which a `Vec<u8>` is only by chance. [`PodBuf`] always is.
 	pub fn from_bytes(bytes: &[u8]) -> Option<&Self> {
-		let (_, _, rest) = split(bytes).ok()?;
+		let size = api::frame(bytes, BIG)?.size;
 		if bytes.as_ptr().align_offset(8) != 0 {
 			return None;
 		}
-		let frame = bytes.get(..bytes.len().checked_sub(rest.len())?)?;
+		let frame = bytes.get(..size)?;
 		// Pod is transparent over the whole frame, including its padding.
 		Some(unsafe { &*(frame as *const [u8] as *const Pod) })
 	}
@@ -53,11 +60,20 @@ impl Pod {
 	/// Read the object header and property frames without decoding their values.
 	/// Returns `InvalidData` for a non-object or incomplete framing.
 	pub fn as_object(&self) -> Result<PodObject<'_>> {
-		let (kind, body, _) = split(self.as_bytes())?;
-		if kind != sys::SPA_TYPE_Object {
-			return Err(invalid());
+		let (type_, id, mut body) = api::object(self.as_bytes(), BIG).ok_or_else(invalid)?;
+		let mut properties = Vec::new();
+		while !body.is_empty() {
+			let (key, flags, frame, tail) = api::property(body, BIG).ok_or_else(invalid)?;
+			properties.try_reserve(1).map_err(oom)?;
+			properties.push(PodProp {
+				key,
+				flags: PropertyFlags::from_bits_retain(flags),
+				kind: frame.kind,
+				data: frame.data,
+			});
+			body = tail;
 		}
-		PodObject::parse(body)
+		Ok(PodObject { type_, id, properties })
 	}
 }
 
@@ -80,21 +96,21 @@ pub struct PodBuf {
 /// Eight bytes at the alignment a frame needs, which a `u64` lacks on 32-bit x86.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
-struct Word([u8; 8]);
+pub(super) struct Word(pub(super) [u8; 8]);
 
 impl PodBuf {
 	/// Serialize a value, returning `InvalidData` for strings containing NUL, nested objects, or
 	/// lengths that cannot be encoded.
 	pub fn new(value: &Value) -> Result<Self> {
-		let mut bytes = Vec::new();
-		super::serialize::frame(&mut bytes, value)?;
-		Ok(Self::copy(&bytes))
+		Ok(Self {
+			words: super::serialize::frame(value)?,
+		})
 	}
 
 	/// Copy the first complete frame of `bytes`, at any alignment, or `None` without one.
 	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-		let (_, _, rest) = split(bytes).ok()?;
-		Some(Self::copy(bytes.get(..bytes.len().checked_sub(rest.len())?)?))
+		let size = api::frame(bytes, BIG)?.size;
+		Some(Self::copy(bytes.get(..size)?))
 	}
 
 	/// Copy a whole frame, which its padding makes a multiple of eight bytes.
@@ -133,19 +149,6 @@ pub struct PodObject<'a> {
 	pub properties: Vec<PodProp<'a>>,
 }
 impl<'a> PodObject<'a> {
-	pub(super) fn parse(mut body: &'a [u8]) -> Result<Self> {
-		let type_ = word(&mut body)?;
-		let id = word(&mut body)?;
-		let mut properties = Vec::new();
-		while !body.is_empty() {
-			let key = word(&mut body)?;
-			let flags = PropertyFlags::from_bits_retain(word(&mut body)?);
-			let (kind, data, tail) = split(body)?;
-			properties.push(PodProp { key, flags, kind, data });
-			body = tail;
-		}
-		Ok(Self { type_, id, properties })
-	}
 	/// Borrow the first property with this key, or `None` if absent.
 	pub fn find_prop(&self, id: Id) -> Option<&PodProp<'a>> {
 		self.properties.iter().find(|p| p.key == id.0)
@@ -166,21 +169,12 @@ impl PodProp<'_> {
 	}
 	/// Decode the property, returning `InvalidData` for a malformed or unsupported value.
 	pub fn value(&self) -> Result<Value> {
-		leaf(self.kind, self.data)
+		leaf(api::leaf(self.kind, self.data, false, BIG).ok_or_else(invalid)?)
 	}
 	/// Decode a negotiated value after peeling off SPA's fixed-choice wrapper.
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn fixed_value(&self) -> Result<Value> {
-		if self.kind != sys::SPA_TYPE_Choice {
-			return self.value();
-		}
-		let mut body = self.data;
-		if word(&mut body)? != sys::SPA_CHOICE_None {
-			return self.value();
-		}
-		let _flags = word(&mut body)?;
-		let width = word(&mut body)? as usize;
-		let kind = word(&mut body)?;
-		leaf(kind, body.get(..width).ok_or_else(invalid)?)
+		leaf(api::leaf(self.kind, self.data, true, BIG).ok_or_else(invalid)?)
 	}
 }
 
@@ -188,14 +182,6 @@ pub(super) fn word(input: &mut &[u8]) -> Result<u32> {
 	let (bytes, rest) = input.split_first_chunk().ok_or_else(invalid)?;
 	*input = rest;
 	Ok(u32::from_ne_bytes(*bytes))
-}
-
-pub(super) fn split(mut input: &[u8]) -> Result<(u32, &[u8], &[u8])> {
-	let len = word(&mut input)? as usize;
-	let kind = word(&mut input)?;
-	let (body, rest) = input.split_at_checked(len).ok_or_else(invalid)?;
-	let rest = rest.get((len.wrapping_neg() & 7)..).ok_or_else(invalid)?;
-	Ok((kind, body, rest))
 }
 
 /// Fixed-width values that SPA can place in an array or choice.
@@ -235,7 +221,7 @@ pub trait Sealed {}
 /// Element body codec, kept off [`CanonicalFixedSizedPod`] so generic callers cannot reach it.
 pub(super) trait Codec: Sized {
 	/// Append one element body without a header or padding.
-	fn encode(self, out: &mut Vec<u8>);
+	fn encode(self, out: &mut &mut [u8]) -> Result<()>;
 	/// Decode one element body, returning an error for invalid input.
 	fn decode(input: &[u8]) -> Result<Self>;
 }
@@ -248,9 +234,9 @@ macro_rules! scalar {
 		}
 		impl Sealed for $ty {}
 		impl Codec for $ty {
-			fn encode(self, out: &mut Vec<u8>) {
+			fn encode(self, out: &mut &mut [u8]) -> Result<()> {
 				let raw: $raw = ($pack)(self);
-				out.extend(raw.to_ne_bytes());
+				out.write_all(&raw.to_ne_bytes())
 			}
 			fn decode(input: &[u8]) -> Result<Self> {
 				let raw = <$raw>::from_ne_bytes(input.try_into().map_err(|_| invalid())?);
@@ -274,9 +260,9 @@ macro_rules! pair {
 		}
 		impl Sealed for $ty {}
 		impl Codec for $ty {
-			fn encode(self, out: &mut Vec<u8>) {
-				out.extend(self.$a.to_ne_bytes());
-				out.extend(self.$b.to_ne_bytes());
+			fn encode(self, out: &mut &mut [u8]) -> Result<()> {
+				out.write_all(&self.$a.to_ne_bytes())?;
+				out.write_all(&self.$b.to_ne_bytes())
 			}
 			fn decode(mut input: &[u8]) -> Result<Self> {
 				if input.len() != 8 {

@@ -63,20 +63,19 @@ impl<'a> MetaCursor<'a> {
 	/// Borrow the bitmap with its header, or return `None` for absent or out-of-bounds image data.
 	/// The slice spans the absolute byte stride times the height, including row padding.
 	pub fn bitmap(&self) -> Option<(MetaBitmap, &'a [u8])> {
-		let offset = self.header.bitmap_offset as usize;
-		if self.header.id == 0 || offset < size_of::<MetaCursorHeader>() {
-			return None;
-		}
-		let bytes = self.bytes.get(offset..)?;
-		bytes.get(..size_of::<MetaBitmap>())?;
-		// Like the cursor header, this header contains only integers.
+		let (start, end) = crate::api::bitmap(
+			self.bytes,
+			self.header.id,
+			self.header.bitmap_offset,
+			cfg!(target_endian = "big"),
+		)?;
+		let bytes = self
+			.bytes
+			.get(self.header.bitmap_offset as usize..)?
+			.get(..size_of::<MetaBitmap>())?;
+		// SAFETY: the checked header contains only integers. SPA permits unaligned metadata.
 		let image = unsafe { bytes.as_ptr().cast::<MetaBitmap>().read_unaligned() };
-		let start = image.offset as usize;
-		if image.format == 0 || start < size_of::<MetaBitmap>() {
-			return None;
-		}
-		let len = (image.stride.unsigned_abs() as usize).checked_mul(image.size.height as usize)?;
-		Some((image, bytes.get(start..)?.get(..len)?))
+		Some((image, self.bytes.get(start..end)?))
 	}
 }
 

@@ -746,10 +746,10 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa | kodecs-mediacodec) targets+=("${widths[@]}") ;;
-			kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
+			kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
 				kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
-				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
+				kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
@@ -957,7 +957,11 @@ miri-crates *crates:
 					--skip state::test::a_silent --skip state::test::a_slow
 				;;
 			# The fuzz regression replay reads its inputs from disk, which isolation refuses.
-			kodecs-pipewire) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-pipewire ;;
+			kodecs-pipewire)
+				for target in "${widths[@]}"; do
+					MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-pipewire --target "$target"
+				done
+				;;
 			kodecs-vaapi)
 				# The mocked display opens /dev/null, which isolation refuses. Miri runs a binary's
 				# tests one at a time, so split them. Intentional leaks run separately with

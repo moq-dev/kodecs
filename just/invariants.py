@@ -21,7 +21,7 @@ UNCERTIFIED = {
 ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-mediafoundation"}
 
 # Rattle crates that allocate only in the items they name, so their root entry stays no_more.
-ROOT_NO_MORE = {"kodecs-opus", "kodecs-videotoolbox", "kodecs-yuv", "rattle/rbsp"}
+ROOT_NO_MORE = {"kodecs-opus", "kodecs-pipewire", "kodecs-videotoolbox", "kodecs-yuv", "rattle/rbsp"}
 
 # Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
 # `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.

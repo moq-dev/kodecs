@@ -31,6 +31,11 @@ flag structs is an intentional `0.x` breaking change marked `!`.)
      directly via Rattle `#[repr(C)]` vtable structs + indirect `extern "C" fn`
      pointers (`kixel-ai/rattle#240`), with every foreign symbol declared in
      `imports.axioms` and zero build-time C compilation.
+   - Move `keys.rs` and `permissions.rs` with the C string and bitflag types
+     that expose them. Phase 1 kept the public constants in Rust to avoid
+     duplicating tables across the language boundary. Retire the remaining
+     Rust SPA value conversions, range accessors and C record views with
+     those public types.
    - Replace `bitflags!` public types with native Rattle flag structs with
      identical bit values (marking the PR `!` for `0.x`), delete
      `kodecs-pipewire/src/*.rs`, and remove `libc`, `libloading`, and
@@ -45,10 +50,6 @@ flag structs is an intentional `0.x` breaking change marked `!`.)
 ## Hosts
 
 - linux - run `just rattle-prove`, `just ci`, `just test-host`, `just pipewire-1_0`, `just sanitize`, `just semver`, and `just rattle-package`.
-
-## Required
-
-- [kodecs-pipewire-spa-and-lease](/quest/m2/hw-portable-cores/kodecs-pipewire-spa-and-lease.md) - extracts SPA pod wire codec, format params, keys, and buffer-lease state into `.rt` first
 
 ## Waiting
 

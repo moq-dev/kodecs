@@ -1,0 +1,7 @@
+#![total]
+#![never_panics]
+pub mod format;
+pub mod lease;
+pub mod meta;
+pub mod pod;
+fn main() -> u8 { 0 }

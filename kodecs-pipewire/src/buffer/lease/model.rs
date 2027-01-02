@@ -285,3 +285,22 @@ fn lease_owns_its_descriptors_and_layout() {
 	reader.read_exact(&mut bytes).unwrap();
 	assert_eq!(&bytes, b"frame");
 }
+
+#[test]
+fn refused_lease_leaves_the_slot_and_ticket_available() {
+	let (pool, returned) = Pool::new().unwrap();
+	let mock = Mock::new();
+	let slot = NonNull::new(mock.slots[0]).unwrap();
+	let (failed, result) = crate::fuzz::refuse(0, || pool.lease(slot, &[]));
+	assert!(failed && matches!(result, Err(Error::NoMemory)));
+	assert_eq!(pool.leased(), 0);
+	let lease = pool.lease(slot, &[]).unwrap();
+	assert_eq!(lease.ticket.generation, 0);
+	assert!(pool.lease(slot, &[]).is_err());
+	assert_eq!(pool.leased(), 1);
+	drop(lease);
+	let ticket = returned.drain().pop_front().unwrap();
+	assert_eq!(pool.reclaim(ticket), Some(slot));
+	assert_eq!(pool.reclaim(ticket), None);
+	assert_eq!(pool.leased(), 0);
+}

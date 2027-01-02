@@ -9,7 +9,7 @@ pub enum Error {
 	Load(crate::LoadError),
 	/// PipeWire could not create the requested object or connection.
 	CreationFailed,
-	/// PipeWire could not allocate a proxy.
+	/// A proxy or buffer lease could not be allocated.
 	NoMemory,
 	/// The interface is unknown or does not match the requested proxy type.
 	WrongProxyType,

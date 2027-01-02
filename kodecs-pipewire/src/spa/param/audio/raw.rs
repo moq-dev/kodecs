@@ -131,50 +131,20 @@ impl Default for AudioInfoRaw {
 
 impl From<AudioInfoRaw> for Vec<Property> {
 	fn from(value: AudioInfoRaw) -> Self {
+		use crate::api::{AudioProperty, offer};
+		let raw = value.as_raw();
 		let mut props = Vec::with_capacity(6);
-		props.push(Property::new(
-			crate::spa::sys::SPA_FORMAT_mediaType,
-			Value::Id(utils::Id(crate::spa::sys::SPA_MEDIA_TYPE_audio)),
-		));
-		props.push(Property::new(
-			crate::spa::sys::SPA_FORMAT_mediaSubtype,
-			Value::Id(utils::Id(crate::spa::sys::SPA_MEDIA_SUBTYPE_raw)),
-		));
-
-		if value.format() != AudioFormat::Unknown {
-			props.push(Property::new(
-				crate::spa::sys::SPA_FORMAT_AUDIO_format,
-				Value::Id(utils::Id(value.format().as_raw())),
-			));
+		for prop in offer(raw.format, raw.rate, raw.channels, raw.flags) {
+			props.push(match prop {
+				AudioProperty::Skip => continue,
+				AudioProperty::Id(key, id) => Property::new(key, Value::Id(utils::Id(id))),
+				AudioProperty::Int(key, n) => Property::new(key, Value::Int(n as i32)),
+				AudioProperty::Positions(key, count) => {
+					let array = raw.position.into_iter().take(count).map(utils::Id).collect();
+					Property::new(key, Value::ValueArray(ValueArray::Id(array)))
+				}
+			});
 		}
-
-		if value.rate() != 0 {
-			props.push(Property::new(
-				crate::spa::sys::SPA_FORMAT_AUDIO_rate,
-				Value::Int(value.rate() as i32),
-			));
-		}
-
-		if value.channels() != 0 {
-			props.push(Property::new(
-				crate::spa::sys::SPA_FORMAT_AUDIO_channels,
-				Value::Int(value.channels() as i32),
-			));
-			if !value.flags().contains(AudioInfoRawFlags::UNPOSITIONED) {
-				// `set_channels` and `from_raw` keep `channels` within `position`.
-				let array = value
-					.position()
-					.into_iter()
-					.take(value.channels() as usize)
-					.map(|channel| utils::Id(channel.as_raw()))
-					.collect();
-				props.push(Property::new(
-					crate::spa::sys::SPA_FORMAT_AUDIO_position,
-					Value::ValueArray(ValueArray::Id(array)),
-				));
-			}
-		}
-
 		props
 	}
 }

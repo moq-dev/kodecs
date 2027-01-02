@@ -49,3 +49,45 @@ fn regressions() {
 		}
 	}
 }
+
+#[test]
+fn pod_allocations_are_fallible() {
+	fn check<T>(mut run: impl FnMut() -> std::io::Result<T>) {
+		for n in 0.. {
+			let (failed, result) = refuse(n, &mut run);
+			if !failed {
+				assert!(n > 0);
+				result.unwrap();
+				return;
+			}
+			assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::OutOfMemory);
+		}
+	}
+
+	let value = Value::Object(Object {
+		type_: SpaTypes::ObjectParamFormat.as_raw(),
+		id: ParamType::Format.as_raw(),
+		properties: vec![
+			Property::new(1, Value::Id(Id(1))),
+			Property::new(2, Value::Id(Id(1))),
+			Property::new(3, Value::String("front".into())),
+			Property::new(4, Value::Bytes(vec![42; 32])),
+			Property::new(
+				F::AudioPosition.as_raw(),
+				Value::ValueArray(ValueArray::Id(vec![Id(3), Id(4)])),
+			),
+		],
+	});
+	let pod = PodBuf::new(&value).unwrap();
+	check(|| PodBuf::new(&value));
+	check(|| pod.as_object());
+	check(|| PodDeserializer::deserialize_any_from(pod.as_bytes()));
+	// Negotiation never allocates, even for a position list.
+	let (allocated, result) = refuse(0, || {
+		format_utils::parse_format(&pod)?;
+		AudioInfoRaw::new().parse(&pod)?;
+		VideoInfoRaw::new().parse(&pod)
+	});
+	result.unwrap();
+	assert!(!allocated);
+}
