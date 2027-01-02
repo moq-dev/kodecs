@@ -43,7 +43,6 @@ libvmaf scoring; dropping `BENCHMARKS.md` generation.
 
 - [kodecs-h264-decoder-and-syntax](/quest/m2/shrink-rust-shells/kodecs-h264-decoder-and-syntax.md) - moves H.264 decoder into `.rt`
 - [kodecs-h264-encoder-rows-threads](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-rows-threads.md) - completes moving H.264 encoder (including multi-threaded `rows.rs` used by `encode` benches and `just compression`) into `.rt`
-- [kodecs-h265-decoder-and-builders](/quest/m2/shrink-rust-shells/kodecs-h265-decoder-and-builders.md) - moves H.265 decoder into `.rt`
 
 ## Waiting
 

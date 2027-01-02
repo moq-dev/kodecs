@@ -72,8 +72,12 @@ impl Reconstruction {
     /// The parameter sets of a restarted picture. An owner is written before its first block
     /// becomes available, and no sample from the old picture may be an intra neighbour.
     pub fn restart(&mut self, sps: Sps, pps: Pps) {
+        self.restart_ref(&sps, &pps);
+    }
+
+    pub(crate) fn restart_ref(&mut self, sps: &Sps, pps: &Pps) {
         self.blocks.as_mut_slice().fill(NOTHING);
-        self.factors = match pps.scaling_lists(&sps) {
+        self.factors = match pps.scaling_lists(sps) {
             Some(lists) => Some(Factors::new(lists)),
             None => None,
         };

@@ -375,3 +375,42 @@ fn later_segment_oom_preserves_references() {
 	let tags: Vec<_> = std::iter::from_fn(|| decoder.next_picture().map(|p| p.tag())).collect();
 	assert_eq!(tags, [0, 1, 2, 3]);
 }
+
+/// A transient OOM while parsing a repeated or replacement VPS/SPS/PPS must leave the previously
+/// stored parameter sets intact.
+#[test]
+fn oom_on_repeated_parameter_sets_preserves_stored_sets() {
+	let find = |wanted| {
+		let mut units = Units::new(STREAM);
+		loop {
+			let nalu = units.next(MAX_BYTES).unwrap().unwrap();
+			if nalu.kind() == wanted {
+				return nalu;
+			}
+		}
+	};
+	let (vps, sps, pps, slice) = (find(32), find(33), find(34), find(20));
+	let mut parser = Parser::new(MAX_BYTES);
+	assert_eq!(parser.parse_vps(&vps), Ok(0));
+	assert_eq!(parser.parse_sps(&sps), Ok(0));
+	assert_eq!(parser.parse_pps(&pps), Ok(0));
+	let expected_vps = parser.vps(0).unwrap();
+	let expected_sps = parser.sps(0).unwrap();
+	let expected_pps = parser.pps(0).unwrap();
+
+	type ParseFn = fn(&mut Parser, &Nalu<'_>) -> Result<u8, ParseError>;
+	let checks: [(&str, ParseFn, &Nalu<'_>); 3] = [
+		("vps", Parser::parse_vps, &vps),
+		("sps", Parser::parse_sps, &sps),
+		("pps", Parser::parse_pps, &pps),
+	];
+	for (name, call, nalu) in checks {
+		let (result, failed) = failing(Which::Bytes(1), 0, || call(&mut parser, nalu));
+		assert!(failed, "{name} should attempt an allocation");
+		assert_eq!(result, Err(ParseError::OutOfMemory), "{name}");
+		assert_eq!(parser.vps(0).as_deref(), Some(&*expected_vps), "{name}");
+		assert_eq!(parser.sps(0).as_deref(), Some(&*expected_sps), "{name}");
+		assert_eq!(parser.pps(0).as_deref(), Some(&*expected_pps), "{name}");
+		assert!(parser.parse_slice(&slice).is_ok(), "{name}");
+	}
+}

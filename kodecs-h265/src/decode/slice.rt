@@ -33,6 +33,11 @@ pub struct SliceData {
 impl SliceData {
     /// The header is that of the NAL unit. A dependent segment's needs nothing of its slice's.
     pub fn new(nalu: &Nalu<'_>, header: SliceHeader) -> Result<SliceData, ParseError> {
+        let (bytes, escapes) = SliceData::unescape(nalu)?;
+        Ok(SliceData { header, bytes, escapes })
+    }
+
+    pub(crate) fn unescape(nalu: &Nalu<'_>) -> Result<(Vec<u8>, Vec<u32>), ParseError> {
         ensure(nalu.is_slice(), "nal_unit_type")?;
         let data = nalu.data();
         if data.len() > MAX_BYTES {
@@ -59,7 +64,15 @@ impl SliceData {
             }
             zeros = if byte == 0 { zeros + 1 } else { 0 };
         }
-        Ok(SliceData { header, bytes, escapes })
+        Ok((bytes, escapes))
+    }
+
+    pub(crate) fn from_parts(header: SliceHeader, bytes: Vec<u8>, escapes: Vec<u32>) -> SliceData {
+        SliceData { header, bytes, escapes }
+    }
+
+    pub(crate) fn header(&self) -> &SliceHeader {
+        &self.header
     }
 }
 
@@ -149,7 +162,11 @@ impl Picture {
 
     /// The grid sizes all the scratch buffers. A change to SAO can also require new storage.
     pub fn restart(&mut self, sps: Sps, pps: Pps) -> Result<bool, ParseError> {
-        let params = Params::new(&sps, &pps)?;
+        self.restart_ref(&sps, &pps)
+    }
+
+    pub(crate) fn restart_ref(&mut self, sps: &Sps, pps: &Pps) -> Result<bool, ParseError> {
+        let params = Params::new(sps, pps)?;
         if params.grid != self.params.grid || params.sao != self.params.sao {
             return Ok(false);
         }

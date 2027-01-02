@@ -178,16 +178,6 @@ impl Block {
         self.dc = None;
     }
 
-    /// Scales a level (8-309) and sets its coefficient. `qp` is `qP`, and `factor` is 16 without scaling lists.
-    #[inline]
-    pub fn scale(&mut self, at: u16, level: i16, factor: u8, qp: u8) {
-        let qp = qp.min(51);
-        let scale = LEVELS[(qp % 6) as usize] << (qp / 6) as u32;
-        let shift = self.log2_size + 3;
-        let scaled = (level as i64).wrapping_mul(factor as i64).wrapping_mul(scale).wrapping_add(1i64 << (shift - 1)) >> shift;
-        self.set(at, scaled.max(-32768).min(32767) as i16);
-    }
-
     /// Scales and places a slice of levels with loop-invariant QP scaling.
     #[inline]
     pub fn fill(&mut self, levels: &[Coefficient], factors: Option<&Factors>, matrix: usize, qp: u8, bypass: bool) {

@@ -10,12 +10,13 @@
 //! private to the crate (exposed only through the `internals` feature for workspace tests and
 //! `examples/parity`).
 
-use std::fmt;
-
 #[cfg(any(test, fuzzing, feature = "internals"))]
 use crate::ScalingLists;
-use crate::{Nalu, ParseError, Pps, SliceHeader, Sps, api};
+#[cfg(any(test, fuzzing))]
+use crate::{Nalu, Pps, SliceHeader};
+use crate::{ParseError, Sps, api};
 
+#[cfg(any(test, fuzzing))]
 pub(crate) use api::CodingUnit;
 #[cfg(any(test, fuzzing, feature = "internals"))]
 pub use api::{Coefficient, Kind, deblock_chroma_strip, deblock_limits, deblock_luma_strip, sao_samples};
@@ -24,9 +25,11 @@ pub(crate) use api::{ListMotion, Motion, Mvd, Partition, chroma_qp};
 #[cfg(any(test, fuzzing))]
 pub(crate) use api::{Mode, PredictionUnit, Sao, TransformUnit};
 pub use decoder::{AccessUnit, DecodeError, DecodedPicture, Decoder, PlaneRef, Yuv420};
+#[cfg(any(test, fuzzing))]
 pub(crate) use inter::{Frame, Inter, References};
 
 mod decoder;
+#[cfg(any(test, fuzzing))]
 mod inter;
 #[cfg(any(test, fuzzing, feature = "internals"))]
 pub(crate) mod mc;
@@ -36,8 +39,10 @@ pub(crate) mod scalar;
 mod test;
 
 /// A slice segment's header, and its NAL unit without emulation prevention.
+#[cfg(any(test, fuzzing))]
 pub(crate) struct SliceData(api::SliceData);
 
+#[cfg(any(test, fuzzing))]
 impl SliceData {
 	/// `header` is what the parser read from `nalu`. A dependent segment's needs no
 	/// [`SliceHeader::inherit`].
@@ -49,8 +54,10 @@ impl SliceData {
 /// A coding tree unit: its lists, in decoding order.
 ///
 /// Positions are in luma samples from the top left of its coding tree block.
+#[cfg(any(test, fuzzing))]
 pub(crate) struct CodingTreeUnit(api::Ctu);
 
+#[cfg(any(test, fuzzing))]
 impl CodingTreeUnit {
 	/// Allocates room for any unit, for [`Segment::read`] to fill again and again.
 	pub fn new() -> Result<Self, ParseError> {
@@ -106,8 +113,10 @@ impl CodingTreeUnit {
 }
 
 /// What the slice segments of a coded picture share.
+#[cfg(any(test, fuzzing))]
 pub(crate) struct Picture(api::Picture);
 
+#[cfg(any(test, fuzzing))]
 impl Picture {
 	/// Starts a picture. It is [`ParseError::Unsupported`] unless [`Sps::check_decoder_scope`]
 	/// and the PPS allow it.
@@ -116,6 +125,7 @@ impl Picture {
 	}
 
 	/// Whether it has all its coding tree units.
+	#[cfg(test)]
 	pub fn is_complete(&self) -> bool {
 		self.0.is_complete()
 	}
@@ -131,11 +141,13 @@ impl Picture {
 }
 
 /// Reads a slice segment. A picture takes no more segments after one that fails or that isn't read to its end.
+#[cfg(any(test, fuzzing))]
 pub(crate) struct Segment<'p, 'd> {
 	picture: &'p mut api::Picture,
 	segment: api::Segment<'d>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl Segment<'_, '_> {
 	/// Reads the next coding tree unit into `ctu`. It is `false` after the last one.
 	pub fn read(&mut self, ctu: &mut CodingTreeUnit) -> Result<bool, ParseError> {
@@ -144,8 +156,10 @@ impl Segment<'_, '_> {
 }
 
 /// Completes the samples of a picture's coding tree units, before the loop filters.
+#[cfg(any(test, fuzzing))]
 pub(crate) struct Reconstruction(api::Reconstruction);
 
+#[cfg(any(test, fuzzing))]
 impl Reconstruction {
 	/// Starts a picture that [`Picture::new`] takes.
 	pub fn new(sps: &Sps, pps: &Pps) -> Result<Self, ParseError> {
@@ -160,8 +174,10 @@ impl Reconstruction {
 }
 
 /// The in-loop filters of a picture (8.7).
+#[cfg(any(test, fuzzing))]
 pub(crate) struct Filter(api::Filter);
 
+#[cfg(any(test, fuzzing))]
 impl Filter {
 	/// Starts a picture.
 	pub fn new(picture: &Picture) -> Result<Self, ParseError> {
@@ -171,7 +187,7 @@ impl Filter {
 	/// Takes what the filters need of the unit that a [`Segment`] of the same picture read last, after `inter` predicted it from its
 	/// slice's `references`.
 	pub fn unit(&mut self, references: &References, inter: &Inter, unit: &CodingTreeUnit) -> Result<(), ParseError> {
-		self.0.unit(&references.slice, &inter.0, &unit.0)
+		self.0.unit(references.slice(), &inter.0, &unit.0)
 	}
 
 	/// Filters the picture, once it has all its units.
@@ -267,11 +283,12 @@ impl Default for Residual {
 	}
 }
 
+#[cfg(any(test, fuzzing, feature = "internals"))]
 macro_rules! opaque_debug {
 	($($name:ty),*) => {
 		$(
-			impl fmt::Debug for $name {
-				fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			impl std::fmt::Debug for $name {
+				fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 					f.debug_struct(stringify!($name)).finish_non_exhaustive()
 				}
 			}
@@ -279,6 +296,7 @@ macro_rules! opaque_debug {
 	};
 }
 
+#[cfg(any(test, fuzzing))]
 opaque_debug!(
 	SliceData,
 	CodingTreeUnit,

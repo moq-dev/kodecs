@@ -48,7 +48,6 @@ changing `demo/` UI features beyond wiring the `snek js` worker API.
 ## Required
 
 - [site-wasm-to-snek-js](/quest/m3/retire-rust-shells/site-wasm-to-snek-js.md) - proves the `snek js` browser pipeline on the smaller logo crate first
-- [kodecs-h265-decoder-and-builders](/quest/m2/shrink-rust-shells/kodecs-h265-decoder-and-builders.md) - puts full H.265 parser/decoder in `.rt`
 
 ## Waiting
 

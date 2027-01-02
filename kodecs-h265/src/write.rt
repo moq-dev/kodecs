@@ -6,7 +6,109 @@
 
 use rbsp::escape::escape;
 
+use crate::build::{build_pps, build_slice, build_sps, build_vps};
 use crate::error::{copied, ParseError};
+use crate::pps::Pps;
+use crate::slice::{SliceHeader, SliceType};
+use crate::sps::Sps;
+use crate::vps::Vps;
+
+/// A header configuration outside the supported Main-profile syntax.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub enum WriteError {
+    /// A field cannot be represented by the constrained syntax.
+    Range,
+    /// Coded dimensions are invalid or cannot be cropped to the visible dimensions.
+    Dimensions,
+    /// Allocating the header failed.
+    OutOfMemory,
+}
+
+/// A packed Annex-B header and the number of bits VA-API should consume.
+#[derive(Drop, PartialEq, Eq)]
+pub struct EncodedHeader {
+    pub bytes: Vec<u8>,
+    pub bit_length: u32,
+}
+
+impl EncodedHeader {
+    /// The complete Annex-B NAL, including its four-byte start code.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Takes ownership of the complete Annex-B NAL.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// The complete Annex-B length in bits, including the start code, emulation-prevention
+    /// bytes, and RBSP trailing bits or slice header byte alignment.
+    pub fn bit_length(&self) -> u32 {
+        self.bit_length
+    }
+}
+
+/// The coding tools and block sizes represented in the H.265 syntax headers.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct Tools {
+    pub log2_min_cb: u32,
+    pub log2_ctb: u32,
+    pub log2_min_tb: u32,
+    pub log2_max_tb: u32,
+    pub depth_inter: u32,
+    pub depth_intra: u32,
+    pub amp: bool,
+    pub sao: bool,
+    pub temporal_mvp: bool,
+    pub transform_skip: bool,
+    pub cu_qp_delta: bool,
+}
+
+impl Tools {
+    pub fn check(self) -> Result<(), WriteError>
+        ensures valid {
+            result ≡ Ok tt →
+            (3 ≤ self.log2_min_cb) × (self.log2_min_cb ≤ self.log2_ctb) × (self.log2_ctb ≤ 6)
+            × (2 ≤ self.log2_min_tb) × (self.log2_min_tb < self.log2_min_cb)
+            × (self.log2_min_tb ≤ self.log2_max_tb) × (self.log2_max_tb ≤ 5) × (self.log2_max_tb ≤ self.log2_ctb)
+            × (self.depth_inter ≤ 3) × (self.depth_intra ≤ 3)
+        }
+    {
+        let max_tb_limit = self.log2_ctb.min(5);
+        if self.log2_min_cb < 3 || self.log2_min_cb > 6
+            || self.log2_min_cb > self.log2_ctb
+            || self.log2_ctb < 3 || self.log2_ctb > 6
+            || self.log2_min_tb < 2 || self.log2_min_tb > 5
+            || self.log2_min_tb > self.log2_max_tb
+            || self.log2_max_tb > max_tb_limit
+            || self.log2_min_tb >= self.log2_min_cb
+            || self.depth_inter > 3
+            || self.depth_intra > 3
+        {
+            return Err(WriteError::Range);
+        }
+        Ok(())
+    }
+}
+
+fn write_error(error: ParseError) -> WriteError {
+    match error {
+        ParseError::OutOfMemory => WriteError::OutOfMemory,
+        _ => WriteError::Range,
+    }
+}
+
+fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
+    let bytes = match written {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(write_error(error)),
+    };
+    let Some(bits) = bytes.len().checked_mul(8) else { return Err(WriteError::Range) };
+    let Ok(bit_length) = u32::try_from(bits) else { return Err(WriteError::Range) };
+    Ok(EncodedHeader { bytes, bit_length })
+}
 
 pub(crate) const TRAIL_R: u8 = 1;
 pub(crate) const IDR_W_RADL: u8 = 19;
@@ -397,4 +499,245 @@ pub fn write_slice(
     w.trailing();
     let rbsp = w.finish()?;
     nal(nal_type, &rbsp)
+}
+
+/// Builds the VPS used by the low-latency Main-profile writer.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct VpsBuilder {
+    pub level_idc: u8,
+    pub fps_num: u32,
+    pub fps_den: u32,
+}
+
+impl VpsBuilder {
+    pub fn new(level_idc: u8) -> VpsBuilder {
+        VpsBuilder { level_idc, fps_num: 1, fps_den: 1 }
+    }
+
+    pub fn framerate(self, framerate: u32) -> VpsBuilder {
+        self.framerate_ratio(framerate, 1)
+    }
+
+    pub fn framerate_ratio(self, num: u32, den: u32) -> VpsBuilder {
+        VpsBuilder { fps_num: num, fps_den: den, ..self }
+    }
+
+    pub fn build(self) -> Result<EncodedHeader, WriteError>
+        ensures { (it : _) → result ≡ Ok it → specs.ValidClock self.fps_num self.fps_den }
+    {
+        if self.level_idc == 0 || self.fps_num == 0 || self.fps_den == 0 {
+            return Err(WriteError::Range);
+        }
+        encoded(write_vps(self.level_idc, self.fps_num, self.fps_den))
+    }
+
+    pub fn syntax(self) -> Result<Vps, WriteError>
+        ensures within { (it : _) → result ≡ Ok it → specs.VpsWithin it }
+        ensures clock { (it : _) → result ≡ Ok it → specs.VpsClock it self.fps_num self.fps_den }
+    {
+        match build_vps(self.level_idc, self.fps_num, self.fps_den) {
+            Ok(vps) => Ok(vps),
+            Err(error) => Err(write_error(error)),
+        }
+    }
+}
+
+/// Builds the SPS and VUI used by the low-latency Main-profile writer.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SpsBuilder {
+    pub level_idc: u8,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub visible_width: u32,
+    pub visible_height: u32,
+    pub tools: Tools,
+    pub colour_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coeffs: u8,
+    pub full_range: bool,
+}
+
+impl SpsBuilder {
+    pub fn new(level_idc: u8, tools: Tools) -> SpsBuilder {
+        SpsBuilder {
+            level_idc,
+            fps_num: 1,
+            fps_den: 1,
+            coded_width: 0,
+            coded_height: 0,
+            visible_width: 0,
+            visible_height: 0,
+            tools,
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            full_range: false,
+        }
+    }
+
+    pub fn resolution(self, coded_width: u32, coded_height: u32, visible_width: u32, visible_height: u32) -> SpsBuilder {
+        SpsBuilder { coded_width, coded_height, visible_width, visible_height, ..self }
+    }
+
+    pub fn framerate(self, framerate: u32) -> SpsBuilder {
+        self.framerate_ratio(framerate, 1)
+    }
+
+    pub fn framerate_ratio(self, num: u32, den: u32) -> SpsBuilder {
+        SpsBuilder { fps_num: num, fps_den: den, ..self }
+    }
+
+    pub fn colour(self, primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> SpsBuilder {
+        SpsBuilder {
+            colour_primaries: primaries,
+            transfer_characteristics: transfer,
+            matrix_coeffs: matrix,
+            full_range,
+            ..self
+        }
+    }
+
+    pub fn fields(self) -> Result<SpsFields, WriteError>
+        ensures clock {
+            (it : _) → result ≡ Ok it →
+                (it.num ≡ self.fps_num) × (it.den ≡ self.fps_den) × specs.ValidClock it.num it.den
+        }
+    {
+        self.tools.check()?;
+        if self.level_idc == 0 || self.fps_num == 0 || self.fps_den == 0 {
+            return Err(WriteError::Range);
+        }
+        let alignment = 1u32 << self.tools.log2_min_cb;
+        if self.coded_width == 0
+            || self.coded_height == 0
+            || self.visible_width == 0
+            || self.visible_height == 0
+            || self.visible_width > self.coded_width
+            || self.visible_height > self.coded_height
+            || (self.coded_width - self.visible_width) % 2 != 0
+            || (self.coded_height - self.visible_height) % 2 != 0
+            || self.coded_width > 65535
+            || self.coded_height > 65535
+            || self.coded_width % alignment != 0
+            || self.coded_height % alignment != 0
+        {
+            return Err(WriteError::Dimensions);
+        }
+        Ok(SpsFields {
+            coded_width: self.coded_width,
+            coded_height: self.coded_height,
+            visible_width: self.visible_width,
+            visible_height: self.visible_height,
+            level_idc: self.level_idc,
+            num: self.fps_num,
+            den: self.fps_den,
+            log2_min_cb: self.tools.log2_min_cb,
+            log2_ctb: self.tools.log2_ctb,
+            log2_min_tb: self.tools.log2_min_tb,
+            log2_max_tb: self.tools.log2_max_tb,
+            depth_inter: self.tools.depth_inter,
+            depth_intra: self.tools.depth_intra,
+            amp: self.tools.amp,
+            sao: self.tools.sao,
+            temporal_mvp: self.tools.temporal_mvp,
+            colour_primaries: self.colour_primaries,
+            transfer_characteristics: self.transfer_characteristics,
+            matrix_coeffs: self.matrix_coeffs,
+            full_range: self.full_range,
+        })
+    }
+
+    pub fn build(self) -> Result<EncodedHeader, WriteError>
+        ensures { (it : _) → result ≡ Ok it → specs.ValidClock self.fps_num self.fps_den }
+    {
+        let fields = self.fields()?;
+        encoded(write_sps(fields))
+    }
+
+    pub fn syntax(self) -> Result<Sps, WriteError>
+        ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
+        ensures clock { (it : _) → result ≡ Ok it → specs.SpsClock it self.fps_num self.fps_den }
+    {
+        let fields = self.fields()?;
+        match build_sps(fields) {
+            Ok(sps) => Ok(sps),
+            Err(error) => Err(write_error(error)),
+        }
+    }
+}
+
+/// Builds the PPS used by the low-latency Main-profile writer.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PpsBuilder {
+    pub tools: Tools,
+}
+
+impl PpsBuilder {
+    pub fn new(tools: Tools) -> PpsBuilder {
+        PpsBuilder { tools }
+    }
+
+    fn depth(self) -> Result<u32, WriteError> {
+        self.tools.check()?;
+        Ok(self.tools.log2_ctb - self.tools.log2_min_cb)
+    }
+
+    pub fn build(self) -> Result<EncodedHeader, WriteError> {
+        let depth = self.depth()?;
+        encoded(write_pps(self.tools.transform_skip, self.tools.cu_qp_delta, depth))
+    }
+
+    pub fn syntax(self) -> Result<Pps, WriteError>
+        ensures within { (it : _) → result ≡ Ok it → specs.PpsWithin it }
+    {
+        let depth = self.depth()?;
+        match build_pps(self.tools.transform_skip, self.tools.cu_qp_delta, depth) {
+            Ok(pps) => Ok(pps),
+            Err(error) => Err(write_error(error)),
+        }
+    }
+}
+
+/// Builds an IDR, P, or generalized-B one-slice header.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SliceHeaderBuilder {
+    pub nal_type: u8,
+    pub slice_type: SliceType,
+    pub count: u32,
+    pub tools: Tools,
+}
+
+impl SliceHeaderBuilder {
+    pub fn new(nal_type: u8, slice_type: SliceType, tools: Tools) -> SliceHeaderBuilder {
+        SliceHeaderBuilder { nal_type, slice_type, count: 0, tools }
+    }
+
+    pub fn count(self, count: u32) -> SliceHeaderBuilder {
+        SliceHeaderBuilder { count, ..self }
+    }
+
+    pub fn syntax(self) -> Result<SliceHeader, WriteError>
+        ensures within { (it : _) → result ≡ Ok it → specs.SingleSlice it }
+    {
+        self.tools.check()?;
+        match build_slice(self.nal_type, self.slice_type, self.count, self.tools.temporal_mvp, self.tools.sao) {
+            Ok(header) => Ok(header),
+            Err(error) => Err(write_error(error)),
+        }
+    }
+
+    pub fn build(self) -> Result<EncodedHeader, WriteError> {
+        self.tools.check()?;
+        if self.nal_type != IDR_W_RADL && self.nal_type != TRAIL_R {
+            return Err(WriteError::Range);
+        }
+        let slice_type = match self.slice_type {
+            SliceType::B => SLICE_B,
+            SliceType::P => SLICE_P,
+            SliceType::I => SLICE_I,
+        };
+        encoded(write_slice(self.nal_type, slice_type, self.count, self.tools.temporal_mvp, self.tools.sao))
+    }
 }

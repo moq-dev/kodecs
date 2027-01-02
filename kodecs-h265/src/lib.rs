@@ -93,9 +93,6 @@ pub use api::{
 	ShortTermRefPicSet, SliceHeader, SliceType, Sps, SpsMetadata, SpsMultilayerExtension, SpsRangeExtension,
 	SpsSccExtension, SubLayerHrd, TilesInfo, Units, VideoSignal, Vps, VpsTiming, Vui, VuiTiming, au_boundary,
 };
-pub(crate) use api::{
-	CheckedPps, CheckedSps, checked_pps, checked_sps, parse_slice, pps_syntax, reread_pps, slice_pps_id,
-};
 #[doc(hidden)]
 pub use api::{dpb_cases, stream_cases};
 

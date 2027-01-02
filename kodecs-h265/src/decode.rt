@@ -3,6 +3,7 @@
 pub mod cabac;
 pub mod contexts;
 pub mod ctu;
+pub mod decoder;
 pub mod filter;
 pub mod inter;
 pub mod intra;

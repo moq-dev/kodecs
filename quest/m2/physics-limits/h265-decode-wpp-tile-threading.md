@@ -3,9 +3,8 @@
 ## Goal
 
 Exploit HEVC's native Wavefront Parallel Processing (WPP) and Tile parallelism
-in `kodecs-h265`'s native Rattle decoder core (once
-[kodecs-h265-decoder-and-builders](/quest/m2/shrink-rust-shells/kodecs-h265-decoder-and-builders.md)
-moves `decode/decoder.rs` into `.rt` and `mir2rs` supports `std::thread` via
+in `kodecs-h265`'s native Rattle decoder core (once `mir2rs` supports
+`std::thread` via
 [kixel-ai/snek#933](https://github.com/kixel-ai/snek/issues/933)) using a
 persistent safe worker pool so multi-core 1080p/4K HEVC decode scales toward
 hardware core count (and runs post-picture deblocking + SAO in parallel across
@@ -59,10 +58,6 @@ single-thread SIMD kernel work (landed in
 ## Hosts
 
 - linux - run `just rattle-prove`, multi-core `h265_decode` benchmarks, `just reference` (136/136 MD5), `just ci`, and `just rattle-package kodecs-h265`.
-
-## Required
-
-- [kodecs-h265-decoder-and-builders](/quest/m2/shrink-rust-shells/kodecs-h265-decoder-and-builders.md) - moves `decode/decoder.rs` into `.rt` before adding native Rattle WPP/Tile threading
 
 ## Waiting
 

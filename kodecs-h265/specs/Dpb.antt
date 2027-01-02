@@ -115,3 +115,12 @@ Bumps old (Some slot) new =
       × (new ≡ record old { frames = pruned (shown it.slot old.frames) })
       × (waiting new.frames + 1 ≡ waiting old.frames)
       × Past it.poc old.frames × Past it.poc new.frames
+
+-- The same guarantee when the bumped entry's full pre-bump metadata is returned.
+abbrev pub BumpsFrame : Core → Option Frame → Core → Type 0
+BumpsFrame old None new = Bumps old None new
+BumpsFrame old (Some frame) new =
+    (earliest None old.frames ≡ Some frame)
+      × (new ≡ record old { frames = pruned (shown frame.slot old.frames) })
+      × (waiting new.frames + 1 ≡ waiting old.frames)
+      × Past frame.poc old.frames × Past frame.poc new.frames

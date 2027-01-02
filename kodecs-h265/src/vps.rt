@@ -1,7 +1,7 @@
 //! Video parameter sets.
 
 use rbsp::bits::BitReader;
-use crate::error::{ensure, ParseError};
+use crate::error::{copied, ensure, ParseError};
 use crate::hrd::{Common, Hrd};
 use crate::nal::{self, Nalu};
 use crate::ptl::{ProfileTierLevel, MAX_SUB_LAYERS};
@@ -134,6 +134,28 @@ impl Vps {
         let vps = Vps::read(&mut r)?;
         if vps.extension_flag { r.finish_extension()? } else { r.finish()? }
         Ok(vps)
+    }
+
+    /// Reads a whole NAL unit and keeps only the unescaped bytes through its parsed syntax.
+    pub(crate) fn parse_with_syntax(nalu: &Nalu<'_>) -> Result<(Vps, Vec<u8>), ParseError>
+        ensures within { (it : _) (syntax : _) → result ≡ Ok (it, syntax) → specs.VpsWithin it }
+    {
+        nalu.expect(nal::VPS)?;
+        ensure(nalu.layer() == 0, "nuh_layer_id")?;
+        ensure(nalu.temporal_id() == 0, "nuh_temporal_id_plus1")?;
+        let payload = nal::unescape_all(nalu.payload())?;
+        let mut r = BitReader::new(&payload)?;
+        let vps = Vps::read(&mut r)?;
+        let syntax = copied(r.read_bytes())?;
+        if vps.extension_flag { r.finish_extension()? } else { r.finish()? }
+        Ok((vps, syntax))
+    }
+
+    /// Re-parses a previously validated VPS from its bounded syntax bytes.
+    pub(crate) fn read_syntax(syntax: &[u8]) -> Result<Vps, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.VpsWithin it }
+    {
+        Vps::read(&mut BitReader::new(syntax)?)
     }
 
     fn read(r: &mut BitReader<'_>) -> Result<Vps, ParseError>
