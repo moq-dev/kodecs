@@ -51,15 +51,23 @@ fn vk_check(operation: &'static str, result: vk::Result) -> Result<(), Error> {
 }
 
 impl Session {
-	/// Creates a session, and the stream it encodes.
-	pub(crate) fn new(device: &Arc<Inner>, config: &Config) -> Result<(Self, Stream), Error> {
-		codec::profile(config.codec, |profile| Self::with_profile(device, config, profile))
+	/// Creates a session, and the stream it encodes, calling `reserve` after capability and
+	/// queue-depth validation and before allocating any Vulkan objects.
+	pub(crate) fn new(
+		device: &Arc<Inner>,
+		config: &Config,
+		reserve: impl FnOnce() -> Result<(), Error>,
+	) -> Result<(Self, Stream), Error> {
+		codec::profile(config.codec, |profile| {
+			Self::with_profile(device, config, profile, reserve)
+		})
 	}
 
 	fn with_profile(
 		device: &Arc<Inner>,
 		config: &Config,
 		profile: &vk::VideoProfileInfoKHR<'_>,
+		reserve: impl FnOnce() -> Result<(), Error>,
 	) -> Result<(Self, Stream), Error> {
 		let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
 		let mut capabilities = Capabilities::new(config.codec);
@@ -118,6 +126,10 @@ impl Session {
 				max_qp: common.qp.1,
 				max_bitrate,
 				max_level: common.max_level,
+				max_memory_allocations: device.max_memory_allocation_count,
+				max_device_local_heap: device.max_heap_bytes(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+				max_host_visible_heap: device
+					.max_heap_bytes(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
 			},
 			api::EncodeRequest {
 				codec: config.codec.to_core(),
@@ -128,6 +140,7 @@ impl Session {
 				bitrate: config.rate_control.bitrate.get(),
 				qp: config.rate_control.qp.map(|it| (it.min(), it.max())),
 				host_limit: isize::MAX as u64,
+				queue_depth: config.queue_depth.get(),
 			},
 		)
 		.map_err(|error| match error {
@@ -154,7 +167,17 @@ impl Session {
 			api::SessionSetupError::BitstreamExceedsHost(size) => unsupported(format!(
 				"the aligned bitstream buffer of {size} bytes exceeds the host slice limit"
 			)),
+			api::SessionSetupError::InvalidQueueDepth => unsupported("queue depth must be at least 1"),
+			api::SessionSetupError::QueueDepthExceedsDevice(cap) => unsupported(format!(
+				"queue depth {} exceeds the device's allocation limit (at most {cap})",
+				config.queue_depth
+			)),
+			api::SessionSetupError::QueueDepthExceedsMemory(cap) => unsupported(format!(
+				"queue depth {} exceeds the device's memory capacity (at most {cap})",
+				config.queue_depth
+			)),
 		})?;
+		reserve()?;
 		let coded = vk::Extent2D {
 			width: plan.coded_width,
 			height: plan.coded_height,

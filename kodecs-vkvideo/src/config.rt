@@ -74,6 +74,9 @@ pub struct EncodeCaps {
     pub max_qp: i32,
     pub max_bitrate: u64,
     pub max_level: u32,
+    pub max_memory_allocations: u32,
+    pub max_device_local_heap: u64,
+    pub max_host_visible_heap: u64,
 }
 
 /// Encoder request checked against [`EncodeCaps`].
@@ -87,6 +90,7 @@ pub struct EncodeRequest {
     pub bitrate: u64,
     pub qp: Option<(u8, u8)>,
     pub host_limit: u64,
+    pub queue_depth: usize,
 }
 
 /// Settled session parameters after checking capabilities.
@@ -113,6 +117,9 @@ pub enum SessionSetupError {
     BitrateExceedsDevice,
     LevelExceedsDevice,
     BitstreamExceedsHost(u64),
+    InvalidQueueDepth,
+    QueueDepthExceedsDevice(u64),
+    QueueDepthExceedsMemory(u64),
 }
 
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -286,8 +293,12 @@ pub fn encode_session_plan(caps: EncodeCaps, req: EncodeRequest) -> Result<Sessi
         × (p.max_bitrate ≤ p.level.max_bitrate)
         × (req.width ≤ p.coded_width) × (p.coded_width ≤ caps.max_width)
         × (req.height ≤ p.coded_height) × (p.coded_height ≤ caps.max_height)
+        × (0 < req.queue_depth)
     }
 {
+    if req.queue_depth == 0 {
+        return Err(SessionSetupError::InvalidQueueDepth);
+    }
     let (coded_width, coded_height) = align_coded_extent(
         req.width, req.height,
         caps.min_width, caps.min_height,
@@ -342,6 +353,45 @@ pub fn encode_session_plan(caps: EncodeCaps, req: EncodeRequest) -> Result<Sessi
         .ok_or(SessionSetupError::BitstreamExceedsHost(u64::MAX))?;
     if bitstream_size > req.host_limit {
         return Err(SessionSetupError::BitstreamExceedsHost(bitstream_size));
+    }
+    let depth_u64 = req.queue_depth as u64;
+    if caps.max_memory_allocations > 0 {
+        // Each job allocates an input image, an output bitstream buffer, and lazily one staging
+        // or conversion allocation; the session allocates its video session memory and DPB.
+        let max_depth_u64 = if caps.max_memory_allocations <= 2 {
+            0u64
+        } else {
+            ((caps.max_memory_allocations - 2) / 3) as u64
+        };
+        if depth_u64 > max_depth_u64 {
+            return Err(SessionSetupError::QueueDepthExceedsDevice(max_depth_u64));
+        }
+    }
+    if caps.max_device_local_heap > 0 {
+        let input_bytes = (pixels * 3) / 2;
+        if input_bytes > 0 {
+            let total = depth_u64.checked_add(2).and_then(|n| n.checked_mul(input_bytes));
+            let exceeds = match total {
+                Some(bytes) => bytes > caps.max_device_local_heap,
+                None => true,
+            };
+            if exceeds {
+                let slots = caps.max_device_local_heap / input_bytes;
+                let max_depth_u64 = if slots > 2 { slots - 2 } else { 0 };
+                return Err(SessionSetupError::QueueDepthExceedsMemory(max_depth_u64));
+            }
+        }
+    }
+    if caps.max_host_visible_heap > 0 && bitstream_size > 0 {
+        let total = depth_u64.checked_mul(bitstream_size);
+        let exceeds = match total {
+            Some(bytes) => bytes > caps.max_host_visible_heap,
+            None => true,
+        };
+        if exceeds {
+            let max_depth_u64 = caps.max_host_visible_heap / bitstream_size;
+            return Err(SessionSetupError::QueueDepthExceedsMemory(max_depth_u64));
+        }
     }
     let max_bitrate = caps.max_bitrate.min(level.max_bitrate);
     Ok(SessionPlan {

@@ -761,3 +761,111 @@ fn allocation_failure_does_not_commit_a_forced_idr() {
 	}
 	assert!(!encoder.encode_nv12(&pixels, false).unwrap().keyframe);
 }
+
+#[test]
+fn depths_one_two_four_wrap_and_recover_mid_queue() {
+	use std::sync::Arc;
+
+	let frame = vec![128; 64 * 64 * 3 / 2];
+	for depth in [1, 2, 4] {
+		let (mut encoder, mock) = ring(depth);
+		let mut out = Vec::new();
+		let mut submitted = 0usize;
+		let mut received = 0usize;
+		for _ in 0..depth * 3 {
+			let buf = Arc::new(dmabuf(64));
+			encoder.submit_dmabuf(Arc::clone(&buf), false).unwrap();
+			submitted += 1;
+			if encoder.is_full() {
+				assert!(matches!(encoder.submit_nv12(&frame, false), Err(Error::QueueFull)));
+				let pkt = encoder.receive(&mut out).unwrap().unwrap();
+				assert_eq!(pkt.keyframe, received == 0);
+				assert!(pkt.input.is_some());
+				received += 1;
+			}
+			drop(buf);
+		}
+		encoder.flush().unwrap();
+		while let Some(pkt) = encoder.receive(&mut out).unwrap() {
+			assert_eq!(pkt.keyframe, received == 0);
+			received += 1;
+		}
+		assert_eq!(received, submitted);
+		// Full queue on Drop syncs every in-flight picture before teardown.
+		let syncs_before = mock.state().syncs;
+		let held: Vec<_> = (0..depth).map(|_| Arc::new(dmabuf(64))).collect();
+		for buf in &held {
+			encoder.submit_dmabuf(Arc::clone(buf), false).unwrap();
+		}
+		assert!(encoder.is_full());
+		drop(encoder);
+		assert_eq!(mock.state().syncs, syncs_before + depth);
+		assert!(mock.state().terminated());
+		for buf in held {
+			Arc::try_unwrap(buf).expect("drop released every DMA-BUF share");
+		}
+	}
+
+	// Depth 4: mid-queue sync failure during flush preserves completed prefix and releases tail shares.
+	{
+		let (mut encoder, mock) = ring(4);
+		let bufs: Vec<_> = (0..4).map(|_| Arc::new(dmabuf(64))).collect();
+		for buf in &bufs {
+			encoder.submit_dmabuf(Arc::clone(buf), false).unwrap();
+		}
+		let mid_surface = match &encoder.slots[2].job.as_ref().unwrap().source {
+			super::Source::Direct(surface) => surface.id(),
+			_ => panic!("expected direct NV12 import"),
+		};
+		mock.state().undecodable = vec![mid_surface];
+		encoder.flush().unwrap_err();
+		assert_eq!(mock.state().syncs, 4, "all four slots synced before releasing tail");
+		mock.state().undecodable.clear();
+		// Slots 2 and 3 were discarded and their shares returned; slots 0 and 1 remain queued.
+		let mut bufs = bufs.into_iter();
+		let b0 = bufs.next().unwrap();
+		let b1 = bufs.next().unwrap();
+		Arc::try_unwrap(bufs.next().unwrap()).expect("failed slot 2 share released");
+		Arc::try_unwrap(bufs.next().unwrap()).expect("dependent slot 3 share released");
+		let mut out = Vec::new();
+		let p0 = encoder.receive(&mut out).unwrap().unwrap();
+		let p1 = encoder.receive(&mut out).unwrap().unwrap();
+		assert!(p0.keyframe && !p1.keyframe);
+		drop((p0, p1));
+		Arc::try_unwrap(b0).expect("slot 0 share released");
+		Arc::try_unwrap(b1).expect("slot 1 share released");
+		assert!(encoder.receive(&mut out).unwrap().is_none());
+		// Next submission starts a new IDR cleanly.
+		encoder.submit_nv12(&frame, false).unwrap();
+		assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+	}
+
+	// Depth 4: mid-picture driver failure on slot 2 with 2 frames already pending rebuilds cleanly.
+	for refuse_render in [true, false] {
+		let (mut encoder, mock) = ring(4);
+		let b0 = Arc::new(dmabuf(64));
+		let b1 = Arc::new(dmabuf(64));
+		let b2 = Arc::new(dmabuf(64));
+		encoder.submit_dmabuf(Arc::clone(&b0), false).unwrap();
+		encoder.submit_dmabuf(Arc::clone(&b1), false).unwrap();
+		if refuse_render {
+			mock.state().refuse_renders = vec![VAEntrypoint::VAEntrypointEncSlice];
+		} else {
+			mock.state().refuse_pictures = vec![VAEntrypoint::VAEntrypointEncSlice];
+		}
+		encoder.submit_dmabuf(Arc::clone(&b2), false).unwrap_err();
+		{
+			let mut state = mock.state();
+			state.refuse_renders.clear();
+			state.refuse_pictures.clear();
+		}
+		for b in [b0, b1, b2] {
+			Arc::try_unwrap(b).expect("mid-queue rebuild released every input share");
+		}
+		assert_eq!(mock.state().live_contexts(), 1);
+		encoder.submit_nv12(&frame, false).unwrap();
+		assert!(encoder.receive(&mut Vec::new()).unwrap().unwrap().keyframe);
+		drop(encoder);
+		assert!(mock.state().terminated());
+	}
+}

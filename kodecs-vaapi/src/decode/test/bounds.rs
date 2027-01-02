@@ -557,13 +557,9 @@ fn leaks_ambiguous_retire_fails_the_submission() {
 
 #[test]
 fn h264_live_surfaces_stay_bounded() {
-	for depth in [1, 3] {
+	for depth in [1, 2, 3, 4] {
 		let peak = h264_peak_live_surfaces(depth);
-		let expected = match depth {
-			1 => 19,
-			3 => 21,
-			_ => unreachable!(),
-		};
+		let expected = 18 + depth;
 		assert_eq!(peak, expected, "depth={depth}");
 	}
 }
@@ -591,7 +587,7 @@ fn h265_peak_live_surfaces(depth: usize) -> usize {
 
 #[test]
 fn h265_live_surfaces_stay_bounded() {
-	for depth in [1, 3] {
+	for depth in [1, 2, 3, 4] {
 		let peak = h265_peak_live_surfaces(depth);
 		assert!(peak <= 16 + depth, "depth={depth} peak={peak}");
 	}

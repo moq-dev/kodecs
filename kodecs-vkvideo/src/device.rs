@@ -22,6 +22,7 @@ pub(crate) struct Inner {
 	pub(crate) encode_queue: ash::khr::video_encode_queue::Device,
 	#[cfg(unix)]
 	pub(crate) max_storage_buffer_range: u32,
+	pub(crate) max_memory_allocation_count: u32,
 	memory: vk::PhysicalDeviceMemoryProperties,
 	codecs: Vec<Codec>,
 	pub(crate) name: String,
@@ -110,6 +111,7 @@ struct Candidate {
 	decode_status: bool,
 	#[cfg(unix)]
 	max_storage_buffer_range: u32,
+	max_memory_allocation_count: u32,
 	device_uuid: [u8; 16],
 	driver_uuid: [u8; 16],
 }
@@ -410,6 +412,7 @@ impl Candidate {
 			video: encode as u32,
 			#[cfg(unix)]
 			max_storage_buffer_range: properties.limits.max_storage_buffer_range,
+			max_memory_allocation_count: properties.limits.max_memory_allocation_count,
 			device_uuid: id.device_uuid,
 			driver_uuid: id.driver_uuid,
 		}))
@@ -489,6 +492,7 @@ impl Inner {
 			memory: unsafe { api.get_physical_device_memory_properties(physical) },
 			#[cfg(unix)]
 			max_storage_buffer_range: candidate.max_storage_buffer_range,
+			max_memory_allocation_count: candidate.max_memory_allocation_count,
 			codecs: codecs.to_vec(),
 			name: candidate.name,
 			device_uuid: candidate.device_uuid,
@@ -508,6 +512,21 @@ impl Inner {
 		(0..self.memory.memory_type_count).find(|&index| {
 			bits & (1 << index) != 0 && self.memory.memory_types[index as usize].property_flags.contains(flags)
 		})
+	}
+
+	/// Size of the largest heap backing any memory type with all `flags`, or `0` when unreported.
+	pub(crate) fn max_heap_bytes(&self, flags: vk::MemoryPropertyFlags) -> u64 {
+		let type_count = (self.memory.memory_type_count as usize).min(self.memory.memory_types.len());
+		let heap_count = (self.memory.memory_heap_count as usize).min(self.memory.memory_heaps.len());
+		let types = &self.memory.memory_types[..type_count];
+		let heaps = &self.memory.memory_heaps[..heap_count];
+		types
+			.iter()
+			.filter(|kind| kind.property_flags.contains(flags))
+			.filter_map(|kind| heaps.get(kind.heap_index as usize))
+			.map(|heap| heap.size)
+			.max()
+			.unwrap_or(0)
 	}
 }
 

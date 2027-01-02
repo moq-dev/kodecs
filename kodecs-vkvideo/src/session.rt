@@ -3,8 +3,8 @@ ghost { use Rattle.kodecs_vkvideo.types as types };
 
 use crate::config::{MappingError, check_mapping};
 
-/// Maximum frames in flight simultaneously.
-pub const MAX_IN_FLIGHT: usize = 2;
+/// Default frames in flight simultaneously.
+pub const DEFAULT_QUEUE_DEPTH: usize = 2;
 
 /// Rate control as a session begins or changes it.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -21,14 +21,30 @@ pub struct Rate {
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum JobPhase {
     Idle,
-    /// The input fill was submitted, signalling `timeline` at `filled_values[i]`.
+    /// The input fill was submitted, signalling `timeline` at `filled_value`.
     Filled,
     /// Both fill and encode were submitted, signalling `fence`.
     Encoding { timestamp: u64, keyframe: bool },
 }
 
+/// Portable per-slot phase and timeline tracking owned by the encoder's job vector.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct JobSlot {
+    pub phase: JobPhase,
+    pub filled_value: u64,
+}
+
+impl JobSlot {
+    pub fn idle() -> Self
+        ensures { (result.phase ≡ types.session-JobPhase.Idle) × (result.filled_value ≡ 0) }
+    {
+        Self { phase: JobPhase::Idle, filled_value: 0 }
+    }
+}
+
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum ScheduleError {
+    InvalidDepth,
     Failed,
     QueueFull,
     BitrateExceedsMax,
@@ -54,53 +70,56 @@ pub enum ReceiveAction {
     ReadJob { job_index: usize, timestamp: u64, keyframe: bool },
 }
 
-/// Bounds and transitions of the encoder's two-slot submission queue, GOP counter, and rate control.
+/// Bounds and transitions of the encoder's configurable cyclic submission queue, GOP counter, and rate control.
 #[derive(Drop)]
 pub struct EncoderScheduler {
-    pending0: usize,
-    pending1: usize,
+    depth: usize,
     pending_head: usize,
     pending_len: usize,
     ready_len: usize,
-    jobs: [JobPhase; 2],
-    filled_values: [u64; 2],
     applied_rate: Option<Rate>,
     desired_rate: Rate,
     max_bitrate: u64,
     since_idr: u32,
     failed: bool,
-    ghost head_bound: { pending_head < 2 },
-    ghost pending_bound: { pending_len ≤ 2 },
-    ghost total_bound: { pending_len + ready_len ≤ 2 },
-    ghost slot0_bound: { pending0 < 2 },
-    ghost slot1_bound: { pending1 < 2 },
+    ghost depth_pos: { 0 < depth },
+    ghost head_bound: { pending_head < depth },
+    ghost pending_bound: { pending_len ≤ depth },
+    ghost total_bound: { pending_len + ready_len ≤ depth },
 }
 
 impl EncoderScheduler {
-    pub fn new(desired_rate: Rate, max_bitrate: u64) -> Self
+    pub fn new(depth: usize, desired_rate: Rate, max_bitrate: u64) -> Result<Self, ScheduleError>
         ensures {
-            (result.pending_len ≡ 0) × (result.ready_len ≡ 0)
-            × (result.failed ≡ false) × (result.since_idr ≡ 0)
+            (s : _) → result ≡ Ok s →
+            (0 < depth) × (s.depth ≡ depth) × (s.pending_len ≡ 0) × (s.ready_len ≡ 0)
+            × (s.failed ≡ false) × (s.since_idr ≡ 0)
         }
     {
-        Self {
-            pending0: 0,
-            pending1: 0,
+        if depth == 0 {
+            return Err(ScheduleError::InvalidDepth);
+        }
+        Ok(Self {
+            depth,
             pending_head: 0,
             pending_len: 0,
             ready_len: 0,
-            jobs: [JobPhase::Idle, JobPhase::Idle],
-            filled_values: [0, 0],
             applied_rate: None,
             desired_rate,
             max_bitrate,
             since_idr: 0,
             failed: false,
-        }
+        })
+    }
+
+    pub fn depth(&self) -> usize
+        ensures { (result ≡ self.now.depth) × (0 < result) }
+    {
+        self.depth
     }
 
     pub fn in_flight(&self) -> usize
-        ensures { result ≤ 2 }
+        ensures { result ≤ self.now.depth }
     {
         self.pending_len + self.ready_len
     }
@@ -126,90 +145,91 @@ impl EncoderScheduler {
         Ok(())
     }
 
-    fn pending_at(&self, slot: usize) -> usize
-        ensures { result < 2 }
+    /// Computes `(pending_head + pending_len) % depth` without overflow.
+    /// Because `pop_pending` advances `pending_head` by 1 and decrements `pending_len` by 1,
+    /// this index stays invariant across drains and always re-selects a half-submitted `Filled` slot.
+    fn next_slot(&self) -> usize
+        requires { self.now.pending_len < self.now.depth }
+        ensures { result < self.now.depth }
     {
-        if slot == 0 { self.pending0 } else { self.pending1 }
-    }
-
-    fn is_pending(&self, index: usize) -> bool {
-        if self.pending_len == 0 {
-            false
-        } else if self.pending_len == 1 {
-            self.pending_at(self.pending_head) == index
+        let rem = self.depth - self.pending_head;
+        if self.pending_len < rem {
+            self.pending_head + self.pending_len
         } else {
-            self.pending0 == index || self.pending1 == index
+            self.pending_len - rem
         }
     }
 
     /// Plans the next submission without modifying state, so any later failure leaves the encoder untouched.
-    pub fn plan_submit(&self, keyframe: bool) -> Result<SubmitPlan, ScheduleError>
-        ensures bound { (p : _) → result ≡ Ok p → p.job_index < 2 }
+    pub fn plan_submit(&self, slots: &[JobSlot], keyframe: bool) -> Result<SubmitPlan, ScheduleError>
+        ensures bound { (p : _) → result ≡ Ok p → (p.job_index < self.now.depth) × (p.job_index < length slots.now) }
         ensures first_idr { (p : _) → result ≡ Ok p → self.now.applied_rate ≡ None → p.idr ≡ true }
         ensures forced_idr { (p : _) → result ≡ Ok p → keyframe ≡ true → p.idr ≡ true }
     {
-        if self.failed {
+        if self.failed || slots.len() != self.depth {
             return Err(ScheduleError::Failed);
         }
-        if self.pending_len + self.ready_len >= MAX_IN_FLIGHT {
+        if self.pending_len + self.ready_len >= self.depth {
             return Err(ScheduleError::QueueFull);
         }
-        let job_index = if !self.is_pending(0) { 0usize } else { 1usize };
+        let job_index = self.next_slot();
+        let slot = slots[job_index];
+        if let JobPhase::Encoding { .. } = slot.phase {
+            return Err(ScheduleError::Failed);
+        }
         let idr = self.applied_rate.is_none() || keyframe || self.since_idr >= self.desired_rate.gop;
         Ok(SubmitPlan {
             job_index,
-            wait_phase: self.jobs[job_index],
-            wait_timeline: self.filled_values[job_index],
-            signal_timeline: self.filled_values[job_index].checked_add(1).ok_or(ScheduleError::TimelineExhausted)?,
-
+            wait_phase: slot.phase,
+            wait_timeline: slot.filled_value,
+            signal_timeline: slot.filled_value.checked_add(1).ok_or(ScheduleError::TimelineExhausted)?,
             idr,
             applied_rate: self.applied_rate,
             desired_rate: self.desired_rate,
         })
     }
 
-    pub fn job_phase(&self, index: usize) -> (JobPhase, u64) {
-        if index < 2 {
-            (self.jobs[index], self.filled_values[index])
+    pub fn job_phase(&self, slots: &[JobSlot], index: usize) -> (JobPhase, u64) {
+        if index < slots.len() {
+            (slots[index].phase, slots[index].filled_value)
         } else {
             (JobPhase::Idle, 0)
         }
     }
 
-    pub fn mark_job_idle(&mut self, index: usize) {
-        if index < 2 {
-            self.jobs[index] = JobPhase::Idle;
+    pub fn mark_job_idle(&self, slots: &mut [JobSlot], index: usize) {
+        if index < slots.len() {
+            slots[index].phase = JobPhase::Idle;
         }
     }
 
     /// Records the timeline value signalled by a submitted fill.
-    pub fn mark_filled(&mut self, index: usize, signal: u64) {
-        if index < 2 {
-            self.filled_values[index] = signal;
-            self.jobs[index] = JobPhase::Filled;
+    pub fn mark_filled(&self, slots: &mut [JobSlot], index: usize, signal: u64) {
+        if index < slots.len() {
+            slots[index].filled_value = signal;
+            slots[index].phase = JobPhase::Filled;
         }
     }
 
     /// Commits a submitted encode job to the pending queue and advances GOP and rate-control state.
-    pub fn commit_submit(&mut self, index: usize, timestamp: u64, keyframe: bool)
+    pub fn commit_submit(&mut self, slots: &mut [JobSlot], index: usize, timestamp: u64, keyframe: bool)
         ensures idr_resets { keyframe ≡ true → self.new.since_idr ≡ 1 }
     {
-        if index < 2 && self.pending_len + self.ready_len < MAX_IN_FLIGHT {
-            let tail = (self.pending_head + self.pending_len) % 2;
-            if tail == 0 {
-                self.pending0 = index;
+        if slots.len() == self.depth && self.pending_len + self.ready_len < self.depth {
+            let expected = self.next_slot();
+            if index == expected {
+                self.pending_len += 1;
+                slots[index].phase = JobPhase::Encoding { timestamp, keyframe };
             } else {
-                self.pending1 = index;
+                self.failed = true;
             }
-            self.pending_len += 1;
-            self.jobs[index] = JobPhase::Encoding { timestamp, keyframe };
         }
         self.applied_rate = Some(self.desired_rate);
         self.since_idr = if keyframe { 1 } else { self.since_idr.saturating_add(1) };
     }
 
     /// Decides what [`Encoder::receive`] should do next.
-    pub fn begin_receive(&mut self) -> Result<ReceiveAction, ScheduleError>
+    pub fn begin_receive(&mut self, slots: &[JobSlot]) -> Result<ReceiveAction, ScheduleError>
         ensures ready_first { self.old.ready_len > 0 → result ≡ Ok types.session-ReceiveAction.TakeReady }
     {
         if self.ready_len > 0 {
@@ -219,38 +239,45 @@ impl EncoderScheduler {
         if self.failed {
             return Err(ScheduleError::Failed);
         }
-        let Some((job_index, timestamp, keyframe)) = self.pop_pending()? else {
+        let Some((job_index, timestamp, keyframe)) = self.pop_pending(slots)? else {
             return Ok(ReceiveAction::Empty);
         };
         Ok(ReceiveAction::ReadJob { job_index, timestamp, keyframe })
     }
 
     /// Pops the oldest pending job for [`Encoder::flush`].
-    pub fn begin_flush_step(&mut self) -> Result<Option<(usize, u64, bool)>, ScheduleError> {
+    pub fn begin_flush_step(&mut self, slots: &[JobSlot]) -> Result<Option<(usize, u64, bool)>, ScheduleError> {
         if self.failed {
             return Err(ScheduleError::Failed);
         }
-        self.pop_pending()
+        self.pop_pending(slots)
     }
 
-    fn pop_pending(&mut self) -> Result<Option<(usize, u64, bool)>, ScheduleError> {
+    fn pop_pending(&mut self, slots: &[JobSlot]) -> Result<Option<(usize, u64, bool)>, ScheduleError>
+        ensures bound { (it : _) → result ≡ Ok (Some it) → (it.0 < self.old.depth) × (it.0 < length slots.now) }
+    {
         if self.pending_len == 0 {
             return Ok(None);
         }
-        let job_index = self.pending_at(self.pending_head);
-        let JobPhase::Encoding { timestamp, keyframe } = self.jobs[job_index] else {
+        if slots.len() != self.depth {
+            self.failed = true;
+            return Err(ScheduleError::Failed);
+        }
+        let job_index = self.pending_head;
+        let JobPhase::Encoding { timestamp, keyframe } = slots[job_index].phase else {
+            self.failed = true;
             return Err(ScheduleError::Failed);
         };
-        self.pending_head = if self.pending_head == 0 { 1 } else { 0 };
+        self.pending_head = if self.pending_head + 1 == self.depth { 0 } else { self.pending_head + 1 };
         self.pending_len -= 1;
         Ok(Some((job_index, timestamp, keyframe)))
     }
 
     /// Records the outcome of reading back a pending job in `receive`.
     /// `idle` is true only if the encode fence wait completed.
-    pub fn finish_read(&mut self, index: usize, idle: bool, ok: bool) {
-        if idle && index < 2 {
-            self.jobs[index] = JobPhase::Idle;
+    pub fn finish_read(&mut self, slots: &mut [JobSlot], index: usize, idle: bool, ok: bool) {
+        if idle && index < slots.len() {
+            slots[index].phase = JobPhase::Idle;
         }
         if !ok {
             self.failed = true;
@@ -259,12 +286,12 @@ impl EncoderScheduler {
 
     /// Records the outcome of reading back a pending job during `flush`.
     /// `idle` is true only if the encode fence wait completed.
-    pub fn finish_flush_step(&mut self, index: usize, idle: bool, ok: bool) {
-        if idle && index < 2 {
-            self.jobs[index] = JobPhase::Idle;
+    pub fn finish_flush_step(&mut self, slots: &mut [JobSlot], index: usize, idle: bool, ok: bool) {
+        if idle && index < slots.len() {
+            slots[index].phase = JobPhase::Idle;
         }
         if ok {
-            if self.pending_len + self.ready_len < MAX_IN_FLIGHT {
+            if self.pending_len + self.ready_len < self.depth {
                 self.ready_len += 1;
             }
         } else {

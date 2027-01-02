@@ -566,6 +566,7 @@ fn unwind_safe() {
 		check::<crate::PixelFormat>();
 		check::<crate::Timeline>();
 	}
+	check::<api::JobSlot>();
 	check::<api::EncoderScheduler>();
 	check::<api::H264Stream>();
 	check::<api::H265Stream>();
@@ -745,20 +746,27 @@ fn oracle_scheduler_and_handoff() {
 		min_qp: 0,
 		max_qp: 51,
 	};
-	let mut sched = api::EncoderScheduler::new(rate, 2_000_000);
+	assert!(matches!(
+		api::EncoderScheduler::new(0, rate, 2_000_000),
+		Err(api::ScheduleError::InvalidDepth)
+	));
+
+	let mut sched = api::EncoderScheduler::new(2, rate, 2_000_000).unwrap();
+	let mut slots = vec![api::JobSlot::idle(); 2];
+	assert_eq!(sched.depth(), 2);
 	assert!(sched.expect_empty().is_ok());
 	assert!(sched.set_bitrate(2_000_001).is_err());
 	assert!(sched.set_bitrate(1_500_000).is_ok());
 
 	// Frame 0: first picture is always IDR.
-	let p0 = sched.plan_submit(false).unwrap();
+	let p0 = sched.plan_submit(&slots, false).unwrap();
 	assert_eq!((p0.job_index, p0.idr, p0.applied_rate), (0, true, None));
 	// Half-submitted fill leaves state unchanged except job 0 phase/timeline.
 	assert_eq!(p0.signal_timeline, 1);
-	sched.mark_filled(0, p0.signal_timeline);
-	assert_eq!(sched.job_phase(0), (api::JobPhase::Filled, 1));
+	sched.mark_filled(&mut slots, 0, p0.signal_timeline);
+	assert_eq!(sched.job_phase(&slots, 0), (api::JobPhase::Filled, 1));
 	assert!(sched.expect_empty().is_ok());
-	let p0_retry = sched.plan_submit(false).unwrap();
+	let p0_retry = sched.plan_submit(&slots, false).unwrap();
 	assert_eq!(
 		(
 			p0_retry.job_index,
@@ -768,63 +776,191 @@ fn oracle_scheduler_and_handoff() {
 		),
 		(0, api::JobPhase::Filled, 1, true)
 	);
-	sched.mark_job_idle(0);
+	sched.mark_job_idle(&mut slots, 0);
 	assert_eq!(p0_retry.signal_timeline, 2);
-	sched.mark_filled(0, p0_retry.signal_timeline);
-	sched.commit_submit(0, 100, true);
+	sched.mark_filled(&mut slots, 0, p0_retry.signal_timeline);
+	sched.commit_submit(&mut slots, 0, 100, true);
 	assert_eq!(sched.in_flight(), 1);
 
 	// Frame 1: P-picture on slot 1, queue then full.
-	let p1 = sched.plan_submit(false).unwrap();
+	let p1 = sched.plan_submit(&slots, false).unwrap();
 	assert_eq!((p1.job_index, p1.idr), (1, false));
-	sched.commit_submit(1, 200, false);
+	sched.commit_submit(&mut slots, 1, 200, false);
 	assert_eq!(sched.in_flight(), 2);
-	assert_eq!(sched.plan_submit(false), Err(api::ScheduleError::QueueFull));
+	assert_eq!(sched.plan_submit(&slots, false), Err(api::ScheduleError::QueueFull));
 
 	// Receive 0, submit 2 (P), receive 1, submit 3 (GOP=3 triggers IDR).
 	assert_eq!(
-		sched.begin_receive(),
+		sched.begin_receive(&slots),
 		Ok(api::ReceiveAction::ReadJob {
 			job_index: 0,
 			timestamp: 100,
 			keyframe: true
 		})
 	);
-	sched.finish_read(0, true, true);
-	let p2 = sched.plan_submit(false).unwrap();
+	sched.finish_read(&mut slots, 0, true, true);
+	let p2 = sched.plan_submit(&slots, false).unwrap();
 	assert_eq!((p2.job_index, p2.idr), (0, false));
-	sched.commit_submit(0, 300, false);
+	sched.commit_submit(&mut slots, 0, 300, false);
 	assert_eq!(
-		sched.begin_receive(),
+		sched.begin_receive(&slots),
 		Ok(api::ReceiveAction::ReadJob {
 			job_index: 1,
 			timestamp: 200,
 			keyframe: false
 		})
 	);
-	sched.finish_read(1, true, true);
-	let p3 = sched.plan_submit(false).unwrap();
+	sched.finish_read(&mut slots, 1, true, true);
+	let p3 = sched.plan_submit(&slots, false).unwrap();
 	assert_eq!((p3.job_index, p3.idr), (1, true));
 
 	// Failed read poisons future submits and receives.
 	assert_eq!(
-		sched.begin_receive(),
+		sched.begin_receive(&slots),
 		Ok(api::ReceiveAction::ReadJob {
 			job_index: 0,
 			timestamp: 300,
 			keyframe: false
 		})
 	);
-	sched.finish_read(0, false, false);
+	sched.finish_read(&mut slots, 0, false, false);
 	assert_eq!(
-		sched.job_phase(0).0,
+		sched.job_phase(&slots, 0).0,
 		api::JobPhase::Encoding {
 			timestamp: 300,
 			keyframe: false
 		}
 	);
-	assert_eq!(sched.plan_submit(false), Err(api::ScheduleError::Failed));
-	assert_eq!(sched.begin_receive(), Err(api::ScheduleError::Failed));
+	assert_eq!(sched.plan_submit(&slots, false), Err(api::ScheduleError::Failed));
+	assert_eq!(sched.begin_receive(&slots), Err(api::ScheduleError::Failed));
+
+	// Multi-depth model check across depths 1, 2, 3, 4, 8: compare against a reference FIFO queue
+	// through wraparound, half-submitted fills, flushes, partial drains, and mid-queue failure.
+	for depth in [1usize, 2, 3, 4, 8] {
+		let mut sched = api::EncoderScheduler::new(depth, rate, 2_000_000).unwrap();
+		let mut slots = vec![api::JobSlot::idle(); depth];
+		let mut pending = std::collections::VecDeque::<(usize, u64, bool)>::new();
+		let mut ready = std::collections::VecDeque::<(u64, bool)>::new();
+		let mut since_idr = 0u32;
+		let mut started = false;
+		let mut ts = 10u64;
+		let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ (depth as u64);
+		let mut next_u64 = || {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed
+		};
+
+		let steps = if cfg!(miri) { 24 } else { 120 };
+		for _ in 0..steps {
+			let op = next_u64() % 5;
+			match op {
+				// Submit (or half-submit fill failure)
+				0..=2 => {
+					let force = next_u64() % 7 == 0;
+					let full = pending.len() + ready.len() >= depth;
+					let res = sched.plan_submit(&slots, force);
+					if full {
+						assert_eq!(res, Err(api::ScheduleError::QueueFull));
+						continue;
+					}
+					let plan = res.unwrap();
+					assert!(plan.job_index < depth);
+					assert!(
+						!pending.iter().any(|&(idx, _, _)| idx == plan.job_index),
+						"depth={depth}: reused pending slot {}",
+						plan.job_index
+					);
+					let expected_idr = !started || force || since_idr >= rate.gop;
+					assert_eq!(plan.idr, expected_idr);
+					sched.mark_job_idle(&mut slots, plan.job_index);
+					sched.mark_filled(&mut slots, plan.job_index, plan.signal_timeline);
+					// Occasionally simulate encode-submit failure after fill succeeded.
+					if next_u64() % 6 == 0 {
+						assert_eq!(
+							sched.job_phase(&slots, plan.job_index),
+							(api::JobPhase::Filled, plan.signal_timeline)
+						);
+						continue;
+					}
+					sched.commit_submit(&mut slots, plan.job_index, ts, plan.idr);
+					pending.push_back((plan.job_index, ts, plan.idr));
+					started = true;
+					since_idr = if plan.idr { 1 } else { since_idr + 1 };
+					ts += 1;
+				}
+				// Receive one
+				3 => {
+					let action = sched.begin_receive(&slots).unwrap();
+					if ready.pop_front().is_some() {
+						assert_eq!(action, api::ReceiveAction::TakeReady);
+					} else if let Some((idx, expected_ts, expected_key)) = pending.pop_front() {
+						assert_eq!(
+							action,
+							api::ReceiveAction::ReadJob {
+								job_index: idx,
+								timestamp: expected_ts,
+								keyframe: expected_key,
+							}
+						);
+						sched.finish_read(&mut slots, idx, true, true);
+					} else {
+						assert_eq!(action, api::ReceiveAction::Empty);
+					}
+				}
+				// Flush all pending into ready
+				_ => {
+					while let Some((idx, expected_ts, expected_key)) = pending.pop_front() {
+						assert_eq!(
+							sched.begin_flush_step(&slots),
+							Ok(Some((idx, expected_ts, expected_key)))
+						);
+						sched.finish_flush_step(&mut slots, idx, true, true);
+						ready.push_back((expected_ts, expected_key));
+					}
+					assert_eq!(sched.begin_flush_step(&slots), Ok(None));
+				}
+			}
+			assert_eq!(sched.in_flight(), pending.len() + ready.len());
+		}
+
+		// Fill to capacity, then fail in the middle of flush: prefix stays receivable, tail stays Encoding for Drop.
+		while pending.len() + ready.len() < depth {
+			let plan = sched.plan_submit(&slots, false).unwrap();
+			sched.mark_job_idle(&mut slots, plan.job_index);
+			sched.mark_filled(&mut slots, plan.job_index, plan.signal_timeline);
+			sched.commit_submit(&mut slots, plan.job_index, ts, plan.idr);
+			pending.push_back((plan.job_index, ts, plan.idr));
+			ts += 1;
+		}
+		if !pending.is_empty() {
+			let fail_at = pending.len() / 2;
+			for step in 0..=fail_at {
+				let (idx, expected_ts, expected_key) = pending.pop_front().unwrap();
+				assert_eq!(
+					sched.begin_flush_step(&slots),
+					Ok(Some((idx, expected_ts, expected_key)))
+				);
+				if step < fail_at {
+					sched.finish_flush_step(&mut slots, idx, true, true);
+					ready.push_back((expected_ts, expected_key));
+				} else {
+					sched.finish_flush_step(&mut slots, idx, false, false);
+				}
+			}
+			// Already-completed ready items still drain before Err(Failed).
+			while ready.pop_front().is_some() {
+				assert_eq!(sched.begin_receive(&slots), Ok(api::ReceiveAction::TakeReady));
+			}
+			assert_eq!(sched.begin_receive(&slots), Err(api::ScheduleError::Failed));
+			assert_eq!(sched.plan_submit(&slots, false), Err(api::ScheduleError::Failed));
+			// Remaining pending jobs are still marked Encoding so Drop drains them.
+			for &(idx, _, _) in &pending {
+				assert!(matches!(sched.job_phase(&slots, idx).0, api::JobPhase::Encoding { .. }));
+			}
+		}
+	}
 
 	// HandoffState with timeline.
 	let mut h = api::HandoffState::new(true);
@@ -841,6 +977,133 @@ fn oracle_scheduler_and_handoff() {
 	assert_eq!(h.plan_acquire(Some(5)), Ok((true, Some(5))));
 	h.commit_wait_release();
 	assert_eq!(h.phase, api::HandoffPhase::Idle);
+}
+
+#[test]
+fn session_plan_enforces_queue_depth_driver_and_memory_limits() {
+	let base_caps = api::EncodeCaps {
+		min_width: 16,
+		min_height: 16,
+		max_width: 4096,
+		max_height: 4096,
+		access_width: 16,
+		access_height: 16,
+		input_width: 16,
+		input_height: 16,
+		dpb_slots: 2,
+		active_references: 1,
+		l0_references: 1,
+		alignment: 256,
+		supports_cbr: true,
+		max_rate_control_layers: 1,
+		supports_feedback: true,
+		requires_gop_remaining: false,
+		min_qp: 0,
+		max_qp: 51,
+		max_bitrate: 50_000_000,
+		max_level: 18,
+		max_memory_allocations: 4096,
+		max_device_local_heap: 1 << 30,
+		max_host_visible_heap: 1 << 30,
+	};
+	let base_req = api::EncodeRequest {
+		codec: api::Codec::H264,
+		width: 1920,
+		height: 1080,
+		fps_num: 30,
+		fps_den: 1,
+		bitrate: 6_000_000,
+		qp: None,
+		host_limit: isize::MAX as u64,
+		queue_depth: 4,
+	};
+	assert!(api::encode_session_plan(base_caps, base_req).is_ok());
+	assert_eq!(
+		api::encode_session_plan(
+			base_caps,
+			api::EncodeRequest {
+				queue_depth: 0,
+				..base_req
+			}
+		),
+		Err(api::SessionSetupError::InvalidQueueDepth)
+	);
+	// max_memory_allocations = 11 allows (11 - 2) / 3 = 3 jobs.
+	let tight_allocs = api::EncodeCaps {
+		max_memory_allocations: 11,
+		..base_caps
+	};
+	assert!(
+		api::encode_session_plan(
+			tight_allocs,
+			api::EncodeRequest {
+				queue_depth: 3,
+				..base_req
+			}
+		)
+		.is_ok()
+	);
+	assert_eq!(
+		api::encode_session_plan(
+			tight_allocs,
+			api::EncodeRequest {
+				queue_depth: 4,
+				..base_req
+			}
+		),
+		Err(api::SessionSetupError::QueueDepthExceedsDevice(3))
+	);
+	// 1920x1088 NV12 input is 3,133,440 bytes; depth 4 + 2 DPB = 6 surfaces = 18,800,640 bytes.
+	let input_bytes = 1920u64 * 1088 * 3 / 2;
+	let tight_vram = api::EncodeCaps {
+		max_device_local_heap: input_bytes * 5,
+		..base_caps
+	};
+	assert!(
+		api::encode_session_plan(
+			tight_vram,
+			api::EncodeRequest {
+				queue_depth: 3,
+				..base_req
+			}
+		)
+		.is_ok()
+	);
+	assert_eq!(
+		api::encode_session_plan(
+			tight_vram,
+			api::EncodeRequest {
+				queue_depth: 4,
+				..base_req
+			}
+		),
+		Err(api::SessionSetupError::QueueDepthExceedsMemory(3))
+	);
+	let plan = api::encode_session_plan(base_caps, base_req).unwrap();
+	let tight_host = api::EncodeCaps {
+		max_host_visible_heap: plan.bitstream_size * 3,
+		..base_caps
+	};
+	assert!(
+		api::encode_session_plan(
+			tight_host,
+			api::EncodeRequest {
+				queue_depth: 3,
+				..base_req
+			}
+		)
+		.is_ok()
+	);
+	assert_eq!(
+		api::encode_session_plan(
+			tight_host,
+			api::EncodeRequest {
+				queue_depth: 4,
+				..base_req
+			}
+		),
+		Err(api::SessionSetupError::QueueDepthExceedsMemory(3))
+	);
 }
 
 /// Compare the generated decode plan with the Rust fixture writer and the DPB

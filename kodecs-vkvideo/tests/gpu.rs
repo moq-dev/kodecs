@@ -221,12 +221,18 @@ fn parse_h265(frames: &[EncodedFrame], (width, height): (usize, usize)) {
 	assert_eq!(output.len(), frames.len());
 }
 
-/// Encodes twelve frames, retuning the bitrate at the fourth and cutting at the seventh, with two
-/// in flight throughout.
-fn encode_cpu(device: &Device, codec: Codec, size: (usize, usize)) -> (Vec<Yuv>, Vec<EncodedFrame>) {
-	let mut encoder = Encoder::new(device, config(codec, size)).unwrap();
+/// Encodes twelve frames, retuning the bitrate at the fourth and cutting at the seventh, with
+/// `depth` frames in flight throughout.
+fn encode_cpu_depth(
+	device: &Device,
+	codec: Codec,
+	size: (usize, usize),
+	depth: usize,
+) -> (Vec<Yuv>, Vec<EncodedFrame>) {
+	let cfg = config(codec, size).with_queue_depth(std::num::NonZeroUsize::new(depth).unwrap());
+	let mut encoder = Encoder::new(device, cfg).unwrap();
 	let applied = encoder.applied().clone();
-	eprintln!("{codec:?} {applied:?}");
+	eprintln!("{codec:?} depth={depth} {applied:?}");
 	assert!(applied.coded_width as usize >= size.0 && applied.coded_height as usize >= size.1);
 	let sources: Vec<_> = (0..12).map(|i| pattern(size, i)).collect();
 	let mut frames = Vec::new();
@@ -240,7 +246,7 @@ fn encode_cpu(device: &Device, codec: Codec, size: (usize, usize)) -> (Vec<Yuv>,
 		let bytes = nv12(source);
 		let frame = Nv12Frame::packed(&bytes, size.0, size.1).unwrap();
 		let keyframe = i == 7;
-		if i >= Encoder::MAX_IN_FLIGHT {
+		if i >= depth {
 			let refused = encoder.submit_nv12(frame, i as u64, keyframe);
 			assert!(matches!(refused, Err(Error::QueueFull)));
 			frames.push(encoder.receive().unwrap().unwrap());
@@ -259,6 +265,10 @@ fn encode_cpu(device: &Device, codec: Codec, size: (usize, usize)) -> (Vec<Yuv>,
 		assert_eq!(frame.payload.starts_with(&headers), frame.keyframe);
 	}
 	(sources, frames)
+}
+
+fn encode_cpu(device: &Device, codec: Codec, size: (usize, usize)) -> (Vec<Yuv>, Vec<EncodedFrame>) {
+	encode_cpu_depth(device, codec, size, Encoder::MAX_IN_FLIGHT)
 }
 
 fn assert_close(sources: &[Yuv], decoded: &[Yuv], least: f64) {
@@ -328,10 +338,27 @@ fn dropping_drains_the_queue() {
 	let device = open(&[Codec::H264]);
 	let bytes = nv12(&pattern(SMALL, 0));
 	let frame = Nv12Frame::packed(&bytes, SMALL.0, SMALL.1).unwrap();
-	for _ in 0..8 {
-		let mut encoder = Encoder::new(&device, config(Codec::H264, SMALL)).unwrap();
-		encoder.submit_nv12(frame, 0, false).unwrap();
-		encoder.submit_nv12(frame, 1, false).unwrap();
+	for depth in [1usize, 2, 4] {
+		let cfg = config(Codec::H264, SMALL).with_queue_depth(std::num::NonZeroUsize::new(depth).unwrap());
+		for _ in 0..4 {
+			let mut encoder = Encoder::new(&device, cfg.clone()).unwrap();
+			for ts in 0..depth {
+				encoder.submit_nv12(frame, ts as u64, false).unwrap();
+			}
+		}
+	}
+}
+
+/// Configurable pipeline depths beyond two encode cleanly with sync validation enabled.
+#[test]
+#[ignore = "requires Vulkan Video GPU"]
+fn configurable_depths_round_trip() {
+	let device = open(&[Codec::H264, Codec::H265]);
+	for depth in [1usize, 3, 4] {
+		let (sources, frames) = encode_cpu_depth(&device, Codec::H264, SMALL, depth);
+		assert_close(&sources, &decode_h264(&frames, SMALL), CPU_PSNR);
+		let (_, hevc) = encode_cpu_depth(&device, Codec::H265, SMALL, depth);
+		parse_h265(&hevc, SMALL);
 	}
 }
 

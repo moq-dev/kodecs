@@ -784,3 +784,52 @@ fn a_failed_entrypoint_query_is_a_driver_error() {
 		Err(super::Error::Driver(_))
 	));
 }
+
+#[test]
+fn depths_one_two_four_mid_queue_error_and_drop_sync() {
+	use super::DecodeErrorKind;
+	use crate::mock::{Mock, State};
+
+	let stream = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode);
+	for depth in [1usize, 2, 4] {
+		for export in [false, true] {
+			let (display, mock) = Mock::open(State::default());
+			let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+			decoder.bounds_mut().depth = depth.try_into().unwrap();
+			for i in 0..depth {
+				decoder.submit(&stream.idr(), i as u64).unwrap();
+			}
+			assert!(decoder.is_full());
+			assert_eq!(
+				decoder.submit(&stream.idr(), depth as u64).unwrap_err().kind,
+				DecodeErrorKind::QueueFull
+			);
+			let bad = depth / 2;
+			mock.state().undecodable = vec![decoder.ready()[bad].surface.id()];
+			let mut out = Vec::new();
+			for i in 0..depth {
+				let res = if export {
+					decoder.receive_exported().map(|f| f.map(|e| e.timestamp))
+				} else {
+					decoder.receive(&mut out).map(|f| f.map(|d| d.timestamp))
+				};
+				if i == bad {
+					let err = res.unwrap_err();
+					assert!(matches!(err.kind, DecodeErrorKind::Driver(s) if s.is_decoding_error()));
+				} else {
+					assert_eq!(res.unwrap(), Some(i as u64));
+				}
+			}
+			assert!(decoder.receive(&mut out).unwrap().is_none());
+			assert_eq!(mock.state().syncs, depth);
+			// Drop with a full queue syncs every pending picture before teardown.
+			for i in 0..depth {
+				decoder.submit(&stream.idr(), (depth + i) as u64).unwrap();
+			}
+			assert!(decoder.is_full());
+			drop(decoder);
+			assert_eq!(mock.state().syncs, 2 * depth);
+			assert!(mock.state().terminated());
+		}
+	}
+}

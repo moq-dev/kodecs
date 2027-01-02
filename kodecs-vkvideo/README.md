@@ -13,6 +13,9 @@ machine without a loader, or without a device that supports the requested operat
   orders the handoffs without a CPU wait.
 - Output is Annex B in decode order, one IDR or P picture per frame, never reordered. Each IDR
   carries its parameter sets.
+- `Config::queue_depth` / `Config::with_queue_depth` configures how many submitted pictures may
+  wait in flight (defaulting to `Encoder::MAX_IN_FLIGHT`, 2), bounded only by driver allocation
+  limits and available device/host memory.
 - `Encoder::set_bitrate` retunes between frames, and a `keyframe` argument cuts.
 
 ## Decoding

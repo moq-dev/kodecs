@@ -161,7 +161,7 @@ fn a_query_leaves_its_profile_as_it_was() {
 	for codec in [Codec::H264, Codec::H265] {
 		let mock = Mock::new(headers(codec));
 		let device = mock.open(codec).unwrap();
-		let (session, _) = Session::new(&device.0, &small(codec)).unwrap();
+		let (session, _) = Session::new(&device.0, &small(codec), || Ok(())).unwrap();
 		profile(codec, |profile| {
 			// SAFETY: the profile and its chain live through this call.
 			let chain = || unsafe { chain(std::ptr::from_ref(profile).cast()) };
@@ -501,7 +501,7 @@ fn bitstream_alignment_must_allow_host_readback() {
 	let device = mock.open(Codec::H264).unwrap();
 	let session = |alignment| {
 		state(|state| state.alignment = alignment);
-		Session::new(&device.0, &small(Codec::H264)).map(|_| ())
+		Session::new(&device.0, &small(Codec::H264), || Ok(())).map(|_| ())
 	};
 	session(isize::MAX as u64).unwrap();
 	fail("create_video_session", 0);
@@ -736,4 +736,188 @@ fn hevc_sub_layer_non_reference_cannot_predict_its_own_layer() {
 	let result = decoder.decode(&fuzz::decode_unit(codec, 2), 2);
 	assert!(matches!(result, Err(Error::Bitstream(reason)) if reason.contains("temporal layer")));
 	assert_eq!(state(|s| s.submissions.len()), 4);
+}
+
+#[test]
+fn configurable_queue_depths_wrap_and_drain_on_drop() {
+	use std::num::NonZeroUsize;
+
+	for depth in [1usize, 2, 3, 4, 8] {
+		let mock = Mock::new(headers(Codec::H264));
+		let device = mock.open(Codec::H264).unwrap();
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(depth).unwrap());
+		let mut encoder = Encoder::new(&device, cfg).unwrap();
+		assert_eq!(encoder.config().queue_depth.get(), depth);
+
+		// Fill the queue, verify QueueFull, wrap through 3 full cycles.
+		let mut next_ts = 0u64;
+		let mut expected_rx = 0u64;
+		for _ in 0..depth {
+			submit(&mut encoder, next_ts).unwrap();
+			next_ts += 1;
+		}
+		assert!(matches!(submit(&mut encoder, next_ts), Err(Error::QueueFull)));
+		for _ in 0..depth * 2 {
+			let frame = encoder.receive().unwrap().unwrap();
+			assert_eq!(frame.timestamp, expected_rx);
+			assert_eq!(frame.keyframe, expected_rx == 0);
+			expected_rx += 1;
+			submit(&mut encoder, next_ts).unwrap();
+			next_ts += 1;
+			assert!(matches!(submit(&mut encoder, next_ts), Err(Error::QueueFull)));
+		}
+		// Flush all pending into ready, verify QueueFull still holds while ready is full.
+		encoder.flush().unwrap();
+		assert!(matches!(submit(&mut encoder, next_ts), Err(Error::QueueFull)));
+		while let Some(frame) = encoder.receive().unwrap() {
+			assert_eq!(frame.timestamp, expected_rx);
+			expected_rx += 1;
+		}
+		assert_eq!(expected_rx, next_ts);
+
+		// Leave the queue full on Drop: Mock::drop asserts every fence was waited and every object destroyed.
+		for _ in 0..depth {
+			submit(&mut encoder, next_ts).unwrap();
+			next_ts += 1;
+		}
+		drop(encoder);
+	}
+}
+
+#[test]
+fn mid_queue_failures_at_depth_four_sync_and_leak_nothing() {
+	use std::num::NonZeroUsize;
+
+	// 1. Half-submitted fill in the middle of a depth-4 queue (slots 0, 1 pending, slot 2 fails video submit):
+	//    imported image stays pinned until retry or Drop, earlier slots stay readable, Drop drains all 3.
+	{
+		let mock = Mock::new(headers(Codec::H264));
+		let device = mock.open(Codec::H264).unwrap();
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(4).unwrap());
+		let mut encoder = Encoder::new(&device, cfg).unwrap();
+		submit(&mut encoder, 0).unwrap();
+		submit(&mut encoder, 1).unwrap();
+		let mut image = import(&device, false).unwrap();
+		image.acquire(None).unwrap();
+		fail("queue_submit2", 1);
+		assert_lost(encoder.submit_imported(&image, 2, false));
+		drop(image);
+		// Receive slot 0, then retry slot 2 (which waits for the filled timeline and releases the image),
+		// then fill slot 3 and drop with 3 jobs in flight.
+		assert_eq!(encoder.receive().unwrap().unwrap().timestamp, 0);
+		submit(&mut encoder, 2).unwrap();
+		submit(&mut encoder, 3).unwrap();
+		submit(&mut encoder, 4).unwrap();
+		assert!(matches!(submit(&mut encoder, 5), Err(Error::QueueFull)));
+		drop(encoder);
+	}
+
+	// 2. Mid-queue failure during flush on slot 2 of 4: completed prefix (0, 1) remains receivable,
+	//    further receives return Error::Failed, and Drop drains remaining pending slots (2, 3).
+	for fail_wait in [true, false] {
+		let mock = Mock::new(headers(Codec::H264));
+		let device = mock.open(Codec::H264).unwrap();
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(4).unwrap());
+		let mut encoder = Encoder::new(&device, cfg).unwrap();
+		for ts in 0..4 {
+			submit(&mut encoder, ts).unwrap();
+		}
+		if fail_wait {
+			fail("wait_for_fences", 2);
+		} else {
+			fail("get_query_pool_results", 2);
+		}
+		assert_lost(encoder.flush());
+		assert_eq!(encoder.receive().unwrap().unwrap().timestamp, 0);
+		assert_eq!(encoder.receive().unwrap().unwrap().timestamp, 1);
+		assert!(matches!(encoder.receive(), Err(Error::Failed)));
+		assert!(matches!(submit(&mut encoder, 4), Err(Error::Failed)));
+		drop(encoder);
+	}
+
+	// 3. Failure while allocating job 3 of 4 in Encoder::new cleanly destroys partial jobs and session.
+	{
+		let mock = Mock::new(headers(Codec::H264));
+		let device = mock.open(Codec::H264).unwrap();
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(4).unwrap());
+		// Session allocates 2 memories (session + DPB); each job allocates 2 memories (input + output).
+		// Failing the 7th allocate_memory hits job 3 after jobs 0, 1, 2 were created.
+		fail("allocate_memory", 6);
+		assert_lost(Encoder::new(&device, cfg));
+	}
+}
+
+#[test]
+fn bad_queue_depth_fails_before_any_vulkan_allocation() {
+	use std::num::NonZeroUsize;
+
+	// 1. Exceeding driver max_memory_allocation_count fails before creating VideoSession or Memory.
+	{
+		let mock = Mock::new(headers(Codec::H264));
+		state(|s| s.max_memory_allocation_count = 11); // allows at most 3 jobs
+		let device = mock.open(Codec::H264).unwrap();
+		let before = state(|s| s.objects.len());
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(4).unwrap());
+		assert_unsupported(Encoder::new(&device, cfg));
+		assert_eq!(
+			state(|s| s.objects.len()),
+			before,
+			"allocated Vulkan objects on refusal"
+		);
+		// Depth 3 fits cleanly.
+		let ok_cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(3).unwrap());
+		Encoder::new(&device, ok_cfg).unwrap();
+	}
+
+	// 2. Exceeding device-local heap fails before creating VideoSession or Memory.
+	{
+		let mock = Mock::new(headers(Codec::H264));
+		// Coded 64x32 NV12 = 3072 bytes; 5 surfaces (depth 3 + 2 DPB) = 15360 bytes.
+		state(|s| s.device_local_heap = 3072 * 5);
+		let device = mock.open(Codec::H264).unwrap();
+		let before = state(|s| s.objects.len());
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(4).unwrap());
+		assert_unsupported(Encoder::new(&device, cfg));
+		assert_eq!(
+			state(|s| s.objects.len()),
+			before,
+			"allocated Vulkan objects on refusal"
+		);
+		let ok_cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(3).unwrap());
+		Encoder::new(&device, ok_cfg).unwrap();
+	}
+
+	// 3. Exceeding host-visible heap fails before creating VideoSession or Memory.
+	{
+		let mock = Mock::new(headers(Codec::H264));
+		let bitstream = ((CODED.0 * CODED.1 * 3 + 65_536) as u64).next_multiple_of(256);
+		state(|s| s.host_visible_heap = bitstream * 3);
+		let device = mock.open(Codec::H264).unwrap();
+		let before = state(|s| s.objects.len());
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(4).unwrap());
+		assert_unsupported(Encoder::new(&device, cfg));
+		assert_eq!(
+			state(|s| s.objects.len()),
+			before,
+			"allocated Vulkan objects on refusal"
+		);
+		let ok_cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::new(3).unwrap());
+		Encoder::new(&device, ok_cfg).unwrap();
+	}
+
+	// 4. Host Vec allocation overflow (NonZeroUsize::MAX with driver caps disabled) fails with Error::Allocation
+	//    before creating VideoSession or Memory.
+	{
+		let mock = Mock::new(headers(Codec::H264));
+		state(|s| {
+			s.max_memory_allocation_count = 0;
+			s.device_local_heap = 0;
+			s.host_visible_heap = 0;
+		});
+		let device = mock.open(Codec::H264).unwrap();
+		let before = state(|s| s.objects.len());
+		let cfg = small(Codec::H264).with_queue_depth(NonZeroUsize::MAX);
+		assert!(matches!(Encoder::new(&device, cfg), Err(Error::Allocation(_))));
+		assert_eq!(state(|s| s.objects.len()), before, "allocated Vulkan objects on OOM");
+	}
 }

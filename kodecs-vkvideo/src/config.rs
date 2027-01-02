@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{Color, Error, Level, api, unsupported};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 /// Video codec supported by Vulkan Video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,9 +111,15 @@ pub struct Config {
 	pub gop: NonZeroU32,
 	/// Colour metadata.
 	pub color: Color,
+	/// Number of submitted pictures that may wait in flight for [`Encoder::receive`](crate::Encoder::receive).
+	///
+	/// Defaults to [`Encoder::MAX_IN_FLIGHT`](crate::Encoder::MAX_IN_FLIGHT) (2). Larger values are
+	/// bounded only by the Vulkan driver's allocation limits and available device/host memory.
+	pub queue_depth: NonZeroUsize,
 }
 impl Config {
-	/// Creates a configuration with a 60 picture GOP and BT.709 colour.
+	/// Creates a configuration with a 60 picture GOP, BT.709 colour, and a queue depth of
+	/// [`Encoder::MAX_IN_FLIGHT`](crate::Encoder::MAX_IN_FLIGHT).
 	///
 	/// # Errors
 	///
@@ -133,6 +139,7 @@ impl Config {
 			rate_control,
 			gop: NonZeroU32::new(60).unwrap(),
 			color: Color::default(),
+			queue_depth: NonZeroUsize::new(crate::Encoder::MAX_IN_FLIGHT).unwrap(),
 		};
 		config.validate()?;
 		Ok(config)
@@ -147,6 +154,12 @@ impl Config {
 	#[must_use]
 	pub const fn with_gop(mut self, gop: NonZeroU32) -> Self {
 		self.gop = gop;
+		self
+	}
+	/// Sets how many submitted pictures may wait in flight at once.
+	#[must_use]
+	pub const fn with_queue_depth(mut self, queue_depth: NonZeroUsize) -> Self {
+		self.queue_depth = queue_depth;
 		self
 	}
 	/// The fields are public, so they are checked again when an encoder opens.

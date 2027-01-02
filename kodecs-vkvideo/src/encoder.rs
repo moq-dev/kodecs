@@ -29,6 +29,8 @@ pub struct EncodedFrame {
 pub struct Encoder {
 	// Dropping drains the jobs before the pipeline and session they use go.
 	jobs: Vec<Job>,
+	/// Portable per-slot phase and timeline state, parallel to `jobs`.
+	slots: Vec<api::JobSlot>,
 	/// What a flush drained.
 	ready: VecDeque<EncodedFrame>,
 	#[cfg(unix)]
@@ -52,6 +54,7 @@ enum Source<'a> {
 
 fn schedule_error(error: api::ScheduleError, max_bitrate: u64) -> Error {
 	match error {
+		api::ScheduleError::InvalidDepth => unsupported("queue depth must be at least 1"),
 		api::ScheduleError::Failed => Error::Failed,
 		api::ScheduleError::TimelineExhausted => unsupported("encode timeline exhausted"),
 		api::ScheduleError::QueueFull => Error::QueueFull,
@@ -62,24 +65,34 @@ fn schedule_error(error: api::ScheduleError, max_bitrate: u64) -> Error {
 }
 
 impl Encoder {
-	/// How many submitted frames may wait for [`receive`](Self::receive).
+	/// Default number of submitted frames that may wait for [`receive`](Self::receive).
+	///
+	/// Callers can override this per session with [`Config::queue_depth`] or
+	/// [`Config::with_queue_depth`].
 	pub const MAX_IN_FLIGHT: usize = 2;
 
 	/// Opens an encoder on `device`, which many can share.
 	///
 	/// # Errors
 	///
-	/// [`Error::Unsupported`] if the device was not opened for the codec, or cannot encode the
-	/// configuration.
+	/// [`Error::Unsupported`] if the device was not opened for the codec, cannot encode the
+	/// configuration, or cannot satisfy [`Config::queue_depth`]; [`Error::Allocation`] if host
+	/// storage for the queue cannot be reserved before allocating Vulkan objects.
 	pub fn new(device: &Device, config: Config) -> Result<Self, Error> {
 		config.validate()?;
 		if !device.encodes(config.codec) {
 			return Err(unsupported(format!("the device was not opened for {:?}", config.codec)));
 		}
-		let (session, stream) = Session::new(&device.0, &config)?;
-		let jobs = (0..Self::MAX_IN_FLIGHT)
-			.map(|_| Job::new(&session))
-			.collect::<Result<_, _>>()?;
+		let depth = config.queue_depth.get();
+		let mut jobs = Vec::new();
+		let mut slots = Vec::new();
+		let mut ready = VecDeque::new();
+		let (session, stream) = Session::new(&device.0, &config, || {
+			jobs.try_reserve_exact(depth)?;
+			slots.try_reserve_exact(depth)?;
+			ready.try_reserve_exact(depth)?;
+			Ok(())
+		})?;
 		let desired_rate = api::Rate {
 			bitrate: config.rate_control.bitrate.get(),
 			fps_num: config.framerate.numerator.get(),
@@ -88,10 +101,16 @@ impl Encoder {
 			min_qp: session.qp.min(),
 			max_qp: session.qp.max(),
 		};
-		let scheduler = api::EncoderScheduler::new(desired_rate, session.max_bitrate);
+		let scheduler = api::EncoderScheduler::new(depth, desired_rate, session.max_bitrate)
+			.map_err(|e| schedule_error(e, session.max_bitrate))?;
+		for _ in 0..depth {
+			jobs.push(Job::new(&session)?);
+			slots.push(api::JobSlot::idle());
+		}
 		Ok(Self {
 			jobs,
-			ready: VecDeque::new(),
+			slots,
+			ready,
 			#[cfg(unix)]
 			pipeline: None,
 			applied: Applied {
@@ -135,7 +154,7 @@ impl Encoder {
 	///
 	/// # Errors
 	///
-	/// [`Error::QueueFull`] if [`MAX_IN_FLIGHT`](Self::MAX_IN_FLIGHT) frames wait to be received,
+	/// [`Error::QueueFull`] if [`Config::queue_depth`] frames wait to be received,
 	/// [`Error::InvalidFrame`] if a plane is too short, and [`Error::Failed`] after an earlier
 	/// picture failed.
 	pub fn submit_nv12(&mut self, frame: Nv12Frame<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
@@ -214,7 +233,7 @@ impl Encoder {
 	pub fn receive(&mut self) -> Result<Option<EncodedFrame>, Error> {
 		match self
 			.scheduler
-			.begin_receive()
+			.begin_receive(&self.slots)
 			.map_err(|e| schedule_error(e, self.session.max_bitrate))?
 		{
 			api::ReceiveAction::TakeReady => Ok(Some(self.ready.pop_front().expect("scheduler tracks ready count"))),
@@ -225,7 +244,8 @@ impl Encoder {
 				keyframe,
 			} => {
 				let (idle, frame) = self.jobs[job_index].read(&self.session.headers, timestamp, keyframe);
-				self.scheduler.finish_read(job_index, idle, frame.is_ok());
+				self.scheduler
+					.finish_read(&mut self.slots, job_index, idle, frame.is_ok());
 				frame.map(Some)
 			}
 		}
@@ -240,11 +260,12 @@ impl Encoder {
 	pub fn flush(&mut self) -> Result<(), Error> {
 		while let Some((job_index, timestamp, keyframe)) = self
 			.scheduler
-			.begin_flush_step()
+			.begin_flush_step(&self.slots)
 			.map_err(|e| schedule_error(e, self.session.max_bitrate))?
 		{
 			let (idle, frame) = self.jobs[job_index].read(&self.session.headers, timestamp, keyframe);
-			self.scheduler.finish_flush_step(job_index, idle, frame.is_ok());
+			self.scheduler
+				.finish_flush_step(&mut self.slots, job_index, idle, frame.is_ok());
 			self.ready.push_back(frame?);
 		}
 		Ok(())
@@ -276,13 +297,13 @@ impl Encoder {
 	fn submit(&mut self, source: Source<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
 		let plan = self
 			.scheduler
-			.plan_submit(keyframe)
+			.plan_submit(&self.slots, keyframe)
 			.map_err(|e| schedule_error(e, self.session.max_bitrate))?;
 		let planned = self.stream.plan(plan.idr)?;
 
 		let job = &mut self.jobs[plan.job_index];
 		job.wait(plan.wait_phase, plan.wait_timeline)?;
-		self.scheduler.mark_job_idle(plan.job_index);
+		self.scheduler.mark_job_idle(&mut self.slots, plan.job_index);
 		job.fill(
 			&self.session,
 			#[cfg(unix)]
@@ -297,10 +318,12 @@ impl Encoder {
 			source,
 			filled_value,
 			|| {
-				self.scheduler.mark_filled(plan.job_index, filled_value);
+				self.scheduler
+					.mark_filled(&mut self.slots, plan.job_index, filled_value);
 			},
 		)?;
-		self.scheduler.commit_submit(plan.job_index, timestamp, plan.idr);
+		self.scheduler
+			.commit_submit(&mut self.slots, plan.job_index, timestamp, plan.idr);
 		self.stream.commit(planned);
 		Ok(())
 	}
@@ -311,9 +334,9 @@ impl Drop for Encoder {
 		// Drain every submission before destroying any handles. Job::drop cannot
 		// wait on its own because only the scheduler knows the submission phase.
 		for (index, job) in self.jobs.iter_mut().enumerate() {
-			let (phase, timeline) = self.scheduler.job_phase(index);
+			let (phase, timeline) = self.scheduler.job_phase(&self.slots, index);
 			job.drain(phase, timeline);
-			self.scheduler.mark_job_idle(index);
+			self.scheduler.mark_job_idle(&mut self.slots, index);
 		}
 	}
 }

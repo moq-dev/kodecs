@@ -174,6 +174,9 @@ struct State {
 	decode_queue: bool,
 	lost_submission: Option<usize>,
 	fail_idle: bool,
+	max_memory_allocation_count: u32,
+	device_local_heap: u64,
+	host_visible_heap: u64,
 }
 
 /// The driver, until it is dropped.
@@ -205,6 +208,9 @@ impl Mock {
 			decode_queue: true,
 			lost_submission: None,
 			fail_idle: false,
+			max_memory_allocation_count: 4096,
+			device_local_heap: 0,
+			host_visible_heap: 0,
 		};
 		assert!(STATE.replace(Some(state)).is_none(), "one driver to a thread");
 		Self
@@ -656,6 +662,7 @@ unsafe extern "system" fn get_physical_device_properties2(
 			(*out).properties.vendor_id = state.vendor_id;
 			(*out).properties.device_id = state.device_id;
 			(*out).properties.driver_version = state.driver_version;
+			(*out).properties.limits.max_memory_allocation_count = state.max_memory_allocation_count;
 			(*driver).driver_id = state.driver_id;
 		});
 		let id = find::<vk::PhysicalDeviceIDProperties<'_>>(out.cast()).cast_mut();
@@ -712,12 +719,23 @@ unsafe extern "system" fn get_physical_device_memory_properties(
 	_: vk::PhysicalDevice,
 	out: *mut vk::PhysicalDeviceMemoryProperties,
 ) {
+	let (device_local, host_visible) = state(|s| (s.device_local_heap, s.host_visible_heap));
 	let mut memory = vk::PhysicalDeviceMemoryProperties {
 		memory_type_count: MEMORY.len() as u32,
+		memory_heap_count: 2,
 		..Default::default()
 	};
-	for (kind, flags) in memory.memory_types.iter_mut().zip(MEMORY) {
+	memory.memory_heaps[0] = vk::MemoryHeap {
+		size: device_local,
+		flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+	};
+	memory.memory_heaps[1] = vk::MemoryHeap {
+		size: host_visible,
+		flags: vk::MemoryHeapFlags::empty(),
+	};
+	for (i, (kind, flags)) in memory.memory_types.iter_mut().zip(MEMORY).enumerate() {
 		kind.property_flags = flags;
+		kind.heap_index = u32::from(i != 0);
 	}
 	// SAFETY: the output is live.
 	unsafe { out.write(memory) };
