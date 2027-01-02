@@ -1,24 +1,69 @@
 #![total]
 #![never_panics]
 
+pub mod cases;
 pub mod color;
 pub mod rows;
 pub mod scale;
+pub mod image;
+pub mod resize;
+
+use crate::image::*;
+use crate::resize::{Filter, PackedScaler, YuvScaler};
 
 // A program keeps the entry points reachable in the verified MIR. The prover also runs it, and expects 0.
 fn main() -> u8 {
-    let (mut y, mut z, mut u, mut v, mut rgb) = ([0u8; 2], [0u8; 2], [0u8; 1], [0u8; 1], [0u8; 8]);
-    rows::encode(&[0; 8], &[0; 8], &mut y, &mut z, &mut u, &mut v, 4, false, 0, 0);
-    rows::decode(&y, &u, &v, &mut rgb, 4, false, 0, 0);
-    let (mut luma, mut below, mut uv) = ([0u8; 2], [0u8; 2], [0u8; 2]);
-    rows::repack(&y, &z, &u, &v, &mut luma, &mut below, &mut uv, &mut [], 0, 1);
-    let taps = scale::count_taps(2, 1, true);
-    let (mut starts, mut table, mut band, mut on_side, mut out) = ([0u32; 1], [0i32; 8], [0i16; 512], [0i16; 512], [0u8; 256]);
-    scale::weigh(2, 1, true, taps, &mut starts, &mut table, true);
-    let first = scale::first(&y, 1, &table[..2]);
-    let second = scale::second(&[first], &[67108864]);
-    scale::vertical(&y, 2, 2, &[0], &[16384], 1, 32, &mut band);
-    scale::horizontal(&band, &mut on_side, 32, 1, &starts, &[8192, 8192], taps, 16, &mut out);
+    let size = Size { width: 2, height: 2 };
+    let color = Color { matrix: Matrix::Bt601, range: Range::Limited };
+    let (mut y, mut u, mut v, mut rgb) = ([0u8; 4], [0u8; 1], [0u8; 1], [0u8; 16]);
+    let dst = Target {
+        format: Format::I420,
+        y: PlaneMut { data: &mut y, stride: 2 },
+        u: PlaneMut { data: &mut u, stride: 1 },
+        v: PlaneMut { data: &mut v, stride: 1 },
+    };
+    if from_rgb(size, Plane { data: &rgb, stride: 8 }, Packed::Rgba, dst, color).is_err() { return 1; }
+    let src = Source {
+        format: Format::I420,
+        y: Plane { data: &y, stride: 2 },
+        u: Plane { data: &u, stride: 1 },
+        v: Plane { data: &v, stride: 1 },
+    };
+    if to_rgb(size, src, PlaneMut { data: &mut rgb, stride: 8 }, Packed::Rgba, color).is_err() { return 1; }
+    let (mut luma, mut uv) = ([0u8; 4], [0u8; 2]);
+    let nv12 = Target {
+        format: Format::Nv12,
+        y: PlaneMut { data: &mut luma, stride: 2 },
+        u: PlaneMut { data: &mut uv, stride: 2 },
+        v: PlaneMut { data: &mut [], stride: 0 },
+    };
+    if repack(size, src, nv12).is_err() { return 1; }
+    let mut scaled = [0u8; 16];
+    let mut packed = match PackedScaler::new(size, size, Filter::Bilinear) {
+        Ok(p) => p,
+        Err(_) => return 1
+    };
+    if packed.scale(Plane { data: &rgb, stride: 8 }, PlaneMut { data: &mut scaled, stride: 8 }, Packed::Rgba).is_err() { return 1; }
+    if packed.copy().is_err() { return 1; }
+    if cases::scratch_case(&mut packed, 1, 1).is_err() { return 1; }
+    packed.order();
+    let mut yuv = match YuvScaler::new(size, size, Filter::CatmullRom) {
+        Ok(p) => p,
+        Err(_) => return 1
+    };
+    let (mut sy, mut su, mut sv) = ([0u8; 4], [0u8; 1], [0u8; 1]);
+    let resized = Target {
+        format: Format::I420,
+        y: PlaneMut { data: &mut sy, stride: 2 },
+        u: PlaneMut { data: &mut su, stride: 1 },
+        v: PlaneMut { data: &mut sv, stride: 1 },
+    };
+    if yuv.scale(src, resized).is_err() || yuv.copy().is_err() { return 1; }
+    yuv.orders();
     // Black stays black.
-    if second == 16 && out[0] == 16 && uv[0] == 128 && rgb[0] == 0 { 0 } else { 1 }
+    if sy[3] == 16 && sv[0] == 128 && uv[0] == 128 && scaled[0] == 0 && scaled[15] == 255 {
+        0
+    } else {
+        1
+    }
 }

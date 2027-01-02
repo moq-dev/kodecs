@@ -45,7 +45,6 @@ changing `site/public` visual design.
 
 - [kodecs-h264-decoder-and-syntax](/quest/m2/shrink-rust-shells/kodecs-h264-decoder-and-syntax.md) - moves full H.264 `Decoder` into `.rt`
 - [kodecs-h264-encoder-macroblock-me](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-macroblock-me.md) - moves full single-threaded H.264 `Encoder` into `.rt`
-- [kodecs-yuv-image-and-scaler](/quest/m2/shrink-rust-shells/kodecs-yuv-image-and-scaler.md) - moves `kodecs-yuv` whole-image RGBA/I420 conversion into `.rt` and adds `kodecs-yuv/src/lib.rt`
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - enables multi-root `snek.toml` across `kodecs-*` and `site/wasm`
 
 ## Waiting

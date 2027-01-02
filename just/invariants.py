@@ -18,10 +18,10 @@ UNCERTIFIED = {
 }
 
 # Rattle crates that never allocate, so their specs/Allows.antt may only say no_more.
-ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-yuv"}
+ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv"}
 
 # Rattle crates that allocate only in the items they name, so their root entry stays no_more.
-ROOT_NO_MORE = {"kodecs-opus", "rattle/rbsp"}
+ROOT_NO_MORE = {"kodecs-opus", "kodecs-yuv", "rattle/rbsp"}
 
 # FFI crates that have yet to get a Miri gate in quest.toml.
 UNMIRI = {"kodecs-mediafoundation"}

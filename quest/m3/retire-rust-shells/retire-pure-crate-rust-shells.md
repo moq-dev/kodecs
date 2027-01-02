@@ -27,9 +27,7 @@ any `specs/Allows.antt` proof or size budget.
      MIR), and `kodecs-webrtc` (core / `session`).
    - Move remaining `Display` / `Error` descriptions, doc comments, and public
      type re-exports into `.rt` across all 13 crates (including the already-thin
-     `kodecs-aac`, `kodecs-flv`, and `kodecs-opus` shells, plus `kodecs-yuv`
-     once [kodecs-yuv-image-and-scaler](/quest/m2/shrink-rust-shells/kodecs-yuv-image-and-scaler.md)
-     lands).
+     `kodecs-aac`, `kodecs-flv`, `kodecs-opus`, and `kodecs-yuv` shells).
 2. **Delete hand-written `src/*.rs` shells across all 13 pure crates**:
    - Replace each crate's hand-written `src/*.rs` with `mir2rs`-generated
      crate-root output (keeping only Cargo manifest metadata + materialized
@@ -56,7 +54,6 @@ any `specs/Allows.antt` proof or size budget.
 - [kodecs-srt-remaining-protocol](/quest/m2/shrink-rust-shells/kodecs-srt-remaining-protocol.md) - moves remaining SRT protocol logic into `.rt`
 - [kodecs-webrtc-non-dtls-core](/quest/m2/shrink-rust-shells/kodecs-webrtc-non-dtls-core.md) - moves non-DTLS WebRTC logic into `.rt`
 - [kodecs-mp4-rtsp-aec-remaining](/quest/m2/shrink-rust-shells/kodecs-mp4-rtsp-aec-remaining.md) - moves remaining MP4/RTSP/AEC logic into `.rt`
-- [kodecs-yuv-image-and-scaler](/quest/m2/shrink-rust-shells/kodecs-yuv-image-and-scaler.md) - moves `kodecs-yuv` image validation, row loops, and two-pass scaler into `.rt`
 - [crypto-rind-and-rattle-dtls](/quest/m3/retire-rust-shells/crypto-rind-and-rattle-dtls.md) - removes RustCrypto and `dimpl` shells from SRT and WebRTC
 
 ## Waiting

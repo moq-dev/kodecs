@@ -1,0 +1,228 @@
+//! Borrowed planes. Validate every plane before passing any visible rows to the kernels.
+use crate::rows;
+
+/// Visible dimensions in luma pixels.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Size {
+    pub width: usize,
+    pub height: usize,
+}
+
+/// RGB byte order. Alpha is ignored on input and set to 255 on output.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Packed { Rgba, Bgra, Rgb }
+
+/// Coefficients for gamma-encoded RGB. BT.2020 uses non-constant luminance.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Matrix { Bt601, Bt709, Bt2020 }
+
+/// Limited uses Y 16..235 and Cb/Cr 16..240. Full uses 0..255.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Range { Limited, Full }
+
+/// Matrix and quantization range for a conversion.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Color {
+    pub matrix: Matrix,
+    pub range: Range,
+}
+
+/// Why an image was refused. No destination plane is written on error.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Error {
+    Dimensions,
+    Stride,
+    Buffer,
+    /// The allocator has no room for the weights or scratch of a scaler.
+    Memory,
+}
+
+/// Strides count bytes between consecutive row starts.
+#[derive(Clone, Copy, Drop)]
+pub struct Plane<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+}
+
+#[derive(Drop)]
+pub struct PlaneMut<'a> {
+    pub data: &'a mut [u8],
+    pub stride: usize,
+}
+
+/// I420 uses three planes, NV12 uses Y and interleaved UV, YUYV uses only the first.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Format { I420, Nv12, Yuyv }
+
+impl Packed {
+    pub(crate) fn bytes(self) -> usize {
+        if self == Packed::Rgb { 3 } else { 4 }
+    }
+}
+
+impl Color {
+    fn code(self) -> u8 {
+        let base = match self.matrix { Matrix::Bt601 => 0, Matrix::Bt709 => 2, Matrix::Bt2020 => 4 };
+        if self.range == Range::Full { base + 1 } else { base }
+    }
+}
+
+impl Size {
+    pub(crate) fn half(self) -> Size
+        ensures { (result.width ≡ self.width / 2) × (result.height ≡ self.height / 2) }
+    {
+        Size { width: self.width / 2, height: self.height / 2 }
+    }
+
+    /// No padding is required after the last visible byte. Division avoids overflow even for a one-row image with a huge stride.
+    pub(crate) fn check(self, bytes: usize, stride: usize, len: usize) -> Result<usize, Error>
+        ensures { (w : _) → result ≡ Ok w → (w ≡ self.width * bytes) × (w ≤ stride) × ((self.height - 1) * stride + w ≤ len) }
+    {
+        let width = self.width.checked_mul(bytes).ok_or(Error::Dimensions)?;
+        if self.height == 0 || width == 0 { return Err(Error::Dimensions); }
+        if stride < width { return Err(Error::Stride); }
+        if len < width || self.height - 1 > (len - width) / stride { return Err(Error::Buffer); }
+        Ok(width)
+    }
+}
+
+/// The unused planes are represented by zero-width rows.
+pub(crate) fn check_yuv(size: Size, format: Format, y: (usize, usize), u: (usize, usize), v: (usize, usize)) -> Result<(usize, usize, usize), Error>
+    ensures {
+        (w : _) → result ≡ Ok w → (w.0 ≤ y.0) × ((size.height - 1) * y.0 + w.0 ≤ y.1)
+        × ((w.1 ≡ 0) ⊎ (((size.height - 1) / 2) * u.0 + w.1 ≤ u.1))
+        × ((w.2 ≡ 0) ⊎ (((size.height - 1) / 2) * v.0 + w.2 ≤ v.1))
+    }
+{
+    if size.width % 2 != 0 || (format != Format::Yuyv && size.height % 2 != 0) {
+        return Err(Error::Dimensions);
+    }
+    if format == Format::Yuyv {
+        return Ok((size.check(2, y.0, y.1)?, 0, 0));
+    }
+    let width = size.check(1, y.0, y.1)?;
+    let half = size.half();
+    if format == Format::Nv12 {
+        Ok((width, half.check(2, u.0, u.1)?, 0))
+    } else {
+        Ok((width, half.check(1, u.0, u.1)?, half.check(1, v.0, v.1)?))
+    }
+}
+
+#[inline(always)]
+fn row(data: &[u8], stride: usize, at: usize, width: usize) -> &[u8]
+    requires { (width ≡ 0) ⊎ (at * stride + width ≤ length data.now) }
+{
+    if width == 0 { return &[]; }
+    let start = at * stride;
+    &data[start..start + width]
+}
+
+#[inline(always)]
+fn row_mut(data: &mut [u8], stride: usize, at: usize, width: usize) -> &mut [u8]
+    requires { (width ≡ 0) ⊎ (at * stride + width ≤ length data.old) }
+    ensures { length data.new ≡ length data.old }
+{
+    if width == 0 { return &mut []; }
+    let start = at * stride;
+    &mut data[start..start + width]
+}
+
+#[inline(always)]
+fn pair(data: &mut [u8], stride: usize, at: usize, width: usize) -> (&mut [u8], &mut [u8])
+    requires { (width ≤ stride) × ((at + 1) * stride + width ≤ length data.old) }
+    ensures { length data.new ≡ length data.old }
+{
+    let (before, after) = data.split_at_mut(at * stride + stride);
+    (&mut before[at * stride..at * stride + width], &mut after[..width])
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Source<'a> {
+    pub format: Format,
+    pub y: Plane<'a>,
+    pub u: Plane<'a>,
+    pub v: Plane<'a>,
+}
+
+#[derive(Drop)]
+pub struct Target<'a> {
+    pub format: Format,
+    pub y: PlaneMut<'a>,
+    pub u: PlaneMut<'a>,
+    pub v: PlaneMut<'a>,
+}
+
+impl Format {
+    fn code(self) -> u8 {
+        match self { Format::I420 => 0, Format::Nv12 => 1, Format::Yuyv => 2 }
+    }
+}
+
+/// Convert packed RGB to YUV. Average chroma over 2×2 pixels (2×1 for YUYV).
+pub fn from_rgb(size: Size, src: Plane, layout: Packed, dst: Target, color: Color) -> Result<(), Error> {
+    let Target { format, y, u, v } = dst;
+    let widths = check_yuv(size, format, (y.stride, y.data.len()), (u.stride, u.data.len()), (v.stride, v.data.len()))?;
+    let bytes = layout.bytes();
+    let width = size.check(bytes, src.stride, src.data.len())?;
+    let bgr = layout == Packed::Bgra;
+    let by = crate::color::forward(color.code(), bgr);
+    if format == Format::Yuyv {
+        for at in 0..size.height {
+            let top = row(src.data, src.stride, at, width);
+            rows::encode(top, top, row_mut(y.data, y.stride, at, widths.0), &mut [], &mut [], &mut [], bytes, 2, &by);
+        }
+    } else {
+        for at in 0..size.height / 2 {
+            let top = row(src.data, src.stride, 2 * at, width);
+            let bottom = row(src.data, src.stride, 2 * at + 1, width);
+            let (luma, below) = pair(y.data, y.stride, 2 * at, widths.0);
+            let blue = row_mut(u.data, u.stride, at, widths.1);
+            let red = row_mut(v.data, v.stride, at, widths.2);
+            rows::encode(top, bottom, luma, below, blue, red, bytes, format.code(), &by);
+        }
+    }
+    Ok(())
+}
+
+/// Convert YUV to packed RGB. Each chroma sample is shared by its luma block.
+pub fn to_rgb(size: Size, src: Source, dst: PlaneMut, layout: Packed, color: Color) -> Result<(), Error> {
+    let Source { format, y, u, v } = src;
+    let widths = check_yuv(size, format, (y.stride, y.data.len()), (u.stride, u.data.len()), (v.stride, v.data.len()))?;
+    let bytes = layout.bytes();
+    let width = size.check(bytes, dst.stride, dst.data.len())?;
+    let bgr = layout == Packed::Bgra;
+    let by = crate::color::inverse(color.code(), bgr);
+    for at in 0..size.height {
+        let luma = row(y.data, y.stride, at, widths.0);
+        let blue = row(u.data, u.stride, at / 2, widths.1);
+        let red = row(v.data, v.stride, at / 2, widths.2);
+        let out = row_mut(dst.data, dst.stride, at, width);
+        rows::decode(luma, blue, red, out, bytes, bgr, format.code(), by);
+    }
+    Ok(())
+}
+
+/// Repack to either 4:2:0 format, averaging two rows of chroma on input from YUYV.
+pub fn repack(size: Size, src: Source, dst: Target) -> Result<(), Error> {
+    let Source { format, y, u, v } = src;
+    let Target { format: to, y: ty, u: tu, v: tv } = dst;
+    let widths = check_yuv(size, format, (y.stride, y.data.len()), (u.stride, u.data.len()), (v.stride, v.data.len()))?;
+    if to == Format::Yuyv { return Err(Error::Dimensions); }
+    let out = check_yuv(size, to, (ty.stride, ty.data.len()), (tu.stride, tu.data.len()), (tv.stride, tv.data.len()))?;
+    for at in 0..size.height / 2 {
+        let top = row(y.data, y.stride, at * 2, widths.0);
+        let bottom = row(y.data, y.stride, at * 2 + 1, widths.0);
+        let blue = row(u.data, u.stride, at, widths.1);
+        let red = row(v.data, v.stride, at, widths.2);
+        let (luma, below) = pair(ty.data, ty.stride, at * 2, out.0);
+        let cb = row_mut(tu.data, tu.stride, at, out.1);
+        let cr = row_mut(tv.data, tv.stride, at, out.2);
+        rows::repack(top, bottom, blue, red, luma, below, cb, cr, format.code(), to.code());
+    }
+    Ok(())
+}

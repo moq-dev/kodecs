@@ -6,13 +6,18 @@ test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 avx2 = true
 exports = [
-    "kodecs_yuv::rows::encode",
-    "kodecs_yuv::rows::decode",
-    "kodecs_yuv::rows::repack",
+    "kodecs_yuv::image::from_rgb",
+    "kodecs_yuv::image::to_rgb",
+    "kodecs_yuv::image::repack",
     "kodecs_yuv::scale::count_taps",
     "kodecs_yuv::scale::weigh",
-    "kodecs_yuv::scale::first",
-    "kodecs_yuv::scale::second",
-    "kodecs_yuv::scale::vertical",
-    "kodecs_yuv::scale::horizontal",
+    "kodecs_yuv::resize::impl-YuvScaler::new",
+    "kodecs_yuv::resize::impl-YuvScaler::copy",
+    "kodecs_yuv::resize::impl-YuvScaler::orders",
+    "kodecs_yuv::resize::impl-YuvScaler::scale",
+    "kodecs_yuv::resize::impl-PackedScaler::new",
+    "kodecs_yuv::resize::impl-PackedScaler::copy",
+    "kodecs_yuv::resize::impl-PackedScaler::order",
+    "kodecs_yuv::resize::impl-PackedScaler::scale",
+    "kodecs_yuv::cases::scratch_case",
 ]

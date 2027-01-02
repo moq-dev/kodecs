@@ -21,13 +21,6 @@ fn both_instruction_sets_agree() {
 	assert!(best == base);
 }
 
-#[test]
-fn refused_allocation_is_an_error() {
-	let mut buffer = vec![7_u16; 3];
-	assert_eq!(resize::grow(&mut buffer, usize::MAX), Err(Error::Memory));
-	assert_eq!(buffer, [7; 3]);
-}
-
 /// Not with the refused sides in `tests/conversion.rs`, since Miri takes minutes to weigh so many samples.
 #[test]
 fn longest_sides_are_accepted() {

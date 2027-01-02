@@ -1,0 +1,9 @@
+//! Exercise scratch growth with the target's own maximum capacity in generated Rust.
+use crate::image::Error;
+use crate::resize::PackedScaler;
+
+pub fn scratch_case(scaler: &mut PackedScaler, sums: usize, bytes: usize) -> Result<(), Error>
+    ensures { (e : _) → result ≡ Err e → scaler.new ≡ scaler.old }
+{
+    scaler.scratch.grow(sums, bytes)
+}

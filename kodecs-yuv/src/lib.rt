@@ -1,0 +1,10 @@
+//! Whole-image conversion and scaling. The program in main.rt drives the same modules for mir2rs.
+#![total]
+#![never_panics]
+
+mod cases;
+mod color;
+mod rows;
+mod scale;
+pub mod image;
+pub mod resize;

@@ -46,17 +46,19 @@ the number of taps and the width of the SIMD kernels. Short filters usually
 run sixteen rows at a time. For large reductions and extreme aspect changes,
 the scaler can instead use scalar dot products with higher precision weights
 and a single row or column of intermediate sums. The vector kernels check
-once per call for AVX2 on x86-64 and otherwise use SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built
+once per image for AVX2 on x86-64 and otherwise use SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built
 with `-C target-feature=+simd128`.
 
 ## Verification
 
-`just rattle-prove` verifies the native Rattle program in `src/main.rt` and
-its modules. The MIR proof covers termination, absence of panics, bounds
-and checked scalar arithmetic. SIMD integer operations have wrapping
+Rattle callers can import `kodecs_yuv::image` for whole-image conversions
+and `kodecs_yuv::resize` for both scalers from `src/lib.rt`. The program in
+`src/main.rt` exercises the same modules for Rust translation.
+`just rattle-prove` checks termination, absence of panics, bounds
+and checked scalar arithmetic in MIR, including the stride and plane
+checks, row loops, and both pass orders. SIMD integer operations have wrapping
 semantics. The proof does not say that lanes stay in range or that the output
-is right, and does not cover the Rust that checks layouts and walks rows,
-the generated Rust or its SIMD runtime. The tests compare all of these with
+is right, and does not cover the Rust adapters, generated Rust or SIMD runtime. The tests compare all of these with
 direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the
 same bytes. The tests check that flat areas remain exact and that no sample differs by
 more than one level, including reductions of 65536 to 1 in either direction.
@@ -66,4 +68,7 @@ and `just fuzz yuv_convert` or `just fuzz yuv_scale` in the workspace dev shell 
 Git builds use the pinned snek via the workspace development shell.
 `just rattle-package` materializes Rust in the archive for offline Cargo builds.
 
-The native-Rattle pixel modules are certified with `specs/Allows.antt` as `no_more` paths. Their MIR permits no heap allocation or system call. The thin Rust adapters remain covered by the crate tests.
+`specs/Allows.antt` keeps the default `no_more` contract. Conversion and
+filtering perform no allocations. Scaler setup and packed scratch growth
+use fallible allocations. Growth commits both buffers together before
+writing output, so an allocation failure leaves the previous scaler usable.

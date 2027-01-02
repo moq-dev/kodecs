@@ -9,18 +9,12 @@ use kodecs_yuv::*;
 #[path = "../tests/outputs/mod.rs"]
 mod outputs;
 
-#[path = "../src/resize/order.rs"]
-mod order;
-use order::Order;
-
 /// The losing intermediate has 2^32 pixels. Evaluate the one-dimensional reference
 /// once: complementary pairs average to 127.5 for either symmetric filter.
 fn extreme_aspects() {
 	const N: usize = 1 << 16;
 	let wide = Size { width: N, height: 1 };
 	let tall = Size { width: 1, height: N };
-	assert_eq!(Order::choose(wide, tall, N, 1, true), Order::Horizontal);
-	assert_eq!(Order::choose(tall, wide, 1, N, true), Order::Vertical);
 	let input: Vec<u8> = (0..N).flat_map(|i| [i as u8, (i % 2) as u8 * 255, 173]).collect();
 	let mut pixels = vec![0; input.len()];
 	for (src, dst) in [(wide, tall), (tall, wide)] {

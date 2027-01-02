@@ -286,3 +286,61 @@ fn repack_matches_scalar() {
 		assert_eq!((&a, &d), (&luma, &chroma));
 	}
 }
+
+#[test]
+fn odd_height_yuyv_leaves_padding_and_accepts_a_short_final_stride() {
+	let s = size(2, 3);
+	let color = Color {
+		matrix: Matrix::Bt709,
+		range: Range::Limited,
+	};
+	let mut yuyv = [7; 14];
+	from_rgb(
+		s,
+		plane(&[0; 22], 8),
+		Packed::Rgb,
+		Yuv::Yuyv(Yuyv {
+			plane: plane(&mut yuyv, 5),
+		}),
+		color,
+	)
+	.unwrap();
+	assert_eq!(yuyv, [16, 128, 16, 128, 7, 16, 128, 16, 128, 7, 16, 128, 16, 128]);
+	let mut rgb = [7; 22];
+	to_rgb(
+		s,
+		Yuv::Yuyv(Yuyv { plane: plane(&yuyv, 5) }),
+		plane(&mut rgb, 8),
+		Packed::Rgb,
+		color,
+	)
+	.unwrap();
+	assert_eq!(rgb, [0, 0, 0, 0, 0, 0, 7, 7, 0, 0, 0, 0, 0, 0, 7, 7, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn i420_clone_rejects_a_short_last_plane_before_luma() {
+	let s = size(2, 2);
+	let mut scaler = YuvScaler::new(s, s, Filter::Bilinear).unwrap().clone();
+	let src = I420 {
+		y: plane(&[16, 32, 48, 64][..], 2),
+		cb: plane(&[90], usize::MAX),
+		cr: plane(&[140], 1),
+	};
+	let (mut y, mut u, mut v) = ([7; 5], [8], [9]);
+	for len in [0, 1] {
+		let dst = I420 {
+			y: plane(&mut y[..], 3),
+			cb: plane(&mut u, 1),
+			cr: plane(&mut v[..len], usize::MAX),
+		};
+		let result = scaler.scale_i420(src, dst);
+		if len == 0 {
+			assert_eq!(result, Err(Error::Buffer));
+			assert_eq!((y, u, v), ([7; 5], [8], [9]));
+		} else {
+			result.unwrap();
+			assert_eq!((y, u, v), ([16, 32, 7, 48, 64], [90], [140]));
+		}
+	}
+}

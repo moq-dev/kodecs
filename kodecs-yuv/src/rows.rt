@@ -1,4 +1,4 @@
-//! What Rust calls to convert, a row or a pair of rows at a time.
+//! Convert, a row or a pair of rows at a time.
 //!
 //! Each takes as many whole pixels as all of its slices have, 32 at a time. The last ones go through the same loop, in a
 //! block of their own. Formats are 0 for I420, 1 for NV12, whose chroma is `u`, and 2 for YUYV, whose only plane is `y`.
@@ -26,7 +26,7 @@ fn pairs_in(len: usize, size: usize, most: usize) -> usize
 
 /// Copies what a last block has of a plane.
 #[inline(always)]
-fn copy_part(to: &mut [u8], at: usize, from: &[u8], start: usize, count: usize)
+pub(crate) fn copy_part(to: &mut [u8], at: usize, from: &[u8], start: usize, count: usize)
     requires { (at + count ≤ length to.old) × (start + count ≤ length from.now) }
     ensures { length to.new ≡ length to.old }
 {
@@ -82,10 +82,11 @@ fn store_yuv(
     store(y, 4 * pair + 32, back);
 }
 
-#[inline(always)]
+// Keep a single SIMD loop for full blocks and the padded tail.
+#[inline(never)]
 fn encode_blocks(
     top: &[u8], bottom: &[u8], y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], pairs: usize, bytes: usize, format: u8,
-    by: Forward,
+    by: &Forward,
 ) -> usize
     requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (format ≤ 2) }
     requires inputs { (pairs * (2 * bytes) ≤ length top.now) × (pairs * (2 * bytes) ≤ length bottom.now) }
@@ -97,7 +98,7 @@ fn encode_blocks(
     'blocks: while pairs - at >= 16 {
         let p = load_pixels(top, at * (2 * bytes), bytes);
         let q = load_pixels(bottom, at * (2 * bytes), bytes);
-        store_yuv(y, z, u, v, at, format, lumas(p, q, by), chromas(p, q, by));
+        store_yuv(y, z, u, v, at, format, lumas(p, q, *by), chromas(p, q, *by));
         at += 16;
     }
     at
@@ -105,8 +106,8 @@ fn encode_blocks(
 
 /// Two rows of RGB to two of luma, and one of chroma. YUYV has a single row, which is to be both.
 pub fn encode(
-    top: &[u8], bottom: &[u8], y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], bytes: usize, is_bgr: bool, format: u8,
-    code: u8,
+    top: &[u8], bottom: &[u8], y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], bytes: usize, format: u8,
+    by: &Forward,
 ) {
     if (bytes != 3 && bytes != 4) || format > 2 {
         return;
@@ -115,7 +116,6 @@ pub fn encode(
     let pairs = pairs_in(top.len(), 2 * bytes, pairs_in(bottom.len(), 2 * bytes, top.len()));
     let pairs = pairs_in(z.len(), if format == 2 { 0 } else { 2 }, pairs);
     let pairs = pairs_in(y.len(), of_y, pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs)));
-    let by = forward(code, is_bgr);
     let at = encode_blocks(top, bottom, y, z, u, v, pairs, bytes, format, by);
     let left = pairs - at;
     if left > 0 {
@@ -150,14 +150,13 @@ fn decode_blocks(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], pairs: usize, byt
 }
 
 /// A row of luma with its chroma to RGB.
-pub fn decode(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], bytes: usize, is_bgr: bool, format: u8, code: u8) {
+pub fn decode(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], bytes: usize, is_bgr: bool, format: u8, by: Inverse) {
     if (bytes != 3 && bytes != 4) || format > 2 {
         return;
     }
     let (of_y, of_u, of_v) = sizes(format);
     let pairs = pairs_in(row.len(), 2 * bytes, row.len());
     let pairs = pairs_in(y.len(), of_y, pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs)));
-    let by = inverse(code, is_bgr);
     let at = decode_blocks(y, u, v, row, pairs, bytes, is_bgr, format, by);
     let left = pairs - at;
     if left > 0 {

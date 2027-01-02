@@ -1,7 +1,7 @@
-//! Resize one NV12 picture. Run with `just bench -- -p kodecs-yuv --bench scale`.
+//! Convert or resize one NV12 picture. Run with `just bench -- -p kodecs-yuv --bench scale`.
 #![forbid(unsafe_code)]
 
-use kodecs_yuv::{Filter, Nv12, Plane, Size, YuvScaler};
+use kodecs_yuv::{Color, Filter, Matrix, Nv12, Packed, Plane, Range, Size, Yuv, YuvScaler, from_rgb, to_rgb};
 use swole::bench;
 
 struct Input {
@@ -73,4 +73,62 @@ fn catmull_rom(input: &mut Input) -> u8 {
 
 fn main() {
 	swole::main();
+}
+
+const HD: Size = Size {
+	width: 1280,
+	height: 720,
+};
+const COLOR: Color = Color {
+	matrix: Matrix::Bt709,
+	range: Range::Limited,
+};
+
+struct Picture {
+	rgba: Vec<u8>,
+	y: Vec<u8>,
+	uv: Vec<u8>,
+}
+
+fn picture() -> Picture {
+	let pixels = HD.width * HD.height;
+	let bytes = |n| (0..n).map(|i: usize| i.wrapping_mul(37) as u8).collect();
+	Picture {
+		rgba: bytes(4 * pixels),
+		y: bytes(pixels),
+		uv: bytes(pixels / 2),
+	}
+}
+
+fn nv12<B>(y: B, uv: B) -> Yuv<B> {
+	Yuv::Nv12(Nv12 {
+		y: Plane {
+			data: y,
+			stride: HD.width,
+		},
+		uv: Plane {
+			data: uv,
+			stride: HD.width,
+		},
+	})
+}
+
+#[bench(setup = picture)]
+fn rgba_to_nv12(input: &mut Picture) -> u8 {
+	let src = Plane {
+		data: &input.rgba[..],
+		stride: 4 * HD.width,
+	};
+	from_rgb(HD, src, Packed::Rgba, nv12(&mut input.y, &mut input.uv), COLOR).unwrap();
+	input.y[0]
+}
+
+#[bench(setup = picture)]
+fn nv12_to_rgba(input: &mut Picture) -> u8 {
+	let dst = Plane {
+		data: &mut input.rgba[..],
+		stride: 4 * HD.width,
+	};
+	to_rgb(HD, nv12(&input.y, &input.uv), dst, Packed::Rgba, COLOR).unwrap();
+	input.rgba[0]
 }

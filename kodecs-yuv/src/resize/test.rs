@@ -18,12 +18,9 @@ fn ladder_stays_vectorized() {
 			let scaler = YuvScaler::new(src, dst, filter).unwrap();
 			// The 16x10 cubic windows exceed the Q14 error budget.
 			let vectorized = height != 10 || filter == Filter::Bilinear;
-			for plane in [scaler.full, scaler.half] {
-				assert_eq!(
-					matches!(plane.passes, Passes::Bands { .. }),
-					vectorized,
-					"{src:?} to {dst:?} {filter:?}"
-				);
+			let (full, half) = scaler.0.orders();
+			for order in [full, half] {
+				assert_eq!(order == api::Order::Bands, vectorized, "{src:?} to {dst:?} {filter:?}");
 			}
 		}
 	}
@@ -52,10 +49,31 @@ fn refused_scratch_growth_keeps_scaler_usable() {
 		assert_eq!(pixels, out);
 	};
 	scale(&mut scaler);
-	let scratch = &mut scaler.scratch;
-	let sums = scratch.band.len();
-	assert_eq!(scratch.bands(sums * 2, usize::MAX), Err(Error::Memory));
-	assert_eq!(scratch.band.len(), sums);
-	assert_eq!(scratch.on_side.len(), sums);
-	scale(&mut scaler);
+	for (sums, bytes) in [(usize::MAX, 0), (1, usize::MAX)] {
+		assert_eq!(api::scratch_case(&mut scaler.0, sums, bytes), Err(Error::Memory));
+		scale(&mut scaler);
+	}
+	scale(&mut scaler.clone());
+}
+
+#[test]
+fn extreme_aspects_choose_the_short_line() {
+	let wide = Size {
+		width: 65536,
+		height: 1,
+	};
+	let tall = Size {
+		width: 1,
+		height: 65536,
+	};
+	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+		assert_eq!(
+			PackedScaler::new(wide, tall, filter).unwrap().0.order(),
+			api::Order::Horizontal
+		);
+		assert_eq!(
+			PackedScaler::new(tall, wide, filter).unwrap().0.order(),
+			api::Order::Vertical
+		);
+	}
 }

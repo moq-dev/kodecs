@@ -1,0 +1,343 @@
+//! Prepare the two convolution passes once, then reuse their weights and scratch for each frame.
+use crate::image::{Size, Error, Packed, Plane, PlaneMut, Format, Source, Target, check_yuv};
+use crate::scale;
+
+/// Pixel-centred convolution. The footprint grows with the reduction and is cut off at the borders.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Filter {
+    /// A triangle that reaches one sample, or one output pixel if that is larger.
+    Bilinear,
+    /// Keys' cubic with a = -1/2, which is sharper and reaches twice as far.
+    CatmullRom,
+}
+
+// AV1 codes the length of each side minus one in sixteen bits.
+const MAX_SIDE: usize = 65536;
+const ROWS: usize = 16;
+
+fn valid(size: Size, even: bool) -> bool
+    ensures { result ≡ true → (size.width ≤ 65536) × (size.height ≤ 65536) }
+{
+    size.width != 0 && size.height != 0 && size.width <= MAX_SIDE && size.height <= MAX_SIDE
+        && (!even || (size.width % 2 == 0 && size.height % 2 == 0))
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Order { Bands, Horizontal, Vertical }
+
+fn vectors(width: u64, height: u64) -> (u64, u64)
+    requires { (width ≤ 65536) × (height ≤ 65536) }
+    ensures { (result.0 ≤ 8192) × (result.1 ≤ 8192) }
+{
+    (4 * ((width + 31) / 32), 2 * ((height + 15) / 16))
+}
+
+fn choose(src: Size, dst: Size, tx: usize, ty: usize, bands: bool) -> Order
+    requires { (src.width ≤ 65536) × (src.height ≤ 65536) × (dst.width ≤ 65536) × (dst.height ≤ 65536) × (tx ≤ 65536) × (ty ≤ 65536) }
+{
+    // The first pass filters the intermediate rectangle, the second the output.
+    // Each may have 2^32 samples with 2^16 taps each, even on wasm32.
+    let (w, h) = (src.width as u64, src.height as u64);
+    let (out_w, out_h) = (dst.width as u64, dst.height as u64);
+    let (x, y) = (tx as u64, ty as u64);
+    let horizontal = out_w * h * x + out_w * out_h * y;
+    let vertical = w * out_h * y + out_w * out_h * x;
+    // sum_rows uses four vector multiplies per 32 bytes, sum_columns two per 16 rows.
+    // Count one channel so interleaving can't change chroma rounding.
+    let (rows, columns) = vectors(w, out_h);
+    let vectors = rows * out_h * y + columns * out_w * x;
+    if bands && vectors <= horizontal.min(vertical) { Order::Bands }
+    else if horizontal < vertical { Order::Horizontal }
+    else { Order::Vertical }
+}
+
+fn zeros<T: Copy + Default + Drop>(len: usize) -> Result<Vec<T>, Error>
+    ensures { (it : _) → result ≡ Ok it → length it ≡ len }
+{
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() || out.try_resize(len, T::default()).is_err() {
+        return Err(Error::Memory);
+    }
+    Ok(out)
+}
+
+/// For each output sample, the first source sample and its window of weights.
+#[derive(Drop)]
+struct Axis<T> {
+    taps: usize,
+    starts: Vec<u32>,
+    weights: Vec<T>,
+}
+
+impl Axis<i32> {
+    fn new(dst: usize, taps: usize) -> Result<Self, Error> {
+        let len = dst.checked_mul(taps).ok_or(Error::Dimensions)?;
+        Ok(Self { taps, starts: zeros(dst)?, weights: zeros(len)? })
+    }
+
+    fn weigh(&mut self, src: usize, cubic: bool, wide: bool) -> u32 {
+        scale::weigh(src, self.starts.len(), cubic, self.taps, self.starts.as_mut_slice(), self.weights.as_mut_slice(), wide)
+    }
+
+    fn narrow(self) -> Result<Axis<i16>, Error> {
+        let mut weights = zeros(self.weights.len())?;
+        for (to, from) in weights.iter_mut().zip(self.weights.iter()) {
+            if *from < -32768 || *from > 32767 { return Err(Error::Dimensions); }
+            *to = *from as i16;
+        }
+        Ok(Axis { taps: self.taps, starts: self.starts, weights })
+    }
+}
+
+#[derive(Drop)]
+enum Passes {
+    Bands(Axis<i16>, Axis<i16>),
+    Lines(Axis<i32>, Axis<i32>, bool),
+}
+
+#[derive(Drop)]
+struct Plan {
+    src: Size,
+    dst: Size,
+    passes: Passes,
+}
+
+impl Plan {
+    fn new(src: Size, dst: Size, filter: Filter) -> Result<Plan, Error> {
+        if !valid(src, false) || !valid(dst, false) { return Err(Error::Dimensions); }
+        let (cubic, gain) = match filter { Filter::Bilinear => (false, 1u64), Filter::CatmullRom => (true, 2u64) };
+        let tx = scale::count_taps(src.width, dst.width, cubic);
+        let ty = scale::count_taps(src.height, dst.height, cubic);
+        if tx == 0 || ty == 0 || tx > MAX_SIDE || ty > MAX_SIDE { return Err(Error::Dimensions); }
+        let mut order = choose(src, dst, tx, ty, true);
+        let mut x = Axis::new(dst.width, tx)?;
+        let mut y = Axis::new(dst.height, ty)?;
+        if order == Order::Bands {
+            let error = x.weigh(src.width, cubic, false) as u64 + y.weigh(src.height, cubic, false) as u64;
+            // Each axis has zero total weight error, so centre bytes on 127.5. Bound the other filter's
+            // absolute sum by its gain, including half a Q6 unit of intermediate rounding.
+            if gain * (255 * error + (1 << 20)) < 2 << 26 {
+                return Ok(Plan { src, dst, passes: Passes::Bands(x.narrow()?, y.narrow()?) });
+            }
+            order = choose(src, dst, tx, ty, false);
+        }
+        // Reuse both allocations if the Q14 error budget forced the switch to Q26.
+        x.weigh(src.width, cubic, true);
+        y.weigh(src.height, cubic, true);
+        let passes = if order == Order::Horizontal { Passes::Lines(x, y, true) } else { Passes::Lines(y, x, false) };
+        Ok(Plan { src, dst, passes })
+    }
+
+    fn order(&self) -> Order {
+        match &self.passes {
+            Passes::Bands(_, _) => Order::Bands,
+            Passes::Lines(_, _, horizontal) => if *horizontal { Order::Horizontal } else { Order::Vertical },
+        }
+    }
+}
+
+/// Q6 sums for one line, or a band and its transpose, and the packed result of a band.
+#[derive(Drop)]
+pub(crate) struct Scratch {
+    sums: Vec<i16>,
+    rows: Vec<u8>,
+}
+
+impl Scratch {
+    fn new(sums: usize, bytes: usize) -> Result<Scratch, Error> {
+        Ok(Scratch { sums: zeros(sums)?, rows: zeros(bytes)? })
+    }
+
+    /// Replace the old buffers only after both allocations succeed.
+    pub(crate) fn grow(&mut self, sums: usize, bytes: usize) -> Result<(), Error>
+        ensures { (e : _) → result ≡ Err e → self.new ≡ self.old }
+    {
+        if self.sums.len() < sums || self.rows.len() < bytes {
+            *self = Scratch::new(sums, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+// Even a pair of RGBA bands is at most 2 * 16 * 65536 * 4 sums, which fits on wasm32.
+fn padded(width: usize, channels: usize, block: usize) -> usize
+    requires { (1 ≤ block) × (block ≤ 32) }
+{
+    let samples = width.saturating_mul(channels);
+    (samples.saturating_add(block - 1) / block) * block
+}
+
+impl Plan {
+    fn room(&self, channels: usize) -> (usize, usize) {
+        match self.order() {
+            Order::Horizontal => (self.src.height, 0),
+            Order::Vertical => (self.src.width, 0),
+            Order::Bands => (
+                padded(self.src.width, channels, 32).saturating_mul(2 * ROWS),
+                padded(self.dst.width, channels, ROWS).saturating_mul(ROWS),
+            ),
+        }
+    }
+
+    fn run(&self, src: Plane, dst: PlaneMut, channels: usize, scratch: &mut Scratch) -> Result<(), Error> {
+        match &self.passes {
+            Passes::Bands(x, y) => {
+                let width = self.src.width.checked_mul(channels).ok_or(Error::Dimensions)?;
+                let out = self.dst.width.checked_mul(channels).ok_or(Error::Dimensions)?;
+                bands(x, y, src, dst, channels, width, out, scratch)
+            }
+            Passes::Lines(first, second, horizontal) => {
+                let len = if *horizontal { self.src.height } else { self.src.width };
+                if scratch.sums.len() < len { return Err(Error::Dimensions); }
+                lines(first, second, *horizontal, src, dst, channels, &mut scratch.sums.as_mut_slice()[..len])
+            }
+        }
+    }
+}
+
+/// Filter up to sixteen rows and copy only visible bytes, including on the last partial band.
+fn bands(x: &Axis<i16>, y: &Axis<i16>, src: Plane, dst: PlaneMut, channels: usize, width: usize, out: usize, scratch: &mut Scratch) -> Result<(), Error> {
+    let columns = padded(width, 1, 32);
+    let room = padded(out, 1, ROWS);
+    let height = y.starts.len();
+    let taps = y.taps;
+    let sums = scratch.sums.as_mut_slice();
+    let rows = scratch.rows.as_mut_slice();
+    if columns > sums.len() / 32 || room > rows.len() / ROWS || room < out || height == 0
+        || taps == 0 || height > y.weights.len() / taps { return Err(Error::Dimensions); }
+    if dst.stride == 0 || dst.data.len() < out || height - 1 > (dst.data.len() - out) / dst.stride {
+        return Err(Error::Buffer);
+    }
+    let (band, on_side) = sums.split_at_mut(ROWS * columns);
+    for block in 0..(height - 1) / ROWS + 1 {
+        let start = block * ROWS;
+        scale::vertical(src.data, src.stride, width, &y.starts.as_slice()[start..], &y.weights.as_slice()[start * taps..], taps, columns, band);
+        scale::horizontal(band, on_side, columns, channels, x.starts.as_slice(), x.weights.as_slice(), x.taps, room, rows);
+        for r in 0..(height - start).min(ROWS) {
+            let at = (start + r) * dst.stride;
+            crate::rows::copy_part(dst.data, at, rows, r * room, out);
+        }
+    }
+    Ok(())
+}
+
+/// Walk one channel at a time. Swapping pixel and row strides turns columns into rows.
+fn lines(first: &Axis<i32>, second: &Axis<i32>, horizontal: bool, src: Plane, dst: PlaneMut, channels: usize, line: &mut [i16]) -> Result<(), Error> {
+    let (step, across, out_step, out_across) = if horizontal {
+        (channels, src.stride, channels, dst.stride)
+    } else {
+        (src.stride, channels, dst.stride, channels)
+    };
+    let (a, b) = (first.taps, second.taps);
+    let (count, other) = (first.starts.len(), second.starts.len());
+    if a == 0 || b == 0 || count > first.weights.len() / a || other > second.weights.len() / b {
+        return Err(Error::Dimensions);
+    }
+    if across == 0 || out_across == 0 || line.is_empty() || other == 0 { return Err(Error::Dimensions); }
+    for at in 0..count {
+        let start = first.starts[at] as usize;
+        let weights = &first.weights.as_slice()[at * a..at * a + a];
+        let from = start.checked_mul(step).ok_or(Error::Buffer)?;
+        let to = at.checked_mul(out_step).ok_or(Error::Buffer)?;
+        if from > src.data.len() || channels > src.data.len() - from || line.len() - 1 > (src.data.len() - from - channels) / across
+            || to > dst.data.len() || channels > dst.data.len() - to || other - 1 > (dst.data.len() - to - channels) / out_across {
+            return Err(Error::Buffer);
+        }
+        for channel in 0..channels {
+            for i in 0..line.len() {
+                line[i] = scale::first(&src.data[from + channel + i * across..], step, weights);
+            }
+            for i in 0..other {
+                let offset = second.starts[i] as usize;
+                if offset > line.len() { return Err(Error::Dimensions); }
+                let window = &second.weights.as_slice()[i * b..i * b + b];
+                dst.data[to + channel + i * out_across] = scale::second(&line[offset..], window);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resizes I420 or NV12 between two even sizes. After construction, no pass allocates.
+#[derive(Drop)]
+pub struct YuvScaler {
+    full: Plan,
+    half: Plan,
+    scratch: Scratch,
+    filter: Filter,
+}
+
+impl YuvScaler {
+    pub fn new(src: Size, dst: Size, filter: Filter) -> Result<YuvScaler, Error> {
+        if !valid(src, true) || !valid(dst, true) { return Err(Error::Dimensions); }
+        let full = Plan::new(src, dst, filter)?;
+        let half = Plan::new(src.half(), dst.half(), filter)?;
+        // Luma and chroma may use different passes. NV12 needs two channels.
+        let (a, b) = full.room(1);
+        let (c, d) = half.room(2);
+        let scratch = Scratch::new(a.max(c), b.max(d))?;
+        Ok(YuvScaler { full, half, scratch, filter })
+    }
+
+    pub fn copy(&self) -> Result<YuvScaler, Error> {
+        YuvScaler::new(self.full.src, self.full.dst, self.filter)
+    }
+
+    pub fn orders(&self) -> (Order, Order) {
+        (self.full.order(), self.half.order())
+    }
+
+    pub fn scale(&mut self, src: Source, dst: Target) -> Result<(), Error> {
+        if src.format == Format::Yuyv || src.format != dst.format { return Err(Error::Dimensions); }
+        check_yuv(self.full.src, src.format, (src.y.stride, src.y.data.len()), (src.u.stride, src.u.data.len()), (src.v.stride, src.v.data.len()))?;
+        check_yuv(self.full.dst, dst.format, (dst.y.stride, dst.y.data.len()), (dst.u.stride, dst.u.data.len()), (dst.v.stride, dst.v.data.len()))?;
+        self.full.run(src.y, dst.y, 1, &mut self.scratch)?;
+        if src.format == Format::Nv12 {
+            self.half.run(src.u, dst.u, 2, &mut self.scratch)
+        } else {
+            self.half.run(src.u, dst.u, 1, &mut self.scratch)?;
+            self.half.run(src.v, dst.v, 1, &mut self.scratch)
+        }
+    }
+}
+
+/// Resizes packed RGB pixels. Grow scratch on demand, since the channel count can change.
+#[derive(Drop)]
+pub struct PackedScaler {
+    plan: Plan,
+    pub(crate) scratch: Scratch,
+    filter: Filter,
+}
+
+impl PackedScaler {
+    pub fn new(src: Size, dst: Size, filter: Filter) -> Result<PackedScaler, Error> {
+        let plan = Plan::new(src, dst, filter)?;
+        let scratch = Scratch { sums: Vec::new(), rows: Vec::new() };
+        Ok(PackedScaler { plan, scratch, filter })
+    }
+
+    pub fn copy(&self) -> Result<PackedScaler, Error> {
+        let plan = Plan::new(self.plan.src, self.plan.dst, self.filter)?;
+        let scratch = Scratch::new(self.scratch.sums.len(), self.scratch.rows.len())?;
+        Ok(PackedScaler { plan, scratch, filter: self.filter })
+    }
+
+    pub fn order(&self) -> Order { self.plan.order() }
+
+    /// All fallible work on caller input precedes the first output write.
+    fn prepare(&mut self, src: Plane, dst: &PlaneMut, channels: usize) -> Result<(), Error>
+        ensures { (e : _) → result ≡ Err e → self.new ≡ self.old }
+    {
+        self.plan.src.check(channels, src.stride, src.data.len())?;
+        self.plan.dst.check(channels, dst.stride, dst.data.len())?;
+        let (sums, bytes) = self.plan.room(channels);
+        self.scratch.grow(sums, bytes)
+    }
+
+    pub fn scale(&mut self, src: Plane, dst: PlaneMut, layout: Packed) -> Result<(), Error> {
+        let channels = layout.bytes();
+        self.prepare(src, &dst, channels)?;
+        self.plan.run(src, dst, channels, &mut self.scratch)
+    }
+}

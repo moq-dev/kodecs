@@ -1,7 +1,29 @@
--- The native Rattle core is a zero-allocation, zero-syscall kernel.
+-- Only scaler construction, scratch growth and dropping the owned buffers touch the allocator.
 mod Allows {𝓁} where
 from Prim.Native.String use String
-from RattleDescriptions.Mode {𝓁} use Allowance, no_more
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
 from std.List use List, [], ◌∷◌
+
 abbrev pub allowances : List (String × Allowance)
-allowances = [ ("", no_more) ]
+allowances = [
+  ("", no_more),
+  ("cases::scratch_case", fallible_allocations),
+  ("resize::zeros", fallible_allocations),
+  ("resize::Axis::impl-Drop", fallible_allocations),
+  ("resize::impl-Axis-i32::new", fallible_allocations),
+  ("resize::impl-Axis-i32::narrow", fallible_allocations),
+  ("resize::Passes::impl-Drop", fallible_allocations),
+  ("resize::Plan::impl-Drop", fallible_allocations),
+  ("resize::impl-Plan::new", fallible_allocations),
+  ("resize::Scratch::impl-Drop", fallible_allocations),
+  ("resize::impl-Scratch::new", fallible_allocations),
+  ("resize::impl-Scratch::grow", fallible_allocations),
+  ("resize::YuvScaler::impl-Drop", fallible_allocations),
+  ("resize::impl-YuvScaler::new", fallible_allocations),
+  ("resize::impl-YuvScaler::copy", fallible_allocations),
+  ("resize::PackedScaler::impl-Drop", fallible_allocations),
+  ("resize::impl-PackedScaler::new", fallible_allocations),
+  ("resize::impl-PackedScaler::copy", fallible_allocations),
+  ("resize::impl-PackedScaler::prepare", fallible_allocations),
+  ("resize::impl-PackedScaler::scale", fallible_allocations),
+]
