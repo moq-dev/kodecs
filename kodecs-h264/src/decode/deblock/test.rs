@@ -254,6 +254,37 @@ fn sparse_outer_strengths() {
 	}
 }
 
+/// Exhaust the three weak nibbles, including overlaps, with and without a strong override.
+/// At QP 51 this step clips to a different delta for each weak strength.
+#[test]
+fn packed_strengths() {
+	crate::decode::mc::each_vectors(|_| {
+		let line = [80, 80, 80, 80, 176, 176, 176, 176];
+		let filtered = [0, 1, 2, 3, 4].map(|bs| filter_line(line, bs, 51, 51, false).unwrap_or(line));
+		for bits in 0..1u32 << 13 {
+			let masks = [bits & 15, bits >> 4 & 15, bits >> 8 & 15, bits >> 12];
+			let mut plane = [[0; 20]; 20];
+			for row in &mut plane[4..] {
+				row[..8].copy_from_slice(&line);
+			}
+			assert!(api::deblock(plane.as_flattened_mut(), 20, masks, [51; 3], 0, 0, None));
+			for (i, quarter) in plane[4..].as_chunks::<4>().0.iter().enumerate() {
+				let bs = if masks[3] != 0 {
+					4
+				} else {
+					masks[..3]
+						.iter()
+						.rposition(|mask| mask & (1 << i) != 0)
+						.map_or(0, |j| j + 1)
+				};
+				for row in quarter {
+					assert_eq!(row[..8], filtered[bs], "masks {masks:?}, quarter {i}");
+				}
+			}
+		}
+	});
+}
+
 /// A macroblock whose neighbours have other QPs matches the scalar filter run over each line of each
 /// edge in order, where some edges' QPs leave them unfiltered.
 #[test]

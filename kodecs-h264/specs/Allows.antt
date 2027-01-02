@@ -17,7 +17,7 @@ allowances = [
   ("error::push", fallible_allocations),
   ("level", no_more),
   ("reader", no_more),
-  ("deblock::chroma_qp", no_more),
+  ("deblock", no_more),
   ("sps::impl-Sps::effective_level", no_more),
   ("sps::impl-Sps::check_decoder_scope", no_more),
   ("decode_picture::mb_count", no_more),

@@ -2,8 +2,8 @@
 
 ## Goal
 
-Recover `kodecs-h264`'s post-Rattle-port decode performance regression (+33–78%
-slower in `BENCHMARKS.md` after `#837`/`#899`) back to pre-port parity
+Recover the remaining `kodecs-h264` decode regression across the Rattle ports
+(originally +33–78% in [#937](https://github.com/moq-dev/kodecs/issues/937)) back to pre-port parity
 (matching or beating OpenH264 and staying competitive with FFmpeg) while preserving bit-exact 99/99 ITU-T H.264.1 conformance output. The
 Constrained Baseline `slides-1080p/6000k` rate-control inversion is fixed in PR
 #951, while this quest remains open for the decode regression.
@@ -38,17 +38,29 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
   from `kixel-ai/snek` PR `#879` (`quest/m21/spike-mir2rs-h264-decode-perf.md`,
   which closed `kixel-ai/snek#846`).
 
-1. **Bisect and recover H.264 decode speed (`894d2e3f..4478b62b`)**:
-   - The historical bisect localizes the slowdown to `7787a478` (`#837`, decoder
-     entropy, macroblock, picture, and state ports) and `ff145dd4` (`#899`,
-     slice decoding and decoder coordination), with `78bfd9b9` (`#900`, encoder
-     reconstruction and SIMD) in the surrounding Rattle-port range. The affected
-     generated hot paths are CABAC/CAVLC residual parsing, macroblock
-     reconstruction, motion-compensation/interpolation, and slice coordination.
+Decided 2027-01-01 (agent, [PR #1019](https://github.com/moq-dev/kodecs/pull/1019)):
+
+- ✅ Include the earlier deblocking and intra prediction port
+  [#806](https://github.com/moq-dev/kodecs/pull/806) in the bisect. Across
+  `b7e2e550..a3376763`, retired user instructions per whole stream rose from
+  830M to 1,360M on BA1, 1,365M to 2,105M on the 720p capture and 3,894M to
+  5,641M on the 1080p capture (Ryzen 9 9950X, eight alternating samples).
+  The [Snek study](https://github.com/kixel-ai/snek/blob/dfdf0478116bb990dfed7535e1946c4187e2ffc8/docs/mir2rs-h264-decode.md)
+  starts after that port. PR #1019 maps strength masks directly to filter
+  limits, transposes in 16-bit lanes and uses fixed inverse scans for 4×4
+  coefficients. This took BA1 from 1,486M to 1,192M user instructions per
+  stream on the same host, still above 806M at `894d2e3f`. Keep this quest
+  and #937 open until the remaining gap is closed.
+
+1. **Recover the remaining decode time**:
+   - Compare against both `894d2e3f` and current main on the same host.
+     Reprofile deblocking (including separate Cb and Cr passes), CABAC/CAVLC
+     residual parsing, macroblock reconstruction, motion compensation and
+     slice coordination. Include `7787a478` (#837) and `ff145dd4` (#899)
+     when isolating the later ports.
      A proof-carrying fast-kernel wrapper could not be proved from the existing
      `Area` invariants because they do not establish exact 4/8/16 block widths and
-     footprints. `kixel-ai/snek#846` closed into upstream profiling spike
-     `kixel-ai/snek` PR `#879` (`quest/m21/spike-mir2rs-h264-decode-perf.md`).
+     footprints. Retain those checks.
      Use `swole sim` / `swole inspect` on `kodecs-h264-harness --bench decode`
      (once
      [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md)
@@ -87,4 +99,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 ## Related
 
 - [split-h264-decode-bench-for-swole-sim](/quest/m1/split-h264-decode-bench-for-swole-sim.md) - splits pure-Rust clip decode benches into `kodecs-h264-harness` for deterministic `swole sim` / `swole inspect`
-- [kixel-ai/snek#846](https://github.com/kixel-ai/snek/issues/846) - closed into `kixel-ai/snek` PR `#879` (`quest/m21/spike-mir2rs-h264-decode-perf.md`) tracking the upstream `mir2rs` decoder gap
+- [kixel-ai/snek#894](https://github.com/kixel-ai/snek/pull/894) - profiling study for the later ports
+- [kixel-ai/rattle#257](https://github.com/kixel-ai/rattle/issues/257) - specialize eight-byte interleaves
+- [kixel-ai/snek#977](https://github.com/kixel-ai/snek/issues/977) - investigate lowering half-register shuffles in `mir2rs`
