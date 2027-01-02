@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-flv"
-version = "0.2.1"
+version = "0.2.2"
 description = "Sans-IO FLV and enhanced RTMP tag parsing and writing"
 readme = "README.md"
 license.workspace = true

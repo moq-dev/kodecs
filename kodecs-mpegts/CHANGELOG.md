@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.7.0...kodecs-mpegts-v0.8.0) - 2027-01-02
+
+### Added
+
+- *(kodecs-mpegts)* port demux, PSI, PES, video timing, health, damage, and clock into cohesive Rattle ([#1057](https://github.com/moq-dev/kodecs/pull/1057))
+
+### Fixed
+
+- *(kodecs-mpegts)* [**breaking**] roll back refused probes and restore Rust read paths ([#1022](https://github.com/moq-dev/kodecs/pull/1022))
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(containers)* reduce MPEG-TS and MP4 copies and benchmark MP4 and RTP ([#1089](https://github.com/moq-dev/kodecs/pull/1089))
+- *(swole)* bump workspace to v0.6.1 and validate Nightly bench reports ([#1024](https://github.com/moq-dev/kodecs/pull/1024))
+
 ## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.6.0...kodecs-mpegts-v0.7.0) - 2027-01-01
 
 ### Added

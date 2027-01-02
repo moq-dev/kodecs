@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-yuv"
-version = "0.2.1"
+version = "0.2.2"
 description = "8-bit YUV conversion and scaling with fixed-point Rattle SIMD kernels"
 readme = "README.md"
 include = [

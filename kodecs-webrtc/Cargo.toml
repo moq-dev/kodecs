@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-webrtc"
-version = "0.1.0"
+version = "0.1.1"
 description = "Sans-IO WebRTC sessions: ICE, DTLS-SRTP, RTP, RTCP, SDP, packetization and shared fanout"
 readme = "README.md"
 license.workspace = true

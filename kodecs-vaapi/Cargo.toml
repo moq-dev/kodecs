@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-vaapi"
-version = "0.12.0"
+version = "0.12.1"
 edition.workspace = true
 license = "BSD-3-Clause"
 rust-version.workspace = true
@@ -33,8 +33,8 @@ fuzz = []
 # VA-API is Linux-only, and elsewhere the crate is empty, so nothing is pulled in there.
 [target.'cfg(target_os = "linux")'.dependencies]
 bitflags = "2"
-kodecs-h264 = { path = "../kodecs-h264", version = "0.10.0", default-features = false, features = ["dpb"] }
-kodecs-h265 = { path = "../kodecs-h265", version = "0.7.0" }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.10.1", default-features = false, features = ["dpb"] }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.8.0" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
 thiserror = "2"
@@ -42,7 +42,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Differential tests use the software decoder even outside the workspace.
-kodecs-h264 = { path = "../kodecs-h264", version = "0.10.0", default-features = false, features = ["decode"] }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.10.1", default-features = false, features = ["decode"] }
 # The ITU H.264 streams `just vaapi` decodes. Path-only, as it is unpublished.
 kodecs-h264-harness = { path = "../kodecs-h264-harness" }
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.9.1...kodecs-nvenc-v0.9.2) - 2027-01-02
+
+### Other
+
+- *(nvenc)* prove portable encoder and decoder state in Rattle ([#1032](https://github.com/moq-dev/kodecs/pull/1032))
+
 ## [0.9.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.9.0...kodecs-nvenc-v0.9.1) - 2027-01-01
 
 ### Other

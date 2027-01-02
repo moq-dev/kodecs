@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.4.1...kodecs-alsa-v0.4.2) - 2027-01-02
+
+### Other
+
+- *(alsa)* prove PCM layout and transfer checks in Rattle ([#1026](https://github.com/moq-dev/kodecs/pull/1026))
+
 ## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.4.0...kodecs-alsa-v0.4.1) - 2027-01-01
 
 ### Fixed

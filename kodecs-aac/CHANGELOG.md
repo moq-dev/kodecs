@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-aac-v0.3.0...kodecs-aac-v0.3.1) - 2027-01-02
+
+### Fixed
+
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(kodecs-aac)* specialize SIMD dispatch and accelerate HE-AAC and encoder kernels ([#1067](https://github.com/moq-dev/kodecs/pull/1067))
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-aac-v0.2.0...kodecs-aac-v0.3.0) - 2027-01-01
 
 ### Added

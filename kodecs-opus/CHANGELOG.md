@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.5.1...kodecs-opus-v0.5.2) - 2027-01-02
+
+### Fixed
+
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(swole)* bump workspace to v0.6.1 and validate Nightly bench reports ([#1024](https://github.com/moq-dev/kodecs/pull/1024))
+
 ## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.5.0...kodecs-opus-v0.5.1) - 2027-01-01
 
 ### Fixed

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.10.0...kodecs-h264-v0.10.1) - 2027-01-02
+
+### Added
+
+- share H.264 and H.265 level selection and build Vulkan headers directly ([#1065](https://github.com/moq-dev/kodecs/pull/1065))
+- *(h264)* expose the proven codec as a Rattle library ([#1016](https://github.com/moq-dev/kodecs/pull/1016))
+
+### Fixed
+
+- stage H.264 DPB stores before encoding and hide stale H.265 PPSs ([#1018](https://github.com/moq-dev/kodecs/pull/1018))
+- *(kodecs-h264)* bound live IDR bursts and charge frequent keyframes ([#1017](https://github.com/moq-dev/kodecs/pull/1017))
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(kodecs-h264)* pool encoder threads and decouple CABAC and deblocking ([#1081](https://github.com/moq-dev/kodecs/pull/1081))
+- *(kodecs-vkvideo)* prove portable codec params, config, color, and session scheduling in Rattle ([#1077](https://github.com/moq-dev/kodecs/pull/1077))
+- *(h264)* filter full edges and reduce residual parsing overhead ([#1059](https://github.com/moq-dev/kodecs/pull/1059))
+- *(kodecs-h264)* reduce encoder setup and measure multi-reference search ([#1062](https://github.com/moq-dev/kodecs/pull/1062))
+- *(h264)* cut deblocking work and use fixed 4x4 inverse scans ([#1019](https://github.com/moq-dev/kodecs/pull/1019))
+
 ## [0.10.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.9.0...kodecs-h264-v0.10.0) - 2027-01-01
 
 ### Added

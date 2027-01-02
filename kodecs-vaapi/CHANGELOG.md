@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.12.0...kodecs-vaapi-v0.12.1) - 2027-01-02
+
+### Added
+
+- *(kodecs-vkvideo)* configurable encode queue depth and VA-API/Vulkan pipeline benchmarks ([#1085](https://github.com/moq-dev/kodecs/pull/1085))
+- share H.264 and H.265 level selection and build Vulkan headers directly ([#1065](https://github.com/moq-dev/kodecs/pull/1065))
+
+### Other
+
+- *(vaapi)* move picture packing and surface tracking into Rattle ([#1082](https://github.com/moq-dev/kodecs/pull/1082))
+- *(gate)* cut FFI Miri CPU and fix triggers ([#1025](https://github.com/moq-dev/kodecs/pull/1025))
+
 ## [0.12.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.11.0...kodecs-vaapi-v0.12.0) - 2027-01-01
 
 ### Added

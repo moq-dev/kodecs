@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.7.0...kodecs-h265-v0.8.0) - 2027-01-02
+
+### Added
+
+- *(kodecs-h265)* graduate software decode feature to public API ([#1075](https://github.com/moq-dev/kodecs/pull/1075))
+- share H.264 and H.265 level selection and build Vulkan headers directly ([#1065](https://github.com/moq-dev/kodecs/pull/1065))
+
+### Fixed
+
+- stage H.264 DPB stores before encoding and hide stale H.265 PPSs ([#1018](https://github.com/moq-dev/kodecs/pull/1018))
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(h265)* optimize decode SIMD kernels for transform, deblocking, and MC ([#1083](https://github.com/moq-dev/kodecs/pull/1083))
+- *(kodecs-vkvideo)* prove portable codec params, config, color, and session scheduling in Rattle ([#1077](https://github.com/moq-dev/kodecs/pull/1077))
+- *(kodecs-h265)* pool decoder buffers and bound native code size ([#1053](https://github.com/moq-dev/kodecs/pull/1053))
+- *(kodecs-h265)* [**breaking**] export parameter-set methods from Rattle and bound HRD sub-layers ([#1055](https://github.com/moq-dev/kodecs/pull/1055))
+
 ## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.6.0...kodecs-h265-v0.7.0) - 2027-01-01
 
 ### Added

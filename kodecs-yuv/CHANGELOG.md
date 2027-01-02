@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-yuv-v0.2.1...kodecs-yuv-v0.2.2) - 2027-01-02
+
+### Added
+
+- *(kodecs-yuv)* add Mitchell and Lanczos3 resize filters ([#1061](https://github.com/moq-dev/kodecs/pull/1061))
+
+### Fixed
+
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(kodecs-yuv)* vectorize Q26 scaling, direct-store bands, horizontal-first SIMD, and fast 4:2:0 repack ([#1074](https://github.com/moq-dev/kodecs/pull/1074))
+- *(swole)* bump workspace to v0.6.1 and validate Nightly bench reports ([#1024](https://github.com/moq-dev/kodecs/pull/1024))
+- *(yuv)* convert and scale whole images in Rattle ([#1047](https://github.com/moq-dev/kodecs/pull/1047))
+- ship license files in kodecs-videotoolbox and kodecs-yuv ([#1043](https://github.com/moq-dev/kodecs/pull/1043))
+- *(kodecs-yuv)* choose the cheaper resize pass order ([#1029](https://github.com/moq-dev/kodecs/pull/1029))
+
 ## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-yuv-v0.2.0...kodecs-yuv-v0.2.1) - 2027-01-01
 
 ### Fixed

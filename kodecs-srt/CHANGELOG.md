@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.6](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.5...kodecs-srt-v0.8.6) - 2027-01-02
+
+### Fixed
+
+- harden AEC reset, MP4 indexing, RTSP authorization and SRT listener checks ([#1015](https://github.com/moq-dev/kodecs/pull/1015))
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(swole)* bump workspace to v0.6.1 and validate Nightly bench reports ([#1024](https://github.com/moq-dev/kodecs/pull/1024))
+
 ## [0.8.5](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.4...kodecs-srt-v0.8.5) - 2027-01-01
 
 ### Added

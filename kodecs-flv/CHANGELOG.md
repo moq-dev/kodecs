@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-flv-v0.2.1...kodecs-flv-v0.2.2) - 2027-01-02
+
+### Fixed
+
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(swole)* bump workspace to v0.6.1 and validate Nightly bench reports ([#1024](https://github.com/moq-dev/kodecs/pull/1024))
+- prove replay of validated AMF0 and FLV cursors ([#1038](https://github.com/moq-dev/kodecs/pull/1038))
+
 ## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-flv-v0.2.0...kodecs-flv-v0.2.1) - 2027-01-01
 
 ### Other

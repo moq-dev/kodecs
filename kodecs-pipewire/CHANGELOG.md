@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.4...kodecs-pipewire-v0.3.5) - 2027-01-02
+
+### Other
+
+- *(kodecs-pipewire)* prove SPA framing, format negotiation and buffer leases in Rattle ([#1027](https://github.com/moq-dev/kodecs/pull/1027))
+
 ## [0.3.4](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.3...kodecs-pipewire-v0.3.4) - 2027-01-01
 
 ### Fixed

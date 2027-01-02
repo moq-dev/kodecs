@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.9.0...kodecs-rtmp-v0.9.1) - 2027-01-02
+
+### Fixed
+
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(swole)* bump workspace to v0.6.1 and validate Nightly bench reports ([#1024](https://github.com/moq-dev/kodecs/pull/1024))
+- *(kodecs-rtmp)* unify session and I/O state in Rattle ([#1060](https://github.com/moq-dev/kodecs/pull/1060))
+- prove replay of validated AMF0 and FLV cursors ([#1038](https://github.com/moq-dev/kodecs/pull/1038))
+- *(kodecs-rtmp)* restore a single send queue and write connect properties directly ([#1023](https://github.com/moq-dev/kodecs/pull/1023))
+
 ## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.8.2...kodecs-rtmp-v0.9.0) - 2027-01-01
 
 ### Added

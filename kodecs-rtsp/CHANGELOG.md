@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtsp-v0.3.0...kodecs-rtsp-v0.3.1) - 2027-01-02
+
+### Fixed
+
+- harden AEC reset, MP4 indexing, RTSP authorization and SRT listener checks ([#1015](https://github.com/moq-dev/kodecs/pull/1015))
+- *(rattle)* reject stale MIR and materialized Rust in published crates ([#1021](https://github.com/moq-dev/kodecs/pull/1021))
+
+### Other
+
+- *(containers)* reduce MPEG-TS and MP4 copies and benchmark MP4 and RTP ([#1089](https://github.com/moq-dev/kodecs/pull/1089))
+- move MP4 indexing, RTSP requests and the AEC pipeline into Rattle ([#1049](https://github.com/moq-dev/kodecs/pull/1049))
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtsp-v0.2.0...kodecs-rtsp-v0.3.0) - 2027-01-01
 
 ### Added
