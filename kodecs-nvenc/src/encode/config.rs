@@ -3,22 +3,25 @@
 use std::{
 	fmt,
 	num::{NonZeroU32, NonZeroUsize},
+	ptr,
 };
 
 use super::Error;
 use crate::{
 	cuda::Size,
 	sys::nvEncodeAPI::{
-		GUID, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+		GUID, NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BFRAME_REF_MODE, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
+		NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_CONFIG_AV1, NV_ENC_CONFIG_H264_VUI_PARAMETERS,
 		NV_ENC_H264_PROFILE_BASELINE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_H264_PROFILE_MAIN_GUID,
-		NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID,
-		NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID,
-		NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_RC_PARAMS, NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS,
-		NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
+		NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_LEVEL, NV_ENC_NUM_REF_FRAMES, NV_ENC_PARAMS_RC_MODE,
+		NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID,
+		NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_RC_PARAMS,
+		NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC,
+		NV_ENC_VUI_VIDEO_FORMAT,
 	},
 };
 
-/// The bitstream format to encode, 8-bit 4:2:0 as Annex B.
+/// The bitstream format to encode, 8-bit 4:2:0 (Annex B for H.264 and H.265, low-overhead OBUs for AV1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
@@ -26,6 +29,8 @@ pub enum Codec {
 	H264(Profile),
 	/// H.265 (HEVC), Main profile.
 	H265,
+	/// AV1, Main profile (8-bit 4:2:0). Needs an Ada or newer GPU.
+	Av1,
 }
 
 impl Codec {
@@ -33,15 +38,17 @@ impl Codec {
 		match self {
 			Self::H264(_) => NV_ENC_CODEC_H264_GUID,
 			Self::H265 => NV_ENC_CODEC_HEVC_GUID,
+			Self::Av1 => NV_ENC_CODEC_AV1_GUID,
 		}
 	}
 
-	fn profile(self) -> GUID {
+	pub(super) fn profile(self) -> GUID {
 		match self {
 			Self::H264(Profile::Baseline) => NV_ENC_H264_PROFILE_BASELINE_GUID,
 			Self::H264(Profile::Main) => NV_ENC_H264_PROFILE_MAIN_GUID,
 			Self::H264(Profile::High) => NV_ENC_H264_PROFILE_HIGH_GUID,
 			Self::H265 => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+			Self::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
 		}
 	}
 }
@@ -51,6 +58,7 @@ impl fmt::Display for Codec {
 		f.write_str(match self {
 			Self::H264(_) => "H.264",
 			Self::H265 => "H.265",
+			Self::Av1 => "AV1",
 		})
 	}
 }
@@ -365,30 +373,50 @@ impl Color {
 		}
 	}
 
-	fn apply(self, vui: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
+	fn primaries(self) -> NV_ENC_VUI_COLOR_PRIMARIES {
 		type P = NV_ENC_VUI_COLOR_PRIMARIES;
-		type T = NV_ENC_VUI_TRANSFER_CHARACTERISTIC;
-		type M = NV_ENC_VUI_MATRIX_COEFFS;
-		vui.videoSignalTypePresentFlag = 1;
-		vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-		vui.videoFullRangeFlag = self.full_range.into();
-		vui.colourDescriptionPresentFlag = 1;
-		vui.colourPrimaries = match self.primaries {
+		match self.primaries {
 			Primaries::Smpte170m => P::NV_ENC_VUI_COLOR_PRIMARIES_SMPTE170M,
 			Primaries::Bt470bg => P::NV_ENC_VUI_COLOR_PRIMARIES_BT470BG,
 			Primaries::Bt709 => P::NV_ENC_VUI_COLOR_PRIMARIES_BT709,
 			Primaries::Bt2020 => P::NV_ENC_VUI_COLOR_PRIMARIES_BT2020,
-		};
-		vui.transferCharacteristics = match self.transfer {
+		}
+	}
+
+	fn transfer(self) -> NV_ENC_VUI_TRANSFER_CHARACTERISTIC {
+		type T = NV_ENC_VUI_TRANSFER_CHARACTERISTIC;
+		match self.transfer {
 			Transfer::Bt709 => T::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
 			Transfer::Pq => T::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084,
 			Transfer::Hlg => T::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_ARIB_STD_B67,
-		};
-		vui.colourMatrix = match self.matrix {
+		}
+	}
+
+	fn matrix(self) -> NV_ENC_VUI_MATRIX_COEFFS {
+		type M = NV_ENC_VUI_MATRIX_COEFFS;
+		match self.matrix {
 			Matrix::Bt601 => M::NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M,
 			Matrix::Bt709 => M::NV_ENC_VUI_MATRIX_COEFFS_BT709,
 			Matrix::Bt2020 => M::NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL,
-		};
+		}
+	}
+
+	fn apply(self, vui: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
+		vui.videoSignalTypePresentFlag = 1;
+		vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+		vui.videoFullRangeFlag = self.full_range.into();
+		vui.colourDescriptionPresentFlag = 1;
+		vui.colourPrimaries = self.primaries();
+		vui.transferCharacteristics = self.transfer();
+		vui.colourMatrix = self.matrix();
+	}
+
+	fn apply_av1(self, av1: &mut NV_ENC_CONFIG_AV1) {
+		av1.colorPrimaries = self.primaries();
+		av1.transferCharacteristics = self.transfer();
+		av1.matrixCoefficients = self.matrix();
+		av1.colorRange = u32::from(self.full_range);
+		av1.chromaSamplePosition = 0;
 	}
 }
 
@@ -499,6 +527,32 @@ impl Config {
 				hevc.set_repeatSPSPPS(1);
 				hevc.idrPeriod = setup.period;
 				self.color.apply(&mut hevc.hevcVUIParameters);
+			}
+			Codec::Av1 => {
+				// SAFETY: as above.
+				let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
+				av1.level = NV_ENC_LEVEL::NV_ENC_LEVEL_AV1_AUTOSELECT.0;
+				av1.tier = NV_ENC_LEVEL::NV_ENC_TIER_AV1_0.0;
+				av1.set_outputAnnexBFormat(0);
+				av1.set_disableSeqHdr(0);
+				av1.set_repeatSeqHdr(1);
+				av1.set_enableIntraRefresh(0);
+				av1.set_chromaFormatIDC(1);
+				av1.set_inputPixelBitDepthMinus8(0);
+				av1.set_pixelBitDepthMinus8(0);
+				av1.set_enableCustomTileConfig(0);
+				av1.set_enableFilmGrainParams(0);
+				av1.idrPeriod = setup.period;
+				av1.intraRefreshPeriod = 0;
+				av1.intraRefreshCnt = 0;
+				av1.numTileColumns = 0;
+				av1.numTileRows = 0;
+				av1.tileWidths = ptr::null_mut();
+				av1.tileHeights = ptr::null_mut();
+				av1.filmGrainParams = ptr::null_mut();
+				av1.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE::NV_ENC_BFRAME_REF_MODE_DISABLED;
+				av1.numBwdRefs = NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_AUTOSELECT;
+				self.color.apply_av1(av1);
 			}
 		}
 	}

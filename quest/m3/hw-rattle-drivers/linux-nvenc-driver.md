@@ -16,7 +16,7 @@ to crates.io via `snek`/`mir2rs` with zero hand-written `src/*.rs`.
 
 Non-goals: adding build-time CUDA, Video Codec SDK header, or C compiler
 dependencies; breaking zero-copy NV12 `cuda::Buffer` sharing between NVDEC and
-NVENC or Ada+ AV1 encode ([nvenc-av1-encode](/quest/m3/nvenc-av1-encode.md));
+NVENC or Ada+ AV1 encode;
 weakening CUDA context/stream synchronization on error paths and `Drop`.
 
 ## Plan
@@ -30,9 +30,8 @@ weakening CUDA context/stream synchronization on error paths and `Drop`.
    - Move GUIDs, versions, C configuration writes and named error constants
      with those declarations. Reuse the portable core's quantizer checks,
      GOP and IDR period, bitrate scaling and status classification directly.
-   - Port `cuda::Device`/`Buffer`, NVENC encode session (AVC, HEVC, and AV1
-     once [nvenc-av1-encode](/quest/m3/nvenc-av1-encode.md) lands), NVDEC
-     decode session (AVC, HEVC, AV1) including parser callbacks, and offline
+   - Port `cuda::Device`/`Buffer`, NVENC encode session (AVC, HEVC, and AV1),
+     NVDEC decode session (AVC, HEVC, AV1) including parser callbacks, and offline
      mock drivers into `.rt`, proving CUDA/encoder resource cleanup and
      synchronization before free via linear types.
    - Delete `kodecs-nvenc/src/*.rs` and remove `cudarc`, `libloading`, and
@@ -52,7 +51,3 @@ weakening CUDA context/stream synchronization on error paths and `Drop`.
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`union` / indirect C fn-ptr FFI) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (`#[cfg(target_os = ...)]`, `dlopen`/`dlsym`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`
 - kixel-ai/snek: [kixel-ai/snek#932](https://github.com/kixel-ai/snek/issues/932) (`mir2rs` `[foreign]` + C-shim materialization) and [kixel-ai/snek#934](https://github.com/kixel-ai/snek/issues/934) (direct crate-surface emission) pinned in root `snek.toml`; verify with `gh issue view 932 934 -R kixel-ai/snek --json state` and `snek.toml`
-
-## Related
-
-- [nvenc-av1-encode](/quest/m3/nvenc-av1-encode.md) - Ada+ AV1 encode expansion on `kodecs-nvenc`

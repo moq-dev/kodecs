@@ -33,6 +33,26 @@ fn applied(config: &Config) -> NV_ENC_CONFIG {
 	settings.rcParams.set_enableExtLookahead(1);
 	// A preset may set one, which would hold a constant quality to it.
 	settings.rcParams.averageBitRate = 7;
+	if config.codec == Codec::Av1 {
+		// SAFETY: test fixture initializes the AV1 union arm with non-default preset bits.
+		let av1 = unsafe { &mut settings.encodeCodecConfig.av1Config };
+		av1.level = 0;
+		av1.tier = 1;
+		av1.set_outputAnnexBFormat(1);
+		av1.set_disableSeqHdr(1);
+		av1.set_enableIntraRefresh(1);
+		av1.intraRefreshPeriod = 10;
+		av1.intraRefreshCnt = 3;
+		av1.set_chromaFormatIDC(0);
+		av1.set_inputPixelBitDepthMinus8(2);
+		av1.set_pixelBitDepthMinus8(2);
+		av1.set_enableCustomTileConfig(1);
+		av1.set_enableFilmGrainParams(1);
+		av1.numTileColumns = 4;
+		av1.numTileRows = 4;
+		av1.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE::NV_ENC_BFRAME_REF_MODE_EACH;
+		av1.numBwdRefs = NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_3;
+	}
 	config.apply(&mut settings, config.check().unwrap());
 	settings
 }
@@ -46,10 +66,12 @@ fn every_session_returns_each_picture_and_repeats_headers() {
 			Codec::H264(Profile::Main),
 			Codec::H264(Profile::High),
 			Codec::H265,
+			Codec::Av1,
 		] {
 			let mut config = config(codec, CONSTANT);
 			config.gop = gop;
 			let settings = applied(&config);
+			assert_eq!(settings.profileGUID, codec.profile());
 			assert_eq!(settings.frameIntervalP, 1);
 			assert_eq!(settings.rcParams.enableLookahead(), 0);
 			assert_eq!(settings.rcParams.enableExtLookahead(), 0);
@@ -66,6 +88,29 @@ fn every_session_returns_each_picture_and_repeats_headers() {
 					Codec::H265 => {
 						let hevc = settings.encodeCodecConfig.hevcConfig;
 						(hevc.repeatSPSPPS(), hevc.idrPeriod)
+					}
+					Codec::Av1 => {
+						let av1 = settings.encodeCodecConfig.av1Config;
+						assert_eq!(av1.level, NV_ENC_LEVEL::NV_ENC_LEVEL_AV1_AUTOSELECT.0);
+						assert_eq!(av1.tier, NV_ENC_LEVEL::NV_ENC_TIER_AV1_0.0);
+						assert_eq!(av1.outputAnnexBFormat(), 0);
+						assert_eq!(av1.disableSeqHdr(), 0);
+						assert_eq!(av1.enableIntraRefresh(), 0);
+						assert_eq!((av1.intraRefreshPeriod, av1.intraRefreshCnt), (0, 0));
+						assert_eq!(av1.chromaFormatIDC(), 1);
+						assert_eq!(av1.inputPixelBitDepthMinus8(), 0);
+						assert_eq!(av1.pixelBitDepthMinus8(), 0);
+						assert_eq!(av1.enableCustomTileConfig(), 0);
+						assert_eq!(av1.enableFilmGrainParams(), 0);
+						assert_eq!((av1.numTileColumns, av1.numTileRows), (0, 0));
+						assert!(av1.tileWidths.is_null() && av1.tileHeights.is_null());
+						assert!(av1.filmGrainParams.is_null());
+						assert_eq!(
+							av1.useBFramesAsRef,
+							NV_ENC_BFRAME_REF_MODE::NV_ENC_BFRAME_REF_MODE_DISABLED
+						);
+						assert_eq!(av1.numBwdRefs, NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_AUTOSELECT);
+						(av1.repeatSeqHdr(), av1.idrPeriod)
 					}
 				}
 			};
@@ -149,6 +194,30 @@ fn colors_become_code_points() {
 	);
 	assert_eq!(
 		points(color(Matrix::Bt709, Primaries::Bt470bg, Transfer::Hlg)),
+		(5, 18, 1, 1)
+	);
+
+	let mut av1_config = self::config(Codec::Av1, CONSTANT);
+	let mut av1_points = |color| {
+		av1_config.color = color;
+		// SAFETY: any bytes are valid for the integers read.
+		let av1 = unsafe { applied(&av1_config).encodeCodecConfig.av1Config };
+		assert_eq!(av1.chromaSamplePosition, 0);
+		(
+			av1.colorPrimaries.0,
+			av1.transferCharacteristics.0,
+			av1.matrixCoefficients.0,
+			av1.colorRange,
+		)
+	};
+	assert_eq!(av1_points(Color::infer(576)), (6, 1, 6, 0));
+	assert_eq!(av1_points(Color::infer(578)), (1, 1, 1, 0));
+	assert_eq!(
+		av1_points(color(Matrix::Bt2020, Primaries::Bt2020, Transfer::Pq)),
+		(9, 16, 9, 1)
+	);
+	assert_eq!(
+		av1_points(color(Matrix::Bt709, Primaries::Bt470bg, Transfer::Hlg)),
 		(5, 18, 1, 1)
 	);
 }

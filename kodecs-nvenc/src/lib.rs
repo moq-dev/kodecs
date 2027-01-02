@@ -9,7 +9,7 @@
 //!
 //! # Encoding
 //!
-//! [`encode::Encoder`] takes a [`cuda::Buffer`] and returns its bytes as H.264 or H.265. These
+//! [`encode::Encoder`] takes a [`cuda::Buffer`] and returns its bytes as H.264, H.265, or AV1. These
 //! bindings target NVENC API 12.1. NVIDIA's
 //! [programming guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html)
 //! describes the Video Codec SDK 13.0 C API.

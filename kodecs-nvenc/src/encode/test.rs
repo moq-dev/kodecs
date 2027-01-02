@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
 	cuda::{Buffers, mock::Mock},
-	sys::nvEncodeAPI::{NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NVENCSTATUS},
+	sys::nvEncodeAPI::{
+		NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
+		NVENCSTATUS,
+	},
 };
 use std::{num::NonZeroUsize, sync::Mutex};
 
@@ -70,6 +73,10 @@ fn a_picture_comes_back_with_its_input() {
 		calls(),
 		[
 			"open",
+			"guid_count",
+			"guids",
+			"profile_count",
+			"profiles",
 			"caps",
 			"caps",
 			"caps",
@@ -575,6 +582,7 @@ fn a_size_the_gpu_cannot_encode_is_refused_by_its_limit() {
 	for (codec, guid) in [
 		(Codec::H264(Profile::High), NV_ENC_CODEC_H264_GUID),
 		(Codec::H265, NV_ENC_CODEC_HEVC_GUID),
+		(Codec::Av1, NV_ENC_CODEC_AV1_GUID),
 	] {
 		for (caps, expected) in [
 			([201, 49, 4096, 4096], Size::new(202, 50)),
@@ -603,6 +611,32 @@ fn a_size_the_gpu_cannot_encode_is_refused_by_its_limit() {
 fn a_failed_open_destroys_the_session() {
 	for (call, status, expected) in [
 		("open", GENERIC, "NvEncOpenEncodeSessionEx: Generic"),
+		(
+			"guid_count",
+			GENERIC,
+			"NvEncGetEncodeGUIDCount: Generic: the driver's reason",
+		),
+		("guids", GENERIC, "NvEncGetEncodeGUIDs: Generic: the driver's reason"),
+		(
+			"profile_count",
+			NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM,
+			"unsupported: this GPU does not encode H.264",
+		),
+		(
+			"profile_count",
+			NVENCSTATUS::NV_ENC_ERR_UNSUPPORTED_PARAM,
+			"unsupported: this GPU does not encode H.264",
+		),
+		(
+			"profile_count",
+			GENERIC,
+			"NvEncGetEncodeProfileGUIDCount: Generic: the driver's reason",
+		),
+		(
+			"profiles",
+			GENERIC,
+			"NvEncGetEncodeProfileGUIDs: Generic: the driver's reason",
+		),
 		(
 			"caps",
 			NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM,
@@ -1051,4 +1085,227 @@ fn oracle_status() {
 			assert_eq!(error.string().is_some(), !matches!(raw, 10 | 13 | 17 | 18));
 		}
 	}
+}
+
+/// AV1 sessions configure zero-delay 8-bit 4:2:0 OBU encoding with repeated sequence headers,
+/// force keyframes with `NV_ENC_PIC_FLAG_FORCEIDR`, and preserve AV1 settings across `set_bitrate`.
+#[test]
+fn av1_session_encodes_forces_idr_and_reconfigures() {
+	let device = Mock::new();
+	driver(|driver| *driver = Default::default());
+	let mut cfg = config();
+	cfg.codec = Codec::Av1;
+	cfg.gop = NonZeroU32::new(60);
+	cfg.color = Color::BT709;
+	let mut encoder = Encoder::with_driver(&API, device.shared(), &cfg).unwrap();
+	assert_eq!(
+		calls(),
+		[
+			"open",
+			"guid_count",
+			"guids",
+			"profile_count",
+			"profiles",
+			"caps",
+			"caps",
+			"caps",
+			"caps",
+			"preset",
+			"initialize",
+			"create_output"
+		]
+	);
+
+	let check_av1_settings = |(params, settings): &(NV_ENC_INITIALIZE_PARAMS, NV_ENC_CONFIG), bitrate: u32| {
+		assert_eq!(params.encodeGUID, NV_ENC_CODEC_AV1_GUID);
+		assert_eq!(settings.profileGUID, NV_ENC_AV1_PROFILE_MAIN_GUID);
+		assert_eq!(settings.gopLength, 60);
+		assert_eq!(settings.frameIntervalP, 1);
+		assert_eq!(settings.rcParams.enableLookahead(), 0);
+		assert_eq!(settings.rcParams.averageBitRate, bitrate);
+		// SAFETY: AV1 sessions populate `av1Config`.
+		let av1 = unsafe { settings.encodeCodecConfig.av1Config };
+		assert_eq!(
+			av1.level,
+			crate::sys::nvEncodeAPI::NV_ENC_LEVEL::NV_ENC_LEVEL_AV1_AUTOSELECT.0
+		);
+		assert_eq!(av1.tier, crate::sys::nvEncodeAPI::NV_ENC_LEVEL::NV_ENC_TIER_AV1_0.0);
+		assert_eq!(av1.outputAnnexBFormat(), 0);
+		assert_eq!(av1.disableSeqHdr(), 0);
+		assert_eq!(av1.repeatSeqHdr(), 1);
+		assert_eq!(av1.enableIntraRefresh(), 0);
+		assert_eq!(av1.chromaFormatIDC(), 1);
+		assert_eq!(av1.inputPixelBitDepthMinus8(), 0);
+		assert_eq!(av1.pixelBitDepthMinus8(), 0);
+		assert_eq!(av1.idrPeriod, 60);
+		assert_eq!(av1.colorPrimaries.0, 1);
+		assert_eq!(av1.transferCharacteristics.0, 1);
+		assert_eq!(av1.matrixCoefficients.0, 1);
+		assert_eq!(av1.colorRange, 0);
+	};
+	driver(|driver| check_av1_settings(&driver.settings[0], 1_000_000));
+
+	let input = buffer(&device);
+	assert_eq!(
+		encode(&mut encoder, &input, Force::None).unwrap(),
+		(vec![1, 2, 3], false)
+	);
+	driver(|driver| driver.picture = (Some(vec![9, 8]), NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR));
+	assert_eq!(encode(&mut encoder, &input, Force::Idr).unwrap(), (vec![9, 8], true));
+	assert_eq!(
+		driver(|driver| driver.flags.clone()),
+		[0, NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR.0]
+	);
+
+	encoder.set_bitrate(NonZeroU32::new(500_000).unwrap()).unwrap();
+	driver(|driver| {
+		assert_eq!(driver.settings.len(), 2);
+		check_av1_settings(&driver.settings[1], 500_000);
+		assert_eq!(driver.settings[1].1.rcParams.vbvBufferSize, 50_000);
+	});
+
+	drop((encoder, input));
+	assert_eq!(
+		calls().last_chunk::<4>(),
+		Some(&["eos", "unregister", "destroy_output", "destroy_encoder"])
+	);
+	assert_eq!(device.live(), 0);
+}
+
+/// Pre-Ada GPUs (missing `NV_ENC_CODEC_AV1_GUID` or `NV_ENC_AV1_PROFILE_MAIN_GUID`) fail at open
+/// with `Error::Unsupported`, leaking no session, slot, or surface, and malformed GUID counts fail
+/// without out-of-bounds reads.
+#[test]
+fn av1_is_refused_on_pre_ada_without_leaks() {
+	let device = Mock::new();
+	let mut av1_cfg = config();
+	av1_cfg.codec = Codec::Av1;
+
+	// Pre-Ada GPU: H.264 and H.265 only.
+	driver(|driver| {
+		*driver = Default::default();
+		driver.encode_guids = vec![NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID];
+	});
+	let error = Encoder::with_driver(&API, device.shared(), &av1_cfg).unwrap_err();
+	assert!(
+		matches!(&error, Error::Unsupported(reason) if reason.contains("AV1")),
+		"{error:?}"
+	);
+	assert_eq!(calls(), ["open", "guid_count", "guids", "destroy_encoder"]);
+	driver(|driver| {
+		assert_eq!(driver.destroyed.len(), 1);
+		assert!(driver.is_idle());
+	});
+
+	// Empty codec GUID list: refuses without calling `NvEncGetEncodeGUIDs`.
+	driver(|driver| {
+		*driver = Default::default();
+		driver.encode_guids.clear();
+	});
+	let error = Encoder::with_driver(&API, device.shared(), &av1_cfg).unwrap_err();
+	assert!(matches!(&error, Error::Unsupported(reason) if reason.contains("AV1")));
+	assert_eq!(calls(), ["open", "guid_count", "destroy_encoder"]);
+
+	// AV1 codec listed, but Main profile absent.
+	driver(|driver| {
+		*driver = Default::default();
+		driver
+			.profile_guids
+			.iter_mut()
+			.find(|(guid, _)| *guid == NV_ENC_CODEC_AV1_GUID)
+			.unwrap()
+			.1
+			.clear();
+	});
+	let error = Encoder::with_driver(&API, device.shared(), &av1_cfg).unwrap_err();
+	assert!(
+		matches!(&error, Error::Unsupported(reason) if reason.contains("AV1") && reason.contains("profile")),
+		"{error:?}"
+	);
+	assert_eq!(
+		calls(),
+		["open", "guid_count", "guids", "profile_count", "destroy_encoder"]
+	);
+
+	// AV1 codec listed, profile list populated without `NV_ENC_AV1_PROFILE_MAIN_GUID`.
+	driver(|driver| {
+		*driver = Default::default();
+		driver
+			.profile_guids
+			.iter_mut()
+			.find(|(guid, _)| *guid == NV_ENC_CODEC_AV1_GUID)
+			.unwrap()
+			.1 = vec![NV_ENC_CODEC_H264_GUID];
+	});
+	let error = Encoder::with_driver(&API, device.shared(), &av1_cfg).unwrap_err();
+	assert!(
+		matches!(&error, Error::Unsupported(reason) if reason.contains("AV1") && reason.contains("profile")),
+		"{error:?}"
+	);
+	assert_eq!(
+		calls(),
+		[
+			"open",
+			"guid_count",
+			"guids",
+			"profile_count",
+			"profiles",
+			"destroy_encoder"
+		]
+	);
+
+	// Driver reports more GUIDs than allocated: fail cleanly without slicing past the buffer.
+	for bad in ["guids", "profiles"] {
+		driver(|driver| {
+			*driver = Default::default();
+			driver.bad_guid_count = Some(bad);
+		});
+		let error = Encoder::with_driver(&API, device.shared(), &av1_cfg).unwrap_err();
+		assert!(
+			matches!(&error, Error::Call { error, .. } if error.kind() == ErrorKind::InvalidPtr),
+			"{bad}: {error:?}"
+		);
+		assert_eq!(calls().last(), Some(&"destroy_encoder"));
+	}
+
+	// Opening H.264 right after pre-Ada AV1 refusals works cleanly with zero leaked state.
+	driver(|driver| {
+		*driver = Default::default();
+		driver.encode_guids = vec![NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID];
+	});
+	let mut h264 = Encoder::with_driver(&API, device.shared(), &config()).unwrap();
+	let input = buffer(&device);
+	encode(&mut h264, &input, Force::None).unwrap();
+	drop((h264, input));
+	driver(|driver| assert!(driver.is_idle()));
+	assert_eq!(device.live(), 0);
+}
+
+/// An AV1 error mid-queue retires unfinished inputs, keeps already-flushed output, and closes cleanly.
+#[test]
+fn av1_error_path_cleanup_fences_and_retires_in_flight() {
+	let device = Mock::new();
+	driver(|driver| driver.reset());
+	let mut cfg = config();
+	cfg.codec = Codec::Av1;
+	cfg.queue_depth = NonZeroUsize::new(2).unwrap();
+	let mut encoder = Encoder::with_driver(&API, device.shared(), &cfg).unwrap();
+	let inputs = [buffer(&device), buffer(&device)];
+	encoder.submit(inputs[0].clone(), Force::Idr).unwrap();
+	encoder.submit(inputs[1].clone(), Force::None).unwrap();
+	calls();
+
+	driver(|driver| driver.fail_after = Some((1, "lock", GENERIC)));
+	assert!(matches!(encoder.flush(), Err(Error::Ended { .. })));
+
+	let mut out = Vec::new();
+	let first = encoder.receive(&mut out).unwrap().unwrap();
+	assert!(Arc::ptr_eq(&first.input, &inputs[0]));
+	assert!(matches!(encoder.receive(&mut out), Err(Error::Ended { .. })));
+	assert!(inputs[0].address().is_ok());
+	assert!(inputs[1].address().is_err());
+
+	drop((encoder, first, inputs));
+	assert_eq!(calls().last(), Some(&"destroy_encoder"));
+	assert_eq!(device.live(), 1, "only the lost picture's retired input remains");
 }

@@ -33,10 +33,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264 or H.265. Every keyframe
-carries its parameter sets. There are no B pictures or lookahead, so no picture waits
-for a later one. A GPU that cannot do what `Config` asks says why, such as the smallest
-size it encodes.
+`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264, H.265, or AV1 (Main
+profile, low-overhead OBUs, requiring an Ada or newer GPU). Every keyframe carries its
+parameter sets or AV1 sequence header OBU. There are no B pictures or lookahead, so no
+picture waits for a later one. A GPU that cannot do what `Config` asks says why—such as
+refusing `Codec::Av1` with `encode::Error::Unsupported` on pre-Ada GPUs, or reporting the
+smallest size it encodes.
 
 `submit` starts a picture and `receive` blocks until the oldest is ready. To keep several
 pictures in flight, raise `Config::queue_depth` above one and receive a picture whenever
@@ -74,9 +76,11 @@ and [13.0 release notes](https://docs.nvidia.com/video-technologies/video-codec-
 were checked against `moq-video`'s consumers:
 
 - AV1 hierarchical B-frames, UHQ iterative encoding, additional profiles and
-  multiview support do not serve the current low-latency H.264/H.265 NV12
+  multiview support do not serve the current low-latency H.264/H.265/AV1 NV12
   encoder. It disables B-frames and keeps the low-latency tuning's default of
-  no lookahead. AV1 encode and Main10 are tracked as separate work.
+  no lookahead. 8-bit Main AV1 encode is supported on Ada+ GPUs (requiring an
+  Ada or newer GPU for `just nvidia` AV1 round-trip verification, while pre-Ada
+  GPUs verify clean `Unsupported` refusal); Main10 remains separate work.
 - Decode statistics, multiview metadata and sample-app seeking have no current
   consumer in `decode::Decoder`.
 - Application-owned CUDA arrays could remove the decoder's device-to-device

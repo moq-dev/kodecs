@@ -122,6 +122,7 @@ fn nals(codec: Codec, data: &[u8]) -> Vec<(u8, u8)> {
 fn decoded(codec: Codec, units: &[Unit]) -> Vec<Vec<u8>> {
 	let codec = match codec {
 		Codec::H265 => decode::Codec::H265,
+		Codec::Av1 => decode::Codec::Av1,
 		_ => decode::Codec::H264,
 	};
 	let mut decoder = Decoder::open(&cuda::open(0).unwrap(), &decode::Config::new(codec)).unwrap();
@@ -362,5 +363,267 @@ fn three_in_flight_receive_in_order() {
 			let error = mean_error(decoded, picture);
 			assert!(error < 1.0, "{codec} picture {index}: {error}");
 		}
+	}
+}
+
+/// Parse an AV1 low-overhead OBU temporal unit (`outputAnnexBFormat == 0`), returning `(obu_type, payload)`
+/// for every OBU and failing if any header is malformed or does not consume the whole unit.
+fn obus(data: &[u8]) -> Vec<(u8, &[u8])> {
+	let mut out = Vec::new();
+	let mut pos = 0;
+	while pos < data.len() {
+		let header = data[pos];
+		pos += 1;
+		assert_eq!(header & 0x80, 0, "obu_forbidden_bit set at offset {}", pos - 1);
+		let obu_type = (header >> 3) & 0x0f;
+		let has_extension = header & 0x04 != 0;
+		let has_size_field = header & 0x02 != 0;
+		assert!(has_size_field, "expected low-overhead OBU with obu_has_size_field=1");
+		if has_extension {
+			assert!(pos < data.len(), "truncated OBU extension header");
+			pos += 1;
+		}
+		let mut size = 0u64;
+		let mut bytes = 0u32;
+		loop {
+			assert!(pos < data.len() && bytes < 8, "truncated or oversized OBU LEB128 size");
+			let byte = data[pos];
+			pos += 1;
+			size |= u64::from(byte & 0x7f) << (bytes * 7);
+			bytes += 1;
+			if byte & 0x80 == 0 {
+				break;
+			}
+		}
+		let size = usize::try_from(size).expect("OBU size fits usize");
+		let end = pos.checked_add(size).expect("OBU end offset overflow");
+		assert!(
+			end <= data.len(),
+			"OBU type {obu_type} claims {size} bytes with only {} left",
+			data.len() - pos
+		);
+		out.push((obu_type, &data[pos..end]));
+		pos = end;
+	}
+	assert!(!out.is_empty(), "empty AV1 temporal unit");
+	out
+}
+
+/// Full Ada+ AV1 encode -> OBU sequence header check -> NVDEC AV1 decode round-trip, including
+/// presets P1..=P7, periodic and forced keyframes, dynamic `set_bitrate`, queued frames, and size caps.
+fn check_av1_round_trip(cuda: &Arc<cudarc::driver::CudaContext>) {
+	// Presets P1..=P7, periodic GOP=5, forced IDR at frame 7, sequence header OBU on every keyframe.
+	for preset in [
+		Preset::P1,
+		Preset::P2,
+		Preset::P3,
+		Preset::P4,
+		Preset::P5,
+		Preset::P6,
+		Preset::P7,
+	] {
+		let mut cfg = config(Codec::Av1, quality());
+		cfg.preset = preset;
+		cfg.gop = NonZeroU32::new(5);
+		let mut encoder = Encoder::open(cuda, &cfg).unwrap();
+		let mut input = Arc::new(Buffer::new(cuda, SIZE).unwrap());
+		let units: Vec<_> = (0..12)
+			.map(|index| {
+				upload(&mut input, &picture(index));
+				let force = if index == 7 { Force::Idr } else { Force::None };
+				encode(&mut encoder, &input, force)
+			})
+			.collect();
+		let keyframes: Vec<_> = (0..units.len()).filter(|index| units[*index].keyframe).collect();
+		assert_eq!(keyframes, [0, 5, 7], "AV1 {preset:?}");
+
+		for (index, unit) in units.iter().enumerate() {
+			let parsed = obus(&unit.data);
+			let seq_hdr = parsed.iter().find(|(kind, _)| *kind == 1);
+			assert_eq!(
+				seq_hdr.is_some(),
+				unit.keyframe,
+				"AV1 {preset:?} picture {index}: OBU types {:?}",
+				parsed.iter().map(|(kind, _)| *kind).collect::<Vec<_>>()
+			);
+			if let Some((_, payload)) = seq_hdr {
+				assert!(!payload.is_empty(), "empty AV1 sequence header OBU");
+				// First 3 bits of sequence_header_obu() are `seq_profile` (0 = Main).
+				assert_eq!(payload[0] >> 5, 0, "expected AV1 Main profile (seq_profile == 0)");
+			}
+			// Every temporal unit carries a frame (`OBU_FRAME_HEADER` = 3 or `OBU_FRAME` = 6).
+			assert!(
+				parsed.iter().any(|(kind, _)| matches!(*kind, 3 | 6)),
+				"AV1 {preset:?} picture {index} missing frame OBU"
+			);
+		}
+
+		for start in keyframes {
+			let decoded = decoded(Codec::Av1, &units[start..]);
+			assert_eq!(decoded.len(), units.len() - start);
+			for (index, decoded) in decoded.iter().enumerate() {
+				let error = mean_error(decoded, &picture(start + index));
+				assert!(error < 1.0, "AV1 {preset:?} picture {}: {error}", start + index);
+			}
+		}
+	}
+
+	// Dynamic bitrate reconfigure without forcing a keyframe.
+	const HIGH: NonZeroU32 = NonZeroU32::new(12_000_000).unwrap();
+	const PICTURES: usize = 60;
+	let buffer = NonZeroU32::new(HIGH.get() / 10).unwrap();
+	for rate in [
+		Rate::Constant { bitrate: HIGH, buffer },
+		Rate::Quality {
+			level: QualityLevel::new(20).unwrap(),
+			bitrate: HIGH,
+			buffer,
+		},
+	] {
+		let mut encoder = Encoder::open(cuda, &config(Codec::Av1, rate)).unwrap();
+		let mut input = Arc::new(Buffer::new(cuda, SIZE).unwrap());
+		let measured = [HIGH, NonZeroU32::new(HIGH.get() / 4).unwrap(), HIGH].map(|bitrate| {
+			encoder.set_bitrate(bitrate).unwrap();
+			let mut bits = 0;
+			for index in 0..PICTURES {
+				upload(&mut input, &noise(index));
+				let encoded = encode(&mut encoder, &input, Force::None);
+				if index >= PICTURES / 2 {
+					assert!(!encoded.keyframe);
+					bits += encoded.data.len() * 8;
+				}
+			}
+			let measured = bits * 30 / (PICTURES / 2);
+			assert!(
+				measured <= bitrate.get() as usize,
+				"AV1 {rate:?}: {measured} bits per second at {bitrate}"
+			);
+			measured
+		});
+		let [before, low, after] = measured;
+		assert!(low * 2 < before && low * 2 < after, "AV1 {measured:?}");
+	}
+
+	// Three pictures in flight, forced keyframes, flush, set_bitrate, and NVDEC AV1 decode in order.
+	let size = Size::new(1280, 720);
+	let pictures: Vec<_> = (0..12).map(|index| picture_of(size, index)).collect();
+	let mut cfg = config(Codec::Av1, quality());
+	cfg.size = size;
+	cfg.queue_depth = NonZeroUsize::new(3).unwrap();
+	let mut encoder = Encoder::open(cuda, &cfg).unwrap();
+	let inputs: Vec<_> = pictures
+		.iter()
+		.map(|picture| {
+			let mut input = Arc::new(Buffer::new(cuda, size).unwrap());
+			upload(&mut input, picture);
+			input
+		})
+		.collect();
+	let mut units = Vec::new();
+	let mut receive = |encoder: &mut Encoder| {
+		let mut data = Vec::new();
+		let encoded = encoder.receive(&mut data).unwrap().expect("a picture was submitted");
+		assert!(Arc::ptr_eq(&encoded.input, &inputs[units.len()]));
+		units.push(Unit {
+			data,
+			keyframe: encoded.keyframe,
+		});
+	};
+	for (index, input) in inputs.iter().enumerate() {
+		if encoder.is_full() {
+			receive(&mut encoder);
+		}
+		let force = if matches!(index, 6 | 7) {
+			Force::Idr
+		} else {
+			Force::None
+		};
+		encoder.submit(input.clone(), force).unwrap();
+		if index == 6 {
+			encoder.flush().unwrap();
+			encoder.set_bitrate(NonZeroU32::new(20_000_000).unwrap()).unwrap();
+		}
+	}
+	encoder.flush().unwrap();
+	for _ in 0..cfg.queue_depth.get() {
+		receive(&mut encoder);
+	}
+	assert!(encoder.receive(&mut Vec::new()).unwrap().is_none());
+	let keyframes: Vec<_> = (0..units.len()).filter(|index| units[*index].keyframe).collect();
+	assert_eq!(keyframes, [0, 6, 7]);
+	for (index, unit) in units.iter().enumerate() {
+		let parsed = obus(&unit.data);
+		let has_seq = parsed.iter().any(|(kind, _)| *kind == 1);
+		assert_eq!(has_seq, unit.keyframe, "AV1 queued picture {index}");
+	}
+	let decoded = decoded(Codec::Av1, &units);
+	assert_eq!(decoded.len(), pictures.len());
+	for (index, (decoded, picture)) in decoded.iter().zip(&pictures).enumerate() {
+		let error = mean_error(decoded, picture);
+		assert!(error < 1.0, "AV1 queued picture {index}: {error}");
+	}
+
+	// Reported AV1 minimum and maximum size limits.
+	let open = |width, height| {
+		let mut cfg = config(Codec::Av1, quality());
+		cfg.size = Size::new(width, height);
+		Encoder::open(cuda, &cfg)
+	};
+	let Err(Error::BelowMinimum { minimum, .. }) = open(2, 2) else {
+		panic!("opened a 2x2 AV1 encoder");
+	};
+	let Size { width, height } = minimum;
+	open(width, height).unwrap();
+	for (width, height) in [(width - 2, height), (width, height - 2)] {
+		let refused = open(width, height);
+		assert!(matches!(refused, Err(Error::BelowMinimum { minimum: again, .. }) if again == minimum));
+	}
+	let refused = open(1 << 15, 1 << 15);
+	assert!(
+		matches!(&refused, Err(Error::Unsupported(reason)) if reason.contains("maximum")),
+		"{refused:?}"
+	);
+}
+
+/// Pre-Ada GPUs lack AV1 NVENC and must refuse cleanly with `Error::Unsupported` without leaking
+/// sessions, slots, or surfaces.
+fn check_av1_pre_ada_refusal(cuda: &Arc<cudarc::driver::CudaContext>) {
+	// More attempts than a GeForce concurrent session cap to catch leaked sessions.
+	for attempt in 0..8 {
+		let refused = Encoder::open(cuda, &config(Codec::Av1, quality()));
+		assert!(
+			matches!(&refused, Err(Error::Unsupported(reason)) if reason.contains("AV1")),
+			"attempt {attempt}: expected Error::Unsupported for AV1 on pre-Ada GPU, got {refused:?}"
+		);
+	}
+	// An H.264 encode still opens and succeeds right after repeated AV1 refusals.
+	let mut h264 = Encoder::open(cuda, &config(Codec::H264(Profile::High), quality())).unwrap();
+	let mut input = Arc::new(Buffer::new(cuda, SIZE).unwrap());
+	upload(&mut input, &picture(0));
+	let unit = encode(&mut h264, &input, Force::None);
+	assert!(unit.keyframe);
+	assert!(mean_error(&decoded(Codec::H264(Profile::High), &[unit])[0], &picture(0)) < 1.0);
+}
+
+/// On Ada+ GPUs (SM 8.9+), AV1 encodes low-overhead OBUs with a sequence header OBU on every
+/// keyframe and round-trips through NVDEC AV1 decode. On pre-Ada GPUs (SM < 8.9), opening AV1
+/// fails cleanly with `Error::Unsupported` without leaking sessions or surfaces. Set
+/// `KODECS_NVENC_REQUIRE_AV1=1` to fail loudly if the GPU is pre-Ada.
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVENC, NVDEC, and its driver"]
+fn av1_round_trips_or_refuses_pre_ada() {
+	let cuda = cuda::open(0).expect("an NVIDIA GPU");
+	let (major, minor) = cuda.compute_capability().expect("CUDA compute capability");
+	let name = cuda.name().unwrap_or_else(|_| "unknown".into());
+	println!("GPU: {name} (SM {major}.{minor})");
+	let require_av1 = std::env::var_os("KODECS_NVENC_REQUIRE_AV1").is_some_and(|v| !v.is_empty() && v != "0");
+	if (major, minor) >= (8, 9) {
+		check_av1_round_trip(&cuda);
+	} else if require_av1 {
+		panic!(
+			"KODECS_NVENC_REQUIRE_AV1 is set, but GPU {name} (SM {major}.{minor}) is pre-Ada (< 8.9) and lacks AV1 NVENC"
+		);
+	} else {
+		check_av1_pre_ada_refusal(&cuda);
 	}
 }
