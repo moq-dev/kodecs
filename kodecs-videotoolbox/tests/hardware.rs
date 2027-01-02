@@ -4,7 +4,7 @@ use kodecs_h264_harness::{access_units, conformance};
 use kodecs_videotoolbox::{
 	AccessUnit, Codec, Config, Decoder, Encoder, Error, FrameDrops, FrameRate, PixelBuffer, Profile, Range,
 };
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 fn roundtrip(profile: Profile, range: Range) {
 	// A non-aligned width exercises row padding in both CPU paths.
@@ -32,16 +32,19 @@ fn roundtrip(profile: Profile, range: Range) {
 	for i in 0..5 {
 		// Across the sign bit of the time VideoToolbox carries.
 		let timestamp = i64::MAX as u64 - 1 + i;
-		let encoded = encoder.encode(&surface, timestamp, i == 3).unwrap().unwrap();
+		encoder.submit(&surface, timestamp, i == 3).unwrap();
+		encoder.flush().unwrap();
+		let encoded = encoder.receive().unwrap().unwrap();
 		assert_eq!((encoded.timestamp, encoded.keyframe), (timestamp, i == 0 || i == 3));
 		let unit = AccessUnit::parse(profile.codec(), &encoded.payload).unwrap();
 		assert_eq!(unit.parameters.ordered().is_ok(), encoded.keyframe);
 		if encoded.keyframe {
 			assert_eq!(unit.parameters.sequence().unwrap().1, range);
 		}
-		let frames = decoder.decode(&encoded.payload, timestamp).unwrap();
-		assert_eq!(frames.len(), 1);
-		let decoded = &frames[0];
+		decoder.submit(&encoded.payload, timestamp).unwrap();
+		decoder.flush().unwrap();
+		let decoded = decoder.receive().unwrap().unwrap();
+		assert!(decoder.receive().unwrap().is_none());
 		assert_eq!(decoded.timestamp, timestamp);
 		let pixels = &decoded.pixels;
 		assert_eq!((pixels.width(), pixels.height(), pixels.range()), (w, h, range));
@@ -55,7 +58,7 @@ fn roundtrip(profile: Profile, range: Range) {
 		surface = unsafe { PixelBuffer::import(pixels.buffer().clone()) }.unwrap();
 		assert!(std::ptr::eq(&**surface.buffer(), &**pixels.buffer()));
 	}
-	assert!(decoder.finish().is_empty());
+	assert!(decoder.receive().unwrap().is_none());
 	drop(encoder);
 	assert_eq!(surface.to_nv12().unwrap().len(), nv12.len());
 }
@@ -93,11 +96,20 @@ fn h264_conformance() {
 			times[*index] = time as u64;
 		}
 		let mut decoder = Decoder::new(Codec::H264);
+		decoder
+			.set_pipeline_depth(NonZeroUsize::new(order.len()).unwrap())
+			.unwrap();
 		let mut frames = Vec::new();
 		for (au, timestamp) in units.iter(&input).zip(times) {
-			frames.extend(decoder.decode(au, timestamp).unwrap());
+			decoder.submit(au, timestamp).unwrap();
+			while let Some(frame) = decoder.receive().unwrap() {
+				frames.push(frame);
+			}
 		}
-		frames.extend(decoder.finish());
+		decoder.flush().unwrap();
+		while let Some(frame) = decoder.receive().unwrap() {
+			frames.push(frame);
+		}
 		assert_eq!(frames.len(), order.len());
 		let mut start = 0;
 		for (i, frame) in frames.iter().enumerate() {
@@ -128,16 +140,68 @@ fn errors_keep_reordered_pictures() {
 	let units = access_units(&input, true).unwrap();
 	let mut decoder = Decoder::new(Codec::H264);
 	let mut frames = Vec::new();
-	let mut held = false;
+	decoder.set_pipeline_depth(NonZeroUsize::new(7).unwrap()).unwrap();
 	for (i, au) in units.iter(&input).take(6).enumerate() {
-		frames.extend(decoder.decode(au, i as u64).unwrap());
-		held |= frames.len() <= i;
+		decoder.submit(au, i as u64).unwrap();
 	}
-	assert!(held, "the stream reorders");
 	let mut broken = units.iter(&input).next().unwrap().to_vec();
 	broken.extend([0, 0, 1, 0x67, 1]);
-	assert!(decoder.decode(&broken, 0).is_err());
-	frames.extend(decoder.finish());
+	assert!(matches!(decoder.submit(&broken, 0), Err(Error::Bitstream(_))));
+	decoder.flush().unwrap();
+	while let Some(frame) = decoder.receive().unwrap() {
+		frames.push(frame);
+	}
 	let times: Vec<_> = frames.iter().map(|frame| frame.timestamp).collect();
 	assert_eq!(times, [0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+#[ignore = "requires VideoToolbox hardware"]
+fn pipelined_cuts_backpressure_and_teardown() {
+	let n = |v| NonZeroU32::new(v).unwrap();
+	let depth = NonZeroUsize::new(4).unwrap();
+	for profile in [Profile::H264High, Profile::H265Main] {
+		let mut config = Config::new(profile, n(320), n(240), FrameRate::new(n(30), n(1)), n(1_000_000)).unwrap();
+		config.rate.frame_drops = FrameDrops::Never;
+		config.pipeline_depth = depth;
+		let input = PixelBuffer::from_nv12(320, 240, Range::Video, &vec![96; 320 * 240 * 3 / 2]).unwrap();
+		let mut encoder = Encoder::new(config).unwrap();
+		let mut decoder = Decoder::low_delay(profile.codec());
+		decoder.set_pipeline_depth(depth).unwrap();
+		let mut packets = Vec::new();
+		for i in 0..4 {
+			encoder.submit(&input, i, i == 0).unwrap();
+		}
+		assert_eq!(encoder.submit(&input, 4, true), Err(Error::Full));
+		encoder.flush().unwrap();
+		assert_eq!(encoder.submit(&input, 4, true), Err(Error::Full));
+		for i in 0..4 {
+			let packet = encoder.receive().unwrap().unwrap();
+			assert_eq!((packet.timestamp, packet.keyframe), (i, i == 0));
+			decoder.submit(&packet.payload, i).unwrap();
+			packets.push(packet);
+		}
+		assert!(encoder.receive().unwrap().is_none());
+		assert_eq!(decoder.submit(&packets[0].payload, 4), Err(Error::Full));
+		decoder.flush().unwrap();
+		assert_eq!(decoder.submit(&packets[0].payload, 4), Err(Error::Full));
+		for i in 0..4 {
+			let decoded = decoder.receive().unwrap().unwrap();
+			assert_eq!(decoded.timestamp, i);
+			assert!(decoded.pixels.to_nv12().unwrap().iter().all(|&v| v.abs_diff(96) < 8));
+		}
+		assert!(decoder.receive().unwrap().is_none());
+
+		// Repeatedly abandon full queues with callbacks and pool references
+		// outstanding. Retained inputs and decoded outputs must remain usable.
+		for _ in 0..16 {
+			let mut encoder = Encoder::new(config).unwrap();
+			let mut decoder = Decoder::low_delay(profile.codec());
+			decoder.set_pipeline_depth(depth).unwrap();
+			for packet in &packets {
+				decoder.submit(&packet.payload, packet.timestamp).unwrap();
+				encoder.submit(&input, packet.timestamp, packet.keyframe).unwrap();
+			}
+		}
+	}
 }

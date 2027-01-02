@@ -62,6 +62,7 @@ fn reorder_matches_rust() {
 	let mut held = Vec::new();
 	let mut last = None;
 	let mut order = order::Order::new();
+	let mut submitted = None;
 	for id in 0..if cfg!(miri) { 80 } else { 10000 } {
 		let time = match draw(&mut seed) % 20 {
 			0 => u64::MAX,
@@ -69,11 +70,17 @@ fn reorder_matches_rust() {
 		};
 		let depth = draw(&mut seed) % 17;
 		let latest = held.last().map(|&(pts, _)| pts).or(last);
-		assert_eq!(order.restarts(time), latest.is_some_and(|t| time < t));
+		assert_eq!(submitted, latest);
+		assert_eq!(
+			api::submitted(submitted, time, true),
+			(time, latest.is_some_and(|t| time < t))
+		);
 		if draw(&mut seed).is_multiple_of(37) {
 			assert_eq!(order.restart(), held.drain(..).map(|(_, v)| v).collect::<Vec<_>>());
 			last = None;
+			submitted = None;
 		}
+		submitted = Some(api::submitted(submitted, time, false).0);
 		let expected = if last.is_some_and(|t| time < t) {
 			vec![id]
 		} else {

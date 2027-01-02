@@ -1,9 +1,10 @@
-//! Only the Rust session can own surfaces. The core keeps the timestamps
-//! in the same order and tells us exactly which handles to move.
+//! The core keeps timestamps in the same order as these surface handles.
 use crate::{Error, api};
+use std::collections::VecDeque;
 
 pub(crate) struct Order<T> {
 	held: Vec<T>,
+	ready: VecDeque<T>,
 	timeline: api::Timeline,
 }
 
@@ -11,50 +12,62 @@ impl<T> Order<T> {
 	pub fn new() -> Self {
 		Self {
 			held: Vec::new(),
+			ready: VecDeque::new(),
 			timeline: api::Timeline::new(),
 		}
 	}
 
-	pub fn restarts(&self, time: u64) -> bool {
-		self.timeline.restarts(time)
+	/// Reserve before the first submission. A restart can release the entire
+	/// 16-picture DPB as well as every picture in the pipeline.
+	pub fn prepare(&mut self, depth: usize) -> Result<(), Error> {
+		self.held
+			.try_reserve_exact(17 - self.held.len())
+			.map_err(|_| Error::OutOfMemory)?;
+		let limit = depth.checked_add(16).ok_or(Error::OutOfMemory)?;
+		self.ready
+			.try_reserve_exact(limit - self.ready.len())
+			.map_err(|_| Error::OutOfMemory)
 	}
 
-	/// Reserve for the largest possible release before submitting the picture.
-	/// No allocation may fail once a callback has delivered a surface.
-	pub fn prepare(&mut self) -> Result<Vec<T>, Error> {
-		self.held.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-		let mut ready = Vec::new();
-		ready.try_reserve(self.held.len() + 1).map_err(|_| Error::OutOfMemory)?;
-		Ok(ready)
+	pub fn ready(&self) -> usize {
+		self.ready.len()
 	}
 
-	pub fn release(&mut self, ready: &mut Vec<T>, restart: bool, time: u64, frame: Option<T>, depth: usize) {
+	pub fn receive(&mut self) -> Option<T> {
+		self.ready.pop_front()
+	}
+
+	pub fn release(&mut self, restart: bool, time: u64, frame: Option<T>, depth: usize) {
 		if restart {
-			self.timeline = api::Timeline::new();
-			ready.append(&mut self.held);
+			self.flush();
 		}
 		if let Some(frame) = frame {
 			let (at, count) = self.timeline.push(time, depth);
 			self.held.insert(at, frame);
-			ready.extend(self.held.drain(..count));
+			self.ready.extend(self.held.drain(..count));
 		}
 	}
 
-	pub fn finish(self) -> Vec<T> {
-		self.held
+	pub fn flush(&mut self) {
+		self.timeline = api::Timeline::new();
+		self.ready.extend(self.held.drain(..));
 	}
 
 	#[cfg(test)]
 	pub fn push(&mut self, time: u64, frame: T, depth: usize) -> Vec<T> {
-		let mut ready = self.prepare().unwrap();
-		self.release(&mut ready, false, time, Some(frame), depth);
-		ready
+		self.prepare(1).unwrap();
+		self.release(false, time, Some(frame), depth);
+		self.ready.drain(..).collect()
 	}
 
 	#[cfg(test)]
 	pub fn restart(&mut self) -> Vec<T> {
-		let mut ready = self.prepare().unwrap();
-		self.release(&mut ready, true, 0, None, 0);
-		ready
+		self.flush();
+		self.ready.drain(..).collect()
+	}
+
+	#[cfg(test)]
+	pub fn finish(self) -> Vec<T> {
+		self.held
 	}
 }

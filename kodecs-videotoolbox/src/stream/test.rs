@@ -10,12 +10,21 @@ const DELTA: &[u8] = &[2, 1, 4];
 
 /// The timestamps a unit releases.
 fn decode(stream: &mut Stream<Scripted>, nals: &[&[u8]], timestamp: u64) -> Result<Vec<u64>, Error> {
-	let ready = stream.decode(&annex_b(nals), timestamp)?;
-	Ok(ready.into_iter().map(|picture| picture.timestamp).collect())
+	stream.submit(&annex_b(nals), timestamp)?;
+	Ok(drain(stream))
 }
 
-fn finish(stream: Stream<Scripted>) -> Vec<u64> {
-	stream.finish().into_iter().map(|picture| picture.timestamp).collect()
+fn drain(stream: &mut Stream<Scripted>) -> Vec<u64> {
+	let mut out = Vec::new();
+	while let Some(picture) = stream.receive().unwrap() {
+		out.push(picture.timestamp);
+	}
+	out
+}
+
+fn finish(mut stream: Stream<Scripted>) -> Vec<u64> {
+	stream.flush().unwrap();
+	drain(&mut stream)
 }
 
 /// An HEVC stream holding pictures 100 and 101 within its reorder depth of two.
@@ -104,24 +113,200 @@ fn low_delay_holds_nothing() {
 
 #[test]
 fn allocation_failure_after_replacement_restores_the_old_sequence() {
-	struct NoMemory;
+	struct NoMemory(Sink<Range, ()>);
 	impl Session for NoMemory {
 		type Picture = ();
 
-		fn open(_: Codec, _: &ParameterSets, _: Range) -> Result<Self, Error> {
-			Ok(Self)
+		fn open(_: Codec, _: &ParameterSets, range: Range, depth: usize) -> Result<Self, Error> {
+			Ok(Self(Sink::new(range, depth)?))
+		}
+		fn sink(&self) -> &Sink<Range, ()> {
+			&self.0
+		}
+		fn wait(&mut self) -> Result<(), Error> {
+			Ok(())
 		}
 
-		fn submit(&mut self, _: &[u8], _: u64) -> Result<Option<()>, Error> {
+		fn submit(&mut self, _: &[u8], _: u64, _: *mut c_void) -> Result<(), Error> {
 			Err(Error::OutOfMemory)
 		}
 	}
 	let mut stream = Stream::<NoMemory>::new(Codec::H265, false);
-	stream.decode(&annex_b(&[VPS, HEVC_SPS, HEVC_PPS]), 1).unwrap();
+	stream.submit(&annex_b(&[VPS, HEVC_SPS, HEVC_PPS]), 1).unwrap();
 	let before = stream.parameters.clone();
 	let changed = &[0x44, 1, 0xc1];
-	assert_eq!(stream.decode(&annex_b(&[changed, CRA]), 0), Err(Error::OutOfMemory));
+	assert_eq!(stream.submit(&annex_b(&[changed, CRA]), 0), Err(Error::OutOfMemory));
 	assert_eq!(stream.parameters, before);
 	assert!(!stream.rasl.skip);
 	assert!(stream.session.is_none());
+}
+
+#[test]
+fn restart_while_earlier_pictures_are_still_in_flight() {
+	let mut stream = Stream::<Scripted>::new(Codec::H265, false);
+	let depth = NonZeroUsize::new(4).unwrap();
+	stream.set_pipeline_depth(depth).unwrap();
+	stream.submit(&annex_b(&[VPS, HEVC_SPS, HEVC_PPS, CRA]), 100).unwrap();
+	assert_eq!(stream.set_pipeline_depth(depth), Err(Error::Active));
+	stream.submit(&annex_b(&[DELTA]), 101).unwrap();
+	stream.submit(&annex_b(&[CRA]), 50).unwrap();
+	stream.submit(&annex_b(&[RASL]), 49).unwrap();
+	stream.submit(&annex_b(&[DELTA]), 51).unwrap();
+	assert_eq!(stream.submit(&annex_b(&[CRA]), 0), Err(Error::Full));
+	assert_eq!(drain(&mut stream), [100, 101]);
+	assert_eq!(finish(stream), [50, 51]);
+}
+
+#[test]
+fn full_pipeline_survives_flush_and_reuse() {
+	let mut stream = Stream::<Scripted>::new(Codec::H265, true);
+	stream.set_pipeline_depth(NonZeroUsize::MIN).unwrap();
+	stream.submit(&annex_b(&[VPS, HEVC_SPS, HEVC_PPS, CRA]), 10).unwrap();
+	let delta = annex_b(&[DELTA]);
+	assert_eq!(stream.submit(&delta, 11), Err(Error::Full));
+	stream.flush().unwrap();
+	assert_eq!(stream.submit(&delta, 11), Err(Error::Full));
+	assert_eq!(drain(&mut stream), [10]);
+	stream.submit(&delta, 11).unwrap();
+	assert_eq!(finish(stream), [11]);
+}
+
+#[test]
+fn backward_cra_after_flush_still_suppresses_leading_rasl() {
+	let mut stream = holding();
+	stream.flush().unwrap();
+	assert_eq!(drain(&mut stream), [100, 101]);
+	assert_eq!(decode(&mut stream, &[CRA], 50), Ok(vec![]));
+	assert_eq!(decode(&mut stream, &[RASL], 49), Ok(vec![]));
+	assert_eq!(finish(stream), [50]);
+}
+
+struct Faults {
+	sink: Sink<Range, u64>,
+	wait_error: bool,
+}
+
+const CALLBACK_ERROR: Error = Error::Platform("decode callback", -1);
+const WAIT_ERROR: Error = Error::Platform("wait", -2);
+const DAMAGED: &[u8] = &[2, 1, REFUSED];
+
+impl Session for Faults {
+	type Picture = u64;
+
+	fn open(_: Codec, _: &ParameterSets, range: Range, depth: usize) -> Result<Self, Error> {
+		Ok(Self {
+			sink: Sink::new(range, depth)?,
+			wait_error: false,
+		})
+	}
+	fn sink(&self) -> &Sink<Range, u64> {
+		&self.sink
+	}
+
+	fn submit(&mut self, sample: &[u8], time: u64, token: *mut c_void) -> Result<(), Error> {
+		if sample.last() == Some(&REFUSED) {
+			self.sink.fail(token, CALLBACK_ERROR);
+		} else {
+			self.sink.complete(token, Some(time), false);
+		}
+		Ok(())
+	}
+
+	fn wait(&mut self) -> Result<(), Error> {
+		if self.wait_error { Err(WAIT_ERROR) } else { Ok(()) }
+	}
+}
+
+fn opened(low_delay: bool) -> Stream<Faults> {
+	let mut stream = Stream::<Faults>::new(Codec::H265, low_delay);
+	stream.set_pipeline_depth(NonZeroUsize::new(5).unwrap()).unwrap();
+	stream.submit(&annex_b(&[VPS, HEVC_SPS, HEVC_PPS, CRA]), 100).unwrap();
+	stream
+}
+
+#[test]
+fn failed_restart_separates_the_earlier_timeline() {
+	let mut stream = opened(false);
+	stream.submit(&annex_b(&[DELTA]), 101).unwrap();
+	stream.submit(&annex_b(&[&[0x2a, 1, REFUSED]]), 0).unwrap();
+	assert_eq!(stream.receive(), Err(CALLBACK_ERROR));
+	stream.submit(&annex_b(&[CRA]), 1).unwrap();
+	stream.submit(&annex_b(&[DELTA]), 3).unwrap();
+	stream.submit(&annex_b(&[DELTA]), 2).unwrap();
+	stream.flush().unwrap();
+	for time in [100, 101, 1, 2, 3] {
+		assert_eq!(stream.receive(), Ok(Some(time)));
+	}
+}
+
+#[test]
+fn only_random_access_recovers_from_a_failed_reference() {
+	for flush in [false, true] {
+		let mut stream = opened(true);
+		stream.submit(&annex_b(&[DAMAGED]), 101).unwrap();
+		stream.submit(&annex_b(&[DELTA]), 102).unwrap();
+		stream.submit(&annex_b(&[CRA]), 104).unwrap();
+		stream.submit(&annex_b(&[RASL]), 103).unwrap();
+		if flush {
+			assert_eq!(stream.flush(), Err(CALLBACK_ERROR));
+		} else {
+			assert_eq!(stream.receive(), Err(CALLBACK_ERROR));
+		}
+		stream.submit(&annex_b(&[DELTA]), 105).unwrap();
+		for time in [100, 104, 105] {
+			assert_eq!(stream.receive(), Ok(Some(time)));
+		}
+		assert_eq!(stream.receive(), Ok(None));
+	}
+}
+
+#[test]
+fn new_sequence_accepts_keyframe_despite_old_callback_failure() {
+	let mut stream = opened(true);
+	stream.submit(&annex_b(&[DAMAGED]), 101).unwrap();
+	stream.submit(&annex_b(&[&[0x44, 1, 0xc1], CRA]), 102).unwrap();
+	assert_eq!(stream.receive(), Err(CALLBACK_ERROR));
+	stream.submit(&annex_b(&[DELTA]), 103).unwrap();
+	for time in [100, 102, 103] {
+		assert_eq!(stream.receive(), Ok(Some(time)));
+	}
+}
+
+#[test]
+fn failed_wait_preserves_completed_pictures() {
+	let mut stream = opened(false);
+	stream.session.as_mut().unwrap().0.wait_error = true;
+	assert_eq!(stream.flush(), Err(WAIT_ERROR));
+	assert_eq!(stream.receive(), Ok(Some(100)));
+	assert!(stream.session.is_none());
+}
+
+#[test]
+fn failed_leading_picture_cannot_break_a_recovered_cra() {
+	let mut stream = opened(true);
+	stream.submit(&annex_b(&[DAMAGED]), 101).unwrap();
+	stream.submit(&annex_b(&[CRA]), 104).unwrap();
+	stream.submit(&annex_b(&[&[0x10, 1, REFUSED]]), 103).unwrap();
+	stream.submit(&annex_b(&[DELTA]), 105).unwrap();
+	assert_eq!(stream.receive(), Err(CALLBACK_ERROR));
+	stream.submit(&annex_b(&[DELTA]), 106).unwrap();
+	for time in [100, 104, 105, 106] {
+		assert_eq!(stream.receive(), Ok(Some(time)));
+	}
+	assert_eq!(stream.receive(), Ok(None));
+}
+
+#[test]
+fn forward_cra_after_flush_needs_an_explicit_sequence_boundary_for_a_seek() {
+	for seek in [false, true] {
+		let mut stream = holding();
+		stream.flush().unwrap();
+		assert_eq!(drain(&mut stream), [100, 101]);
+		if seek {
+			stream.submit(&annex_b(&[&[0x48, 1]]), 0).unwrap();
+		}
+		stream.submit(&annex_b(&[CRA]), 500).unwrap();
+		stream.submit(&annex_b(&[RASL]), 499).unwrap();
+		assert_eq!(finish(stream), if seek { vec![500] } else { vec![499, 500] });
+	}
 }

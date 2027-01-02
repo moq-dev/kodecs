@@ -28,7 +28,9 @@ fn rate_control() {
 					*x = seed as u8;
 				}
 				let input = PixelBuffer::from_nv12(320, 240, Range::Video, &pixels).unwrap();
-				let frame = encoder.encode(&input, i, false).unwrap();
+				encoder.submit(&input, i, false).unwrap();
+				encoder.flush().unwrap();
+				let frame = encoder.receive().unwrap();
 				if drops == FrameDrops::Never {
 					assert!(frame.is_some());
 				}
@@ -40,7 +42,7 @@ fn rate_control() {
 				assert!(total * 8 > 50_000);
 			}
 			let number = |key| {
-				property(&encoder.session.raw, key)
+				property(&encoder.session.as_ref().unwrap().raw, key)
 					.unwrap()
 					.downcast_ref::<CFNumber>()
 					.unwrap()
@@ -55,7 +57,7 @@ fn rate_control() {
 					(kVTCompressionPropertyKey_AllowFrameReordering, false),
 				] {
 					assert_eq!(
-						property(&encoder.session.raw, key)
+						property(&encoder.session.as_ref().unwrap().raw, key)
 							.unwrap()
 							.downcast_ref::<CFBoolean>()
 							.unwrap()
@@ -64,7 +66,11 @@ fn rate_control() {
 					);
 				}
 				if drops == FrameDrops::Allowed {
-					let limits = property(&encoder.session.raw, kVTCompressionPropertyKey_DataRateLimits).unwrap();
+					let limits = property(
+						&encoder.session.as_ref().unwrap().raw,
+						kVTCompressionPropertyKey_DataRateLimits,
+					)
+					.unwrap();
 					assert_eq!(limits.downcast_ref::<CFArray>().unwrap().len(), 4);
 				}
 			}

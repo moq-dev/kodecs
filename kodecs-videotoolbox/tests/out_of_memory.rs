@@ -95,3 +95,31 @@ fn update_is_atomic() {
 		},
 	);
 }
+
+#[test]
+fn damaged_first_header_rejects_before_any_allocation() {
+	for (codec, first, suffix, reason) in [
+		(
+			Codec::H264,
+			&[0xe5, 1][..],
+			&[0, 0, 1, 0x41, 1][..],
+			"invalid NAL header or missing payload",
+		),
+		(
+			Codec::H265,
+			&[0x02, 0, 1][..],
+			&[0, 0, 1, 2, 1, 4][..],
+			"invalid Annex B",
+		),
+	] {
+		let mut input = vec![0, 0, 0, 0, 1];
+		input.extend_from_slice(first);
+		input.extend(suffix.repeat(4096));
+		input.extend([0, 0]);
+		REMAINING.set(Some(0));
+		let result = AccessUnit::parse(codec, &input);
+		let remaining = REMAINING.take();
+		assert_eq!(remaining, Some(0));
+		assert_eq!(result.unwrap_err(), Error::Bitstream(reason));
+	}
+}

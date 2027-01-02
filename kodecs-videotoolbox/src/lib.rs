@@ -11,7 +11,7 @@ mod framing;
 pub mod fuzz;
 #[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
 mod order;
-#[cfg(any(test, target_vendor = "apple"))]
+#[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
 mod sink;
 #[cfg(any(test, feature = "fuzz", target_vendor = "apple"))]
 mod stream;
@@ -62,6 +62,12 @@ pub enum Error {
 	/// The encoder dropped a frame despite the requested policy.
 	#[error("unexpected frame drop")]
 	Dropped,
+	/// The submission was not consumed. Receive output to make room.
+	#[error("pipeline full")]
+	Full,
+	/// The decoder already has an active session or queued pictures.
+	#[error("decoder already active")]
+	Active,
 	/// An error closed the encoder, which must be reopened.
 	#[error("reopen the session after an error")]
 	Closed,

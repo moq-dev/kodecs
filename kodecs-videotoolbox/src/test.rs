@@ -490,10 +490,10 @@ fn bounded_reorder_matches_stable_sort() {
 	assert_eq!(order.push(4, 4, 1), [4]);
 	assert_eq!(order.finish(), [5]);
 	let mut order = order::Order::new();
-	assert!(!order.restarts(0));
+	assert_eq!(api::submitted(None, 0, true), (0, false));
 	assert_eq!(order.push(100, 100, 0), [100]);
-	assert!(!order.restarts(100));
-	assert!(order.restarts(99));
+	assert_eq!(api::submitted(Some(100), 100, true), (100, false));
+	assert_eq!(api::submitted(Some(100), 99, true), (99, true));
 	assert_eq!(order.restart(), []);
 	assert_eq!(order.push(0, 0, 0), [0]);
 }
@@ -504,12 +504,12 @@ fn restarts_before_any_picture_is_released() {
 	// Two pictures within a reorder depth of four, so none has left yet.
 	assert_eq!(order.push(100, 100, 4), []);
 	assert_eq!(order.push(101, 101, 4), []);
-	assert!(!order.restarts(102));
+	assert_eq!(api::submitted(Some(101), 102, true), (102, false));
 	// A random access picture follows every earlier picture, the last one held included.
-	assert!(order.restarts(100));
-	assert!(order.restarts(0));
+	assert_eq!(api::submitted(Some(101), 100, true), (100, true));
+	assert_eq!(api::submitted(Some(101), 0, true), (0, true));
 	assert_eq!(order.restart(), [100, 101]);
-	assert!(!order.restarts(0));
+	assert_eq!(api::submitted(None, 0, true), (0, false));
 	assert_eq!(order.push(0, 0, 0), [0]);
 }
 

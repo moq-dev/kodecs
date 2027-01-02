@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 
+use crate::sink::Sink;
 use crate::stream::{Session, Stream};
 use crate::{AccessUnit, Codec, EncodedFrame, Error, ParameterSets, Range};
 use kodecs_h265::{Nalu, Units};
@@ -48,6 +49,7 @@ thread_local! {
 pub(crate) struct Scripted {
 	codec: Codec,
 	started: bool,
+	sink: Sink<Range, Picture>,
 }
 
 /// Whether a sample holds an AVC IDR or HEVC random access picture.
@@ -75,30 +77,42 @@ pub(crate) struct Picture {
 impl Session for Scripted {
 	type Picture = Picture;
 
-	fn open(codec: Codec, sets: &ParameterSets, range: Range) -> Result<Self, Error> {
+	fn open(codec: Codec, sets: &ParameterSets, range: Range, depth: usize) -> Result<Self, Error> {
 		assert_eq!(sets.sequence().expect("the SPS was read before opening").1, range);
 		let sets = sets.ordered()?;
 		if codec == Codec::H264 && sets.contains(&UNOPENABLE) {
 			return Err(Error::Hardware);
 		}
-		Ok(Self { codec, started: false })
+		Ok(Self {
+			codec,
+			started: false,
+			sink: Sink::new(range, depth)?,
+		})
 	}
 
-	fn submit(&mut self, sample: &[u8], timestamp: u64) -> Result<Option<Picture>, Error> {
+	fn sink(&self) -> &Sink<Range, Picture> {
+		&self.sink
+	}
+	fn wait(&mut self) -> Result<(), Error> {
+		Ok(())
+	}
+	fn submit(&mut self, sample: &[u8], timestamp: u64, token: *mut std::ffi::c_void) -> Result<(), Error> {
 		assert!(
 			self.started || random_access(self.codec, sample),
 			"started without random access"
 		);
 		self.started = true;
-		match sample.last() {
-			Some(&REFUSED) => Err(Error::Output("scripted refusal")),
-			Some(&DROPPED) => Ok(None),
+		let picture = match sample.last() {
+			Some(&REFUSED) => return Err(Error::Output("scripted refusal")),
+			Some(&DROPPED) => None,
 			_ => {
 				let id = DECODED.get();
 				DECODED.set(id + 1);
-				Ok(Some(Picture { id, timestamp }))
+				Some(Picture { id, timestamp })
 			}
-		}
+		};
+		self.sink.complete(token, picture, false);
+		Ok(())
 	}
 }
 
@@ -117,13 +131,17 @@ pub fn stream(data: &[u8]) -> usize {
 		let (unit, tail) = tail.split_at(len);
 		rest = tail;
 		framing(codec, unit, width);
-		if let Ok(ready) = decoder.decode(unit, timestamp.into()) {
-			out.extend(ready);
+		let _ = decoder.submit(unit, timestamp.into());
+		while let Some(picture) = decoder.receive().unwrap() {
+			out.push(picture);
 		}
 		let held = DECODED.get() - first - out.len();
 		assert!(held <= 16, "holding {held} pictures");
 	}
-	out.extend(decoder.finish());
+	decoder.flush().unwrap();
+	while let Some(picture) = decoder.receive().unwrap() {
+		out.push(picture);
+	}
 	let mut ids: Vec<_> = out.iter().map(|picture| picture.id).collect();
 	ids.sort_unstable();
 	assert!(ids.into_iter().eq(first..DECODED.get()), "lost or repeated a picture");

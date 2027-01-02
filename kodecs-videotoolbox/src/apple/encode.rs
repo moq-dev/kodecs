@@ -1,9 +1,7 @@
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 
-use bytes::Bytes;
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::*;
 use objc2_core_video::*;
@@ -12,7 +10,7 @@ use objc2_video_toolbox::*;
 use super::{PixelBuffer, check, created, flag, require_hardware};
 use crate::{
 	Applied, Codec, Config, EncodedFrame, Error, FrameDrops, FrameRate, Matrix, ParameterSets, Primaries, Profile,
-	Transfer, framing::annex_b, sink,
+	Transfer, sink,
 };
 
 // These key names work before macOS 13 / iOS 16 without linking newer symbols.
@@ -20,12 +18,10 @@ const MIN_QP: &str = "MinAllowedFrameQP";
 const MAX_QP: &str = "MaxAllowedFrameQP";
 
 /// An Annex B picture and whether it is a keyframe. A dropped frame reports `None`.
-type Sink = sink::Sink<Codec, Option<(Bytes, bool)>>;
+type Sink = sink::Sink<(Codec, FrameDrops), EncodedFrame>;
 
 struct Session {
 	raw: CFRetained<VTCompressionSession>,
-	/// The callback context, which outlives `raw`'s last callback.
-	sink: Arc<Sink>,
 }
 
 impl Drop for Session {
@@ -39,15 +35,16 @@ impl Drop for Session {
 	}
 }
 
-/// Synchronous hardware encoder. Each call completes one submission.
+/// Pipelined, real-time hardware encoder.
 pub struct Encoder {
-	session: Session,
+	// Rust drops fields in declaration order. Fence and invalidate before
+	// freeing the sink, even if setup fails or output is never received.
+	session: Option<Session>,
+	sink: Option<Sink>,
 	config: Config,
 	applied: Applied,
 	force: CFRetained<CFDictionary<CFString, CFBoolean>>,
 	time: i64,
-	pending: bool,
-	closed: bool,
 }
 
 impl Encoder {
@@ -55,7 +52,7 @@ impl Encoder {
 	pub fn new(config: Config) -> Result<Self, Error> {
 		config.validate()?;
 		let codec = config.profile.codec();
-		let sink = Sink::new(codec);
+		let sink = Sink::new((codec, config.rate.frame_drops), config.pipeline_depth.get())?;
 		let mut raw = ptr::null_mut();
 		let codec_type = match codec {
 			Codec::H264 => kCMVideoCodecType_H264,
@@ -80,7 +77,7 @@ impl Encoder {
 			);
 			created("VTCompressionSessionCreate", status, raw)?
 		};
-		let session = Session { raw, sink };
+		let session = Session { raw };
 		let raw = &session.raw;
 		let FrameRate { numerator, denominator } = config.framerate;
 		// SAFETY: framework keys and values below are process-lifetime CFStrings.
@@ -144,13 +141,12 @@ impl Encoder {
 			}
 		}
 		Ok(Self {
-			session,
+			session: Some(session),
+			sink: Some(sink),
 			config,
 			applied,
 			force,
 			time: 0,
-			pending: false,
-			closed: false,
 		})
 	}
 
@@ -162,84 +158,91 @@ impl Encoder {
 	/// Retune the average and any configured limits without forcing an IDR.
 	/// A framework error during the update closes the encoder.
 	pub fn set_bitrate(&mut self, bitrate: NonZeroU32) -> Result<(), Error> {
-		if self.closed {
-			return Err(Error::Closed);
-		}
 		let mut config = self.config;
 		config.rate.bitrate = bitrate;
 		config.validate()?;
 		let mut applied = self.applied;
 		applied.rate.bitrate = bitrate;
-		self.closed = true;
-		set_rate(&self.session.raw, applied)?;
+		let session = self.session.take().ok_or(Error::Closed)?;
+		set_rate(&session.raw, applied)?;
+		self.session = Some(session);
 		self.config = config;
 		self.applied = applied;
-		self.closed = false;
 		Ok(())
 	}
 
-	/// Submit an NV12 surface. A dropped frame returns None only if allowed.
-	/// `timestamp` comes back unchanged, as the frame rate alone paces the encoder.
-	/// `keyframe` asks for a keyframe here, and the request carries forward until
-	/// the encoder honors it. Check EncodedFrame::keyframe. Session errors are
-	/// terminal.
-	pub fn encode(
-		&mut self,
-		frame: &PixelBuffer,
-		timestamp: u64,
-		keyframe: bool,
-	) -> Result<Option<EncodedFrame>, Error> {
-		if self.closed {
-			return Err(Error::Closed);
-		}
+	/// Submit an NV12 surface. The caller timestamp is opaque and may repeat.
+	/// An unhonored keyframe request is retried on the next submission after
+	/// its callback. Check [EncodedFrame::keyframe] for the actual result.
+	/// [Error::Full] leaves the input unconsumed. Call [Self::receive] to
+	/// make room, or [Self::flush] if the hardware is holding frames.
+	pub fn submit(&mut self, frame: &PixelBuffer, timestamp: u64, keyframe: bool) -> Result<(), Error> {
+		let session = self.session.as_ref().ok_or(Error::Closed)?;
 		if frame.width() != self.config.width.get() as usize
 			|| frame.height() != self.config.height.get() as usize
 			|| frame.range() != self.config.color.range
 		{
 			return Err(Error::Layout);
 		}
-		self.closed = true;
 		let FrameRate { numerator, denominator } = self.config.framerate;
-		self.pending |= keyframe;
-		let props = self.pending.then(|| (*self.force).as_ref());
-		let session = &self.session.raw;
-		// SAFETY: frame and options live through submission. CompleteFrames with
-		// invalid time drains every callback before we inspect the sink.
-		unsafe {
+		let next = self
+			.time
+			.checked_add(i64::from(denominator.get()))
+			.ok_or(Error::FrameRate)?;
+		let sink = self.sink.as_ref().ok_or(Error::Closed)?;
+		let (token, force) = sink.reserve(timestamp, None, keyframe)?;
+		let props = force.then(|| (*self.force).as_ref());
+		// SAFETY: VT retains the input if needed after submission. The frame
+		// refcon is only echoed. Session fences before releasing its sink.
+		let status = unsafe {
 			let pts = CMTime::new(self.time, numerator.get() as i32);
-			self.time = self
-				.time
-				.checked_add(i64::from(denominator.get()))
-				.ok_or(Error::FrameRate)?;
-			check(
-				"VTCompressionSessionEncodeFrame",
-				session.encode_frame(
-					frame.buffer(),
-					pts,
-					kCMTimeInvalid,
-					props,
-					ptr::null_mut(),
-					ptr::null_mut(),
-				),
-			)?;
-			check(
-				"VTCompressionSessionCompleteFrames",
-				session.complete_frames(kCMTimeInvalid),
-			)?;
+			session
+				.raw
+				.encode_frame(frame.buffer(), pts, kCMTimeInvalid, props, token, ptr::null_mut())
+		};
+		if let Err(error) = check("VTCompressionSessionEncodeFrame", status) {
+			self.session = None;
+			return Err(error);
 		}
-		let output = self.session.sink.take()?.map(|(payload, keyframe)| EncodedFrame {
-			timestamp,
-			payload,
-			keyframe,
-		});
-		match &output {
-			None if self.applied.rate.frame_drops == FrameDrops::Never => return Err(Error::Dropped),
-			// VideoToolbox does not promise to honor every request.
-			Some(frame) if frame.keyframe => self.pending = false,
-			_ => {}
+		self.time = next;
+		Ok(())
+	}
+
+	/// Take the next completed picture in submission order without waiting.
+	/// Allowed drops are skipped. A callback error closes the session.
+	pub fn receive(&mut self) -> Result<Option<EncodedFrame>, Error> {
+		let sink = self.sink.as_ref().ok_or(Error::Closed)?;
+		loop {
+			let packet = match sink.take(false) {
+				Ok(Some(output)) => output.frame,
+				Ok(None) if self.session.is_some() => return Ok(None),
+				Ok(None) => return Err(Error::Closed),
+				Err(error) => Err(error),
+			};
+			match packet {
+				Ok(None) => continue,
+				Ok(frame) => return Ok(frame),
+				Err(error) => {
+					self.session = None;
+					self.sink = None;
+					return Err(error);
+				}
+			}
 		}
-		self.closed = false;
-		Ok(output)
+	}
+
+	/// Block until every submission completes, leaving output for [Self::receive].
+	/// Per-frame errors are returned by receive after any earlier packets.
+	/// The session remains available for further input on success.
+	pub fn flush(&mut self) -> Result<(), Error> {
+		let session = self.session.take().ok_or(Error::Closed)?;
+		// SAFETY: invalid time fences all pending compression callbacks.
+		check("VTCompressionSessionCompleteFrames", unsafe {
+			session.raw.complete_frames(kCMTimeInvalid)
+		})?;
+		self.sink.as_ref().ok_or(Error::Closed)?.check_fenced()?;
+		self.session = Some(session);
+		Ok(())
 	}
 }
 
@@ -261,7 +264,8 @@ fn set_rate(raw: &VTCompressionSession, applied: Applied) -> Result<(), Error> {
 	set(raw, average, &CFNumber::new_i32(applied.rate.bitrate.get() as i32))?;
 	if let Some(windows) = applied.limits() {
 		let numbers = windows.map(|(bytes, seconds)| [CFNumber::new_f64(bytes), CFNumber::new_f64(seconds)]);
-		let refs: Vec<&CFNumber> = numbers.iter().flatten().map(|n| &**n).collect();
+		let [[a, b], [c, d]] = &numbers;
+		let refs: [&CFNumber; 4] = [a, b, c, d];
 		set(raw, limits, &CFArray::from_objects(&refs))?;
 	}
 	Ok(())
@@ -269,7 +273,7 @@ fn set_rate(raw: &VTCompressionSession, applied: Applied) -> Result<(), Error> {
 
 unsafe extern "C-unwind" fn output(
 	context: *mut c_void,
-	_: *mut c_void,
+	token: *mut c_void,
 	status: i32,
 	_: VTEncodeInfoFlags,
 	sample: *mut CMSampleBuffer,
@@ -277,14 +281,23 @@ unsafe extern "C-unwind" fn output(
 	// SAFETY: Session keeps the sink it registered until after invalidation. VideoToolbox
 	// lends the sample to this callback, on any thread, and null denotes a drop.
 	unsafe {
-		Sink::report(context, |&codec| {
+		Sink::report(context, token, |&(codec, drops), timestamp| {
 			check("encode callback", status)?;
-			sample.as_ref().map(|sample| unpack(codec, sample)).transpose()
+			let Some(sample) = sample.as_ref() else {
+				return if drops == FrameDrops::Never {
+					Err(Error::Dropped)
+				} else {
+					Ok((None, false))
+				};
+			};
+			let frame = unpack(codec, sample, timestamp)?;
+			let keyframe = frame.keyframe;
+			Ok((Some(frame), keyframe))
 		});
 	}
 }
 
-fn unpack(codec: Codec, sample: &CMSampleBuffer) -> Result<(Bytes, bool), Error> {
+fn unpack(codec: Codec, sample: &CMSampleBuffer, timestamp: u64) -> Result<EncodedFrame, Error> {
 	let get = match codec {
 		Codec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
 		Codec::H265 => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
@@ -303,6 +316,7 @@ fn unpack(codec: Codec, sample: &CMSampleBuffer) -> Result<(Bytes, bool), Error>
 		get(&format, 0, ptr::null_mut(), ptr::null_mut(), &mut count, &mut prefix)
 	})?;
 	let mut sets = Vec::new();
+	sets.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
 	for index in 0..count {
 		let (mut data, mut size) = (ptr::null(), 0);
 		// SAFETY: the index is in range and the two out pointers are writable.
@@ -319,14 +333,17 @@ fn unpack(codec: Codec, sample: &CMSampleBuffer) -> Result<(Bytes, bool), Error>
 	// SAFETY: copy exactly the reported length into owned memory. Core Media
 	// also supports discontiguous blocks, so a single data pointer is insufficient.
 	let bytes = unsafe {
-		let mut bytes = vec![0; block.data_length()];
+		let mut bytes = Vec::new();
+		let len = block.data_length();
+		bytes.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+		bytes.resize(len, 0);
 		check(
 			"CMBlockBufferCopyDataBytes",
 			block.copy_data_bytes(0, bytes.len(), NonNull::from(bytes.as_mut_slice()).cast()),
 		)?;
 		bytes
 	};
-	annex_b(&params, &bytes, prefix as usize)
+	EncodedFrame::from_sample(&params, &bytes, prefix as usize, timestamp)
 }
 
 #[cfg(test)]

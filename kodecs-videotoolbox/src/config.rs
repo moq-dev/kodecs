@@ -1,5 +1,7 @@
 use crate::{Error, api};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
+
+pub(crate) const DEFAULT_DEPTH: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 /// Bitstream syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +120,7 @@ impl FrameRate {
 /// How the encoder responds to a scene it cannot code at the target rate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameDrops {
-	/// Apply DataRateLimits. A dropped frame produces Ok(None).
+	/// Apply DataRateLimits. Dropped frames produce no output.
 	#[default]
 	Allowed,
 	/// Set only the average. Complex scenes may exceed the target.
@@ -157,6 +159,8 @@ impl RateControl {
 pub struct Config {
 	/// Output profile and codec.
 	pub profile: Profile,
+	/// Maximum number of submitted frames awaiting receipt, including completed output.
+	pub pipeline_depth: NonZeroUsize,
 	/// Visible luma columns.
 	pub width: NonZeroU32,
 	/// Visible luma rows.
@@ -179,6 +183,7 @@ impl Config {
 		bitrate: NonZeroU32,
 	) -> Result<Self, Error> {
 		let config = Self {
+			pipeline_depth: DEFAULT_DEPTH,
 			profile,
 			width,
 			height,

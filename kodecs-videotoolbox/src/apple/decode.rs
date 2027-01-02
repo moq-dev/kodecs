@@ -1,6 +1,6 @@
 use std::ffi::c_void;
+use std::num::NonZeroUsize;
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
 use objc2_core_media::*;
@@ -37,44 +37,53 @@ impl Decoder {
 		Self(stream::Stream::new(codec, true))
 	}
 
-	/// Submit exactly one Annex B access unit in decode order. Headers may
-	/// arrive separately. Timestamps may use any unit. They order
-	/// presentation and come back unchanged. Returns every picture ready for presentation. One that
-	/// arrives later than the SPS's reorder depth allows is returned at once.
-	/// A random-access timestamp before any earlier picture's starts a new timeline.
-	/// An error drops the active hardware session. The next picture must be a
-	/// random-access picture before decoding can resume. Pictures already decoded
-	/// stay held for a later call or [`Self::finish`]. An SPS that is malformed or not
-	/// 8-bit 4:2:0 leaves the current one in place, but one that only the hardware
-	/// refuses replaces it.
-	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<Vec<DecodedFrame>, Error> {
-		self.0.decode(access_unit, timestamp)
+	/// Set the maximum outstanding submissions before opening the session.
+	/// The decoder can additionally hold up to 16 pictures for presentation.
+	pub fn set_pipeline_depth(&mut self, depth: NonZeroUsize) -> Result<(), Error> {
+		self.0.set_pipeline_depth(depth)
 	}
 
-	/// Release any pictures still held for presentation at end of stream.
-	pub fn finish(self) -> Vec<DecodedFrame> {
-		self.0.finish()
+	/// Submit one Annex B access unit in decode order. Headers may arrive
+	/// separately. A random-access timestamp before a prior submission starts
+	/// a new timeline. [Error::Full] consumes nothing. Other errors close the
+	/// active session and require random access to resume. A pending error
+	/// from a replaced sequence is reported by [Self::receive].
+	pub fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
+		self.0.submit(access_unit, timestamp)
+	}
+
+	/// Take a presentation-ready picture without waiting. The SPS determines
+	/// reorder depth unless the decoder was opened with [Self::low_delay].
+	/// Callback errors fence outstanding work. Earlier pictures are retained,
+	/// and dependent pictures are suppressed until successful random access.
+	pub fn receive(&mut self) -> Result<Option<DecodedFrame>, Error> {
+		self.0.receive()
+	}
+
+	/// Wait for all submitted units and make every held picture available
+	/// through [Self::receive]. References are retained for continuous playback.
+	/// Before a forward seek to an HEVC CRA, submit an end-of-sequence NAL
+	/// or open a new decoder so leading RASL pictures are skipped.
+	pub fn flush(&mut self) -> Result<(), Error> {
+		self.0.flush()
 	}
 }
 
-/// What one callback reports. A dropped picture has no pixels.
-struct Output {
-	time: CMTime,
-	pixels: Option<PixelBuffer>,
-}
-
-type Sink = sink::Sink<(), Output>;
+type Sink = sink::Sink<Range, DecodedFrame>;
 
 struct Session {
 	raw: CFRetained<VTDecompressionSession>,
+	invalidated: bool,
 	format: CFRetained<CMFormatDescription>,
-	range: Range,
 	/// The callback context, which outlives `raw`'s last callback.
-	sink: Arc<Sink>,
+	sink: Sink,
 }
 
 impl Drop for Session {
 	fn drop(&mut self) {
+		if self.invalidated {
+			return;
+		}
 		// SAFETY: no new submissions are possible. Finish outstanding work and
 		// invalidate before releasing the callback context.
 		unsafe {
@@ -87,9 +96,9 @@ impl Drop for Session {
 impl stream::Session for Session {
 	type Picture = DecodedFrame;
 
-	fn open(codec: Codec, sets: &ParameterSets, range: Range) -> Result<Self, Error> {
+	fn open(codec: Codec, sets: &ParameterSets, range: Range, depth: usize) -> Result<Self, Error> {
 		let format = description(codec, &sets.ordered()?)?;
-		let sink = Sink::new(());
+		let sink = Sink::new(range, depth)?;
 		let record = VTDecompressionOutputCallbackRecord {
 			decompressionOutputCallback: Some(output),
 			decompressionOutputRefCon: sink.context(),
@@ -116,51 +125,55 @@ impl stream::Session for Session {
 		let session = Self {
 			raw,
 			format,
-			range,
 			sink,
+			invalidated: false,
 		};
 		let using_hardware = CFString::from_static_str("UsingHardwareAcceleratedVideoDecoder");
 		require_hardware(&session.raw, &using_hardware)?;
 		Ok(session)
 	}
 
-	fn submit(&mut self, bytes: &[u8], timestamp: u64) -> Result<Option<DecodedFrame>, Error> {
-		// The session only echoes the time, so a large one may wrap to negative.
-		// SAFETY: CMTime accepts signed values with a positive timescale.
-		let time = unsafe { CMTime::new(timestamp.cast_signed(), 1_000_000) };
-		let buffer = sample(bytes, &self.format, time)?;
-		let mut info = VTDecodeInfoFlags::empty();
-		// SAFETY: the sample lives through the call and info is writable. The callback
-		// only needs the session's own sink, so no per-frame context is passed.
-		check("VTDecompressionSessionDecodeFrame", unsafe {
-			self.raw
-				.decode_frame(&buffer, VTDecodeFrameFlags::empty(), ptr::null_mut(), &mut info)
-		})?;
-		// DecodeFrame calls back before it returns, unless it reports that the decode is, or
-		// was, asynchronous. Then the callback may still be pending.
-		if info.contains(VTDecodeInfoFlags::Asynchronous) {
-			// SAFETY: this only waits for the session's outstanding callbacks.
-			check("VTDecompressionSessionWaitForAsynchronousFrames", unsafe {
-				self.raw.wait_for_asynchronous_frames()
-			})?;
-		}
-		let output = self.sink.take()?;
-		if output.time != time {
-			return Err(Error::Output("decoded picture time"));
-		}
-		let Some(pixels) = output.pixels else {
-			return Ok(None);
-		};
-		if pixels.range() != self.range {
-			return Err(Error::Layout);
-		}
-		Ok(Some(DecodedFrame { timestamp, pixels }))
+	fn sink(&self) -> &Sink {
+		&self.sink
 	}
+
+	fn submit(&mut self, bytes: &[u8], timestamp: u64, token: *mut c_void) -> Result<(), Error> {
+		let buffer = sample(bytes, &self.format, pts(timestamp))?;
+		// SAFETY: the sample owns a copy of the input. VT retains it as needed
+		// and echoes the opaque token. The sink survives through invalidation.
+		check("VTDecompressionSessionDecodeFrame", unsafe {
+			self.raw.decode_frame(
+				&buffer,
+				VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression,
+				token,
+				ptr::null_mut(),
+			)
+		})
+	}
+
+	fn wait(&mut self) -> Result<(), Error> {
+		// SAFETY: only waits for the live session's outstanding callbacks.
+		let result = check("VTDecompressionSessionWaitForAsynchronousFrames", unsafe {
+			self.raw.wait_for_asynchronous_frames()
+		});
+		if result.is_err() {
+			// SAFETY: tear down before collecting any outstanding successes.
+			// Stream will not reuse this session after a failed wait.
+			unsafe { self.raw.invalidate() };
+			self.invalidated = true;
+		}
+		result
+	}
+}
+
+fn pts(timestamp: u64) -> CMTime {
+	// SAFETY: the session echoes even negative times at this positive scale.
+	unsafe { CMTime::new(timestamp.cast_signed(), 1_000_000) }
 }
 
 unsafe extern "C-unwind" fn output(
 	context: *mut c_void,
-	_: *mut c_void,
+	token: *mut c_void,
 	status: i32,
 	_: VTDecodeInfoFlags,
 	image: *mut CVImageBuffer,
@@ -171,19 +184,32 @@ unsafe extern "C-unwind" fn output(
 	// image is the requested NV12 CVPixelBuffer, filled by the decoder and borrowed from the callback. Retaining it
 	// keeps the decoder's pool from reusing it, so nothing writes to it once it is output.
 	unsafe {
-		Sink::report(context, |()| {
+		Sink::report(context, token, |&range, timestamp| {
 			check("decode callback", status)?;
-			let pixels = NonNull::new(image)
-				.map(|image| PixelBuffer::import(CFRetained::retain(image.cast::<CVPixelBuffer>())))
-				.transpose()?;
-			Ok(Output { time, pixels })
+			if time != pts(timestamp) {
+				return Err(Error::Output("decoded picture time"));
+			}
+			let Some(image) = NonNull::new(image) else {
+				return Ok((None, false));
+			};
+			let pixels = PixelBuffer::import(CFRetained::retain(image.cast::<CVPixelBuffer>()))?;
+			if pixels.range() != range {
+				return Err(Error::Layout);
+			}
+			Ok((Some(DecodedFrame { timestamp, pixels }), false))
 		});
 	}
 }
 
 fn description(codec: Codec, sets: &[&[u8]]) -> Result<CFRetained<CMFormatDescription>, Error> {
-	let pointers: Vec<_> = sets.iter().map(|s| NonNull::from(*s).cast::<u8>()).collect();
-	let sizes: Vec<_> = sets.iter().map(|s| s.len()).collect();
+	let mut pointers = Vec::new();
+	let mut sizes = Vec::new();
+	pointers.try_reserve_exact(sets.len()).map_err(|_| Error::OutOfMemory)?;
+	sizes.try_reserve_exact(sets.len()).map_err(|_| Error::OutOfMemory)?;
+	for &set in sets {
+		pointers.push(NonNull::from(set).cast::<u8>());
+		sizes.push(set.len());
+	}
 	let mut out = ptr::null();
 	let p = NonNull::from(pointers.as_slice()).cast();
 	let n = NonNull::from(sizes.as_slice()).cast();

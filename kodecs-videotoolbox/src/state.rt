@@ -57,14 +57,6 @@ impl Timeline {
         Self { times: [0; 17], held: 0, last: None }
     }
 
-    // Every held PTS is at or after the last one released.
-    pub fn restarts(&self, time: u64) -> bool
-        ensures { self.now.held ≡ 0 → self.now.last ≡ None → result ≡ false }
-    {
-        if self.held != 0 { time < self.times[self.held - 1] }
-        else { self.last.is_some_and(|last| time < last) }
-    }
-
     // Insert after equal timestamps, then release a prefix. Inserting a late
     // frame at zero and releasing just it leaves the timeline untouched.
     pub fn push(&mut self, time: u64, depth: usize) -> (usize, usize)
@@ -138,4 +130,155 @@ pub fn admit(source: Source, format: [u8; 3], full: Option<bool>, low_delay: boo
         }
     };
     Ok((if low_delay { 0 } else { depth }, full.unwrap_or(false)))
+}
+
+// One slot per accepted frame until receive, including completed outputs.
+// Callback identity is a wrapping submission number, independent of the
+// caller's (possibly duplicate) PTS. The slot wraps separately so even a
+// non-power-of-two capacity works across the submission counter wrap.
+#[derive(Drop)]
+pub struct Pipeline {
+    capacity: usize,
+    head: usize,
+    first: usize,
+    count: usize,
+    request: Option<usize>,
+    retry: bool,
+    ghost bound: { count ≤ capacity },
+    ghost position: { 0 < capacity → head < capacity },
+}
+
+impl Pipeline {
+    pub fn new(capacity: usize) -> Self
+        ensures { (result.count ≡ 0) × (result.capacity ≡ capacity) }
+    {
+        Self { capacity, head: 0, first: 0, count: 0, request: None, retry: false }
+    }
+
+    // Pictures already made ready by the reorder buffer consume credits too.
+    pub fn full(&self, ready: usize) -> bool
+        ensures { result ≡ false → self.now.count + ready < self.now.capacity }
+    {
+        ready >= self.capacity - self.count
+    }
+
+    fn index(&self, offset: usize) -> usize
+        ensures { 0 < self.now.capacity → result < self.now.capacity }
+    {
+        if offset >= self.capacity { return self.head; }
+        let room = self.capacity - self.head;
+        if offset < room { self.head + offset } else { offset - room }
+    }
+
+    pub fn reserve(&mut self, keyframe: bool) -> Option<(usize, usize, bool)>
+        ensures bound { (it : _) → result ≡ Some it → (it.0 < self.old.capacity) × (self.new.count ≡ self.old.count + 1) }
+        ensures force { (it : _) → result ≡ Some it → it.2 ≡ cond keyframe true self.old.retry }
+        ensures pending { (it : _) → result ≡ Some it → it.2 ≡ true → self.new.request ≡ Some it.1 }
+        ensures atomic { result ≡ None → self.new ≡ self.old }
+    {
+        if self.count >= self.capacity { return None; }
+        let at = self.index(self.count);
+        let id = self.first.wrapping_add(self.count);
+        self.count += 1;
+        let force = keyframe || self.retry;
+        if force {
+            self.request = Some(id);
+            self.retry = false;
+        }
+        Some((at, id, force))
+    }
+
+    pub fn locate(&self, id: usize) -> Option<usize>
+        ensures { (at : _) → result ≡ Some at → at < self.now.capacity }
+    {
+        let offset = id.wrapping_sub(self.first);
+        if offset < self.count { Some(self.index(offset)) } else { None }
+    }
+
+    // Only the matching completion can arm a retry. A newer explicit cut
+    // supersedes an older one, even when callbacks arrive in reverse order.
+    pub fn observe(&mut self, id: usize, keyframe: bool)
+        ensures missed { self.old.request ≡ Some id → keyframe ≡ false → self.new.retry ≡ true }
+        ensures honored { self.old.request ≡ Some id → keyframe ≡ true → self.new.retry ≡ false }
+        ensures unrelated { self.old.request ≢ Some id → self.new ≡ self.old }
+    {
+        if self.request == Some(id) {
+            self.request = None;
+            self.retry = !keyframe;
+        }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    pub fn front(&self) -> Option<usize>
+        ensures { (at : _) → result ≡ Some at → (at ≡ self.now.head) × (0 < self.now.count) × (at < self.now.capacity) }
+    {
+        if self.count == 0 { None } else { Some(self.head) }
+    }
+
+    pub fn release(&mut self)
+        ensures { 0 < self.old.count → self.new.count + 1 ≡ self.old.count }
+        ensures empty { self.old.count ≡ 0 → self.new ≡ self.old }
+        ensures step { 0 < self.old.count → self.old.head + 1 < self.old.capacity → self.new.head ≡ self.old.head + 1 }
+        ensures wrap { 0 < self.old.count → self.old.head + 1 ≡ self.old.capacity → self.new.head ≡ 0 }
+    {
+        if self.count == 0 { return; }
+        self.head = if self.head + 1 == self.capacity { 0 } else { self.head + 1 };
+        self.first = self.first.wrapping_add(1);
+        self.count -= 1;
+    }
+}
+
+// Decide discontinuities in submission order. The RASL decision must already
+// be known for the next input, before an asynchronous picture is delivered.
+pub fn submitted(latest: Option<u64>, time: u64, keyframe: bool) -> (u64, bool)
+    ensures restart { result.1 ≡ true → (keyframe ≡ true) × (result.0 ≡ time) }
+    ensures backward { (old : _) → latest ≡ Some old → time < old → result.1 ≡ keyframe }
+    ensures forward { (old : _) → latest ≡ Some old → old ≤ time → (result.0 ≡ time) × (result.1 ≡ false) }
+    ensures maximum { (old : _) → latest ≡ Some old → time < old → keyframe ≡ false → result.0 ≡ old }
+    ensures first { latest ≡ None → (result.0 ≡ time) × (result.1 ≡ false) }
+{
+    if let Some(last) = latest {
+        if time < last {
+            return if keyframe { (time, true) } else { (last, false) };
+        }
+    }
+    (time, false)
+}
+
+// After a decode error a successful callback is insufficient evidence of a
+// valid reference chain. Only a new random access picture can restore it.
+// Treat a recovering CRA as an entry point, even if it was already submitted.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Recovery {
+    pub lost: bool,
+    pub skip_rasl: bool,
+}
+
+pub fn recover(state: &mut Recovery, picture: Picture, failed: bool, decoded: bool) -> bool
+    ensures failed_output { failed ≡ true → result ≡ false }
+    ensures failure { failed ≡ true → picture.rasl ≡ false → state.new.lost ≡ true }
+    ensures leading_failure { failed ≡ true → state.old.skip_rasl ≡ false → state.new.lost ≡ true }
+    ensures skipped { state.old.skip_rasl ≡ true → picture.rasl ≡ true → (result ≡ false) × (state.new ≡ state.old) }
+    ensures dependent { state.old.lost ≡ true → picture.keyframe ≡ false → result ≡ false }
+    ensures restored { failed ≡ false → decoded ≡ true → picture.keyframe ≡ true → picture.rasl ≡ false → state.new.lost ≡ false }
+    ensures leading { state.new.skip_rasl ≡ true → picture.rasl ≡ true → result ≡ false }
+    ensures valid { result ≡ true → (decoded ≡ true) × (state.new.lost ≡ false) }
+{
+    // Already queued RASLs may still need references from the damaged GOP.
+    // They cannot be references for trailing pictures (H.265 8.1.3).
+    if state.skip_rasl && picture.rasl { return false; }
+    if failed {
+        state.lost = true;
+        return false;
+    }
+    if picture.keyframe && decoded {
+        state.skip_rasl = state.lost && picture.cra;
+        state.lost = false;
+    }
+    decoded && !state.lost && !(state.skip_rasl && picture.rasl)
 }
