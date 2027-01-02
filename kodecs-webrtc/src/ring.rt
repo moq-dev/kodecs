@@ -162,7 +162,7 @@ impl ViewerState {
     pub fn send_simple(&mut self, timestamp: u32, marker: bool, profile: u16, out: &mut [u8]) -> Result<usize, Error> {
         let next = advance(self.next)?;
         let header = self.send_header(timestamp, marker);
-        let len = crate::rtp::write_fixed_header(out, header, profile)?;
+        let len = crate::rtp::write_fixed_header(out, header, profile, 0)?;
         self.next = next;
         Ok(len)
     }
@@ -170,7 +170,7 @@ impl ViewerState {
     /// Stamp an RTX header with no extension elements and advance the RTX sequence in one call.
     pub fn retransmit_simple(&mut self, timestamp: u32, marker: bool, profile: u16, out: &mut [u8]) -> Result<usize, Error> {
         let header = self.retransmit_header(timestamp, marker);
-        let len = crate::rtp::write_fixed_header(out, header, profile)?;
+        let len = crate::rtp::write_fixed_header(out, header, profile, 0)?;
         self.rtx.first_sequence = self.rtx.first_sequence.wrapping_add(1);
         Ok(len)
     }

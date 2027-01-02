@@ -1,6 +1,7 @@
 -- Packets are parsed and written without allocating. Descriptions and session tables report a
--- failed allocation. SRTP reports a failed allocation when it first admits a source, then has
--- an allocation-free steady state for that source.
+-- failed allocation. SRTP receivers report a failed allocation when first admitting a source;
+-- senders keep their first two sources (media and RTX) inline and allocate from the third, then
+-- have an allocation-free steady state for every admitted source.
 mod Allows {𝓁} where
 from Prim.Native.String use String
 from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more

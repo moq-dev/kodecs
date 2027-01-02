@@ -37,6 +37,7 @@ UNSAFE = {
     "kodecs-mpegts/tests/pat_alloc.rs",
     "kodecs-opus/tests/alloc.rs",
     "kodecs-rtmp/src/amf0/allocation.rs",
+    "kodecs-webrtc/tests/out_of_memory.rs",
     # Guard pages around the fuzzed kernels' buffers.
     "kodecs-h264/fuzz/fuzz_targets/kernels.rs",
     "kodecs-h265/fuzz/fuzz_targets/h265_kernels.rs",

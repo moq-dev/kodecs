@@ -4,19 +4,126 @@
 //! share a key by accident, which would repeat nonces.
 use crate::{Error, Extension, SharedRing, ViewerCursor, api};
 use aes::Aes128Enc;
-use aes_gcm::{Aes128Gcm, aead::AeadInOut};
+use aes_gcm::{
+	AesGcm,
+	aead::{AeadInOut, KeyInit as _, inout::InOutBuf},
+	aes::cipher::consts::U12,
+};
 use api::Sealed;
 pub use api::SrtpProfile;
 #[cfg(test)]
 use api::Window;
 use ctr::{
-	Ctr128BE,
-	cipher::{InnerIvInit, StreamCipher, StreamCipherCoreWrapper},
+	Ctr128BE, CtrCore,
+	cipher::{InnerIvInit, StreamCipher, StreamCipherCore, StreamCipherCoreWrapper},
+	flavors,
 };
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, digest::CtOutput};
 use sha1::Sha1;
 use std::{fmt, num::NonZeroUsize};
 use zeroize::{Zeroize, Zeroizing};
+
+type Aes128GcmEnc = AesGcm<Aes128Enc, U12>;
+
+/// SHA-1 initial hash state (FIPS 180-4 section 5.3.1).
+const SHA1_IV: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+
+/// Precomputed HMAC-SHA1 inner/outer pad states (40 bytes total) for 20-byte SRTP auth keys.
+/// Avoids cloning `Hmac<Sha1>` (128 bytes + block-buffer zeroize) on every packet.
+struct HmacSha1 {
+	ipad: Zeroizing<[u32; 5]>,
+	opad: Zeroizing<[u32; 5]>,
+}
+
+impl HmacSha1 {
+	fn new(key: &[u8; 20]) -> Self {
+		let mut ipad_block = Zeroizing::new([0x36u8; 64]);
+		let mut opad_block = Zeroizing::new([0x5cu8; 64]);
+		for i in 0..20 {
+			ipad_block[i] ^= key[i];
+			opad_block[i] ^= key[i];
+		}
+		let mut ipad = Zeroizing::new(SHA1_IV);
+		let mut opad = Zeroizing::new(SHA1_IV);
+		sha1::block_api::compress(&mut ipad, std::slice::from_ref(&*ipad_block));
+		sha1::block_api::compress(&mut opad, std::slice::from_ref(&*opad_block));
+		Self { ipad, opad }
+	}
+
+	/// Compute the 20-byte HMAC-SHA1 tag over `data` followed by an optional 4-byte SRTP rollover
+	/// counter (omitted for SRTCP, whose index is already inside `data`).
+	#[inline]
+	fn tag(&self, data: &[u8], rollover: Option<[u8; 4]>) -> [u8; 20] {
+		let mut h = *self.ipad;
+		let (blocks, rem) = data.as_chunks::<64>();
+		if !blocks.is_empty() {
+			sha1::block_api::compress(&mut h, blocks);
+		}
+		let rollover_len = if rollover.is_some() { 4usize } else { 0 };
+		let total_bits = (64u64 + data.len() as u64 + rollover_len as u64).wrapping_mul(8);
+		let r = rem.len();
+		let m = r + rollover_len;
+		if m < 56 {
+			let mut block = [0u8; 64];
+			block[..r].copy_from_slice(rem);
+			if let Some(roc) = rollover {
+				block[r..r + 4].copy_from_slice(&roc);
+			}
+			block[m] = 0x80;
+			block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+			sha1::block_api::compress(&mut h, std::slice::from_ref(&block));
+		} else {
+			let mut pair = [[0u8; 64]; 2];
+			pair[0][..r].copy_from_slice(rem);
+			if let Some(roc) = rollover {
+				let first = 64 - r;
+				if first >= 4 {
+					pair[0][r..r + 4].copy_from_slice(&roc);
+				} else {
+					pair[0][r..64].copy_from_slice(&roc[..first]);
+					pair[1][..4 - first].copy_from_slice(&roc[first..]);
+				}
+			}
+			if m < 64 {
+				pair[0][m] = 0x80;
+			} else {
+				pair[1][m - 64] = 0x80;
+			}
+			pair[1][56..64].copy_from_slice(&total_bits.to_be_bytes());
+			sha1::block_api::compress(&mut h, &pair);
+		}
+		let mut outer = [0u8; 64];
+		for (i, w) in h.iter().enumerate() {
+			outer[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+		}
+		outer[20] = 0x80;
+		// Outer input is the 64-byte opad block + 20-byte inner hash = 672 bits.
+		outer[56..64].copy_from_slice(&672u64.to_be_bytes());
+		let mut oh = *self.opad;
+		sha1::block_api::compress(&mut oh, std::slice::from_ref(&outer));
+		let mut out = [0u8; 20];
+		for (i, w) in oh.iter().enumerate() {
+			out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+		}
+		out
+	}
+
+	/// Compare the truncated left prefix in constant time via RustCrypto's `CtOutput`.
+	fn verify_truncated(&self, data: &[u8], rollover: Option<[u8; 4]>, expected: &[u8]) -> Result<(), Error> {
+		if expected.is_empty() || expected.len() > 20 {
+			return Err(Error::Authentication);
+		}
+		let mut got = self.tag(data, rollover);
+		let mut want = [0u8; 20];
+		want[..expected.len()].copy_from_slice(expected);
+		got[expected.len()..].fill(0);
+		if CtOutput::<Hmac<Sha1>>::new(got.into()) == CtOutput::new(want.into()) {
+			Ok(())
+		} else {
+			Err(Error::Authentication)
+		}
+	}
+}
 
 /// The master key and salt for one direction.
 pub struct SrtpKey {
@@ -58,8 +165,8 @@ impl SrtpKey {
 }
 
 enum Cipher {
-	Gcm(Aes128Gcm),
-	Cm { cipher: Aes128Enc, mac: Hmac<Sha1> },
+	Gcm(Aes128GcmEnc),
+	Cm { cipher: Aes128Enc, mac: HmacSha1 },
 }
 
 /// Session keys for SRTP or for SRTCP.
@@ -68,8 +175,14 @@ struct Keys {
 	salt: Zeroizing<[u8; 14]>,
 }
 
-fn keystream(cipher: &Aes128Enc, counter: [u8; 16]) -> Ctr128BE<Aes128Enc> {
-	StreamCipherCoreWrapper::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &counter.into()))
+#[inline]
+fn ctr_core(cipher: &Aes128Enc, counter: [u8; 16]) -> CtrCore<&Aes128Enc, flavors::Ctr128BE> {
+	CtrCore::inner_iv_init(cipher, &counter.into())
+}
+
+#[inline]
+fn keystream(cipher: &Aes128Enc, counter: [u8; 16]) -> Ctr128BE<&Aes128Enc> {
+	StreamCipherCoreWrapper::from_core(ctr_core(cipher, counter))
 }
 
 impl Keys {
@@ -77,20 +190,22 @@ impl Keys {
 		let schedule = api::schedule(*master.salt, rtcp);
 		let prf = Aes128Enc::new(&(*master.key).into());
 		let mut key = Zeroizing::new([0; 16]);
-		keystream(&prf, schedule.cipher).apply_keystream(&mut *key);
+		ctr_core(&prf, schedule.cipher).apply_keystream_partial((&mut key[..]).into());
 		let mut auth = Zeroizing::new([0; 20]);
-		keystream(&prf, schedule.auth).apply_keystream(&mut *auth);
+		if master.profile == SrtpProfile::Aes128CmSha1_80 {
+			ctr_core(&prf, schedule.auth).apply_keystream_partial((&mut auth[..]).into());
+		}
 		let mut salt = Zeroizing::new([0; 14]);
-		keystream(&prf, schedule.salt).apply_keystream(&mut *salt);
+		ctr_core(&prf, schedule.salt).apply_keystream_partial((&mut salt[..]).into());
 		Self::new(master.profile, *key, *auth, *salt)
 	}
 
 	fn new(profile: SrtpProfile, mut key: [u8; 16], mut auth: [u8; 20], salt: [u8; 14]) -> Self {
 		let cipher = match profile {
-			SrtpProfile::AeadAes128Gcm => Cipher::Gcm(Aes128Gcm::new(&key.into())),
+			SrtpProfile::AeadAes128Gcm => Cipher::Gcm(Aes128GcmEnc::new(&key.into())),
 			SrtpProfile::Aes128CmSha1_80 => Cipher::Cm {
 				cipher: Aes128Enc::new(&key.into()),
-				mac: Hmac::new_from_slice(&auth).expect("HMAC takes a key of any length"),
+				mac: HmacSha1::new(&auth),
 			},
 		};
 		key.zeroize();
@@ -118,12 +233,119 @@ impl Keys {
 						(&mut rest[..at.end - at.start]).into(),
 					)
 					.map_err(|_| Error::Limit)?;
-				data[at.tag..at.tag_end].copy_from_slice(&tag);
+				debug_assert_eq!(at.tag_end - at.tag, 16);
+				data[at.tag..at.tag + 16].copy_from_slice(&tag);
 			}
 			Cipher::Cm { cipher, mac } => {
-				keystream(cipher, iv).apply_keystream(&mut data[at.start..at.end]);
-				let tag = authenticate(mac, data, at, rollover).finalize().into_bytes();
-				data[at.tag..at.tag_end].copy_from_slice(&tag[..at.tag_end - at.tag]);
+				ctr_core(cipher, iv).apply_keystream_partial((&mut data[at.start..at.end]).into());
+				let roc = (at.word == at.mki).then_some(rollover);
+				let tag = mac.tag(&data[..at.mki], roc);
+				debug_assert_eq!(at.tag_end - at.tag, 10);
+				data[at.tag..at.tag + 10].copy_from_slice(&tag[..10]);
+			}
+		}
+		Ok(())
+	}
+
+	/// Encrypt a fanout SRTP payload directly from `SharedRing` into `out` in one pass and write
+	/// the authentication tag.
+	#[inline]
+	fn seal_send_with_iv(
+		&self,
+		out: &mut [u8],
+		payload: &[u8],
+		at: &Sealed,
+		iv: [u8; 16],
+		rollover: [u8; 4],
+	) -> Result<(), Error> {
+		match &self.cipher {
+			Cipher::Gcm(cipher) => {
+				let nonce: [u8; 12] = [
+					iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+				];
+				let (clear, rest) = out.split_at_mut(at.start);
+				let dst = &mut rest[..at.end - at.start];
+				let inout = InOutBuf::new(payload, dst).map_err(|_| Error::Short)?;
+				let tag = cipher
+					.encrypt_inout_detached(&nonce.into(), clear, inout)
+					.map_err(|_| Error::Limit)?;
+				debug_assert_eq!(at.tag_end - at.tag, 16);
+				out[at.tag..at.tag + 16].copy_from_slice(&tag);
+			}
+			Cipher::Cm { cipher, mac } => {
+				let inout = InOutBuf::new(payload, &mut out[at.start..at.end]).map_err(|_| Error::Short)?;
+				ctr_core(cipher, iv).apply_keystream_partial(inout);
+				let tag = mac.tag(&out[..at.mki], Some(rollover));
+				debug_assert_eq!(at.tag_end - at.tag, 10);
+				out[at.tag..at.tag + 10].copy_from_slice(&tag[..10]);
+			}
+		}
+		Ok(())
+	}
+
+	/// Encrypt an RTX retransmit packet (2-byte OSN + shared payload) into `out` and write the
+	/// authentication tag.
+	#[inline]
+	fn seal_retransmit_with_iv(
+		&self,
+		out: &mut [u8],
+		osn: [u8; 2],
+		payload: &[u8],
+		at: &Sealed,
+		iv: [u8; 16],
+		rollover: [u8; 4],
+	) -> Result<(), Error> {
+		self.seal_retransmit_inner(out, osn, payload, at, iv, rollover, |cipher, nonce, clear, dst| {
+			cipher
+				.encrypt_inout_detached(&nonce.into(), clear, dst.into())
+				.map(Into::into)
+				.map_err(|_| Error::Limit)
+		})
+	}
+
+	#[inline]
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "mirrors seal_retransmit_with_iv plus test hook"
+	)]
+	fn seal_retransmit_inner(
+		&self,
+		out: &mut [u8],
+		osn: [u8; 2],
+		payload: &[u8],
+		at: &Sealed,
+		iv: [u8; 16],
+		rollover: [u8; 4],
+		gcm_encrypt: impl FnOnce(&Aes128GcmEnc, [u8; 12], &[u8], &mut [u8]) -> Result<[u8; 16], Error>,
+	) -> Result<(), Error> {
+		match &self.cipher {
+			Cipher::Gcm(cipher) => {
+				let nonce: [u8; 12] = [
+					iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+				];
+				let (clear, rest) = out.split_at_mut(at.start);
+				let dst = &mut rest[..at.end - at.start];
+				// `AesGcm::encrypt_inout_detached` accepts one contiguous `InOutBuf`; RTX
+				// prepends a 2-byte OSN before the shared payload.
+				dst[..2].copy_from_slice(&osn);
+				dst[2..].copy_from_slice(payload);
+				let tag = match gcm_encrypt(cipher, nonce, clear, dst) {
+					Ok(tag) => tag,
+					Err(error) => {
+						dst.zeroize();
+						return Err(error);
+					}
+				};
+				debug_assert_eq!(at.tag_end - at.tag, 16);
+				out[at.tag..at.tag + 16].copy_from_slice(&tag);
+			}
+			Cipher::Cm { cipher, mac } => {
+				let mut stream = keystream(cipher, iv);
+				stream.apply_keystream_b2b(&osn, &mut out[at.start..at.start + 2]);
+				stream.apply_keystream_b2b(payload, &mut out[at.start + 2..at.end]);
+				let tag = mac.tag(&out[..at.mki], Some(rollover));
+				debug_assert_eq!(at.tag_end - at.tag, 10);
+				out[at.tag..at.tag + 10].copy_from_slice(&tag[..10]);
 			}
 		}
 		Ok(())
@@ -151,10 +373,9 @@ impl Keys {
 					.map_err(|_| Error::Authentication)?;
 			}
 			Cipher::Cm { cipher, mac } => {
-				authenticate(mac, data, at, rollover)
-					.verify_truncated_left(&data[at.tag..at.tag_end])
-					.map_err(|_| Error::Authentication)?;
-				keystream(cipher, iv).apply_keystream(&mut data[at.start..at.end]);
+				let roc = (at.word == at.mki).then_some(rollover);
+				mac.verify_truncated(&data[..at.mki], roc, &data[at.tag..at.tag_end])?;
+				ctr_core(cipher, iv).apply_keystream_partial((&mut data[at.start..at.end]).into());
 			}
 		}
 		Ok(())
@@ -204,14 +425,20 @@ fn associated<'a>(clear: &'a [u8], word: Option<[u8; 4]>, joined: &'a mut [u8; 1
 	joined
 }
 
-/// SRTCP covers its index in the packet. SRTP covers the rollover counter, which is not sent.
-fn authenticate(mac: &Hmac<Sha1>, data: &[u8], at: &Sealed, rollover: [u8; 4]) -> Hmac<Sha1> {
-	let mac = mac.clone().chain_update(&data[..at.mki]);
-	if at.word == at.mki {
-		mac.chain_update(rollover)
-	} else {
-		mac
+/// Write RFC 8285 extension elements at `out[16..]` before `prepare_fanout_*` writes the header
+/// and zero-pads to a 32-bit boundary.
+#[cold]
+#[inline(never)]
+fn write_extensions(out: &mut [u8], profile: u16, extensions: &[Extension<'_>]) -> Result<usize, Error> {
+	if profile == 0 && out.len() < 12 {
+		return Err(Error::Short);
 	}
+	let mut ext_len = 0;
+	for ext in extensions {
+		let dst = out.get_mut(16 + ext_len..).unwrap_or(&mut []);
+		ext_len += api::write_extension(dst, profile, ext.id, ext.value)?;
+	}
+	Ok(ext_len)
 }
 
 /// Seals the packets of one direction, each under its own nonce.
@@ -219,7 +446,8 @@ fn authenticate(mac: &Hmac<Sha1>, data: &[u8], at: &Sealed, rollover: [u8; 4]) -
 /// A source's sequence numbers have to count up, by less than 32768 at a time. One that repeats
 /// fails with `Sequence`, so send a lost packet again as RTX, under its own source.
 ///
-/// Sealing never allocates, except for a source's first packet.
+/// Sealing never allocates for the first two sources (media and RTX), and thereafter allocates
+/// only on a new source's first packet.
 pub struct SrtpSender {
 	profile: SrtpProfile,
 	rtp: Keys,
@@ -275,8 +503,8 @@ impl SrtpSender {
 		Ok(plan.sealed.len)
 	}
 
-	/// Write a viewer's next packet from the shared history, sealed. The payload is copied once,
-	/// into `out`. None at the live edge.
+	/// Write a viewer's next packet from the shared history, sealed directly from `SharedRing` into
+	/// `out` in one pass over the payload. None at the live edge.
 	///
 	/// An error consumes nothing. See [`ViewerCursor::send`] for the extensions and for lagging.
 	pub fn send(
@@ -287,37 +515,46 @@ impl SrtpSender {
 		extensions: &[Extension<'_>],
 		out: &mut [u8],
 	) -> Result<Option<usize>, Error> {
-		if extensions.is_empty() {
-			let Some(packet) = viewer.peek_send(ring)? else {
-				return Ok(None);
-			};
-			let saved = viewer.state();
-			let plan = self.state.prepare_fanout_send(
-				viewer.state_mut(),
-				self.profile,
-				*self.rtp.salt,
-				&self.identifier,
-				profile,
-				packet.timestamp,
-				packet.marker,
-				packet.payload.len(),
-				out,
-			)?;
-			out[plan.sealed.start..plan.sealed.end].copy_from_slice(&packet.payload);
-			if let Err(error) = self.rtp.seal_with_iv(out, &plan.sealed, plan.iv, plan.rollover) {
-				*viewer.state_mut() = saved;
-				self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
-				return Err(error);
-			}
-			return Ok(Some(plan.sealed.len));
-		}
-		let Some((start, payload)) = viewer.stage(ring, profile, extensions, out)? else {
+		self.send_with(ring, viewer, profile, extensions, out, Keys::seal_send_with_iv)
+	}
+
+	#[inline]
+	fn send_with(
+		&mut self,
+		ring: &SharedRing,
+		viewer: &mut ViewerCursor,
+		profile: u16,
+		extensions: &[Extension<'_>],
+		out: &mut [u8],
+		seal: impl FnOnce(&Keys, &mut [u8], &[u8], &Sealed, [u8; 16], [u8; 4]) -> Result<(), Error>,
+	) -> Result<Option<usize>, Error> {
+		let Some(packet) = viewer.peek_send(ring)? else {
 			return Ok(None);
 		};
-		let len = append(out, start, payload)?;
-		let len = self.protect_rtp(out, len)?;
-		viewer.advance()?;
-		Ok(Some(len))
+		let ext_len = if extensions.is_empty() {
+			0
+		} else {
+			write_extensions(out, profile, extensions)?
+		};
+		let saved = viewer.state();
+		let plan = self.state.prepare_fanout_send(
+			viewer.state_mut(),
+			self.profile,
+			*self.rtp.salt,
+			&self.identifier,
+			profile,
+			ext_len,
+			packet.timestamp,
+			packet.marker,
+			packet.payload.len(),
+			out,
+		)?;
+		if let Err(error) = seal(&self.rtp, out, &packet.payload, &plan.sealed, plan.iv, plan.rollover) {
+			*viewer.state_mut() = saved;
+			self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
+			return Err(error);
+		}
+		Ok(Some(plan.sealed.len))
 	}
 
 	/// Answer a NACK with an RTX packet, sealed. None when this viewer was not sent `sequence`, or
@@ -331,46 +568,66 @@ impl SrtpSender {
 		extensions: &[Extension<'_>],
 		out: &mut [u8],
 	) -> Result<Option<usize>, Error> {
-		if extensions.is_empty() {
-			let Some(packet) = viewer.peek_retransmit(ring, sequence)? else {
-				return Ok(None);
-			};
-			let saved = viewer.state();
-			let plan = self.state.prepare_fanout_retransmit(
-				viewer.state_mut(),
-				sequence,
-				self.profile,
-				*self.rtp.salt,
-				&self.identifier,
-				profile,
-				packet.timestamp,
-				packet.marker,
-				packet.payload.len(),
-				out,
-			)?;
-			out[plan.sealed.start + 2..plan.sealed.end].copy_from_slice(&packet.payload);
-			if let Err(error) = self.rtp.seal_with_iv(out, &plan.sealed, plan.iv, plan.rollover) {
-				*viewer.state_mut() = saved;
-				self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
-				return Err(error);
-			}
-			return Ok(Some(plan.sealed.len));
-		}
-		let Some((start, payload)) = viewer.stage_retransmit(ring, sequence, profile, extensions, out)? else {
+		self.retransmit_with(
+			ring,
+			viewer,
+			sequence,
+			profile,
+			extensions,
+			out,
+			Keys::seal_retransmit_with_iv,
+		)
+	}
+
+	#[inline]
+	#[expect(clippy::too_many_arguments, reason = "mirrors retransmit plus test seal hook")]
+	fn retransmit_with(
+		&mut self,
+		ring: &SharedRing,
+		viewer: &mut ViewerCursor,
+		sequence: u16,
+		profile: u16,
+		extensions: &[Extension<'_>],
+		out: &mut [u8],
+		seal: impl FnOnce(&Keys, &mut [u8], [u8; 2], &[u8], &Sealed, [u8; 16], [u8; 4]) -> Result<(), Error>,
+	) -> Result<Option<usize>, Error> {
+		let Some(packet) = viewer.peek_retransmit(ring, sequence)? else {
 			return Ok(None);
 		};
-		let start = append(out, start, &api::write_osn(sequence))?;
-		let len = append(out, start, payload)?;
-		let len = self.protect_rtp(out, len)?;
-		viewer.advance_retransmit();
-		Ok(Some(len))
+		let ext_len = if extensions.is_empty() {
+			0
+		} else {
+			write_extensions(out, profile, extensions)?
+		};
+		let saved = viewer.state();
+		let plan = self.state.prepare_fanout_retransmit(
+			viewer.state_mut(),
+			self.profile,
+			*self.rtp.salt,
+			&self.identifier,
+			profile,
+			ext_len,
+			packet.timestamp,
+			packet.marker,
+			packet.payload.len(),
+			out,
+		)?;
+		let osn = api::write_osn(sequence);
+		if let Err(error) = seal(
+			&self.rtp,
+			out,
+			osn,
+			&packet.payload,
+			&plan.sealed,
+			plan.iv,
+			plan.rollover,
+		) {
+			*viewer.state_mut() = saved;
+			self.state.rollback_rtp(plan.sealed.ssrc, plan.previous);
+			return Err(error);
+		}
+		Ok(Some(plan.sealed.len))
 	}
-}
-
-fn append(out: &mut [u8], at: usize, data: &[u8]) -> Result<usize, Error> {
-	let end = at + data.len();
-	out.get_mut(at..end).ok_or(Error::Short)?.copy_from_slice(data);
-	Ok(end)
 }
 
 /// Opens the packets of one direction, and refuses any that was altered or came before.

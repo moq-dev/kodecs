@@ -179,11 +179,17 @@ pub fn read_csrcs(data: &[u8]) -> Result<([u32; 15], usize), Error> {
     Ok((out, count))
 }
 
-/// Write a fixed RTP header with no CSRCs or extension elements (optional empty profile header).
-pub fn write_fixed_header(out: &mut [u8], h: Header, profile: u16) -> Result<usize, Error> {
+/// Write a fixed RTP header with no CSRCs and an optional RFC 8285 extension header of `ext_words`
+/// 32-bit words.
+pub fn write_fixed_header(out: &mut [u8], h: Header, profile: u16, ext_words: u16) -> Result<usize, Error> {
     if h.payload_type > 127 { return Err(Error::Rtp); }
     let mut flags = 128u8;
-    if profile != 0 { one_byte(profile)?; flags |= 16; }
+    if profile != 0 {
+        one_byte(profile)?;
+        flags |= 16;
+    } else if ext_words != 0 {
+        return Err(Error::Extension);
+    }
     let mut pos = 0;
     put(out, &mut pos, &[flags, h.payload_type | if h.marker { 128 } else { 0 }])?;
     put(out, &mut pos, &h.sequence.to_be_bytes())?;
@@ -191,7 +197,7 @@ pub fn write_fixed_header(out: &mut [u8], h: Header, profile: u16) -> Result<usi
     put(out, &mut pos, &h.ssrc.to_be_bytes())?;
     if profile != 0 {
         put(out, &mut pos, &profile.to_be_bytes())?;
-        put(out, &mut pos, &[0, 0])?;
+        put(out, &mut pos, &ext_words.to_be_bytes())?;
     }
     Ok(pos)
 }

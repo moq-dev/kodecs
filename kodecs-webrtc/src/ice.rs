@@ -27,10 +27,10 @@ impl fmt::Debug for IceCredentials {
 	}
 }
 
-fn ascii_string<const N: usize>(bytes: [u8; N]) -> String {
+fn ascii_string(bytes: &[u8]) -> String {
 	// Growing would leave parts of a password behind.
-	let mut text = String::with_capacity(N);
-	text.extend(bytes.into_iter().map(char::from));
+	let mut text = String::with_capacity(bytes.len());
+	text.extend(bytes.iter().copied().map(char::from));
 	text
 }
 
@@ -45,13 +45,16 @@ impl IceCredentials {
 	}
 
 	/// Encode 24 bytes from a cryptographic generator, fresh for each session.
-	pub fn from_random(random: [u8; 24]) -> Self {
-		let random = Zeroizing::new(random);
-		let (ufrag, pwd) = api::credentials_from_random(*random);
-		let pwd = Zeroizing::new(pwd);
+	pub fn from_random(mut random: [u8; 24]) -> Self {
+		let random_guard = Zeroizing::new(random);
+		random.zeroize();
+		let mut ufrag = [0u8; 8];
+		let mut pwd = Zeroizing::new([0u8; 24]);
+		api::credentials_from_random(&*random_guard, &mut ufrag, &mut *pwd)
+			.expect("24-byte random buffer matches ICE credential layout");
 		Self {
-			username_fragment: ascii_string(ufrag),
-			password: Zeroizing::new(ascii_string(*pwd)),
+			username_fragment: ascii_string(&ufrag),
+			password: Zeroizing::new(ascii_string(&*pwd)),
 		}
 	}
 
@@ -320,41 +323,23 @@ impl IceMux {
 
 	/// Add a session and mint its local credentials from 23 bytes of a cryptographic generator.
 	/// Pass both to its [`IceConfig`]. Fails with `Limit` when full.
-	pub fn insert(&mut self, random: [u8; 23]) -> Result<(IceSession, IceCredentials), Error> {
-		let random = Zeroizing::new(random);
-		let [
-			a,
-			b,
-			c,
-			d,
-			e,
-			p0,
-			p1,
-			p2,
-			p3,
-			p4,
-			p5,
-			p6,
-			p7,
-			p8,
-			p9,
-			p10,
-			p11,
-			p12,
-			p13,
-			p14,
-			p15,
-			p16,
-			p17,
-		] = *random;
-		let session = self.core.insert([a, b, c, d, e])?;
+	pub fn insert(&mut self, mut random: [u8; 23]) -> Result<(IceSession, IceCredentials), Error> {
+		let random_guard = Zeroizing::new(random);
+		random.zeroize();
+		let tail = [
+			random_guard[0],
+			random_guard[1],
+			random_guard[2],
+			random_guard[3],
+			random_guard[4],
+		];
+		let session = self.core.insert(tail)?;
 		let fragment = self.core.fragment(session).ok_or(Error::Session)?;
-		let pwd = Zeroizing::new(api::encode_password([
-			p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17,
-		]));
+		let mut pwd = Zeroizing::new([0u8; 24]);
+		api::encode_password(&random_guard[5..], &mut *pwd)?;
 		let credentials = IceCredentials {
-			username_fragment: ascii_string(fragment),
-			password: Zeroizing::new(ascii_string(*pwd)),
+			username_fragment: ascii_string(&fragment),
+			password: Zeroizing::new(ascii_string(&*pwd)),
 		};
 		Ok((session, credentials))
 	}

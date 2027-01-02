@@ -1036,7 +1036,8 @@ miri-crates *crates:
 					aggregates one_byte attribute_rules rfc5769
 				rattle kodecs-webrtc --test ice -- controlled_agent rejected_datagrams requests_hurry revoked unanswered \
 					username mux_routes
-				rattle kodecs-webrtc --lib --test srtp -- rfc_3711 rfc_7714 indices_run bounds_the demux_ranges never_repeats
+				rattle kodecs-webrtc --lib --test srtp -- rfc_3711 rfc_7714 indices_run bounds_the demux_ranges never_repeats \
+					seals_from_the_shared_ring fanout_error_contract sender_fast_path_never_reuses
 				rattle kodecs-webrtc --test sdp -- a_minimal_answer debug_hides sections_and
 				;;
 			kodecs-yuv) rattle kodecs-yuv --test conversion ;;

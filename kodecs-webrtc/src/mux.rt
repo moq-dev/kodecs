@@ -201,18 +201,6 @@ impl Mux {
         Route::ByAddress
     }
 
-    /// Route a datagram in one call given any pre-looked-up address owner slot.
-    pub fn route_datagram(&self, data: &[u8], owner: Option<u32>) -> Option<IceSession> {
-        match self.route_packet(data) {
-            Route::Session(session) => Some(session),
-            Route::Drop => None,
-            Route::ByAddress => match owner {
-                Some(slot) => self.place(slot),
-                None => None,
-            },
-        }
-    }
-
     /// Replace the addresses of a slot, which ends no session.
     fn hold(&mut self, at: u32, held: [Option<Hold>; 16])
         ensures { (other : _) → specs.Holds self.old other → specs.Holds self.new other }
@@ -287,9 +275,10 @@ pub fn validate_username_pair(ours: &[u8], theirs: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Encode 18 random bytes into a 24-character ICE password.
-pub fn encode_password(random: [u8; 18]) -> [u8; 24] {
-    let mut out = [0u8; 24];
+/// Encode 18 random bytes into a 24-character ICE password, writing directly into `out` to avoid
+/// extra stack copies of secret material.
+pub fn encode_password(random: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    if random.len() != 18 || out.len() != 24 { return Err(Error::Credentials); }
     for chunk in 0..6 {
         let base = chunk * 3;
         let chars = ice_chars([random[base], random[base + 1], random[base + 2]]);
@@ -299,15 +288,22 @@ pub fn encode_password(random: [u8; 18]) -> [u8; 24] {
         out[dst + 2] = chars[2];
         out[dst + 3] = chars[3];
     }
-    out
+    Ok(())
 }
 
-/// Encode 24 random bytes into an 8-character username fragment and 24-character password.
-pub fn credentials_from_random(random: [u8; 24]) -> ([u8; 8], [u8; 24]) {
-    let [a0, a1, a2, b0, b1, b2, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17] = random;
-    let [u0, u1, u2, u3] = ice_chars([a0, a1, a2]);
-    let [u4, u5, u6, u7] = ice_chars([b0, b1, b2]);
-    let ufrag = [u0, u1, u2, u3, u4, u5, u6, u7];
-    let pwd = encode_password([p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17]);
-    (ufrag, pwd)
+/// Encode 24 random bytes into an 8-character username fragment and 24-character password, writing
+/// directly into caller buffers to avoid extra stack copies of secret material.
+pub fn credentials_from_random(random: &[u8], ufrag: &mut [u8], pwd: &mut [u8]) -> Result<(), Error> {
+    if random.len() != 24 || ufrag.len() != 8 || pwd.len() != 24 { return Err(Error::Credentials); }
+    let [u0, u1, u2, u3] = ice_chars([random[0], random[1], random[2]]);
+    let [u4, u5, u6, u7] = ice_chars([random[3], random[4], random[5]]);
+    ufrag[0] = u0;
+    ufrag[1] = u1;
+    ufrag[2] = u2;
+    ufrag[3] = u3;
+    ufrag[4] = u4;
+    ufrag[5] = u5;
+    ufrag[6] = u6;
+    ufrag[7] = u7;
+    encode_password(random.get(6..24).ok_or(Error::Credentials)?, pwd)
 }

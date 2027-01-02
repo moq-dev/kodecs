@@ -139,7 +139,7 @@ impl ViewerCursor {
 	}
 
 	/// Write the next packet's header without consuming it. None at the live edge.
-	pub(crate) fn stage<'b>(
+	fn stage<'b>(
 		&self,
 		ring: &'b SharedRing,
 		profile: u16,
@@ -155,12 +155,12 @@ impl ViewerCursor {
 	}
 
 	/// The staged packet left.
-	pub(crate) fn advance(&mut self) -> Result<(), Error> {
+	fn advance(&mut self) -> Result<(), Error> {
 		self.state.advance_send()
 	}
 
 	/// Write the header to retransmit `sequence` with, without consuming its RTX sequence number.
-	pub(crate) fn stage_retransmit<'b>(
+	fn stage_retransmit<'b>(
 		&self,
 		ring: &'b SharedRing,
 		sequence: u16,
@@ -177,7 +177,7 @@ impl ViewerCursor {
 	}
 
 	/// The staged retransmission left.
-	pub(crate) fn advance_retransmit(&mut self) {
+	fn advance_retransmit(&mut self) {
 		self.state.advance_retransmit();
 	}
 

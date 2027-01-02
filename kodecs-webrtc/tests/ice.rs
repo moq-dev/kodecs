@@ -909,3 +909,19 @@ fn mux_bounds_addresses() {
 	assert!(mux.remove(session));
 	assert!(routed(&mux).is_empty() && mux.is_empty());
 }
+
+/// Distinct random bytes map to the exact RFC 8839 username fragment and password slices, catching
+/// any off-by-one or overlapping slice range.
+#[test]
+fn random_credentials_use_distinct_slices() {
+	let random24: [u8; 24] = std::array::from_fn(|i| i as u8);
+	let creds = IceCredentials::from_random(random24);
+	assert_eq!(creds.username_fragment(), "AAECAwQF");
+	assert_eq!(creds.password(), "BgcICQoLDA0ODxAREhMUFRYX");
+
+	let mut mux = IceMux::new(NonZeroU32::new(2).unwrap());
+	let random23: [u8; 23] = std::array::from_fn(|i| (i + 1) as u8);
+	let (_session, local) = mux.insert(random23).unwrap();
+	assert_eq!(local.username_fragment(), "AAAAAAECAwQF");
+	assert_eq!(local.password(), "BgcICQoLDA0ODxAREhMUFRYX");
+}

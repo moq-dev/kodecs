@@ -351,12 +351,40 @@ struct SenderSource { ssrc: u32, index: u64 }
 
 #[derive(Drop)]
 pub struct SenderState {
+    /// Inline fast-path slots so 1-2 SSRC senders (media + RTX) hit in 1-2 comparisons with zero
+    /// heap allocation. Every SSRC lives in at most one of `first`, `second`, or `sources`.
+    first: Option<SenderSource>,
+    second: Option<SenderSource>,
     sources: Vec<SenderSource>,
     control: u32,
 }
 
+fn fanout_extension_layout(rtp_profile: u16, ext_len: usize) -> Result<(usize, u16, usize), Error> {
+    if rtp_profile == 0 {
+        if ext_len != 0 { return Err(Error::Extension); }
+        return Ok((12, 0, 0));
+    }
+    one_byte(rtp_profile)?;
+    if ext_len > 65535 { return Err(Error::Rtp); }
+    let pad = (4 - ext_len % 4) % 4;
+    let padded = ext_len.checked_add(pad).ok_or(Error::Limit)?;
+    let start = (16usize).checked_add(padded).ok_or(Error::Limit)?;
+    Ok((start, (padded / 4) as u16, pad))
+}
+
+fn zero_extension_pad(out: &mut [u8], ext_len: usize, pad: usize) -> Result<(), Error> {
+    if pad == 0 { return Ok(()); }
+    let mut pad_at = 16usize.checked_add(ext_len).ok_or(Error::Limit)?;
+    for _ in 0..pad {
+        put(out, &mut pad_at, &[0])?;
+    }
+    Ok(())
+}
+
 impl SenderState {
-    pub fn new() -> SenderState { SenderState { sources: Vec::new(), control: 0 } }
+    pub fn new() -> SenderState {
+        SenderState { first: None, second: None, sources: Vec::new(), control: 0 }
+    }
 
     fn source(&self, ssrc: u32) -> Option<usize>
         ensures some { (at : _) → result ≡ Some at → at < length self.now.sources }
@@ -368,23 +396,67 @@ impl SenderState {
     }
 
     fn admit_rtp(&mut self, ssrc: u32, seq: u16) -> Result<(u64, Option<u64>), Error> {
-        let place = self.source(ssrc);
-        let prev = match place {
-            Some(i) => Some(self.sources[i].index),
-            None => None,
-        };
-        let index = follow(prev, seq)?;
-        if let Some(i) = place {
-            self.sources[i].index = index;
-            return Ok((index, prev));
+        if let Some(s) = self.first {
+            if s.ssrc == ssrc {
+                let index = follow(Some(s.index), seq)?;
+                self.first = Some(SenderSource { ssrc, index });
+                return Ok((index, Some(s.index)));
+            }
+        }
+        if let Some(s) = self.second {
+            if s.ssrc == ssrc {
+                let index = follow(Some(s.index), seq)?;
+                self.second = Some(SenderSource { ssrc, index });
+                return Ok((index, Some(s.index)));
+            }
+        }
+        if let Some(i) = self.source(ssrc) {
+            let prev = self.sources[i].index;
+            let index = follow(Some(prev), seq)?;
+            let updated = SenderSource { ssrc, index };
+            if let Some(old) = self.second {
+                self.sources[i] = old;
+                self.second = Some(updated);
+            } else {
+                self.sources[i] = updated;
+            }
+            return Ok((index, Some(prev)));
+        }
+        let index = follow(None, seq)?;
+        let fresh = SenderSource { ssrc, index };
+        if self.first.is_none() {
+            self.first = Some(fresh);
+            return Ok((index, None));
+        }
+        if self.second.is_none() {
+            self.second = Some(fresh);
+            return Ok((index, None));
         }
         if self.sources.try_reserve(1).is_err() { return Err(Error::Allocation); }
-        self.sources.try_push(SenderSource { ssrc, index }).map_err(|_| Error::Allocation)?;
+        self.sources.try_push(fresh).map_err(|_| Error::Allocation)?;
         Ok((index, None))
     }
 
     /// Roll back an RTP index admission if the external cipher fails.
     pub fn rollback_rtp(&mut self, ssrc: u32, previous: Option<u64>) {
+        if let Some(s) = self.first {
+            if s.ssrc == ssrc {
+                self.first = match previous {
+                    Some(prev) => Some(SenderSource { ssrc, index: prev }),
+                    None => None,
+                };
+                return;
+            }
+        }
+        if let Some(s) = self.second {
+            if s.ssrc == ssrc {
+                self.second = match previous {
+                    Some(prev) => Some(SenderSource { ssrc, index: prev }),
+                    None => None,
+                };
+                return;
+            }
+        }
         let Some(i) = self.source(ssrc) else { return };
         match previous {
             Some(prev) => self.sources[i].index = prev,
@@ -408,10 +480,12 @@ impl SenderState {
         let at = seal_layout(clear, buffer.len(), profile, false, mki.len())?;
         let seq = sequence(clear)?;
         let (index, previous) = self.admit_rtp(at.ssrc, seq)?;
-        let mut mki_at = at.mki;
-        if put(buffer, &mut mki_at, mki).is_err() {
-            self.rollback_rtp(at.ssrc, previous);
-            return Err(Error::Short);
+        if !mki.is_empty() {
+            let mut mki_at = at.mki;
+            if put(buffer, &mut mki_at, mki).is_err() {
+                self.rollback_rtp(at.ssrc, previous);
+                return Err(Error::Short);
+            }
         }
         Ok(SealPlan {
             sealed: at,
@@ -437,8 +511,10 @@ impl SenderState {
         let (word_bytes, next) = write_word(prev)?;
         let mut word_at = at.word;
         put(buffer, &mut word_at, &word_bytes)?;
-        let mut mki_at = at.mki;
-        put(buffer, &mut mki_at, mki)?;
+        if !mki.is_empty() {
+            let mut mki_at = at.mki;
+            put(buffer, &mut mki_at, mki)?;
+        }
         self.control = next;
         Ok(SealPlan {
             sealed: at,
@@ -449,9 +525,10 @@ impl SenderState {
         })
     }
 
-    /// One-call fanout send: stamp header, check layout, admit sequence, write MKI, compute IV,
-    /// and advance the viewer cursor. Caller copies payload into `out[sealed.start..sealed.end]`
-    /// (or encrypts directly out-of-place) and runs the cipher.
+    /// One-call fanout send: stamp header (with optional pre-written RFC 8285 extension bytes at
+    /// `out[16..16 + ext_len]`), zero extension alignment padding, check layout, admit sequence,
+    /// write MKI, compute IV, and advance the viewer cursor. Caller encrypts payload directly from
+    /// `SharedRing` into `out[sealed.start..sealed.end]`.
     pub fn prepare_fanout_send(
         &mut self,
         viewer: &mut ViewerState,
@@ -459,13 +536,13 @@ impl SenderState {
         salt: [u8; 14],
         mki: &[u8],
         rtp_profile: u16,
+        ext_len: usize,
         timestamp: u32,
         marker: bool,
         payload_len: usize,
         out: &mut [u8],
     ) -> Result<SealPlan, Error> {
-        if rtp_profile != 0 { one_byte(rtp_profile)?; }
-        let start: usize = if rtp_profile == 0 { 12 } else { 16 };
+        let (start, ext_words, pad) = fanout_extension_layout(rtp_profile, ext_len)?;
         let header = viewer.send_header(timestamp, marker);
         if header.payload_type > 127 { return Err(Error::Rtp); }
         let end = start.checked_add(payload_len).ok_or(Error::Limit)?;
@@ -474,14 +551,18 @@ impl SenderState {
         if at.len > out.len() { return Err(Error::Short); }
         let next_viewer = viewer.next_index()?;
         let (index, previous) = self.admit_rtp(header.ssrc, header.sequence)?;
-        if write_fixed_header(out, header, rtp_profile).is_err() {
+        if write_fixed_header(out, header, rtp_profile, ext_words).is_err()
+            || zero_extension_pad(out, ext_len, pad).is_err()
+        {
             self.rollback_rtp(header.ssrc, previous);
             return Err(Error::Short);
         }
-        let mut mki_at = at.mki;
-        if put(out, &mut mki_at, mki).is_err() {
-            self.rollback_rtp(header.ssrc, previous);
-            return Err(Error::Short);
+        if !mki.is_empty() {
+            let mut mki_at = at.mki;
+            if put(out, &mut mki_at, mki).is_err() {
+                self.rollback_rtp(header.ssrc, previous);
+                return Err(Error::Short);
+            }
         }
         viewer.set_next(next_viewer);
         Ok(SealPlan {
@@ -493,24 +574,24 @@ impl SenderState {
         })
     }
 
-    /// One-call fanout RTX retransmit: stamp RTX header + OSN, check layout, admit sequence,
-    /// write MKI, compute IV, and advance the RTX sequence. Caller copies payload into
-    /// `out[sealed.start + 2..sealed.end]` and runs the cipher over `out[sealed.start..sealed.end]`.
+    /// One-call fanout RTX retransmit: stamp RTX header (with optional pre-written RFC 8285
+    /// extension bytes at `out[16..16 + ext_len]`), zero extension alignment padding, check layout
+    /// including the 2-byte OSN, admit sequence, write MKI, compute IV, and advance the RTX
+    /// sequence. Plaintext OSN and payload are encrypted directly into `out[sealed.start..sealed.end]`.
     pub fn prepare_fanout_retransmit(
         &mut self,
         viewer: &mut ViewerState,
-        osn: u16,
         profile: SrtpProfile,
         salt: [u8; 14],
         mki: &[u8],
         rtp_profile: u16,
+        ext_len: usize,
         timestamp: u32,
         marker: bool,
         payload_len: usize,
         out: &mut [u8],
     ) -> Result<SealPlan, Error> {
-        if rtp_profile != 0 { one_byte(rtp_profile)?; }
-        let start: usize = if rtp_profile == 0 { 12 } else { 16 };
+        let (start, ext_words, pad) = fanout_extension_layout(rtp_profile, ext_len)?;
         let header = viewer.retransmit_header(timestamp, marker);
         if header.payload_type > 127 { return Err(Error::Rtp); }
         let payload_start = start.checked_add(2).ok_or(Error::Limit)?;
@@ -519,19 +600,18 @@ impl SenderState {
         let at = sealed(profile, false, header.ssrc, start, end, mki.len())?;
         if at.len > out.len() { return Err(Error::Short); }
         let (index, previous) = self.admit_rtp(header.ssrc, header.sequence)?;
-        if write_fixed_header(out, header, rtp_profile).is_err() {
+        if write_fixed_header(out, header, rtp_profile, ext_words).is_err()
+            || zero_extension_pad(out, ext_len, pad).is_err()
+        {
             self.rollback_rtp(header.ssrc, previous);
             return Err(Error::Short);
         }
-        let mut osn_at = start;
-        if put(out, &mut osn_at, &osn.to_be_bytes()).is_err() {
-            self.rollback_rtp(header.ssrc, previous);
-            return Err(Error::Short);
-        }
-        let mut mki_at = at.mki;
-        if put(out, &mut mki_at, mki).is_err() {
-            self.rollback_rtp(header.ssrc, previous);
-            return Err(Error::Short);
+        if !mki.is_empty() {
+            let mut mki_at = at.mki;
+            if put(out, &mut mki_at, mki).is_err() {
+                self.rollback_rtp(header.ssrc, previous);
+                return Err(Error::Short);
+            }
         }
         viewer.advance_retransmit();
         Ok(SealPlan {

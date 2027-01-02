@@ -200,12 +200,75 @@ fn ring() {
 	);
 }
 
+fn seals_from_the_shared_ring() {
+	let mut ring = SharedRing::new(NonZeroU16::new(4).unwrap()).unwrap();
+	let stream = |ssrc, payload_type| Stream {
+		ssrc,
+		payload_type,
+		first_sequence: 65535,
+	};
+	for profile in [SrtpProfile::AeadAes128Gcm, SrtpProfile::Aes128CmSha1_80] {
+		let salt = if profile == SrtpProfile::AeadAes128Gcm { 12 } else { 14 };
+		let key = || SrtpKey::new(profile, [5; 16], &[6; 14][..salt]).unwrap();
+		let mut sender = SrtpSender::new(key());
+		let mut receiver = SrtpReceiver::new(key(), NonZeroUsize::new(2).unwrap());
+		let mut viewer = ring.subscribe(stream(1, 96), stream(2, 97), 5).unwrap();
+		let mut out = [0; 128];
+		assert_eq!(sender.send(&ring, &mut viewer, 0, &[], &mut out), Ok(None));
+		for byte in 0..2 {
+			ring.push(CodecPacket {
+				payload: Bytes::from(vec![byte; 30]),
+				marker: true,
+				timestamp: 1,
+			})
+			.unwrap();
+		}
+		assert_eq!(
+			sender.send(&ring, &mut viewer, 0, &[], &mut out[..45]),
+			Err(Error::Short)
+		);
+		for (byte, sequence) in [(0, 65535), (1, 0)] {
+			let exts = if sequence == 0 {
+				&[Extension { id: 1, value: b"mid" }][..]
+			} else {
+				&[][..]
+			};
+			let rtp_profile = if exts.is_empty() { 0 } else { 0xbede };
+			let len = sender
+				.send(&ring, &mut viewer, rtp_profile, exts, &mut out)
+				.unwrap()
+				.unwrap();
+			let clear = receiver.unprotect_rtp(&mut out[..len]).unwrap();
+			let packet = RtpPacket::parse(clear).unwrap();
+			assert_eq!((packet.header.sequence, packet.header.timestamp), (sequence, 6));
+			assert_eq!(packet.payload, [byte; 30]);
+			assert_eq!(packet.extensions, exts);
+		}
+		assert_eq!(
+			sender.retransmit(&ring, &mut viewer, 0, 0, &[], &mut out[..47]),
+			Err(Error::Short)
+		);
+		for expected in [65535, 0] {
+			let len = sender
+				.retransmit(&ring, &mut viewer, 0, 0, &[], &mut out)
+				.unwrap()
+				.unwrap();
+			let clear = receiver.unprotect_rtp(&mut out[..len]).unwrap();
+			let packet = RtpPacket::parse(clear).unwrap();
+			assert_eq!((packet.header.ssrc, packet.header.sequence), (2, expected));
+			assert_eq!(rtx_decapsulate(packet.payload), Ok((0, &[1; 30][..])));
+		}
+		assert_eq!(sender.retransmit(&ring, &mut viewer, 9, 0, &[], &mut out), Ok(None));
+	}
+}
+
 fn check() {
 	sdp();
 	stun();
 	rtp_rtcp();
 	srtp();
 	ring();
+	seals_from_the_shared_ring();
 }
 
 fn hex(text: &str) -> Vec<u8> {

@@ -40,9 +40,12 @@ implement the two profiles that browsers agree on, `AEAD_AES_128_GCM` (RFC 7714)
 - Start each stream at a `first_sequence` below 32768. If the first packets are lost, a
   receiver cannot tell that a higher number has wrapped since.
 - A receiver refuses replays, and limits how many sources a peer can add.
-- Each viewer has its own key, so a packet is copied and encrypted once per viewer. On one
-  Neoverse core that takes about 0.55 µs for 1160 bytes with GCM and 1 µs with AES-CM, and
-  as long per viewer for 1,000 viewers as for one. `benches/fanout.rs` measures it.
+- Each viewer has its own key. First sends and AES-CM retransmits encrypt straight from
+  the shared history into each viewer's output buffer (GCM retransmits stage the 2-byte
+  OSN and payload into the output buffer first because `AesGcm` takes one contiguous
+  slice). On one Neoverse core that takes about 0.52 µs for 1160 bytes with GCM and
+  0.90 µs with AES-CM, and as long per viewer for 1,000 viewers as for one.
+  `benches/fanout.rs` measures it.
 
 ## Signaling
 
