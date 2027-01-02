@@ -47,7 +47,6 @@ breaking `kodecs-webrtc` public semver or `wasm32` compilation without
 
 ## Related
 
-- [kodecs-webrtc-trusted-publisher](/quest/m1/kodecs-webrtc-trusted-publisher.md) - `0.1.0` publish
 - [wasm-exec-and-size-budgets-mp4-webrtc](/quest/m2/wasm-exec-and-size-budgets-mp4-webrtc.md) - `wasm32` execution and size budget gate
 - [crypto-rind-and-rattle-dtls](/quest/m3/retire-rust-shells/crypto-rind-and-rattle-dtls.md) - replaces `dimpl` and RustCrypto with `kixel-ai/rind` + native Rattle DTLS
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the final thin adapter

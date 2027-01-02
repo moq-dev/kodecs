@@ -61,7 +61,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 ## Hosts
 
 - linux - run Node `wasm32` parity, `scripts/bench-size.sh --check-budgets`, `just rattle-package`, and `just ci`.
-
-## Related
-
-- [kodecs-webrtc-trusted-publisher](/quest/m1/kodecs-webrtc-trusted-publisher.md) - publishes `kodecs-webrtc 0.1.0`

@@ -10,8 +10,7 @@ split), fail-closed MIR and materialized-Rust freshness (`#879`), the `swole`
 2027-01-01 audit's partial reverts (`kodecs-mpegts`, `kodecs-rtmp`), soundness
 and bounds fixes (`kodecs-mediafoundation`, `kodecs-vkvideo`,
 `kodecs-mediacodec`, H.264/H.265 parser state), CI cost and blind spots, and
-then the `0.1.0` crates.io publishes of `kodecs-mediacodec` and
-`kodecs-webrtc`.
+then the `0.1.0` crates.io publish of `kodecs-mediacodec`.
 Longer-horizon Rattle migrations, remaining shell rewrites, WASM/quality
 frontiers, and hardware `0.1.0` publishes live in `m2`; hardware codec
 expansions live in `m3`.

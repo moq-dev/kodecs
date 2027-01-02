@@ -38,7 +38,6 @@ release = false
 
 [[package]]
 name = "kodecs-webrtc"
-release = false
 semver_check_features = [["default"], ["session"]]
 
 [[package]]

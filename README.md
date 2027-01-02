@@ -103,7 +103,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Rattle MIR proofs, model tests, fuzz replay, FFmpeg interop | MIT |
 | [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rust, WebAssembly | Rattle MIR proofs, model tests, redacted errors, fuzz targets | (MIT or Apache-2.0) and BSD-3-Clause |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle MIR proofs, model tests, fuzz replay, libsrt interop | Apache-2.0 |
-| [kodecs-webrtc](kodecs-webrtc) | Sans-IO WHIP/WHEP sessions: ICE, DTLS-SRTP, RTP/RTCP, SDP, browser codec packetizers and a shared fanout ring | Rust, WebAssembly (all but DTLS) | Rattle MIR proofs, RFC vectors, model checks, fuzz targets, FFmpeg and str0m interop | MIT or Apache-2.0 |
+| [kodecs-webrtc](kodecs-webrtc) [↗](https://crates.io/crates/kodecs-webrtc "crates.io") | Sans-IO WHIP/WHEP sessions: ICE, DTLS-SRTP, RTP/RTCP, SDP, browser codec packetizers and a shared fanout ring | Rust, WebAssembly (all but DTLS) | Rattle MIR proofs, RFC vectors, model checks, fuzz targets, FFmpeg and str0m interop | MIT or Apache-2.0 |
 
 ### Platform devices
 
