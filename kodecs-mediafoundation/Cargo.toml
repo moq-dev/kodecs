@@ -7,6 +7,10 @@ rust-version.workspace = true
 description = "Windows Media Foundation H.264 and H.265 hardware video"
 repository.workspace = true
 readme = "README.md"
+include = [
+    "/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**",
+    "/examples/**", "/tests/**", "/README.md", "/CHANGELOG.md", "/LICENSE*",
+]
 keywords = ["media-foundation", "h264", "h265", "hardware", "windows"]
 categories = ["multimedia::encoding", "hardware-support"]
 

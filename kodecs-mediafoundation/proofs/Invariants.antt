@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kodecs_mediafoundation.crate.given as given
+from RattleGenerated.Prelude use ◌≤◌, ◌-◌
+
+abbrev pub times-impl-Timestamps-take {𝓁} : given.times-impl-Timestamps-take-given {𝓁, _}
+times-impl-Timestamps-take = record {
+    shift = λ now. now.i ≤ now.args.self.old.len;
+    shift-measure = λ now. now.i;
+}
+
+abbrev pub times-impl-Timestamps-prune {𝓁} : given.times-impl-Timestamps-prune-given {𝓁, _}
+times-impl-Timestamps-prune = record {
+    retain = λ now. (now.kept ≤ now.i) × (now.i ≤ now.args.self.old.len);
+    retain-measure = λ now. now.self.len - now.i;
+}

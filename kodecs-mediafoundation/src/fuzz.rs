@@ -79,8 +79,13 @@ impl Input<'_> {
 
 fn framing(data: &[u8]) -> bool {
 	let _ = refuse_fields(data);
-	let units = h265_units(data).ok();
-	let units = units.map(|units| units.iter().map(|unit| unit.data()).collect());
+	let mut units = Vec::new();
+	let units = h265_units(data, |unit| {
+		units.push(unit.data());
+		Ok(())
+	})
+	.ok()
+	.map(|()| units);
 	assert_eq!(units, split(data), "no damaged unit is skipped");
 	let mut framed = false;
 	for codec in [Codec::H264, Codec::H265] {

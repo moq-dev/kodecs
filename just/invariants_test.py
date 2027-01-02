@@ -49,8 +49,6 @@ class Invariants(unittest.TestCase):
             self.write(f"{crate}/src/test.rs", UNWIND)
             if crate not in invariants.UNCERTIFIED:
                 self.write(f"{crate}/specs/Allows.antt", allows(("", "no_more"), imports="no_more"))
-        for crate in invariants.UNMIRI:
-            self.write(f"{crate}/Cargo.toml", "")
         for path in invariants.UNSAFE:
             self.write(path, "unsafe fn f() {}\n")
         self.assertEqual(invariants.check(self.root), [])
@@ -178,13 +176,10 @@ class Invariants(unittest.TestCase):
             self.write("quest.toml", RATTLE_GATES + other + bad)
             self.fails("kodecs-alsa: add a [tests.miri-alsa]")
 
-    def test_miri_gates_are_stale(self):
-        first, *rest = sorted(invariants.UNMIRI)
-        self.write("quest.toml", RATTLE_GATES + MIRI + miri(first))
-        self.fails(f"{first}: has [tests.miri-")
-        self.write("quest.toml", RATTLE_GATES + MIRI)
-        (self.root / first / "Cargo.toml").unlink()
-        self.fails(f"{first}: is no FFI crate")
+    def test_hardware_core_needs_the_ffi_gate(self):
+        self.write("kodecs-mediafoundation/Cargo.toml", "")
+        self.write("quest.toml", RATTLE_GATES + MIRI.replace("miri-mediafoundation", "miri-rattle-mediafoundation"))
+        self.fails("kodecs-mediafoundation: add a [tests.miri-mediafoundation]")
 
     def test_ref_unwind_safe(self):
         (self.root / "kodecs-new/src/test.rs").unlink()

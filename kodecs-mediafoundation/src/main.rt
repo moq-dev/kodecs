@@ -1,0 +1,12 @@
+//! Portable Media Foundation policy. No COM objects or driver buffers cross here.
+#![total]
+#![never_panics]
+
+ghost { use Rattle.kodecs_mediafoundation.specs as specs };
+
+pub mod framing;
+pub mod picture;
+pub mod rate;
+pub mod times;
+
+fn main() -> u8 { 0 }

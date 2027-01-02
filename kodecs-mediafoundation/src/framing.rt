@@ -1,0 +1,102 @@
+//! Media Foundation policy over the codecs' validated NAL headers.
+use core::slice::are_bytes;
+
+// The shared splitter skips bytes before a start code. Annex B permits
+// only zeros there. None means the input is entirely trailing zeros.
+pub fn prefix(bytes: &[u8]) -> Result<Option<usize>, ()>
+    ensures { (n : _) → result ≡ Ok (Some n) → (3 ≤ n) × (n ≤ length bytes.now) }
+{
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 {
+            if i < 2 || bytes[i] != 1 { return Err(()); }
+            return Ok(Some(i + 1));
+        }
+    }
+    Ok(None)
+}
+
+// Units skips a damaged HEVC header. The first start code must instead
+// lead to the very unit returned. The last read may have only zeros.
+pub fn hevc_read(read: &[u8], unit: Option<&[u8]>) -> bool
+    ensures { (nal : _) → unit ≡ Some nal → result ≡ true → 3 + length nal.now ≤ length read.now }
+{
+    match (prefix(read), unit) {
+        (Ok(None), None) => true,
+        (Ok(Some(start)), Some(data)) => {
+            let rest = read.split_at(start).1;
+            are_bytes(rest);
+            rest.len() >= data.len() && rest.split_at(data.len()).0 == data
+        }
+        _ => false,
+    }
+}
+
+// AVC slices are types 1..5, including the three data partitions. Only 5 is IDR.
+pub fn avc_slice(key: Option<bool>, kind: u8) -> Option<bool>
+    ensures idr { kind ≡ 5 → result ≡ Some true }
+    ensures keep { key ≡ Some true → result ≡ Some true }
+    ensures other { 5 < kind → result ≡ key }
+{
+    if kind == 5 { Some(true) }
+    else if kind >= 1 && kind <= 4 { Some(key.unwrap_or(false)) }
+    else { key }
+}
+
+pub fn hevc_slice(key: Option<bool>, layer: u8, slice: bool, irap: bool) -> Result<Option<bool>, ()>
+    ensures base { (k : _) → result ≡ Ok k → layer ≡ 0 }
+    ensures other { layer ≡ 0 → slice ≡ false → result ≡ Ok key }
+    ensures random_access { layer ≡ 0 → slice ≡ true → irap ≡ true → result ≡ Ok (Some true) }
+{
+    if layer != 0 { return Err(()); }
+    if slice { Ok(Some(irap || key.unwrap_or(false))) } else { Ok(key) }
+}
+
+// An enhancement layer's SPS has no bearing on the base-layer picture.
+pub fn base_sps(kind: u8, layer: u8) -> bool
+    ensures { result ≡ true → (kind ≡ 33) × (layer ≡ 0) }
+{
+    kind == 33 && layer == 0
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Interlace { Woven, PerSample }
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum FieldError { Single, Unknown }
+
+// MF_MT_INTERLACE_MODE. AVC usually negotiates MixedInterlaceOrProgressive.
+// The HEVC decoder can omit this attribute even for field sequences.
+pub fn interlace(mode: Option<u32>) -> Result<Interlace, FieldError>
+    ensures absent { mode ≡ None → result ≡ Ok types.framing-Interlace.PerSample }
+    ensures woven { (m : _) → mode ≡ Some m → 3 ≤ m → m ≤ 4 → result ≡ Ok types.framing-Interlace.Woven }
+    ensures single { (m : _) → mode ≡ Some m → 5 ≤ m → m ≤ 6 → result ≡ Err types.framing-FieldError.Single }
+{
+    match mode.unwrap_or(0) {
+        0 | 2 | 7 => Ok(Interlace::PerSample),
+        3 | 4 => Ok(Interlace::Woven),
+        5 | 6 => Err(FieldError::Single),
+        _ => Err(FieldError::Unknown),
+    }
+}
+
+// A contradiction counts as interlaced. Single fields are half height.
+pub fn picture(mode: Interlace, interlaced: Option<u32>, single: Option<u32>) -> Option<bool>
+    ensures single_field { (m : _) → single ≡ Some m → 0 < m → result ≡ None }
+    ensures woven { result ≡ Some false → mode ≡ types.framing-Interlace.PerSample }
+{
+    if single.unwrap_or(0) != 0 { return None; }
+    Some(mode == Interlace::Woven || interlaced.unwrap_or(0) != 0)
+}
+
+// The HEVC MFT can mark even a field sequence progressive. A base SPS
+// whose VUI cannot be read could conceal that flag.
+pub fn sequence(vui: Result<Option<bool>, ()>) -> Result<(), FieldError>
+    ensures unreadable { (e : _) → vui ≡ Err e → result ≡ Err types.framing-FieldError.Unknown }
+    ensures single { vui ≡ Ok (Some true) → result ≡ Err types.framing-FieldError.Single }
+{
+    match vui {
+        Err(()) => Err(FieldError::Unknown),
+        Ok(Some(true)) => Err(FieldError::Single),
+        Ok(_) => Ok(()),
+    }
+}

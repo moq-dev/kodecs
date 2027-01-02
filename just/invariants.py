@@ -18,13 +18,10 @@ UNCERTIFIED = {
 }
 
 # Rattle crates that never allocate, so their specs/Allows.antt may only say no_more.
-ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv"}
+ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-mediafoundation"}
 
 # Rattle crates that allocate only in the items they name, so their root entry stays no_more.
 ROOT_NO_MORE = {"kodecs-opus", "kodecs-yuv", "rattle/rbsp"}
-
-# FFI crates that have yet to get a Miri gate in quest.toml.
-UNMIRI = {"kodecs-mediafoundation"}
 
 # Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
 # `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.
@@ -176,13 +173,8 @@ def miri_errors(files, tests):
             and f"{crate}/" in task.get("paths", [])
             and task.get("run") == run
         )
-        if crate in UNMIRI:
-            if gate in tests:
-                yield f"{crate}: has [tests.{gate}], so drop it from UNMIRI"
-        elif not gated:
+        if not gated:
             yield f'{crate}: add a [tests.{gate}] gate on {crate}/ that runs "{run}"'
-    for crate in sorted(UNMIRI - set(gates)):
-        yield f"{crate}: is no FFI crate, so drop it from UNMIRI"
 
 
 def dependency_specs(table):

@@ -1,0 +1,104 @@
+//! NV12 buffers and display apertures.
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum LayoutError { Dimensions, TooLarge, Stride, Short }
+
+pub fn packed(w: u32, h: u32, limit: u64) -> Result<u32, LayoutError>
+    ensures { (n : _) → result ≡ Ok n → specs.Packed w h limit n }
+{
+    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 { return Err(LayoutError::Dimensions); }
+    let rows = h.checked_add(h / 2).ok_or(LayoutError::TooLarge)?;
+    let n = w.checked_mul(rows).ok_or(LayoutError::TooLarge)?;
+    if n as u64 > limit { return Err(LayoutError::TooLarge); }
+    Ok(n)
+}
+
+// The last row can omit its padding. Use the caller's isize limit even on 32-bit targets.
+pub fn extent(w: u32, h: u32, stride: u64, limit: u64) -> Result<u64, LayoutError>
+    ensures { (n : _) → result ≡ Ok n → specs.Extent w h stride limit n }
+{
+    packed(w, h, limit)?;
+    if stride < w as u64 { return Err(LayoutError::Stride); }
+    let rows = h as u64 + (h / 2) as u64;
+    let last = (rows - 1).checked_mul(stride).ok_or(LayoutError::TooLarge)?;
+    let end = last.checked_add(w as u64).ok_or(LayoutError::TooLarge)?;
+    if end > limit { return Err(LayoutError::TooLarge); }
+    Ok(end)
+}
+
+pub fn frame(w: u32, h: u32, stride: u64, limit: u64, len: u64) -> Result<(), LayoutError>
+    ensures { (ok : _) → result ≡ Ok ok → (h + h / 2 - 1) * stride + w ≤ len }
+{
+    if extent(w, h, stride, limit)? > len { return Err(LayoutError::Short); }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ApertureError { Outside, Odd }
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Rect { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+
+fn edge(value: i64) -> Result<u32, ApertureError> {
+    u32::try_from(value).map_err(|_| ApertureError::Outside)
+}
+
+pub fn crop(w: u32, h: u32, aperture: Option<(i64, i64, i64, i64)>) -> Result<Rect, ApertureError>
+    ensures fits { (r : _) → result ≡ Ok r → (r.x + r.width ≤ w) × (r.y + r.height ≤ h) }
+    ensures visible { (r : _) → result ≡ Ok r → (0 < r.width) × (0 < r.height) }
+    ensures aligned {
+        (r : _) → result ≡ Ok r →
+        (r.x % 2 ≡ 0) × (r.y % 2 ≡ 0) × (r.width % 2 ≡ 0) × (r.height % 2 ≡ 0)
+    }
+{
+    let (x, y, width, height) = aperture.unwrap_or((0, 0, w as i64, h as i64));
+    let (x, y, width, height) = (edge(x)?, edge(y)?, edge(width)?, edge(height)?);
+    if x as u64 + width as u64 > w as u64 || y as u64 + height as u64 > h as u64 {
+        return Err(ApertureError::Outside);
+    }
+    if x % 2 != 0 || y % 2 != 0 || width % 2 != 0 || height % 2 != 0 { return Err(ApertureError::Odd); }
+    if width == 0 || height == 0 { return Err(ApertureError::Outside); }
+    Ok(Rect { x, y, width, height })
+}
+
+// MF_MT_DEFAULT_STRIDE is signed. Negative strides are bottom-up, which NV12 never is.
+pub fn stride(w: u32, default: Option<u32>) -> Option<u32>
+    ensures absent { default ≡ None → result ≡ Some w }
+    ensures positive { (n : _) → default ≡ Some n → n < 2147483648 → result ≡ Some n }
+    ensures negative { (n : _) → default ≡ Some n → 2147483648 ≤ n → result ≡ None }
+{
+    match default {
+        None => Some(w),
+        Some(n) => if n > 0x7fffffff { None } else { Some(n) },
+    }
+}
+
+// Row intervals in a coded picture. UV starts after all coded luma rows,
+// even when the display aperture excludes the bottom of the picture.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Rows {
+    pub y: u32, pub y_end: u32,
+    pub uv: u32, pub uv_end: u32,
+    pub left: u32, pub right: u32,
+    pub bytes: u32,
+}
+
+pub fn rows(w: u32, h: u32, r: Rect, stride: u64, limit: u64, len: u64) -> Option<Rows>
+    ensures y { (p : _) → result ≡ Some p → (p.y + r.height ≡ p.y_end) × (p.y_end ≤ h) }
+    ensures uv { (p : _) → result ≡ Some p → (p.uv ≡ h + r.y / 2) × (p.uv + r.height / 2 ≡ p.uv_end) × (p.uv_end ≤ h + h / 2) }
+    ensures columns { (p : _) → result ≡ Some p → (p.left + r.width ≡ p.right) × (p.right ≤ w) }
+    ensures size { (p : _) → result ≡ Some p → specs.Packed r.width r.height limit p.bytes }
+{
+    let least = extent(w, h, stride, limit).ok()?;
+    // At most one row's padding can be missing. Avoid multiplying a huge
+    // stride by the full row count.
+    if len < least || len - least > stride - w as u64 { return None; }
+    let bytes = packed(r.width, r.height, limit).ok()?;
+    let right = r.x.checked_add(r.width)?;
+    let y_end = r.y.checked_add(r.height)?;
+    if right > w || y_end > h || r.x % 2 != 0 || r.y % 2 != 0 { return None; }
+    let uv = h.checked_add(r.y / 2)?;
+    let uv_end = uv.checked_add(r.height / 2)?;
+    if uv_end as u64 > h as u64 + (h / 2) as u64 { return None; }
+    Some(Rows { y: r.y, y_end, uv, uv_end, left: r.x, right, bytes })
+}

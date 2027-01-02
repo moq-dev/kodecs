@@ -726,7 +726,7 @@ miri-crates *crates:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [[ $# -eq 0 ]]; then
-		set -- kodecs-alsa kodecs-mediacodec kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc \
+		set -- kodecs-alsa kodecs-mediacodec kodecs-mediafoundation kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc \
 			kodecs-videotoolbox kodecs-vkvideo \
 			kodecs-aac kodecs-aec kodecs-flv kodecs-h264 kodecs-h265 kodecs-mp4 kodecs-mpegts \
 			kodecs-opus kodecs-rbsp kodecs-rtmp kodecs-rtsp kodecs-srt kodecs-webrtc kodecs-yuv
@@ -741,7 +741,7 @@ miri-crates *crates:
 			kodecs-alsa) targets+=("${widths[@]}") ;;
 			kodecs-mediacodec | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc | \
 				kodecs-videotoolbox | kodecs-vkvideo) ;;
-			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mp4 | kodecs-mpegts | \
+			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
 				kodecs-opus | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
@@ -932,6 +932,11 @@ miri-crates *crates:
 				# reads its inputs from disk. Give the slow fault sweep its own shard.
 				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-alsa --lib -- every_call_can_fail
 				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-alsa -- --skip every_call_can_fail
+				;;
+			kodecs-mediafoundation)
+				# Replay seeds and on-disk regressions. The synthetic sweep takes over
+				# nine minutes per width under Miri and runs in the native gate.
+				MIRIFLAGS=-Zmiri-disable-isolation rattle kodecs-mediafoundation --lib -- --skip fuzz_target_holds
 				;;
 			# Miri runs a binary's tests one at a time, so split them.
 			kodecs-mediacodec)

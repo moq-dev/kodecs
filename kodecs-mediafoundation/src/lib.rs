@@ -9,6 +9,8 @@
 
 use std::num::NonZeroU32;
 
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
 #[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
 pub mod fuzz;
@@ -133,12 +135,10 @@ impl FrameRate {
 	/// Start of frame `index` in Media Foundation's 100 ns ticks, rounding down
 	/// after scaling so fractional rates do not drift.
 	fn timestamp(self, index: u64) -> Result<i64, Error> {
-		let ticks = 10_000_000 * u128::from(self.denominator.get());
-		if ticks < u128::from(self.numerator.get()) {
-			return Err(Error::Invalid("frame duration below one tick"));
-		}
-		i64::try_from(ticks * u128::from(index) / u128::from(self.numerator.get()))
-			.map_err(|_| Error::Invalid("timestamp overflow"))
+		api::timestamp(self.numerator.get(), self.denominator.get(), index).map_err(|error| match error {
+			api::ClockError::Subtick => Error::Invalid("frame duration below one tick"),
+			api::ClockError::Overflow => Error::Invalid("timestamp overflow"),
+		})
 	}
 }
 
@@ -195,44 +195,31 @@ impl Config {
 	pub fn validate(&self) -> Result<(), Error> {
 		nv12_len(self.width.get(), self.height.get())?;
 		self.framerate.timestamp(1)?;
-		if [self.min_qp, self.max_qp].into_iter().flatten().any(|qp| qp > 51)
-			|| matches!((self.min_qp, self.max_qp), (Some(min), Some(max)) if min > max)
-		{
+		if !api::qp_bounds(self.min_qp, self.max_qp) {
 			return Err(Error::Invalid("expected ordered QP bounds in 0..=51"));
 		}
 		Ok(())
 	}
 }
 
-fn nv12_len(width: u32, height: u32) -> Result<usize, Error> {
-	if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-		return Err(Error::Invalid("NV12 requires positive even dimensions"));
-	}
-	// MFCreateMemoryBuffer takes a DWORD. Rust slices also fit in isize.
-	width
-		.checked_mul(
-			height
-				.checked_add(height / 2)
-				.ok_or(Error::Invalid("NV12 frame too large"))?,
-		)
-		.filter(|&n| n as usize <= isize::MAX as usize)
-		.map(|n| n as usize)
-		.ok_or(Error::Invalid("NV12 frame too large"))
+const SLICE_LIMIT: u64 = isize::MAX as u64;
+
+fn layout_error(error: api::LayoutError) -> Error {
+	Error::Invalid(match error {
+		api::LayoutError::Dimensions => "NV12 requires positive even dimensions",
+		api::LayoutError::TooLarge => "NV12 frame too large",
+		api::LayoutError::Stride => "NV12 stride below the width",
+		api::LayoutError::Short => "NV12 rows do not fit the supplied buffer",
+	})
 }
 
-/// Bytes from the start of an NV12 picture to the end of its last row, whose
-/// padding may be missing. At most `isize::MAX`, so a slice or offset can span it.
+fn nv12_len(width: u32, height: u32) -> Result<usize, Error> {
+	Ok(api::packed(width, height, SLICE_LIMIT).map_err(layout_error)? as usize)
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn nv12_extent(width: u32, height: u32, stride: usize) -> Result<usize, Error> {
-	let packed = nv12_len(width, height)?;
-	let width = width as usize;
-	if stride < width {
-		return Err(Error::Invalid("NV12 stride below the width"));
-	}
-	stride
-		.checked_mul(packed / width - 1)
-		.and_then(|len| len.checked_add(width))
-		.filter(|&len| len <= isize::MAX as usize)
-		.ok_or(Error::Invalid("NV12 frame too large"))
+	Ok(api::extent(width, height, stride as u64, SLICE_LIMIT).map_err(layout_error)? as usize)
 }
 
 /// A borrowed NV12 picture: `height` rows of Y, then `height / 2` rows of
@@ -252,10 +239,14 @@ pub struct Nv12Frame<'a> {
 impl Nv12Frame<'_> {
 	/// Check that the size is even and every row fits the data.
 	pub fn validate(self) -> Result<(), Error> {
-		if self.data.len() < nv12_extent(self.width.get(), self.height.get(), self.stride)? {
-			return Err(Error::Invalid("NV12 rows do not fit the supplied buffer"));
-		}
-		Ok(())
+		api::frame(
+			self.width.get(),
+			self.height.get(),
+			self.stride as u64,
+			SLICE_LIMIT,
+			self.data.len() as u64,
+		)
+		.map_err(layout_error)
 	}
 }
 

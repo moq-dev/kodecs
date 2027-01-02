@@ -19,3 +19,15 @@ back unchanged. Sessions block and stay on the thread that opened them,
 which must not be in a single-threaded COM apartment, such as a window's.
 
 Other targets compile only the configuration types.
+
+## Building
+
+The published crate includes the Rust generated from the Rattle policy core.
+It builds offline with plain Cargo once dependencies are cached. Git builds
+use Python 3.11+ and the workspace's pinned `snek` to fetch verified MIR or
+use a locally proven copy. Run `nix develop --command just rattle-check`
+before building from Git. For Windows, see the repository's Git Bash setup.
+
+The generated Rust requires matching alignment for `u64` and `f64` (4 or 8
+bytes on 32-bit, 8 bytes on 64-bit). 32-bit x86 requires SSE2. Linux runs
+the portable policy tests under Miri for x86-64 and Armv7.

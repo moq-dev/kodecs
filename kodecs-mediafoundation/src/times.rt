@@ -1,0 +1,100 @@
+//! Pair echoed MFT sample times with the caller's timestamps. AVC and HEVC
+//! can hold 16 pictures. Keep the existing 256-entry window to bound inputs
+//! with no picture. A byte index wraps exactly at the window's end.
+
+#[derive(Drop)]
+pub struct Timestamps {
+    slots: [(i64, u64); 256],
+    head: u8,
+    len: usize,
+    ghost bounded: { len ≤ 256 },
+}
+
+impl Timestamps {
+    pub fn new() -> Timestamps
+        ensures { result.len ≡ 0 }
+    {
+        Timestamps { slots: [(0, 0); 256], head: 0, len: 0 }
+    }
+
+    fn slot(&self, offset: usize) -> usize
+        ensures { result < 256 }
+    {
+        self.head.wrapping_add((offset % 256) as u8) as usize
+    }
+
+    pub fn submit(&mut self, sample: i64, timestamp: u64)
+        ensures { self.new.len ≡ min 256 (self.old.len + 1) }
+    {
+        let at = self.slot(self.len);
+        self.slots[at] = (sample, timestamp);
+        if self.len == 256 {
+            self.head = self.head.wrapping_add(1);
+        } else {
+            self.len += 1;
+        }
+    }
+
+    fn find(&self, sample: i64) -> Option<usize>
+        ensures { (i : _) → result ≡ Some i → i < self.now.len }
+    {
+        for i in 0..self.len {
+            if self.slots[self.slot(i)].0 == sample { return Some(i); }
+        }
+        None
+    }
+
+    pub fn contains(&self, sample: i64) -> bool
+        ensures { result ≡ true → 0 < self.now.len }
+    {
+        self.find(sample).is_some()
+    }
+
+    // A missing or unknown time takes the oldest picture.
+    pub fn take(&mut self, sample: Option<i64>) -> Option<u64>
+        ensures removed { self.new.len ≡ self.old.len - 1 }
+        ensures empty { result ≡ None → self.old.len ≡ 0 }
+    {
+        if self.len == 0 { return None; }
+        let mut i = match sample {
+            Some(time) => self.find(time).unwrap_or(0),
+            None => 0,
+        };
+        let timestamp = self.slots[self.slot(i)].1;
+        'shift: while i > 0 {
+            let to = self.slot(i);
+            self.slots[to] = self.slots[self.slot(i - 1)];
+            i -= 1;
+        }
+        self.head = self.head.wrapping_add(1);
+        self.len -= 1;
+        Some(timestamp)
+    }
+
+    // No later output can be shown before this decode time. Ignore a clock
+    // that would have the picture decoding after it is shown.
+    pub fn prune(&mut self, shown: i64, decoded: i64)
+        ensures monotone { self.new.len ≤ self.old.len }
+        ensures invalid { shown <ℤ decoded → self.new ≡ self.old }
+    {
+        if decoded > shown { return; }
+        let mut kept = 0usize;
+        let mut i = 0usize;
+        'retain: while i < self.len {
+            let pair = self.slots[self.slot(i)];
+            i += 1;
+            if pair.0 >= decoded {
+                let at = self.slot(kept);
+                self.slots[at] = pair;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    pub fn clear(&mut self)
+        ensures { self.new.len ≡ 0 }
+    {
+        self.len = 0;
+    }
+}

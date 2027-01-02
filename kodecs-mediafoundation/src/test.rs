@@ -96,7 +96,7 @@ fn a_low_bitrate_keeps_the_rate_buffer_floor() {
 	let buffer = |current, target| {
 		let previous = buffer_bytes(nz(current), rate, floor);
 		retune(Mode::Cbr, nz(current), nz(target), Some(previous), rate, floor)
-			.into_iter()
+			.iter()
 			.find(|write| write.knob == Knob::Buffer)
 			.map(|write| (write.previous.get(), write.value.get()))
 	};
@@ -108,7 +108,7 @@ fn a_low_bitrate_keeps_the_rate_buffer_floor() {
 /// The knobs a change from 2.4 Mbps writes, checking each value and its undo.
 fn retuned(mode: Mode, target: u32, buffer: Option<NonZeroU32>) -> Vec<Knob> {
 	let writes = retune(mode, nz(2_400_000), nz(target), buffer, fps(30, 1), nz(1));
-	for write in &writes {
+	for write in writes.iter() {
 		let expected = match write.knob {
 			Knob::Mean | Knob::Peak => (nz(target), nz(2_400_000)),
 			Knob::Buffer => (nz(target / 80), buffer.unwrap()),
@@ -514,4 +514,136 @@ fn fractional_rates_do_not_drift() {
 	// 30000 frames last exactly 1001 seconds.
 	assert_eq!(ntsc.timestamp(30_000), Ok(10_010_000_000));
 	assert!(ntsc.timestamp(u64::MAX).is_err());
+}
+
+#[test]
+fn unwind_safe() {
+	fn check<T: std::panic::RefUnwindSafe>() {}
+	check::<Config>();
+	check::<Nv12Frame<'_>>();
+	check::<EncodedFrame>();
+	check::<Error>();
+	check::<Timestamps>();
+}
+
+// Keep the pre-port checked arithmetic as an oracle. In particular, the DWORD
+// limit still applies when the host can address more than four gigabytes.
+fn extent_oracle(w: u32, h: u32, stride: usize) -> Result<usize, Error> {
+	if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+		return Err(Error::Invalid("NV12 requires positive even dimensions"));
+	}
+	let large = Error::Invalid("NV12 frame too large");
+	let packed = w
+		.checked_mul(h.checked_add(h / 2).ok_or(large)?)
+		.filter(|&len| len as usize <= isize::MAX as usize)
+		.ok_or(large)?;
+	let width = w as usize;
+	if stride < width {
+		return Err(Error::Invalid("NV12 stride below the width"));
+	}
+	stride
+		.checked_mul(packed as usize / width - 1)
+		.and_then(|len| len.checked_add(width))
+		.filter(|&len| len <= isize::MAX as usize)
+		.ok_or(large)
+}
+
+#[test]
+fn nv12_matches_checked_arithmetic_at_both_limits() {
+	for w in [0, 1, 2, 65536, 1 << 30, u32::MAX - 1] {
+		for h in [0, 2, 3, 21844, 21846, 43690, 43692, u32::MAX - 1] {
+			for stride in [1, w as usize, isize::MAX as usize / 2, usize::MAX] {
+				assert_eq!(
+					nv12_extent(w, h, stride),
+					extent_oracle(w, h, stride),
+					"{w} x {h} at {stride}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn clock_and_buffer_match_wide_arithmetic() {
+	for (num, den) in [
+		(1, 1),
+		(1, u32::MAX),
+		(30000, 1001),
+		(10_000_000, 1),
+		(10_000_001, 1),
+		(u32::MAX, u32::MAX),
+	] {
+		let rate = fps(num, den);
+		let (num, den) = (u128::from(num), u128::from(den));
+		for index in [0, 1, 30_000, i64::MAX as u64, u64::MAX] {
+			let ticks = 10_000_000 * den;
+			let expected = if ticks < num {
+				Err(Error::Invalid("frame duration below one tick"))
+			} else {
+				i64::try_from(ticks * u128::from(index) / num).map_err(|_| Error::Invalid("timestamp overflow"))
+			};
+			assert_eq!(rate.timestamp(index), expected);
+		}
+		for bitrate in [1, 2_400_000, u32::MAX] {
+			let bits = u128::from(bitrate) * den;
+			for floor in [1, 230_400, u32::MAX] {
+				let expected = u32::try_from(3 * bits / (8 * num)).unwrap_or(u32::MAX).max(floor);
+				assert_eq!(buffer_bytes(nz(bitrate), rate, nz(floor)), nz(expected));
+				assert_eq!(
+					holds_picture(nz(floor), nz(bitrate), rate),
+					bits <= 8 * u128::from(floor) * num
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn wrapped_timestamps_match_submission_order() {
+	// Wrap with duplicate, non-monotone and negative times, remove a middle
+	// entry and compact across the physical boundary.
+	let mut stamps = Timestamps::default();
+	let mut model = std::collections::VecDeque::new();
+	for timestamp in 0..300u64 {
+		let time = (timestamp % 97) as i64 - 48;
+		stamps.submit(time, timestamp);
+		if model.len() == 256 {
+			model.pop_front();
+		}
+		model.push_back((time, timestamp));
+	}
+	for sample in [Some(2), Some(-48), Some(i64::MAX), None] {
+		let i = sample
+			.and_then(|s| model.iter().position(|&(time, _)| time == s))
+			.unwrap_or(0);
+		assert_eq!(stamps.take(sample), model.remove(i).map(|(_, stamp)| stamp));
+	}
+	stamps.prune(40, -5);
+	model.retain(|&(time, _)| time >= -5);
+	for (_, expected) in model {
+		assert_eq!(stamps.take(None), Some(expected));
+	}
+	assert_eq!(stamps.take(None), None);
+}
+
+#[test]
+fn slice_classification_matches_the_codec_headers() {
+	use kodecs_h264::NaluType;
+	for kind in 0..32 {
+		let expected = match NaluType::new(kind) {
+			NaluType::SliceIdr => Some(true),
+			NaluType::Slice | NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => Some(false),
+			_ => None,
+		};
+		assert_eq!(api::avc_slice(None, kind), expected);
+		assert_eq!(api::avc_slice(Some(true), kind), Some(true));
+	}
+	for kind in 0..64 {
+		let bytes = [0, 0, 1, kind << 1, 1, 1];
+		let nal = kodecs_h265::Nalu::new(&bytes[3..], bytes.len()).unwrap();
+		assert_eq!(
+			is_keyframe(Codec::H265, &bytes).ok(),
+			nal.is_slice().then(|| nal.is_irap())
+		);
+	}
 }

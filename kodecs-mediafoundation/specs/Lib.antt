@@ -1,0 +1,17 @@
+pub mod Allows
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌≡◌, ◌≤◌, ◌<◌, min, max
+
+-- An NV12 row of interleaved UV spans the same width as one Y row.
+-- Both MF's DWORD and the target Rust slice must hold the packed picture.
+abbrev pub Packed : (w h limit n : ℕ) → Type 0
+Packed w h limit n =
+    (0 < w) × (0 < h) × (w % 2 ≡ 0) × (h % 2 ≡ 0) ×
+    (n ≡ w * (h + h / 2)) × (n ≤ 4294967295) × (n ≤ limit)
+
+abbrev pub Extent : (w h stride limit n : ℕ) → Type 0
+Extent w h stride limit n =
+    (w ≤ stride) × (n ≡ (h + h / 2 - 1) * stride + w) × (n ≤ limit)
+
+-- Three average pictures, in bytes, clipped to the vendor floor and the MFT property.
+abbrev pub buffer : (rate num den floor : ℕ) → ℕ
+buffer rate num den floor = max floor (min 4294967295 (rate * 3 * den / (8 * num)))

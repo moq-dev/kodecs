@@ -1,0 +1,35 @@
+[rs]
+no-interp-reason = "Cargo and two-width Miri compare the typed policy to Rust models and shared codec parsers."
+test-32bit = true
+targets = ["host", "asan", "armv7"]
+exports = [
+  "kodecs_mediafoundation::framing::prefix",
+  "kodecs_mediafoundation::framing::hevc_read",
+  "kodecs_mediafoundation::framing::avc_slice",
+  "kodecs_mediafoundation::framing::hevc_slice",
+  "kodecs_mediafoundation::framing::base_sps",
+  "kodecs_mediafoundation::framing::interlace",
+  "kodecs_mediafoundation::framing::picture",
+  "kodecs_mediafoundation::framing::sequence",
+  "kodecs_mediafoundation::picture::packed",
+  "kodecs_mediafoundation::picture::extent",
+  "kodecs_mediafoundation::picture::frame",
+  "kodecs_mediafoundation::picture::crop",
+  "kodecs_mediafoundation::picture::stride",
+  "kodecs_mediafoundation::picture::rows",
+  "kodecs_mediafoundation::rate::timestamp",
+  "kodecs_mediafoundation::rate::qp_bounds",
+  "kodecs_mediafoundation::rate::accepts_qp",
+  "kodecs_mediafoundation::rate::select_mode",
+  "kodecs_mediafoundation::rate::buffer_floor",
+  "kodecs_mediafoundation::rate::buffer_bytes",
+  "kodecs_mediafoundation::rate::holds_picture",
+  "kodecs_mediafoundation::rate::retune",
+  "kodecs_mediafoundation::rate::rollback",
+  "kodecs_mediafoundation::times::impl-Timestamps::new",
+  "kodecs_mediafoundation::times::impl-Timestamps::submit",
+  "kodecs_mediafoundation::times::impl-Timestamps::contains",
+  "kodecs_mediafoundation::times::impl-Timestamps::take",
+  "kodecs_mediafoundation::times::impl-Timestamps::prune",
+  "kodecs_mediafoundation::times::impl-Timestamps::clear",
+]

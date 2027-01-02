@@ -54,10 +54,6 @@ with a zero-dependency raw/opaque COM pointer interop type is an intentional
 - linux - run `just rattle-prove`, `just ci`, and `just rattle-package kodecs-mediafoundation`.
 - windows - run live Media Foundation + D3D11 hardware H.264/H.265 tests.
 
-## Required
-
-- [kodecs-mediafoundation-core](/quest/m2/hw-portable-cores/kodecs-mediafoundation-core.md) - extracts portable framing/policy/validation into `.rt` first
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`extern "system"` / Win64 ABI + indirect COM vtable `extern "system" fn` calls) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (multi-OS `#[cfg(target_os = "windows")]` + `LoadLibraryW`/`GetProcAddress`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`
