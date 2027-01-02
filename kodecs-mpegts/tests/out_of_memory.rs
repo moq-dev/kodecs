@@ -1,6 +1,6 @@
-//! The core reports an allocation the system refuses. The shells' own still abort, so each case refuses
-//! the first one of a call that starts in the core. Refusing them needs the whole binary, hence a test of
-//! its own.
+//! Refuse a core allocation on the calling thread. The Rust shells still use ordinary collections,
+//! so target either the first allocation in a call or the one that builds a PAT. The allocator
+//! applies to the whole binary, hence a test of its own.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -10,30 +10,51 @@ use std::time::{Duration, Instant};
 use kodecs_mpegts::Error;
 use kodecs_mpegts::demux::Demux;
 use kodecs_mpegts::health::Continuation;
-use kodecs_mpegts::packet::{Pid, VersionNumber};
+use kodecs_mpegts::packet::{PatReader, Pid, SectionReassembler, VersionNumber};
 use kodecs_mpegts::pes::{Carriage, Header, Pes, Sections, Staging};
 use kodecs_mpegts::psi::{self, Association, Es, Pat, PatUpdate, Pmt};
 use kodecs_mpegts::release_clock::{self, Clock};
 use kodecs_mpegts::schedule::{self, Psi, Schedule, Si, Tables, Timing, Unit};
+use kodecs_mpegts::step::{Routes, Step, Steps, Verdict};
 use kodecs_mpegts::video::{Assembly, Codec};
 use kodecs_mpegts::write::{NULL_PACKET, PesUnit, pes_packets, section_packets, whole_pes_packets};
 
+#[derive(Clone, Copy)]
+enum Refuse {
+	Next,
+	// The core reserves exactly one [program number, PID] for our single-program PAT.
+	Program,
+}
+
 thread_local! {
-	/// Refuse the next allocation of this thread. `const`, so the allocator reads it without allocating.
-	static REFUSE: Cell<bool> = const { Cell::new(false) };
+	/// Refuse the next matching allocation of this thread. `const`, so the allocator reads it without allocating.
+	static REFUSE: Cell<Option<Refuse>> = const { Cell::new(None) };
 }
 
 struct Refusing;
 
-fn refused() -> bool {
+fn refused(size: usize, align: usize) -> bool {
 	// `try_with`, because TLS is unavailable while a thread is being torn down.
-	REFUSE.try_with(|refuse| refuse.replace(false)).unwrap_or(false)
+	REFUSE
+		.try_with(|refuse| {
+			let program = Layout::new::<[u16; 2]>();
+			let matches = match refuse.get() {
+				Some(Refuse::Next) => true,
+				Some(Refuse::Program) => size == program.size() && align == program.align(),
+				None => false,
+			};
+			if matches {
+				refuse.set(None);
+			}
+			matches
+		})
+		.unwrap_or(false)
 }
 
 // SAFETY: every call forwards to the system allocator unchanged or fails with null, as the contract allows.
 unsafe impl GlobalAlloc for Refusing {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-		if refused() {
+		if refused(layout.size(), layout.align()) {
 			return std::ptr::null_mut();
 		}
 		// SAFETY: forwards the caller's contract to the system allocator.
@@ -41,7 +62,7 @@ unsafe impl GlobalAlloc for Refusing {
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-		if refused() {
+		if refused(size, layout.align()) {
 			return std::ptr::null_mut();
 		}
 		// SAFETY: forwards the caller's contract to the system allocator.
@@ -59,9 +80,13 @@ static ALLOCATOR: Refusing = Refusing;
 
 /// What `f` returns when its first allocation fails.
 fn starved<R>(f: impl FnOnce() -> R) -> R {
-	REFUSE.set(true);
+	refusing(Refuse::Next, f)
+}
+
+fn refusing<R>(matches: Refuse, f: impl FnOnce() -> R) -> R {
+	REFUSE.set(Some(matches));
 	let result = f();
-	assert!(!REFUSE.replace(false), "nothing was allocated");
+	assert!(REFUSE.take().is_none(), "nothing was allocated");
 	result
 }
 
@@ -130,6 +155,43 @@ fn sections_report_it() {
 		Err(Error::OutOfMemory)
 	));
 	assert_eq!(Error::OutOfMemory.to_string(), "out of memory");
+}
+
+/// A failed section never appends any bytes, and a failed PAT still counts as new on retry.
+#[test]
+fn public_readers_report_oom_and_retry() {
+	let tables = tables();
+	let packet = tables.first_chunk::<188>().unwrap();
+	let mut reader = SectionReassembler::default();
+	let mut sections = vec![vec![7]];
+	assert!(matches!(
+		starved(|| reader.push(packet, Continuation::Contiguous, &mut sections)),
+		Err(Error::OutOfMemory)
+	));
+	assert_eq!(sections, [vec![7]]);
+	reader.push(packet, Continuation::Contiguous, &mut sections).unwrap();
+	assert_eq!(sections[1], psi::encode_pat(&pat(), version()).unwrap());
+
+	let mut reader = PatReader::default();
+	let mut push = || reader.push(packet, Continuation::Contiguous, &mut 0);
+	assert!(matches!(refusing(Refuse::Program, &mut push), Err(Error::OutOfMemory)));
+	assert_eq!(push().unwrap(), Some(PatUpdate::Changed(pat())));
+
+	let mut demux = Demux::default();
+	demux.push(&tables, Instant::now().into());
+	let mut steps = Steps::default();
+	let listed = std::collections::HashMap::new();
+	let mut routes = Routes::new(&listed, &|_| false);
+	routes.identity = Some((2, 1));
+	let mut judge = || steps.judge(&demux, &routes);
+	assert!(matches!(refusing(Refuse::Program, &mut judge), Err(Error::OutOfMemory)));
+	assert_eq!(
+		judge().unwrap(),
+		Verdict::Restart(Step::Identity {
+			transport_stream_id: 1,
+			program_number: 1
+		})
+	);
 }
 
 /// A PAT only partly followed says nothing certain of the packets behind it.
@@ -217,7 +279,6 @@ fn a_release_clock_reads_its_tables_again() {
 	let mut clock = Clock::<()>::default();
 	clock.declare(None, Some(2)).unwrap();
 	let input = |packets: Vec<u8>| release_clock::Input::new(packets.into(), Instant::now(), ());
-	// The first packet on a PID also grows the shell's maps.
 	clock.push(input(tables())).unwrap();
 	// A PAT whose reading shows: the clock refuses the PID it gives program 2.
 	let refused = Pat {
@@ -234,6 +295,179 @@ fn a_release_clock_reads_its_tables_again() {
 	let frame = input(packets.clone());
 	assert!(matches!(starved(|| clock.push(frame)), Err(Error::OutOfMemory)));
 	assert!(matches!(clock.push(input(packets)), Err(Error::Malformed(_))));
+}
+
+/// One fragment on PID 0. Adaptation stuffing keeps the section split exactly at the chosen byte.
+fn fragment(cc: u8, start: bool, payload: &[u8]) -> [u8; 188] {
+	let mut packet = [0xff; 188];
+	packet[..6].copy_from_slice(&[0x47, u8::from(start) << 6, 0, 0x30 | cc, (183 - payload.len()) as u8, 0]);
+	packet[188 - payload.len()..].copy_from_slice(payload);
+	packet
+}
+
+/// Losing a prefix held from the previous read leaves the PMT and PCR undiscovered.
+fn retry_probe(first: Vec<u8>, mut rest: Vec<u8>) {
+	use kodecs_mpegts::write::adaptation_packet;
+	rest.extend(adaptation_packet(pid(VIDEO), Some(0)));
+	rest.extend(adaptation_packet(pid(VIDEO), Some(270_000)));
+	let now = Instant::now();
+	let input = || release_clock::Input::new(rest.clone().into(), now, 2);
+	let run = |fail| {
+		let mut clock = Clock::default();
+		clock
+			.push(release_clock::Input::new(first.clone().into(), now, 1))
+			.unwrap();
+		if fail {
+			let frame = input();
+			let result = refusing(Refuse::Program, || clock.push(frame));
+			assert!(matches!(result, Err(Error::OutOfMemory)));
+			assert_eq!(clock.held().collect::<Vec<_>>(), [(None, &first[..])]);
+		}
+		clock.push(input()).unwrap();
+		let mut runs = Vec::new();
+		while let Some(run) = clock.next(false).unwrap() {
+			runs.push((run.payload, run.timestamp, run.pcr_pid, run.attached));
+		}
+		runs
+	};
+	let expected = run(false);
+	assert_eq!(expected.first().unwrap().2, Some(pid(VIDEO)));
+	assert_eq!(run(true), expected);
+}
+
+#[test]
+fn a_release_clock_retries_a_split_pat() {
+	let section = psi::encode_pat(&pat(), version()).unwrap();
+	let first = fragment(0, true, &[&[0][..], &section[..8]].concat());
+	// Only the third packet completes the PAT and allocates its program.
+	let mut rest = [
+		fragment(1, false, &section[8..10]),
+		fragment(2, false, &section[10..12]),
+		fragment(3, false, &section[12..]),
+	]
+	.concat();
+	rest.extend_from_slice(&tables()[188..]);
+	retry_probe(first.to_vec(), rest);
+}
+
+#[test]
+fn a_release_clock_retries_a_split_pmt() {
+	let section = psi::encode_pmt(&pmt(), version()).unwrap();
+	let pmt_fragment = |cc, start, data: &[u8]| {
+		let mut packet = fragment(cc, start, data);
+		packet[2] = PMT as u8;
+		packet
+	};
+	let mut first = tables()[..188].to_vec();
+	first.extend(pmt_fragment(0, true, &[&[0][..], &section[..8]].concat()));
+	// Advance the PMT twice before the next PAT version runs out of memory.
+	let mut rest = [
+		pmt_fragment(1, false, &section[8..10]),
+		pmt_fragment(2, false, &section[10..12]),
+	]
+	.concat();
+	let new = psi::encode_pat(&pat(), VersionNumber::from_u8(1).unwrap()).unwrap();
+	rest.extend(fragment(1, true, &[&[0][..], &new].concat()));
+	rest.extend(pmt_fragment(3, false, &section[12..]));
+	retry_probe(first, rest);
+}
+
+/// The pointer field finishes a valid section only if the reader bridges a counter gap.
+/// Even when retry sees a fresh counter, the lost prefix must already be gone.
+#[test]
+fn a_gap_survives_a_refused_packet() {
+	let section = psi::encode_pat(&pat(), version()).unwrap();
+	let first = fragment(0, true, &[&[0][..], &section[..8]].concat());
+	let next = fragment(2, true, &[&[8][..], &section[8..], &section].concat());
+	let mut reader = Sections::new(Arc::default());
+	assert!(
+		reader
+			.push(&first, Continuation::Contiguous, 0, None)
+			.unwrap()
+			.is_empty()
+	);
+	assert!(matches!(
+		starved(|| reader.push(&next, Continuation::Broken, 188, None)),
+		Err(Error::OutOfMemory)
+	));
+	let completed = reader.push(&next, Continuation::Contiguous, 188, None).unwrap();
+	assert_eq!(completed.len(), 1);
+	assert_eq!(completed[0].data(), &section[..]);
+}
+
+/// A retransmission is still a duplicate on retry. Counting its bytes twice would
+/// spoil the new PAT's CRC and leave the clock waiting on the old PCR PID.
+#[test]
+fn a_release_clock_retries_a_duplicate_pat_fragment() {
+	use kodecs_mpegts::write::adaptation_packet;
+	let mut next_pat = pat();
+	let next_pid = pid(PMT + 1);
+	next_pat.programs[0].pmt_pid = next_pid;
+	let section = psi::encode_pat(&next_pat, VersionNumber::from_u8(1).unwrap()).unwrap();
+	let first = fragment(1, true, &[&[0][..], &section[..8]].concat());
+	let middle = fragment(2, false, &section[8..12]);
+	let last = fragment(3, false, &section[12..]);
+	let mut next_pmt = pmt();
+	let clock_pid = pid(VIDEO + 1);
+	next_pmt.pcr_pid = Some(clock_pid);
+	let mut rest = [middle, last].concat();
+	section_packets(
+		&mut rest,
+		next_pid,
+		&psi::encode_pmt(&next_pmt, version()).unwrap(),
+		false,
+	)
+	.unwrap();
+	rest.extend(adaptation_packet(clock_pid, Some(0)));
+	rest.extend(adaptation_packet(clock_pid, Some(270_000)));
+	let input = |bytes: Vec<u8>| release_clock::Input::new(bytes.into(), Instant::now(), ());
+	let read = |fail| {
+		let mut clock = Clock::default();
+		clock
+			.push(input([tables(), first.to_vec(), middle.to_vec()].concat()))
+			.unwrap();
+		assert!(clock.next(false).unwrap().is_none());
+		clock.push(input(rest.clone())).unwrap();
+		if fail {
+			assert!(matches!(starved(|| clock.next(false)), Err(Error::OutOfMemory)));
+		}
+		let mut runs = Vec::new();
+		while let Some(run) = clock.next(false).unwrap() {
+			runs.push((run.payload, run.timestamp, run.pcr_pid));
+		}
+		runs
+	};
+	let expected = read(false);
+	assert_eq!(expected.last().unwrap().2, Some(clock_pid));
+	assert_eq!(read(true), expected);
+}
+
+/// If the old prefix survives the gap, the pointer on retry would complete a PAT
+/// naming the null PID and reject the read.
+#[test]
+fn a_release_clock_never_bridges_a_gap_on_retry() {
+	let mut invalid = pat();
+	invalid.programs[0].pmt_pid = Pid::NULL;
+	let section = psi::encode_pat(&invalid, VersionNumber::from_u8(1).unwrap()).unwrap();
+	let partial = fragment(1, true, &[&[0][..], &section[..8]].concat());
+	// The fresh section allocates, but its table ID doesn't change the PAT.
+	let other = psi::encode_pmt(&pmt(), version()).unwrap();
+	let packet = |cc| fragment(cc, true, &[&[8][..], &section[8..], &other].concat());
+	let input = |bytes: Vec<u8>| release_clock::Input::new(bytes.into(), Instant::now(), ());
+	let mut clock = Clock::default();
+	clock.push(input([tables(), partial.to_vec()].concat())).unwrap();
+	assert!(clock.next(false).unwrap().is_none());
+	clock.push(input(packet(3).to_vec())).unwrap();
+	assert!(matches!(starved(|| clock.next(false)), Err(Error::OutOfMemory)));
+	assert!(clock.next(false).unwrap().is_none());
+
+	// With the adjacent counter the very same bytes do finish the invalid PAT.
+	clock
+		.push(input(
+			[fragment(4, true, &[&[0][..], &section[..8]].concat()), packet(5)].concat(),
+		))
+		.unwrap();
+	assert!(matches!(clock.next(false), Err(Error::Malformed(_))));
 }
 
 #[test]

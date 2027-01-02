@@ -1,7 +1,5 @@
-//! The writers, the section reader and the stream matching against slower references, written with
-//! growing vectors, maps and plain slices instead of the core's packets, offsets and bit sets.
+//! The writers and section reader against independent references using growing vectors and plain slices.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use proptest::collection::vec;
@@ -10,7 +8,7 @@ use proptest::prelude::*;
 use crate::clock::{Pcr, ProgramClock, Span};
 use crate::error::{ensure, malformed};
 use crate::health::Continuation;
-use crate::packet::{Listing, Payload, Pid, SectionReassembler, payload};
+use crate::packet::{Payload, Pid, SectionReassembler, payload};
 use crate::write::{self, PesUnit};
 use crate::{Result, psi};
 
@@ -213,28 +211,6 @@ fn rebase(pes: &mut [u8], offset: i128) {
 	}
 }
 
-fn matching(old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>) -> HashMap<Pid, Pid> {
-	let removed: Vec<_> = old
-		.iter()
-		.filter(|(pid, listing)| new.get(pid) != Some(listing))
-		.collect();
-	let added: Vec<_> = new
-		.iter()
-		.filter(|(pid, listing)| old.get(pid) != Some(listing))
-		.collect();
-	new.iter()
-		.filter_map(|(pid, listing)| {
-			if old.get(pid) == Some(listing) {
-				return Some((*pid, *pid));
-			}
-			let mut candidates = removed.iter().filter(|(_, entry)| *entry == listing);
-			let (from, _) = candidates.next()?;
-			(candidates.next().is_none() && added.iter().filter(|(_, entry)| *entry == listing).count() == 1)
-				.then_some((*pid, **from))
-		})
-		.collect()
-}
-
 /// What a packet does to the section begun.
 enum Take {
 	Nothing,
@@ -432,14 +408,6 @@ fn same<T: PartialEq + std::fmt::Debug>(got: Result<T>, want: Result<T>) -> Resu
 	Ok(())
 }
 
-fn listing(kind: u8) -> Listing {
-	Listing {
-		stream_type: kind,
-		descriptors: Vec::new(),
-		sections: false,
-	}
-}
-
 proptest! {
 	/// Packets carry the same bytes after whatever was there, and an error leaves that alone.
 	#[test]
@@ -579,19 +547,6 @@ proptest! {
 			}
 			at = if end == stream.len() { 0 } else { end };
 		}
-	}
-
-	/// Few kinds and PIDs, so that streams stay, move, swap and multiply.
-	#[test]
-	fn streams_match_as_in_the_reference(
-		old in proptest::collection::hash_map(0u16..8, 0u8..4, 0..8),
-		new in proptest::collection::hash_map(0u16..8, 0u8..4, 0..8),
-	) {
-		let list = |listed: HashMap<u16, u8>| -> HashMap<Pid, Listing> {
-			listed.into_iter().map(|(pid, kind)| (Pid(pid), listing(kind))).collect()
-		};
-		let (old, new) = (list(old), list(new));
-		prop_assert_eq!(crate::step::matching(&old, &new), matching(&old, &new));
 	}
 }
 

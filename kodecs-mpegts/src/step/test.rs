@@ -24,7 +24,7 @@ fn judge(ts: &[u8], timed: &[u16]) -> Option<Step> {
 		listed: &HashMap::new(),
 	};
 	loop {
-		match steps.judge(&demux, &routes) {
+		match steps.judge(&demux, &routes).unwrap() {
 			Verdict::Restart(step) => return Some(step),
 			Verdict::Hold => return None,
 			Verdict::Route => demux.next().unwrap()?,

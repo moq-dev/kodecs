@@ -6,12 +6,15 @@
 //! good table stays in force until a repetition replaces it.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustc_hash::FxHashMap;
+
 use crate::Pid;
 
-use super::error::{Context, Result, allocated, malformed, unsupported};
+use super::error::{Context, Result, malformed, unsupported};
 use crate::descriptor::Descriptor;
 use crate::engine::{self, Collection, Fold, OutOfMemory, SectionError, Stills};
 use crate::work::work;
@@ -258,47 +261,55 @@ impl Pmt {
 	/// claims more than one section (a PMT never does), one longer than a PMT section may be
 	/// (1,024 bytes), or one whose lengths overrun it.
 	pub fn parse(section: &[u8]) -> Option<Self> {
-		allocated(Self::read(section))
+		let program_number = engine::pmt_program(section)?;
+		let body = section.get(8..section.len().checked_sub(4)?)?;
+		let (clock, end) = crate::engine::info(body, false)?;
+		let pcr_pid = Some(Pid(clock)).filter(|&pid| pid != Pid::NULL);
+		let program_info = descriptors(body.get(4..end)?)?;
+		let mut rest = body.get(end..)?;
+		let mut streams = Vec::new();
+		// A PID the loop lists again takes the later entry, in the earlier one's place.
+		let mut index = FxHashMap::default();
+		while !rest.is_empty() {
+			work(1);
+			let (pid, end) = crate::engine::info(rest, true)?;
+			let es = Es {
+				stream_type: *rest.first()?,
+				pid: Pid(pid),
+				descriptors: descriptors(rest.get(5..end)?)?,
+			};
+			match index.entry(es.pid) {
+				Entry::Occupied(entry) => *streams.get_mut(*entry.get())? = es,
+				Entry::Vacant(entry) => {
+					entry.insert(streams.len());
+					streams.push(es);
+				}
+			}
+			rest = rest.get(end..)?;
+		}
+		Some(Self {
+			program_number,
+			pcr_pid,
+			program_info,
+			streams,
+		})
 	}
+}
 
-	/// [`parse`](Self::parse), or an error when memory runs out.
-	pub(crate) fn read(section: &[u8]) -> Result<Option<Self>, OutOfMemory> {
-		let Some(map) = engine::program_map(section)? else {
-			return Ok(None);
-		};
-		work(map.streams.len().saturating_add(map.descriptors.len()));
-		// The core keeps both ranges within what it read.
-		let descriptors = |first: usize, last: usize| {
-			map.descriptors
-				.get(first..last)?
-				.iter()
-				.map(|descriptor| {
-					let data = section.get(descriptor.start..descriptor.end)?;
-					Some(Descriptor {
-						tag: descriptor.tag,
-						data: bytes::Bytes::copy_from_slice(data),
-					})
-				})
-				.collect::<Option<Vec<_>>>()
-		};
-		let table = || {
-			Some(Self {
-				program_number: map.program,
-				pcr_pid: Some(Pid(map.clock)).filter(|&pid| pid != Pid::NULL),
-				program_info: descriptors(0, map.info)?,
-				streams: (map.streams.iter())
-					.map(|stream| {
-						Some(Es {
-							stream_type: stream.kind,
-							pid: Pid(stream.pid),
-							descriptors: descriptors(stream.first, stream.last)?,
-						})
-					})
-					.collect::<Option<_>>()?,
-			})
-		};
-		Ok(table())
+/// A descriptor loop, or `None` if a descriptor runs past it.
+fn descriptors(mut data: &[u8]) -> Option<Vec<Descriptor>> {
+	let mut out = Vec::new();
+	while !data.is_empty() {
+		work(1);
+		let (tag, end) = crate::engine::descriptor(data)?;
+		let body = data.get(2..end)?;
+		out.push(Descriptor {
+			tag,
+			data: bytes::Bytes::copy_from_slice(body),
+		});
+		data = data.get(end..)?;
 	}
+	Some(out)
 }
 
 /// A complete PES header and the payload bytes that follow it.

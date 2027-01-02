@@ -140,9 +140,9 @@ fn packetized(sections: &[Bytes]) {
 		let (mut read, mut update) = (Vec::new(), None);
 		for packet in packets.iter() {
 			let continuation = multiplex.packet(packet);
-			reassembler.push(packet, continuation, &mut read);
+			reassembler.push(packet, continuation, &mut read).unwrap();
 			assert!(update.is_none(), "a table before its section");
-			update = reader.push(packet, continuation, &mut bad);
+			update = reader.push(packet, continuation, &mut bad).unwrap();
 		}
 		// 0xff is stuffing, and no section is longer than 4096 bytes.
 		let kept = section[0] != 0xff && section.len() <= 4096;

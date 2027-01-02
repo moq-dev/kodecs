@@ -126,7 +126,7 @@ fn section_offsets_only_place_sections() {
 		let mut plain = Vec::new();
 		let mut reader = SectionReassembler::default();
 		for packet in packets {
-			reader.push(packet, Continuation::Contiguous, &mut plain);
+			reader.push(packet, Continuation::Contiguous, &mut plain).unwrap();
 		}
 		// One opening a packet of its own, with no pointer_field to find it by, is not read.
 		assert!(

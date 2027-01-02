@@ -2,7 +2,7 @@
 use crate::clock::{ProgramClock, Span};
 use crate::descriptor::Descriptor;
 use crate::engine::{self, OutOfMemory, Whole};
-use crate::error::{allocated, ensure};
+use crate::error::ensure;
 use crate::{Error, Result, health::Continuation, psi, psi::Pmt, work::work};
 use std::collections::HashMap;
 
@@ -254,11 +254,27 @@ impl PatReader {
 		pkt: &[u8; crate::packet::PACKET_SIZE],
 		continuation: Continuation,
 		crc_error: &mut u64,
-	) -> Option<psi::PatUpdate> {
-		allocated(self.read(pkt, continuation, crc_error))
+	) -> Result<Option<psi::PatUpdate>> {
+		// Building the PAT can still fail after reassembly consumed a partial section.
+		if matches!(continuation, Continuation::Broken | Continuation::Corrupt) {
+			self.restart();
+		}
+		let mut next = self.try_clone()?;
+		let mut errors = *crc_error;
+		let update = next.read(pkt, continuation, &mut errors)?;
+		*self = next;
+		*crc_error = errors;
+		Ok(update)
 	}
 
-	/// [`push`](Self::push), or an error when memory runs out.
+	pub(crate) fn try_clone(&self) -> Result<Self> {
+		Ok(Self {
+			sections: self.sections.try_clone()?,
+			table: self.table.clone(),
+		})
+	}
+
+	/// Read into speculative state, or a demux that fails permanently on OOM.
 	pub(crate) fn read(
 		&mut self,
 		pkt: &[u8; crate::packet::PACKET_SIZE],
@@ -285,6 +301,10 @@ impl PatReader {
 pub(crate) struct PmtReader(SectionReassembler);
 
 impl PmtReader {
+	pub(crate) fn try_clone(&self) -> Result<Self> {
+		Ok(Self(self.0.try_clone()?))
+	}
+
 	/// Consume one packet on the PID judged `continuation`, counting each section dropped for a bad
 	/// CRC into `crc_error`. Returns the PMTs it completed.
 	pub fn read(
@@ -293,9 +313,12 @@ impl PmtReader {
 		continuation: Continuation,
 		crc_error: &mut u64,
 	) -> Result<Vec<Pmt>, OutOfMemory> {
-		(self.0.tables(pkt, continuation, psi::PMT_TABLE_ID, crc_error)?.iter())
-			.filter_map(|section| Pmt::read(&section.data).transpose())
-			.collect()
+		Ok(self
+			.0
+			.tables(pkt, continuation, psi::PMT_TABLE_ID, crc_error)?
+			.iter()
+			.filter_map(|section| Pmt::parse(&section.data))
+			.collect())
 	}
 }
 
@@ -347,9 +370,21 @@ pub struct SectionReassembler {
 impl SectionReassembler {
 	/// Consume one 188-byte TS packet judged `continuation`, appending every completed section
 	/// to `out`.
-	pub fn push(&mut self, pkt: &[u8; 188], continuation: Continuation, out: &mut Vec<Vec<u8>>) {
-		let completed = allocated(self.read(pkt, continuation, 0, None));
+	pub fn push(&mut self, pkt: &[u8; 188], continuation: Continuation, out: &mut Vec<Vec<u8>>) -> Result<()> {
+		let completed = self.read(pkt, continuation, 0, None)?;
 		out.extend(completed.into_iter().map(|section| section.data));
+		Ok(())
+	}
+
+	fn try_clone(&self) -> Result<Self> {
+		let mut acc = Vec::new();
+		acc.try_reserve_exact(self.acc.len()).map_err(|_| Error::OutOfMemory)?;
+		acc.extend_from_slice(&self.acc);
+		Ok(Self {
+			acc,
+			span: self.span,
+			started: self.started,
+		})
 	}
 
 	/// The sections of `table_id` one packet completed, counting those whose CRC fails into

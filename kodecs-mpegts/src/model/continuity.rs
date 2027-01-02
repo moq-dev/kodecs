@@ -170,7 +170,7 @@ impl History for Transport {
 			};
 			let continuation = multiplex.packet(&packet);
 			cx.require(continuation == expected, "Verdict");
-			reader.push(&packet, continuation, &mut run.sections);
+			reader.push(&packet, continuation, &mut run.sections).unwrap();
 			match event {
 				Event::Send | Event::Break => run.chained = Some(sender.cc),
 				Event::Damage => run.chained = None,

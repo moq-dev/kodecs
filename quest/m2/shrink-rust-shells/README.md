@@ -32,7 +32,7 @@ Decided 2026-12-31 (orchestrator, `/quest-plan` bug hunt):
 Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 
 - ✅ Partially revert the negative-ROI portions of `kodecs-mpegts` `#989`
-  ([mpegts-partial-revert-989](/quest/m1/mpegts-partial-revert-989.md)) and
+  ([MPEG-TS partial revert](https://github.com/moq-dev/kodecs/pull/1022)) and
   `kodecs-rtmp` `#987` ([#1023](https://github.com/moq-dev/kodecs/pull/1023)), and require
   remaining shell shrinks to justify net code size, performance, and functional
   invariants rather than porting trivial wrappers across FFI boundaries at a
@@ -47,7 +47,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` full Rattle/snek rewrite,
   under the repo-wide directive to get completely off hand-written Rust across
   all repos except `kixel-ai/rind` while continuing to publish crates via
   `snek`/`mir2rs`:
-  - Keep `m1`'s [mpegts-partial-revert-989](/quest/m1/mpegts-partial-revert-989.md)
+  - Keep `m1`'s [MPEG-TS partial revert](https://github.com/moq-dev/kodecs/pull/1022)
     and [RTMP partial revert](https://github.com/moq-dev/kodecs/pull/1023) intact
     and keep the 24h-audit discipline against bloated mid-pipeline FFI hops,
     heap churn, or OOM aborts; re-port `kodecs-mpegts` and `kodecs-rtmp` as

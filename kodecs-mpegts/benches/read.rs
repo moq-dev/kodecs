@@ -127,7 +127,7 @@ fn read<const TIMED: bool>(stream: &[u8], now: Instant) -> usize {
 			routes.identity = program.identity;
 			routes.pmt_pid = program.pmt_pid;
 			routes.program = program.identity.map(|(_, number)| number);
-			match program.steps.judge(&demux, &routes) {
+			match program.steps.judge(&demux, &routes).unwrap() {
 				Verdict::Hold => break,
 				Verdict::Restart(_) => {
 					restarts += 1;

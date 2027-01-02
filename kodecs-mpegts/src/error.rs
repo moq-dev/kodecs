@@ -176,12 +176,6 @@ impl From<crate::engine::OutOfMemory> for Error {
 	}
 }
 
-/// What the core returned, where the API has no way to report a refused allocation: that aborts, as
-/// one of `std`'s collections does.
-pub(crate) fn allocated<T>(result: Result<T, crate::engine::OutOfMemory>) -> T {
-	result.unwrap_or_else(|_| std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>()))
-}
-
 /// A missing value as [`Error::Malformed`].
 pub(crate) trait Context<T> {
 	/// `msg` when the value is missing.

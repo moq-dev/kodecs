@@ -6,16 +6,16 @@ use crate::Pid;
 use std::time::Instant;
 
 use super::error::{malformed, unsupported};
-use super::health::Multiplex;
+use super::health::Continuation;
 #[cfg(test)]
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Association};
+use crate::Error;
 use crate::clock::PCR_OFFSET;
-use crate::engine::{BadInterval, Cut, Follow, Intake, Recovery};
-use crate::packet::{PatReader, PmtReader};
+use crate::engine::{BadInterval, Continuity, Follow, Recovery};
+use crate::packet::{PatReader, PmtReader, adaptation_valid, discontinuity_indicator, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
-use crate::{Error, LimitKind};
 use std::time::Duration;
 
 /// A contiguous sequence of aligned packets from a single read, with what its caller attached.
@@ -57,21 +57,19 @@ impl<T> Input<T> {
 pub struct Clock<T = ()> {
 	declared: Option<Pid>,
 	program: Option<u16>,
-	/// The continuity of the table PIDs, which alone need any.
-	continuity: Multiplex,
-	pat: PatReader,
-	pmt: PmtReader,
-	association: Option<Association>,
-	pmt_pcr_pid: Option<Pid>,
+	tables: Tables,
 	// A read may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
-	intake: Intake,
+	probed: u64,
 	probe_loss: bool,
+	offset: u64,
+	pending_break: bool,
 	after_loss: bool,
 	// Its samples straddle the pending runs, except at a loss, a restart, or EOF.
 	recovery: Recovery,
 	pending: VecDeque<(u64, Timed<T>)>,
 	ready: VecDeque<Timed<T>>,
+	pending_bytes: usize,
 	input: VecDeque<Cursor<T>>,
 }
 
@@ -84,17 +82,16 @@ impl<T> Default for Clock<T> {
 		Self {
 			declared: None,
 			program: None,
-			continuity: Multiplex::default(),
-			pat: PatReader::default(),
-			pmt: PmtReader::default(),
-			association: None,
-			pmt_pcr_pid: None,
-			intake: Intake::new(),
+			tables: Tables::default(),
+			probed: 0,
 			probe_loss: false,
+			offset: 0,
+			pending_break: false,
 			after_loss: false,
 			recovery: Recovery::new(),
 			pending: VecDeque::new(),
 			ready: VecDeque::new(),
+			pending_bytes: 0,
 			input: VecDeque::new(),
 		}
 	}
@@ -132,10 +129,15 @@ struct Cursor<T> {
 	arrived: Instant,
 	read: Instant,
 	attached: Option<T>,
-	cut: Cut,
+	from: usize,
+	cursor: usize,
 	after_loss: bool,
 }
 
+#[expect(
+	clippy::arithmetic_side_effects,
+	reason = "only whole packets enter the byte cursor, pending runs partition that input and PCR differences are modulo 42 bits"
+)]
 impl<T> Clock<T> {
 	/// Whether all queued and partially timed runs have been drained.
 	pub fn is_empty(&self) -> bool {
@@ -154,7 +156,7 @@ impl<T> Clock<T> {
 		let input = self
 			.input
 			.iter()
-			.map(|input| (None, input.payload.get(input.cut.rest()..).unwrap_or_default()));
+			.map(|input| (None, input.payload.get(input.from..).unwrap_or_default()));
 		ready.chain(pending).chain(input)
 	}
 
@@ -167,21 +169,18 @@ impl<T> Clock<T> {
 		if self.declared != pid || self.program != program {
 			self.declared = pid;
 			self.program = program;
-			self.continuity = Multiplex::default();
-			self.pat = PatReader::default();
-			self.pmt = PmtReader::default();
-			self.association = None;
-			self.pmt_pcr_pid = None;
+			self.tables = Tables::default();
 		}
 		Ok(())
 	}
 
 	fn pid(&self) -> Option<Pid> {
-		self.declared.or(self.pmt_pcr_pid)
+		self.declared.or(self.tables.pmt_pcr_pid)
 	}
 
 	/// Queue an aligned read. Drain available runs with [`Self::next`] before the next read.
 	///
+	/// On [`Error::OutOfMemory`], the whole read can be retried.
 	/// Without a declared PCR PID, both refuse a PAT giving the program followed an invalid PMT PID.
 	pub fn push(&mut self, frame: Input<T>) -> crate::Result<()> {
 		let (packets, rest) = frame.payload.as_chunks::<{ crate::packet::PACKET_SIZE }>();
@@ -189,26 +188,9 @@ impl<T> Clock<T> {
 		if packets.is_empty() || !rest.is_empty() || packets.iter().any(|&[sync, ..]| sync != 0x47) {
 			return Err(Error::InvalidObject);
 		}
+		self.input.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
 		if !self.recovery.started() && self.pid().is_none() {
-			// A refused read is not queued, so none of it was probed.
-			let mut probed = self.intake.probed();
-			for packet in packets {
-				// All inputs contain at least one packet. Limit the byte span so read
-				// granularity cannot change whether an otherwise valid stream fits.
-				let (end, fits) = self.intake.probe(probed, STAGING_BYTES_MAX as u64);
-				if !fits {
-					self.intake.probed_to(end);
-					return Err(Error::MissingClock {
-						when: "the MPEG-TS probe budget was exhausted",
-					});
-				}
-				self.tables(Pid::of(packet), packet)?;
-				probed = end;
-				if self.pid().is_some() {
-					break;
-				}
-			}
-			self.intake.probed_to(probed);
+			self.probe(packets)?;
 		}
 		let probe_loss = std::mem::take(&mut self.probe_loss);
 		let after_loss = frame.after_loss;
@@ -218,9 +200,45 @@ impl<T> Clock<T> {
 			arrived: frame.arrived,
 			read: frame.read,
 			attached: Some(frame.attached),
-			cut: Cut::new(),
+			from: 0,
+			cursor: 0,
 			after_loss: after_loss || probe_loss,
 		});
+		Ok(())
+	}
+
+	fn probe(&mut self, packets: &[crate::packet::TsPacket]) -> crate::Result<()> {
+		// Only commit a probe with its input. A later packet can fail after earlier ones
+		// have changed both tables, consumed a partial section and advanced the counters.
+		// Most reads carry neither table. Only stage them when a packet can change one.
+		let mut staged = None;
+		let mut probed = self.probed;
+		for packet in packets {
+			// All inputs contain at least one packet. Limit the byte span so read
+			// granularity cannot change whether an otherwise valid stream fits.
+			probed = probed.saturating_add(crate::packet::PACKET_SIZE as u64);
+			if probed.saturating_sub(self.offset) > STAGING_BYTES_MAX as u64 {
+				return Err(Error::MissingClock {
+					when: "the MPEG-TS probe budget was exhausted",
+				});
+			}
+			let pid = Pid::of(packet);
+			if !staged.as_ref().unwrap_or(&self.tables).follows(pid) {
+				continue;
+			}
+			let tables = match &mut staged {
+				Some(tables) => tables,
+				None => staged.insert(self.tables.try_clone()?),
+			};
+			tables.read(self.program, pid, packet)?;
+			if tables.pmt_pcr_pid.is_some() {
+				break;
+			}
+		}
+		if let Some(tables) = staged {
+			self.tables = tables;
+		}
+		self.probed = probed;
 		Ok(())
 	}
 
@@ -256,35 +274,44 @@ impl<T> Clock<T> {
 			if std::mem::take(&mut input.after_loss) {
 				self.gap()?;
 			}
-			while let Some(at) = input.cut.next(input.payload.len()) {
+			while input.cursor < input.payload.len() {
 				work(1);
-				let packet = (input.payload.get(at..))
+				let to = input.cursor + crate::packet::PACKET_SIZE;
+				let packet = input
+					.payload
+					.get(input.cursor..)
 					.and_then(|tail| tail.first_chunk::<{ crate::packet::PACKET_SIZE }>())
 					.ok_or(Error::InvalidObject)?;
 				let pid = Pid::of(packet);
-				if self.intake.unread()
-					&& let Err(error) = self.tables(pid, packet)
+				let at = self.offset;
+				if at >= self.probed
+					&& self.declared.is_none()
+					&& self.tables.follows(pid)
+					&& let Err(error) = self.tables.read(self.program, pid, packet)
 				{
 					// The packets stay on hand.
 					self.input.push_front(input);
 					return Err(error);
 				}
-				let at = self.intake.offset();
-				if let Some(raw) = self.intake.packet(packet, self.pid() == Some(pid)) {
-					self.enqueue(&mut input, at)?;
-					self.sample(pid, raw, at.saturating_add(PCR_OFFSET))?;
-					input.cut.advance();
-					if !self.ready.is_empty() {
-						break;
+				self.offset = self.offset.saturating_add(crate::packet::PACKET_SIZE as u64);
+				if self.pid() == Some(pid) && packet[1] & 0x80 == 0 && adaptation_valid(packet) {
+					self.pending_break |= discontinuity_indicator(packet);
+					if let Some(raw) = pcr(packet) {
+						self.enqueue(&mut input, at)?;
+						self.sample(pid, raw, at.saturating_add(PCR_OFFSET))?;
+						input.cursor = to;
+						if !self.ready.is_empty() {
+							break;
+						}
+						continue;
 					}
-					continue;
 				}
-				input.cut.advance();
+				input.cursor = to;
 			}
-			if input.cut.next(input.payload.len()).is_some() {
+			if input.cursor < input.payload.len() {
 				self.input.push_front(input);
 			} else {
-				self.enqueue(&mut input, self.intake.offset())?;
+				self.enqueue(&mut input, self.offset)?;
 				self.drain(true, immediate)?;
 			}
 		}
@@ -312,7 +339,9 @@ impl<T> Clock<T> {
 		}
 		self.input.clear();
 		self.pending.clear();
-		self.intake.discard();
+		self.pending_bytes = 0;
+		self.probed = self.offset;
+
 		true
 	}
 
@@ -346,24 +375,24 @@ impl<T> Clock<T> {
 	}
 
 	fn enqueue(&mut self, input: &mut Cursor<T>, end: u64) -> crate::Result<()> {
-		let Some((from, to, small)) = input.cut.take(input.payload.len()) else {
+		if input.from == input.cursor {
 			return Ok(());
-		};
-		let payload = input.payload.slice(from..to);
+		}
+		let payload = input.payload.slice(input.from..input.cursor);
+		let at = end.saturating_sub(payload.len() as u64);
 		// A small slice must not pin a large input buffer.
-		let payload = if small {
+		let payload = if payload.len() < input.payload.len() / 2 {
 			bytes::Bytes::copy_from_slice(&payload)
 		} else {
 			payload
 		};
-		let at = (self.intake)
-			.hold(payload.len(), end, STAGING_BYTES_MAX)
-			.ok_or(Error::Limit(LimitKind::ReleaseClockBuffer))?;
+		self.pending_bytes = crate::engine::reserve(self.pending_bytes, payload.len(), STAGING_BYTES_MAX)
+			.ok_or(crate::Error::Limit(crate::error::LimitKind::ReleaseClockBuffer))?;
 		self.pending.push_back((
 			at,
 			Timed {
 				payload,
-				keyframe: from == 0 && input.keyframe,
+				keyframe: input.from == 0 && input.keyframe,
 				timestamp: Duration::ZERO,
 				arrived: input.arrived,
 				read: input.read,
@@ -374,11 +403,12 @@ impl<T> Clock<T> {
 				attached: input.attached.take(),
 			},
 		));
+		input.from = input.cursor;
 		Ok(())
 	}
 
 	fn sample(&mut self, pid: Pid, raw: u64, at: u64) -> crate::Result<()> {
-		let flagged = self.intake.take_break();
+		let flagged = std::mem::take(&mut self.pending_break);
 		let follow = self.recovery.follow(pid.as_u16(), raw, flagged);
 		if matches!(follow, Follow::Restarts) {
 			self.drain(false, false)?;
@@ -415,53 +445,71 @@ impl<T> Clock<T> {
 		self.recovery.commit(timestamp.as_micros() as u64);
 		item.timestamp = timestamp;
 		item.provisional = !self.has_rate();
-		self.intake.release(item.payload.len());
+		self.pending_bytes -= item.payload.len();
 		self.ready.push_back(item);
 		Ok(())
 	}
+}
 
-	/// Follow the tables to the program's PCR PID.
-	fn tables(&mut self, pid: Pid, packet: &[u8; crate::packet::PACKET_SIZE]) -> crate::Result<()> {
-		if self.declared.is_some() {
-			return Ok(());
-		}
+/// Only the PAT and the selected PMT need continuity. A new association starts a fresh PMT chain.
+#[derive(Default)]
+struct Tables {
+	pat_counter: Continuity,
+	pmt_counter: Continuity,
+	pat: PatReader,
+	pmt: PmtReader,
+	association: Option<Association>,
+	pmt_pcr_pid: Option<Pid>,
+}
+
+impl Tables {
+	fn try_clone(&self) -> crate::Result<Self> {
+		Ok(Self {
+			pat: self.pat.try_clone()?,
+			pmt: self.pmt.try_clone()?,
+			..*self
+		})
+	}
+
+	fn follows(&self, pid: Pid) -> bool {
+		pid == Pid::PAT || self.association.is_some_and(|program| pid == program.pmt_pid)
+	}
+
+	/// Commit the counter with the packet so a retry gets the same continuity verdict,
+	/// including when the refused packet was itself a duplicate.
+	fn read(&mut self, program: Option<u16>, pid: Pid, packet: &[u8; crate::packet::PACKET_SIZE]) -> crate::Result<()> {
 		if pid == Pid::PAT {
-			let continuation = self.continuity.packet(packet);
-			let update = self.pat.read(packet, continuation, &mut 0);
-			if update.is_err() {
-				// The packet is read again, rather than as its own duplicate.
-				self.continuity.restart(pid);
-			}
-			if let Some(psi::PatUpdate::Changed(pat)) = update? {
-				let association = pat.programs.into_iter().find(|program| {
-					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
+			let mut counter = self.pat_counter;
+			let continuation = Continuation::of(counter.observe(packet).0);
+			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, continuation, &mut 0)? {
+				let association = pat.programs.into_iter().find(|entry| {
+					entry.program_number != 0 && program.is_none_or(|wanted| wanted == entry.program_number)
 				});
 				if let Some(Association { pmt_pid, .. }) = association
 					&& (pmt_pid == Pid::PAT || pmt_pid == Pid::NULL)
 				{
-					// Its next repeat is refused too, rather than read as already followed.
 					self.pat.forget();
 					return Err(malformed!("invalid PMT PID {pmt_pid}"));
 				}
 				if association != self.association {
 					self.association = association;
 					self.pmt = PmtReader::default();
+					self.pmt_counter = Continuity::default();
 					self.pmt_pcr_pid = None;
 				}
 			}
+			self.pat_counter = counter;
 		} else if let Some(program) = &self.association
 			&& pid == program.pmt_pid
 		{
-			let continuation = self.continuity.packet(packet);
-			let pmts = self.pmt.read(packet, continuation, &mut 0);
-			if pmts.is_err() {
-				self.continuity.restart(pid);
-			}
-			for pmt in pmts? {
+			let mut counter = self.pmt_counter;
+			let continuation = Continuation::of(counter.observe(packet).0);
+			for pmt in self.pmt.read(packet, continuation, &mut 0)? {
 				if pmt.program_number == program.program_number {
 					self.pmt_pcr_pid = pmt.pcr_pid;
 				}
 			}
+			self.pmt_counter = counter;
 		}
 		Ok(())
 	}

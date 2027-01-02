@@ -1,8 +1,6 @@
 //! Sections are self-delimiting. The 4096 byte private-section cap applies
 //! at assembly, separately from PAT/PMT encoding and opaque SI splitting.
-use crate::descriptor::descriptor;
 use crate::programs::OutOfMemory;
-use std::collections::BTreeMap;
 pub fn section_size(data: &[u8]) -> Option<usize>
     ensures { (n : _) → result ≡ Some n → (3 ≤ n) × (n ≤ 4098) }
 {
@@ -144,68 +142,6 @@ pub fn programs(s: &[u8]) -> Result<Vec<[u16; 2]>, OutOfMemory> {
         out.try_push(entry).map_err(|_| OutOfMemory {})?;
     }
     Ok(out)
-}
-
-/// A descriptor of a PMT section, whose data is between these bytes of it.
-#[derive(Clone, Copy, Drop)]
-pub struct Tagged { pub tag: u8, pub start: usize, pub end: usize }
-
-/// A stream of a PMT, whose descriptors are between these in [`ProgramMap::descriptors`].
-#[derive(Clone, Copy, Drop)]
-pub struct Elementary { pub kind: u8, pub pid: u16, pub first: usize, pub last: usize }
-
-/// What a PMT section says. The descriptors before `info` are the program's own.
-#[derive(Drop)]
-pub struct ProgramMap {
-    pub program: u16,
-    pub clock: u16,
-    pub info: usize,
-    pub streams: Vec<Elementary>,
-    pub descriptors: Vec<Tagged>,
-}
-
-// Reads the loop of descriptors between these bytes. Gives whether none runs past it.
-fn describe(s: &[u8], start: usize, end: usize, out: &mut Vec<Tagged>) -> Result<bool, OutOfMemory> {
-    let Some(data) = s.get(start..end) else { return Ok(false) };
-    let mut at: usize = 0;
-    'descriptors: while at < data.len() {
-        let Some((tag, size)) = descriptor(&data[at..]) else { return Ok(false) };
-        let next = at.saturating_add(size);
-        let tagged = Tagged { tag, start: start.saturating_add(at).saturating_add(2), end: start.saturating_add(next) };
-        out.try_push(tagged).map_err(|_| OutOfMemory {})?;
-        at = next;
-    }
-    Ok(true)
-}
-
-/// Reads a PMT section, or gives `None` if it isn't in force or a length runs past it.
-pub fn program_map(s: &[u8]) -> Result<Option<ProgramMap>, OutOfMemory> {
-    let Some(program) = pmt_program(s) else { return Ok(None) };
-    let end = s.len().saturating_sub(4);
-    let Some((clock, size)) = s.get(8..end).and_then(|body| info(body, false)) else { return Ok(None) };
-    let mut map = ProgramMap { program, clock, info: 0, streams: Vec::new(), descriptors: Vec::new() };
-    let mut at = size.saturating_add(8);
-    if !describe(s, 12, at, &mut map.descriptors)? { return Ok(None); }
-    map.info = map.descriptors.len();
-    let mut places: BTreeMap<u16, usize> = BTreeMap::new();
-    'streams: while at < end {
-        let Some(rest) = s.get(at..end) else { return Ok(None) };
-        let Some((pid, size)) = info(rest, true) else { return Ok(None) };
-        let next = at.saturating_add(size);
-        let first = map.descriptors.len();
-        if !describe(s, at.saturating_add(5), next, &mut map.descriptors)? { return Ok(None); }
-        let Some(&kind) = s.get(at) else { return Ok(None) };
-        let stream = Elementary { kind, pid, first, last: map.descriptors.len() };
-        // A PID that the loop lists again takes the later entry, in the earlier one's place.
-        if let Some(&place) = places.get(&pid) {
-            if let Some(slot) = map.streams.get_mut(place) { *slot = stream; }
-        } else {
-            places.try_put(pid, map.streams.len()).map_err(|_| OutOfMemory {})?;
-            map.streams.try_push(stream).map_err(|_| OutOfMemory {})?;
-        }
-        at = next;
-    }
-    Ok(Some(map))
 }
 
 /// Which sections of one PAT version are there. The shell has their associations.

@@ -170,7 +170,7 @@ fn run(input: &[u8]) -> bool {
 			.push(&packet, continuation, at, Some(&clock))
 			.expect("one section fits the budget");
 		let mut expected = Vec::new();
-		plain.push(&packet, continuation, &mut expected);
+		plain.push(&packet, continuation, &mut expected).unwrap();
 		assert!(
 			placed.iter().map(|section| section.data()).eq(expected.iter()),
 			"offsets changed the sections"

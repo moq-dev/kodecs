@@ -452,7 +452,7 @@ pub enum Continuation {
 }
 
 impl Continuation {
-	fn of(chain: engine::Chain) -> Self {
+	pub(crate) fn of(chain: engine::Chain) -> Self {
 		match chain {
 			engine::Chain::Contiguous => Self::Contiguous,
 			engine::Chain::Corrupt => Self::Corrupt,

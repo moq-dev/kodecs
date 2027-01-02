@@ -395,7 +395,7 @@ impl Model {
 						let (reader, open) = self.sections.entry(pid).or_default();
 						assert_ne!(packet[1] & 0x40 != 0, *open, "a section interrupted on {pid}");
 						let mut read = Vec::new();
-						reader.push(packet, self.multiplex.packet(packet), &mut read);
+						reader.push(packet, self.multiplex.packet(packet), &mut read).unwrap();
 						*open = read.is_empty();
 						for section in read {
 							let stated = *self.stated.get(&section).expect("a table as stated");

@@ -65,17 +65,18 @@ fn one_packet_reads_reach_the_next_table_or_clock_at_high_rates() {
 #[test]
 fn staging_between_pcr_samples_reports_its_limit() {
 	let now = Instant::now();
-	let mut clock = Clock::<()>::default();
-	clock.intake.hold(STAGING_BYTES_MAX, 0, STAGING_BYTES_MAX).unwrap();
-	let mut cut = Cut::new();
-	cut.advance();
+	let mut clock = Clock::<()> {
+		pending_bytes: STAGING_BYTES_MAX,
+		..Clock::default()
+	};
 	let mut input = Cursor {
 		payload: bytes::Bytes::from_static(&NULL_PACKET),
 		keyframe: false,
 		arrived: now,
 		read: now,
 		attached: None,
-		cut,
+		from: 0,
+		cursor: NULL_PACKET.len(),
 		after_loss: false,
 	};
 	assert!(matches!(
@@ -142,11 +143,7 @@ fn an_invalid_pmt_pid_is_refused_rather_than_probed_past() {
 				assert!(matches!(refused, Err(Error::Malformed(_))));
 			}
 			assert!(clock.is_empty());
-			assert_eq!(
-				clock.intake.probed(),
-				clock.intake.offset(),
-				"a refused read was probed"
-			);
+			assert_eq!(clock.probed, clock.offset, "a refused read was probed");
 		}
 	}
 	// A declared PCR PID needs no tables.

@@ -51,10 +51,6 @@ or breaking `kodecs-mpegts` public semver.
 
 - linux - run `just rattle-prove`, `just bench`, `just ci`, `just miri kodecs-mpegts`, `just semver kodecs-mpegts`, and `just rattle-package kodecs-mpegts`.
 
-## Required
-
-- [mpegts-partial-revert-989](/quest/m1/mpegts-partial-revert-989.md) - restores OOM atomicity, removes `handle_alloc_error` aborts, and recovers pre-`#989` speed baseline first
-
 ## Related
 
 - [kodecs-mpegts-schedule-and-clock](/quest/m2/shrink-rust-shells/kodecs-mpegts-schedule-and-clock.md) - ports `schedule.rs`, `release_clock.rs`, and `step.rs`

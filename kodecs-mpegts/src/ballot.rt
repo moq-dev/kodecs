@@ -1,0 +1,114 @@
+//! Each packet supplies at most one PCR and one new stream vote. The
+//! demuxer owns the cursor, PID sets and bytes of incomplete headers.
+use crate::clock::delta;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Motion { Flagged, Back(u64), Leap(u64) }
+
+fn motion(last: u64, value: u64, pcr: bool) -> Option<Motion> {
+    let (forward, ticks) = delta(last, value, pcr);
+    let hz: u128 = if pcr { 27_000_000 } else { 90_000 };
+    let ns = (ticks as u128 * 1_000_000_000 / hz).min(u64::MAX as u128) as u64;
+    // A backward step of any size counts. Forward progress must exceed
+    // the ten second dts_delta_threshold.
+    if !forward { Some(Motion::Back(ns)) }
+    else if ns > 10_000_000_000 { Some(Motion::Leap(ns)) }
+    else { None }
+}
+
+pub fn trigger(flagged: bool, last: Option<u64>, pcr: Option<u64>, pes: Option<(u64, u64)>) -> Option<Motion> {
+    if flagged { return Some(Motion::Flagged); }
+    let previous = last?;
+    if let Some(raw) = pcr {
+        if let Some(change) = motion(previous, raw, true) { return Some(change); }
+    }
+    let (old, value) = pes?;
+    motion(old, value, false)
+}
+
+pub fn cadenced(at: Option<u64>, now: Option<u64>, limit: u64) -> bool {
+    now.is_none_or(|time| at.is_some_and(|seen| time.saturating_sub(seen) <= limit))
+}
+
+pub fn in_budget(at: u64, cursor: u64, budget: u64) -> bool
+    ensures { result ≡ true → (at ≤ cursor) × (cursor ≤ at + budget) }
+{
+    cursor >= at && cursor - at <= budget
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ballot {
+    pub change: Motion,
+    pub need_pcr: bool,
+    pub since: Option<u64>,
+    pub back: Option<u64>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Vote { Reject, Timeout, Continue(Ballot) }
+
+fn agrees(change: Motion, observed: Option<Motion>) -> bool {
+    match change {
+        Motion::Leap(_) => matches!(observed, Some(Motion::Leap(_))),
+        _ => matches!(observed, Some(Motion::Back(_))),
+    }
+}
+
+// Vote before applying a PMT in this packet. Timeout precedes a PES vote
+// in the same packet. A signalled forward splice never forces a restart.
+pub fn vote(mut state: Ballot, flagged: bool, last: Option<u64>, pcr: Option<u64>,
+            pes: Option<(u64, u64)>, limit: u64) -> Vote {
+    if state.need_pcr && flagged {
+        if matches!(state.change, Motion::Leap(_)) { return Vote::Reject; }
+        state.change = Motion::Flagged;
+        state.need_pcr = false;
+    }
+    if let Some(raw) = pcr {
+        if state.need_pcr {
+            if let Some(previous) = last {
+                if !agrees(state.change, motion(previous, raw, true)) { return Vote::Reject; }
+                state.need_pcr = false;
+            }
+        }
+        let since = state.since.unwrap_or(raw);
+        state.since = Some(since);
+        let (forward, elapsed) = delta(since, raw, true);
+        if forward && elapsed >= limit && !state.need_pcr { return Vote::Timeout; }
+    }
+    if let Some((old, value)) = pes {
+        let observed = motion(old, value, false);
+        if !agrees(state.change, observed) { return Vote::Reject; }
+        if state.back.is_none() {
+            state.back = match observed {
+                Some(Motion::Back(by)) | Some(Motion::Leap(by)) => Some(by),
+                _ => None,
+            };
+        }
+    }
+    Vote::Continue(state)
+}
+
+pub fn revised(mut state: Ballot, changed: bool, clock: bool) -> Option<Ballot> {
+    if !clock && state.need_pcr { return None; }
+    if changed {
+        if clock { state.need_pcr = !matches!(state.change, Motion::Flagged); }
+        state.since = None;
+    }
+    Some(state)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Outcome { Wait, Route, Rewind(u64, bool), Leap(u64) }
+
+pub fn verdict(state: Ballot, timeout: bool, heard: bool, pending: bool) -> Outcome {
+    if !timeout && (state.need_pcr || pending) { return Outcome::Wait; }
+    match state.change {
+        Motion::Flagged => match state.back {
+            Some(by) => Outcome::Rewind(by, true),
+            None => Outcome::Route,
+        },
+        _ if !heard => if timeout { Outcome::Route } else { Outcome::Wait },
+        Motion::Back(by) => Outcome::Rewind(by, false),
+        Motion::Leap(by) => Outcome::Leap(by),
+    }
+}

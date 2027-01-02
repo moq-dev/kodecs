@@ -539,7 +539,7 @@ impl Reader {
 			let mut routes = Routes::new(listed, &timed);
 			routes.pcr_pid = program.clock;
 			routes.pmt_pid = program.pmt_pid;
-			match program.steps.judge(&program.demux, &routes) {
+			match program.steps.judge(&program.demux, &routes).unwrap() {
 				Verdict::Route => {}
 				Verdict::Hold => {
 					self.holding = true;

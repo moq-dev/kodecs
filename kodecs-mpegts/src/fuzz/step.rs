@@ -46,7 +46,7 @@ fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 			routes.identity = program.identity;
 			routes.pmt_pid = program.pmt_pid;
 			routes.program = program.number;
-			match steps.judge(&demux, &routes) {
+			match steps.judge(&demux, &routes).unwrap() {
 				Verdict::Hold => break,
 				Verdict::Restart(step) => {
 					assert_ne!(

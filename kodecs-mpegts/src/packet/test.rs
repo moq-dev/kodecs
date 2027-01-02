@@ -62,7 +62,7 @@ fn run(pkts: &[Vec<u8>]) -> Vec<Vec<u8>> {
 	let mut out = Vec::new();
 	for p in pkts {
 		let p = p.as_slice().try_into().unwrap();
-		r.push(p, multiplex.packet(p), &mut out);
+		r.push(p, multiplex.packet(p), &mut out).unwrap();
 	}
 	out
 }
@@ -341,7 +341,7 @@ fn a_reader_takes_a_duplicate_only_of_a_packet_it_never_got() {
 	for _ in 0..2 {
 		let continuation = multiplex.packet(packet);
 		assert_eq!(continuation, Continuation::Duplicate);
-		late.push(packet, continuation, &mut out);
+		late.push(packet, continuation, &mut out).unwrap();
 	}
 	assert_eq!(out, vec![CUE.to_vec()]);
 }

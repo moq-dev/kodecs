@@ -33,8 +33,7 @@ set, `handle_alloc_error` aborts, or trivial `λ _. ⊤` proofs; breaking
      `kodecs-mpegts/mir/` records.
    - Record before/after `just bench origin/main` timings (`release`, `demux`,
      `follow`, `import`) in PR `## Validation`, confirming parity with or
-     improvement over the post-[mpegts-partial-revert-989](/quest/m1/mpegts-partial-revert-989.md)
-     baseline (fail the PR if `release` or `demux` regresses >2%).
+     improvement over the [#1022](https://github.com/moq-dev/kodecs/pull/1022) baseline (fail the PR if `release` or `demux` regresses >2%).
    - Run `nix develop --command just ci`, `just miri kodecs-mpegts`,
      `just semver kodecs-mpegts`, and `just rattle-package kodecs-mpegts`.
 
@@ -44,7 +43,6 @@ set, `handle_alloc_error` aborts, or trivial `λ _. ⊤` proofs; breaking
 
 ## Required
 
-- [mpegts-partial-revert-989](/quest/m1/mpegts-partial-revert-989.md) - restores OOM atomicity and establishes the pre-`#989` speed baseline in `release_clock.rs` and `step.rs`
 - [kodecs-mpegts-demux-and-health](/quest/m2/shrink-rust-shells/kodecs-mpegts-demux-and-health.md) - moves PAT/PMT/clock primitives into `.rt` so `release_clock` and `schedule` stay inside `.rt` with zero FFI hops
 
 ## Related

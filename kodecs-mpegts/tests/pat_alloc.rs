@@ -93,7 +93,7 @@ fn import(demux: &mut Demux, steps: &mut Steps, ts: &[u8]) {
 	let mut routes = Routes::new(&listed, &|_| false);
 	routes.pcr_pid = Some(clock_pid());
 	loop {
-		match steps.judge(demux, &routes) {
+		match steps.judge(demux, &routes).unwrap() {
 			Verdict::Route => {
 				if demux.next().unwrap().is_none() {
 					break;

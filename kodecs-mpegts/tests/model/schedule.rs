@@ -889,7 +889,8 @@ fn check_tables(program: &Program, run: &Run) {
 			readers
 				.entry(on)
 				.or_default()
-				.push(packet, multiplex.packet(packet), &mut whole);
+				.push(packet, multiplex.packet(packet), &mut whole)
+				.unwrap();
 			for section in whole {
 				let version = section[5] >> 1 & 31;
 				match on {

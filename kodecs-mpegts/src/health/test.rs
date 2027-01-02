@@ -147,7 +147,7 @@ fn a_constant_counter_on_clocks_keeps_the_section_around_them() {
 		let mut sections = Vec::new();
 		for payload in packets {
 			for packet in [&packet(CLOCK, 0), payload] {
-				reader.push(packet, mux.packet(packet), &mut sections);
+				reader.push(packet, mux.packet(packet), &mut sections).unwrap();
 			}
 		}
 		sections
