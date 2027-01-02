@@ -20,7 +20,10 @@ jobs:
       actions: read
     outputs:
       has_rattle: ${{ steps.rattle.outputs.has_rattle }}
-      base: ${{ steps.rattle.outputs.base }}
+      mir_base: ${{ steps.rattle.outputs.mir_base }}
+      pkg_base: ${{ steps.rattle.outputs.pkg_base }}
+      mir_needed: ${{ steps.rattle.outputs.mir_needed }}
+      is_release_commit: ${{ steps.rattle.outputs.is_release_commit }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,13 +36,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          is_release=$(python3 -B just/rattle.py detect-release)
+          echo "$is_release" >> "$GITHUB_OUTPUT"
+          is_release_val=${is_release#is_release_commit=}
           manifests=$(git ls-files -- ':(glob)rattle/**/snek.toml' ':(glob)kodecs-*/**/snek.toml')
           if [[ -z $manifests ]]; then
-            echo "has_rattle=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "has_rattle=false"
+              echo "mir_base="
+              echo "pkg_base="
+              echo "mir_needed=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "has_rattle=true" >> "$GITHUB_OUTPUT"
-          bash .github/release-base.sh >> "$GITHUB_OUTPUT"
+          if [[ $is_release_val == false ]]; then
+            bases=$(bash .github/release-base.sh --job "Publish proven MIR")
+            mir_base=$(sed -n 's/^mir_base=//p' <<< "$bases")
+            pkg_base=""
+          else
+            bases=$(bash .github/release-base.sh)
+            mir_base=$(sed -n 's/^mir_base=//p' <<< "$bases")
+            pkg_base=$(sed -n 's/^pkg_base=//p' <<< "$bases")
+          fi
+          {
+            echo "mir_base=$mir_base"
+            echo "pkg_base=$pkg_base"
+          } >> "$GITHUB_OUTPUT"
+          QUEST_BASE="$mir_base" python3 -B just/rattle.py detect-mir >> "$GITHUB_OUTPUT"
 
   mir:
     name: Publish proven MIR
@@ -47,12 +71,10 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
       !github.event.repository.private && !github.event.deleted && needs.detect.result == 'success' &&
-      needs.detect.outputs.has_rattle == 'true'
+      needs.detect.outputs.has_rattle == 'true' && needs.detect.outputs.mir_needed != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: mir-write
-    outputs:
-      package_scope: ${{ steps.plan.outputs.package_scope }}
     steps:
       - *checkout
       - &install-nix
@@ -63,10 +85,10 @@ jobs:
             max-jobs = auto
       # Keep both jobs successful on unrelated pushes so Plz still refreshes
       # the release PR. A failed proof must continue to block publication.
-      - name: Scope checks against verified archives and public MIR
+      - name: Scope checks against verified MIR baseline and public MIR
         id: plan
         env:
-          QUEST_BASE: ${{ needs.detect.outputs.base }}
+          QUEST_BASE: ${{ needs.detect.outputs.mir_base }}
         run: nix develop .#release --command just mir scope
       - name: Check proofs and tracked MIR hashes
         if: steps.plan.outputs.mir_crates != ''
@@ -87,6 +109,7 @@ jobs:
           SNEK_R2_ACCESS_KEY_ID: ${{ secrets.SNEK_R2_ACCESS_KEY_ID }}
           SNEK_R2_SECRET_ACCESS_KEY: ${{ secrets.SNEK_R2_SECRET_ACCESS_KEY }}
       - name: Verify public MIR from a fresh cache
+        if: steps.plan.outputs.mir_crates != ''
         run: nix develop .#release --command just mir verify
 
   verify-rattle-package:
@@ -94,7 +117,10 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
       !github.event.repository.private && !github.event.deleted && needs.detect.result == 'success' &&
-      needs.detect.outputs.has_rattle == 'true' && needs.mir.result == 'success'
+      needs.detect.outputs.has_rattle == 'true' &&
+      needs.detect.outputs.is_release_commit != 'false' &&
+      (needs.mir.result == 'success' ||
+        (needs.mir.result == 'skipped' && needs.detect.outputs.mir_needed == 'false'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -104,16 +130,20 @@ jobs:
       - *install-nix
       - name: Build and test the crates.io archives offline without snek
         env:
-          QUEST_BASE: ${{ needs.mir.outputs.package_scope == 'changed' && needs.detect.outputs.base || '' }}
-        if: needs.mir.outputs.package_scope != 'unchanged'
+          QUEST_BASE: ${{ needs.detect.outputs.pkg_base }}
+          QUEST_RELEASE_VERIFY: "1"
         run: nix develop .#release --command just rattle-package
 
   release:
-    needs: [detect, verify-rattle-package]
+    needs: [detect, mir, verify-rattle-package]
     if: >-
       !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
       !github.event.repository.private && !github.event.deleted && needs.detect.result == 'success' &&
-      (needs.detect.outputs.has_rattle == 'false' || needs.verify-rattle-package.result == 'success')
+      (needs.detect.outputs.has_rattle == 'false' ||
+        ((needs.mir.result == 'success' ||
+          (needs.mir.result == 'skipped' && needs.detect.outputs.mir_needed == 'false')) &&
+         (needs.verify-rattle-package.result == 'success' ||
+          (needs.verify-rattle-package.result == 'skipped' && needs.detect.outputs.is_release_commit == 'false'))))
     name: Plz
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -132,9 +162,29 @@ jobs:
       id-token: write
 
     steps:
+      # Skip stale non-release runs before installing Nix or minting a token,
+      # ending in success so report-run.sh never files a false failure alert.
+      - name: Skip stale non-release runs
+        id: tip
+        if: needs.detect.outputs.is_release_commit == 'false'
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          if main=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main); then
+            tip=${main%%[[:space:]]*}
+            if [[ $tip =~ ^[0-9a-f]{40}$ && $tip != "$GITHUB_SHA" ]]; then
+              echo "A newer push to main ($tip) will refresh the release PR."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       # The moq-bot token, unlike GITHUB_TOKEN, opens a release PR that the
       # merge queue's workflows run on.
       - name: Generate GitHub token
+        if: steps.tip.outputs.skip != 'true'
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: generate-token
         with:
@@ -145,6 +195,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Checkout repository
+        if: steps.tip.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -152,9 +203,16 @@ jobs:
           # release-plz pushes the release branch and tags with this credential.
           token: ${{ steps.generate-token.outputs.token }} # zizmor: ignore[artipacked]
 
-      - *install-nix
+      - if: steps.tip.outputs.skip != 'true'
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
 
       - name: Release
+        if: steps.tip.outputs.skip != 'true'
         run: nix develop .#release --command just release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          IS_RELEASE_COMMIT: ${{ needs.detect.outputs.is_release_commit }}

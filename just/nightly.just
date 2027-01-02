@@ -112,50 +112,7 @@ bench *args:
 
 # Publish merged release PRs even if a later push has already passed verification.
 release:
-	#!/usr/bin/env bash
-	set -euo pipefail
-	# Fetch verified MIR and materialize every Rattle package for this command only.
-	python just/rattle.py release release-plz release --git-token "$GITHUB_TOKEN"
-	# An older commit must never overwrite a newer release PR. The newer push's
-	# own verified release job will refresh it on the exact commit it checked.
-	if [[ -n ${GITHUB_SHA:-} ]]; then
-		main=$(git ls-remote --exit-code origin refs/heads/main)
-		if [[ ${main%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
-			echo "A newer push to main will refresh the release PR."
-			exit 0
-		fi
-	fi
-	# With release_always = false, a release commit can still be waiting for
-	# crates.io publication while a newer push finishes verification first. Do
-	# not let that newer push open a release PR from versions that lack a tag.
-	# release-plz creates tags through GitHub's API, so fetch any it just made.
-	git fetch --tags origin
-	packages=$(cargo metadata --no-deps --format-version=1 --locked |
-		python -c '
-	import json, sys, tomllib
-	metadata = json.load(sys.stdin)
-	with open(".release-plz.toml", "rb") as stream:
-		disabled = {entry["name"] for entry in tomllib.load(stream).get("package", []) if entry.get("release") is False}
-	for package in metadata["packages"]:
-		if package["publish"] != [] and package["name"] not in disabled:
-			print(package["name"], package["version"], sep="\t")
-	')
-	while read -r package version; do
-		[[ -n $package ]] || continue
-		tag=$(git tag --list "$package-v*" --sort=-v:refname | head -n 1)
-		# A package without a release tag is awaiting its first manual publish.
-		if [[ -z $tag ]]; then
-			echo "No release tag for $package v$version yet, leaving first publish to its maintainer."
-			continue
-		fi
-		latest=${tag#"$package-v"}
-		sorted=$( { echo "$version"; echo "$latest"; } | sort -V | tail -n 1)
-		if [[ "$version" != "$latest" && "$sorted" == "$version" ]]; then
-			echo "::notice::Skipping the release PR: $package v$version is ahead of its latest tag $tag, so an earlier release has yet to publish."
-			exit 0
-		fi
-	done <<< "$packages"
-	release-plz release-pr --git-token "$GITHUB_TOKEN"
+	python just/rattle.py release-main
 
 # Swole scales binary units per case. Show decimal wire/payload rates on one scale.
 [doc("Compare MP4, MPEG-TS payload and RTP throughput with each suite's warm memcpy (GB/s).")]

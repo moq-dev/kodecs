@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 
 try:
@@ -41,7 +41,7 @@ def reflink_copy(source, destination):
     shutil.copy2(source, destination)
 
 
-def discover():
+def discover_checked():
     # Match the files snek hashes, including new files before git add.
     paths = subprocess.check_output(
         ["git", "ls-files", "-coz", "--exclude-standard", "--", "rattle/", "kodecs-*"]
@@ -50,11 +50,18 @@ def discover():
     manifests = {p.parent for p in files if p.name == "snek.toml" and p.is_file()}
     for path in files:
         if path.suffix == ".rt" and path.is_file() and manifests.isdisjoint(path.parents):
-            sys.exit(f"{path} needs a crate snek.toml")
+            raise ValueError(f"{path} needs a crate snek.toml")
     return files, {
         crate: tomllib.loads((crate / "snek.toml").read_text(encoding="utf-8"))
         for crate in sorted(manifests)
     }
+
+
+def discover():
+    try:
+        return discover_checked()
+    except ValueError as error:
+        sys.exit(str(error))
 
 
 def quest_config():
@@ -100,20 +107,275 @@ def package_dir(crate):
     return crate if crate.parts[0] == "rattle" else Path(crate.parts[0])
 
 
+RELEASE_FULL_PATHS = frozenset({
+    "snek.toml",
+    "flake.nix",
+    "flake.lock",
+    "rust-toolchain.toml",
+    ".gitattributes",
+    ".github/workflows/release.yml",
+    ".github/release-base.sh",
+})
+
+
+def is_release_full_path(path):
+    return (
+        path.as_posix() in RELEASE_FULL_PATHS
+        or (len(path.parts) > 0 and path.parts[0] == "nix")
+        or (path.parent == Path("just") and path.match("rattle.*"))
+    )
+
+
+def is_proof_input_path(path):
+    return (
+        is_release_full_path(path)
+        or path.suffix in {".rt", ".antt"}
+        or path.name == "snek.toml"
+        or "mir" in path.parts
+    )
+
+
 def release_changes():
     """Return full-proof, full-package, and changed-path decisions independently."""
     changed = diff_paths()
     # Without a baseline we cannot rule out a toolchain change, even with public MIR.
-    if changed is None or any(
-        path.as_posix() in {"snek.toml", "flake.nix", "flake.lock", "rust-toolchain.toml",
-                            ".github/workflows/release.yml"}
-        or path.parts[0] == "nix" or (path.parent == Path("just") and path.match("rattle.*"))
-        for path in changed
-    ):
+    if changed is None or any(is_release_full_path(path) for path in changed):
         return True, True, changed
     full_package = any(path.as_posix() in {"Cargo.toml", "Cargo.lock"}
                        or (path.name == "snek.toml" and not path.exists()) for path in changed)
     return False, full_package, changed
+
+
+SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+
+
+def parse_semver(text):
+    """Parse a SemVer 2.0 version into a comparable precedence tuple."""
+    if not isinstance(text, str):
+        raise ValueError(f"version is not a string: {text!r}")
+    match = SEMVER_RE.fullmatch(text)
+    if not match:
+        raise ValueError(f"invalid semver: {text!r}")
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pre_str = match.group(4)
+    if pre_str is None:
+        return (major, minor, patch, 1, ())
+    pre_parts = []
+    for part in pre_str.split("."):
+        if part.isdigit():
+            if len(part) > 1 and part.startswith("0"):
+                raise ValueError(f"invalid numeric prerelease identifier: {text!r}")
+            pre_parts.append((0, int(part)))
+        else:
+            pre_parts.append((1, part))
+    return (major, minor, patch, 0, tuple(pre_parts))
+
+
+def unreleased_packages(root=Path("."), tags=None):
+    """Detect publishable, release-enabled crates whose version is untagged or ahead of tags.
+
+    Returns (is_release_commit, package_names_or_none). Fails closed to (True, None) on
+    any missing/unparsable manifest, unknown/missing tag, or git error.
+    """
+    try:
+        ws_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        ws_table = ws_manifest.get("workspace")
+        if not isinstance(ws_table, dict):
+            raise ValueError("Cargo.toml missing [workspace]")
+        members = ws_table.get("members")
+        if not isinstance(members, list) or not members or not all(isinstance(m, str) for m in members):
+            raise ValueError("Cargo.toml missing [workspace].members")
+        excludes = ws_table.get("exclude", [])
+        if not isinstance(excludes, list) or not all(isinstance(e, str) for e in excludes):
+            raise ValueError("Cargo.toml has invalid [workspace].exclude")
+        excluded_dirs = set()
+        for pattern in excludes:
+            for match in root.glob(pattern):
+                excluded_dirs.add(match.resolve())
+        ws_pkg = ws_table.get("package", {})
+        if not isinstance(ws_pkg, dict):
+            raise ValueError("Cargo.toml [workspace].package must be a table")
+        ws_version = ws_pkg.get("version")
+
+        rp_cfg = tomllib.loads((root / ".release-plz.toml").read_text(encoding="utf-8"))
+        rp_pkgs = rp_cfg.get("package", [])
+        if not isinstance(rp_pkgs, list):
+            raise ValueError(".release-plz.toml package must be a list")
+        disabled = set()
+        for entry in rp_pkgs:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                raise ValueError(".release-plz.toml has invalid [[package]] entry")
+            if entry.get("release") is False:
+                disabled.add(entry["name"])
+
+        publishable = []
+        seen_dirs = set()
+        for pattern in members:
+            matches = sorted(root.glob(pattern))
+            member_dirs = [m for m in matches if m.is_dir() and m.resolve() not in excluded_dirs]
+            if not member_dirs:
+                raise ValueError(f"workspace member matched no directory: {pattern}")
+            for member_dir in member_dirs:
+                resolved = member_dir.resolve()
+                if resolved in seen_dirs:
+                    continue
+                seen_dirs.add(resolved)
+                manifest = tomllib.loads((member_dir / "Cargo.toml").read_text(encoding="utf-8"))
+                pkg = manifest.get("package")
+                if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+                    raise ValueError(f"{member_dir}/Cargo.toml missing package.name")
+                pkg_name = pkg["name"]
+                publish = pkg.get("publish", True)
+                if publish is False or publish == []:
+                    continue
+                if publish is not True and not (isinstance(publish, list) and all(isinstance(x, str) for x in publish)):
+                    raise ValueError(f"{member_dir}/Cargo.toml has invalid package.publish")
+                if pkg_name in disabled:
+                    continue
+                version = pkg.get("version")
+                if isinstance(version, dict) and version.get("workspace") is True:
+                    version = ws_version
+                ver_key = parse_semver(version)
+                publishable.append((pkg_name, version, ver_key))
+
+        if tags is None:
+            raw_tags = subprocess.check_output(["git", "-C", str(root), "tag", "--list"], text=True)
+            all_tags = [line for line in raw_tags.splitlines() if line]
+        else:
+            all_tags = list(tags)
+
+        ahead = []
+        for pkg_name, version, ver_key in publishable:
+            prefix = f"{pkg_name}-v"
+            matching = [tag for tag in all_tags if tag.startswith(prefix)]
+            if not matching:
+                raise ValueError(f"no release tag matching {prefix}* for {pkg_name} v{version}")
+            tag_keys = {parse_semver(tag.removeprefix(prefix)) for tag in matching}
+            latest = max(tag_keys)
+            if ver_key > latest or ver_key not in tag_keys:
+                ahead.append(pkg_name)
+        return bool(ahead), ahead
+    except (OSError, ValueError, tomllib.TOMLDecodeError, UnicodeDecodeError, subprocess.CalledProcessError) as error:
+        print(f"is_release_commit=true (fail closed): {error}", file=sys.stderr)
+        return True, None
+
+
+def detect_release_commit(root=Path("."), tags=None):
+    is_release, _ = unreleased_packages(root=root, tags=tags)
+    return is_release
+
+
+def probe_public_mir(crates, root_manifest=Path("snek.toml")):
+    """HEAD-probe every [rs] crate's rpkg.zst at mir-url without Nix or snek.
+
+    Returns True only when every manifest, digest, and HTTPS HEAD check succeeds.
+    """
+    try:
+        root_cfg = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        print(f"MIR probe failed: {root_manifest}: {error}", file=sys.stderr)
+        return False
+    mir_url = root_cfg.get("mir-url")
+    if not isinstance(mir_url, str) or not mir_url.startswith("https://"):
+        print(f"MIR probe failed: invalid mir-url in {root_manifest}", file=sys.stderr)
+        return False
+    mir_url = mir_url.rstrip("/")
+
+    urls = []
+    probe_base = f"{time.time_ns()}-{os.getpid()}"
+    for idx, (crate, manifest) in enumerate(sorted(crates.items())):
+        if not isinstance(manifest, dict):
+            print(f"MIR probe failed: invalid manifest for {crate}", file=sys.stderr)
+            return False
+        if "rs" not in manifest:
+            continue
+        rpkg_path = crate / "mir/rpkg.sha256"
+        sources_path = crate / "mir/sources.sha256"
+        try:
+            entries = parse_digests(rpkg_path)
+            digest = entries.get("rpkg.json")
+            expected_sources = entries.get("sources.sha256")
+            if not digest or not expected_sources:
+                print(f"MIR probe failed: {rpkg_path} missing rpkg.json or sources.sha256", file=sys.stderr)
+                return False
+            if hashlib.sha256(sources_path.read_bytes()).hexdigest() != expected_sources:
+                print(f"MIR probe failed: {sources_path} digest mismatch", file=sys.stderr)
+                return False
+        except (OSError, ValueError, UnicodeDecodeError) as error:
+            print(f"MIR probe failed for {crate}: {error}", file=sys.stderr)
+            return False
+        urls.append((crate, f"{mir_url}/{digest}.rpkg.zst?snek_probe={probe_base}-{idx}"))
+
+    if not urls:
+        return True
+
+    def head(item):
+        crate, url = item
+        try:
+            result = subprocess.run(
+                [
+                    "curl",
+                    "--disable",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--proto",
+                    "=https",
+                    "--location",
+                    "--head",
+                    "--output",
+                    "/dev/null",
+                    "--max-time",
+                    "30",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as error:
+            return crate, False, str(error)
+        return crate, result.returncode == 0, result.stderr.strip()
+
+    with ThreadPoolExecutor(max_workers=rattle_workers(len(urls))) as pool:
+        results = list(pool.map(head, urls))
+    ok = True
+    for crate, present, err in results:
+        if not present:
+            print(f"MIR probe failed for {crate}: {err or 'missing public object'}", file=sys.stderr)
+            ok = False
+    return ok
+
+
+def detect_mir_needed(base, rev="HEAD"):
+    """Fail-closed check of whether Release must run Nix and `Publish proven MIR`."""
+    if not base or not re.fullmatch(r"[0-9a-f]{40}", base):
+        print("mir_needed=true: missing or invalid mir_base", file=sys.stderr)
+        return True
+    try:
+        raw = subprocess.check_output(
+            ["git", "diff", "--name-only", "--no-renames", "-z", base, rev]
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"mir_needed=true: git diff failed: {error}", file=sys.stderr)
+        return True
+    changed = [Path(os.fsdecode(p)) for p in raw.split(b"\0") if p]
+    proof_hits = [p.as_posix() for p in changed if is_proof_input_path(p)]
+    if proof_hits:
+        print(f"mir_needed=true: proof inputs changed: {', '.join(proof_hits[:5])}", file=sys.stderr)
+        return True
+    try:
+        _, crates = discover_checked()
+    except (OSError, ValueError, tomllib.TOMLDecodeError, UnicodeDecodeError, subprocess.CalledProcessError) as error:
+        print(f"mir_needed=true: manifest discovery failed: {error}", file=sys.stderr)
+        return True
+    if not probe_public_mir(crates):
+        print("mir_needed=true: public MIR HEAD probe failed", file=sys.stderr)
+        return True
+    return False
 
 
 def missing_mir(crates, root):
@@ -133,19 +395,13 @@ def missing_mir(crates, root):
 
 
 def release_scope(crates, root):
-    prove_all, full_package, changed = release_changes()
+    prove_all, _, changed = release_changes()
     if prove_all:
-        proofs = "all"
-    else:
-        selected = set(missing_mir(crates, root))
-        if changed is not None:
-            selected |= changed_proof_crates(crates, changed)
-        proofs = " ".join(name(crate) for crate in crates if name(crate) in selected)
-    if full_package:
-        packages = "full"
-    else:
-        packages = "changed" if changed_crates(crates, changed) else "unchanged"
-    return proofs, packages
+        return "all"
+    selected = set(missing_mir(crates, root))
+    if changed is not None:
+        selected |= changed_proof_crates(crates, changed)
+    return " ".join(name(crate) for crate in crates if name(crate) in selected)
 
 
 def changed_crates(crates, changed=None, units=()):
@@ -373,16 +629,23 @@ def update_records(root, crates, files):
             shutil.copytree(records, dest, dirs_exist_ok=True)
 
 
-def digests(path):
+def parse_digests(path):
     if not path.is_file():
-        sys.exit(f"missing {path}")
+        raise ValueError(f"missing {path}")
     entries = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         digest, _, key = line.partition("  ")
         if not re.fullmatch("[0-9a-f]{64}", digest) or not key or key in entries:
-            sys.exit(f"{path}: invalid or duplicate digest entry: {line}")
+            raise ValueError(f"{path}: invalid or duplicate digest entry: {line}")
         entries[key] = digest
     return entries
+
+
+def digests(path):
+    try:
+        return parse_digests(path)
+    except ValueError as error:
+        sys.exit(str(error))
 
 
 def sha256(path):
@@ -722,7 +985,195 @@ def release(args, packages):
     return subprocess.call(args, env=env)
 
 
+def prove_crates(crates, manifests, prove_args, run_prove):
+    """Prove crates in parallel respecting Rattle dependencies, CPU count, and QUEST_WORKERS.
+
+    Streams per-crate progress lines, prints captured output in deterministic `crates` order,
+    and reports both failed crates and any dependents skipped because of them.
+    """
+    ordered = list(crates)
+    if not ordered:
+        return
+    total_cpus = max(1, int(os.environ.get("QUEST_WORKERS") or os.cpu_count() or 1))
+    workers = min(rattle_workers(len(ordered)), total_cpus)
+    by_name = {name(crate): crate for crate in ordered}
+    deps_map = rattle_dependencies(manifests)
+    remaining_deps = {
+        crate: {by_name[dep] for dep in deps_map.get(name(crate), ()) if dep in by_name and by_name[dep] != crate}
+        for crate in ordered
+    }
+    rdeps = {crate: set() for crate in ordered}
+    for crate, deps in remaining_deps.items():
+        for dep in deps:
+            rdeps[dep].add(crate)
+    # Prioritize crates that unblock the most transitive dependents (e.g. rbsp, h264, h265).
+    index_of = {crate: i for i, crate in enumerate(ordered)}
+    unblock_count = {crate: len(reach([crate], rdeps)) - 1 for crate in ordered}
+
+    def priority(crate):
+        return (-unblock_count[crate], index_of[crate])
+
+    # Always bound each snek prove subprocess's thread count to its share of available CPUs
+    # (unless the caller explicitly pinned SNEK_JOBS) so runners like 4-vCPU ubuntu-latest
+    # are never oversubscribed.
+    prove_env = None
+    if not os.environ.get("SNEK_JOBS"):
+        prove_env = dict(os.environ, SNEK_JOBS=str(max(1, total_cpus // workers)))
+
+    def invoke(crate):
+        crate_name = name(crate)
+        print(f"proving {crate_name}", flush=True)
+        started = time.monotonic()
+        result = run_prove(crate, prove_args, prove_env)
+        elapsed = time.monotonic() - started
+        status = "proved" if result.returncode == 0 else "failed"
+        print(f"{status} {crate_name} ({elapsed:.1f}s)", flush=True)
+        return result
+
+    results = {}
+    skipped_due_to_dep = set()
+    pending = set(ordered)
+    ready = sorted((crate for crate in ordered if not remaining_deps[crate]), key=priority)
+    in_flight = {}
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while pending or in_flight:
+            # Break any malformed dependency cycle instead of deadlocking; snek reports it.
+            if not ready and not in_flight and pending:
+                ready = sorted(pending, key=priority)
+            while ready and len(in_flight) < workers:
+                crate = ready.pop(0)
+                if crate not in pending:
+                    continue
+                pending.remove(crate)
+                in_flight[pool.submit(invoke, crate)] = crate
+            if not in_flight:
+                break
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for future in done:
+                crate = in_flight.pop(future)
+                result = future.result()
+                results[crate] = result
+                if result.returncode == 0:
+                    newly_ready = []
+                    for user in rdeps[crate]:
+                        remaining_deps[user].discard(crate)
+                        if not remaining_deps[user] and user in pending:
+                            newly_ready.append(user)
+                    if newly_ready:
+                        ready = sorted(ready + newly_ready, key=priority)
+                else:
+                    stack = list(rdeps[crate])
+                    while stack:
+                        user = stack.pop()
+                        if user in pending:
+                            pending.remove(user)
+                            skipped_due_to_dep.add(user)
+                            stack.extend(rdeps[user])
+
+    failed = []
+    skipped = []
+    for crate in ordered:
+        if crate in skipped_due_to_dep:
+            skipped.append(name(crate))
+            continue
+        result = results[crate]
+        if result.stdout:
+            sys.stdout.write(result.stdout)
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        if result.returncode != 0:
+            failed.append(f"{name(crate)} (exit {result.returncode})")
+    if failed:
+        msg = f"snek prove failed for: {', '.join(failed)}"
+        if skipped:
+            msg += f"; skipped dependents: {', '.join(skipped)}"
+        sys.exit(msg)
+
+
+def release_main(env=None):
+    """Run `just release` preserving all 4 publish-ordering guards."""
+    run_env = dict(os.environ if env is None else env)
+    token = run_env["GITHUB_TOKEN"]
+    is_release = run_env.get("IS_RELEASE_COMMIT", "true")
+
+    # Guard 1: publish merged release PRs even if a later push already passed verification.
+    # Skip materialization and `release-plz release` only when explicitly confirmed non-release.
+    if is_release != "false":
+        with ExitStack() as cleanup:
+            rc = run("release", ["release-plz", "release", "--git-token", token], cleanup)
+        if rc:
+            return rc
+
+    # Guard 2: an older commit must never overwrite a newer release PR.
+    github_sha = run_env.get("GITHUB_SHA", "")
+    if github_sha:
+        main_ref = subprocess.check_output(
+            ["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
+            env=run_env,
+            text=True,
+        )
+        if main_ref.split()[0] != github_sha:
+            print("A newer push to main will refresh the release PR.")
+            return 0
+
+    # Guard 3: with release_always = false, a release commit can still be waiting for
+    # crates.io publication while a newer push finishes verification first. Do not let
+    # that newer push open a release PR from versions that lack a tag.
+    subprocess.run(["git", "fetch", "--tags", "origin"], env=run_env, check=True)
+    metadata = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--format-version=1", "--locked"],
+            env=cargo_env(),
+            text=True,
+        )
+    )
+    rp_cfg = tomllib.loads(Path(".release-plz.toml").read_text(encoding="utf-8"))
+    disabled = {
+        entry["name"]
+        for entry in rp_cfg.get("package", [])
+        if entry.get("release") is False
+    }
+    all_tags = subprocess.check_output(["git", "tag", "--list"], env=run_env, text=True).splitlines()
+    for pkg in metadata["packages"]:
+        if pkg["publish"] == [] or pkg["name"] in disabled:
+            continue
+        pkg_name = pkg["name"]
+        version = pkg["version"]
+        prefix = f"{pkg_name}-v"
+        matching = [tag for tag in all_tags if tag.startswith(prefix)]
+        # A package without a release tag is awaiting its first manual publish.
+        if not matching:
+            print(f"No release tag for {pkg_name} v{version} yet, leaving first publish to its maintainer.")
+            continue
+        latest_tag = max(matching, key=lambda tag: parse_semver(tag.removeprefix(prefix)))
+        latest = latest_tag.removeprefix(prefix)
+        if parse_semver(version) > parse_semver(latest):
+            print(
+                f"::notice::Skipping the release PR: {pkg_name} v{version} is ahead of its latest tag "
+                f"{latest_tag}, so an earlier release has yet to publish."
+            )
+            return 0
+
+    # Guard 4: warm MIR without materializing src/generated/ when release-plz release was
+    # skipped, so cargo-semver-checks inside release-plz release-pr hits local MIR.
+    if is_release == "false":
+        with ExitStack() as cleanup:
+            run("fetch", [], cleanup)
+    return subprocess.call(["release-plz", "release-pr", "--git-token", token], env=run_env)
+
+
 def run(action, args, cleanup):
+    if action == "detect-release":
+        print(f"is_release_commit={'true' if detect_release_commit() else 'false'}")
+        return
+    if action == "detect-mir":
+        needed = detect_mir_needed(os.environ.get("QUEST_BASE", ""))
+        print(f"mir_needed={'true' if needed else 'false'}")
+        return
+    if action == "release-main":
+        return release_main()
+
     files, crates = discover()
     manifests = crates
     if not crates:
@@ -736,7 +1187,16 @@ def run(action, args, cleanup):
             tested = changed_crates(crates, units=args)
         else:
             _, full_package, changed = release_changes()
-            tested = changed_crates(crates, None if full_package else changed)
+            if os.environ.get("QUEST_RELEASE_VERIFY") == "1":
+                is_rel, rel_pkgs = unreleased_packages()
+                if is_rel and rel_pkgs is None:
+                    full_package = True
+                tested = changed_crates(crates, None if full_package else changed)
+                if not full_package and rel_pkgs:
+                    extra = changed_crates(crates, units=rel_pkgs)
+                    tested = sorted(set(tested) | set(extra))
+            else:
+                tested = changed_crates(crates, None if full_package else changed)
         if tested:
             package_in_copy(tested)
         return
@@ -801,20 +1261,30 @@ def run(action, args, cleanup):
             )
         snek("toolchain")
         prove_args = ["--write" if action == "prove" else "--check"]
-        for crate in crates:
-            snek("prove", *prove_args, name(crate))
+
+        def run_prove(crate, p_args, env):
+            return subprocess.run(
+                ["snek", "prove", *p_args, name(crate)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        prove_crates(crates, manifests, prove_args, run_prove)
         # A crate this change doesn't build can still be unpublished.
         programs = [name(crate) for crate in crates if "rs" in manifests[crate]]
         if programs:
             snek("fetch", *programs)
         if action == "prove" and root != Path("."):
             update_records(root, crates, files)
+    elif action == "fetch":
+        snek("fetch")
     elif action == "mir-scope":
-        mir_crates, package_scope = release_scope(crates, root)
-        print(f"Release proofs: {mir_crates or 'none'}, archives: {package_scope}")
+        mir_crates = release_scope(crates, root)
+        print(f"Release proofs: {mir_crates or 'none'}")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"mir_crates={mir_crates}", file=output)
-            print(f"package_scope={package_scope}", file=output)
     elif action == "mir-upload":
         snek("upload", *(name(crate) for crate in crates if "rs" in manifests[crate]))
     elif action == "mir-verify":
