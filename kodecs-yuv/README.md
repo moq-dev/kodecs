@@ -43,18 +43,9 @@ assert_eq!(grey, [109; 3]);
 
 ## Speed
 
-Conversion kernels process rows in blocks of 32 pixels. The scaler compares the cost of filtering rows or columns first, including
-the number of taps and the width of the SIMD kernels. Short filters usually
-run sixteen rows at a time. For large reductions and extreme aspect changes,
-the scaler can instead use scalar dot products with higher precision weights
-and a single row or column of intermediate sums. Lanczos3's wider window
-can require the higher precision at smaller reductions. For example, at
-3840×2160 → 240×136 only Lanczos3 uses scalar passes. At 3840×2160 → 320×180
-all four filters use the vector kernels.
+Conversion kernels process rows in blocks of 32 pixels, using direct plane copies plus SIMD UV interleave/deinterleave for 4:2:0-to-4:2:0 repacks. The scaler compares the cost of vertical-first and horizontal-first SIMD bands against scalar line passes, including the number of taps and kernel width. Short filters run sixteen rows at a time in Q14 vertical-first or horizontal-first bands (using a bounded rolling Q6 ring when both axes change). Wide reductions that exceed the Q14 error budget stay vectorized via Q14/Q18/Q22 vertical bands paired with split-weight Q26 horizontal SIMD passes—for example, 3840×2160 → 160×90, 3840×2160 → 240×136, 1920×1080 → 64×36, and 1280×720 → 16×10 stay vectorized across all four filters. Extreme aspect changes (such as 65536×1 ↔ 1×65536) use scalar Q26 dot products over a single intermediate line so scratch remains bounded.
 
-The vector kernels check
-once per image for AVX2 on x86-64 and otherwise use SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built
-with `-C target-feature=+simd128`.
+The vector kernels check once per image or scaler call for AVX2 on x86-64 (keeping setup, weight generation, and validation single-copy) and otherwise use SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built with `-C target-feature=+simd128`.
 
 ## Verification
 

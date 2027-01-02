@@ -33,6 +33,27 @@ pub(crate) fn copy_part(to: &mut [u8], at: usize, from: &[u8], start: usize, cou
     to[at..at + count].copy_from_slice(&from[start..start + count]);
 }
 
+/// Separate 32 bytes of YUYV into 16 luma bytes and 16 interleaved UV bytes (`[U0, V0, ...]`).
+#[inline(always)]
+fn split_yuyv_half(row: &[u8], at: usize) -> (u8x16, u8x16)
+    requires { at + 32 ≤ length row.now }
+{
+    let low = Simd::splat(0xff);
+    let w = words(load(row, at));
+    ((w & low).cast(), lower(w, 8).cast())
+}
+
+/// Luma, and the blue and red chroma of 32 YUYV pixels.
+#[inline(always)]
+fn load_yuyv(y: &[u8], pair: usize) -> (u8x32, u16x16, u16x16)
+    requires { 4 * pair + 64 ≤ length y.now }
+{
+    let low = Simd::splat(0xff);
+    let (front, back) = (words(load(y, 4 * pair)), words(load(y, 4 * pair + 32)));
+    let uv = words(low_bytes(lower(front, 8), lower(back, 8)));
+    (low_bytes(front, back), uv & low, lower(uv, 8))
+}
+
 /// Luma, and the blue and red chroma of each two pixels.
 #[inline(always)]
 fn load_yuv(y: &[u8], u: &[u8], v: &[u8], pair: usize, format: u8) -> (u8x32, u16x16, u16x16)
@@ -45,11 +66,7 @@ fn load_yuv(y: &[u8], u: &[u8], v: &[u8], pair: usize, format: u8) -> (u8x32, u1
             let uv = words(load(u, 2 * pair));
             (load(y, 2 * pair), uv & low, lower(uv, 8))
         }
-        _ => {
-            let (front, back) = (words(load(y, 4 * pair)), words(load(y, 4 * pair + 32)));
-            let uv = words(low_bytes(lower(front, 8), lower(back, 8)));
-            (low_bytes(front, back), uv & low, lower(uv, 8))
-        }
+        _ => load_yuyv(y, pair),
     }
 }
 
@@ -90,21 +107,19 @@ fn encode_blocks(
 ) -> usize
     requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (format ≤ 2) }
     requires inputs { (pairs * (2 * bytes) ≤ length top.now) × (pairs * (2 * bytes) ≤ length bottom.now) }
-    requires outputs { specs.HasPairs format pairs (length y.old) (length u.old) (length v.old) }
-    requires second { (format ≡ 2) ⊎ (pairs * 2 ≤ length z.old) }
+    requires outputs { specs.HasPairs format pairs (length y.old) (length u.old) (length v.old) × ((format ≡ 2) ⊎ (pairs * 2 ≤ length z.old)) }
     ensures { (result ≤ pairs) × (pairs < result + 16) × (length y.new ≡ length y.old) × (length z.new ≡ length z.old) × (length u.new ≡ length u.old) × (length v.new ≡ length v.old) }
 {
     let mut at = 0;
     'blocks: while pairs - at >= 16 {
-        let p = load_pixels(top, at * (2 * bytes), bytes);
-        let q = load_pixels(bottom, at * (2 * bytes), bytes);
-        store_yuv(y, z, u, v, at, format, lumas(p, q, *by), chromas(p, q, *by));
+        let (a, b) = (load_pixels(top, at * (2 * bytes), bytes), load_pixels(bottom, at * (2 * bytes), bytes));
+        store_yuv(y, z, u, v, at, format, lumas(a, b, *by), chromas(a, b, *by));
         at += 16;
     }
     at
 }
 
-/// Two rows of RGB to two of luma, and one of chroma. YUYV has a single row, which is to be both.
+/// Two rows of RGB to two of luma and one of chroma. Pass the same row twice for YUYV.
 pub fn encode(
     top: &[u8], bottom: &[u8], y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], bytes: usize, format: u8,
     by: &Forward,
@@ -114,7 +129,7 @@ pub fn encode(
     }
     let (of_y, of_u, of_v) = sizes(format);
     let pairs = pairs_in(top.len(), 2 * bytes, pairs_in(bottom.len(), 2 * bytes, top.len()));
-    let pairs = pairs_in(z.len(), if format == 2 { 0 } else { 2 }, pairs);
+    let pairs = if format == 2 { pairs } else { pairs_in(z.len(), 2, pairs) };
     let pairs = pairs_in(y.len(), of_y, pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs)));
     let at = encode_blocks(top, bottom, y, z, u, v, pairs, bytes, format, by);
     let left = pairs - at;
@@ -133,7 +148,6 @@ pub fn encode(
     }
 }
 
-#[inline(always)]
 fn decode_blocks(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], pairs: usize, bytes: usize, is_bgr: bool, format: u8, by: Inverse) -> usize
     requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (format ≤ 2) }
     requires inputs { specs.HasPairs format pairs (length y.now) (length u.now) (length v.now) }
@@ -170,51 +184,105 @@ pub fn decode(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], bytes: usize, is_bgr
 }
 
 #[inline(always)]
-fn repack_blocks(
-    y: &[u8], z: &[u8], u: &[u8], v: &[u8], to_y: &mut [u8], to_z: &mut [u8], to_u: &mut [u8], to_v: &mut [u8], pairs: usize,
-    format: u8, to: u8,
+fn repack_yuyv_blocks(
+    y: &[u8], z: &[u8], to_y: &mut [u8], to_z: &mut [u8], to_u: &mut [u8], to_v: &mut [u8], pairs: usize, to: u8,
 ) -> usize
-    requires { (format ≤ 2) × (to ≤ 1) }
-    requires first { specs.HasPairs format pairs (length y.now) (length u.now) (length v.now) }
-    requires second { specs.HasPairs format pairs (length z.now) (length u.now) (length v.now) }
+    requires { (to ≤ 1) × (pairs * 4 ≤ length y.now) × (pairs * 4 ≤ length z.now) }
     requires outputs { specs.HasPairs to pairs (length to_y.old) (length to_u.old) (length to_v.old) × (pairs * 2 ≤ length to_z.old) }
     ensures { (result ≤ pairs) × (pairs < result + 16) × (length to_y.new ≡ length to_y.old) × (length to_z.new ≡ length to_z.old) × (length to_u.new ≡ length to_u.old) × (length to_v.new ≡ length to_v.old) }
 {
+    let one: u8x16 = Simd::splat(1);
+    let low8: u16x8 = Simd::splat(0xff);
+    let eight: u16x8 = Simd::splat(8);
     let mut at = 0;
     'blocks: while pairs - at >= 16 {
-        let (top, blue, red) = load_yuv(y, u, v, at, format);
-        let (bottom, blue_below, red_below) = load_yuv(z, u, v, at, format);
-        let one = Simd::splat(1);
-        let chromas = (lower(blue + blue_below + one, 1), lower(red + red_below + one, 1));
-        store_yuv(to_y, to_z, to_u, to_v, at, to, (top, bottom), chromas);
+        let (y0_t, uv0_t) = split_yuyv_half(y, 4 * at);
+        let (y1_t, uv1_t) = split_yuyv_half(y, 4 * at + 32);
+        let (y0_b, uv0_b) = split_yuyv_half(z, 4 * at);
+        let (y1_b, uv1_b) = split_yuyv_half(z, 4 * at + 32);
+        // Exact rounding average `(a + b + 1) >> 1` without widening; lowers to `vpavgb`/`urhadd`/`i8x16.avgr_u`.
+        let uv0 = (uv0_t | uv0_b) - ((uv0_t ^ uv0_b) >> one);
+        let uv1 = (uv1_t | uv1_b) - ((uv1_t ^ uv1_b) >> one);
+        store_half(to_y, 2 * at, y0_t);
+        store_half(to_y, 2 * at + 16, y1_t);
+        store_half(to_z, 2 * at, y0_b);
+        store_half(to_z, 2 * at + 16, y1_b);
+        if to == 0 {
+            let w0: u16x8 = Simd::from_le_bytes(uv0);
+            let w1: u16x8 = Simd::from_le_bytes(uv1);
+            store_eight(to_u, at, (w0 & low8).cast());
+            store_eight(to_u, at + 8, (w1 & low8).cast());
+            store_eight(to_v, at, (w0 >> eight).cast());
+            store_eight(to_v, at + 8, (w1 >> eight).cast());
+        } else {
+            store_half(to_u, 2 * at, uv0);
+            store_half(to_u, 2 * at + 16, uv1);
+        }
         at += 16;
     }
     at
 }
 
-/// Two rows of any format to 4:2:0, with the mean of what YUYV has for each.
-pub fn repack(
-    y: &[u8], z: &[u8], u: &[u8], v: &[u8], to_y: &mut [u8], to_z: &mut [u8], to_u: &mut [u8], to_v: &mut [u8], format: u8,
-    to: u8,
-) {
-    if format > 2 || to > 1 {
-        return;
+/// Interleave one row of planar Cb/Cr into semi-planar NV12 UV (using `stack` for native SIMD on wasm32 too).
+pub fn interleave_uv(u: &[u8], v: &[u8], uv: &mut [u8]) {
+    let pairs = pairs_in(uv.len(), 2, pairs_in(u.len(), 1, pairs_in(v.len(), 1, u.len())));
+    let mut at = 0;
+    'blocks: while pairs - at >= 16 {
+        store(uv, 2 * at, stack(load_half(u, at).cast(), load_half(v, at).cast()).to_le_bytes());
+        at += 16;
     }
-    let ((of_y, of_u, of_v), (_to_y, for_u, for_v)) = (sizes(format), sizes(to));
-    let pairs = pairs_in(y.len(), of_y, pairs_in(z.len(), of_y, y.len()));
-    let pairs = pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs));
-    let pairs = pairs_in(to_y.len(), 2, pairs_in(to_z.len(), 2, pairs));
-    let pairs = pairs_in(to_u.len(), for_u, pairs_in(to_v.len(), for_v, pairs));
-    let at = repack_blocks(y, z, u, v, to_y, to_z, to_u, to_v, pairs, format, to);
     let left = pairs - at;
     if left > 0 {
-        let (mut a, mut b, mut c, mut d) = ([0u8; 64], [0u8; 64], [0u8; 32], [0u8; 32]);
-        copy_part(&mut a, 0, y, at * of_y, left * of_y);
-        copy_part(&mut b, 0, z, at * of_y, left * of_y);
-        copy_part(&mut c, 0, u, at * of_u, left * of_u);
-        copy_part(&mut d, 0, v, at * of_v, left * of_v);
+        let (mut bu, mut bv, mut buv) = ([0u8; 16], [0u8; 16], [0u8; 32]);
+        copy_part(&mut bu, 0, u, at, left);
+        copy_part(&mut bv, 0, v, at, left);
+        store(&mut buv, 0, stack(load_half(&bu, 0).cast(), load_half(&bv, 0).cast()).to_le_bytes());
+        copy_part(uv, 2 * at, &buv, 0, 2 * left);
+    }
+}
+
+/// Deinterleave one row of semi-planar NV12 UV into planar Cb/Cr.
+pub fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
+    let pairs = pairs_in(uv.len(), 2, pairs_in(u.len(), 1, pairs_in(v.len(), 1, u.len())));
+    let low = Simd::splat(0xff);
+    let mut at = 0;
+    'blocks: while pairs - at >= 16 {
+        let w = words(load(uv, 2 * at));
+        store_half(u, at, (w & low).cast());
+        store_half(v, at, lower(w, 8).cast());
+        at += 16;
+    }
+    let left = pairs - at;
+    if left > 0 {
+        let (mut buv, mut bu, mut bv) = ([0u8; 32], [0u8; 16], [0u8; 16]);
+        copy_part(&mut buv, 0, uv, 2 * at, 2 * left);
+        let w = words(load(&buv, 0));
+        store_half(&mut bu, 0, (w & low).cast());
+        store_half(&mut bv, 0, lower(w, 8).cast());
+        copy_part(u, at, &bu, 0, left);
+        copy_part(v, at, &bv, 0, left);
+    }
+}
+
+/// Two rows of YUYV to 4:2:0, averaging vertical chroma pairs.
+pub fn repack_yuyv(
+    y: &[u8], z: &[u8], to_y: &mut [u8], to_z: &mut [u8], to_u: &mut [u8], to_v: &mut [u8], to: u8,
+) {
+    if to > 1 {
+        return;
+    }
+    let (_to_y, for_u, for_v) = sizes(to);
+    let pairs = pairs_in(y.len(), 4, pairs_in(z.len(), 4, y.len()));
+    let pairs = pairs_in(to_y.len(), 2, pairs_in(to_z.len(), 2, pairs));
+    let pairs = pairs_in(to_u.len(), for_u, pairs_in(to_v.len(), for_v, pairs));
+    let at = repack_yuyv_blocks(y, z, to_y, to_z, to_u, to_v, pairs, to);
+    let left = pairs - at;
+    if left > 0 {
+        let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+        copy_part(&mut a, 0, y, at * 4, left * 4);
+        copy_part(&mut b, 0, z, at * 4, left * 4);
         let (mut e, mut f, mut g, mut h) = ([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
-        repack_blocks(&a, &b, &c, &d, &mut e, &mut f, &mut g, &mut h, 16, format, to);
+        repack_yuyv_blocks(&a, &b, &mut e, &mut f, &mut g, &mut h, 16, to);
         copy_part(to_y, at * 2, &e, 0, left * 2);
         copy_part(to_z, at * 2, &f, 0, left * 2);
         copy_part(to_u, at * for_u, &g, 0, left * for_u);

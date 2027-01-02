@@ -77,6 +77,15 @@ pub fn store_half(to: &mut [u8], at: usize, lanes: u8x16)
     *chunk = lanes.to_array();
 }
 
+#[inline(always)]
+pub fn store_eight(to: &mut [u8], at: usize, lanes: u8x8)
+    requires { at + 8 ≤ length to.old }
+    ensures { length to.new ≡ length to.old }
+{
+    let chunk: &mut [u8; 8] = chunk_at_mut(to, at);
+    *chunk = lanes.to_array();
+}
+
 /// Shifts each lane right, and puts zeros in its top.
 #[inline(always)]
 pub fn lower(lanes: u16x16, by: u16) -> u16x16

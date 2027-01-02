@@ -4,7 +4,15 @@ deps = []
 no-interp-reason = "The typed API has no byte-input driver yet. Cargo tests and Miri run its Rust."
 test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
-avx2 = true
+# Dispatch once per image or scaler frame; keep weight setup, validation and scratch growth single-copy.
+avx2 = "leaves"
+avx2-roots = [
+    "kodecs_yuv::image::from_rgb",
+    "kodecs_yuv::image::to_rgb",
+    "kodecs_yuv::image::repack",
+    "kodecs_yuv::resize::scale_yuv_planes",
+    "kodecs_yuv::resize::scale_packed_plane",
+]
 exports = [
     "kodecs_yuv::image::from_rgb",
     "kodecs_yuv::image::to_rgb",

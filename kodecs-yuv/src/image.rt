@@ -214,15 +214,40 @@ pub fn repack(size: Size, src: Source, dst: Target) -> Result<(), Error> {
     let widths = check_yuv(size, format, (y.stride, y.data.len()), (u.stride, u.data.len()), (v.stride, v.data.len()))?;
     if to == Format::Yuyv { return Err(Error::Dimensions); }
     let out = check_yuv(size, to, (ty.stride, ty.data.len()), (tu.stride, tu.data.len()), (tv.stride, tv.data.len()))?;
+    if format == Format::Yuyv {
+        for at in 0..size.height / 2 {
+            let top = row(y.data, y.stride, at * 2, widths.0);
+            let bottom = row(y.data, y.stride, at * 2 + 1, widths.0);
+            let (luma, below) = pair(ty.data, ty.stride, at * 2, out.0);
+            let cb = row_mut(tu.data, tu.stride, at, out.1);
+            let cr = row_mut(tv.data, tv.stride, at, out.2);
+            rows::repack_yuyv(top, bottom, luma, below, cb, cr, to.code());
+        }
+        return Ok(());
+    }
+    for at in 0..size.height {
+        let src_row = row(y.data, y.stride, at, widths.0);
+        let dst_row = row_mut(ty.data, ty.stride, at, out.0);
+        let len = if src_row.len() < dst_row.len() { src_row.len() } else { dst_row.len() };
+        rows::copy_part(dst_row, 0, src_row, 0, len);
+    }
     for at in 0..size.height / 2 {
-        let top = row(y.data, y.stride, at * 2, widths.0);
-        let bottom = row(y.data, y.stride, at * 2 + 1, widths.0);
         let blue = row(u.data, u.stride, at, widths.1);
         let red = row(v.data, v.stride, at, widths.2);
-        let (luma, below) = pair(ty.data, ty.stride, at * 2, out.0);
         let cb = row_mut(tu.data, tu.stride, at, out.1);
         let cr = row_mut(tv.data, tv.stride, at, out.2);
-        rows::repack(top, bottom, blue, red, luma, below, cb, cr, format.code(), to.code());
+        if format == to {
+            let len1 = if blue.len() < cb.len() { blue.len() } else { cb.len() };
+            rows::copy_part(cb, 0, blue, 0, len1);
+            if format == Format::I420 {
+                let len2 = if red.len() < cr.len() { red.len() } else { cr.len() };
+                rows::copy_part(cr, 0, red, 0, len2);
+            }
+        } else if format == Format::I420 {
+            rows::interleave_uv(blue, red, cb);
+        } else {
+            rows::deinterleave_uv(blue, cb, cr);
+        }
     }
     Ok(())
 }

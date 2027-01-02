@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ⊤
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
-from Rattle.kodecs_yuv.crate.given use rows-decode_blocks-given, rows-encode_blocks-given, rows-repack_blocks-given, scale-horizontal-given, scale-sum_columns-given, scale-turn-given, scale-sum_rows-given, scale-vertical-given, scale-weigh-given, scale-bounded-given, scale-count_taps-given
+from Rattle.kodecs_yuv.crate.given use resize-horizontal_bands-given, rows-decode_blocks-given, rows-deinterleave_uv-given, rows-encode_blocks-given, rows-interleave_uv-given, rows-repack_yuyv_blocks-given, scale-bounded-given, scale-bounded_bits-given, scale-count_taps-given, scale-fill_pairs_general-given, scale-fill_pairs_q26-given, scale-horizontal-given, scale-horizontal_q26-given, scale-horizontal_q6_ring-given, scale-store_ring_8-given, scale-store_tile_16-given, scale-store_tile_part-given, scale-sum_16_q6_cols-given, scale-sum_32_cols-given, scale-sum_columns-given, scale-sum_columns_q26-given, scale-transpose_store_half-given, scale-vertical_band-given, scale-vertical_q6_row-given, scale-vertical_tail_scalar-given, scale-weigh_bits-given
 use Rattle.kodecs_yuv.specs as specs
 from RattleIntegers.Integer use pos, ◌+ℤ◌, ◌≤ℤ◌
 from native.List use length
@@ -22,6 +22,19 @@ rows-decode_blocks = record {
   blocks-measure = λ now. now.pairs - now.at;
 }
 
+abbrev pub rows-interleave_uv {𝓁} : rows-interleave_uv-given {𝓁, _}
+rows-interleave_uv = record {
+  blocks = λ now. (now.at ≤ now.pairs) × (length now.uv.old ≡ length now.args.uv.old);
+  blocks-measure = λ now. now.pairs - now.at;
+}
+
+abbrev pub rows-deinterleave_uv {𝓁} : rows-deinterleave_uv-given {𝓁, _}
+rows-deinterleave_uv = record {
+  blocks = λ now. (now.at ≤ now.pairs) × (length now.u.old ≡ length now.args.u.old)
+    × (length now.v.old ≡ length now.args.v.old);
+  blocks-measure = λ now. now.pairs - now.at;
+}
+
 abbrev pub scale-count_taps {𝓁} : scale-count_taps-given {𝓁, _}
 scale-count_taps = record { windows = λ now. now.most ≤ now.args.src }
 
@@ -33,30 +46,48 @@ scale-bounded = record {
     × (pos 0 ≤ℤ now.sum +ℤ pos now.mass) × (now.sum ≤ℤ pos now.mass);
 }
 
-abbrev pub scale-weigh {𝓁} : scale-weigh-given {𝓁, _}
-scale-weigh = record {
+abbrev pub scale-bounded_bits {𝓁} : scale-bounded_bits-given {𝓁, _}
+scale-bounded_bits = record {
+  taps = λ now. (now.mass + 2147483648 * length now.taps-iterator ≤ 9223372034707292160)
+    × (pos 0 ≤ℤ now.sum +ℤ pos now.mass) × (now.sum ≤ℤ pos now.mass);
+}
+
+abbrev pub scale-weigh_bits {𝓁} : scale-weigh_bits-given {𝓁, _}
+scale-weigh_bits = record {
   windows = λ now. (length now.table.old ≡ length now.args.table.old) × (length now.starts.old ≡ length now.args.starts.old);
   total = λ now. ⊤;
   taps = λ now. length now.table.old ≡ length now.args.table.old;
 }
 
-abbrev pub scale-sum_rows {𝓁} : scale-sum_rows-given {𝓁, _}
-scale-sum_rows = record {
-  blocks = λ now. length now.row.old ≡ length now.args.row.old;
+abbrev pub scale-transpose_store_half {𝓁} : scale-transpose_store_half-given {𝓁, _}
+scale-transpose_store_half = record {
+  cols = λ now. (now.j ≤ 8) × (length now.on_side.old ≡ length now.args.on_side.old);
+  cols-measure = λ now. 8 - now.j;
+}
+
+abbrev pub scale-sum_32_cols {𝓁} : scale-sum_32_cols-given {𝓁, _}
+scale-sum_32_cols = record {
   taps = λ now. now.tap ≤ now.taps;
   taps-measure = λ now. now.taps - now.tap;
 }
 
-abbrev pub scale-vertical {𝓁} : scale-vertical-given {𝓁, _}
-scale-vertical = record {
-  rows = λ now. length now.band.old ≡ length now.args.band.old;
+abbrev pub scale-vertical_tail_scalar {𝓁} : scale-vertical_tail_scalar-given {𝓁, _}
+scale-vertical_tail_scalar = record {
+  rows = λ now. (now.r ≤ now.args.valid) × (length now.on_side.old ≡ length now.args.on_side.old);
+  rows-measure = λ now. now.args.valid - now.r;
+  cols = λ now. (now.c ≤ now.args.count) × (length now.on_side.old ≡ length now.args.on_side.old);
+  cols-measure = λ now. now.args.count - now.c;
+  taps = λ now. now.tap ≤ now.args.taps;
+  taps-measure = λ now. now.args.taps - now.tap;
 }
 
-abbrev pub scale-turn {𝓁} : scale-turn-given {𝓁, _}
-scale-turn = record {
-  squares = λ now. length now.on_side.old ≡ length now.args.on_side.old;
-  columns = λ now. (now.at ≤ 16) × (length now.on_side.old ≡ length now.args.on_side.old);
-  columns-measure = λ now. 16 - now.at;
+abbrev pub scale-vertical_band {𝓁} : scale-vertical_band-given {𝓁, _}
+scale-vertical_band = record {
+  valid = λ now. now.valid ≤ now.limit;
+  blocks = λ now. length now.on_side.old ≡ length now.args.on_side.old;
+  halves = λ now. length now.on_side.old ≡ length now.args.on_side.old;
+  rows = λ now. now.r ≤ now.rows;
+  rows-measure = λ now. now.rows - now.r;
 }
 
 abbrev pub scale-sum_columns {𝓁} : scale-sum_columns-given {𝓁, _}
@@ -65,17 +96,82 @@ scale-sum_columns = record {
   taps-measure = λ now. now.taps - now.tap;
 }
 
-abbrev pub scale-horizontal {𝓁} : scale-horizontal-given {𝓁, _}
-scale-horizontal = record {
-  squares = λ now. (length now.out.old ≡ length now.args.out.old) × (now.channel < now.channels);
-  columns = λ now. (now.at ≤ 16) × (now.channel < now.channels);
-  columns-measure = λ now. 16 - now.at;
-  rows = λ now. (now.pair ≤ 8) × (length now.out.old ≡ length now.args.out.old);
-  rows-measure = λ now. 8 - now.pair;
+abbrev pub scale-fill_pairs_general {𝓁} : scale-fill_pairs_general-given {𝓁, _}
+scale-fill_pairs_general = record {
+  pairs = λ now. (now.k ≤ 8) × (now.channel < now.args.channels);
+  pairs-measure = λ now. 8 - now.k;
 }
 
-abbrev pub rows-repack_blocks {𝓁} : rows-repack_blocks-given {𝓁, _}
-rows-repack_blocks = record {
+abbrev pub scale-store_tile_16 {𝓁} : scale-store_tile_16-given {𝓁, _}
+scale-store_tile_16 = record {
+  part = λ now. (now.r ≤ 8) × (length now.dst.old ≡ length now.args.dst.old);
+  part-measure = λ now. 8 - now.r;
+}
+
+abbrev pub scale-store_tile_part {𝓁} : scale-store_tile_part-given {𝓁, _}
+scale-store_tile_part = record {
+  part = λ now. (now.r ≤ 8) × (length now.dst.old ≡ length now.args.dst.old);
+  part-measure = λ now. 8 - now.r;
+}
+
+abbrev pub scale-horizontal {𝓁} : scale-horizontal-given {𝓁, _}
+scale-horizontal = record {
+  squares_gen = λ now. (length now.dst.old ≡ length now.args.dst.old) × (now.channel < now.args.channels);
+}
+
+abbrev pub scale-sum_columns_q26 {𝓁} : scale-sum_columns_q26-given {𝓁, _}
+scale-sum_columns_q26 = record {
+  batches = λ now. now.tap ≤ now.taps;
+  batches-measure = λ now. now.taps - now.tap;
+  taps = λ now. (now.tap ≤ now.end) × (now.end ≤ now.taps);
+  taps-measure = λ now. now.end - now.tap;
+}
+
+abbrev pub scale-fill_pairs_q26 {𝓁} : scale-fill_pairs_q26-given {𝓁, _}
+scale-fill_pairs_q26 = record {
+  pairs = λ now. (now.k ≤ 8) × (now.channel < now.args.channels);
+  pairs-measure = λ now. 8 - now.k;
+}
+
+abbrev pub scale-horizontal_q26 {𝓁} : scale-horizontal_q26-given {𝓁, _}
+scale-horizontal_q26 = record {
+  squares = λ now. (length now.dst.old ≡ length now.args.dst.old) × (now.channel < now.args.channels);
+}
+
+abbrev pub scale-store_ring_8 {𝓁} : scale-store_ring_8-given {𝓁, _}
+scale-store_ring_8 = record {
+  rows = λ now. (now.r ≤ 8) × (now.slot < now.args.ring_rows) × (now.slot2 < now.args.ring_rows)
+    × (length now.ring.old ≡ length now.args.ring.old);
+  rows-measure = λ now. 8 - now.r;
+}
+
+abbrev pub scale-horizontal_q6_ring {𝓁} : scale-horizontal_q6_ring-given {𝓁, _}
+scale-horizontal_q6_ring = record {
+  blocks = λ now. (length now.ring.old ≡ length now.args.ring.old) × (now.channel < now.args.channels);
+  cols = λ now. (now.k ≤ 8) × (now.channel < now.args.channels);
+  cols-measure = λ now. 8 - now.k;
+}
+
+abbrev pub scale-sum_16_q6_cols {𝓁} : scale-sum_16_q6_cols-given {𝓁, _}
+scale-sum_16_q6_cols = record {
+  taps = λ now. (now.tap ≤ now.taps) × (now.slot < now.args.ring_rows);
+  taps-measure = λ now. now.taps - now.tap;
+}
+
+abbrev pub scale-vertical_q6_row {𝓁} : scale-vertical_q6_row-given {𝓁, _}
+scale-vertical_q6_row = record {
+  blocks = λ now. length now.dst_row.old ≡ length now.args.dst_row.old;
+}
+
+abbrev pub resize-horizontal_bands {𝓁} : resize-horizontal_bands-given {𝓁, _}
+resize-horizontal_bands = record {
+  rows = λ now. (now.produced ≤ now.args.src_height) × (length now.dst_data.old ≡ now.dst_len);
+  fill = λ now. now.produced ≤ now.args.src_height;
+  fill-measure = λ now. now.need - now.produced;
+}
+
+abbrev pub rows-repack_yuyv_blocks {𝓁} : rows-repack_yuyv_blocks-given {𝓁, _}
+rows-repack_yuyv_blocks = record {
   blocks = λ now. (now.at ≤ now.pairs) × (length now.to_y.old ≡ length now.args.to_y.old) × (length now.to_z.old ≡ length now.args.to_z.old)
     × (length now.to_u.old ≡ length now.args.to_u.old) × (length now.to_v.old ≡ length now.args.to_v.old);
   blocks-measure = λ now. now.pairs - now.at;

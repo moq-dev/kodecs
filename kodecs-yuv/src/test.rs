@@ -19,10 +19,13 @@ fn auto_traits() {
 #[test]
 fn both_instruction_sets_agree() {
 	let best = outputs(&FILTERS);
+	let best_ext = outputs::extended_outputs(&FILTERS);
 	assert!(!simd::allow_avx2(false));
 	let base = outputs(&FILTERS);
+	let base_ext = outputs::extended_outputs(&FILTERS);
 	simd::allow_avx2(true);
 	assert!(best == base);
+	assert!(best_ext == base_ext);
 }
 
 /// Not with the refused sides in `tests/conversion.rs`, since Miri takes minutes to weigh so many samples.

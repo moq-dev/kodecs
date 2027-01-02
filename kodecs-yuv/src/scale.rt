@@ -1,10 +1,12 @@
 //! Separable convolution, whose footprint widens with the reduction so that every source sample counts.
 //!
-//! For short filters, sixteen rows at a time: down the columns first, to Q6 in 16 bits, and then along rows that lie on their side. So both
-//! passes work on whole vectors, whatever the number of channels.
-use crate::color::{load, lower, split, stack, store_half, words};
+//! For short filters, sixteen rows at a time: down the columns first in 32-column strips directly transposed to Q6 in 16 bits,
+//! and then along rows that lie on their side, writing directly to the destination plane. So both passes work on whole vectors
+//! without an intermediate band or row buffer, whatever the number of channels.
+use crate::color::{load_half, split, stack, store_half};
 use crate::image::Error;
 use crate::resize::Filter;
+use crate::rows::copy_part;
 use core::num::{MaybeNan, casts::FloatCast};
 use core::slice::{chunk_at_mut, copy_chunk_at};
 use std::simd::{ToBytes, num::*, prelude::*};
@@ -13,6 +15,7 @@ use std::simd::{ToBytes, num::*, prelude::*};
 
 /// The source samples that count for sample `at`: the first, and the one after the last. In steps of half a source sample
 /// times `dst`, those centres are less than the radius away. The radius grows with the reduction.
+#[inline(never)]
 fn window(at: usize, src: usize, dst: usize, filter: Filter) -> (usize, usize)
     requires { (1 ≤ src) × (1 ≤ dst) }
     ensures { (result.0 ≤ result.1) × (result.1 ≤ src) }
@@ -82,6 +85,7 @@ fn curve(t: Real, filter: Filter) -> Real {
 }
 
 /// How much source sample `from` counts for sample `at`, before they are made to add up to one.
+#[inline(never)]
 fn weight(from: usize, at: usize, src: usize, dst: usize, filter: Filter) -> Real {
     let own = (from as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(dst as u64);
     let centre = (at as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(src as u64);
@@ -91,6 +95,7 @@ fn weight(from: usize, at: usize, src: usize, dst: usize, filter: Filter) -> Rea
 }
 
 /// The most samples that any window has.
+#[inline(never)]
 pub fn count_taps(src: usize, dst: usize, filter: Filter) -> usize
     ensures { result ≤ src }
 {
@@ -122,17 +127,33 @@ fn bounded(weights: &[i32], wide: bool) -> bool
     else { sum == 16384 && mass <= 32768 }
 }
 
-/// The first sample of each window, and `taps` weights for each, in Q14 or Q26. A window that has fewer samples, as at an edge, gets
-/// zeros.
-///
-/// What is rounded is the sum up to each sample, and a weight is the step between two of those. So what one weight loses the
-/// next ones make good, however many share the unit, and each is less than one off. They add up to exactly one, and those of
-/// a run whose exact weights have the same sign keep it. Return the largest sum of absolute weight errors over any
-/// window, rounded up in Q26, so the driver can check whether Q14 meets the pixel error budget.
-pub fn weigh(src: usize, dst: usize, filter: Filter, taps: usize, starts: &mut [u32], table: &mut [i32], wide: bool) -> Result<u32, Error> {
-    if taps == 0 || src < taps || src > u32::MAX as usize {
+fn bounded_bits(weights: &[i32], bits: u32) -> bool {
+    if weights.len() > u32::MAX as usize { return false; }
+    let (mut sum, mut mass) = (0i64, 0u64);
+    'taps: for w in weights {
+        sum += *w as i64;
+        mass += w.unsigned_abs() as u64;
+    }
+    if bits == 14 { sum == 16384 && mass <= 32768 }
+    else if bits == 18 { sum == 262144 && mass <= 524288 }
+    else if bits == 22 { sum == 4194304 && mass <= 8388608 }
+    else if bits == 26 { sum == 67108864 && mass <= 134217728 }
+    else { false }
+}
+
+/// The first sample of each window, and `taps` weights for each, in Q14, Q18, Q22, or Q26.
+#[inline(never)]
+pub(crate) fn weigh_bits(
+    src: usize, dst: usize, filter: Filter, taps: usize, starts: &mut [u32], table: &mut [i32], bits: u32,
+) -> Result<u32, Error> {
+    if taps == 0 || src < taps || src > u32::MAX as usize
+        || (bits != 14 && bits != 18 && bits != 22 && bits != 26) {
         return Err(Error::Dimensions);
     }
+    let scale = if bits == 14 { real(16384.0) }
+        else if bits == 18 { real(262144.0) }
+        else if bits == 22 { real(4194304.0) }
+        else { real(67108864.0) };
     let mut worst = real(0.0);
     if dst > starts.len() || dst > table.len() / taps { return Err(Error::Dimensions); }
     'windows: for at in 0..dst {
@@ -150,7 +171,7 @@ pub fn weigh(src: usize, dst: usize, filter: Filter, taps: usize, starts: &mut [
             if first <= from && from < end {
                 sum = sum + weight(from, at, src, dst, filter);
             }
-            let part = sum / total * real(if wide { 67108864.0 } else { 16384.0 });
+            let part = sum / total * scale;
             let rounded: i32 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
             // A tap's error is the difference of consecutive cumulative rounding errors.
             let fixed: Real = rounded.cast();
@@ -160,16 +181,33 @@ pub fn weigh(src: usize, dst: usize, filter: Filter, taps: usize, starts: &mut [
             table[at * taps + tap] = rounded.wrapping_sub(before);
             before = rounded;
         }
-        if !bounded(&table[at * taps..at * taps + taps], wide) { return Err(Error::Dimensions); }
+        if bits == 14 || bits == 26 {
+            if !bounded(&table[at * taps..at * taps + taps], bits == 26) { return Err(Error::Dimensions); }
+        } else if !bounded_bits(&table[at * taps..at * taps + taps], bits) {
+            return Err(Error::Dimensions);
+        }
         starts[at] = start as u32;
         if worst < error {
             worst = error;
         }
     }
+    let to_q26 = if bits == 14 { real(4096.0) }
+        else if bits == 18 { real(256.0) }
+        else if bits == 22 { real(16.0) }
+        else { real(1.0) };
     // Round up and reserve one further Q26 unit for floating-point summation.
-    // Even 65536 differences at the precision of the Q26 cumulative sums cost
-    // only about 2^16 * 2^26 * 2^-52 units.
-    Ok((worst * real(if wide { 1.0 } else { 4096.0 }) + real(2.0)).cast())
+    Ok((worst * to_q26 + real(2.0)).cast())
+}
+
+/// The first sample of each window, and `taps` weights for each, in Q14 or Q26. A window that has fewer samples, as at an edge, gets
+/// zeros.
+///
+/// What is rounded is the sum up to each sample, and a weight is the step between two of those. So what one weight loses the
+/// next ones make good, however many share the unit, and each is less than one off. They add up to exactly one, and those of
+/// a run whose exact weights have the same sign keep it. Return the largest sum of absolute weight errors over any
+/// window, rounded up in Q26, so the driver can check whether Q14 meets the pixel error budget.
+pub fn weigh(src: usize, dst: usize, filter: Filter, taps: usize, starts: &mut [u32], table: &mut [i32], wide: bool) -> Result<u32, Error> {
+    weigh_bits(src, dst, filter, taps, starts, table, if wide { 26 } else { 14 })
 }
 
 // ---- One line at a time, in either order
@@ -197,64 +235,81 @@ pub fn second(line: &[i16], weights: &[i32]) -> u8 {
     (sum >> 32).clamp(0, 255) as u8
 }
 
-// ---- Down the columns
+// ---- In-lane 8×16 transpose (shared by vertical→on_side, horizontal→dst, and ring)
 
-/// At most 32 bytes, and zeros after them.
+/// Load an array element into a vector register so subsequent shuffles stay in SIMD registers (no `vpinsrw`).
 #[inline(always)]
-fn load_some(from: &[u8], at: usize, count: usize) -> u8x32
-    requires { (count ≤ 32) × (at + count ≤ length from.now) }
-{
-    if count == 32 {
-        return load(from, at);
-    }
-    u8x32::load_or(&from[at..at + count], Simd::splat(0))
+fn reg16(x: u16x16) -> u16x16 {
+    x + Simd::splat(0)
 }
 
-/// One row of Q6 sums, each rounded once. The first weight is for the row that `src` starts with, and `row` has room for whole vectors.
-#[inline(always)]
-fn sum_rows(src: &[u8], stride: usize, width: usize, weights: &[i16], row: &mut [i16])
-    requires { (1 ≤ length weights.now) × ((length weights.now - 1) * stride + width ≤ length src.now) }
-    ensures { length row.new ≡ length row.old }
-{
-    let blocks = row.len() / 32;
-    let taps = weights.len();
-    'blocks: for block in 0..blocks {
-        let x = block * 32;
-        if x >= width {
-            break;
-        }
-        let count = if width - x < 32 { width - x } else { 32 };
-        let (mut even, mut odd): (u16x16, u16x16) = (Simd::splat(0), Simd::splat(0));
-        // The low bytes of the Q14 sums, which carry into the rows. A product is at most 255 * 255, so there is room to add one.
-        let (mut even_low, mut odd_low): (u16x16, u16x16) = (Simd::splat(128), Simd::splat(128));
-        let mut tap = 0;
-        'taps: while tap < taps {
-            let weight = weights[tap];
-            let lanes = words(load_some(src, tap * stride + x, count));
-            let coarse: u16x16 = Simd::splat(weight >> 8).cast_unsigned();
-            let fine: u16x16 = Simd::splat(weight & 255).cast_unsigned();
-            let (low, high) = (lanes & Simd::splat(0xff), lower(lanes, 8));
-            even_low = even_low + low * fine;
-            odd_low = odd_low + high * fine;
-            even = even + low * coarse + lower(even_low, 8);
-            odd = odd + high * coarse + lower(odd_low, 8);
-            even_low = even_low & Simd::splat(0xff);
-            odd_low = odd_low & Simd::splat(0xff);
-            tap += 1;
-        }
-        let (front, back) = even.interleave(odd);
-        store_words(row, x, front);
-        store_words(row, x + 16, back);
-    }
+#[inline]
+fn zip16(a: u16x16, b: u16x16) -> (u16x16, u16x16) {
+    (
+        a.shuffle(b, [0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27]),
+        a.shuffle(b, [4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31]),
+    )
+}
+
+#[inline]
+fn zip32(a: u16x16, b: u16x16) -> (u16x16, u16x16) {
+    let a: u32x8 = Simd::from_le_bytes(a.to_le_bytes());
+    let b: u32x8 = Simd::from_le_bytes(b.to_le_bytes());
+    let lo = a.shuffle(b, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let hi = a.shuffle(b, [2, 10, 3, 11, 6, 14, 7, 15]);
+    (Simd::from_le_bytes(lo.to_le_bytes()), Simd::from_le_bytes(hi.to_le_bytes()))
+}
+
+#[inline]
+fn zip64(a: u16x16, b: u16x16) -> (u16x16, u16x16) {
+    let a: u64x4 = Simd::from_le_bytes(a.to_le_bytes());
+    let b: u64x4 = Simd::from_le_bytes(b.to_le_bytes());
+    let lo = a.shuffle(b, [0, 4, 2, 6]);
+    let hi = a.shuffle(b, [1, 5, 3, 7]);
+    (Simd::from_le_bytes(lo.to_le_bytes()), Simd::from_le_bytes(hi.to_le_bytes()))
+}
+
+/// Transpose 8×16 `u16` within each 128-bit lane: output `j` holds `(v[0..8][j], v[0..8][j + 8])`.
+#[inline]
+fn transpose_8x16(v: &[u16x16; 8]) -> [u16x16; 8] {
+    let (a0, a1) = zip16(reg16(v[0]), reg16(v[1]));
+    let (a2, a3) = zip16(reg16(v[2]), reg16(v[3]));
+    let (a4, a5) = zip16(reg16(v[4]), reg16(v[5]));
+    let (a6, a7) = zip16(reg16(v[6]), reg16(v[7]));
+    let (b0, b1) = zip32(a0, a2);
+    let (b2, b3) = zip32(a1, a3);
+    let (b4, b5) = zip32(a4, a6);
+    let (b6, b7) = zip32(a5, a7);
+    let (c0, c1) = zip64(b0, b4);
+    let (c2, c3) = zip64(b1, b5);
+    let (c4, c5) = zip64(b2, b6);
+    let (c6, c7) = zip64(b3, b7);
+    [c0, c1, c2, c3, c4, c5, c6, c7]
 }
 
 #[inline(always)]
-fn store_words(to: &mut [i16], at: usize, lanes: u16x16)
-    requires { at + 16 ≤ length to.old }
+fn store_half_words(to: &mut [i16], at: usize, lanes: u16x8)
+    requires { at + 8 ≤ length to.old }
     ensures { length to.new ≡ length to.old }
 {
-    let chunk: &mut [i16; 16] = chunk_at_mut(to, at);
+    let chunk: &mut [i16; 8] = chunk_at_mut(to, at);
     *chunk = lanes.cast_signed().to_array();
+}
+
+/// Transpose an 8×16 half-strip and write it into `on_side` at row offset `0` or `8`.
+#[inline(never)]
+fn transpose_store_half(on_side: &mut [i16], x: usize, offset: usize, v: &[u16x16; 8])
+    requires { (offset ≤ 8) × (16 * (x + 16) ≤ length on_side.old) }
+    ensures { length on_side.new ≡ length on_side.old }
+{
+    let cols = transpose_8x16(v);
+    let mut j = 0;
+    'cols: while j < 8 {
+        let (lo, hi) = split(cols[j].to_le_bytes());
+        store_half_words(on_side, 16 * (x + j) + offset, Simd::from_le_bytes(lo));
+        store_half_words(on_side, 16 * (x + j + 8) + offset, Simd::from_le_bytes(hi));
+        j += 1;
+    }
 }
 
 #[inline(always)]
@@ -266,73 +321,161 @@ fn load_words(from: &[i16], at: usize) -> u16x16
     lanes.cast_unsigned() + Simd::splat(0)
 }
 
-/// Up to sixteen rows of sums, one after another in `band`. Each start and its weights give a row.
-pub fn vertical(src: &[u8], stride: usize, width: usize, starts: &[u32], table: &[i16], taps: usize, columns: usize, band: &mut [i16]) {
-    if taps == 0 || columns == 0 || stride == 0 {
-        return;
-    }
-    let most = if starts.len() < 16 { starts.len() } else { 16 };
-    'rows: for at in 0..most {
-        let start = starts[at] as usize;
-        if at >= table.len() / taps || at >= band.len() / columns || src.len() / stride < start {
-            break;
-        }
-        let from = src.split_at(start * stride).1;
-        if from.len() < width || (from.len() - width) / stride < taps - 1 {
-            break;
-        }
-        sum_rows(from, stride, width, &table[at * taps..at * taps + taps], &mut band[at * columns..at * columns + columns]);
-    }
+#[inline(always)]
+fn clamp_i16(x: i32) -> i16 {
+    if x < -32768 { -32768 } else if x > 32767 { 32767 } else { x as i16 }
 }
 
-// ---- Along the rows, on their side
+// ---- Down the columns, fused with the transpose into `on_side`
 
-/// Sixteen vectors, by any of the four steps that turn their lanes into columns.
-type Square = [u16x16; 16];
-
-#[inline(always)]
-fn weave(v: Square) -> Square {
-    let (a, b) = v[0].interleave(v[8]);
-    let (c, d) = v[1].interleave(v[9]);
-    let (e, f) = v[2].interleave(v[10]);
-    let (g, h) = v[3].interleave(v[11]);
-    let (i, j) = v[4].interleave(v[12]);
-    let (k, l) = v[5].interleave(v[13]);
-    let (m, n) = v[6].interleave(v[14]);
-    let (o, p) = v[7].interleave(v[15]);
-    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+/// 32 columns of one Q6 output row, rounded once. Works for Q14 (`shift = 8`), Q18 (`shift = 12`),
+/// and Q22 (`shift = 16`) `i16` weights using `vpmaddwd` without `i32` overflow.
+#[inline]
+fn sum_32_cols(src: &[u8], base: usize, stride: usize, weights: &[i16], shift: u32) -> (u16x16, u16x16)
+    requires { (1 ≤ length weights.now) × (1 ≤ shift) × (shift ≤ 16) × (base + (length weights.now - 1) * stride + 32 ≤ length src.now) }
+{
+    let taps = weights.len();
+    let bias: i32x8 = Simd::splat(1i32 << (shift - 1));
+    let (mut e0, mut o0): (i32x8, i32x8) = (bias, bias);
+    let (mut e1, mut o1): (i32x8, i32x8) = (bias, bias);
+    let sixteen: i32x8 = Simd::splat(16);
+    let mask: i32x8 = Simd::splat(0xffff);
+    let mut tap = 0;
+    'taps: while tap < taps {
+        let weight: i32x8 = Simd::splat(weights[tap] as i32);
+        let at = base + tap * stride;
+        let lo: i32x8 = Simd::from_le_bytes(load_half(src, at).cast::<u16>().to_le_bytes());
+        e0 = e0 + ((lo << sixteen) >> sixteen) * weight;
+        o0 = o0 + (lo >> sixteen) * weight;
+        let hi: i32x8 = Simd::from_le_bytes(load_half(src, at + 16).cast::<u16>().to_le_bytes());
+        e1 = e1 + ((hi << sixteen) >> sixteen) * weight;
+        o1 = o1 + (hi >> sixteen) * weight;
+        tap += 1;
+    }
+    let sh: i32x8 = Simd::splat(shift as i32);
+    let left = ((e0 >> sh) & mask) | ((o0 >> sh) << sixteen);
+    let right = ((e1 >> sh) & mask) | ((o1 >> sh) << sixteen);
+    (Simd::from_le_bytes(left.to_le_bytes()), Simd::from_le_bytes(right.to_le_bytes()))
 }
 
-/// `on_side` gets the sixteen rows of `band`, with those of a column next to each other.
-#[inline(always)]
-fn turn(band: &[i16], columns: usize, on_side: &mut [i16])
-    requires { (16 * columns ≤ length band.now) × (16 * columns ≤ length on_side.old) }
+/// Fewer than 32 trailing columns for Q14/Q18/Q22 vertical band, computed directly into `on_side`.
+#[inline(never)]
+fn vertical_tail_scalar(
+    src: &[u8], stride: usize, x: usize, count: usize, bases: &[usize; 16], max_base: usize, valid: usize,
+    table: &[i16], taps: usize, shift: u32, on_side: &mut [i16],
+)
+    requires {
+        (1 ≤ taps) × (1 ≤ shift) × (shift ≤ 16) × (count ≤ 32) × (valid ≤ 16) × (valid ≤ length table.now / taps)
+        × (max_base + (taps - 1) * stride + x + count ≤ length src.now)
+        × (16 * (x + count) ≤ length on_side.old)
+    }
     ensures { length on_side.new ≡ length on_side.old }
 {
-    'squares: for square in 0..columns / 16 {
-        let x = square * 16;
-        let v = [
-            load_words(band, x), load_words(band, columns + x), load_words(band, 2 * columns + x), load_words(band, 3 * columns + x), load_words(band, 4 * columns + x), load_words(band, 5 * columns + x), load_words(band, 6 * columns + x), load_words(band, 7 * columns + x),
-            load_words(band, 8 * columns + x), load_words(band, 9 * columns + x), load_words(band, 10 * columns + x), load_words(band, 11 * columns + x), load_words(band, 12 * columns + x), load_words(band, 13 * columns + x), load_words(band, 14 * columns + x), load_words(band, 15 * columns + x),
-        ];
-        let v = weave(weave(weave(weave(v))));
-        let mut at = 0;
-        'columns: while at < 16 {
-            store_words(on_side, 16 * (x + at), v[at]);
-            at += 1;
+    let bias = 1i32 << (shift - 1);
+    let mut r = 0;
+    'rows: while r < valid {
+        let base = bases[r];
+        let mut c = 0;
+        'cols: while c < count {
+            let mut val = 0i16;
+            if base <= max_base {
+                let mut sum = bias;
+                let mut tap = 0;
+                'taps: while tap < taps {
+                    sum = sum.wrapping_add((src[base + tap * stride + x + c] as i32).wrapping_mul(table[r * taps + tap] as i32));
+                    tap += 1;
+                }
+                val = clamp_i16(sum >> shift);
+            }
+            on_side[16 * (x + c) + r] = val;
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+/// Up to sixteen rows of Q6 sums, fused with the transpose into `on_side` (sixteen rows per column).
+pub fn vertical_band(
+    src: &[u8], stride: usize, width: usize, starts: &[u32], table: &[i16], taps: usize, shift: u32, columns: usize,
+    on_side: &mut [i16],
+) {
+    if taps == 0 || shift == 0 || shift > 16 || columns == 0 || stride == 0 || columns % 32 != 0
+        || on_side.len() / 16 < columns || src.len() < width {
+        return;
+    }
+    if taps - 1 > (src.len() - width) / stride {
+        return;
+    }
+    let tail_span = (taps - 1) * stride + width;
+    let max_base = src.len() - tail_span;
+    let max_start = max_base / stride;
+    let most = if starts.len() < 16 { starts.len() } else { 16 };
+    let limit = if most < table.len() / taps { most } else { table.len() / taps };
+    let mut bases = [0usize; 16];
+    let mut valid = 0usize;
+    'valid: for r in 0..limit {
+        let start = starts[r] as usize;
+        if start > max_start {
+            break;
+        }
+        bases[r] = start * stride;
+        valid = r + 1;
+    }
+    if valid == 0 {
+        return;
+    }
+    let strips = columns / 32;
+    let full = if width / 32 < strips { width / 32 } else { strips };
+    let halves = if valid > 8 { 2 } else { 1 };
+    let identity = taps == 1 && shift == 8;
+    let six: u16x16 = Simd::splat(6);
+    'blocks: for block in 0..full {
+        let x = block * 32;
+        'halves: for half in 0..halves {
+            let offset = half * 8;
+            let rows = if valid - offset < 8 { valid - offset } else { 8 };
+            let (mut left, mut right): ([u16x16; 8], [u16x16; 8]) = ([Simd::splat(0); 8], [Simd::splat(0); 8]);
+            let mut r = 0;
+            'rows: while r < rows {
+                let row = offset + r;
+                let base = bases[row];
+                if base <= max_base {
+                    if identity && table[row] == 16384 {
+                        left[r] = load_half(src, base + x).cast::<u16>() << six;
+                        right[r] = load_half(src, base + x + 16).cast::<u16>() << six;
+                    } else {
+                        let (l, rg) = sum_32_cols(src, base + x, stride, &table[row * taps..row * taps + taps], shift);
+                        left[r] = l;
+                        right[r] = rg;
+                    }
+                }
+                r += 1;
+            }
+            transpose_store_half(on_side, x, offset, &left);
+            transpose_store_half(on_side, x + 16, offset, &right);
+        }
+    }
+    let x = full * 32;
+    if full < strips && x < width {
+        let count = width - x;
+        if count <= 32 {
+            vertical_tail_scalar(src, stride, x, count, &bases, max_base, valid, table, taps, shift, on_side);
         }
     }
 }
 
-/// One column of the output, as the bytes of its sixteen rows. `from` is where its first sample's column starts, and `step`
-/// how far the next one's is.
-#[inline(always)]
-fn sum_columns(on_side: &[i16], from: usize, step: usize, weights: &[i16]) -> u16x16
+// ---- Along the rows, on their side, writing directly to `dst`
+
+/// One column of the output, as either clipped `u8` bytes (`clip == true`) or Q6 `i16` (`clip == false`).
+#[inline]
+fn sum_columns(on_side: &[i16], from: usize, step: usize, weights: &[i16], clip: bool) -> u16x16
     requires { (1 ≤ length weights.now) × (from + (length weights.now - 1) * step + 16 ≤ length on_side.now) }
 {
-    let (mut even, mut odd): (i32x8, i32x8) = (Simd::splat(1 << 19), Simd::splat(1 << 19));
+    let bias: i32x8 = Simd::splat(if clip { 1 << 19 } else { 1 << 13 });
+    let (mut even, mut odd): (i32x8, i32x8) = (bias, bias);
     let taps = weights.len();
-    let sixteen = Simd::splat(16);
+    let mask: i32x8 = Simd::splat(0xffff);
+    let sixteen: i32x8 = Simd::splat(16);
     let mut tap = 0;
     'taps: while tap < taps {
         let lanes: i32x8 = Simd::from_le_bytes(load_words(on_side, from + tap * step).to_le_bytes());
@@ -341,73 +484,418 @@ fn sum_columns(on_side: &[i16], from: usize, step: usize, weights: &[i16]) -> u1
         odd = odd + (lanes >> sixteen) * weight;
         tap += 1;
     }
-    let both = ((even >> Simd::splat(20)) & Simd::splat(0xffff)) | ((odd >> Simd::splat(20)) << sixteen);
+    let shift: i32x8 = Simd::splat(if clip { 20 } else { 14 });
+    let both = ((even >> shift) & mask) | ((odd >> shift) << sixteen);
     let both: i16x16 = Simd::from_le_bytes(both.to_le_bytes());
-    both.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast_unsigned()
+    if clip {
+        both.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast_unsigned()
+    } else {
+        both.cast_unsigned()
+    }
 }
 
-/// Sixteen rows of `band` to those of `out`, with `room` bytes for each, a multiple of 16. `on_side` is scratch as large as
-/// `band`, whose rows have `columns` sums, also a multiple of 16.
-pub fn horizontal(
-    band: &[i16], on_side: &mut [i16], columns: usize, channels: usize, starts: &[u32], table: &[i16], taps: usize, room: usize,
-    out: &mut [u8],
-) {
-    if taps == 0 || channels == 0 || channels > 4 || band.len() / 16 < columns || on_side.len() / 16 < columns || out.len() / 16 < room {
-        return;
+#[inline]
+fn col_any(
+    on_side: &[i16], max_from: usize, last: usize, channels: usize, step: usize,
+    starts: &[u32], table: &[i16], taps: usize, pixels: usize, pixel: usize, channel: usize, clip: bool,
+) -> u16x16
+    requires {
+        (1 ≤ taps) × (1 ≤ channels) × (channels ≤ 4) × (channel < channels) × (step ≡ channels * 16)
+        × ((last + 1) * step ≤ length on_side.now)
+        × (pixels ≤ length starts.now) × (pixels ≤ length table.now / taps)
+        × (max_from + (taps - 1) * step + 16 ≤ length on_side.now)
     }
-    turn(band, columns, on_side);
-    let (mut pixel, mut channel) = (0, 0);
-    let pixels = if starts.len() <= table.len() / taps { starts.len() } else { table.len() / taps };
-    // The last start for which all of its samples are there.
-    if columns / channels < taps {
-        return;
+{
+    if pixel < pixels {
+        let start = starts[pixel] as usize;
+        if start <= last {
+            let from = start * step + channel * 16;
+            if from <= max_from {
+                return sum_columns(on_side, from, step, &table[pixel * taps..pixel * taps + taps], clip);
+            }
+        }
     }
-    let last = columns / channels - taps;
-    'squares: for square in 0..room / 16 {
-        let mut sums: Square = [Simd::splat(0); 16];
-        let mut at = 0;
-        'columns: while at < 16 {
-            if pixel >= pixels {
-                break;
-            }
-            let start = starts[pixel] as usize;
-            if start <= last {
-                let weights = &table[pixel * taps..pixel * taps + taps];
-                sums[at] = sum_columns(on_side, (start * channels + channel) * 16, channels * 16, weights);
-            }
+    Simd::splat(0)
+}
+
+#[inline]
+fn fill_pairs_general(
+    on_side: &[i16], max_from: usize, last: usize, channels: usize, step: usize,
+    starts: &[u32], table: &[i16], taps: usize, pixels: usize, mut pixel: usize, mut channel: usize,
+) -> ([u16x16; 8], usize, usize)
+    requires {
+        (1 ≤ taps) × (1 ≤ channels) × (channels ≤ 4) × (channel < channels) × (step ≡ channels * 16)
+        × ((last + 1) * step ≤ length on_side.now)
+        × (pixels ≤ length starts.now) × (pixels ≤ length table.now / taps)
+        × (max_from + (taps - 1) * step + 16 ≤ length on_side.now)
+    }
+    ensures { result.2 < channels }
+{
+    let mut pairs: [u16x16; 8] = [Simd::splat(0); 8];
+    let mut k = 0;
+    'pairs: while k < 8 {
+        let a = col_any(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel, true);
+        if pixel < pixels {
             channel += 1;
             if channel == channels {
                 channel = 0;
                 pixel += 1;
             }
-            at += 1;
         }
-        let rows = weave_rows(weave_rows(weave_rows(pairs(sums))));
-        let mut pair = 0;
-        'rows: while pair < 8 {
-            let (upper, lower) = split(rows[pair].to_le_bytes());
-            store_half(out, 2 * pair * room + square * 16, upper);
-            store_half(out, (2 * pair + 1) * room + square * 16, lower);
-            pair += 1;
+        let b = col_any(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel, true);
+        if pixel < pixels {
+            channel += 1;
+            if channel == channels {
+                channel = 0;
+                pixel += 1;
+            }
         }
+        pairs[k] = stack(a, b);
+        k += 1;
+    }
+    (pairs, pixel, channel)
+}
+
+#[inline]
+fn store_tile_16(dst: &mut [u8], stride: usize, x: usize, rows_left: usize, rows: &[u16x16; 8])
+    requires { (1 ≤ rows_left) × (rows_left ≤ 16) × ((rows_left - 1) * stride + x + 16 ≤ length dst.old) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let mut r = 0;
+    'part: while r < 8 {
+        let (top, bot) = split(rows[r].to_le_bytes());
+        if r < rows_left {
+            store_half(dst, r * stride + x, top);
+        }
+        if r + 8 < rows_left {
+            store_half(dst, (r + 8) * stride + x, bot);
+        }
+        r += 1;
     }
 }
 
-/// Each two columns, as the bytes of one vector.
-#[inline(always)]
-fn pairs(v: Square) -> [u16x16; 8] {
-    [
-        stack(v[0], v[1]), stack(v[2], v[3]), stack(v[4], v[5]), stack(v[6], v[7]), stack(v[8], v[9]), stack(v[10], v[11]),
-        stack(v[12], v[13]), stack(v[14], v[15]),
-    ]
+#[inline(never)]
+fn store_tile_part(dst: &mut [u8], stride: usize, x: usize, width: usize, rows_left: usize, rows: &[u16x16; 8])
+    requires { (1 ≤ rows_left) × (rows_left ≤ 16) × (width ≤ 16) × ((rows_left - 1) * stride + x + width ≤ length dst.old) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let mut r = 0;
+    'part: while r < 8 {
+        let (top, bot) = split(rows[r].to_le_bytes());
+        if r < rows_left {
+            let arr = top.to_array();
+            copy_part(dst, r * stride + x, &arr, 0, width);
+        }
+        if r + 8 < rows_left {
+            let arr = bot.to_array();
+            copy_part(dst, (r + 8) * stride + x, &arr, 0, width);
+        }
+        r += 1;
+    }
 }
 
-/// One of the three steps from eight pairs of columns to sixteen rows.
-#[inline(always)]
-fn weave_rows(v: [u16x16; 8]) -> [u16x16; 8] {
-    let (a, b) = v[0].interleave(v[4]);
-    let (c, d) = v[1].interleave(v[5]);
-    let (e, f) = v[2].interleave(v[6]);
-    let (g, h) = v[3].interleave(v[7]);
-    [a, b, c, d, e, f, g, h]
+/// Transpose an 8×16 pair tile and write up to 16 rows directly into `dst`.
+#[inline(never)]
+fn transpose_store_dst(dst: &mut [u8], stride: usize, x: usize, out: usize, rows_left: usize, pairs: &[u16x16; 8])
+    requires { (1 ≤ rows_left) × (rows_left ≤ 16) × (x < out) × ((rows_left - 1) * stride + out ≤ length dst.old) }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let rows = transpose_8x16(pairs);
+    if out - x >= 16 {
+        store_tile_16(dst, stride, x, rows_left, &rows);
+    } else {
+        store_tile_part(dst, stride, x, out - x, rows_left, &rows);
+    }
+}
+
+/// Filter `on_side` horizontally and write up to sixteen output rows directly into `dst`.
+pub fn horizontal(
+    on_side: &[i16], columns: usize, channels: usize, starts: &[u32], table: &[i16], taps: usize,
+    out: usize, rows_left: usize, dst_stride: usize, dst: &mut [u8],
+) {
+    if taps == 0 || channels == 0 || channels > 4 || rows_left == 0 || rows_left > 16
+        || out == 0 || dst_stride == 0 || dst.len() < out || rows_left - 1 > (dst.len() - out) / dst_stride
+        || on_side.len() / 16 < columns || columns / channels < taps {
+        return;
+    }
+    let pixels = if starts.len() <= table.len() / taps { starts.len() } else { table.len() / taps };
+    let last = columns / channels - taps;
+    let step = channels * 16;
+    if on_side.len() < 16 || taps - 1 > (on_side.len() - 16) / step
+        || last > on_side.len() / 16 || last >= on_side.len() / step {
+        return;
+    }
+    let max_from = on_side.len() - (taps - 1) * step - 16;
+    let squares = (out - 1) / 16 + 1;
+    let (mut pixel, mut channel) = (0, 0);
+    'squares_gen: for square in 0..squares {
+        let (pairs, next_pixel, next_channel) =
+            fill_pairs_general(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel);
+        pixel = next_pixel;
+        channel = next_channel;
+        transpose_store_dst(dst, dst_stride, square * 16, out, rows_left, &pairs);
+    }
+}
+
+// ---- Vectorized Q26 horizontal pass (`vpmaddwd`-compatible split `i32x8`)
+
+/// One column of sixteen rows from Q6 intermediates and Q26 weights, bit-exact to `second`.
+#[inline(never)]
+fn sum_columns_q26(on_side: &[i16], from: usize, step: usize, weights: &[i32]) -> u16x16
+    requires { (1 ≤ length weights.now) × (from + (length weights.now - 1) * step + 16 ≤ length on_side.now) }
+{
+    let (mut e_hi, mut o_hi): (i32x8, i32x8) = (Simd::splat(1 << 19), Simd::splat(1 << 19));
+    let (mut e_lo, mut o_lo): (i32x8, i32x8) = (Simd::splat(0), Simd::splat(0));
+    let taps = weights.len();
+    let sixteen: i32x8 = Simd::splat(16);
+    let twelve: i32x8 = Simd::splat(12);
+    let low12: i32x8 = Simd::splat(4095);
+    let mut tap = 0;
+    'batches: while tap < taps {
+        let left = taps - tap;
+        let end = tap + if left < 8 { left } else { 8 };
+        'taps: while tap < end {
+            let lanes: i32x8 = Simd::from_le_bytes(load_words(on_side, from + tap * step).to_le_bytes());
+            let even = (lanes << sixteen) >> sixteen;
+            let odd = lanes >> sixteen;
+            let w = weights[tap];
+            let w_hi: i32x8 = Simd::splat(w >> 12);
+            let w_lo: i32x8 = Simd::splat(w & 4095);
+            e_hi = e_hi + even * w_hi;
+            o_hi = o_hi + odd * w_hi;
+            e_lo = e_lo + even * w_lo;
+            o_lo = o_lo + odd * w_lo;
+            tap += 1;
+        }
+        e_hi = e_hi + (e_lo >> twelve);
+        e_lo = e_lo & low12;
+        o_hi = o_hi + (o_lo >> twelve);
+        o_lo = o_lo & low12;
+    }
+    let twenty: i32x8 = Simd::splat(20);
+    let both = ((e_hi >> twenty) & Simd::splat(0xffff)) | ((o_hi >> twenty) << sixteen);
+    let both: i16x16 = Simd::from_le_bytes(both.to_le_bytes());
+    both.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast_unsigned()
+}
+
+#[inline]
+fn col_any_q26(
+    on_side: &[i16], max_from: usize, last: usize, channels: usize, step: usize,
+    starts: &[u32], table: &[i32], taps: usize, pixels: usize, pixel: usize, channel: usize,
+) -> u16x16
+    requires {
+        (1 ≤ taps) × (1 ≤ channels) × (channels ≤ 4) × (channel < channels) × (step ≡ channels * 16)
+        × ((last + 1) * step ≤ length on_side.now)
+        × (pixels ≤ length starts.now) × (pixels ≤ length table.now / taps)
+        × (max_from + (taps - 1) * step + 16 ≤ length on_side.now)
+    }
+{
+    if pixel < pixels {
+        let start = starts[pixel] as usize;
+        if start <= last {
+            let from = start * step + channel * 16;
+            if from <= max_from {
+                return sum_columns_q26(on_side, from, step, &table[pixel * taps..pixel * taps + taps]);
+            }
+        }
+    }
+    Simd::splat(0)
+}
+
+#[inline]
+fn fill_pairs_q26(
+    on_side: &[i16], max_from: usize, last: usize, channels: usize, step: usize,
+    starts: &[u32], table: &[i32], taps: usize, pixels: usize, mut pixel: usize, mut channel: usize,
+) -> ([u16x16; 8], usize, usize)
+    requires {
+        (1 ≤ taps) × (1 ≤ channels) × (channels ≤ 4) × (channel < channels) × (step ≡ channels * 16)
+        × ((last + 1) * step ≤ length on_side.now)
+        × (pixels ≤ length starts.now) × (pixels ≤ length table.now / taps)
+        × (max_from + (taps - 1) * step + 16 ≤ length on_side.now)
+    }
+    ensures { result.2 < channels }
+{
+    let mut pairs: [u16x16; 8] = [Simd::splat(0); 8];
+    let mut k = 0;
+    'pairs: while k < 8 {
+        let a = col_any_q26(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel);
+        if pixel < pixels {
+            channel += 1;
+            if channel == channels {
+                channel = 0;
+                pixel += 1;
+            }
+        }
+        let b = col_any_q26(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel);
+        if pixel < pixels {
+            channel += 1;
+            if channel == channels {
+                channel = 0;
+                pixel += 1;
+            }
+        }
+        pairs[k] = stack(a, b);
+        k += 1;
+    }
+    (pairs, pixel, channel)
+}
+
+/// Filter `on_side` horizontally with Q26 weights and write up to sixteen output rows directly into `dst`.
+pub fn horizontal_q26(
+    on_side: &[i16], columns: usize, channels: usize, starts: &[u32], table: &[i32], taps: usize,
+    out: usize, rows_left: usize, dst_stride: usize, dst: &mut [u8],
+) {
+    if taps == 0 || channels == 0 || channels > 4 || rows_left == 0 || rows_left > 16
+        || out == 0 || dst_stride == 0 || dst.len() < out || rows_left - 1 > (dst.len() - out) / dst_stride
+        || on_side.len() / 16 < columns || columns / channels < taps {
+        return;
+    }
+    let pixels = if starts.len() <= table.len() / taps { starts.len() } else { table.len() / taps };
+    let last = columns / channels - taps;
+    let step = channels * 16;
+    if on_side.len() < 16 || taps - 1 > (on_side.len() - 16) / step || last >= on_side.len() / step {
+        return;
+    }
+    let max_from = on_side.len() - (taps - 1) * step - 16;
+    let squares = (out - 1) / 16 + 1;
+    let (mut pixel, mut channel) = (0, 0);
+    'squares: for square in 0..squares {
+        let (pairs, next_pixel, next_channel) =
+            fill_pairs_q26(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel);
+        pixel = next_pixel;
+        channel = next_channel;
+        transpose_store_dst(dst, dst_stride, square * 16, out, rows_left, &pairs);
+    }
+}
+
+// ---- Aspect-aware horizontal-first SIMD bands (reusing `vertical_band` for Q6 transpose)
+
+#[inline(never)]
+fn store_ring_8(
+    ring: &mut [i16], ring_start: usize, ring_rows: usize, row_stride: usize, c: usize, rows_in: usize, cols: &[u16x16; 8],
+)
+    requires {
+        (1 ≤ ring_rows) × (ring_rows ≤ 65536) × (ring_start < ring_rows)
+        × (1 ≤ rows_in) × (rows_in ≤ 16) × (c + 8 ≤ row_stride)
+        × (ring_rows * row_stride ≤ length ring.old)
+    }
+    ensures { length ring.new ≡ length ring.old }
+{
+    let rows = transpose_8x16(cols);
+    let mut slot = ring_start;
+    let mut slot2 = (ring_start + 8) % ring_rows;
+    let mut r = 0;
+    'rows: while r < 8 {
+        let (lo, hi) = split(rows[r].to_le_bytes());
+        if r < rows_in {
+            store_half_words(ring, slot * row_stride + c, Simd::from_le_bytes(lo));
+        }
+        if r + 8 < rows_in {
+            store_half_words(ring, slot2 * row_stride + c, Simd::from_le_bytes(hi));
+        }
+        slot += 1;
+        if slot == ring_rows { slot = 0; }
+        slot2 += 1;
+        if slot2 == ring_rows { slot2 = 0; }
+        r += 1;
+    }
+}
+
+/// Filter transposed Q6 columns horizontally into Q6 `i16` rows in the rolling ring buffer.
+pub fn horizontal_q6_ring(
+    on_side: &[i16], columns: usize, channels: usize, starts: &[u32], table: &[i16], taps: usize,
+    out: usize, rows_in: usize, ring_start: usize, ring_rows: usize, row_stride: usize, ring: &mut [i16],
+) {
+    if taps == 0 || channels == 0 || channels > 4 || rows_in == 0 || rows_in > 16
+        || out == 0 || ring_rows == 0 || ring_rows > 65536 || ring_start >= ring_rows
+        || row_stride == 0 || row_stride % 8 != 0 || out > row_stride
+        || ring.len() / row_stride < ring_rows
+        || on_side.len() / 16 < columns || columns / channels < taps {
+        return;
+    }
+    let pixels = if starts.len() <= table.len() / taps { starts.len() } else { table.len() / taps };
+    let last = columns / channels - taps;
+    let step = channels * 16;
+    if on_side.len() < 16 || taps - 1 > (on_side.len() - 16) / step || last >= on_side.len() / step {
+        return;
+    }
+    let max_from = on_side.len() - (taps - 1) * step - 16;
+    let blocks = (out - 1) / 8 + 1;
+    if blocks > row_stride / 8 {
+        return;
+    }
+    let (mut pixel, mut channel) = (0, 0);
+    'blocks: for block in 0..blocks {
+        let mut cols: [u16x16; 8] = [Simd::splat(0); 8];
+        let mut k = 0;
+        'cols: while k < 8 {
+            cols[k] = col_any(on_side, max_from, last, channels, step, starts, table, taps, pixels, pixel, channel, false);
+            if pixel < pixels {
+                channel += 1;
+                if channel == channels {
+                    channel = 0;
+                    pixel += 1;
+                }
+            }
+            k += 1;
+        }
+        store_ring_8(ring, ring_start, ring_rows, row_stride, block * 8, rows_in, &cols);
+    }
+}
+
+#[inline]
+fn sum_16_q6_cols(ring: &[i16], ring_rows: usize, row_stride: usize, x: usize, start: usize, weights: &[i16]) -> u8x16
+    requires {
+        (1 ≤ length weights.now) × (length weights.now ≤ 65536)
+        × (1 ≤ ring_rows) × (ring_rows ≤ 65536) × (start ≤ 65536)
+        × (x + 16 ≤ row_stride) × (ring_rows * row_stride ≤ length ring.now)
+    }
+{
+    let (mut even, mut odd): (i32x8, i32x8) = (Simd::splat(1 << 19), Simd::splat(1 << 19));
+    let taps = weights.len();
+    let sixteen: i32x8 = Simd::splat(16);
+    let mask: i32x8 = Simd::splat(0xffff);
+    let mut slot = start % ring_rows;
+    let mut tap = 0;
+    'taps: while tap < taps {
+        let lanes: i32x8 = Simd::from_le_bytes(load_words(ring, slot * row_stride + x).to_le_bytes());
+        let w: i32x8 = Simd::splat(weights[tap] as i32);
+        even = even + ((lanes << sixteen) >> sixteen) * w;
+        odd = odd + (lanes >> sixteen) * w;
+        slot += 1;
+        if slot == ring_rows { slot = 0; }
+        tap += 1;
+    }
+    let twenty: i32x8 = Simd::splat(20);
+    let both = ((even >> twenty) & mask) | ((odd >> twenty) << sixteen);
+    let both: i16x16 = Simd::from_le_bytes(both.to_le_bytes());
+    both.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast()
+}
+
+/// Filter one output row vertically from the rolling Q6 ring buffer directly into `dst_row`.
+pub fn vertical_q6_row(
+    ring: &[i16], ring_rows: usize, row_stride: usize, out: usize, start: usize, weights: &[i16], dst_row: &mut [u8],
+)
+    ensures { length dst_row.new ≡ length dst_row.old }
+{
+    let taps = weights.len();
+    if taps == 0 || taps > 65536 || ring_rows == 0 || ring_rows > 65536 || start > 65536
+        || row_stride == 0 || row_stride % 16 != 0 || out == 0 || out > row_stride
+        || out > dst_row.len() || ring.len() / row_stride < ring_rows {
+        return;
+    }
+    let blocks = (out - 1) / 16 + 1;
+    if blocks > row_stride / 16 {
+        return;
+    }
+    'blocks: for block in 0..blocks {
+        let x = block * 16;
+        let packed = sum_16_q6_cols(ring, ring_rows, row_stride, x, start, weights);
+        if out - x >= 16 {
+            store_half(dst_row, x, packed);
+        } else {
+            let arr = packed.to_array();
+            copy_part(dst_row, x, &arr, 0, out - x);
+        }
+    }
 }

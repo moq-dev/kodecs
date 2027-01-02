@@ -29,7 +29,7 @@ fn valid(size: Size, even: bool) -> bool
 }
 
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
-pub enum Order { Bands, Horizontal, Vertical }
+pub enum Order { Bands, WideBands, HorizontalBands, Horizontal, Vertical }
 
 fn vectors(width: u64, height: u64) -> (u64, u64)
     requires { (width ≤ 65536) × (height ≤ 65536) }
@@ -38,7 +38,19 @@ fn vectors(width: u64, height: u64) -> (u64, u64)
     (4 * ((width + 31) / 32), 2 * ((height + 15) / 16))
 }
 
-fn choose(src: Size, dst: Size, tx: usize, ty: usize, bands: bool) -> Order
+fn choose_lines(src: Size, dst: Size, tx: usize, ty: usize) -> Order
+    requires { (src.width ≤ 65536) × (src.height ≤ 65536) × (dst.width ≤ 65536) × (dst.height ≤ 65536) × (tx ≤ 65536) × (ty ≤ 65536) }
+{
+    let (w, h) = (src.width as u64, src.height as u64);
+    let (out_w, out_h) = (dst.width as u64, dst.height as u64);
+    let (x, y) = (tx as u64, ty as u64);
+    let horizontal = out_w * h * x + out_w * out_h * y;
+    let vertical = w * out_h * y + out_w * out_h * x;
+    if horizontal < vertical { Order::Horizontal } else { Order::Vertical }
+}
+
+#[inline(never)]
+fn choose(src: Size, dst: Size, tx: usize, ty: usize, narrow: bool) -> Order
     requires { (src.width ≤ 65536) × (src.height ≤ 65536) × (dst.width ≤ 65536) × (dst.height ≤ 65536) × (tx ≤ 65536) × (ty ≤ 65536) }
 {
     // The first pass filters the intermediate rectangle, the second the output.
@@ -48,13 +60,31 @@ fn choose(src: Size, dst: Size, tx: usize, ty: usize, bands: bool) -> Order
     let (x, y) = (tx as u64, ty as u64);
     let horizontal = out_w * h * x + out_w * out_h * y;
     let vertical = w * out_h * y + out_w * out_h * x;
-    // sum_rows uses four vector multiplies per 32 bytes, sum_columns two per 16 rows.
+    let best_scalar = horizontal.min(vertical);
+    // sum_32_cols uses four vector multiplies per 32 bytes, sum_columns two per 16 rows.
     // Count one channel so interleaving can't change chroma rounding.
-    let (rows, columns) = vectors(w, out_h);
-    let vectors = rows * out_h * y + columns * out_w * x;
-    if bands && vectors <= horizontal.min(vertical) { Order::Bands }
-    else if horizontal < vertical { Order::Horizontal }
-    else { Order::Vertical }
+    let (v_rows, v_cols) = vectors(w, out_h);
+    let v_bands = v_rows * out_h * y + v_cols * out_w * x;
+    if narrow {
+        // Horizontal-first SIMD bands transpose 16-row u8 strips, then filter horizontally before
+        // filtering vertically from a bounded rolling Q6 ring (or directly to dst when h == out_h).
+        if out_w * h < w * out_h && (h == out_h || (y + 15) * out_w <= 16 * w) {
+            let (h_rows, h_cols) = vectors(out_w, h);
+            let transpose = 8 * ((w + 15) / 16) * ((h + 15) / 16);
+            let pass1 = h_cols * out_w * x;
+            let pass2 = if h == out_h { 0 } else { h_rows * out_h * y };
+            let h_bands = pass1.saturating_add(pass2).saturating_add(transpose);
+            if h_bands < v_bands && h_bands <= best_scalar {
+                return Order::HorizontalBands;
+            }
+        }
+        if v_bands <= best_scalar {
+            return Order::Bands;
+        }
+    } else if v_rows * out_h * y + 2 * v_cols * out_w * x <= best_scalar {
+        return Order::WideBands;
+    }
+    if horizontal < vertical { Order::Horizontal } else { Order::Vertical }
 }
 
 fn zeros<T: Copy + Default + Drop>(len: usize) -> Result<Vec<T>, Error>
@@ -84,8 +114,15 @@ impl Axis<i32> {
         Ok(Self { taps, starts: zeros(dst)?, weights: zeros(len)? })
     }
 
-    fn weigh(&mut self, src: usize, filter: Filter, wide: bool) -> Result<u32, Error> {
-        scale::weigh(src, self.starts.len(), filter, self.taps, self.starts.as_mut_slice(), self.weights.as_mut_slice(), wide)
+    fn weigh_bits(&mut self, src: usize, filter: Filter, bits: u32) -> Result<u32, Error> {
+        scale::weigh_bits(src, self.starts.len(), filter, self.taps, self.starts.as_mut_slice(), self.weights.as_mut_slice(), bits)
+    }
+
+    fn fits_i16(&self) -> bool {
+        for w in self.weights.iter() {
+            if *w < -32768 || *w > 32767 { return false; }
+        }
+        true
     }
 
     fn narrow(self) -> Result<Axis<i16>, Error> {
@@ -101,6 +138,8 @@ impl Axis<i32> {
 #[derive(Drop)]
 enum Passes {
     Bands(Axis<i16>, Axis<i16>),
+    WideBands(Axis<i32>, Axis<i16>, u32),
+    HorizontalBands(Axis<i16>, Axis<i16>),
     Lines(Axis<i32>, Axis<i32>, bool),
 }
 
@@ -111,7 +150,20 @@ struct Plan {
     passes: Passes,
 }
 
+#[inline(never)]
+fn try_wide_y(y: &mut Axis<i32>, src_h: usize, filter: Filter, bits: u32, ex: u32, gain: u64) -> bool
+    requires { gain ≤ 2 }
+{
+    if let Ok(ey) = y.weigh_bits(src_h, filter, bits) {
+        if gain * (255 * (ex as u64 + ey as u64) + (1 << 20)) < 2 << 26 && y.fits_i16() {
+            return true;
+        }
+    }
+    false
+}
+
 impl Plan {
+    #[inline(never)]
     fn new(src: Size, dst: Size, filter: Filter) -> Result<Plan, Error> {
         if !valid(src, false) || !valid(dst, false) { return Err(Error::Dimensions); }
         let gain = if filter == Filter::Bilinear { 1u64 } else { 2u64 };
@@ -121,54 +173,82 @@ impl Plan {
         let mut order = choose(src, dst, tx, ty, true);
         let mut x = Axis::new(dst.width, tx)?;
         let mut y = Axis::new(dst.height, ty)?;
-        if order == Order::Bands {
-            let error = x.weigh(src.width, filter, false)? as u64 + y.weigh(src.height, filter, false)? as u64;
+        if order == Order::Bands || order == Order::HorizontalBands {
+            let error = x.weigh_bits(src.width, filter, 14)? as u64 + y.weigh_bits(src.height, filter, 14)? as u64;
             // Each axis has zero total weight error, so centre bytes on 127.5. Bound the other filter's
             // absolute sum by its gain, including half a Q6 unit of intermediate rounding.
             if gain * (255 * error + (1 << 20)) < 2 << 26 {
-                return Ok(Plan { src, dst, passes: Passes::Bands(x.narrow()?, y.narrow()?) });
+                let (nx, ny) = (x.narrow()?, y.narrow()?);
+                let passes = if order == Order::HorizontalBands {
+                    Passes::HorizontalBands(nx, ny)
+                } else {
+                    Passes::Bands(nx, ny)
+                };
+                return Ok(Plan { src, dst, passes });
             }
             order = choose(src, dst, tx, ty, false);
         }
         // Reuse both allocations if the Q14 error budget forced the switch to Q26.
-        x.weigh(src.width, filter, true)?;
-        y.weigh(src.height, filter, true)?;
-        let passes = if order == Order::Horizontal { Passes::Lines(x, y, true) } else { Passes::Lines(y, x, false) };
+        let ex = x.weigh_bits(src.width, filter, 26)?;
+        if order == Order::WideBands {
+            // Try Q14, Q18, and Q22 `i16` vertical weights so the vertical band uses the same
+            // single-pass `vpmaddwd` kernel while meeting the exact 1-level error budget.
+            let mut shift = 0u32;
+            if try_wide_y(&mut y, src.height, filter, 14, ex, gain) {
+                shift = 8;
+            } else if try_wide_y(&mut y, src.height, filter, 18, ex, gain) {
+                shift = 12;
+            } else if try_wide_y(&mut y, src.height, filter, 22, ex, gain) {
+                shift = 16;
+            }
+            if shift != 0 {
+                return Ok(Plan { src, dst, passes: Passes::WideBands(x, y.narrow()?, shift) });
+            }
+            order = choose_lines(src, dst, tx, ty);
+        }
+        y.weigh_bits(src.height, filter, 26)?;
+        let passes = if order == Order::Horizontal {
+            Passes::Lines(x, y, true)
+        } else {
+            Passes::Lines(y, x, false)
+        };
         Ok(Plan { src, dst, passes })
     }
 
     fn order(&self) -> Order {
         match &self.passes {
             Passes::Bands(_, _) => Order::Bands,
+            Passes::WideBands(_, _, _) => Order::WideBands,
+            Passes::HorizontalBands(_, _) => Order::HorizontalBands,
             Passes::Lines(_, _, horizontal) => if *horizontal { Order::Horizontal } else { Order::Vertical },
         }
     }
 }
 
-/// Q6 sums for one line, or a band and its transpose, and the packed result of a band.
+/// Q6 sums for one line or a transposed band, and an optional rolling Q6 ring for horizontal-first bands.
 #[derive(Drop)]
 pub(crate) struct Scratch {
     sums: Vec<i16>,
-    rows: Vec<u8>,
+    ring: Vec<i16>,
 }
 
 impl Scratch {
-    fn new(sums: usize, bytes: usize) -> Result<Scratch, Error> {
-        Ok(Scratch { sums: zeros(sums)?, rows: zeros(bytes)? })
+    fn new(sums: usize, ring: usize) -> Result<Scratch, Error> {
+        Ok(Scratch { sums: zeros(sums)?, ring: zeros(ring)? })
     }
 
     /// Replace the old buffers only after both allocations succeed.
-    pub(crate) fn grow(&mut self, sums: usize, bytes: usize) -> Result<(), Error>
+    pub(crate) fn grow(&mut self, sums: usize, ring: usize) -> Result<(), Error>
         ensures { (e : _) → result ≡ Err e → self.new ≡ self.old }
     {
-        if self.sums.len() < sums || self.rows.len() < bytes {
-            *self = Scratch::new(sums, bytes)?;
+        if self.sums.len() < sums || self.ring.len() < ring {
+            *self = Scratch::new(sums, ring)?;
         }
         Ok(())
     }
 }
 
-// Even a pair of RGBA bands is at most 2 * 16 * 65536 * 4 sums, which fits on wasm32.
+// Even an RGBA band is at most 16 * 65536 * 4 sums, which fits on wasm32.
 fn padded(width: usize, channels: usize, block: usize) -> usize
     requires { (1 ≤ block) × (block ≤ 32) }
 {
@@ -178,13 +258,23 @@ fn padded(width: usize, channels: usize, block: usize) -> usize
 
 impl Plan {
     fn room(&self, channels: usize) -> (usize, usize) {
-        match self.order() {
-            Order::Horizontal => (self.src.height, 0),
-            Order::Vertical => (self.src.width, 0),
-            Order::Bands => (
-                padded(self.src.width, channels, 32).saturating_mul(2 * ROWS),
-                padded(self.dst.width, channels, ROWS).saturating_mul(ROWS),
+        match &self.passes {
+            Passes::Lines(_, _, true) => (self.src.height, 0),
+            Passes::Lines(_, _, false) => (self.src.width, 0),
+            Passes::Bands(_, _) | Passes::WideBands(_, _, _) => (
+                padded(self.src.width, channels, 32).saturating_mul(ROWS),
+                0,
             ),
+            Passes::HorizontalBands(_, y) => {
+                let on_side = padded(self.src.width, channels, 32).saturating_mul(ROWS);
+                if self.src.height == self.dst.height {
+                    (on_side, 0)
+                } else {
+                    let ring_rows = y.taps.saturating_add(ROWS - 1).min(self.src.height);
+                    let row_stride = padded(self.dst.width, channels, 16);
+                    (on_side, ring_rows.saturating_mul(row_stride))
+                }
+            }
         }
     }
 
@@ -193,7 +283,17 @@ impl Plan {
             Passes::Bands(x, y) => {
                 let width = self.src.width.checked_mul(channels).ok_or(Error::Dimensions)?;
                 let out = self.dst.width.checked_mul(channels).ok_or(Error::Dimensions)?;
-                bands(x, y, src, dst, channels, width, out, scratch)
+                run_bands(Some(x), None, y, 8, src, dst, channels, width, out, scratch)
+            }
+            Passes::WideBands(x, y, shift) => {
+                let width = self.src.width.checked_mul(channels).ok_or(Error::Dimensions)?;
+                let out = self.dst.width.checked_mul(channels).ok_or(Error::Dimensions)?;
+                run_bands(None, Some(x), y, *shift, src, dst, channels, width, out, scratch)
+            }
+            Passes::HorizontalBands(x, y) => {
+                let width = self.src.width.checked_mul(channels).ok_or(Error::Dimensions)?;
+                let out = self.dst.width.checked_mul(channels).ok_or(Error::Dimensions)?;
+                horizontal_bands(x, y, self.src.height, src, dst, channels, width, out, scratch)
             }
             Passes::Lines(first, second, horizontal) => {
                 let len = if *horizontal { self.src.height } else { self.src.width };
@@ -204,33 +304,104 @@ impl Plan {
     }
 }
 
-/// Filter up to sixteen rows and copy only visible bytes, including on the last partial band.
-fn bands(x: &Axis<i16>, y: &Axis<i16>, src: Plane, dst: PlaneMut, channels: usize, width: usize, out: usize, scratch: &mut Scratch) -> Result<(), Error> {
+/// Filter up to sixteen rows directly into `dst`, keeping only the transposed strip in scratch.
+#[inline(never)]
+fn run_bands(
+    x_narrow: Option<&Axis<i16>>, x_wide: Option<&Axis<i32>>, y: &Axis<i16>, shift: u32,
+    src: Plane, dst: PlaneMut, channels: usize, width: usize, out: usize, scratch: &mut Scratch,
+) -> Result<(), Error> {
     let columns = padded(width, 1, 32);
-    let room = padded(out, 1, ROWS);
     let height = y.starts.len();
     let taps = y.taps;
-    let sums = scratch.sums.as_mut_slice();
-    let rows = scratch.rows.as_mut_slice();
-    if columns > sums.len() / 32 || room > rows.len() / ROWS || room < out || height == 0
-        || taps == 0 || height > y.weights.len() / taps { return Err(Error::Dimensions); }
+    let on_side = scratch.sums.as_mut_slice();
+    if columns > on_side.len() / ROWS || height == 0 || taps == 0 || height > y.weights.len() / taps {
+        return Err(Error::Dimensions);
+    }
     if dst.stride == 0 || dst.data.len() < out || height - 1 > (dst.data.len() - out) / dst.stride {
         return Err(Error::Buffer);
     }
-    let (band, on_side) = sums.split_at_mut(ROWS * columns);
     for block in 0..(height - 1) / ROWS + 1 {
         let start = block * ROWS;
-        scale::vertical(src.data, src.stride, width, &y.starts.as_slice()[start..], &y.weights.as_slice()[start * taps..], taps, columns, band);
-        scale::horizontal(band, on_side, columns, channels, x.starts.as_slice(), x.weights.as_slice(), x.taps, room, rows);
-        for r in 0..(height - start).min(ROWS) {
-            let at = (start + r) * dst.stride;
-            crate::rows::copy_part(dst.data, at, rows, r * room, out);
+        let rows_left = (height - start).min(ROWS);
+        scale::vertical_band(
+            src.data, src.stride, width, &y.starts.as_slice()[start..], &y.weights.as_slice()[start * taps..],
+            taps, shift, columns, on_side,
+        );
+        let dst_band = &mut dst.data[start * dst.stride..];
+        if let Some(x) = x_narrow {
+            scale::horizontal(
+                on_side, columns, channels, x.starts.as_slice(), x.weights.as_slice(), x.taps,
+                out, rows_left, dst.stride, dst_band,
+            );
+        } else if let Some(x) = x_wide {
+            scale::horizontal_q26(
+                on_side, columns, channels, x.starts.as_slice(), x.weights.as_slice(), x.taps,
+                out, rows_left, dst.stride, dst_band,
+            );
         }
     }
     Ok(())
 }
 
+/// Horizontal-first SIMD bands: transpose 16 source rows to Q6 columns, filter horizontally, then vertically.
+#[inline(never)]
+fn horizontal_bands(
+    x: &Axis<i16>, y: &Axis<i16>, src_height: usize, src: Plane, dst: PlaneMut, channels: usize, width: usize, out: usize,
+    scratch: &mut Scratch,
+) -> Result<(), Error> {
+    let dst_height = y.starts.len();
+    if src_height == dst_height {
+        return run_bands(Some(x), None, y, 8, src, dst, channels, width, out, scratch);
+    }
+    let columns = padded(width, 1, 32);
+    let taps = y.taps;
+    let on_side = scratch.sums.as_mut_slice();
+    if columns > on_side.len() / ROWS || src_height == 0 || dst_height == 0 || taps == 0 || dst_height > y.weights.len() / taps {
+        return Err(Error::Dimensions);
+    }
+    let dst_stride = dst.stride;
+    let dst_data = dst.data;
+    let dst_len = dst_data.len();
+    if src.stride == 0 || src.data.len() < width || src_height - 1 > (src.data.len() - width) / src.stride
+        || dst_stride == 0 || dst_len < out || dst_height - 1 > (dst_len - out) / dst_stride {
+        return Err(Error::Buffer);
+    }
+    let ring_rows = taps.saturating_add(ROWS - 1).min(src_height);
+    let row_stride = padded(out, 1, 16);
+    let ring = scratch.ring.as_mut_slice();
+    if ring_rows == 0 || ring_rows > MAX_SIDE || src_height > MAX_SIDE || row_stride == 0 || ring.len() / row_stride < ring_rows {
+        return Err(Error::Dimensions);
+    }
+    let id_starts: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let id_weights: [i16; 16] = [16384; 16];
+    let mut produced = 0usize;
+    'rows: for oy in 0..dst_height {
+        let start = y.starts[oy] as usize;
+        if start > src_height || taps > src_height - start {
+            return Err(Error::Dimensions);
+        }
+        let need = start + taps;
+        'fill: while produced < need {
+            let rows_in = (src_height - produced).min(ROWS);
+            let src_band = &src.data[produced * src.stride..];
+            scale::vertical_band(
+                src_band, src.stride, width, &id_starts[..rows_in], &id_weights[..rows_in],
+                1, 8, columns, on_side,
+            );
+            scale::horizontal_q6_ring(
+                on_side, columns, channels, x.starts.as_slice(), x.weights.as_slice(), x.taps,
+                out, rows_in, produced % ring_rows, ring_rows, row_stride, ring,
+            );
+            produced += rows_in;
+        }
+        let dst_row = &mut dst_data[oy * dst_stride..oy * dst_stride + out];
+        scale::vertical_q6_row(ring, ring_rows, row_stride, out, start, &y.weights.as_slice()[oy * taps..oy * taps + taps], dst_row);
+    }
+    Ok(())
+}
+
 /// Walk one channel at a time. Swapping pixel and row strides turns columns into rows.
+#[inline(never)]
 fn lines(first: &Axis<i32>, second: &Axis<i32>, horizontal: bool, src: Plane, dst: PlaneMut, channels: usize, line: &mut [i16]) -> Result<(), Error> {
     let (step, across, out_step, out_across) = if horizontal {
         (channels, src.stride, channels, dst.stride)
@@ -276,6 +447,18 @@ pub struct YuvScaler {
     filter: Filter,
 }
 
+fn scale_yuv_planes(
+    full: &Plan, half: &Plan, scratch: &mut Scratch, src: Source, dst: Target,
+) -> Result<(), Error> {
+    full.run(src.y, dst.y, 1, scratch)?;
+    if src.format == Format::Nv12 {
+        half.run(src.u, dst.u, 2, scratch)
+    } else {
+        half.run(src.u, dst.u, 1, scratch)?;
+        half.run(src.v, dst.v, 1, scratch)
+    }
+}
+
 impl YuvScaler {
     pub fn new(src: Size, dst: Size, filter: Filter) -> Result<YuvScaler, Error> {
         if !valid(src, true) || !valid(dst, true) { return Err(Error::Dimensions); }
@@ -300,13 +483,7 @@ impl YuvScaler {
         if src.format == Format::Yuyv || src.format != dst.format { return Err(Error::Dimensions); }
         check_yuv(self.full.src, src.format, (src.y.stride, src.y.data.len()), (src.u.stride, src.u.data.len()), (src.v.stride, src.v.data.len()))?;
         check_yuv(self.full.dst, dst.format, (dst.y.stride, dst.y.data.len()), (dst.u.stride, dst.u.data.len()), (dst.v.stride, dst.v.data.len()))?;
-        self.full.run(src.y, dst.y, 1, &mut self.scratch)?;
-        if src.format == Format::Nv12 {
-            self.half.run(src.u, dst.u, 2, &mut self.scratch)
-        } else {
-            self.half.run(src.u, dst.u, 1, &mut self.scratch)?;
-            self.half.run(src.v, dst.v, 1, &mut self.scratch)
-        }
+        scale_yuv_planes(&self.full, &self.half, &mut self.scratch, src, dst)
     }
 }
 
@@ -318,16 +495,20 @@ pub struct PackedScaler {
     filter: Filter,
 }
 
+fn scale_packed_plane(plan: &Plan, src: Plane, dst: PlaneMut, channels: usize, scratch: &mut Scratch) -> Result<(), Error> {
+    plan.run(src, dst, channels, scratch)
+}
+
 impl PackedScaler {
     pub fn new(src: Size, dst: Size, filter: Filter) -> Result<PackedScaler, Error> {
         let plan = Plan::new(src, dst, filter)?;
-        let scratch = Scratch { sums: Vec::new(), rows: Vec::new() };
+        let scratch = Scratch { sums: Vec::new(), ring: Vec::new() };
         Ok(PackedScaler { plan, scratch, filter })
     }
 
     pub fn copy(&self) -> Result<PackedScaler, Error> {
         let plan = Plan::new(self.plan.src, self.plan.dst, self.filter)?;
-        let scratch = Scratch::new(self.scratch.sums.len(), self.scratch.rows.len())?;
+        let scratch = Scratch::new(self.scratch.sums.len(), self.scratch.ring.len())?;
         Ok(PackedScaler { plan, scratch, filter: self.filter })
     }
 
@@ -346,6 +527,6 @@ impl PackedScaler {
     pub fn scale(&mut self, src: Plane, dst: PlaneMut, layout: Packed) -> Result<(), Error> {
         let channels = layout.bytes();
         self.prepare(src, &dst, channels)?;
-        self.plan.run(src, dst, channels, &mut self.scratch)
+        scale_packed_plane(&self.plan, src, dst, channels, &mut self.scratch)
     }
 }

@@ -29,5 +29,25 @@ swole = "0.6.1"
 name = "scale"
 harness = false
 
+[[bench]]
+name = "thumbnails"
+harness = false
+
+[[bench]]
+name = "scale_hd"
+harness = false
+
+[[bench]]
+name = "scale_4k"
+harness = false
+
+[[bench]]
+name = "convert_hd"
+harness = false
+
+[[bench]]
+name = "convert_4k"
+harness = false
+
 [lints]
 workspace = true

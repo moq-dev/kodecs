@@ -1,16 +1,14 @@
-//! Convert or resize one NV12 picture. Run with `just bench -- -p kodecs-yuv --bench scale`.
+//! 720p NV12 scaling ladder, 720p RGB<->NV12 conversions, and host memcpy ceilings.
+//! Run with `just bench -- -p kodecs-yuv --bench scale`.
 #![forbid(unsafe_code)]
 
-use kodecs_yuv::{Color, Filter, Matrix, Nv12, Packed, Plane, Range, Size, Yuv, YuvScaler, from_rgb, to_rgb};
-use swole::bench;
+mod common;
 
-struct Input {
-	scaler: YuvScaler,
-	src: Vec<u8>,
-	dst: Vec<u8>,
-	widths: (usize, usize),
-	luma: (usize, usize),
-}
+use std::fmt;
+
+use common::{COLOR, FHD, HD, Input, UHD, nv12, nv12_scale_bytes, pattern, run_nv12, setup_nv12};
+use kodecs_yuv::{Filter, Packed, Plane, Size, from_rgb, to_rgb};
+use swole::bench;
 
 /// A 16:9 NV12 picture rounded down to an even width (16x10 for the thumbnail).
 fn size(height: usize) -> Size {
@@ -20,85 +18,53 @@ fn size(height: usize) -> Size {
 	}
 }
 
-fn setup(input: Size, output: Size, filter: Filter) -> Input {
-	let luma = (input.width * input.height, output.width * output.height);
-	Input {
-		scaler: YuvScaler::new(input, output, filter).unwrap(),
-		src: (0..luma.0 as u32 * 3 / 2)
-			.map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-			.collect(),
-		dst: vec![0; luma.1 * 3 / 2],
-		widths: (input.width, output.width),
-		luma,
-	}
-}
-
 fn setup_bilinear(height: usize) -> Input {
-	setup(HD, size(height), Filter::Bilinear)
+	setup_nv12(HD, size(height), Filter::Bilinear)
 }
 
 fn setup_catmull_rom(height: usize) -> Input {
-	setup(HD, size(height), Filter::CatmullRom)
+	setup_nv12(HD, size(height), Filter::CatmullRom)
 }
 
 fn setup_mitchell(height: usize) -> Input {
-	setup(HD, size(height), Filter::Mitchell)
+	setup_nv12(HD, size(height), Filter::Mitchell)
 }
 
 fn setup_lanczos3(height: usize) -> Input {
-	setup(HD, size(height), Filter::Lanczos3)
+	setup_nv12(HD, size(height), Filter::Lanczos3)
 }
 
 #[derive(Clone, Copy)]
 struct Upscale(usize, Filter);
 
-impl std::fmt::Display for Upscale {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Upscale {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "{}p-{:?}", self.0, self.1)
 	}
 }
 
 fn setup_upscale(Upscale(height, filter): Upscale) -> Input {
-	setup(size(height), HD, filter)
+	setup_nv12(size(height), HD, filter)
 }
 
-fn run(input: &mut Input) -> u8 {
-	let (y, uv) = input.src.split_at(input.luma.0);
-	let (to_y, to_uv) = input.dst.split_at_mut(input.luma.1);
-	let (from, to) = input.widths;
-	let src = Nv12 {
-		y: Plane { data: y, stride: from },
-		uv: Plane { data: uv, stride: from },
-	};
-	let dst = Nv12 {
-		y: Plane { data: to_y, stride: to },
-		uv: Plane {
-			data: to_uv,
-			stride: to,
-		},
-	};
-	input.scaler.scale_nv12(src, dst).unwrap();
-	input.dst[0]
-}
-
-#[bench(args = [10, 180, 360, 1080], setup = setup_bilinear)]
+#[bench(args = [10, 180, 360, 1080], setup = setup_bilinear, bytes = |h| nv12_scale_bytes(HD, size(h)))]
 fn bilinear(input: &mut Input) -> u8 {
-	run(input)
+	run_nv12(input)
 }
 
-#[bench(args = [10, 180, 360, 1080], setup = setup_catmull_rom)]
+#[bench(args = [10, 180, 360, 1080], setup = setup_catmull_rom, bytes = |h| nv12_scale_bytes(HD, size(h)))]
 fn catmull_rom(input: &mut Input) -> u8 {
-	run(input)
+	run_nv12(input)
 }
 
-#[bench(args = [180, 360], setup = setup_mitchell)]
+#[bench(args = [10, 180, 360, 1080], setup = setup_mitchell, bytes = |h| nv12_scale_bytes(HD, size(h)))]
 fn mitchell(input: &mut Input) -> u8 {
-	run(input)
+	run_nv12(input)
 }
 
-#[bench(args = [180, 360], setup = setup_lanczos3)]
+#[bench(args = [10, 180, 360, 1080], setup = setup_lanczos3, bytes = |h| nv12_scale_bytes(HD, size(h)))]
 fn lanczos3(input: &mut Input) -> u8 {
-	run(input)
+	run_nv12(input)
 }
 
 fn upscales() -> impl Iterator<Item = Upscale> {
@@ -109,23 +75,10 @@ fn upscales() -> impl Iterator<Item = Upscale> {
 	})
 }
 
-#[bench(args = upscales(), setup = setup_upscale)]
+#[bench(args = upscales(), setup = setup_upscale, bytes = |Upscale(h, _)| nv12_scale_bytes(size(h), HD))]
 fn to_720(input: &mut Input) -> u8 {
-	run(input)
+	run_nv12(input)
 }
-
-fn main() {
-	swole::main();
-}
-
-const HD: Size = Size {
-	width: 1280,
-	height: 720,
-};
-const COLOR: Color = Color {
-	matrix: Matrix::Bt709,
-	range: Range::Limited,
-};
 
 struct Picture {
 	rgba: Vec<u8>,
@@ -143,35 +96,75 @@ fn picture() -> Picture {
 	}
 }
 
-fn nv12<B>(y: B, uv: B) -> Yuv<B> {
-	Yuv::Nv12(Nv12 {
-		y: Plane {
-			data: y,
-			stride: HD.width,
-		},
-		uv: Plane {
-			data: uv,
-			stride: HD.width,
-		},
-	})
-}
+const HD_RGBA_NV12_BYTES: u64 = (HD.width * HD.height * 11 / 2) as u64;
 
-#[bench(setup = picture)]
+#[bench(setup = picture, bytes = HD_RGBA_NV12_BYTES)]
 fn rgba_to_nv12(input: &mut Picture) -> u8 {
 	let src = Plane {
 		data: &input.rgba[..],
 		stride: 4 * HD.width,
 	};
-	from_rgb(HD, src, Packed::Rgba, nv12(&mut input.y, &mut input.uv), COLOR).unwrap();
+	from_rgb(
+		HD,
+		src,
+		Packed::Rgba,
+		nv12(&mut input.y, &mut input.uv, HD.width),
+		COLOR,
+	)
+	.unwrap();
 	input.y[0]
 }
 
-#[bench(setup = picture)]
+#[bench(setup = picture, bytes = HD_RGBA_NV12_BYTES)]
 fn nv12_to_rgba(input: &mut Picture) -> u8 {
 	let dst = Plane {
 		data: &mut input.rgba[..],
 		stride: 4 * HD.width,
 	};
-	to_rgb(HD, nv12(&input.y, &input.uv), dst, Packed::Rgba, COLOR).unwrap();
+	to_rgb(HD, nv12(&input.y, &input.uv, HD.width), dst, Packed::Rgba, COLOR).unwrap();
 	input.rgba[0]
+}
+
+// ---- Host memory-bandwidth ceilings (read + write bytes = 2 * len)
+
+#[derive(Clone, Copy)]
+struct MemcpyCase(&'static str, usize);
+
+impl fmt::Display for MemcpyCase {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(self.0)
+	}
+}
+
+fn memcpy_cases() -> [MemcpyCase; 3] {
+	[
+		// Fits comfortably in per-core L2 cache (512 KiB read + 512 KiB write = 1 MiB).
+		MemcpyCase("l2-1MB", 512 * 1024),
+		// Matches 1080p RGBA <-> NV12 read+write footprint (11.4 MB).
+		MemcpyCase("1080p-11MB", FHD.width * FHD.height * 11 / 4),
+		// Matches 4K RGBA <-> NV12 read+write footprint (45.6 MB).
+		MemcpyCase("4k-46MB", UHD.width * UHD.height * 11 / 4),
+	]
+}
+
+struct CopyBuf {
+	src: Vec<u8>,
+	dst: Vec<u8>,
+}
+
+fn setup_memcpy(MemcpyCase(_, len): MemcpyCase) -> CopyBuf {
+	CopyBuf {
+		src: pattern(len, 99),
+		dst: vec![0; len],
+	}
+}
+
+#[bench(args = memcpy_cases(), setup = setup_memcpy, bytes = |MemcpyCase(_, len)| 2 * len as u64)]
+fn memcpy_floor(buf: &mut CopyBuf) -> u8 {
+	buf.dst.copy_from_slice(&buf.src);
+	buf.dst[0]
+}
+
+fn main() {
+	swole::main();
 }

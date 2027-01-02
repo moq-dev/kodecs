@@ -1,33 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
-from Rattle.kodecs_yuv.crate.needs use scale-horizontal-sum_columns-sums-requires-goal
-from native.List use length
-from native.Nat use le_refl, mul-div-le, mul-le-mul
-from std.Path use ap, ◌≡◌
 
 pub ruleset default_tactic = (auto, lanes)
-
--- The samples of a window lie on their side, sixteen rows for each channel of each pixel.
-pub column-fits : (start channel channels taps columns room : ℕ) → channel < channels → 1 ≤ taps → taps ≤ columns / channels
-    → start ≤ columns / channels - taps → columns ≤ room / 16
-    → (start * channels + channel) * 16 + (taps - 1) * (channels * 16) + 16 ≤ room
-column-fits start channel channels zero columns room inside some enough before whole = absurd omega
-column-fits start channel channels (suc more) columns room inside some enough before whole =
-    let pixels : (start + suc more) * channels ≤ (columns / channels) * channels = mul-le-mul (omega) (le_refl channels) in
-    let kept : channels * (columns / channels) ≤ columns = mul-div-le columns channels in
-    let rows : 16 * (room / 16) ≤ room = mul-div-le room 16 in
-    let one : suc more - 1 ≡ more = omega in
-    let last : (suc more - 1) * (channels * 16) ≡ more * (channels * 16) = ap (λ n. n * (channels * 16)) one in
-    omega
-
-pub scale-horizontal-sum_columns-sums-requires {𝓁} : scale-horizontal-sum_columns-sums-requires-goal {𝓁}
-scale-horizontal-sum_columns-sums-requires known =
-    let taps : length known.index-weights.result.now ≡ known.args.taps = grind default_tactic in
-    let some : 1 ≤ known.args.taps = grind default_tactic in
-    let fits = column-fits known.start.result known.columns.channel known.args.channels known.args.taps known.args.columns
-        (length known.borrow-turn.new) grind some (grind default_tactic) (grind default_tactic) (grind default_tactic) in
-    (grind only (taps, some), grind only (taps, fits))

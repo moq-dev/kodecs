@@ -65,13 +65,20 @@ fn identity() {
 /// FNV-1a of every output, in order. Keep the original digest fixed.
 const DIGEST: u64 = 11_944_592_893_429_304_401;
 
-fn digest(filters: &[Filter]) -> u64 {
+fn fnv1a(chunks: &[Vec<u8>]) -> u64 {
 	let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-	for &byte in outputs::outputs(filters).iter().flatten() {
+	for &byte in chunks.iter().flatten() {
 		digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
 	}
 	digest
 }
+
+fn digest(filters: &[Filter]) -> u64 {
+	fnv1a(&outputs::outputs(filters))
+}
+
+/// FNV-1a of `extended_outputs` covering WideBands, HorizontalBands, and YUYV->I420 repack.
+const EXTENDED_DIGEST: u64 = 4_120_694_572_604_325_331;
 
 fn check() {
 	identity();
@@ -80,6 +87,15 @@ fn check() {
 	assert_eq!(
 		digest(&[Filter::Mitchell, Filter::Lanczos3]),
 		12_634_823_342_318_554_914
+	);
+	assert_eq!(
+		fnv1a(&outputs::extended_outputs(&[
+			Filter::Bilinear,
+			Filter::CatmullRom,
+			Filter::Mitchell,
+			Filter::Lanczos3,
+		])),
+		EXTENDED_DIGEST
 	);
 }
 

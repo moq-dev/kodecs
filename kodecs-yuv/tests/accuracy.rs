@@ -226,6 +226,15 @@ fn planar_filters() {
 				},
 				Size { width: 64, height: 36 },
 			),
+			(Size { width: 192, height: 34 }, Size { width: 32, height: 34 }),
+			(Size { width: 192, height: 34 }, Size { width: 32, height: 22 }),
+			(
+				Size {
+					width: 320,
+					height: 180,
+				},
+				Size { width: 10, height: 6 },
+			),
 			(Size { width: 158, height: 6 }, Size { width: 4, height: 66 }),
 			(Size { width: 6, height: 158 }, Size { width: 66, height: 4 }),
 			(Size { width: 22, height: 34 }, Size { width: 22, height: 34 }),

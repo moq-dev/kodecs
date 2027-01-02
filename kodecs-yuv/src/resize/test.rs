@@ -1,5 +1,5 @@
 use super::*;
-use api::Order::{Bands, Horizontal, Vertical};
+use api::Order::{Bands, Horizontal, HorizontalBands, WideBands};
 
 #[test]
 fn ladder_stays_vectorized_within_the_q14_budget() {
@@ -8,9 +8,13 @@ fn ladder_stays_vectorized_within_the_q14_budget() {
 		(1920, 1080, 640, 360),
 		(1920, 1080, 426, 240),
 		(1920, 1080, 960, 1080),
+		(1920, 1080, 320, 1080),
+		(1920, 1080, 320, 720),
+		(1920, 1080, 64, 36),
 		(3840, 2160, 480, 270),
 		(3840, 2160, 426, 240),
 		(3840, 2160, 240, 136),
+		(3840, 2160, 160, 90),
 		(1280, 720, 16, 10),
 		(1280, 720, 320, 180),
 		(1280, 720, 640, 360),
@@ -21,11 +25,14 @@ fn ladder_stays_vectorized_within_the_q14_budget() {
 		let dst = Size { width, height };
 		for filter in crate::test::reference::FILTERS {
 			let scaler = YuvScaler::new(src, dst, filter).unwrap();
-			// Wide reductions can exhaust Q14's error budget. The thumbnail's chroma
-			// plane clips the Lanczos3 footprint, changing the cheaper line order.
-			let expected = match (height, filter) {
-				(10, Filter::Lanczos3) => (Horizontal, Vertical),
-				(10, Filter::CatmullRom | Filter::Mitchell) | (136, Filter::Lanczos3) => (Horizontal, Horizontal),
+			// Wide reductions that exhaust Q14 stay vectorized via WideBands.
+			// Asymmetric horizontal reductions select HorizontalBands.
+			let expected = match (w, h, width, height, filter) {
+				(1920, 1080, 960 | 320, 1080 | 720, _) => (HorizontalBands, HorizontalBands),
+				(1280, 720, 16, 10, Filter::CatmullRom | Filter::Mitchell | Filter::Lanczos3)
+				| (1920, 1080, 64, 36, Filter::CatmullRom | Filter::Mitchell | Filter::Lanczos3)
+				| (3840, 2160, 160, 90, Filter::CatmullRom | Filter::Lanczos3)
+				| (3840, 2160, 240, 136, Filter::Lanczos3) => (WideBands, WideBands),
 				_ => (Bands, Bands),
 			};
 			assert_eq!(scaler.0.orders(), expected, "{src:?} to {dst:?} {filter:?}");
@@ -33,21 +40,22 @@ fn ladder_stays_vectorized_within_the_q14_budget() {
 	}
 }
 
-/// Both kernels cover all 48 input columns. Increasing the vertical taps
-/// from four to six makes horizontal-first cheaper than the SIMD bands.
+/// Wider filter radii shift the cost balance between vertical bands, horizontal bands,
+/// and scalar lines.
 #[test]
 fn radius_changes_the_cheaper_order() {
-	let src = Size { width: 48, height: 7 };
+	let src = Size { width: 64, height: 17 };
 	let dst = Size { width: 2, height: 16 };
-	for (filter, taps, expected) in [(Filter::Mitchell, 4, Bands), (Filter::Lanczos3, 6, Horizontal)] {
-		assert_eq!(api::count_taps(48, 2, filter), 48);
-		assert_eq!(api::count_taps(7, 16, filter), taps);
-		let bands = 4 * 2 * 16 * taps + 2 * 2 * 48;
-		let horizontal = 2 * 7 * 48 + 2 * 16 * taps;
-		let vertical = 48 * 16 * taps + 2 * 16 * 48;
-		assert!(vertical > horizontal);
-		assert_eq!(bands < horizontal, expected == Bands);
+	for (filter, expected) in [(Filter::Mitchell, Bands), (Filter::Lanczos3, HorizontalBands)] {
 		assert_eq!(PackedScaler::new(src, dst, filter).unwrap().0.order(), expected);
+	}
+	let narrow_src = Size { width: 48, height: 7 };
+	let narrow_dst = Size { width: 1, height: 16 };
+	for (filter, expected) in [(Filter::Mitchell, HorizontalBands), (Filter::Lanczos3, Horizontal)] {
+		assert_eq!(
+			PackedScaler::new(narrow_src, narrow_dst, filter).unwrap().0.order(),
+			expected
+		);
 	}
 }
 

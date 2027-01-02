@@ -144,3 +144,92 @@ pub fn outputs(filters: &[Filter]) -> Vec<Vec<u8>> {
 	}
 	all
 }
+
+/// Additional outputs exercising WideBands (Q14/Q18/Q22 vertical + Q26 horizontal),
+/// HorizontalBands (direct and rolling Q6 ring), and YUYV-to-I420 repack across all
+/// instruction sets and WebAssembly targets without altering the legacy `outputs` digest.
+pub fn extended_outputs(filters: &[Filter]) -> Vec<Vec<u8>> {
+	let bytes: Vec<u8> = (0..320usize * 320)
+		.map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8)
+		.collect();
+	let mut all = Vec::new();
+	// YUYV -> I420 repack (with non-multiple-of-32 width).
+	let size = Size { width: 150, height: 38 };
+	let (mut y, mut u, mut v) = (vec![0; 150 * 38], vec![0; 75 * 19], vec![0; 75 * 19]);
+	yuyv_to_i420(
+		size,
+		Yuyv {
+			plane: plane(&bytes[..300 * 38], 300),
+		},
+		I420 {
+			y: plane(&mut y, 150),
+			cb: plane(&mut u, 75),
+			cr: plane(&mut v, 75),
+		},
+	)
+	.unwrap();
+	all.extend([y, u, v]);
+
+	for &filter in filters {
+		// HorizontalBands direct (same height), HorizontalBands ring (different height),
+		// and WideBands (steep horizontal & vertical reductions triggering Q14/Q18/Q22 vertical + Q26 horizontal).
+		for (input, output) in [
+			(Size { width: 192, height: 20 }, Size { width: 32, height: 20 }),
+			(Size { width: 192, height: 24 }, Size { width: 32, height: 18 }),
+			(
+				Size {
+					width: 320,
+					height: 180,
+				},
+				Size { width: 8, height: 6 },
+			),
+			(
+				Size {
+					width: 128,
+					height: 256,
+				},
+				Size { width: 4, height: 4 },
+			),
+		] {
+			let (sw, sh) = (input.width, input.height);
+			let (dw, dh) = (output.width, output.height);
+			let (mut ly, mut luv) = (vec![0; dw * dh], vec![0; dw * dh / 2]);
+			YuvScaler::new(input, output, filter)
+				.unwrap()
+				.scale_nv12(
+					Nv12 {
+						y: plane(&bytes[..sw * sh], sw),
+						uv: plane(&bytes[..sw * sh / 2], sw),
+					},
+					Nv12 {
+						y: plane(&mut ly, dw),
+						uv: plane(&mut luv, dw),
+					},
+				)
+				.unwrap();
+			all.extend([ly, luv]);
+		}
+		for (input, output) in [
+			(Size { width: 64, height: 17 }, Size { width: 2, height: 16 }),
+			(
+				Size {
+					width: 257,
+					height: 129,
+				},
+				Size { width: 5, height: 3 },
+			),
+		] {
+			let mut dst = vec![0; output.width * output.height * 3];
+			PackedScaler::new(input, output, filter)
+				.unwrap()
+				.scale(
+					plane(&bytes[..input.width * input.height * 3], input.width * 3),
+					plane(&mut dst, output.width * 3),
+					Packed::Rgb,
+				)
+				.unwrap();
+			all.push(dst);
+		}
+	}
+	all
+}
