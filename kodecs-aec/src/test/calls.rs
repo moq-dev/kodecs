@@ -8,7 +8,7 @@ use super::{AudioProcessor, BandSplitter, Channels, Config, FrameRate, Stream};
 pub fn check() {
 	assert_eq!(
 		(whole_call(), long_capture()),
-		(4_248_428_738_856_341_446, 9_816_795_458_754_322_507)
+		(8_875_467_911_160_540_559, 9_816_795_458_754_322_507)
 	);
 }
 

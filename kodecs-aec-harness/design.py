@@ -115,13 +115,18 @@ def turns():
     lines = ["//! Twiddle factors and the window, from kodecs-aec-harness/design.py.", ""]
     # A radix-4 pass turns its last three results by one, two and three steps.
     for n in (80, 20):
-        lines.append(f"pub static TURNS_{n}: [[f32; 6]; {n // 4}] = [")
-        for j in range(n // 4):
-            re, im = turn(n, j * np.array([1, 2, 3]))
-            row = np.stack([re, im], axis=1).ravel().astype(np.float32)
+        re, im = turn(n, np.arange(n // 4)[:, None] * np.array([1, 2, 3]))
+        turns = np.stack([re, im], axis=2).reshape(-1, 6).astype(np.float32)
+        # Contiguous vectors of each coefficient in pass one, one row per group in pass two.
+        if n == 80:
+            turns = turns.T
+        rows, columns = turns.shape
+        lines.append(f"pub static TURNS_{n}: [[f32; {columns}]; {rows}] = [")
+        for row in turns:
             lines.append("    [" + ", ".join(str(x) for x in row) + "],")
         lines += ["];", ""]
-    re, im = turn(160, np.arange(80))
+    # DC and Nyquist are separate. The real split reads one of each mirror pair.
+    re, im = turn(160, np.arange(1, 41))
     lines += table("REAL_COS", re.astype(np.float32)) + table("REAL_SIN", im.astype(np.float32))
     # The square root of a Hann window. Its squares half a window apart add up to one.
     lines += table("WINDOW", np.sin(np.pi * (np.arange(160) + 0.5) / 160).astype(np.float32))

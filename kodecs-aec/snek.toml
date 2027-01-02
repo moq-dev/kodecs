@@ -2,8 +2,18 @@
 no-interp-reason = "The typed API takes no byte input, so the drivers in `interpreted` replay what it runs."
 test-32bit = true
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
-avx2 = true
+avx2 = "leaves"
+avx2-roots = [
+  "kodecs_aec::echo::impl-Canceller::cancel",
+  "kodecs_aec::bank::analyze",
+  "kodecs_aec::bank::synthesize",
+  "kodecs_aec::ns::impl-Suppressor::suppress",
+  "kodecs_aec::agc2::impl-Controller::level",
+]
 exports = [
+  "kodecs_aec::fft::forward",
+  "kodecs_aec::fft::inverse",
+  "kodecs_aec::fft::constrain",
   "kodecs_aec::pipeline::validate",
   "kodecs_aec::pipeline::planes",
   "kodecs_aec::pipeline::limit_frame",

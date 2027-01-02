@@ -5,7 +5,7 @@
 //! where near-end speech drowns the echo. The shadow filter takes fixed normalized steps, so it is worse
 //! once both have converged, and better right after the echo path changed. Then the main filter takes it over.
 
-use crate::fft::{SILENT, Spectrum, forward, inverse};
+use crate::fft::{SILENT, Spectrum, constrain};
 use crate::lanes::{VECTORS, load, splat, store, total};
 use crate::render::Render;
 use std::simd::{num::*, prelude::*};
@@ -40,24 +40,6 @@ pub struct Load {
     pub doubted: [f32; 88],
 }
 
-#[inline(always)]
-fn accumulate(sum: &mut Spectrum, h: &Spectrum, x: &Spectrum) {
-    for i in 0..VECTORS {
-        let (a, b, c, d) = (load(&h.re, 8 * i), load(&h.im, 8 * i), load(&x.re, 8 * i), load(&x.im, 8 * i));
-        let re = load(&sum.re, 8 * i) + (a * c - b * d);
-        let im = load(&sum.im, 8 * i) + (a * d + b * c);
-        store(&mut sum.re, 8 * i, re);
-        store(&mut sum.im, 8 * i, im);
-    }
-}
-
-/// Keep only the first half of a filter's impulse response, so that it convolves and doesn't wrap around.
-fn constrained(step: &Spectrum) -> Spectrum {
-    let mut samples = inverse(step);
-    for i in 80..160_usize { samples[i] = 0.0; }
-    forward(&samples)
-}
-
 /// The step from an error, before its size: the correlation of render with it.
 #[inline(always)]
 fn correlation(x: &Spectrum, e: &Spectrum, i: usize) -> (f32x8, f32x8)
@@ -82,17 +64,31 @@ impl Path {
     pub fn predict(&self, render: &Render, back: usize, main: &mut Spectrum, shadow: &mut Spectrum, seen: &mut Load)
         requires { back < 2 }
     {
-        for k in 0..PARTITIONS {
-            let (x, power) = render.spectrum(k + back);
-            accumulate(main, &self.main[k], x);
-            accumulate(shadow, &self.shadow[k], x);
-            for i in 0..VECTORS {
-                let power = load(power, 8 * i);
-                let sum = load(&seen.plain, 8 * i) + power;
-                store(&mut seen.plain, 8 * i, sum);
-                let sum = load(&seen.doubted, 8 * i) + power * load(&self.doubt[k], 8 * i);
-                store(&mut seen.doubted, 8 * i, sum);
+        // Keep the six sums for a group of bins in registers, still adding in partition order.
+        for i in 0..VECTORS {
+            let at = 8 * i;
+            let (mut main_re, mut main_im) = (load(&main.re, at), load(&main.im, at));
+            let (mut shadow_re, mut shadow_im) = (load(&shadow.re, at), load(&shadow.im, at));
+            let (mut plain, mut doubted) = (load(&seen.plain, at), load(&seen.doubted, at));
+            for k in 0..PARTITIONS {
+                let (x, power) = render.spectrum(k + back);
+                let (re, im) = (load(&x.re, at), load(&x.im, at));
+                let (p, q) = (load(&self.main[k].re, at), load(&self.main[k].im, at));
+                main_re = main_re + (p * re - q * im);
+                main_im = main_im + (p * im + q * re);
+                let (p, q) = (load(&self.shadow[k].re, at), load(&self.shadow[k].im, at));
+                shadow_re = shadow_re + (p * re - q * im);
+                shadow_im = shadow_im + (p * im + q * re);
+                let power = load(power, at);
+                plain = plain + power;
+                doubted = doubted + power * load(&self.doubt[k], at);
             }
+            store(&mut main.re, at, main_re);
+            store(&mut main.im, at, main_im);
+            store(&mut shadow.re, at, shadow_re);
+            store(&mut shadow.im, at, shadow_im);
+            store(&mut seen.plain, at, plain);
+            store(&mut seen.doubted, at, doubted);
         }
     }
 
@@ -100,13 +96,18 @@ impl Path {
     pub fn adapt(&mut self, render: &Render, back: usize, error: &Spectrum, noise: &[f32; 88], seen: &Load)
         requires { back < 2 }
     {
+        // The covariance varies by partition, but its denominator is shared.
+        let mut inverse_energy = [splat(0.0); VECTORS];
+        for i in 0..VECTORS {
+            inverse_energy[i] = splat(1.0) / (load(&seen.doubted, 8 * i) * splat(0.5) + load(noise, 8 * i));
+        }
         for k in 0..PARTITIONS {
             let (x, power) = render.spectrum(k + back);
             let mut step = SILENT;
             let (main, doubt) = (&mut self.main[k], &mut self.doubt[k]);
             for i in 0..VECTORS {
                 let p = load(doubt, 8 * i);
-                let rate = p / (load(&seen.doubted, 8 * i) * splat(0.5) + load(noise, 8 * i));
+                let rate = p * inverse_energy[i];
                 let (re, im) = correlation(x, error, i);
                 store(&mut step.re, 8 * i, rate * re);
                 store(&mut step.im, 8 * i, rate * im);
@@ -116,7 +117,7 @@ impl Path {
                 let next = left + (a * a + b * b) * splat(DRIFT) + splat(1e-9);
                 store(doubt, 8 * i, next.simd_min(splat(UNKNOWN)));
             }
-            let step = constrained(&step);
+            constrain(&mut step);
             for i in 0..VECTORS {
                 let (re, im) = (load(&main.re, 8 * i) + load(&step.re, 8 * i), load(&main.im, 8 * i) + load(&step.im, 8 * i));
                 store(&mut main.re, 8 * i, re);
@@ -129,18 +130,22 @@ impl Path {
     pub fn follow(&mut self, render: &Render, back: usize, error: &Spectrum, seen: &Load, turn: usize)
         requires { back < 2 }
     {
+        let mut rates = [splat(0.0); VECTORS];
+        for i in 0..VECTORS {
+            rates[i] = splat(PACE) / (load(&seen.plain, 8 * i) + splat(QUIET));
+        }
         for k in 0..PARTITIONS {
             let (x, _) = render.spectrum(k + back);
             let shadow = &mut self.shadow[k];
             for i in 0..VECTORS {
-                let rate = splat(PACE) / (load(&seen.plain, 8 * i) + splat(QUIET));
+                let rate = rates[i];
                 let (re, im) = correlation(x, error, i);
                 let (re, im) = (load(&shadow.re, 8 * i) + rate * re, load(&shadow.im, 8 * i) + rate * im);
                 store(&mut shadow.re, 8 * i, re);
                 store(&mut shadow.im, 8 * i, im);
             }
         }
-        if turn < PARTITIONS { self.shadow[turn] = constrained(&self.shadow[turn]); }
+        if turn < PARTITIONS { constrain(&mut self.shadow[turn]); }
     }
 
     /// The energy in each bin of the last partitions, and in all bins of either half.

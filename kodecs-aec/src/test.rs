@@ -106,3 +106,41 @@ fn one_echo_frame_runs_the_complete_capture_pipeline() {
 	assert_eq!(capture, [0.0; 160]);
 	assert_eq!(meters, Telemetry::default());
 }
+
+/// The real transform of a unit impulse is a phasor. Every phase exercises a different
+/// deinterleave, rotation and mirror pair, including the self-mirror at bin 40.
+#[test]
+fn impulse_spectra_and_partition_support() {
+	// A unit impulse passes through two radix-4 rotations, a radix-5 rotation and
+	// the real split. Allow one f32 epsilon per stage on each real component.
+	let tolerance = 4.0 * f64::from(f32::EPSILON);
+	for at in 0..160 {
+		let mut impulse = [0.0; 160];
+		impulse[at] = 1.0;
+		let mut bins = api::forward(&impulse);
+		for k in 0..=80 {
+			let phase = -std::f64::consts::TAU * (at * k) as f64 / 160.0;
+			let (im, re) = phase.sin_cos();
+			assert!((f64::from(bins.re[k]) - re).abs() < tolerance, "real at {at}, bin {k}");
+			assert!(
+				(f64::from(bins.im[k]) - im).abs() < tolerance,
+				"imaginary at {at}, bin {k}"
+			);
+		}
+		assert_eq!(bins.re[81..], [0.0; 7]);
+		assert_eq!(bins.im[81..], [0.0; 7]);
+		// These components carry no information in a real signal.
+		bins.im[0] = 1.0;
+		bins.im[80] = -1.0;
+		for (got, want) in api::inverse(&bins).into_iter().zip(impulse) {
+			assert!(f64::from(got - want).abs() < tolerance, "inverse at {at}");
+		}
+		api::constrain(&mut bins);
+		if at >= 80 {
+			impulse.fill(0.0);
+		}
+		for (got, want) in api::inverse(&bins).into_iter().zip(impulse) {
+			assert!(f64::from(got - want).abs() < 2.0 * tolerance, "constraint at {at}");
+		}
+	}
+}

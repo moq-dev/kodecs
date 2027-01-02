@@ -1,10 +1,10 @@
 //! Real FFT of 160 points, two blocks of five milliseconds. The even and odd samples are the parts of
 //! 80 complex points, which a Stockham FFT takes through two passes of radix 4 and one of radix 5.
 
-use crate::lanes::{load, reversed, sample, real, splat, store};
+use crate::lanes::{load, real, reversed, sample, splat, store};
 use crate::turns::{REAL_COS, REAL_SIN, TURNS_20, TURNS_80};
 use core::slice::{chunk_at_mut, copy_chunk_at};
-use std::simd::prelude::*;
+use std::simd::{LaneCount, Simd, SupportedLaneCount, prelude::*};
 
 /// Bins 0 to 80, and zeros.
 #[derive(Clone, Copy, Drop)]
@@ -24,27 +24,42 @@ struct Points {
 const ZERO: Points = Points { re: [0.0; 80], im: [0.0; 80] };
 
 #[inline(always)]
-fn load4(from: &[f32], at: usize) -> f32x4
-    requires { at + 4 ≤ length from.now }
+fn read<const W: usize>(from: &[f32], at: usize) -> Simd<f32, W>
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { at + W ≤ length from.now }
 {
-    f32x4::from_array(copy_chunk_at::<f32, 4>(from, at))
+    Simd::from_array(copy_chunk_at::<f32, W>(from, at))
 }
 
 #[inline(always)]
-fn store4(to: &mut [f32], at: usize, lanes: f32x4)
-    requires { at + 4 ≤ length to.old }
-    ensures { length to.new ≡ length to.old }
+fn write<const W: usize>(to: &mut [f32; 80], at: usize, lanes: Simd<f32, W>)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { at + W ≤ 80 }
 {
-    *chunk_at_mut::<f32, 4>(to, at) = lanes.to_array();
+    *chunk_at_mut::<f32, W>(to, at) = lanes.to_array();
 }
 
-/// Four points a quarter apart, transformed. Both passes turn all but the first.
+/// Four points a quarter apart. Twenty butterflies fit two vectors of eight and one of four.
 #[inline(always)]
-fn four(from: &Points, at: usize) -> [(f32x4, f32x4); 4]
-    requires { at + 4 ≤ 20 }
+fn four<const W: usize>(from: &Points, at: usize) -> [(Simd<f32, W>, Simd<f32, W>); 4]
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { at + W ≤ 20 }
 {
-    let (a, b, c, d) = (load4(&from.re, at), load4(&from.re, at + 20), load4(&from.re, at + 40), load4(&from.re, at + 60));
-    let (e, f, g, h) = (load4(&from.im, at), load4(&from.im, at + 20), load4(&from.im, at + 40), load4(&from.im, at + 60));
+    let (a, b, c, d) = (
+        read::<W>(&from.re, at),
+        read::<W>(&from.re, at + 20),
+        read::<W>(&from.re, at + 40),
+        read::<W>(&from.re, at + 60),
+    );
+    let (e, f, g, h) = (
+        read::<W>(&from.im, at),
+        read::<W>(&from.im, at + 20),
+        read::<W>(&from.im, at + 40),
+        read::<W>(&from.im, at + 60),
+    );
     let (even_re, even_im, odd_re, odd_im) = (a + c, e + g, b + d, f + h);
     let (rest_re, rest_im, side_re, side_im) = (a - c, e - g, b - d, f - h);
     [
@@ -56,58 +71,110 @@ fn four(from: &Points, at: usize) -> [(f32x4, f32x4); 4]
 }
 
 #[inline(always)]
-fn turned(point: (f32x4, f32x4), re: f32x4, im: f32x4) -> (f32x4, f32x4) {
+fn turned<const W: usize>(
+    point: (Simd<f32, W>, Simd<f32, W>), re: Simd<f32, W>, im: Simd<f32, W>,
+) -> (Simd<f32, W>, Simd<f32, W>)
+where
+    LaneCount<W>: SupportedLaneCount,
+{
     (point.0 * re - point.1 * im, point.0 * im + point.1 * re)
 }
 
+/// The next pass consumes groups of four. Transpose one 4×4 tile within each
+/// 128-bit half so no shuffle has to cross the lane boundary.
 #[inline(always)]
-fn column(turns: &[[f32; 6]; 4], at: usize) -> f32x4
-    requires { at < 6 }
-{
-    f32x4::from_array([turns[0][at], turns[1][at], turns[2][at], turns[3][at]])
-}
-
-/// Stores the first lanes of all, then the second, and so on.
-#[inline(always)]
-fn store_turned(to: &mut [f32; 80], at: usize, a: f32x4, b: f32x4, c: f32x4, d: f32x4)
+fn tile(to: &mut [f32; 80], at: usize, a: f32x4, b: f32x4, c: f32x4, d: f32x4)
     requires { at + 16 ≤ 80 }
 {
-    let (a, b, c, d) = (a.to_array(), b.to_array(), c.to_array(), d.to_array());
-    store4(to, at, f32x4::from_array([a[0], b[0], c[0], d[0]]));
-    store4(to, at + 4, f32x4::from_array([a[1], b[1], c[1], d[1]]));
-    store4(to, at + 8, f32x4::from_array([a[2], b[2], c[2], d[2]]));
-    store4(to, at + 12, f32x4::from_array([a[3], b[3], c[3], d[3]]));
+    let ((ac, ca), (bd, db)) = (a.interleave(c), b.interleave(d));
+    let ((x, y), (z, w)) = (ac.interleave(bd), ca.interleave(db));
+    write(to, at, x);
+    write(to, at + 4, y);
+    write(to, at + 8, z);
+    write(to, at + 12, w);
+}
+
+#[inline(always)]
+fn transpose(to: &mut [f32; 80], at: usize, a: f32x8, b: f32x8, c: f32x8, d: f32x8)
+    requires { at + 32 ≤ 80 }
+{
+    let low = [0_usize, 1, 2, 3];
+    let high = [4_usize, 5, 6, 7];
+    tile(to, at, a.swizzle(low), b.swizzle(low), c.swizzle(low), d.swizzle(low));
+    tile(to, at + 16, a.swizzle(high), b.swizzle(high), c.swizzle(high), d.swizzle(high));
+}
+
+#[inline(always)]
+fn first_group<const W: usize>(from: &Points, at: usize) -> [(Simd<f32, W>, Simd<f32, W>); 4]
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (W ≡ 4 ⊎ W ≡ 8) × (at + W ≤ 20) }
+{
+    let [a, b, c, d] = four::<W>(from, at);
+    let b = turned(b, read(&TURNS_80[0], at), read(&TURNS_80[1], at));
+    let c = turned(c, read(&TURNS_80[2], at), read(&TURNS_80[3], at));
+    let d = turned(d, read(&TURNS_80[4], at), read(&TURNS_80[5], at));
+    [a, b, c, d]
+}
+
+#[inline(always)]
+fn first_eight(from: &Points, to: &mut Points, at: usize)
+    requires { at + 8 ≤ 20 }
+{
+    let [a, b, c, d] = first_group::<8>(from, at);
+    transpose(&mut to.re, 4 * at, a.0, b.0, c.0, d.0);
+    transpose(&mut to.im, 4 * at, a.1, b.1, c.1, d.1);
 }
 
 fn first(from: &Points, to: &mut Points) {
-    for i in 0..5_usize {
-        let at = 4 * i;
-        let turns = [TURNS_80[at], TURNS_80[at + 1], TURNS_80[at + 2], TURNS_80[at + 3]];
-        let [a, b, c, d] = four(from, at);
-        let b = turned(b, column(&turns, 0), column(&turns, 1));
-        let c = turned(c, column(&turns, 2), column(&turns, 3));
-        let d = turned(d, column(&turns, 4), column(&turns, 5));
-        store_turned(&mut to.re, 4 * at, a.0, b.0, c.0, d.0);
-        store_turned(&mut to.im, 4 * at, a.1, b.1, c.1, d.1);
-    }
+    first_eight(from, to, 0);
+    first_eight(from, to, 8);
+    let [a, b, c, d] = first_group::<4>(from, 16);
+    tile(&mut to.re, 64, a.0, b.0, c.0, d.0);
+    tile(&mut to.im, 64, a.1, b.1, c.1, d.1);
+}
+
+/// Each half of a vector now shares a turn and belongs to a separate group of 16.
+#[inline(always)]
+fn pair(a: f32, b: f32) -> f32x8 {
+    f32x8::from_array([a, a, a, a, b, b, b, b])
+}
+
+#[inline(always)]
+fn store_pair(to: &mut [f32; 80], at: usize, v: f32x8)
+    requires { at + 20 ≤ 80 }
+{
+    write(to, at, v.swizzle([0, 1, 2, 3]));
+    write(to, at + 16, v.swizzle([4, 5, 6, 7]));
 }
 
 fn second(from: &Points, to: &mut Points) {
-    for i in 0..5_usize {
-        let turn = TURNS_20[i];
-        let [a, b, c, d] = four(from, 4 * i);
-        let b = turned(b, f32x4::splat(turn[0]), f32x4::splat(turn[1]));
-        let c = turned(c, f32x4::splat(turn[2]), f32x4::splat(turn[3]));
-        let d = turned(d, f32x4::splat(turn[4]), f32x4::splat(turn[5]));
-        let at = 16 * i;
-        store4(&mut to.re, at, a.0);
-        store4(&mut to.im, at, a.1);
-        store4(&mut to.re, at + 4, b.0);
-        store4(&mut to.im, at + 4, b.1);
-        store4(&mut to.re, at + 8, c.0);
-        store4(&mut to.im, at + 8, c.1);
-        store4(&mut to.re, at + 12, d.0);
-        store4(&mut to.im, at + 12, d.1);
+    // The first four butterflies have unit twiddles.
+    let [a, b, c, d] = four::<4>(from, 0);
+    write(&mut to.re, 0, a.0);
+    write(&mut to.im, 0, a.1);
+    write(&mut to.re, 4, b.0);
+    write(&mut to.im, 4, b.1);
+    write(&mut to.re, 8, c.0);
+    write(&mut to.im, 8, c.1);
+    write(&mut to.re, 12, d.0);
+    write(&mut to.im, 12, d.1);
+    for i in 0..2_usize {
+        let group = 1 + 2 * i;
+        let (p, q) = (TURNS_20[group], TURNS_20[group + 1]);
+        let [a, b, c, d] = four::<8>(from, 4 * group);
+        let b = turned(b, pair(p[0], q[0]), pair(p[1], q[1]));
+        let c = turned(c, pair(p[2], q[2]), pair(p[3], q[3]));
+        let d = turned(d, pair(p[4], q[4]), pair(p[5], q[5]));
+        let at = 16 * group;
+        store_pair(&mut to.re, at, a.0);
+        store_pair(&mut to.im, at, a.1);
+        store_pair(&mut to.re, at + 4, b.0);
+        store_pair(&mut to.im, at + 4, b.1);
+        store_pair(&mut to.re, at + 8, c.0);
+        store_pair(&mut to.im, at + 8, c.1);
+        store_pair(&mut to.re, at + 12, d.0);
+        store_pair(&mut to.im, at + 12, d.1);
     }
 }
 
@@ -141,70 +208,95 @@ fn third(from: &Points, to: &mut Points) {
     }
 }
 
+/// An 80-point complex transform. Each pass consumes the previous pass's buffer.
+fn transform(a: &mut Points, b: &mut Points) {
+    first(a, b);
+    second(b, a);
+    third(a, b);
+}
+
+/// Recover both real-spectrum bins from each pair of complex points. At mirrored
+/// indices the cosine changes sign and the sine stays the same. Bin 40 is its own mirror.
+fn unpack(points: &Points, spectrum: &mut Spectrum) {
+    let half = splat(0.5);
+    for i in 0..5_usize {
+        let (at, back) = (8 * i + 1, 72 - 8 * i);
+        let (p, q) = (load(&points.re, at), load(&points.im, at));
+        let (r, s) = (reversed(load(&points.re, back)), reversed(load(&points.im, back)));
+        let (cos, sin) = (load(&REAL_COS, 8 * i), load(&REAL_SIN, 8 * i));
+        let (u, v) = (q + s, p - r);
+        let (x, y) = (cos * u + sin * v, sin * u - cos * v);
+        store(&mut spectrum.re, at, half * ((p + r) + x));
+        store(&mut spectrum.im, at, half * ((q - s) + y));
+        store(&mut spectrum.re, back, reversed(half * ((r + p) - x)));
+        store(&mut spectrum.im, back, reversed(half * ((s - q) + y)));
+    }
+    let (even, odd) = (real(points.re[0]), real(points.im[0]));
+    spectrum.re[0] = sample(even + odd);
+    spectrum.im[0] = 0.0;
+    spectrum.re[80] = sample(even - odd);
+    spectrum.im[80..].fill(0.0);
+    spectrum.re[81..].fill(0.0);
+}
+
+/// Undo the real split, swapping real and imaginary parts to invert with the same transform.
+fn pack(spectrum: &Spectrum, points: &mut Points) {
+    let scale = splat(1.0 / 160.0);
+    for i in 0..5_usize {
+        let (at, back) = (8 * i + 1, 72 - 8 * i);
+        let (p, q) = (load(&spectrum.re, at), load(&spectrum.im, at));
+        let (r, s) = (reversed(load(&spectrum.re, back)), reversed(load(&spectrum.im, back)));
+        let (cos, sin) = (load(&REAL_COS, 8 * i), load(&REAL_SIN, 8 * i));
+        let (v, w) = (p - r, q + s);
+        let (x, y) = (w * cos - v * sin, v * cos + w * sin);
+        store(&mut points.im, at, scale * ((p + r) - x));
+        store(&mut points.re, at, scale * ((q - s) + y));
+        store(&mut points.im, back, reversed(scale * ((r + p) + x)));
+        store(&mut points.re, back, reversed(scale * ((s - q) + y)));
+    }
+    let (dc, nyquist) = (real(spectrum.re[0]), real(spectrum.re[80]));
+    points.im[0] = sample((dc + nyquist) * real(1.0 / 160.0));
+    points.re[0] = sample((dc - nyquist) * real(1.0 / 160.0));
+}
+
 /// The transform, not scaled.
 pub fn forward(samples: &[f32; 160]) -> Spectrum {
     let (mut a, mut b) = (ZERO, ZERO);
     for i in 0..10_usize {
-        let low = copy_chunk_at::<f32, 8>(samples, 16 * i);
-        let high = copy_chunk_at::<f32, 8>(samples, 16 * i + 8);
-        store(&mut a.re, 8 * i, f32x8::from_array([low[0], low[2], low[4], low[6], high[0], high[2], high[4], high[6]]));
-        store(&mut a.im, 8 * i, f32x8::from_array([low[1], low[3], low[5], low[7], high[1], high[3], high[5], high[7]]));
+        let (re, im) = load(samples, 16 * i).deinterleave(load(samples, 16 * i + 8));
+        store(&mut a.re, 8 * i, re);
+        store(&mut a.im, 8 * i, im);
     }
-    first(&a, &mut b);
-    second(&b, &mut a);
-    third(&a, &mut b);
-    // The points go around, so the mirror image of the first is itself.
+    transform(&mut a, &mut b);
     let mut spectrum = SILENT;
-    spectrum.re[..80].copy_from_slice(&b.re);
-    spectrum.im[..80].copy_from_slice(&b.im);
-    let (nyquist, dc) = (real(b.re[0]) - real(b.im[0]), real(b.re[0]) + real(b.im[0]));
-    let half = splat(0.5);
-    // A block from the front and its mirror image from the back, up to the middle, which is its own.
-    let mut re = [0.0; 88];
-    let mut im = [0.0; 88];
-    spectrum.re[80] = b.re[0];
-    spectrum.im[80] = b.im[0];
-    for i in 0..10_usize {
-        let at = 8 * i;
-        let (p, q) = (load(&spectrum.re, at), load(&spectrum.im, at));
-        let (r, s) = (reversed(load(&spectrum.re, 73 - at)), reversed(load(&spectrum.im, 73 - at)));
-        let (cos, sin) = (load(&REAL_COS, at), load(&REAL_SIN, at));
-        let (u, v) = (q + s, p - r);
-        store(&mut re, at, half * ((p + r) + (cos * u + sin * v)));
-        store(&mut im, at, half * ((q - s) + (sin * u - cos * v)));
-    }
-    re[0] = sample(dc);
-    im[0] = 0.0;
-    re[80] = sample(nyquist);
-    Spectrum { re, im }
+    unpack(&b, &mut spectrum);
+    spectrum
 }
 
 /// Undoes [`forward`]. The imaginary parts of the first and last bin don't count.
 pub fn inverse(spectrum: &Spectrum) -> [f32; 160] {
     let (mut a, mut b) = (ZERO, ZERO);
-    let mut points = *spectrum;
-    points.im[0] = 0.0;
-    points.im[80] = 0.0;
-    let scale = splat(1.0 / 160.0);
-    for i in 0..10_usize {
-        let at = 8 * i;
-        let (p, q) = (load(&points.re, at), load(&points.im, at));
-        let (r, s) = (reversed(load(&points.re, 73 - at)), reversed(load(&points.im, 73 - at)));
-        let (cos, sin) = (load(&REAL_COS, at), load(&REAL_SIN, at));
-        let (v, w) = (p - r, q + s);
-        // With the parts swapped, the forward transform is the inverse.
-        store(&mut a.im, at, scale * ((p + r) - (w * cos - v * sin)));
-        store(&mut a.re, at, scale * ((q - s) + (v * cos + w * sin)));
-    }
-    first(&a, &mut b);
-    second(&b, &mut a);
-    third(&a, &mut b);
+    pack(spectrum, &mut a);
+    transform(&mut a, &mut b);
     let mut samples = [0.0; 160];
     for i in 0..10_usize {
-        let re = copy_chunk_at::<f32, 8>(&b.im, 8 * i);
-        let im = copy_chunk_at::<f32, 8>(&b.re, 8 * i);
-        store(&mut samples, 16 * i, f32x8::from_array([re[0], im[0], re[1], im[1], re[2], im[2], re[3], im[3]]));
-        store(&mut samples, 16 * i + 8, f32x8::from_array([re[4], im[4], re[5], im[5], re[6], im[6], re[7], im[7]]));
+        let (low, high) = load(&b.im, 8 * i).interleave(load(&b.re, 8 * i));
+        store(&mut samples, 16 * i, low);
+        store(&mut samples, 16 * i + 8, high);
     }
     samples
+}
+
+/// Keep the first 80 samples of the impulse response so convolution cannot wrap.
+/// Stay in even/odd planes between transforms, undoing the inverse's swap as we copy.
+pub fn constrain(step: &mut Spectrum) {
+    let (mut a, mut b) = (ZERO, ZERO);
+    pack(step, &mut a);
+    transform(&mut a, &mut b);
+    a.re[..40].copy_from_slice(&b.im[..40]);
+    a.im[..40].copy_from_slice(&b.re[..40]);
+    a.re[40..].fill(0.0);
+    a.im[40..].fill(0.0);
+    transform(&mut a, &mut b);
+    unpack(&b, step);
 }

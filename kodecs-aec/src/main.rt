@@ -8,7 +8,7 @@ pub mod align;
 pub mod bank;
 pub mod cases;
 pub mod echo;
-mod fft;
+pub mod fft;
 mod lanes;
 pub mod limiter;
 pub mod ns;
