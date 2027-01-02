@@ -41,9 +41,12 @@ assert_eq!(grey, [109; 3]);
 
 ## Speed
 
-Each kernel takes a whole row, or sixteen for the scaler, and works on 32
-pixels at a time in lanes of 16 bits. On x86-64 it checks once per call for
-AVX2 and else uses SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built
+Conversion kernels process rows in blocks of 32 pixels. The scaler compares the cost of filtering rows or columns first, including
+the number of taps and the width of the SIMD kernels. Short filters usually
+run sixteen rows at a time. For large reductions and extreme aspect changes,
+the scaler can instead use scalar dot products with higher precision weights
+and a single row or column of intermediate sums. The vector kernels check
+once per call for AVX2 on x86-64 and otherwise use SSE2. AArch64 uses NEON. WebAssembly uses SIMD only if built
 with `-C target-feature=+simd128`.
 
 ## Verification
@@ -54,11 +57,9 @@ and checked scalar arithmetic. SIMD integer operations have wrapping
 semantics. The proof does not say that lanes stay in range or that the output
 is right, and does not cover the Rust that checks layouts and walks rows,
 the generated Rust or its SIMD runtime. The tests compare all of these with
-direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the same bytes. In the tests no sample is off by more than one, for
-reductions of up to 240 to 1 along each side, and flat areas keep their level exactly at any ratio.
-At hundreds to one there are few of the 16384 units of weight for each sample, so a picture made
-to match how they round can be off by a few levels. Beyond 240 to 1 so can regular stripes: by up to three in the
-tests, and by less than eight for the worst found at 65536 to 1.
+direct f64 equations, and check that WebAssembly, scalar and SIMD, writes the
+same bytes. The tests check that flat areas remain exact and that no sample differs by
+more than one level, including reductions of 65536 to 1 in either direction.
 Run `cargo test -p kodecs-yuv -- --nocapture` for error and PSNR measurements,
 and `just fuzz yuv_convert` or `just fuzz yuv_scale` in the workspace dev shell to fuzz.
 

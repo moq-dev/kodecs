@@ -13,10 +13,12 @@ fn main() -> u8 {
     let (mut luma, mut below, mut uv) = ([0u8; 2], [0u8; 2], [0u8; 2]);
     rows::repack(&y, &z, &u, &v, &mut luma, &mut below, &mut uv, &mut [], 0, 1);
     let taps = scale::count_taps(2, 1, true);
-    let (mut starts, mut table, mut band, mut on_side, mut out) = ([0u32; 1], [0i16; 8], [0i16; 512], [0i16; 512], [0u8; 256]);
-    scale::weigh(2, 1, true, taps, &mut starts, &mut table);
+    let (mut starts, mut table, mut band, mut on_side, mut out) = ([0u32; 1], [0i32; 8], [0i16; 512], [0i16; 512], [0u8; 256]);
+    scale::weigh(2, 1, true, taps, &mut starts, &mut table, true);
+    let first = scale::first(&y, 1, &table[..2]);
+    let second = scale::second(&[first], &[67108864]);
     scale::vertical(&y, 2, 2, &[0], &[16384], 1, 32, &mut band);
-    scale::horizontal(&band, &mut on_side, 32, 1, &starts, &table, taps, 16, &mut out);
+    scale::horizontal(&band, &mut on_side, 32, 1, &starts, &[8192, 8192], taps, 16, &mut out);
     // Black stays black.
-    if out[0] == 16 && uv[0] == 128 && rgb[0] == 0 { 0 } else { 1 }
+    if second == 16 && out[0] == 16 && uv[0] == 128 && rgb[0] == 0 { 0 } else { 1 }
 }

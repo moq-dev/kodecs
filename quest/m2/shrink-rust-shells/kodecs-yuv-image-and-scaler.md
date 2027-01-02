@@ -13,7 +13,6 @@ can call whole-image conversion and scaling directly without Rust wrapper
 shells.
 
 Non-goals: changing YUV filter algorithms (owned by
-[yuv-aspect-aware-pass-order](/quest/m2/yuv-aspect-aware-pass-order.md) and
 [yuv-mitchell-and-lanczos3-filters](/quest/m2/yuv-mitchell-and-lanczos3-filters.md));
 retiring the final `Display`/`Error`/generic-`Plane<B>` `mir2rs` adapter
 (owned by
@@ -46,7 +45,6 @@ or regressing `wasm32 +simd128` size or conversion/scaling throughput.
 
 ## Related
 
-- [yuv-aspect-aware-pass-order](/quest/m2/yuv-aspect-aware-pass-order.md) - pass-order optimization in `kodecs-yuv`
 - [yuv-mitchell-and-lanczos3-filters](/quest/m2/yuv-mitchell-and-lanczos3-filters.md) - Mitchell/Lanczos3 filters in `kodecs-yuv/src/scale.rt`
 - [site-wasm-to-snek-js](/quest/m3/retire-rust-shells/site-wasm-to-snek-js.md) - consumes `kodecs_yuv` via `src/lib.rt`
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the remaining thin `kodecs-yuv` adapter

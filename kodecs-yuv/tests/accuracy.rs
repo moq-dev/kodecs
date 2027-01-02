@@ -11,8 +11,6 @@ struct Errors {
 	max: [u8; 3],
 	sum: u64,
 	count: u64,
-	/// How much more than one a sample may be off.
-	slack: u8,
 }
 
 impl Errors {
@@ -21,10 +19,7 @@ impl Errors {
 		self.max[channel] = self.max[channel].max(error);
 		self.sum += u64::from(error).pow(2);
 		self.count += 1;
-		assert!(
-			error <= 1 + self.slack,
-			"channel {channel}, got {actual} for {reference}"
-		);
+		assert!(error <= 1, "channel {channel}, got {actual} for {reference}");
 	}
 
 	fn report(&self, label: &str) {
@@ -233,6 +228,8 @@ fn planar_filters() {
 				},
 				Size { width: 64, height: 36 },
 			),
+			(Size { width: 158, height: 6 }, Size { width: 4, height: 66 }),
+			(Size { width: 6, height: 158 }, Size { width: 66, height: 4 }),
 			(Size { width: 22, height: 34 }, Size { width: 22, height: 34 }),
 		] {
 			let (Size { width: sw, height: sh }, Size { width: dw, height: dh }) = (input, output);
@@ -318,6 +315,10 @@ fn packed_filters() {
 			(Size { width: 31, height: 7 }, Size { width: 1, height: 1 }),
 			(Size { width: 47, height: 33 }, Size { width: 17, height: 19 }),
 			(Size { width: 133, height: 65 }, Size { width: 37, height: 21 }),
+			(Size { width: 1536, height: 3 }, Size { width: 1, height: 63 }),
+			(Size { width: 3, height: 1536 }, Size { width: 63, height: 1 }),
+			(Size { width: 257, height: 7 }, Size { width: 5, height: 69 }),
+			(Size { width: 7, height: 257 }, Size { width: 69, height: 5 }),
 			(Size { width: 16, height: 9 }, Size { width: 33, height: 47 }),
 		] {
 			let mut scaler = PackedScaler::new(input, output, filter).unwrap();
@@ -466,6 +467,44 @@ const LARGE: [(Size, Size); 11] = [
 	),
 ];
 
+/// Light exactly the samples that would round up at Q14. Compute the dot product
+/// just once, since the other axis replicates the result across the entire output.
+#[test]
+fn extreme_reductions() {
+	const N: usize = 65536;
+	let wide = Size { width: N, height: 1 };
+	let tall = Size { width: 1, height: N };
+	for filter in [Filter::Bilinear, Filter::CatmullRom] {
+		let mut src = vec![0; 3 * N];
+		let (mut sum, mut rounded, mut reference) = (0., 0., 0.);
+		for (at, weight) in weights(0, N, 1, filter) {
+			sum += weight;
+			let next = (sum * 16384.).round() / 16384.;
+			if next - rounded > weight {
+				src[3 * at] = 255;
+				reference += 255. * weight;
+			}
+			rounded = next;
+		}
+		let mut errors = Errors::default();
+		for (input, output) in [(wide, tall), (tall, wide)] {
+			let mut scaler = PackedScaler::new(input, output, filter).unwrap();
+			let mut dst = vec![77; src.len()];
+			scaler
+				.scale(
+					plane(&src, 3 * input.width),
+					plane(&mut dst, 3 * output.width),
+					Packed::Rgb,
+				)
+				.unwrap();
+			for pixel in dst.as_chunks::<3>().0 {
+				errors.sample(0, pixel[0], reference);
+				assert_eq!(pixel[1..], [0, 0]);
+			}
+		}
+	}
+}
+
 /// Flat areas keep their level at any ratio. Rounding in each tap once made 128 a cliff.
 fn flat_areas(filter: Filter) {
 	for (input, output) in LARGE.into_iter().chain([
@@ -498,9 +537,6 @@ fn large_reductions(filter: Filter) {
 	for (input, output) in LARGE {
 		let mut scaler = PackedScaler::new(input, output, filter).unwrap();
 		let longest = input.width.max(input.height);
-		// Beyond this some stripes do beat, by a few levels.
-		let is_extreme = input.width > 240 * output.width || input.height > 240 * output.height;
-		errors.slack = if is_extreme { 2 } else { 0 };
 		let stripe = |at: usize, period: usize| if at % period < period / 2 { 255 } else { 0 };
 		let noise = pixels(input.width * input.height, 321);
 		for picture in 0..3 {
@@ -558,4 +594,51 @@ fn large_reductions_bilinear() {
 #[test]
 fn large_reductions_catmull_rom() {
 	large_reductions(Filter::CatmullRom);
+}
+
+/// Even an 80:1 reduction can exceed one level at Q14. Light samples whose
+/// two-dimensional weight would round down at the selected output pixel.
+#[test]
+fn cubic_thumbnail_rounding() {
+	let input = Size {
+		width: 1280,
+		height: 720,
+	};
+	let output = Size { width: 16, height: 10 };
+	let window = |pixel, src, dst| {
+		let mut sum = 0.;
+		let mut previous = 0.;
+		weights(pixel, src, dst, Filter::CatmullRom)
+			.into_iter()
+			.map(move |(at, w)| {
+				sum += w;
+				let rounded = (sum * 16384.).round() / 16384.;
+				let quantized = rounded - previous;
+				previous = rounded;
+				(at, w, quantized)
+			})
+			.collect::<Vec<_>>()
+	};
+	let across = window(7, input.width, output.width);
+	let down = window(4, input.height, output.height);
+	let mut src = vec![0; input.width * input.height * 3];
+	let mut reference = 0.;
+	for (y, wy, qy) in down {
+		for &(x, wx, qx) in &across {
+			if wx * wy > qx * qy {
+				src[3 * (y * input.width + x)] = 254;
+				reference += 254. * wx * wy;
+			}
+		}
+	}
+	let mut dst = vec![0; output.width * output.height * 3];
+	PackedScaler::new(input, output, Filter::CatmullRom)
+		.unwrap()
+		.scale(
+			plane(&src, 3 * input.width),
+			plane(&mut dst, 3 * output.width),
+			Packed::Rgb,
+		)
+		.unwrap();
+	Errors::default().sample(0, dst[3 * (4 * output.width + 7)], reference);
 }

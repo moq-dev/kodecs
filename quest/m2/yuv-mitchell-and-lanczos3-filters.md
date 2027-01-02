@@ -6,16 +6,14 @@ Add `Filter::Mitchell` (Mitchell-Netravali cubic, `B = 1/3, C = 1/3`) and
 `Filter::Lanczos3` (3-lobe windowed sinc) to `kodecs-yuv`'s proven native
 Rattle resampler (`kodecs-yuv/src/scale.rt`, `kodecs-yuv/src/resize.rs`) while
 keeping `kodecs-yuv` `#![total]`, `#![never_panics]`, `no_more`, zero-unsafe
-in `.rt`, running Q14 weight sums within half a unit of the `f64` reference
+in `.rt`, running Q14 and Q26 weight sums within half a unit of the `f64` reference
 curves (matching `normalized_weights`), and bit-exact parity across native SIMD
 and `wasm32 +simd128`—plus benchmark 720p↔180p/360p ladder VMAF/PSNR and CPU
 cost so downstream `moq-video`
 ([moq-dev/moq#15157](https://github.com/moq-dev/moq/issues/15157)) can drop
 `fast_image_resize` and fix its ~8 VMAF 180p bilinear loss using `kodecs-yuv`.
 
-Non-goals: aspect-aware horizontal-vs-vertical pass ordering (queued separately
-in
-[yuv-aspect-aware-pass-order](/quest/m2/yuv-aspect-aware-pass-order.md)); adding non-8-bit or 10-bit
+Non-goals: aspect-aware horizontal-vs-vertical pass ordering; adding non-8-bit or 10-bit
 pixel formats; or migrating `moq-dev/moq` inside this repository.
 
 ## Plan
@@ -39,7 +37,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
        `B=1/3, C=1/3`.
      - `Lanczos3`: radius 3 (`reach` factor 6), `sinc(t) * sinc(t / 3)` for
        `|t| < 3` using deterministic Rattle trig/polynomial math (`no_more`,
-       no host `libm` escapes, verified so running Q14 weight sums stay within
+       no host `libm` escapes, verified so running Q14 and Q26 weight sums stay within
        half a unit of the `f64` reference curve).
      - **Identity-axis behavior (`src == dst`)**: treat any unscaled axis
        (`src == dst`) as an exact 1-tap identity copy for all four filters
@@ -50,8 +48,8 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
    - Expose `Filter::Mitchell` and `Filter::Lanczos3` in
      `kodecs-yuv/src/resize.rs:7-12` (already `#[non_exhaustive]`, semver
      minor).
-   - Confirm `MAX_SIDE = 65536` and `Scratch` / `Axis` Q14 tap sums (`sum ==
-     16384`) and negative-lobe clamping stay bounded and OOM-safe for radius-3
+   - Confirm `MAX_SIDE = 65536` and `Scratch` / `Axis` tap sums (16384 for Q14 and
+     67108864 for Q26) and negative-lobe clamping stay bounded and OOM-safe for radius-3
      filters (including large downscale ratios like 4K -> 180p).
 2. **Oracle, parity, and ladder quality/speed measurements**:
    - Extend `kodecs-yuv`'s `f64` reference tests (`kodecs-yuv/src/test.rs`),
@@ -76,4 +74,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` vision backlog audit):
 ## Related
 
 - [moq-dev/moq#15157](https://github.com/moq-dev/moq/issues/15157) - ~8 VMAF 180p loss from bilinear scaling in `moq-video`
-- [yuv-aspect-aware-pass-order](/quest/m2/yuv-aspect-aware-pass-order.md) - aspect-aware pass ordering and x86-64/WASM benches

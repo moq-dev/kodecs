@@ -1,6 +1,6 @@
 //! Separable convolution, whose footprint widens with the reduction so that every source sample counts.
 //!
-//! Sixteen rows at a time: down the columns first, to Q6 in 16 bits, and then along rows that lie on their side. So both
+//! For short filters, sixteen rows at a time: down the columns first, to Q6 in 16 bits, and then along rows that lie on their side. So both
 //! passes work on whole vectors, whatever the number of channels.
 use crate::color::{load, lower, split, stack, store_half, words};
 use core::num::{MaybeNan, casts::FloatCast};
@@ -67,16 +67,18 @@ pub fn count_taps(src: usize, dst: usize, is_cubic: bool) -> usize {
     most
 }
 
-/// The first sample of each window, and `taps` weights for each, in Q14. A window that has fewer samples, as at an edge, gets
+/// The first sample of each window, and `taps` weights for each, in Q14 or Q26. A window that has fewer samples, as at an edge, gets
 /// zeros.
 ///
 /// What is rounded is the sum up to each sample, and a weight is the step between two of those. So what one weight loses the
-/// next ones make good, however many share the 16384, and each is less than one off. They add up to exactly one, and those of
-/// a run whose exact weights have the same sign keep it.
-pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [u32], table: &mut [i16]) {
+/// next ones make good, however many share the unit, and each is less than one off. They add up to exactly one, and those of
+/// a run whose exact weights have the same sign keep it. Return the largest sum of absolute weight errors over any
+/// window, rounded up in Q26, so the driver can check whether Q14 meets the pixel error budget.
+pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [u32], table: &mut [i32], wide: bool) -> u32 {
     if taps == 0 || src < taps || src > u32::MAX as usize {
-        return;
+        return u32::MAX;
     }
+    let mut worst = real(0.0);
     let most = if dst < starts.len() { dst } else { starts.len() };
     let most = if most <= table.len() / taps { most } else { table.len() / taps };
     'windows: for at in 0..most {
@@ -87,19 +89,57 @@ pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [
         }
         let start = if first < src - taps { first } else { src - taps };
         // The last sum repeats the additions of `total`, so their ratio is exactly one.
-        let (mut sum, mut before) = (real(0.0), 0i16);
+        let (mut sum, mut before) = (real(0.0), 0i32);
+        let (mut error, mut previous) = (real(0.0), real(0.0));
         'taps: for tap in 0..taps {
             let from = start + tap;
             if first <= from && from < end {
                 sum = sum + weight(from, at, src, dst, is_cubic);
             }
-            let part = sum / total * real(16384.0);
-            let rounded: i16 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
+            let part = sum / total * real(if wide { 67108864.0 } else { 16384.0 });
+            let rounded: i32 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
+            // A tap's error is the difference of consecutive cumulative rounding errors.
+            let fixed: Real = rounded.cast();
+            let residual = fixed - part;
+            error = error + (if residual < previous { previous - residual } else { residual - previous });
+            previous = residual;
             table[at * taps + tap] = rounded.wrapping_sub(before);
             before = rounded;
         }
         starts[at] = start as u32;
+        if worst < error {
+            worst = error;
+        }
     }
+    // Round up and reserve one further Q26 unit for floating-point summation.
+    // Even 65536 differences at the precision of the Q26 cumulative sums cost
+    // only about 2^16 * 2^26 * 2^-52 units.
+    (worst * real(if wide { 1.0 } else { 4096.0 }) + real(2.0)).cast()
+}
+
+// ---- One line at a time, in either order
+
+/// First pass from bytes to Q6. Wide windows can have more samples than Q14 has units of weight.
+/// Q26 weights times bytes fit comfortably in i64, even with both negative lobes.
+pub fn first(src: &[u8], step: usize, weights: &[i32]) -> i16 {
+    // Bound the whole window once so the tap loop can advance by a constant stride.
+    if step == 0 || src.is_empty() || weights.is_empty() || (src.len() - 1) / step < weights.len() - 1 {
+        return 0;
+    }
+    let mut sum = 1i64 << 19;
+    for tap in 0..weights.len() {
+        sum = sum.wrapping_add((src[tap * step] as i64).wrapping_mul(weights[tap] as i64));
+    }
+    (sum >> 20).clamp(-32768, 32767) as i16
+}
+
+/// Second pass from a contiguous Q6 line to one byte, clipping only at the end.
+pub fn second(line: &[i16], weights: &[i32]) -> u8 {
+    let mut sum = 1i64 << 31;
+    for tap in 0..line.len().min(weights.len()) {
+        sum = sum.wrapping_add((line[tap] as i64).wrapping_mul(weights[tap] as i64));
+    }
+    (sum >> 32).clamp(0, 255) as u8
 }
 
 // ---- Down the columns

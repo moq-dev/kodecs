@@ -11,6 +11,8 @@ exports = [
     "kodecs_yuv::rows::repack",
     "kodecs_yuv::scale::count_taps",
     "kodecs_yuv::scale::weigh",
+    "kodecs_yuv::scale::first",
+    "kodecs_yuv::scale::second",
     "kodecs_yuv::scale::vertical",
     "kodecs_yuv::scale::horizontal",
 ]

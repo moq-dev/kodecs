@@ -125,6 +125,22 @@ pub fn outputs() -> Vec<Vec<u8>> {
 			scaler.scale(plane(&bytes, 600), to, Packed::Rgba).unwrap();
 			all.push(dst);
 		}
+		// Q26 line kernels, first across a wide row, then down a tall column.
+		for (input, output) in [
+			(Size { width: 1536, height: 3 }, Size { width: 1, height: 63 }),
+			(Size { width: 3, height: 1536 }, Size { width: 63, height: 1 }),
+		] {
+			let mut dst = vec![0; output.width * output.height * 4];
+			PackedScaler::new(input, output, filter)
+				.unwrap()
+				.scale(
+					plane(&bytes, input.width * 4),
+					plane(&mut dst, output.width * 4),
+					Packed::Rgba,
+				)
+				.unwrap();
+			all.push(dst);
+		}
 	}
 	all
 }

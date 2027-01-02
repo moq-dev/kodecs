@@ -25,8 +25,6 @@ fuzz_target!(|data: &[u8]| {
 		return;
 	}
 	let (mut input, mut output) = (size([w, w2], [h, h2]), size([x, x2], [y, y2]));
-	// Every output row filters whole source rows, so a wide source and a tall output would take seconds together.
-	output.height = output.height.min(((1 << 18) / input.width).max(2));
 	let filter = if f & 1 == 0 { Filter::Bilinear } else { Filter::CatmullRom };
 	let layout = [Packed::Rgb, Packed::Rgba, Packed::Bgra][f as usize / 2 % 3];
 	let channels = if layout == Packed::Rgb { 3 } else { 4 };
