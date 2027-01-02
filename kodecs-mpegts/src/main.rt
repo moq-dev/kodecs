@@ -19,6 +19,7 @@ pub mod units;
 pub mod planner;
 pub mod admit;
 pub mod ballot;
+pub mod step;
 pub mod timing;
 pub mod spans;
 pub mod video;

@@ -1,6 +1,6 @@
 //! Lays a TS export's packets onto its PCR grid.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,9 +9,6 @@ use rustc_hash::FxHashMap;
 
 use crate::Pid;
 use crate::engine::{self, Refused};
-use crate::health::Continuation;
-use crate::packet::PmtReader;
-use crate::psi::HOLD;
 use crate::work::work;
 use crate::write::PCR_INTERVAL;
 
@@ -230,18 +227,6 @@ const TABLE_LIMIT_PER_SECOND: u64 = (Duration::from_secs(1).as_nanos() / TABLE_L
 /// Maximum output bitrate supported by the multiplex scheduler.
 pub const MAX_MUX_RATE: u64 = 1_000_000_000;
 
-fn aligned(packets: &[u8]) -> Result<()> {
-	let (packets, tail) = packets.as_chunks::<{ crate::packet::PACKET_SIZE }>();
-	if !tail.is_empty()
-		|| packets
-			.iter()
-			.any(|p| p[0] != 0x47 || !crate::packet::adaptation_valid(p))
-	{
-		return Err(Error::Packets);
-	}
-	Ok(())
-}
-
 /// The most of a packet a decoder buffer can receive: everything after its 4-byte header.
 pub const PAYLOAD: usize = crate::packet::PACKET_SIZE - 4;
 /// The system clock in Hz, the unit of a PCR.
@@ -283,8 +268,7 @@ pub const LEAD: Duration = Duration::from_secs(2);
 /// they open keep their place on the media's timeline.
 fn origin(window: Duration) -> Duration {
 	const _: () = assert!(1_000_000_000_u128.is_multiple_of(TABLE_REPEAT.as_nanos()));
-	let lead = LEAD.saturating_add(window).saturating_add(PCR_INTERVAL);
-	Duration::from_secs(lead.as_secs().saturating_add(u64::from(lead.subsec_nanos() > 0)))
+	Duration::from_secs(engine::origin_secs(window.as_nanos()))
 }
 
 /// A multiplex rate and where its packets count from.
@@ -521,38 +505,24 @@ pub struct Psi {
 	flagged: Option<Bytes>,
 	clock: Pid,
 	/// The PIDs of its packets, which all enter TBsys.
-	pids: Vec<Pid>,
-	/// The streams its PMTs list whose data a receiver holds for longer than [`HOLD`].
+	pids: Vec<u16>,
+	/// The streams its PMTs list whose data a receiver holds for longer than 1 s.
 	holds: Vec<engine::Stay>,
 }
 
 impl Psi {
 	/// The tables `packets` carry (the PAT, then the PMT), naming `clock` as the program clock's PID.
 	pub fn new(packets: Vec<u8>, clock: Pid) -> Result<Self> {
-		aligned(&packets)?;
-		let mut pids: Vec<Pid> = Vec::new();
-		let mut readers: BTreeMap<Pid, PmtReader> = BTreeMap::new();
+		let parsed = engine::parse_psi(&packets).map_err(Error::of)?;
+		let mut pids = Vec::new();
+		pids.try_reserve_exact(parsed.pids().len())
+			.map_err(|_| Error::OutOfMemory)?;
+		pids.extend_from_slice(parsed.pids());
 		let mut holds = Vec::new();
-		for packet in packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0 {
-			let pid = pid(packet);
-			if !pids.contains(&pid) {
-				pids.push(pid);
-			}
-			// The packets are numbered only as they go out, so their counters say nothing here.
-			let reader = readers.entry(pid).or_default();
-			let pmts = reader.read(packet, Continuation::Contiguous, &mut 0);
-			for pmt in pmts.map_err(|_| Error::OutOfMemory)? {
-				let streams = pmt.streams.iter().filter(|es| es.hold() > HOLD);
-				holds.extend(streams.map(|es| engine::Stay {
-					secs: es.hold().as_secs(),
-					nanos: es.hold().subsec_nanos(),
-					pid: es.pid.as_u16(),
-				}));
-			}
-		}
-		if pids.is_empty() {
-			return Err(Error::Packets);
-		}
+		holds
+			.try_reserve_exact(parsed.holds().len())
+			.map_err(|_| Error::OutOfMemory)?;
+		holds.extend_from_slice(parsed.holds());
 		Ok(Self {
 			packets: packets.into(),
 			flagged: None,
@@ -565,11 +535,7 @@ impl Psi {
 	/// Send `packets`, the same tables on the same PIDs flagging a break, as their first copy: the one
 	/// after a switch to another identity. Lead clones of one [`Arc`], as each new one flags its own.
 	pub fn with_break(mut self, packets: Vec<u8>) -> Result<Self> {
-		aligned(&packets)?;
-		let mut whole = packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0.iter();
-		if packets.is_empty() || whole.any(|packet| !self.pids.contains(&pid(packet))) {
-			return Err(Error::Packets);
-		}
+		engine::check_break(&packets, &self.pids).map_err(Error::of)?;
 		self.flagged = Some(packets.into());
 		Ok(self)
 	}
@@ -577,6 +543,11 @@ impl Psi {
 	/// The PID every slot's clock rides once they have gone out.
 	pub fn clock(&self) -> Pid {
 		self.clock
+	}
+
+	#[cfg(test)]
+	pub(crate) fn holds_for_test(&self) -> Vec<(u64, u32, u16)> {
+		self.holds.iter().map(|s| (s.secs, s.nanos, s.pid)).collect()
 	}
 }
 
@@ -655,6 +626,7 @@ fn period(every: Duration) -> u128 {
 }
 
 /// The PID of a packet, which aligned runs and clock packets are whole ones of.
+#[cfg(test)]
 fn pid(packet: &[u8]) -> Pid {
 	match packet {
 		&[_, high, low, ..] => Pid::field([high, low]),
@@ -701,6 +673,24 @@ pub struct Slot<T = ()> {
 pub type Completions<T> = VecDeque<(usize, Vec<T>)>;
 
 impl<T> Slot<T> {
+	#[cfg(test)]
+	pub(crate) fn positions_for_test(&self) -> Option<&[usize]> {
+		self.positions.as_deref()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn system_for_test(&self) -> &[u16] {
+		&self.system
+	}
+
+	#[cfg(test)]
+	pub(crate) fn completions_for_test(&self) -> Vec<(usize, Vec<T>)>
+	where
+		T: Clone,
+	{
+		self.completions.clone()
+	}
+
 	/// The whole slot, opening with its `clock` packet, which carries [`Self::pcr`]
 	/// [`Schedule::on_wire`], unless it is [`Self::clocked`]. Padded
 	/// slots use the exact positions planned against receiver buffers. Unpadded slots use
@@ -720,11 +710,14 @@ impl<T> Slot<T> {
 		clock: &crate::packet::TsPacket,
 		null: &crate::packet::TsPacket,
 	) -> (Vec<u8>, Completions<T>) {
-		let packets = self.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		let pkt_count = self.packets.len() / crate::packet::PACKET_SIZE;
 		let count = usize::from(!self.clocked)
-			.saturating_add(packets.len())
+			.saturating_add(pkt_count)
 			.saturating_add(self.nulls);
 		let finish = |positions: &[usize], completions: Vec<(usize, Vec<T>)>| {
+			if completions.is_empty() {
+				return Completions::new();
+			}
 			let mut completions: Vec<_> = completions
 				.into_iter()
 				.map(|(packet, completions)| {
@@ -737,41 +730,51 @@ impl<T> Slot<T> {
 			completions.sort_unstable_by_key(|(through, _)| *through);
 			Completions::from(completions)
 		};
+		let mut out = vec![0u8; count.saturating_mul(crate::packet::PACKET_SIZE)];
 		if let Some(positions) = &self.positions {
-			let mut out = Vec::with_capacity(count.saturating_mul(crate::packet::PACKET_SIZE));
-			if !self.clocked {
-				out.extend_from_slice(clock);
-			}
-			for (&position, packet) in positions.iter().zip(packets) {
-				while out.len() / crate::packet::PACKET_SIZE < position {
-					out.extend_from_slice(null);
-				}
-				out.extend_from_slice(packet);
-			}
-			while out.len() / crate::packet::PACKET_SIZE < count {
-				out.extend_from_slice(null);
-			}
+			let written = engine::layout_padded(
+				&self.packets,
+				positions,
+				clock,
+				null,
+				self.clocked,
+				self.nulls,
+				&mut out,
+			);
+			// The core plans every position inside the slot; one past its end would drop a packet.
+			debug_assert_eq!(written, count, "a packet is placed outside its slot");
+			debug_assert_eq!(positions.len(), pkt_count, "a packet has no place in its slot");
 			return (out, finish(positions, std::mem::take(&mut self.completions)));
 		}
-		// The packets and nulls after the clock.
-		let mut order = vec![0; packets.len().saturating_add(self.nulls)];
-		// Each packet may be on a PID of its own, beside the clock's and the nulls'.
-		let mut lanes = vec![engine::Turns::new(); packets.len().saturating_add(2)];
-		let mut links = vec![0; packets.len()];
+		let mut positions = vec![0usize; if self.completions.is_empty() { 0 } else { pkt_count }];
+		if engine::layout_unpadded(
+			&self.packets,
+			&self.system,
+			clock,
+			null,
+			self.nulls,
+			&mut out,
+			&mut positions,
+		) {
+			return (out, finish(&positions, std::mem::take(&mut self.completions)));
+		}
+		// Fallback for slots carrying > 512 media packets or > 30 distinct PIDs.
+		let packets = self.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		let mut links = vec![0usize; pkt_count];
+		let mut order = vec![0; pkt_count.saturating_add(self.nulls)];
+		let mut lanes = vec![engine::Turns::new(); pkt_count.saturating_add(2)];
+		let clock_pid = u16::from_be_bytes([clock[1], clock[2]]) & 0x1fff;
 		engine::arrange(
 			&self.packets,
-			pid(clock).as_u16(),
+			clock_pid,
 			&self.system,
 			&mut links,
 			&mut lanes,
 			&mut order,
 		);
-		let mut out = Vec::with_capacity(count.saturating_mul(crate::packet::PACKET_SIZE));
-		// Only completions need to know where each packet went.
-		let mut positions = vec![0; if self.completions.is_empty() { 0 } else { packets.len() }];
+		out.clear();
 		out.extend_from_slice(clock);
-		// The clock's packet is ahead of them.
-		for (at, &packet) in (1..).zip(&order) {
+		for (at, &packet) in (1usize..).zip(&order) {
 			match packets.get(packet) {
 				Some(bytes) => {
 					if let Some(position) = positions.get_mut(packet) {
@@ -902,11 +905,16 @@ impl<T> Schedule<T> {
 	}
 
 	/// Keep the bytes of the version just named `id`, and drop those the core no longer names.
-	fn store(&mut self, id: u64, version: Version) {
+	fn store(&mut self, id: u64, version: Version) -> Result<()> {
+		if self.versions.try_reserve(1).is_err() {
+			self.failed = Some(Error::OutOfMemory);
+			return Err(Error::OutOfMemory);
+		}
 		self.versions.push((id, version));
 		if self.versions.len() > self.core.versions() {
 			self.versions.retain(|&(id, _)| self.core.knows(id));
 		}
+		Ok(())
 	}
 
 	/// Fail if the core ran out of memory, which may have left it part-way through a change.
@@ -940,7 +948,7 @@ impl<T> Schedule<T> {
 		let flagged = psi.flagged.as_deref().unwrap_or_default();
 		let id = (self.core).name(same, psi.clock.as_u16(), &psi.packets, flagged, &psi.holds);
 		let id = self.settle(id)?;
-		self.store(id, Version::Psi(psi.clone()));
+		self.store(id, Version::Psi(psi.clone()))?;
 		Ok(id)
 	}
 
@@ -957,7 +965,7 @@ impl<T> Schedule<T> {
 		let every = si.period.map(period);
 		let id = (self.core).set_si(pid, table, &si.packets, fresh, every, at.as_nanos());
 		if let Some(id) = self.settle(id)? {
-			self.store(id, Version::Si(si.packets.into()));
+			self.store(id, Version::Si(si.packets.into()))?;
 		}
 		Ok(())
 	}
@@ -998,7 +1006,15 @@ impl<T> Schedule<T> {
 	fn try_lead(&mut self, tables: &Tables) -> Result<()> {
 		self.intact()?;
 		let id = self.name(&tables.psi)?;
-		let added: Vec<_> = tables.added.iter().map(|pid| pid.as_u16()).collect();
+		let mut added = Vec::new();
+		if !tables.added.is_empty() {
+			added
+				.try_reserve_exact(tables.added.len())
+				.map_err(|_| Error::OutOfMemory)?;
+			for pid in &tables.added {
+				added.push(pid.as_u16());
+			}
+		}
 		let led = self.core.lead(id, tables.rate, &added);
 		self.settle(led.map_err(|_| Refused::Full))
 	}
@@ -1036,15 +1052,26 @@ impl<T> Schedule<T> {
 			prefix: unit.prefix,
 			keyframe: unit.keyframe,
 		};
-		let frames: Vec<_> = (unit.frames.iter())
-			.map(|frame| engine::Framed {
-				secs: frame.decode.as_secs(),
-				bytes: frame.bytes,
-				nanos: frame.decode.subsec_nanos(),
-			})
-			.collect();
+		let mut frames = Vec::new();
+		if !unit.frames.is_empty() {
+			if frames.try_reserve_exact(unit.frames.len()).is_err() {
+				self.failed = Some(Error::OutOfMemory);
+				return Err(Error::OutOfMemory);
+			}
+			for frame in &unit.frames {
+				frames.push(engine::Framed {
+					secs: frame.decode.as_secs(),
+					bytes: frame.bytes,
+					nanos: frame.decode.subsec_nanos(),
+				});
+			}
+		}
 		let pushed = self.core.push(arrival, &unit.packets, &frames);
 		if let Some(seq) = self.settle(pushed)? {
+			if self.units.try_reserve(1).is_err() {
+				self.failed = Some(Error::OutOfMemory);
+				return Err(Error::OutOfMemory);
+			}
 			let payload = Payload {
 				packets: unit.packets.into(),
 				gone: 0,
@@ -1156,9 +1183,16 @@ impl<T> Schedule<T> {
 
 	/// Lay out the next slot for [`Self::advance`], whose error leaves it part-way.
 	fn lay(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot<T>>> {
-		let (mut runs, mut positions, mut units, mut system) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+		let (mut runs, mut positions, mut raw_units, mut system) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 		let before = self.core.steps();
-		let laid = (self.core).lay(known, continuous, &mut runs, &mut positions, &mut units, &mut system);
+		let laid = (self.core).lay(
+			known,
+			continuous,
+			&mut runs,
+			&mut positions,
+			&mut raw_units,
+			&mut system,
+		);
 		work(self.core.steps().saturating_sub(before));
 		let Some(laid) = laid.map_err(Error::of)? else {
 			return Ok(None);
@@ -1171,7 +1205,7 @@ impl<T> Schedule<T> {
 			packets: Vec::new(),
 			nulls: laid.nulls,
 			keyframe: laid.keyframe,
-			units: units.into_iter().map(Pid).collect(),
+			units: raw_units.into_iter().map(Pid).collect(),
 			positions: laid.pace.map(|_| positions),
 			clocked: laid.clocked,
 			clock: laid.clock.map(Pid),
@@ -1183,7 +1217,12 @@ impl<T> Schedule<T> {
 			completions: Vec::new(),
 		};
 		let count: usize = runs.iter().map(|run| run.count).sum();
-		out.packets.reserve(count.saturating_mul(crate::packet::PACKET_SIZE));
+		let bytes = count
+			.checked_mul(crate::packet::PACKET_SIZE)
+			.ok_or(Error::OutOfMemory)?;
+		if bytes > 0 {
+			out.packets.try_reserve_exact(bytes).map_err(|_| Error::OutOfMemory)?;
+		}
 		for run in runs {
 			self.copy(run, &mut out)?;
 		}
@@ -1205,6 +1244,7 @@ impl<T> Schedule<T> {
 				gone: 0,
 				completions: Vec::new(),
 			};
+			self.units.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
 			self.units.insert(run.seq, payload);
 		}
 		// Where `packets` more end after `from` of them, in bytes.
@@ -1239,6 +1279,7 @@ impl<T> Schedule<T> {
 			&& let Some(payload) = self.units.remove(&run.seq)
 			&& !payload.completions.is_empty()
 		{
+			out.completions.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
 			out.completions
 				.push(((out.packets.len() / SIZE).saturating_sub(1), payload.completions));
 		}

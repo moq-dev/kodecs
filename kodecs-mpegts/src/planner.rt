@@ -1,10 +1,14 @@
 //! What a schedule has queued on each PID, and how it passes through the receiver's buffers. The shell
 //! keeps the bytes, by the sequence number of their unit or the version of their tables.
+use crate::health::Chain;
 use crate::heap::{Heap, Item};
+use crate::packet::adaptation_valid;
+use crate::psi::{Stills, hold as stream_hold, program_map_checked, stills};
 use crate::schedule::{
     Full, Line, Pes, Phase, Release, Rx, System, before, blocked, capacity, copies_within, demanded, drains, duration, next_slot,
     opens_at, passes, positions_within, release_slot, slot_at, starts, tables_within, takes_over, through, waits,
 };
+use crate::sections::Reassembler;
 use crate::units::{Kind, PAYLOAD, Packed, Packet, Queue, Table, Unit, hurry, longest, read, soonest, taken};
 
 pub const SLOT: u128 = 25_000_000;
@@ -185,6 +189,142 @@ struct Version {
 /// How long a receiver holds the data of the stream on a PID.
 #[derive(Clone, Copy, Drop)]
 pub struct Stay { pub secs: u64, pub nanos: u32, pub pid: u16 }
+
+/// Validated PSI packets: distinct PIDs and streams whose receiver hold exceeds 1 s.
+#[derive(Drop)]
+pub struct ParsedPsi {
+    pids: Vec<u16>,
+    holds: Vec<Stay>,
+}
+
+impl ParsedPsi {
+    pub fn pids(&self) -> &[u16] { self.pids.as_slice() }
+    pub fn holds(&self) -> &[Stay] { self.holds.as_slice() }
+}
+
+#[derive(Drop)]
+struct PmtCollector {
+    pid: u16,
+    reader: Reassembler,
+}
+
+/// Validate PSI packets (188-byte aligned, valid sync and adaptation fields) and extract
+/// their distinct PIDs plus every PMT elementary stream requiring > 1 s receiver hold.
+pub fn parse_psi(packets: &[u8]) -> Result<ParsedPsi, Refused>
+    ensures empty_rejected { length packets.now ≡ 0 → result ≡ Err types.Packets }
+{
+    if packets.is_empty() || packets.len() % 188 != 0 {
+        return Err(Refused::Packets);
+    }
+    let count = packets.len() / 188;
+    for i in 0..count {
+        let Some(p) = packets.get(i.saturating_mul(188)..).and_then(|r| r.first_chunk::<188>()) else {
+            return Err(Refused::Packets);
+        };
+        if p[0] != 0x47 || !adaptation_valid(p) {
+            return Err(Refused::Packets);
+        }
+    }
+    let mut pids: Vec<u16> = Vec::new();
+    let mut collectors: Vec<PmtCollector> = Vec::new();
+    let mut holds: Vec<Stay> = Vec::new();
+    for i in 0..count {
+        let Some(p) = packets.get(i.saturating_mul(188)..).and_then(|r| r.first_chunk::<188>()) else {
+            return Err(Refused::Packets);
+        };
+        let pid = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
+        note(&mut pids, pid).map_err(full)?;
+        let mut found: Option<usize> = None;
+        for k in 0..collectors.len() {
+            if collectors.get(k).is_some_and(|c| c.pid == pid) {
+                found = Some(k);
+                break;
+            }
+        }
+        let idx = match found {
+            Some(k) => k,
+            None => {
+                let k = collectors.len();
+                collectors
+                    .try_push(PmtCollector { pid, reader: Reassembler::new() })
+                    .map_err(|_| Refused::Full)?;
+                k
+            }
+        };
+        let completed = match collectors.get_mut(idx) {
+            Some(c) => match c.reader.read_table(p, Chain::Contiguous, 2) {
+                Ok((sections, _)) => sections,
+                Err(_) => return Err(Refused::Full),
+            },
+            None => continue,
+        };
+        for s in 0..completed.len() {
+            let sec = completed.data(s);
+            let parsed = match program_map_checked(sec, false) {
+                Ok(v) => v,
+                Err(_) => return Err(Refused::Full),
+            };
+            let Some(map) = parsed else { continue };
+            for e in 0..map.stream_count() {
+                let Some(es) = map.stream(e) else { continue };
+                let (base_secs, kind) = stream_hold(es.kind);
+                let still = match kind {
+                    Stills::Never => false,
+                    Stills::Always => true,
+                    Stills::Declared(tag) => {
+                        let mut has = false;
+                        for d in es.first..es.last {
+                            if let Some(desc) = map.descriptor(d) {
+                                if desc.tag == tag {
+                                    if let Some(data) = sec.get(desc.start..desc.end) {
+                                        if stills(tag, data) {
+                                            has = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        has
+                    }
+                };
+                let secs = if still { 60 } else { base_secs };
+                if secs > 1 {
+                    holds
+                        .try_push(Stay { secs, nanos: 0, pid: es.pid })
+                        .map_err(|_| Refused::Full)?;
+                }
+            }
+        }
+    }
+    if pids.is_empty() {
+        return Err(Refused::Packets);
+    }
+    Ok(ParsedPsi { pids, holds })
+}
+
+/// Validate break-flagging PSI packets against the original table's PID set.
+pub fn check_break(packets: &[u8], pids: &[u16]) -> Result<(), Refused>
+    ensures empty_rejected { length packets.now ≡ 0 → result ≡ Err types.Packets }
+{
+    if packets.is_empty() || packets.len() % 188 != 0 {
+        return Err(Refused::Packets);
+    }
+    let count = packets.len() / 188;
+    for i in 0..count {
+        let Some(p) = packets.get(i.saturating_mul(188)..).and_then(|r| r.first_chunk::<188>()) else {
+            return Err(Refused::Packets);
+        };
+        if p[0] != 0x47 || !adaptation_valid(p) {
+            return Err(Refused::Packets);
+        }
+        let pid = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
+        if !pids.contains(&pid) {
+            return Err(Refused::Packets);
+        }
+    }
+    Ok(())
+}
 
 /// A frame of a PES that packs several, by its decode time.
 #[derive(Clone, Copy, Drop)]

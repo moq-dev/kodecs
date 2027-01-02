@@ -165,3 +165,30 @@ fn a_split_pes_header_steps_with_the_clock() {
 		"{by:?}"
 	);
 }
+
+#[test]
+fn pids_inline_bitset_tracks_all_13bit_pids() {
+	let mut set = crate::engine::Pids::new();
+	assert!(set.is_empty());
+	assert_eq!(set.len(), 0);
+	assert!(!set.insert(8192));
+	assert!(!set.contains(8192));
+	assert!(!set.remove(8192));
+	for pid in [0u16, 1, 63, 64, 65, 255, 256, 4095, 8190, 8191] {
+		assert!(!set.contains(pid));
+		assert!(set.insert(pid));
+		assert!(!set.insert(pid));
+		assert!(set.contains(pid));
+	}
+	assert_eq!(set.len(), 10);
+	assert!(!set.is_empty());
+	assert!(set.remove(64));
+	assert!(!set.remove(64));
+	assert!(!set.contains(64));
+	assert_eq!(set.len(), 9);
+	set.clear();
+	assert!(set.is_empty());
+	assert_eq!(set.len(), 0);
+	assert!(!set.contains(0));
+	assert!(!set.contains(8191));
+}

@@ -65,22 +65,14 @@ fn one_packet_reads_reach_the_next_table_or_clock_at_high_rates() {
 #[test]
 fn staging_between_pcr_samples_reports_its_limit() {
 	let now = Instant::now();
-	let mut clock = Clock::<()> {
-		pending_bytes: STAGING_BYTES_MAX,
-		..Clock::default()
-	};
-	let mut input = Cursor {
-		payload: bytes::Bytes::from_static(&NULL_PACKET),
-		keyframe: false,
-		arrived: now,
-		read: now,
-		attached: None,
-		from: 0,
-		cursor: NULL_PACKET.len(),
-		after_loss: false,
-	};
+	let mut clock = Clock::<()>::default();
+	clock.declare(Some(Pid(101)), None).unwrap();
+	clock.core.reserve_pending(STAGING_BYTES_MAX).unwrap();
+	clock
+		.push(Input::new(bytes::Bytes::from_static(&NULL_PACKET), now, ()))
+		.unwrap();
 	assert!(matches!(
-		clock.enqueue(&mut input, NULL_PACKET.len() as u64),
+		clock.next(false),
 		Err(Error::Limit(crate::LimitKind::ReleaseClockBuffer))
 	));
 }
@@ -143,7 +135,7 @@ fn an_invalid_pmt_pid_is_refused_rather_than_probed_past() {
 				assert!(matches!(refused, Err(Error::Malformed(_))));
 			}
 			assert!(clock.is_empty());
-			assert_eq!(clock.probed, clock.offset, "a refused read was probed");
+			assert_eq!(clock.core.probed(), clock.core.offset(), "a refused read was probed");
 		}
 	}
 	// A declared PCR PID needs no tables.

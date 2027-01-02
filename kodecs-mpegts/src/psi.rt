@@ -526,6 +526,10 @@ impl Collection {
         Self { stream: first.stream, version: first.version, last: first.last, held, count: 1 }
     }
 
+    pub fn stream(&self) -> u16 { self.stream }
+
+    pub fn last(&self) -> u8 { self.last }
+
     /// `same` says that the associations held under the section's number are these. A revision has
     /// another version, so others under the same one start the table over.
     pub fn fold(&mut self, s: PatSection, same: bool) -> Fold {
@@ -542,6 +546,342 @@ impl Collection {
     }
 
     pub fn complete(&self) -> bool { self.count > self.last as usize }
+}
+
+const EMPTY_SECTION: u16 = u16::MAX;
+
+/// Collected sections of one PAT version, indexed by section_number in O(1).
+/// Single-section PATs keep `index` empty and store section 0 in `sections[0]`.
+#[derive(Drop)]
+pub struct PatTable {
+    collection: Option<Collection>,
+    index: Vec<u16>,
+    sections: Vec<Vec<[u16; 2]>>,
+}
+
+impl PatTable {
+    pub fn new() -> Self {
+        Self { collection: None, index: Vec::new(), sections: Vec::new() }
+    }
+
+    pub fn forget(&mut self)
+        ensures { self.new.collection ≡ None }
+    {
+        self.collection = None;
+        self.index.clear();
+        self.sections.clear();
+    }
+
+    pub fn collection(&self) -> Option<Collection> { self.collection }
+
+    #[inline(always)]
+    pub fn complete(&self) -> bool {
+        match self.collection { Some(c) => c.complete(), None => false }
+    }
+
+    pub fn stream(&self) -> u16 {
+        match self.collection { Some(c) => c.stream(), None => 0 }
+    }
+
+    pub fn last(&self) -> u8 {
+        match self.collection { Some(c) => c.last(), None => 0 }
+    }
+
+    #[inline(always)]
+    pub fn section_entries(&self, number: u8) -> Option<&[[u16; 2]]> {
+        if self.index.is_empty() {
+            if number != 0 { return None; }
+            return match self.sections.first() {
+                Some(entries) => Some(entries.as_slice()),
+                None => None,
+            };
+        }
+        let Some(&slot) = self.index.get(number as usize) else { return None };
+        if slot == EMPTY_SECTION { return None; }
+        match self.sections.get(slot as usize) {
+            Some(entries) => Some(entries.as_slice()),
+            None => None,
+        }
+    }
+
+    /// Fast check for a repeated section of an already-complete PAT:
+    /// returns 1 if the section is ignored, 2 if it repeats the complete PAT, or 0 if full folding is needed.
+    #[inline(always)]
+    pub fn check_repeat(&self, section: &[u8], verify_crc: bool) -> u8 {
+        let Some(header) = pat_section_checked(section, verify_crc) else { return 1 };
+        let Some(mut collection) = self.collection else { return 0 };
+        if !collection.complete() { return 0; }
+        let same = match self.section_entries(header.number) {
+            Some(held) => lists(section, held),
+            None => false,
+        };
+        if matches!(collection.fold(header, same), Fold::Repeats) { 2 } else { 0 }
+    }
+
+    pub fn try_clone(&self) -> Result<Self, OutOfMemory> {
+        let mut index = Vec::new();
+        if !self.index.is_empty() {
+            index.try_reserve_exact(self.index.len()).map_err(|_| OutOfMemory {})?;
+            index.try_extend_from_copies(self.index.as_slice()).map_err(|_| OutOfMemory {})?;
+        }
+        let mut sections = Vec::new();
+        sections.try_reserve_exact(self.sections.len()).map_err(|_| OutOfMemory {})?;
+        for i in 0..self.sections.len() {
+            if let Some(src) = self.sections.get(i) {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(src.len()).map_err(|_| OutOfMemory {})?;
+                copy.try_extend_from_copies(src.as_slice()).map_err(|_| OutOfMemory {})?;
+                sections.try_push(copy).map_err(|_| OutOfMemory {})?;
+            }
+        }
+        Ok(Self { collection: self.collection, index, sections })
+    }
+}
+
+#[derive(Drop)]
+struct OverlaySection {
+    number: u8,
+    entries: Vec<[u16; 2]>,
+}
+
+/// Copy-on-write delta over a read-only `Option<&PatTable>`. Repeated sections allocate nothing
+/// and failed packets roll back in O(1) without touching the base table.
+#[derive(Drop)]
+pub struct PatOverlay {
+    touched: bool,
+    replaced: bool,
+    collection: Option<Collection>,
+    added: Vec<OverlaySection>,
+}
+
+impl PatOverlay {
+    pub fn new() -> Self
+        ensures { (result.touched ≡ false) × (result.replaced ≡ false) }
+    {
+        Self { touched: false, replaced: false, collection: None, added: Vec::new() }
+    }
+
+    pub fn touched(&self) -> bool { self.touched }
+
+    pub fn replaced(&self) -> bool { self.replaced }
+
+    pub fn reset(&mut self)
+        ensures { (self.new.touched ≡ false) × (self.new.replaced ≡ false) }
+    {
+        self.touched = false;
+        self.replaced = false;
+        self.collection = None;
+        self.added.clear();
+    }
+
+    fn current_collection(&self, base: Option<&PatTable>) -> Option<Collection> {
+        if self.touched { self.collection }
+        else { match base { Some(table) => table.collection, None => None } }
+    }
+
+    pub fn complete(&self, base: Option<&PatTable>) -> bool {
+        match self.current_collection(base) { Some(c) => c.complete(), None => false }
+    }
+
+    pub fn stream(&self, base: Option<&PatTable>) -> u16 {
+        match self.current_collection(base) { Some(c) => c.stream(), None => 0 }
+    }
+
+    pub fn last(&self, base: Option<&PatTable>) -> u8 {
+        match self.current_collection(base) { Some(c) => c.last(), None => 0 }
+    }
+
+    pub fn section_entries<'a>(&'a self, base: Option<&'a PatTable>, number: u8) -> Option<&'a [[u16; 2]]> {
+        for i in 0..self.added.len() {
+            let at = self.added.len() - 1 - i;
+            if let Some(sec) = self.added.get(at) {
+                if sec.number == number { return Some(sec.entries.as_slice()); }
+            }
+        }
+        if self.replaced { return None; }
+        match base { Some(table) => table.section_entries(number), None => None }
+    }
+
+    /// Fold one PAT section against `base`. Returns `Some(true)` if the table changed,
+    /// `Some(false)` on a repeat (allocating nothing), or `None` if ignored.
+    pub fn fold(&mut self, base: Option<&PatTable>, section: &[u8], verify_crc: bool)
+        -> Result<Option<bool>, OutOfMemory>
+    {
+        let Some(header) = pat_section_checked(section, verify_crc) else { return Ok(None) };
+        if let Some(mut collection) = self.current_collection(base) {
+            let same = match self.section_entries(base, header.number) {
+                Some(held) => lists(section, held),
+                None => false,
+            };
+            match collection.fold(header, same) {
+                Fold::Repeats => return Ok(Some(false)),
+                Fold::Adds => {
+                    let entries = programs(section)?;
+                    let mut found: Option<usize> = None;
+                    for i in 0..self.added.len() {
+                        if let Some(sec) = self.added.get(i) {
+                            if sec.number == header.number {
+                                found = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(at) = found {
+                        if let Some(sec) = self.added.get_mut(at) {
+                            sec.entries = entries;
+                        }
+                    } else {
+                        self.added.try_push(OverlaySection { number: header.number, entries })
+                            .map_err(|_| OutOfMemory {})?;
+                    }
+                    self.touched = true;
+                    self.collection = Some(collection);
+                    return Ok(Some(true));
+                }
+                Fold::Replaces => {}
+            }
+        }
+        let entries = programs(section)?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(1).map_err(|_| OutOfMemory {})?;
+        next.try_push(OverlaySection { number: header.number, entries }).map_err(|_| OutOfMemory {})?;
+        self.added = next;
+        self.touched = true;
+        self.replaced = true;
+        self.collection = Some(Collection::new(header));
+        Ok(Some(true))
+    }
+
+    /// Select the first non-zero program (or matching `wanted`) in ascending section order.
+    pub fn select_first(&self, base: Option<&PatTable>, wanted: Option<u16>) -> Option<(u16, u16)> {
+        let last = self.last(base) as usize;
+        for num in 0..256usize {
+            if num > last { break; }
+            let Some(entries) = self.section_entries(base, num as u8) else { continue };
+            for &[prog, pid] in entries {
+                if prog != 0 && wanted.is_none_or(|w| w == prog) {
+                    return Some((prog, pid));
+                }
+            }
+        }
+        None
+    }
+
+    /// Select a program using strict `packet::SelectState` rules (sole program if unselected).
+    pub fn select_strict(&self, base: Option<&PatTable>, wanted: Option<u16>) -> crate::packet::SelectOutcome {
+        let mut state = crate::packet::SelectState::new(wanted);
+        let last = self.last(base) as usize;
+        for num in 0..256usize {
+            if num > last { break; }
+            let Some(entries) = self.section_entries(base, num as u8) else { continue };
+            for &[prog, pid] in entries {
+                state.push(prog, pid);
+            }
+        }
+        state.finish()
+    }
+
+    /// Commit staged changes into `table` atomically (allocating before mutating).
+    pub fn commit(&mut self, table: &mut PatTable) -> Result<(), OutOfMemory> {
+        if !self.touched { return Ok(()); }
+        let count = self.added.len();
+        if self.replaced {
+            if count >= EMPTY_SECTION as usize { return Err(OutOfMemory {}); }
+            let single_zero = count == 1 && self.added.first().is_some_and(|sec| sec.number == 0);
+            let mut fresh: Vec<Vec<[u16; 2]>> = Vec::new();
+            fresh.try_reserve_exact(count).map_err(|_| OutOfMemory {})?;
+            if single_zero {
+                if let Some(sec) = self.added.get_mut(0) {
+                    let entries = core::mem::take(&mut sec.entries);
+                    fresh.try_push(entries).map_err(|_| OutOfMemory {})?;
+                }
+                table.index.clear();
+                table.sections = fresh;
+                table.collection = self.collection;
+            } else {
+                let mut index = Vec::new();
+                index.try_resize(256, EMPTY_SECTION).map_err(|_| OutOfMemory {})?;
+                for i in 0..count {
+                    if let Some(sec) = self.added.get_mut(i) {
+                        let entries = core::mem::take(&mut sec.entries);
+                        let len = fresh.len();
+                        if len >= EMPTY_SECTION as usize { return Err(OutOfMemory {}); }
+                        let slot = len as u16;
+                        if let Some(cell) = index.get_mut(sec.number as usize) {
+                            *cell = slot;
+                        }
+                        fresh.try_push(entries).map_err(|_| OutOfMemory {})?;
+                    }
+                }
+                table.index = index;
+                table.sections = fresh;
+                table.collection = self.collection;
+            }
+        } else {
+            if table.sections.len().saturating_add(count) >= EMPTY_SECTION as usize {
+                return Err(OutOfMemory {});
+            }
+            let mut all_zero = true;
+            for i in 0..count {
+                if self.added.get(i).is_some_and(|sec| sec.number != 0) {
+                    all_zero = false;
+                    break;
+                }
+            }
+            if table.index.is_empty() && all_zero {
+                table.sections.try_reserve(1).map_err(|_| OutOfMemory {})?;
+                for i in 0..count {
+                    if let Some(sec) = self.added.get_mut(i) {
+                        let entries = core::mem::take(&mut sec.entries);
+                        if let Some(slot) = table.sections.get_mut(0) {
+                            *slot = entries;
+                        } else {
+                            table.sections.try_push(entries).map_err(|_| OutOfMemory {})?;
+                        }
+                    }
+                }
+                table.collection = self.collection;
+            } else {
+                let mut promoted: Option<Vec<u16>> = None;
+                if table.index.is_empty() {
+                    let mut idx = Vec::new();
+                    idx.try_resize(256, EMPTY_SECTION).map_err(|_| OutOfMemory {})?;
+                    if !table.sections.is_empty() {
+                        if let Some(cell) = idx.get_mut(0) { *cell = 0; }
+                    }
+                    promoted = Some(idx);
+                }
+                table.sections.try_reserve(count).map_err(|_| OutOfMemory {})?;
+                if let Some(idx) = promoted {
+                    table.index = idx;
+                }
+                for i in 0..count {
+                    if let Some(sec) = self.added.get_mut(i) {
+                        let entries = core::mem::take(&mut sec.entries);
+                        let existing = table.index.get(sec.number as usize).copied().unwrap_or(EMPTY_SECTION);
+                        if existing != EMPTY_SECTION {
+                            if let Some(slot) = table.sections.get_mut(existing as usize) {
+                                *slot = entries;
+                            }
+                        } else {
+                            let len = table.sections.len();
+                            if len >= EMPTY_SECTION as usize { return Err(OutOfMemory {}); }
+                            let slot = len as u16;
+                            if let Some(cell) = table.index.get_mut(sec.number as usize) {
+                                *cell = slot;
+                            }
+                            table.sections.try_push(entries).map_err(|_| OutOfMemory {})?;
+                        }
+                    }
+                }
+                table.collection = self.collection;
+            }
+        }
+        self.added.clear();
+        self.touched = false;
+        self.replaced = false;
+        Ok(())
+    }
 }
 
 /// Whether a stream has still pictures, which a receiver holds for longest.

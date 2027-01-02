@@ -655,6 +655,15 @@ impl DemuxCore {
         }))
     }
 
+    /// Peek the PID of the next packet at `(at, synced)` without mutating lookahead continuity.
+    #[inline(always)]
+    pub fn peek_header(&self, data: &[u8], at: u64, synced: bool) -> Option<u16> {
+        let scan = self.input.peek(data, at, synced);
+        let pos = scan.packet?;
+        let pkt = data.get(pos.index..)?.first_chunk::<188>()?;
+        Some(((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16)
+    }
+
     /// Advance a lookahead cursor by one packet and judge its continuity in one call.
     /// Propagates `OutOfMemory` without advancing the cursor if `LookaheadCore` cannot allocate.
     #[inline(always)]

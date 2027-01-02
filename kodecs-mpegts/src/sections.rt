@@ -77,6 +77,12 @@ impl Reassembler {
         self.started = false;
     }
 
+    pub fn restore_empty(&mut self, started: bool) {
+        self.acc.clear();
+        self.place = None;
+        self.started = started;
+    }
+
     pub fn held(&self) -> usize { self.acc.len() }
     pub fn bytes(&self) -> &[u8] { self.acc.as_slice() }
     pub fn started(&self) -> bool { self.started }

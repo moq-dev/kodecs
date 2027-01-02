@@ -5,15 +5,17 @@
 //! used only when its CRC-32/MPEG-2 matches: a corrupt one is dropped whole, and the last
 //! good table stays in force until a repetition replaces it.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use crate::Pid;
 
 use super::error::{Context, Result, malformed, unsupported};
 use crate::descriptor::Descriptor;
-use crate::engine::{self, Collection, Fold, OutOfMemory, SectionError, Stills};
+#[cfg(test)]
+use crate::engine::Stills;
+use crate::engine::{self, OutOfMemory, SectionError};
 use crate::work::work;
 
 /// CRC-32/MPEG-2 (ISO/IEC 13818-1 Annex A), MSB first with no final XOR.
@@ -108,34 +110,31 @@ pub enum PatUpdate {
 	Repeated,
 }
 
-/// The sections of one PAT version collected so far.
-#[derive(Clone)]
-struct Sections {
-	collection: Collection,
-	transport_stream_id: u16,
-	/// By section_number, each shared with every clone.
-	entries: BTreeMap<u8, Arc<Vec<[u16; 2]>>>,
-}
-
-impl Sections {
-	fn try_table(&self) -> Result<Pat, OutOfMemory> {
-		let count: usize = self.entries.values().map(|entries| entries.len()).sum();
-		work(count);
-		let mut programs = Vec::new();
-		programs.try_reserve_exact(count).map_err(|_| crate::engine::oom())?;
-		for entries in self.entries.values() {
-			for &[program_number, pid] in entries.iter() {
+fn overlay_pat(overlay: &engine::PatOverlay, base: Option<&engine::PatTable>) -> Result<Pat, OutOfMemory> {
+	let last = overlay.last(base);
+	let mut count = 0usize;
+	for num in 0..=last {
+		if let Some(entries) = overlay.section_entries(base, num) {
+			count = count.saturating_add(entries.len());
+		}
+	}
+	work(count);
+	let mut programs = Vec::new();
+	programs.try_reserve_exact(count).map_err(|_| crate::engine::oom())?;
+	for num in 0..=last {
+		if let Some(entries) = overlay.section_entries(base, num) {
+			for &[program_number, pid] in entries {
 				programs.push(Association {
 					program_number,
 					pmt_pid: Pid(pid),
 				});
 			}
 		}
-		Ok(Pat {
-			transport_stream_id: self.transport_stream_id,
-			programs,
-		})
 	}
+	Ok(Pat {
+		transport_stream_id: overlay.stream(base),
+		programs,
+	})
 }
 
 /// Collects PAT sections until every section of one version has arrived.
@@ -146,10 +145,14 @@ impl Sections {
 /// Clones share the sections collected, so one is cheap however large the table is.
 #[derive(Clone, Default)]
 pub(crate) struct PatAssembler {
-	sections: Option<Arc<Sections>>,
+	table: Option<Arc<engine::PatTable>>,
 }
 
 impl PatAssembler {
+	pub(crate) fn table(&self) -> Option<&engine::PatTable> {
+		self.table.as_deref()
+	}
+
 	/// Fold in the CRC-protected PAT sections one packet completed, reporting the last whole
 	/// table among them. `None` while sections are missing.
 	///
@@ -173,54 +176,97 @@ impl PatAssembler {
 		sections: impl IntoIterator<Item = &'a [u8]>,
 		verify_crc: bool,
 	) -> Result<Option<PatUpdate>, OutOfMemory> {
-		let mut whole = None;
-		let mut changed = false;
-		for section in sections {
-			let Some(new) = self.section(section, verify_crc)? else {
-				continue;
-			};
-			if let Some(sections) = self.sections.as_ref().filter(|sections| sections.collection.complete()) {
-				changed |= new;
-				whole = Some(sections.clone());
-			}
-		}
-		match whole {
-			Some(whole) if changed => Ok(Some(PatUpdate::Changed(whole.try_table()?))),
-			Some(_) => Ok(Some(PatUpdate::Repeated)),
-			None => Ok(None),
-		}
-	}
-
-	/// Collect one section, returning whether it was new, or `None` for one the table in force
-	/// has no use for.
-	fn section(&mut self, section: &[u8], verify_crc: bool) -> Result<Option<bool>, OutOfMemory> {
-		let Some(header) = engine::pat_section_checked(section, verify_crc) else {
+		let mut iter = sections.into_iter();
+		let Some(first) = iter.next() else {
 			return Ok(None);
 		};
-		work(section.len());
-		if let Some(sections) = &mut self.sections {
-			let held = sections.entries.get(&header.number);
-			let same = held.is_some_and(|held| engine::lists(section, held));
-			let mut collection = sections.collection;
-			match collection.fold(header, same) {
-				Fold::Repeats => return Ok(Some(false)),
-				Fold::Adds => {
-					let entries = Arc::new(engine::programs(section)?);
-					// Another clone still holding these sections costs a copy of at most 256 pointers.
-					let sections = Arc::make_mut(sections);
-					sections.collection = collection;
-					sections.entries.insert(header.number, entries);
-					return Ok(Some(true));
+		// Fast path: the common case is one repeated section of an already-complete PAT.
+		let mut pending_first = Some(first);
+		let mut saw_repeated = false;
+		if let Some(table) = self.table.as_deref() {
+			let mut cur = first;
+			loop {
+				match table.check_repeat(cur, verify_crc) {
+					1 => {}
+					2 => {
+						work(cur.len());
+						saw_repeated = true;
+					}
+					_ => {
+						pending_first = Some(cur);
+						break;
+					}
 				}
-				Fold::Replaces => {}
+				match iter.next() {
+					Some(next) => cur = next,
+					None => {
+						return Ok(saw_repeated.then_some(PatUpdate::Repeated));
+					}
+				}
 			}
 		}
-		self.sections = Some(Arc::new(Sections {
-			collection: Collection::new(header),
-			transport_stream_id: header.stream,
-			entries: BTreeMap::from([(header.number, Arc::new(engine::programs(section)?))]),
-		}));
-		Ok(Some(true))
+		self.push_changed(pending_first.into_iter().chain(iter), verify_crc, saw_repeated)
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn push_changed<'a>(
+		&mut self,
+		sections: impl IntoIterator<Item = &'a [u8]>,
+		verify_crc: bool,
+		mut saw_repeated: bool,
+	) -> Result<Option<PatUpdate>, OutOfMemory> {
+		let mut overlay = engine::PatOverlay::new();
+		let mut whole_pat = None;
+		let mut changed = false;
+		{
+			let base = self.table.as_deref();
+			for section in sections {
+				let Some(new) = overlay.fold(base, section, verify_crc)? else {
+					continue;
+				};
+				work(section.len());
+				if overlay.complete(base) {
+					changed |= new;
+					if changed {
+						if new || whole_pat.is_none() {
+							whole_pat = Some(overlay_pat(&overlay, base)?);
+						}
+					} else {
+						saw_repeated = true;
+					}
+				}
+			}
+		}
+		if overlay.touched() {
+			match &mut self.table {
+				Some(arc) => {
+					if let Some(table) = Arc::get_mut(arc) {
+						overlay.commit(table)?;
+					} else if overlay.replaced() {
+						let mut fresh = engine::PatTable::new();
+						overlay.commit(&mut fresh)?;
+						*arc = Arc::new(fresh);
+					} else {
+						let mut cloned = arc.try_clone()?;
+						overlay.commit(&mut cloned)?;
+						*arc = Arc::new(cloned);
+					}
+				}
+				None => {
+					let mut fresh = engine::PatTable::new();
+					overlay.commit(&mut fresh)?;
+					self.table = Some(Arc::new(fresh));
+				}
+			}
+		}
+		if let Some(pat) = whole_pat {
+			Ok(Some(PatUpdate::Changed(pat)))
+		} else if saw_repeated {
+			Ok(Some(PatUpdate::Repeated))
+		} else {
+			Ok(None)
+		}
 	}
 }
 
@@ -237,8 +283,10 @@ pub struct Es {
 
 /// The longest a receiver holds data of a stream before decoding it (H.222.0 (08/2023) 2.4.2.7),
 /// unless its type or descriptors allow longer ([`Es::hold`]).
+#[cfg(test)]
 pub(crate) const HOLD: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
 impl Es {
 	/// The longest a receiver may hold the stream's data before decoding it, by its type and
 	/// descriptors: H.222.0 (08/2023) 2.4.2.7 allows [`HOLD`] in general, 10 s for ISO/IEC 14496,

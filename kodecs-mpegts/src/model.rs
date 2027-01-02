@@ -4,6 +4,7 @@
 mod buffers;
 mod clock;
 mod continuity;
+mod differential;
 mod reference;
 mod schedule;
 mod tables;

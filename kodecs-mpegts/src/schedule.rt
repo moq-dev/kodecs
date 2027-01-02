@@ -13,6 +13,16 @@ pub fn slot_at(nanos: u128) -> u128
     nanos / SLOT
 }
 
+/// How many whole seconds a schedule sending up to `window_nanos` ahead runs before media zero:
+/// past the 2 s lead plus window plus one 25 ms PCR slot, rounded up to whole seconds.
+pub fn origin_secs(window_nanos: u128) -> u64
+    ensures { 3 ≤ result }
+{
+    let lead = window_nanos.saturating_add(2_025_000_000);
+    let secs = (lead / SECOND).saturating_add(if lead % SECOND > 0 { 1 } else { 0 });
+    secs.min(u64::MAX as u128) as u64
+}
+
 pub fn grid_pcr(index: u128) -> u128
     ensures { result < 2576980377600 }
 {
@@ -750,4 +760,217 @@ pub fn with_pcr(packets: &[u8], ticks: u64, out: &mut Vec<u8>) -> Result<bool, F
         k = k.saturating_add(1);
     }
     Ok(at > 0)
+}
+
+/// Assemble a padded slot's wire packets into `out` (zero allocation, sequential byte cursor)
+/// using the exact packet positions planned against receiver buffers.
+/// Returns the number of 188-byte packets written to `out`.
+pub fn layout_padded(
+    packets: &[u8],
+    positions: &[usize],
+    clock: &[u8; 188],
+    null: &[u8; 188],
+    clocked: bool,
+    nulls: usize,
+    out: &mut [u8],
+) -> usize
+    ensures { (nulls ≤ result) × (clocked ≡ false → 1 ≤ result) }
+{
+    let pkt_count = packets.len() / 188;
+    let count = (if clocked { 0usize } else { 1usize })
+        .saturating_add(pkt_count)
+        .saturating_add(nulls);
+    let mut written: usize = 0;
+    let mut dst: usize = 0;
+    if !clocked {
+        if let Some(slot) = out.get_mut(0..188) {
+            slot.copy_from_slice(clock);
+        }
+        written = 1;
+        dst = 188;
+    }
+    let pairs = positions.len().min(pkt_count);
+    let mut src: usize = 0;
+    for i in 0..pairs {
+        let pos = positions[i];
+        let pad = pos.saturating_sub(written);
+        for _ in 0..pad {
+            let next_dst = dst.saturating_add(188);
+            if let Some(slot) = out.get_mut(dst..next_dst) {
+                slot.copy_from_slice(null);
+            }
+            dst = next_dst;
+        }
+        written = written.saturating_add(pad);
+        let next_src = src.saturating_add(188);
+        let next_dst = dst.saturating_add(188);
+        if let (Some(pkt), Some(slot)) = (packets.get(src..next_src), out.get_mut(dst..next_dst)) {
+            slot.copy_from_slice(pkt);
+        }
+        src = next_src;
+        dst = next_dst;
+        written = written.saturating_add(1);
+    }
+    let tail = count.saturating_sub(written);
+    for _ in 0..tail {
+        let next_dst = dst.saturating_add(188);
+        if let Some(slot) = out.get_mut(dst..next_dst) {
+            slot.copy_from_slice(null);
+        }
+        dst = next_dst;
+    }
+    written.saturating_add(tail)
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ShortLane {
+    pid: u16,
+    first: u16,
+    last: u16,
+    weight: i64,
+    credit: i64,
+}
+
+impl ShortLane {
+    fn none(pid: u16, none: u16) -> Self {
+        Self { pid, first: none, last: none, weight: 0, credit: 0 }
+    }
+}
+
+fn short_ahead(lane: ShortLane) -> i64 { lane.credit.saturating_add(lane.weight) }
+
+fn short_link(lane: &mut ShortLane, links: &mut [u16; 512], idx: u16, none: u16) {
+    if lane.first == none {
+        lane.first = idx;
+    } else if let Some(slot) = links.get_mut(lane.last as usize) {
+        *slot = idx;
+    }
+    lane.last = idx;
+    lane.weight = lane.weight.saturating_add(1);
+}
+
+/// Assemble an unpadded slot's wire packets directly into `out` by smooth weighted round-robin
+/// with zero heap allocation (stack links for up to 512 packets and 30 distinct PIDs).
+/// Returns `false` if the slot exceeds those inline bounds, so the caller can fall back to `arrange`.
+pub fn layout_unpadded(
+    packets: &[u8],
+    system: &[u16],
+    clock: &[u8; 188],
+    null: &[u8; 188],
+    nulls: usize,
+    out: &mut [u8],
+    positions: &mut [usize],
+) -> bool
+    ensures { result ≡ true → length packets.now < 96444 }
+{
+    let count = packets.len() / 188;
+    if count > 512 {
+        return false;
+    }
+    let after_clock = count.saturating_add(nulls);
+    let clock_pid = u16::from_be_bytes([clock[1], clock[2]]) & 0x1fff;
+    let none = count as u16;
+    let mut links = [none; 512];
+    let mut tables = ShortLane::none(clock_pid, none);
+    let mut lanes = [ShortLane::none(0, none); 32];
+    lanes[0] = tables;
+    let mut used: usize = 1;
+    for i in 0..count {
+        let Some(pid) = pid_of(packets, i) else { break };
+        if system.contains(&pid) {
+            short_link(&mut tables, &mut links, i as u16, none);
+            continue;
+        }
+        let mut found = used;
+        for k in 0..used {
+            if lanes.get(k).is_some_and(|lane| lane.pid == pid) {
+                found = k;
+                break;
+            }
+        }
+        if found == used {
+            // Reserve slot 31 for the null lane.
+            if used >= 31 { return false; }
+            lanes[used] = ShortLane::none(pid, none);
+            used = used.saturating_add(1);
+        }
+        if let Some(lane) = lanes.get_mut(found) {
+            short_link(lane, &mut links, i as u16, none);
+        }
+    }
+    let null_weight = nulls.min(0xffff_ffff) as i64;
+    if let Some(lane) = lanes.get_mut(used) {
+        *lane = ShortLane { pid: 0x1fff, first: none, last: none, weight: null_weight, credit: 0 };
+        used = used.saturating_add(1);
+    }
+    lanes[0].weight = lanes[0].weight.saturating_add(1);
+    let mut total: i64 = 0;
+    for k in 0..used {
+        if let Some(lane) = lanes.get(k) {
+            total = total.saturating_add(lane.weight);
+        }
+    }
+    for k in 0..used {
+        if let Some(lane) = lanes.get_mut(k) {
+            lane.credit = if k == 0 { lane.weight.saturating_sub(total) } else { lane.weight };
+        }
+    }
+    if let Some(slot) = out.get_mut(0..188) {
+        slot.copy_from_slice(clock);
+    }
+    let mut dst: usize = 188;
+    let record_positions = !positions.is_empty();
+    let mut left = total.saturating_sub(1);
+    for at in 0..after_clock {
+        let wire_at = at.saturating_add(1);
+        let next_dst = dst.saturating_add(188);
+        let mut pick: usize = 0;
+        let mut most = short_ahead(lanes[0]);
+        for k in 1..used {
+            let Some(lane) = lanes.get(k) else { break };
+            let furthest = short_ahead(*lane);
+            if furthest > most {
+                pick = k;
+                most = furthest;
+            }
+        }
+        let next = match lanes.get(pick) { Some(lane) => lane.first, None => none };
+        if tables.first != none && (left <= 0 || (next != none && tables.first < next)) {
+            let table = tables.first as usize;
+            tables.first = links.get(table).copied().unwrap_or(none);
+            if record_positions {
+                if let Some(slot) = positions.get_mut(table) { *slot = wire_at; }
+            }
+            let start = table.saturating_mul(188);
+            if let (Some(pkt), Some(slot)) = (packets.get(start..start.saturating_add(188)), out.get_mut(dst..next_dst)) {
+                slot.copy_from_slice(pkt);
+            }
+            dst = next_dst;
+            continue;
+        }
+        for k in 0..used {
+            if let Some(lane) = lanes.get_mut(k) {
+                lane.credit = short_ahead(*lane);
+                if k == pick {
+                    lane.credit = lane.credit.saturating_sub(total);
+                    lane.first = links.get(next as usize).copied().unwrap_or(none);
+                }
+            }
+        }
+        left = left.saturating_sub(1);
+        let next_idx = next as usize;
+        if next_idx < count {
+            if record_positions {
+                if let Some(slot) = positions.get_mut(next_idx) { *slot = wire_at; }
+            }
+            let start = next_idx.saturating_mul(188);
+            if let (Some(pkt), Some(slot)) = (packets.get(start..start.saturating_add(188)), out.get_mut(dst..next_dst)) {
+                slot.copy_from_slice(pkt);
+            }
+        } else if let Some(slot) = out.get_mut(dst..next_dst) {
+            slot.copy_from_slice(null);
+        }
+        dst = next_dst;
+    }
+    true
 }

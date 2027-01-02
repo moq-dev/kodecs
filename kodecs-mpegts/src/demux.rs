@@ -13,11 +13,15 @@ use rustc_hash::FxHashMap;
 
 use crate::Pid;
 use crate::clock::{Pcr, ProgramClock};
-use crate::engine::{DemuxCore, LookaheadCore, Reader, StepOutcome};
+#[cfg(test)]
+use crate::engine::LookaheadCore;
+use crate::engine::{DemuxCore, Reader, StepOutcome};
 use crate::error::Error;
 use crate::health::{Continuation, Errors, PidErrors};
 use crate::mux_rate::{Meter, Verdict};
-use crate::packet::{PACKET_SIZE, PatReader, PmtReader};
+#[cfg(test)]
+use crate::packet::PmtReader;
+use crate::packet::{PACKET_SIZE, PatReader};
 use crate::psi::{PatUpdate, Pmt};
 use crate::work::work;
 use programs::Programs;
@@ -119,6 +123,7 @@ impl<'a> Packet<'a> {
 }
 
 /// Where a caller reads packets ahead of routing, with their continuity from there.
+#[cfg(test)]
 pub(crate) struct Cursor {
 	/// The input offset of the next byte to read.
 	pub at: u64,
@@ -126,6 +131,7 @@ pub(crate) struct Cursor {
 	continuity: LookaheadCore,
 }
 
+#[cfg(test)]
 impl Cursor {
 	/// `pid` changed route in what was read ahead, as [`Demux::restart`] says of one routed.
 	pub fn restart(&mut self, pid: Pid) -> crate::Result<()> {
@@ -134,6 +140,7 @@ impl Cursor {
 }
 
 /// One packet read ahead of routing.
+#[cfg(test)]
 pub(crate) struct Ahead<'a> {
 	pub pkt: &'a [u8; PACKET_SIZE],
 	/// The packet's offset in the input.
@@ -400,8 +407,32 @@ impl Demux {
 		self.core.pts(pid.as_u16());
 	}
 
+	/// Raw accessors for cohesive Rattle lookahead in [`crate::step::Steps`].
+	pub(crate) fn core_ref(&self) -> &DemuxCore {
+		&self.core
+	}
+
+	pub(crate) fn scratch_ref(&self) -> &[u8] {
+		&self.scratch
+	}
+
+	pub(crate) fn pat_state(&self) -> (&[u8], bool, Option<&crate::engine::PatTable>) {
+		self.pat.state()
+	}
+
+	/// Peek the next unrouted packet directly for the step detector hot path.
+	#[inline(always)]
+	pub(crate) fn front_raw(&self) -> Option<(&[u8; PACKET_SIZE], u64, bool, crate::engine::Chain)> {
+		let (scanned, found) = self.core.front(&self.scratch);
+		work(scanned);
+		let found = found?;
+		let pkt = self.scratch.get(found.index..)?.first_chunk()?;
+		Some((pkt, found.offset, found.synced, found.chain))
+	}
+
 	/// The packet [`next`](Self::next) returns next, not yet routed, and a cursor to read ahead
 	/// from it, itself first.
+	#[cfg(test)]
 	pub(crate) fn front(&self) -> Option<(Ahead<'_>, Cursor)> {
 		let (scanned, found) = self.core.front(&self.scratch);
 		work(scanned);
@@ -425,6 +456,7 @@ impl Demux {
 	/// The next packet at `cursor`, advancing it. `None` once only a partial packet remains,
 	/// with the cursor left where more input resumes. Nothing may route meanwhile: the chains the
 	/// cursor has yet to read are the ones as routed.
+	#[cfg(test)]
 	pub(crate) fn peek(&self, cursor: &mut Cursor) -> crate::Result<Option<Ahead<'_>>> {
 		let (next, synced, scanned, found) = self
 			.core
@@ -448,11 +480,13 @@ impl Demux {
 
 	/// Continue reading the PAT from the routing cursor without consuming input or copying the
 	/// table collected.
+	#[cfg(test)]
 	pub(crate) fn pat_reader(&self) -> crate::Result<PatReader> {
 		self.pat.try_clone()
 	}
 
 	/// [`pat_reader`](Self::pat_reader) for the PMT PID `pid`, with the section it has begun.
+	#[cfg(test)]
 	pub(crate) fn pmt_reader(&self, pid: Pid) -> crate::Result<PmtReader> {
 		match self.core.pmt_reader_state(pid.as_u16()) {
 			Some((bytes, started)) => PmtReader::from_state(bytes, started),

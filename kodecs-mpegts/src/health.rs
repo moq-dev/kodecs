@@ -11,12 +11,14 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 
 use crate::Pid;
+#[cfg(test)]
 use crate::clock::PCR_HZ;
 #[cfg(test)]
 use crate::engine::Grid;
 use crate::engine::{self, Continuity};
 
 /// `PTS_error`: 700 ms.
+#[cfg(test)]
 pub(crate) const PTS_LIMIT: u64 = PCR_HZ * 7 / 10;
 /// ISO/IEC 13818-1 G.1: sync is lost after two consecutive corrupt sync bytes, and acquired
 /// after five consecutive correct ones.

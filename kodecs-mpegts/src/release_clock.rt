@@ -1,6 +1,15 @@
-//! Advance on the source PCR until a splice. The Rust byte queue drains
-//! the old run before beginning the new timebase.
+//! Advance on the source PCR until a splice, probing PAT/PMT and cutting
+//! input reads into timed runs inside one cohesive Rattle pipeline.
 use crate::clock::{along, forward, splice, Sample, PCR_WRAP};
+use crate::health::{Chain, Continuity};
+use crate::packet::{adaptation_valid, indicator, pcr};
+use crate::pes::reserve;
+use crate::psi::{PatOverlay, PatTable, program_map_checked};
+use crate::sections::Reassembler;
+
+const PACKET_SIZE: usize = 188;
+const PCR_OFFSET: u64 = 10;
+const STAGING_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 fn sample_step(last: u64, raw: u64, changed: bool, flagged: bool, single: bool) -> Option<u64> {
     let by = forward(last, raw, true);
@@ -164,4 +173,830 @@ impl Recovery {
 
     /// A run got this time.
     pub fn commit(&mut self, micros: u64) { self.micros = Some(micros); }
+}
+
+/// Errors reported by [`ClockCore`].
+#[derive(Clone, Copy, Drop)]
+pub enum ClockError {
+    InvalidObject,
+    OutOfMemory,
+    InvalidPcrPid,
+    InvalidPmtPid(u16),
+    ProbeBudgetExhausted,
+    MissingClockAtEof,
+    NoPcrFound,
+    BadInterval,
+    BufferLimit,
+    NoPendingRun,
+}
+
+/// One slice cut from the front input chunk, to be materialized by the shell.
+#[derive(Clone, Copy, Drop)]
+pub struct Cut {
+    pub from: usize,
+    pub to: usize,
+    pub copy_small: bool,
+    pub keyframe: bool,
+    pub restart: u64,
+    pub after_loss: bool,
+    pub pcr_pid: Option<u16>,
+    pub takes_attached: bool,
+}
+
+/// Metadata for a run ready to be returned by `Clock::next`.
+#[derive(Clone, Copy, Drop)]
+pub struct ReadyMeta {
+    pub len: usize,
+    pub timestamp_us: u64,
+    pub provisional: bool,
+}
+
+/// Outcome of one [`ClockCore::step`] call.
+#[derive(Clone, Copy, Drop)]
+pub enum ClockStep {
+    Wait,
+    Ready,
+    ConsumedInput,
+    FlushCuts,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct InputCursor {
+    len: usize,
+    from: usize,
+    cursor: usize,
+    keyframe: bool,
+    after_loss: bool,
+    attached_pending: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct PendingMeta {
+    at: u64,
+    len: usize,
+}
+
+fn read_pat_sections(
+    reader: &mut Reassembler,
+    base: Option<&PatTable>,
+    overlay: &mut PatOverlay,
+    pkt: &[u8],
+    chain: Chain,
+    program: Option<u16>,
+) -> Result<Option<Option<(u16, u16)>>, ClockError> {
+    let (completed, _) = reader.read_table(pkt, chain, 0).map_err(|_| ClockError::OutOfMemory)?;
+    let mut changed = false;
+    let mut last_assoc: Option<Option<(u16, u16)>> = None;
+    for i in 0..completed.len() {
+        let Some(is_new) = overlay.fold(base, completed.data(i), false).map_err(|_| ClockError::OutOfMemory)? else {
+            continue;
+        };
+        if is_new && overlay.complete(base) {
+            changed = true;
+            last_assoc = Some(overlay.select_first(base, program));
+        }
+    }
+    if changed { Ok(last_assoc) } else { Ok(None) }
+}
+
+fn read_pmt_sections(
+    reader: &mut Reassembler,
+    pkt: &[u8],
+    chain: Chain,
+    program_number: u16,
+    pcr_pid: &mut Option<u16>,
+) -> Result<(), ClockError> {
+    let (completed, _) = reader.read_table(pkt, chain, 2).map_err(|_| ClockError::OutOfMemory)?;
+    for i in 0..completed.len() {
+        let Some(map) = program_map_checked(completed.data(i), false).map_err(|_| ClockError::OutOfMemory)? else {
+            continue;
+        };
+        if map.program() == program_number {
+            let clock = map.clock();
+            *pcr_pid = if clock == 0x1fff { None } else { Some(clock) };
+        }
+    }
+    Ok(())
+}
+
+/// Only the PAT and the selected PMT need continuity. A new association starts a fresh PMT chain.
+#[derive(Drop)]
+struct TablesCore {
+    pat_counter: Continuity,
+    pmt_counter: Continuity,
+    pat_reader: Reassembler,
+    pmt_reader: Reassembler,
+    pat_table: PatTable,
+    association: Option<(u16, u16)>,
+    pmt_pcr_pid: Option<u16>,
+}
+
+#[derive(Drop)]
+struct ProbeStage {
+    pat_counter: Continuity,
+    pmt_counter: Continuity,
+    pat_reader: Reassembler,
+    pmt_reader: Reassembler,
+    pat_overlay: PatOverlay,
+    association: Option<(u16, u16)>,
+    pmt_pcr_pid: Option<u16>,
+}
+
+impl ProbeStage {
+    #[inline(always)]
+    fn follows(&self, pid: u16) -> bool {
+        pid == 0 || match self.association { Some((_, pmt_pid)) => pid == pmt_pid, None => false }
+    }
+}
+
+impl TablesCore {
+    fn new() -> Self {
+        Self {
+            pat_counter: Continuity::new(),
+            pmt_counter: Continuity::new(),
+            pat_reader: Reassembler::new(),
+            pmt_reader: Reassembler::new(),
+            pat_table: PatTable::new(),
+            association: None,
+            pmt_pcr_pid: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pat_counter = Continuity::new();
+        self.pmt_counter = Continuity::new();
+        self.pat_reader.reset();
+        self.pmt_reader.reset();
+        self.pat_table.forget();
+        self.association = None;
+        self.pmt_pcr_pid = None;
+    }
+
+    #[inline(always)]
+    fn follows(&self, pid: u16) -> bool {
+        pid == 0 || match self.association { Some((_, pmt_pid)) => pid == pmt_pid, None => false }
+    }
+
+    fn stage(&self) -> Result<ProbeStage, ClockError> {
+        Ok(ProbeStage {
+            pat_counter: self.pat_counter,
+            pmt_counter: self.pmt_counter,
+            pat_reader: self.pat_reader.try_clone().map_err(|_| ClockError::OutOfMemory)?,
+            pmt_reader: self.pmt_reader.try_clone().map_err(|_| ClockError::OutOfMemory)?,
+            pat_overlay: PatOverlay::new(),
+            association: self.association,
+            pmt_pcr_pid: self.pmt_pcr_pid,
+        })
+    }
+
+    fn commit_stage(&mut self, mut stage: ProbeStage) -> Result<(), ClockError> {
+        stage.pat_overlay.commit(&mut self.pat_table).map_err(|_| ClockError::OutOfMemory)?;
+        self.pat_counter = stage.pat_counter;
+        self.pmt_counter = stage.pmt_counter;
+        self.pat_reader = stage.pat_reader;
+        self.pmt_reader = stage.pmt_reader;
+        self.association = stage.association;
+        self.pmt_pcr_pid = stage.pmt_pcr_pid;
+        Ok(())
+    }
+
+    fn read_staged(&self, stage: &mut ProbeStage, program: Option<u16>, pid: u16, pkt: &[u8; 188])
+        -> Result<(), ClockError>
+    {
+        if pid == 0 {
+            let mut counter = stage.pat_counter;
+            let (chain, _) = counter.observe_188(pkt);
+            if matches!(chain, Chain::Broken | Chain::Corrupt) {
+                stage.pat_reader.reset();
+            }
+            if let Some(assoc) = read_pat_sections(
+                &mut stage.pat_reader,
+                Some(&self.pat_table),
+                &mut stage.pat_overlay,
+                pkt,
+                chain,
+                program,
+            )? {
+                if let Some((_, pmt_pid)) = assoc {
+                    if pmt_pid == 0 || pmt_pid == 0x1fff {
+                        return Err(ClockError::InvalidPmtPid(pmt_pid));
+                    }
+                }
+                if assoc != stage.association {
+                    stage.association = assoc;
+                    stage.pmt_reader.reset();
+                    stage.pmt_counter = Continuity::new();
+                    stage.pmt_pcr_pid = None;
+                }
+            }
+            stage.pat_counter = counter;
+        } else if let Some((program_number, pmt_pid)) = stage.association {
+            if pid == pmt_pid {
+                let mut counter = stage.pmt_counter;
+                let (chain, _) = counter.observe_188(pkt);
+                if matches!(chain, Chain::Broken | Chain::Corrupt) {
+                    stage.pmt_reader.reset();
+                }
+                read_pmt_sections(&mut stage.pmt_reader, pkt, chain, program_number, &mut stage.pmt_pcr_pid)?;
+                stage.pmt_counter = counter;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit the counter with the packet so a retry gets the same continuity verdict,
+    /// including when the refused packet was itself a duplicate.
+    fn read_packet(&mut self, program: Option<u16>, pid: u16, pkt: &[u8; 188]) -> Result<(), ClockError> {
+        if pid == 0 {
+            let mut counter = self.pat_counter;
+            let (chain, _) = counter.observe_188(pkt);
+            if matches!(chain, Chain::Broken | Chain::Corrupt) {
+                self.pat_reader.reset();
+            }
+            let mut overlay = PatOverlay::new();
+            let assoc_update = if self.pat_reader.held() == 0 {
+                let was_started = self.pat_reader.started();
+                let res = read_pat_sections(
+                    &mut self.pat_reader,
+                    Some(&self.pat_table),
+                    &mut overlay,
+                    pkt,
+                    chain,
+                    program,
+                );
+                let update = match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.pat_reader.restore_empty(was_started);
+                        return Err(err);
+                    }
+                };
+                if let Some(Some((_, pmt_pid))) = update {
+                    if pmt_pid == 0 || pmt_pid == 0x1fff {
+                        self.pat_table.forget();
+                        return Err(ClockError::InvalidPmtPid(pmt_pid));
+                    }
+                }
+                if overlay.commit(&mut self.pat_table).is_err() {
+                    self.pat_reader.restore_empty(was_started);
+                    return Err(ClockError::OutOfMemory);
+                }
+                update
+            } else {
+                let mut staged_reader = self.pat_reader.try_clone().map_err(|_| ClockError::OutOfMemory)?;
+                let update = read_pat_sections(
+                    &mut staged_reader,
+                    Some(&self.pat_table),
+                    &mut overlay,
+                    pkt,
+                    chain,
+                    program,
+                )?;
+                if let Some(Some((_, pmt_pid))) = update {
+                    if pmt_pid == 0 || pmt_pid == 0x1fff {
+                        self.pat_reader = staged_reader;
+                        self.pat_table.forget();
+                        return Err(ClockError::InvalidPmtPid(pmt_pid));
+                    }
+                }
+                overlay.commit(&mut self.pat_table).map_err(|_| ClockError::OutOfMemory)?;
+                self.pat_reader = staged_reader;
+                update
+            };
+            if let Some(assoc) = assoc_update {
+                if assoc != self.association {
+                    self.association = assoc;
+                    self.pmt_reader.reset();
+                    self.pmt_counter = Continuity::new();
+                    self.pmt_pcr_pid = None;
+                }
+            }
+            self.pat_counter = counter;
+        } else if let Some((program_number, pmt_pid)) = self.association {
+            if pid == pmt_pid {
+                let mut counter = self.pmt_counter;
+                let (chain, _) = counter.observe_188(pkt);
+                if matches!(chain, Chain::Broken | Chain::Corrupt) {
+                    self.pmt_reader.reset();
+                }
+                let mut next_pcr = self.pmt_pcr_pid;
+                if self.pmt_reader.held() == 0 {
+                    let was_started = self.pmt_reader.started();
+                    if let Err(err) = read_pmt_sections(&mut self.pmt_reader, pkt, chain, program_number, &mut next_pcr) {
+                        self.pmt_reader.restore_empty(was_started);
+                        return Err(err);
+                    }
+                } else {
+                    let mut staged_reader = self.pmt_reader.try_clone().map_err(|_| ClockError::OutOfMemory)?;
+                    read_pmt_sections(&mut staged_reader, pkt, chain, program_number, &mut next_pcr)?;
+                    self.pmt_reader = staged_reader;
+                }
+                self.pmt_pcr_pid = next_pcr;
+                self.pmt_counter = counter;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Cohesive release-clock core: validates reads, probes PAT/PMT atomically, scans packets
+/// end-to-end inside Rattle, recovers PCR timing, and manages pending/ready run metadata.
+#[derive(Drop)]
+pub struct ClockCore {
+    declared: Option<u16>,
+    program: Option<u16>,
+    tables: TablesCore,
+    probed: u64,
+    probe_loss: bool,
+    offset: u64,
+    pending_break: bool,
+    after_loss: bool,
+    recovery: Recovery,
+    pending: Vec<PendingMeta>,
+    pending_head: usize,
+    ready: Vec<ReadyMeta>,
+    ready_head: usize,
+    pending_bytes: usize,
+    inputs: Vec<InputCursor>,
+    inputs_head: usize,
+    cuts: Vec<Cut>,
+}
+
+impl ClockCore {
+    pub fn new() -> Self {
+        Self {
+            declared: None,
+            program: None,
+            tables: TablesCore::new(),
+            probed: 0,
+            probe_loss: false,
+            offset: 0,
+            pending_break: false,
+            after_loss: false,
+            recovery: Recovery::new(),
+            pending: Vec::new(),
+            pending_head: 0,
+            ready: Vec::new(),
+            ready_head: 0,
+            pending_bytes: 0,
+            inputs: Vec::new(),
+            inputs_head: 0,
+            cuts: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn started(&self) -> bool { self.recovery.started() }
+
+    #[inline(always)]
+    pub fn pid(&self) -> Option<u16> { self.declared.or(self.tables.pmt_pcr_pid) }
+
+    #[inline(always)]
+    pub fn restarts(&self) -> u64 { self.recovery.restarts() }
+
+    #[inline(always)]
+    pub fn has_rate(&self) -> bool { self.recovery.has_rate() }
+
+    #[inline(always)]
+    pub fn probed(&self) -> u64 { self.probed }
+
+    #[inline(always)]
+    pub fn offset(&self) -> u64 { self.offset }
+
+    #[inline(always)]
+    pub fn ready_len(&self) -> usize { self.ready.len().saturating_sub(self.ready_head) }
+
+    #[inline(always)]
+    pub fn pending_len(&self) -> usize { self.pending.len().saturating_sub(self.pending_head) }
+
+    #[inline(always)]
+    pub fn input_len(&self) -> usize { self.inputs.len().saturating_sub(self.inputs_head) }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.input_len() == 0 && self.pending_len() == 0 && self.ready_len() == 0
+    }
+
+    pub fn ready_timestamp(&self, index: usize) -> Option<u64> {
+        let at = self.ready_head.checked_add(index)?;
+        match self.ready.get(at) { Some(r) => Some(r.timestamp_us), None => None }
+    }
+
+    pub fn input_from(&self, index: usize) -> Option<usize> {
+        let at = self.inputs_head.checked_add(index)?;
+        match self.inputs.get(at) { Some(input) => Some(input.from), None => None }
+    }
+
+    #[inline(always)]
+    pub fn cut_count(&self) -> usize { self.cuts.len() }
+
+    #[inline(always)]
+    pub fn cut(&self, index: usize) -> Option<Cut> { self.cuts.get(index).copied() }
+
+    #[inline(always)]
+    pub fn pop_ready(&mut self) -> Option<ReadyMeta> {
+        let item = self.ready.get(self.ready_head).copied()?;
+        self.ready_head = self.ready_head.saturating_add(1);
+        let len = self.ready.len();
+        if self.ready_head >= len {
+            self.ready.clear();
+            self.ready_head = 0;
+        } else if self.ready_head >= len - self.ready_head {
+            let head = self.ready_head;
+            self.ready.drain(..head);
+            self.ready_head = 0;
+        }
+        Some(item)
+    }
+
+    fn retire_front_input(&mut self) {
+        if self.inputs_head >= self.inputs.len() { return; }
+        self.inputs_head = self.inputs_head.saturating_add(1);
+        let len = self.inputs.len();
+        if self.inputs_head >= len {
+            self.inputs.clear();
+            self.inputs_head = 0;
+        } else if self.inputs_head >= len - self.inputs_head {
+            let head = self.inputs_head;
+            self.inputs.drain(..head);
+            self.inputs_head = 0;
+        }
+    }
+
+    fn pop_pending(&mut self) -> Option<PendingMeta> {
+        let item = self.pending.get(self.pending_head).copied()?;
+        self.pending_head = self.pending_head.saturating_add(1);
+        let len = self.pending.len();
+        if self.pending_head >= len {
+            self.pending.clear();
+            self.pending_head = 0;
+        } else if self.pending_head >= len - self.pending_head {
+            let head = self.pending_head;
+            self.pending.drain(..head);
+            self.pending_head = 0;
+        }
+        Some(item)
+    }
+
+    /// Select a PCR PID explicitly, or follow `program` in the tables, or the PAT's first.
+    pub fn declare(&mut self, pid: Option<u16>, program: Option<u16>) -> Result<(), ClockError>
+        ensures invalid_pat { pid ≡ Some 0 → result ≡ Err types.InvalidPcrPid }
+        ensures invalid_null { pid ≡ Some 8191 → result ≡ Err types.InvalidPcrPid }
+    {
+        if let Some(p) = pid {
+            if p == 0 || p == 0x1fff { return Err(ClockError::InvalidPcrPid); }
+        }
+        if self.declared != pid || self.program != program {
+            self.declared = pid;
+            self.program = program;
+            self.tables.reset();
+        }
+        Ok(())
+    }
+
+    /// Validate an aligned read, probe tables atomically if unclocked, and queue it.
+    /// Returns the number of packets validated.
+    pub fn push(&mut self, payload: &[u8], keyframe: bool, after_loss: bool) -> Result<usize, ClockError>
+        ensures empty_rejected { length payload.now ≡ 0 → result ≡ Err types.InvalidObject }
+    {
+        let count = payload.len() / PACKET_SIZE;
+        if count == 0 || payload.len() % PACKET_SIZE != 0 {
+            return Err(ClockError::InvalidObject);
+        }
+        for i in 0..count {
+            if payload.get(i.saturating_mul(PACKET_SIZE)) != Some(&0x47) {
+                return Err(ClockError::InvalidObject);
+            }
+        }
+        self.inputs.try_reserve(1).map_err(|_| ClockError::OutOfMemory)?;
+        if !self.recovery.started() && self.pid().is_none() {
+            self.probe(payload, count)?;
+        }
+        let probe_loss = self.probe_loss;
+        self.probe_loss = false;
+        self.inputs.try_push(InputCursor {
+            len: payload.len(),
+            from: 0,
+            cursor: 0,
+            keyframe,
+            after_loss: after_loss || probe_loss,
+            attached_pending: true,
+        }).map_err(|_| ClockError::OutOfMemory)?;
+        Ok(count)
+    }
+
+    fn probe(&mut self, payload: &[u8], count: usize) -> Result<(), ClockError> {
+        let mut staged: Option<ProbeStage> = None;
+        let mut probed = self.probed;
+        for i in 0..count {
+            probed = probed.saturating_add(PACKET_SIZE as u64);
+            if probed.saturating_sub(self.offset) > STAGING_BYTES_MAX as u64 {
+                return Err(ClockError::ProbeBudgetExhausted);
+            }
+            let Some(pkt) = payload.get(i.saturating_mul(PACKET_SIZE)..).and_then(|rest| rest.first_chunk::<188>()) else {
+                return Err(ClockError::InvalidObject);
+            };
+            let pid = ((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16;
+            let follows = match &staged {
+                Some(s) => s.follows(pid),
+                None => self.tables.follows(pid),
+            };
+            if !follows { continue; }
+            if staged.is_none() {
+                staged = Some(self.tables.stage()?);
+            }
+            let found_pcr = match &mut staged {
+                Some(s) => {
+                    self.tables.read_staged(s, self.program, pid, pkt)?;
+                    s.pmt_pcr_pid.is_some()
+                }
+                None => false,
+            };
+            if found_pcr { break; }
+        }
+        if let Some(stage) = staged {
+            self.tables.commit_stage(stage)?;
+        }
+        self.probed = probed;
+        Ok(())
+    }
+
+    /// End the current interpolation interval after dropped packets.
+    pub fn loss(&mut self) -> Result<usize, ClockError> {
+        if !self.recovery.started() && self.pid().is_none() {
+            self.probe_loss = true;
+            return Ok(0);
+        }
+        let mut work_steps = 0usize;
+        self.gap(&mut work_steps)?;
+        Ok(work_steps)
+    }
+
+    fn gap(&mut self, work_steps: &mut usize) -> Result<(), ClockError> {
+        self.ready.try_reserve(self.pending_len()).map_err(|_| ClockError::OutOfMemory)?;
+        self.drain(false, false, work_steps)?;
+        self.recovery.lose();
+        self.after_loss = true;
+        Ok(())
+    }
+
+    /// Scan packets from the front input chunk end-to-end inside Rattle.
+    /// Any cuts produced before returning (including on error) are exposed via `cut_count`/`cut`.
+    pub fn step(&mut self, payload: &[u8], immediate: bool, cut_budget: usize)
+        -> Result<(ClockStep, usize), (ClockError, usize)>
+    {
+        self.cuts.clear();
+        if self.ready_len() > 0 {
+            return Ok((ClockStep::Ready, 0));
+        }
+        if !self.recovery.started() && self.pid().is_none() {
+            return Ok((ClockStep::Wait, 0));
+        }
+        let Some(input_snapshot) = self.inputs.get(self.inputs_head).copied() else {
+            return Ok((ClockStep::Wait, 0));
+        };
+        let mut work_steps = 0usize;
+        if input_snapshot.after_loss {
+            if let Err(err) = self.gap(&mut work_steps) {
+                return Err((err, work_steps));
+            }
+            if let Some(slot) = self.inputs.get_mut(self.inputs_head) {
+                slot.after_loss = false;
+            }
+        }
+        let mut cursor = input_snapshot.cursor;
+        let len = input_snapshot.len;
+        let remaining = len.saturating_sub(cursor) / PACKET_SIZE;
+        for _ in 0..remaining {
+            work_steps = work_steps.saturating_add(1);
+            let to = cursor.saturating_add(PACKET_SIZE);
+            let Some(packet) = payload.get(cursor..).and_then(|tail| tail.first_chunk::<188>()) else {
+                return Err((ClockError::InvalidObject, work_steps));
+            };
+            let pid = ((packet[1] as u16 & 0x1f) << 8) | packet[2] as u16;
+            let at = self.offset;
+            if at >= self.probed && self.declared.is_none() && self.tables.follows(pid) {
+                if let Some(slot) = self.inputs.get_mut(self.inputs_head) {
+                    slot.cursor = cursor;
+                }
+                if let Err(err) = self.tables.read_packet(self.program, pid, packet) {
+                    return Err((err, work_steps));
+                }
+            }
+            if self.pid() == Some(pid) && packet[1] & 0x80 == 0 && adaptation_valid(packet) {
+                let next_break = self.pending_break || indicator(packet, 0x80);
+                if let Some(raw) = pcr(packet) {
+                    // Reserve ready room before cutting or mutating offset/recovery so OOM is atomic.
+                    if self.ready.try_reserve(self.pending_len().saturating_add(1)).is_err() {
+                        return Err((ClockError::OutOfMemory, work_steps));
+                    }
+                    if let Err(err) = self.enqueue_front(cursor, at) {
+                        if matches!(err, ClockError::BufferLimit) {
+                            self.retire_front_input();
+                        }
+                        return Err((err, work_steps));
+                    }
+                    self.pending_break = next_break;
+                    if let Err(err) = self.sample(pid, raw, at.saturating_add(PCR_OFFSET), &mut work_steps) {
+                        return Err((err, work_steps));
+                    }
+                    self.offset = at.saturating_add(PACKET_SIZE as u64);
+                    cursor = to;
+                    if let Some(slot) = self.inputs.get_mut(self.inputs_head) {
+                        slot.cursor = cursor;
+                    }
+                    if self.ready_len() > 0 {
+                        break;
+                    }
+                    // Keep room for the tail cut: once a run is ready, the rest of this read must
+                    // be cut and timed before the run is returned.
+                    if self.cuts.len().saturating_add(1) >= cut_budget {
+                        return Ok((ClockStep::FlushCuts, work_steps));
+                    }
+                    continue;
+                }
+                self.pending_break = next_break;
+            }
+            self.offset = at.saturating_add(PACKET_SIZE as u64);
+            cursor = to;
+            if let Some(slot) = self.inputs.get_mut(self.inputs_head) {
+                slot.cursor = cursor;
+            }
+        }
+        if cursor < len {
+            return Ok((if self.ready_len() > 0 { ClockStep::Ready } else { ClockStep::FlushCuts }, work_steps));
+        }
+        let needs_cut = match self.inputs.get(self.inputs_head) {
+            Some(slot) => slot.from < cursor,
+            None => false,
+        };
+        if needs_cut && self.cuts.len() >= cut_budget {
+            return Ok((ClockStep::FlushCuts, work_steps));
+        }
+        let need_ready = self.pending_len().saturating_add(if needs_cut { 1 } else { 0 });
+        if self.ready.try_reserve(need_ready).is_err() {
+            return Err((ClockError::OutOfMemory, work_steps));
+        }
+        if needs_cut {
+            if let Err(err) = self.enqueue_front(cursor, self.offset) {
+                if matches!(err, ClockError::BufferLimit) {
+                    self.retire_front_input();
+                }
+                return Err((err, work_steps));
+            }
+        }
+        if let Err(err) = self.drain(true, immediate, &mut work_steps) {
+            return Err((err, work_steps));
+        }
+        self.retire_front_input();
+        Ok((ClockStep::ConsumedInput, work_steps))
+    }
+
+    /// After draining input, extrapolate the tail and make it available to `next`.
+    pub fn finish(&mut self) -> Result<usize, ClockError> {
+        if self.pending_len() == 0 && self.input_len() == 0 {
+            return Ok(0);
+        }
+        if !self.recovery.started() {
+            if self.pid().is_none() {
+                return Err(ClockError::MissingClockAtEof);
+            }
+            return Err(ClockError::NoPcrFound);
+        }
+        self.ready.try_reserve(self.pending_len()).map_err(|_| ClockError::OutOfMemory)?;
+        let mut work_steps = 0usize;
+        self.drain(false, false, &mut work_steps)?;
+        Ok(work_steps)
+    }
+
+    /// Discard packets that cannot be paced after input ends before the first PCR.
+    pub fn discard_unclocked(&mut self) -> bool
+        ensures { result ≡ true → (self.new.pending_bytes ≡ 0) × (self.new.probed ≡ self.new.offset) }
+    {
+        if self.recovery.started() || self.is_empty() {
+            return false;
+        }
+        self.inputs.clear();
+        self.inputs_head = 0;
+        self.pending.clear();
+        self.pending_head = 0;
+        self.pending_bytes = 0;
+        self.probed = self.offset;
+        true
+    }
+
+    /// Provisional timestamp in microseconds of the first pending run, if any.
+    pub fn estimate(&self) -> Result<Option<u64>, ClockError> {
+        if self.recovery.empty() {
+            return Ok(None);
+        }
+        let Some(front) = self.pending.get(self.pending_head) else {
+            return Ok(None);
+        };
+        self.recovery.micros(front.at).map_err(|_| ClockError::BadInterval)
+    }
+
+    /// Commit the next pending run's extrapolated time.
+    pub fn extrapolate(&mut self) -> Result<(), ClockError> {
+        let Some(timestamp_us) = self.estimate()? else {
+            return Err(ClockError::NoPendingRun);
+        };
+        self.make_ready(timestamp_us)
+    }
+
+    /// Test helper: check whether reserving `len` bytes into `pending_bytes` stays within the staging cap.
+    pub fn reserve_pending(&mut self, len: usize) -> Result<usize, ClockError>
+        ensures bounded { (n : _) → result ≡ Ok n → (self.new.pending_bytes ≡ n) × (n ≤ 16777216) }
+    {
+        let next = reserve(self.pending_bytes, len, STAGING_BYTES_MAX).ok_or(ClockError::BufferLimit)?;
+        self.pending_bytes = next;
+        Ok(next)
+    }
+
+    fn enqueue_front(&mut self, cursor: usize, end: u64) -> Result<(), ClockError>
+        ensures bounded { self.old.pending_bytes ≤ 16777216 → result ≡ Ok tt → self.new.pending_bytes ≤ 16777216 }
+    {
+        let Some(input) = self.inputs.get(self.inputs_head).copied() else {
+            return Ok(());
+        };
+        if input.from >= cursor {
+            return Ok(());
+        }
+        let len = cursor - input.from;
+        let next_bytes = reserve(self.pending_bytes, len, STAGING_BYTES_MAX).ok_or(ClockError::BufferLimit)?;
+        self.pending.try_reserve(1).map_err(|_| ClockError::OutOfMemory)?;
+        self.cuts.try_reserve(1).map_err(|_| ClockError::OutOfMemory)?;
+        let at = end.saturating_sub(len as u64);
+        let after_loss = self.after_loss;
+        self.after_loss = false;
+        let cut = Cut {
+            from: input.from,
+            to: cursor,
+            copy_small: len < input.len / 2,
+            keyframe: input.from == 0 && input.keyframe,
+            restart: self.recovery.restarts(),
+            after_loss,
+            pcr_pid: self.recovery.pid().or(self.pid()),
+            takes_attached: input.attached_pending,
+        };
+        self.pending_bytes = next_bytes;
+        self.pending.try_push(PendingMeta { at, len }).map_err(|_| ClockError::OutOfMemory)?;
+        self.cuts.try_push(cut).map_err(|_| ClockError::OutOfMemory)?;
+        if let Some(slot) = self.inputs.get_mut(self.inputs_head) {
+            slot.from = cursor;
+            slot.attached_pending = false;
+        }
+        Ok(())
+    }
+
+    fn sample(&mut self, pid: u16, raw: u64, at: u64, work_steps: &mut usize) -> Result<(), ClockError> {
+        self.ready.try_reserve(self.pending_len()).map_err(|_| ClockError::OutOfMemory)?;
+        let flagged = self.pending_break;
+        self.pending_break = false;
+        let follow = self.recovery.follow(pid, raw, flagged);
+        if matches!(follow, Follow::Restarts) {
+            self.drain(false, false, work_steps)?;
+            self.after_loss = true;
+        }
+        let opening = match self.pending.get(self.pending_head) {
+            Some(front) => Some(front.at),
+            None => None,
+        };
+        self.recovery.sample(pid, raw, at, follow, opening).map_err(|_| ClockError::BadInterval)?;
+        self.drain(true, false, work_steps)?;
+        self.recovery.trim();
+        Ok(())
+    }
+
+    fn drain(&mut self, interpolating: bool, immediate: bool, work_steps: &mut usize) -> Result<(), ClockError> {
+        let count = self.pending_len();
+        for _ in 0..count {
+            let Some(front) = self.pending.get(self.pending_head).copied() else { break };
+            *work_steps = (*work_steps).saturating_add(1);
+            if !self.recovery.releases(front.at, interpolating, immediate) {
+                break;
+            }
+            let Some(timestamp_us) = self.recovery.micros(front.at).map_err(|_| ClockError::BadInterval)? else {
+                return Err(ClockError::BadInterval);
+            };
+            self.make_ready(timestamp_us)?;
+        }
+        Ok(())
+    }
+
+    fn make_ready(&mut self, timestamp_us: u64) -> Result<(), ClockError> {
+        if self.pending_head >= self.pending.len() {
+            return Err(ClockError::NoPendingRun);
+        }
+        self.ready.try_reserve(1).map_err(|_| ClockError::OutOfMemory)?;
+        let Some(item) = self.pop_pending() else {
+            return Err(ClockError::NoPendingRun);
+        };
+        self.recovery.commit(timestamp_us);
+        let provisional = !self.recovery.has_rate();
+        self.pending_bytes = self.pending_bytes.saturating_sub(item.len);
+        self.ready.try_push(ReadyMeta { len: item.len, timestamp_us, provisional })
+            .map_err(|_| ClockError::OutOfMemory)?;
+        Ok(())
+    }
 }

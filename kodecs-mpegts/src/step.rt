@@ -1,0 +1,1432 @@
+//! Cohesive stream step detector: inline fixed PID bitsets, PES header staging,
+//! PMT stream-listing matcher, and zero-FFI-hop lookahead scanning.
+
+use crate::ballot::{Ballot, Motion, Outcome, Vote, cadenced, in_budget, revised, trigger, verdict, vote};
+use crate::demux::DemuxCore;
+use crate::descriptor::is_registration;
+use crate::health::{Chain, LookaheadCore};
+use crate::packet::{SelectOutcome, adaptation_valid, framed, indicator, pcr};
+use crate::pes::{Fragment, fragment, header_len, pes_start};
+use crate::programs::OutOfMemory;
+use crate::psi::{PatOverlay, PatTable, ProgramMap, program_map_checked};
+use crate::sections::Reassembler;
+
+const PTS_LIMIT: u64 = 18_900_000;
+const STAGING_BYTES_MAX: u64 = 16 * 1024 * 1024;
+const MAX_PID: u16 = 8192;
+
+/// Fixed 8192-bit inline PID set with no heap allocation.
+/// Never derives `Copy` or `Clone` so callers always pass it by reference.
+#[derive(Drop)]
+pub struct Pids {
+    bits: [u64; 128],
+    count: u16,
+}
+
+impl Pids {
+    pub fn new() -> Self
+        ensures { result.count ≡ 0 }
+    {
+        Self { bits: [0u64; 128], count: 0 }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool
+        ensures empty { self.now.count ≡ 0 → result ≡ true }
+        ensures nonempty { 0 < self.now.count → result ≡ false }
+    {
+        self.count == 0
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    pub fn clear(&mut self)
+        ensures { self.new.count ≡ 0 }
+    {
+        if self.count == 0 { return; }
+        for i in 0..128 {
+            self.bits[i] = 0;
+        }
+        self.count = 0;
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, pid: u16) -> bool
+        ensures { 8192 ≤ pid → result ≡ false }
+    {
+        if pid >= MAX_PID { return false; }
+        let word = (pid as usize) >> 6;
+        let bit = 1u64 << ((pid & 63) as u32);
+        (self.bits[word] & bit) != 0
+    }
+
+    #[inline(always)]
+    pub fn insert(&mut self, pid: u16) -> bool
+        ensures { 8192 ≤ pid → result ≡ false }
+    {
+        if pid >= MAX_PID { return false; }
+        let word = (pid as usize) >> 6;
+        let bit = 1u64 << ((pid & 63) as u32);
+        if (self.bits[word] & bit) != 0 { return false; }
+        self.bits[word] = self.bits[word] | bit;
+        self.count = self.count.saturating_add(1);
+        true
+    }
+
+    #[inline(always)]
+    pub fn remove(&mut self, pid: u16) -> bool
+        ensures { 8192 ≤ pid → result ≡ false }
+    {
+        if pid >= MAX_PID { return false; }
+        let word = (pid as usize) >> 6;
+        let bit = 1u64 << ((pid & 63) as u32);
+        if (self.bits[word] & bit) == 0 { return false; }
+        self.bits[word] = self.bits[word] & !bit;
+        self.count = self.count.saturating_sub(1);
+        true
+    }
+
+    /// Retain only PIDs present as `origin` values in `origins`.
+    fn retain_origins(&mut self, origins: &[(u16, u16)]) {
+        if self.count == 0 { return; }
+        let mut kept: u16 = 0;
+        for w in 0..128usize {
+            let mut word = self.bits[w];
+            if word == 0 { continue; }
+            let mut next_word = 0u64;
+            for b in 0..64usize {
+                if word == 0 { break; }
+                let mask = 1u64 << (b as u32);
+                if (word & mask) != 0 {
+                    word = word & !mask;
+                    let pid = ((w << 6) | b) as u16;
+                    let mut present = false;
+                    for &(_, origin) in origins {
+                        if origin == pid {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if present {
+                        next_word = next_word | mask;
+                        kept = kept.saturating_add(1);
+                    }
+                }
+            }
+            self.bits[w] = next_word;
+        }
+        self.count = kept;
+    }
+}
+
+/// One timed PID's last routed PES timestamp and program clock.
+#[derive(Clone, Copy, Drop)]
+struct SeenEntry {
+    pid: u16,
+    ticks: u64,
+    at: Option<u64>,
+    timed: bool,
+}
+
+/// Sorted dense table of routed timed PIDs (typically 1-4 entries, bounded by 8192 PIDs).
+#[derive(Drop)]
+struct SeenTable {
+    entries: Vec<SeenEntry>,
+}
+
+impl SeenTable {
+    fn new() -> Self { Self { entries: Vec::new() } }
+
+    #[inline(always)]
+    fn len(&self) -> usize { self.entries.len() }
+
+    #[inline(always)]
+    fn pid_at(&self, index: usize) -> Option<u16> {
+        self.entries.get(index).map(|e| e.pid)
+    }
+
+    #[inline(always)]
+    fn set_timed(&mut self, index: usize, timed: bool) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.timed = timed;
+        }
+    }
+
+    /// Find `pid`'s index, or the sorted insertion point (`Err(pos)`).
+    #[inline(always)]
+    fn search(&self, pid: u16) -> Result<usize, usize> {
+        let len = self.entries.len();
+        if len <= 16 {
+            for i in 0..len {
+                let Some(entry) = self.entries.get(i) else { break };
+                if entry.pid == pid { return Ok(i); }
+                if entry.pid > pid { return Err(i); }
+            }
+            return Err(len);
+        }
+        let mut lo: usize = 0;
+        let mut hi: usize = len;
+        for _ in 0..14 {
+            if lo >= hi { break; }
+            let mid = lo + (hi - lo) / 2;
+            let Some(entry) = self.entries.get(mid) else { break };
+            if entry.pid < pid {
+                lo = mid + 1;
+            } else if entry.pid > pid {
+                hi = mid;
+            } else {
+                return Ok(mid);
+            }
+        }
+        Err(lo)
+    }
+
+    #[inline(always)]
+    fn find(&self, pid: u16) -> Option<SeenEntry> {
+        match self.search(pid) {
+            Ok(i) => self.entries.get(i).copied(),
+            Err(_) => None,
+        }
+    }
+
+    fn ensure_room(&mut self, pid: u16) -> Result<(), OutOfMemory> {
+        if self.search(pid).is_ok() { return Ok(()); }
+        if self.entries.len() >= MAX_PID as usize { return Err(OutOfMemory {}); }
+        self.entries.try_reserve(1).map_err(|_| OutOfMemory {})
+    }
+
+    fn upsert(&mut self, pid: u16, ticks: u64, at: Option<u64>, timed: bool) -> Result<(), OutOfMemory> {
+        match self.search(pid) {
+            Ok(i) => {
+                if let Some(entry) = self.entries.get_mut(i) {
+                    entry.ticks = ticks;
+                    entry.at = at;
+                    entry.timed = timed;
+                }
+                Ok(())
+            }
+            Err(pos) => {
+                if self.entries.len() >= MAX_PID as usize { return Err(OutOfMemory {}); }
+                self.entries.try_push(SeenEntry { pid, ticks, at, timed }).map_err(|_| OutOfMemory {})?;
+                let mut i = self.entries.len() - 1;
+                let count = i.saturating_sub(pos);
+                for _ in 0..count {
+                    if i == 0 || i >= self.entries.len() { break; }
+                    self.entries.swap(i, i - 1);
+                    i -= 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn clear(&mut self) { self.entries.clear(); }
+}
+
+/// Partial PES header buffered on one timed PID.
+#[derive(Drop)]
+struct HeaderEntry {
+    pid: u16,
+    bytes: Vec<u8>,
+}
+
+/// Partial PES headers across timed PIDs. Almost always empty on the hot path.
+#[derive(Drop)]
+struct HeadersCore {
+    entries: Vec<HeaderEntry>,
+}
+
+impl HeadersCore {
+    fn new() -> Self { Self { entries: Vec::new() } }
+
+    #[inline(always)]
+    fn len(&self) -> usize { self.entries.len() }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    #[inline(always)]
+    fn find(&self, pid: u16) -> Option<usize> {
+        for i in 0..self.entries.len() {
+            if let Some(entry) = self.entries.get(i) {
+                if entry.pid == pid { return Some(i); }
+            }
+        }
+        None
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        let last = self.entries.len().saturating_sub(1);
+        if idx < last {
+            self.entries.swap(idx, last);
+        }
+        let _ = self.entries.pop();
+    }
+
+    fn clear(&mut self) { self.entries.clear(); }
+
+    fn copy_from(&mut self, src: &HeadersCore) -> Result<(), OutOfMemory> {
+        self.entries.clear();
+        if src.entries.is_empty() { return Ok(()); }
+        self.entries.try_reserve(src.entries.len()).map_err(|_| OutOfMemory {})?;
+        for i in 0..src.entries.len() {
+            if let Some(entry) = src.entries.get(i) {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(entry.bytes.len()).map_err(|_| OutOfMemory {})?;
+                bytes.try_extend_from_copies(entry.bytes.as_slice()).map_err(|_| OutOfMemory {})?;
+                self.entries.try_push(HeaderEntry { pid: entry.pid, bytes }).map_err(|_| OutOfMemory {})?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the DTS (or PTS) of any PES header completed by `pkt`, without mutating `self`
+    /// or heap-allocating. Uses a stack buffer only on split PES header continuations.
+    #[inline(always)]
+    fn peek_pes(&self, pid: u16, pkt: &[u8; 188], chain: Chain) -> Option<u64> {
+        let begun_idx = if self.entries.is_empty() { None } else { self.find(pid) };
+        if begun_idx.is_none() && pkt[1] & 0x40 == 0 {
+            return None;
+        }
+        match fragment(pkt, chain, begun_idx.is_some()) {
+            Fragment::Keep | Fragment::Drop => None,
+            Fragment::Start(at) => {
+                let slice = pkt.get(at..).unwrap_or(&[]);
+                match header_len(slice) {
+                    Ok(len) if slice.len() < len => None,
+                    Ok(_) => match pes_start(slice) {
+                        Ok((_, _, Some(pts), dts, _)) => Some(dts.unwrap_or(pts)),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+            Fragment::Join(at) => {
+                let idx = begun_idx?;
+                let begun = self.entries.get(idx)?.bytes.as_slice();
+                let rest = pkt.get(at..).unwrap_or(&[]);
+                let total = begun.len().saturating_add(rest.len());
+                if total > 448 { return None; }
+                let mut joined = [0u8; 448];
+                if let Some(dst) = joined.get_mut(..begun.len()) {
+                    dst.copy_from_slice(begun);
+                }
+                if let Some(dst) = joined.get_mut(begun.len()..total) {
+                    dst.copy_from_slice(rest);
+                }
+                let slice = joined.get(..total).unwrap_or(&[]);
+                match header_len(slice) {
+                    Ok(len) if slice.len() < len => None,
+                    Ok(_) => match pes_start(slice) {
+                        Ok((_, _, Some(pts), dts, _)) => Some(dts.unwrap_or(pts)),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+        }
+    }
+
+    /// Apply `pkt` to `self`, returning any completed PES timestamp.
+    /// Allocates before mutating so an `OutOfMemory` error leaves `self` untouched.
+    #[inline(always)]
+    fn apply(&mut self, pid: u16, pkt: &[u8; 188], chain: Chain) -> Result<Option<u64>, OutOfMemory> {
+        let begun_idx = if self.entries.is_empty() { None } else { self.find(pid) };
+        if begun_idx.is_none() && pkt[1] & 0x40 == 0 {
+            return Ok(None);
+        }
+        match fragment(pkt, chain, begun_idx.is_some()) {
+            Fragment::Keep => Ok(None),
+            Fragment::Drop => {
+                if let Some(idx) = begun_idx { self.remove_at(idx); }
+                Ok(None)
+            }
+            Fragment::Start(at) => {
+                let slice = pkt.get(at..).unwrap_or(&[]);
+                match header_len(slice) {
+                    Ok(len) if slice.len() < len => {
+                        let mut bytes = Vec::new();
+                        bytes.try_reserve_exact(slice.len()).map_err(|_| OutOfMemory {})?;
+                        bytes.try_extend_from_copies(slice).map_err(|_| OutOfMemory {})?;
+                        if let Some(idx) = begun_idx {
+                            if let Some(entry) = self.entries.get_mut(idx) {
+                                entry.bytes = bytes;
+                            }
+                        } else {
+                            self.entries.try_push(HeaderEntry { pid, bytes }).map_err(|_| OutOfMemory {})?;
+                        }
+                        Ok(None)
+                    }
+                    Ok(_) => {
+                        if let Some(idx) = begun_idx { self.remove_at(idx); }
+                        match pes_start(slice) {
+                            Ok((_, _, Some(pts), dts, _)) => Ok(Some(dts.unwrap_or(pts))),
+                            _ => Ok(None),
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(idx) = begun_idx { self.remove_at(idx); }
+                        Ok(None)
+                    }
+                }
+            }
+            Fragment::Join(at) => {
+                let Some(idx) = begun_idx else { return Ok(None); };
+                let rest = pkt.get(at..).unwrap_or(&[]);
+                let begun_len = match self.entries.get(idx) { Some(e) => e.bytes.len(), None => return Ok(None) };
+                let total = begun_len.saturating_add(rest.len());
+                if total > 448 {
+                    self.remove_at(idx);
+                    return Ok(None);
+                }
+                let mut joined = [0u8; 448];
+                if let Some(entry) = self.entries.get(idx) {
+                    if let Some(dst) = joined.get_mut(..begun_len) {
+                        dst.copy_from_slice(entry.bytes.as_slice());
+                    }
+                }
+                if let Some(dst) = joined.get_mut(begun_len..total) {
+                    dst.copy_from_slice(rest);
+                }
+                let slice = joined.get(..total).unwrap_or(&[]);
+                match header_len(slice) {
+                    Ok(len) if slice.len() < len => {
+                        if let Some(entry) = self.entries.get_mut(idx) {
+                            entry.bytes.try_extend_from_copies(rest).map_err(|_| OutOfMemory {})?;
+                        }
+                        Ok(None)
+                    }
+                    Ok(_) => {
+                        self.remove_at(idx);
+                        match pes_start(slice) {
+                            Ok((_, _, Some(pts), dts, _)) => Ok(Some(dts.unwrap_or(pts))),
+                            _ => Ok(None),
+                        }
+                    }
+                    Err(_) => {
+                        self.remove_at(idx);
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keep only headers whose PID mapped to itself in `origins`.
+    fn retain_unchanged(&mut self, origins: &[(u16, u16)]) {
+        let mut i: usize = 0;
+        let count = self.entries.len();
+        for _ in 0..count {
+            let Some(pid) = self.entries.get(i).map(|e| e.pid) else { break };
+            let mut same = false;
+            for &(to, from) in origins {
+                if to == pid && from == pid {
+                    same = true;
+                    break;
+                }
+            }
+            if same {
+                i += 1;
+            } else {
+                self.remove_at(i);
+            }
+        }
+    }
+}
+
+/// Flat descriptor slice inside a [`StreamList`].
+#[derive(Clone, Copy, Drop)]
+struct DescRange {
+    tag: u8,
+    start: usize,
+    end: usize,
+}
+
+/// One elementary stream listing inside a [`StreamList`].
+#[derive(Clone, Copy, Drop)]
+struct StreamEntry {
+    pid: u16,
+    stream_type: u8,
+    sections: bool,
+    desc_start: usize,
+    desc_end: usize,
+}
+
+/// Compact flat representation of a PMT's elementary stream listings (`HashMap<Pid, Listing>`).
+#[derive(Drop)]
+pub struct StreamList {
+    streams: Vec<StreamEntry>,
+    descs: Vec<DescRange>,
+    bytes: Vec<u8>,
+}
+
+impl StreamList {
+    pub fn new() -> Self {
+        Self { streams: Vec::new(), descs: Vec::new(), bytes: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.streams.clear();
+        self.descs.clear();
+        self.bytes.clear();
+    }
+
+    fn find_pid(&self, pid: u16) -> Option<usize> {
+        for i in 0..self.streams.len() {
+            if let Some(s) = self.streams.get(i) {
+                if s.pid == pid { return Some(i); }
+            }
+        }
+        None
+    }
+
+    /// Begin appending a stream entry (caller then calls `push_desc` for each descriptor).
+    pub fn push_stream(&mut self, pid: u16, stream_type: u8, sections: bool) -> Result<(), OutOfMemory> {
+        let desc_start = self.descs.len();
+        let entry = StreamEntry { pid, stream_type, sections, desc_start, desc_end: desc_start };
+        if let Some(idx) = self.find_pid(pid) {
+            if let Some(slot) = self.streams.get_mut(idx) {
+                *slot = entry;
+            }
+            return Ok(());
+        }
+        self.streams.try_push(entry).map_err(|_| OutOfMemory {})
+    }
+
+    /// Append a descriptor to the most recently added stream entry.
+    pub fn push_desc(&mut self, tag: u8, data: &[u8]) -> Result<(), OutOfMemory> {
+        let start = self.bytes.len();
+        self.bytes.try_extend_from_copies(data).map_err(|_| OutOfMemory {})?;
+        let end = self.bytes.len();
+        self.descs.try_push(DescRange { tag, start, end }).map_err(|_| OutOfMemory {})?;
+        let last_idx = self.streams.len().saturating_sub(1);
+        if let Some(slot) = self.streams.get_mut(last_idx) {
+            slot.desc_end = self.descs.len();
+        }
+        Ok(())
+    }
+
+    /// Build a `StreamList` directly from a parsed `ProgramMap` and its raw PMT section bytes.
+    fn from_pmt(section: &[u8], map: &ProgramMap) -> Result<Self, OutOfMemory> {
+        let mut cuei = false;
+        for i in 0..map.info() {
+            if let Some(d) = map.descriptor(i) {
+                if let Some(data) = section.get(d.start..d.end) {
+                    if is_registration(d.tag, data, *b"CUEI") {
+                        cuei = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut out = Self::new();
+        let stream_count = map.stream_count();
+        out.streams.try_reserve(stream_count).map_err(|_| OutOfMemory {})?;
+        for s in 0..stream_count {
+            let Some(es) = map.stream(s) else { continue };
+            let desc_start = out.descs.len();
+            for di in es.first..es.last {
+                if let Some(d) = map.descriptor(di) {
+                    if let Some(data) = section.get(d.start..d.end) {
+                        let start = out.bytes.len();
+                        out.bytes.try_extend_from_copies(data).map_err(|_| OutOfMemory {})?;
+                        let end = out.bytes.len();
+                        out.descs.try_push(DescRange { tag: d.tag, start, end }).map_err(|_| OutOfMemory {})?;
+                    }
+                }
+            }
+            let desc_end = out.descs.len();
+            let entry = StreamEntry {
+                pid: es.pid,
+                stream_type: es.kind,
+                sections: framed(es.kind, cuei),
+                desc_start,
+                desc_end,
+            };
+            // Match HashMap::from_iter semantics: a duplicate PID in one PMT keeps the last entry.
+            if let Some(idx) = out.find_pid(es.pid) {
+                if let Some(slot) = out.streams.get_mut(idx) {
+                    *slot = entry;
+                }
+            } else {
+                out.streams.try_push(entry).map_err(|_| OutOfMemory {})?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn same_entry(&self, a: StreamEntry, other: &StreamList, b: StreamEntry) -> bool {
+        if a.stream_type != b.stream_type || a.sections != b.sections { return false; }
+        let count_a = a.desc_end.saturating_sub(a.desc_start);
+        let count_b = b.desc_end.saturating_sub(b.desc_start);
+        if count_a != count_b { return false; }
+        for k in 0..count_a {
+            let (Some(da), Some(db)) = (self.descs.get(a.desc_start + k), other.descs.get(b.desc_start + k)) else {
+                return false;
+            };
+            if da.tag != db.tag { return false; }
+            let ba = self.bytes.get(da.start..da.end).unwrap_or(&[]);
+            let bb = other.bytes.get(db.start..db.end).unwrap_or(&[]);
+            if ba != bb { return false; }
+        }
+        true
+    }
+
+    fn has_exact(&self, pid: u16, expected: StreamEntry, owner: &StreamList) -> bool {
+        match self.find_pid(pid) {
+            Some(idx) => match self.streams.get(idx) {
+                Some(&entry) => owner.same_entry(expected, self, entry),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    fn equals(&self, other: &StreamList) -> bool {
+        if self.streams.len() != other.streams.len() { return false; }
+        for i in 0..self.streams.len() {
+            let Some(&a) = self.streams.get(i) else { return false };
+            if !other.has_exact(a.pid, a, self) { return false; }
+        }
+        true
+    }
+}
+
+/// Pair each comparable stream in `new` to its predecessor PID in `old`: keep unchanged
+/// `(pid, pid)` routes first, then pair a moved listing only when uniquely unmatched on both sides.
+fn matching(old: &StreamList, new: &StreamList) -> Result<Vec<(u16, u16)>, OutOfMemory> {
+    let mut removed: Vec<StreamEntry> = Vec::new();
+    for i in 0..old.streams.len() {
+        if let Some(&entry) = old.streams.get(i) {
+            if !new.has_exact(entry.pid, entry, old) {
+                removed.try_push(entry).map_err(|_| OutOfMemory {})?;
+            }
+        }
+    }
+    let mut added: Vec<StreamEntry> = Vec::new();
+    for i in 0..new.streams.len() {
+        if let Some(&entry) = new.streams.get(i) {
+            if !old.has_exact(entry.pid, entry, new) {
+                added.try_push(entry).map_err(|_| OutOfMemory {})?;
+            }
+        }
+    }
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    out.try_reserve(new.streams.len()).map_err(|_| OutOfMemory {})?;
+    for i in 0..new.streams.len() {
+        let Some(&entry) = new.streams.get(i) else { continue };
+        if old.has_exact(entry.pid, entry, new) {
+            out.try_push((entry.pid, entry.pid)).map_err(|_| OutOfMemory {})?;
+            continue;
+        }
+        let mut rem_count: usize = 0;
+        let mut rem_pid: u16 = 0;
+        for r in 0..removed.len() {
+            if let Some(&cand) = removed.get(r) {
+                if old.same_entry(cand, new, entry) {
+                    rem_count = rem_count.saturating_add(1);
+                    rem_pid = cand.pid;
+                    if rem_count > 1 { break; }
+                }
+            }
+        }
+        if rem_count != 1 { continue; }
+        let mut add_count: usize = 0;
+        for a in 0..added.len() {
+            if let Some(&cand) = added.get(a) {
+                if new.same_entry(cand, new, entry) {
+                    add_count = add_count.saturating_add(1);
+                    if add_count > 1 { break; }
+                }
+            }
+        }
+        if add_count == 1 {
+            out.try_push((entry.pid, rem_pid)).map_err(|_| OutOfMemory {})?;
+        }
+    }
+    Ok(out)
+}
+
+/// How the source changed, ending an import's identity.
+#[derive(Clone, Copy, Drop)]
+pub enum StepKind {
+    Rewind { by_ns: u64, flagged: bool },
+    Leap { by_ns: u64 },
+    Identity { transport_stream_id: u16, program_number: u16 },
+}
+
+/// Result of checking the next unrouted packet on the hot path.
+#[derive(Clone, Copy, Drop)]
+pub enum FrontStep {
+    Route,
+    Restart(StepKind),
+    Trigger {
+        change: Motion,
+        at: u64,
+        synced: bool,
+        front_pid: u16,
+        has_front_pes: bool,
+    },
+    Scan,
+}
+
+/// Result of running the lookahead scan loop inside Rattle.
+#[derive(Clone, Copy, Drop)]
+pub enum ScanStep {
+    Hold(usize),
+    NeedListed(usize),
+    Route(usize),
+    Restart(StepKind, usize),
+}
+
+#[derive(Clone, Copy, Drop)]
+enum PatAssoc {
+    Unchanged,
+    Follow(u16),
+    Restart(StepKind),
+    Invalid,
+}
+
+fn eval_pat_assoc(
+    overlay: &PatOverlay,
+    base: Option<&PatTable>,
+    identity: Option<(u16, u16)>,
+    program: Option<u16>,
+) -> PatAssoc {
+    match overlay.select_strict(base, program) {
+        SelectOutcome::Found { program: prog, pid, .. } => {
+            let tsid = overlay.stream(base);
+            if identity.is_some_and(|(id_tsid, id_prog)| id_tsid != tsid || id_prog != prog) {
+                PatAssoc::Restart(StepKind::Identity { transport_stream_id: tsid, program_number: prog })
+            } else {
+                PatAssoc::Follow(pid)
+            }
+        }
+        SelectOutcome::None => PatAssoc::Unchanged,
+        SelectOutcome::InvalidPid(_) | SelectOutcome::Missing(_) | SelectOutcome::Multiple => PatAssoc::Invalid,
+    }
+}
+
+fn fold_pat_packet(
+    reader: &mut Reassembler,
+    overlay: &mut PatOverlay,
+    base: Option<&PatTable>,
+    pkt: &[u8; 188],
+    chain: Chain,
+    identity: Option<(u16, u16)>,
+    program: Option<u16>,
+) -> Result<Option<PatAssoc>, OutOfMemory> {
+    let (completed, _) = reader.read_table(pkt, chain, 0)?;
+    let count = completed.len();
+    if count == 0 { return Ok(None); }
+    let mut changed = false;
+    let mut whole: Option<PatAssoc> = None;
+    for i in 0..count {
+        let Some(new) = overlay.fold(base, completed.data(i), false)? else { continue };
+        if overlay.complete(base) {
+            changed = changed || new;
+            if changed {
+                whole = Some(eval_pat_assoc(overlay, base, identity, program));
+            }
+        }
+    }
+    Ok(whole)
+}
+
+fn read_pcr_marks(pkt: &[u8; 188], pid: u16, pcr_pid: Option<u16>) -> (bool, Option<u64>) {
+    if pcr_pid == Some(pid) && pkt[1] & 0x80 == 0 && adaptation_valid(pkt) {
+        (indicator(pkt, 0x80), pcr(pkt))
+    } else {
+        (false, None)
+    }
+}
+
+/// Cohesive step detector core owning routed timestamp history, PES header staging,
+/// and inline lookahead state with fixed `[u64; 128]` PID bitsets.
+#[derive(Drop)]
+pub struct StepsCore {
+    last_pcr: Option<u64>,
+    seen: SeenTable,
+    cleared: u64,
+    headers: HeadersCore,
+
+    // Inline lookahead state (mutated in-place; Pids bitsets are never copied by value).
+    ahead_active: bool,
+    ahead_at: u64,
+    ahead_ballot: Ballot,
+    ahead_pids: Pids,
+    ahead_heard: Pids,
+    ahead_headers: HeadersCore,
+    ahead_cursor_at: u64,
+    ahead_cursor_synced: bool,
+    ahead_continuity: LookaheadCore,
+    ahead_pat_init: bool,
+    ahead_pat_sec: Reassembler,
+    ahead_pat_overlay: PatOverlay,
+    ahead_pmt_pid: Option<u16>,
+    ahead_pmt_sec: Reassembler,
+    ahead_has_base_listed: bool,
+    ahead_base_listed: StreamList,
+    ahead_remap_active: bool,
+    ahead_remap_listed: StreamList,
+    ahead_remap_origins: Vec<(u16, u16)>,
+    ahead_clock_pid: Option<u16>,
+    ahead_confirmed: Option<StepKind>,
+    revise_oom: bool,
+}
+
+impl StepsCore {
+    pub fn new() -> Self
+        ensures { (result.ahead_active ≡ false) × (result.cleared ≡ 0) × (result.revise_oom ≡ false) }
+    {
+        Self {
+            last_pcr: None,
+            seen: SeenTable::new(),
+            cleared: 0,
+            headers: HeadersCore::new(),
+            ahead_active: false,
+            ahead_at: 0,
+            ahead_ballot: Ballot {
+                change: Motion::Flagged,
+                need_pcr: false,
+                since: None,
+                back: None,
+            },
+            ahead_pids: Pids::new(),
+            ahead_heard: Pids::new(),
+            ahead_headers: HeadersCore::new(),
+            ahead_cursor_at: 0,
+            ahead_cursor_synced: false,
+            ahead_continuity: LookaheadCore::new(),
+            ahead_pat_init: false,
+            ahead_pat_sec: Reassembler::new(),
+            ahead_pat_overlay: PatOverlay::new(),
+            ahead_pmt_pid: None,
+            ahead_pmt_sec: Reassembler::new(),
+            ahead_has_base_listed: false,
+            ahead_base_listed: StreamList::new(),
+            ahead_remap_active: false,
+            ahead_remap_listed: StreamList::new(),
+            ahead_remap_origins: Vec::new(),
+            ahead_clock_pid: None,
+            ahead_confirmed: None,
+            revise_oom: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn seen_len(&self) -> usize { self.seen.len() }
+
+    #[inline(always)]
+    pub fn headers_len(&self) -> usize { self.headers.len() }
+
+    #[inline(always)]
+    pub fn seen_pid(&self, index: usize) -> Option<u16> { self.seen.pid_at(index) }
+
+    #[inline(always)]
+    pub fn set_seen_timed(&mut self, index: usize, timed: bool) {
+        self.seen.set_timed(index, timed);
+    }
+
+    pub fn clear_base_listed(&mut self) {
+        self.ahead_base_listed.clear();
+        self.ahead_has_base_listed = true;
+    }
+
+    pub fn push_base_stream(&mut self, pid: u16, stream_type: u8, sections: bool) -> Result<(), OutOfMemory> {
+        self.ahead_base_listed.push_stream(pid, stream_type, sections)
+    }
+
+    pub fn push_base_desc(&mut self, tag: u8, data: &[u8]) -> Result<(), OutOfMemory> {
+        self.ahead_base_listed.push_desc(tag, data)
+    }
+
+    pub fn abort_ahead(&mut self)
+        ensures { self.new.ahead_active ≡ false }
+    {
+        self.ahead_active = false;
+        self.ahead_confirmed = None;
+    }
+
+    /// No input follows. Drop an unconfirmed lookahead so its held packets route.
+    pub fn settle(&mut self) -> bool
+        ensures settled { result ≡ true → (self.new.ahead_active ≡ false) × (self.new.cleared ≡ 18446744073709551615) }
+        ensures idle { self.old.ahead_active ≡ false → result ≡ false }
+    {
+        if self.ahead_active && self.ahead_confirmed.is_none() {
+            self.ahead_active = false;
+            self.cleared = u64::MAX;
+            return true;
+        }
+        false
+    }
+
+    /// Drop stale pre-revision history and latch an OOM error for the next `judge` call.
+    pub fn mark_revise_oom(&mut self)
+        ensures { (self.new.revise_oom ≡ true) × (self.new.ahead_active ≡ false) }
+    {
+        self.seen.clear();
+        self.headers.clear();
+        self.ahead_active = false;
+        self.ahead_confirmed = None;
+        self.revise_oom = true;
+    }
+
+    /// Carry comparable timestamps across a PMT revision.
+    pub fn revise(&mut self, old: &StreamList, new: &StreamList) -> Result<(), OutOfMemory> {
+        if old.equals(new) { return Ok(()); }
+        let pairs = match matching(old, new) {
+            Ok(p) => p,
+            Err(e) => {
+                self.mark_revise_oom();
+                return Err(e);
+            }
+        };
+        let mut next_seen = SeenTable::new();
+        for &(to, from) in pairs.as_slice() {
+            if let Some(entry) = self.seen.find(from) {
+                if let Err(e) = next_seen.upsert(to, entry.ticks, entry.at, entry.timed) {
+                    self.mark_revise_oom();
+                    return Err(e);
+                }
+            }
+        }
+        self.seen = next_seen;
+        self.headers.retain_unchanged(pairs.as_slice());
+        Ok(())
+    }
+
+    /// Atomically record one routed packet into `last_pcr`, `seen`, and `headers`.
+    fn observe_front(
+        &mut self,
+        pkt: &[u8; 188],
+        pid: u16,
+        chain: Chain,
+        pcr_pid: Option<u16>,
+        timed: bool,
+        now: Option<u64>,
+    ) -> Result<(), OutOfMemory> {
+        let (_, pcr_val) = read_pcr_marks(pkt, pid, pcr_pid);
+        let pes_val = if timed { self.headers.peek_pes(pid, pkt, chain) } else { None };
+        // Pre-reserve before mutating any field so OOM leaves state unchanged.
+        if pes_val.is_some() {
+            self.seen.ensure_room(pid)?;
+        }
+        if timed {
+            let _ = self.headers.apply(pid, pkt, chain)?;
+        }
+        if let Some(v) = pcr_val {
+            self.last_pcr = Some(v);
+        }
+        if let Some(ticks) = pes_val {
+            self.seen.upsert(pid, ticks, now, timed)?;
+        }
+        Ok(())
+    }
+
+    /// Hot-path entry point for the front unrouted packet.
+    /// On the 99.9% non-trigger path, observes and returns `FrontStep::Route` in one call.
+    #[inline(always)]
+    pub fn step_front(
+        &mut self,
+        pkt: &[u8; 188],
+        at: u64,
+        synced: bool,
+        chain: Chain,
+        pcr_pid: Option<u16>,
+        timed: bool,
+        now: Option<u64>,
+        identity: Option<(u16, u16)>,
+        program: Option<u16>,
+        pat_bytes: &[u8],
+        pat_started: bool,
+        pat_table: Option<&PatTable>,
+    ) -> Result<FrontStep, OutOfMemory> {
+        if self.revise_oom {
+            self.revise_oom = false;
+            return Err(OutOfMemory {});
+        }
+        let pid = ((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16;
+        if pid == 0 && !self.ahead_active {
+            let mut pat_sec = Reassembler::from_parts(pat_bytes, None, pat_started)?;
+            let mut overlay = PatOverlay::new();
+            if let Some(PatAssoc::Restart(step)) =
+                fold_pat_packet(&mut pat_sec, &mut overlay, pat_table, pkt, chain, identity, program)?
+            {
+                return Ok(FrontStep::Restart(step));
+            }
+        }
+        if pcr_pid.is_none() {
+            self.last_pcr = None;
+        }
+        if self.ahead_active {
+            if let Some(step) = self.ahead_confirmed {
+                return Ok(FrontStep::Restart(step));
+            }
+            return Ok(FrontStep::Scan);
+        }
+        let (flagged, pcr_val) = read_pcr_marks(pkt, pid, pcr_pid);
+        let pes_val = if timed { self.headers.peek_pes(pid, pkt, chain) } else { None };
+        if at >= self.cleared {
+            let pes_pair = match (self.seen.find(pid), pes_val) {
+                (Some(last), Some(v)) => Some((last.ticks, v)),
+                _ => None,
+            };
+            if let Some(change) = trigger(flagged, self.last_pcr, pcr_val, pes_pair) {
+                return Ok(FrontStep::Trigger {
+                    change,
+                    at,
+                    synced,
+                    front_pid: pid,
+                    has_front_pes: pes_val.is_some(),
+                });
+            }
+        }
+        // No trigger: observe atomically and route immediately.
+        if pes_val.is_some() {
+            self.seen.ensure_room(pid)?;
+        }
+        if timed {
+            let _ = self.headers.apply(pid, pkt, chain)?;
+        }
+        if let Some(v) = pcr_val {
+            self.last_pcr = Some(v);
+        }
+        if let Some(ticks) = pes_val {
+            self.seen.upsert(pid, ticks, now, timed)?;
+        }
+        Ok(FrontStep::Route)
+    }
+
+    /// Initialize inline lookahead state after `FrontStep::Trigger`.
+    /// Caller has already updated `set_seen_timed` for every entry in `0..seen_len()`.
+    /// Returns work steps (`seen_len + headers_len`).
+    pub fn start_ahead(
+        &mut self,
+        change: Motion,
+        at: u64,
+        synced: bool,
+        front_pid: u16,
+        has_front_pes: bool,
+        pcr_pid: Option<u16>,
+        pmt_pid: Option<u16>,
+        now: Option<u64>,
+        demux: &DemuxCore,
+    ) -> Result<usize, OutOfMemory> {
+        let work_steps = self.seen.len().saturating_add(self.headers.len());
+        // Fallible allocations first so OOM leaves `ahead_active == false`.
+        let pmt_sec = match pmt_pid {
+            Some(pid) => match demux.pmt_reader_state(pid) {
+                Some((bytes, started)) => Reassembler::from_parts(bytes, None, started)?,
+                None => Reassembler::new(),
+            },
+            None => Reassembler::new(),
+        };
+        let mut next_headers = HeadersCore::new();
+        next_headers.copy_from(&self.headers)?;
+
+        self.ahead_at = at;
+        self.ahead_ballot = Ballot {
+            change,
+            need_pcr: !matches!(change, Motion::Flagged),
+            since: None,
+            back: None,
+        };
+        self.ahead_pids.clear();
+        for i in 0..self.seen.len() {
+            if let Some(entry) = self.seen.entries.get(i) {
+                if entry.timed && cadenced(entry.at, now, PTS_LIMIT) {
+                    let _ = self.ahead_pids.insert(entry.pid);
+                }
+            }
+        }
+        if has_front_pes && self.seen.find(front_pid).is_some() {
+            let _ = self.ahead_pids.insert(front_pid);
+        }
+        self.ahead_heard.clear();
+        self.ahead_headers = next_headers;
+        self.ahead_cursor_at = at;
+        self.ahead_cursor_synced = synced;
+        self.ahead_continuity.clear();
+        self.ahead_pat_init = false;
+        self.ahead_pat_sec.reset();
+        self.ahead_pat_overlay.reset();
+        self.ahead_pmt_pid = pmt_pid;
+        self.ahead_pmt_sec = pmt_sec;
+        self.ahead_has_base_listed = false;
+        self.ahead_base_listed.clear();
+        self.ahead_remap_active = false;
+        self.ahead_remap_listed.clear();
+        self.ahead_remap_origins.clear();
+        self.ahead_clock_pid = pcr_pid;
+        self.ahead_confirmed = None;
+        self.ahead_active = true;
+        Ok(work_steps)
+    }
+
+    fn ahead_verdict(&self, end: u64, timeout: bool) -> (u8, u64, bool, u64) {
+        // Returns (tag: 0=Hold, 1=Route, 2=Rewind, 3=Leap, arg0, flagged, end)
+        match verdict(self.ahead_ballot, timeout, !self.ahead_heard.is_empty(), !self.ahead_pids.is_empty()) {
+            Outcome::Wait => (0, 0, false, end),
+            Outcome::Route => (1, 0, false, end),
+            Outcome::Rewind(ns, flagged) => (2, ns, flagged, end),
+            Outcome::Leap(ns) => (3, ns, false, end),
+        }
+    }
+
+    fn ahead_revise(&mut self, section: &[u8], map: &ProgramMap) -> Result<(), OutOfMemory> {
+        self.ahead_clock_pid = if map.clock() == 0x1fff { None } else { Some(map.clock()) };
+        let new = StreamList::from_pmt(section, map)?;
+        let unchanged = if self.ahead_remap_active {
+            self.ahead_remap_listed.equals(&new)
+        } else {
+            self.ahead_base_listed.equals(&new)
+        };
+        if unchanged { return Ok(()); }
+
+        // Restart continuity for every old stream that changed or disappeared.
+        if self.ahead_remap_active {
+            for i in 0..self.ahead_remap_listed.streams.len() {
+                if let Some(&entry) = self.ahead_remap_listed.streams.get(i) {
+                    if !new.has_exact(entry.pid, entry, &self.ahead_remap_listed) {
+                        self.ahead_continuity.restart(entry.pid)?;
+                    }
+                }
+            }
+        } else {
+            for i in 0..self.ahead_base_listed.streams.len() {
+                if let Some(&entry) = self.ahead_base_listed.streams.get(i) {
+                    if !new.has_exact(entry.pid, entry, &self.ahead_base_listed) {
+                        self.ahead_continuity.restart(entry.pid)?;
+                    }
+                }
+            }
+        }
+
+        let mut origins = if self.ahead_remap_active {
+            matching(&self.ahead_remap_listed, &new)?
+        } else {
+            matching(&self.ahead_base_listed, &new)?
+        };
+        self.ahead_headers.retain_unchanged(origins.as_slice());
+
+        if self.ahead_remap_active {
+            let mut composed: Vec<(u16, u16)> = Vec::new();
+            composed.try_reserve(origins.len()).map_err(|_| OutOfMemory {})?;
+            for &(new_pid, mid_pid) in origins.as_slice() {
+                for &(prev_to, prev_from) in self.ahead_remap_origins.as_slice() {
+                    if prev_to == mid_pid {
+                        composed.try_push((new_pid, prev_from)).map_err(|_| OutOfMemory {})?;
+                        break;
+                    }
+                }
+            }
+            origins = composed;
+        }
+        self.ahead_pids.retain_origins(origins.as_slice());
+        self.ahead_remap_listed = new;
+        self.ahead_remap_origins = origins;
+        self.ahead_remap_active = true;
+        Ok(())
+    }
+
+    /// Run the entire lookahead loop inside Rattle with zero per-packet FFI hops.
+    /// On `Err(OutOfMemory)`, resets `ahead_active = false` so the caller can retry cleanly.
+    pub fn scan_ahead(
+        &mut self,
+        demux: &DemuxCore,
+        data: &[u8],
+        front_pkt: &[u8; 188],
+        front_chain: Chain,
+        front_pcr_pid: Option<u16>,
+        front_timed: bool,
+        front_now: Option<u64>,
+        identity: Option<(u16, u16)>,
+        program: Option<u16>,
+        pat_bytes: &[u8],
+        pat_started: bool,
+        pat_table: Option<&PatTable>,
+    ) -> Result<ScanStep, OutOfMemory> {
+        let mut work_steps: usize = 0;
+        let max_iters = data.len() / 188 + 1;
+        let front_pid = ((front_pkt[1] as u16 & 0x1f) << 8) | front_pkt[2] as u16;
+
+        for _ in 0..max_iters {
+            if !in_budget(self.ahead_at, self.ahead_cursor_at, STAGING_BYTES_MAX) {
+                let cleared = self.ahead_cursor_at;
+                match self.observe_front(front_pkt, front_pid, front_chain, front_pcr_pid, front_timed, front_now) {
+                    Ok(()) => {
+                        self.cleared = cleared;
+                        self.ahead_active = false;
+                        return Ok(ScanStep::Route(work_steps));
+                    }
+                    Err(e) => {
+                        self.ahead_active = false;
+                        return Err(e);
+                    }
+                }
+            }
+            // If the next packet is on our PMT PID and base_listed hasn't been loaded yet,
+            // pause BEFORE advancing cursor/continuity so the shell can populate base_listed once.
+            if let Some(pmt_pid) = self.ahead_pmt_pid {
+                if !self.ahead_has_base_listed && !self.ahead_remap_active {
+                    let preview = demux.peek_header(data, self.ahead_cursor_at, self.ahead_cursor_synced);
+                    if preview == Some(pmt_pid) {
+                        return Ok(ScanStep::NeedListed(work_steps));
+                    }
+                }
+            }
+
+            let (next_at, next_synced, scanned, found) = match demux.peek(
+                data,
+                &mut self.ahead_continuity,
+                self.ahead_cursor_at,
+                self.ahead_cursor_synced,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.ahead_active = false;
+                    return Err(e);
+                }
+            };
+            work_steps = work_steps.saturating_add(scanned);
+            self.ahead_cursor_at = next_at;
+            self.ahead_cursor_synced = next_synced;
+            let Some(packet) = found else {
+                return Ok(ScanStep::Hold(work_steps));
+            };
+            let Some(pkt) = data.get(packet.index..).and_then(|rest| rest.first_chunk::<188>()) else {
+                return Ok(ScanStep::Hold(work_steps));
+            };
+            let at = packet.offset;
+            let end = self.ahead_cursor_at;
+            let pid = ((pkt[1] as u16 & 0x1f) << 8) | pkt[2] as u16;
+
+            if pid == 0 {
+                if !self.ahead_pat_init {
+                    match Reassembler::from_parts(pat_bytes, None, pat_started) {
+                        Ok(r) => {
+                            self.ahead_pat_sec = r;
+                            self.ahead_pat_overlay.reset();
+                            self.ahead_pat_init = true;
+                        }
+                        Err(e) => {
+                            self.ahead_active = false;
+                            return Err(e);
+                        }
+                    }
+                }
+                let assoc = match fold_pat_packet(
+                    &mut self.ahead_pat_sec,
+                    &mut self.ahead_pat_overlay,
+                    pat_table,
+                    pkt,
+                    packet.chain,
+                    identity,
+                    program,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.ahead_active = false;
+                        return Err(e);
+                    }
+                };
+                if let Some(assoc) = assoc {
+                    match assoc {
+                        PatAssoc::Restart(_) | PatAssoc::Invalid => {
+                            match self.observe_front(front_pkt, front_pid, front_chain, front_pcr_pid, front_timed, front_now) {
+                                Ok(()) => {
+                                    self.cleared = at;
+                                    self.ahead_active = false;
+                                    return Ok(ScanStep::Route(work_steps));
+                                }
+                                Err(e) => {
+                                    self.ahead_active = false;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        PatAssoc::Follow(pmt_pid) => {
+                            if self.ahead_pmt_pid != Some(pmt_pid) {
+                                self.ahead_pmt_pid = Some(pmt_pid);
+                                self.ahead_pmt_sec.reset();
+                            }
+                        }
+                        PatAssoc::Unchanged => {}
+                    }
+                }
+            }
+
+            let source = if self.ahead_remap_active {
+                let mut orig: Option<u16> = None;
+                for &(to, from) in self.ahead_remap_origins.as_slice() {
+                    if to == pid {
+                        orig = Some(from);
+                        break;
+                    }
+                }
+                orig
+            } else {
+                Some(pid)
+            };
+
+            let source_seen = match source {
+                Some(spid) => self.seen.find(spid),
+                None => None,
+            };
+            let source_timed = source_seen.is_some_and(|e| e.timed);
+            let pes_val = if source_timed {
+                match self.ahead_headers.apply(pid, pkt, packet.chain) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.ahead_active = false;
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+            let (flagged, pcr_val) = read_pcr_marks(pkt, pid, self.ahead_clock_pid);
+
+            let pes_vote = match (source_seen, pes_val) {
+                (Some(entry), Some(val)) if !self.ahead_heard.contains(entry.pid) => {
+                    Some((entry.pid, (entry.ticks, val)))
+                }
+                _ => None,
+            };
+
+            let pes_times = match pes_vote { Some((_, times)) => Some(times), None => None };
+            match vote(self.ahead_ballot, flagged, self.last_pcr, pcr_val, pes_times, PTS_LIMIT) {
+                Vote::Reject => {
+                    match self.observe_front(front_pkt, front_pid, front_chain, front_pcr_pid, front_timed, front_now) {
+                        Ok(()) => {
+                            self.cleared = end;
+                            self.ahead_active = false;
+                            return Ok(ScanStep::Route(work_steps));
+                        }
+                        Err(e) => {
+                            self.ahead_active = false;
+                            return Err(e);
+                        }
+                    }
+                }
+                Vote::Timeout => {
+                    let (tag, ns, fl, cleared) = self.ahead_verdict(end, true);
+                    match tag {
+                        0 => return Ok(ScanStep::Hold(work_steps)),
+                        1 => {
+                            match self.observe_front(front_pkt, front_pid, front_chain, front_pcr_pid, front_timed, front_now) {
+                                Ok(()) => {
+                                    self.cleared = cleared;
+                                    self.ahead_active = false;
+                                    return Ok(ScanStep::Route(work_steps));
+                                }
+                                Err(e) => {
+                                    self.ahead_active = false;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        2 => {
+                            let step = StepKind::Rewind { by_ns: ns, flagged: fl };
+                            self.ahead_confirmed = Some(step);
+                            return Ok(ScanStep::Restart(step, work_steps));
+                        }
+                        _ => {
+                            let step = StepKind::Leap { by_ns: ns };
+                            self.ahead_confirmed = Some(step);
+                            return Ok(ScanStep::Restart(step, work_steps));
+                        }
+                    }
+                }
+                Vote::Continue(next) => {
+                    self.ahead_ballot = next;
+                }
+            }
+
+            if let Some((voted_pid, _)) = pes_vote {
+                let _ = self.ahead_heard.insert(voted_pid);
+                let _ = self.ahead_pids.remove(voted_pid);
+            }
+
+            // Apply any PMT sections completed by this packet after voting on its adaptation field.
+            if self.ahead_pmt_pid == Some(pid) {
+                let completed = match self.ahead_pmt_sec.read_table(pkt, packet.chain, 2) {
+                    Ok((c, _)) => c,
+                    Err(e) => {
+                        self.ahead_active = false;
+                        return Err(e);
+                    }
+                };
+                for i in 0..completed.len() {
+                    let sec = completed.data(i);
+                    let parsed = match program_map_checked(sec, false) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.ahead_active = false;
+                            return Err(e);
+                        }
+                    };
+                    let Some(map) = parsed else { continue };
+                    if program.is_none_or(|n| n == map.program()) {
+                        let pmt_clock = if map.clock() == 0x1fff { None } else { Some(map.clock()) };
+                        let Some(next) = revised(
+                            self.ahead_ballot,
+                            pmt_clock != self.ahead_clock_pid,
+                            pmt_clock.is_some(),
+                        ) else {
+                            match self.observe_front(front_pkt, front_pid, front_chain, front_pcr_pid, front_timed, front_now) {
+                                Ok(()) => {
+                                    self.cleared = end;
+                                    self.ahead_active = false;
+                                    return Ok(ScanStep::Route(work_steps));
+                                }
+                                Err(e) => {
+                                    self.ahead_active = false;
+                                    return Err(e);
+                                }
+                            }
+                        };
+                        self.ahead_ballot = next;
+                        if let Err(e) = self.ahead_revise(sec, &map) {
+                            self.ahead_active = false;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            let (tag, ns, fl, cleared) = self.ahead_verdict(end, false);
+            match tag {
+                0 => {}
+                1 => {
+                    match self.observe_front(front_pkt, front_pid, front_chain, front_pcr_pid, front_timed, front_now) {
+                        Ok(()) => {
+                            self.cleared = cleared;
+                            self.ahead_active = false;
+                            return Ok(ScanStep::Route(work_steps));
+                        }
+                        Err(e) => {
+                            self.ahead_active = false;
+                            return Err(e);
+                        }
+                    }
+                }
+                2 => {
+                    let step = StepKind::Rewind { by_ns: ns, flagged: fl };
+                    self.ahead_confirmed = Some(step);
+                    return Ok(ScanStep::Restart(step, work_steps));
+                }
+                _ => {
+                    let step = StepKind::Leap { by_ns: ns };
+                    self.ahead_confirmed = Some(step);
+                    return Ok(ScanStep::Restart(step, work_steps));
+                }
+            }
+        }
+        Ok(ScanStep::Hold(work_steps))
+    }
+}

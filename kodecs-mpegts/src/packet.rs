@@ -299,12 +299,23 @@ impl PatReader {
 	pub(crate) fn restart(&mut self) {
 		self.sections.reset();
 	}
+
+	/// Borrow the partial PAT bytes, started flag, and collected table for zero-copy lookahead.
+	pub(crate) fn state(&self) -> (&[u8], bool, Option<&crate::engine::PatTable>) {
+		(
+			self.sections.core.bytes(),
+			self.sections.core.started(),
+			self.table.table(),
+		)
+	}
 }
 
 /// Reads the PMTs off one PID, of every program on it, dropping any section whose CRC fails.
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct PmtReader(SectionReassembler);
 
+#[cfg(test)]
 impl PmtReader {
 	pub(crate) fn from_state(bytes: &[u8], started: bool) -> Result<Self> {
 		let core = Reassembler::from_parts(bytes, None, started)?;

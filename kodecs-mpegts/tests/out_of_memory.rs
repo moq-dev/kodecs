@@ -666,3 +666,403 @@ fn failed_picture_compaction_preserves_an_explicit_end() {
 	assert!(unit.end_sequence);
 	assert!(assembly.next(true).unwrap().is_none());
 }
+
+/// Every allocation point during multi-packet `release_clock::Clock::push` and `next`
+/// (including split PAT/PMT probing and mid-stream table updates) must fail atomically
+/// with `Error::OutOfMemory` and produce byte-identical runs on retry.
+#[test]
+fn release_clock_exhaustive_oom_retry_matches_unstarved() {
+	use kodecs_mpegts::write::adaptation_packet;
+	let pat_sec = psi::encode_pat(&pat(), version()).unwrap();
+	let pmt_sec = psi::encode_pmt(&pmt(), version()).unwrap();
+	let mut pmt2 = pmt();
+	pmt2.pcr_pid = Some(pid(VIDEO + 1));
+	let pmt2_sec = psi::encode_pmt(&pmt2, VersionNumber::from_u8(1).unwrap()).unwrap();
+	let pmt_frag = |cc, start, data: &[u8]| {
+		let mut p = fragment(cc, start, data);
+		p[2] = PMT as u8;
+		p
+	};
+	let chunks: Vec<Vec<u8>> = vec![
+		[
+			fragment(0, true, &[&[0][..], &pat_sec[..8]].concat()),
+			fragment(1, false, &pat_sec[8..]),
+		]
+		.concat(),
+		[
+			pmt_frag(0, true, &[&[0][..], &pmt_sec[..10]].concat()),
+			pmt_frag(1, false, &pmt_sec[10..]),
+			adaptation_packet(pid(VIDEO), Some(0)),
+			NULL_PACKET,
+			adaptation_packet(pid(VIDEO), Some(270_000)),
+		]
+		.concat(),
+		[
+			NULL_PACKET,
+			pmt_frag(2, true, &[&[0][..], &pmt2_sec].concat()),
+			adaptation_packet(pid(VIDEO + 1), Some(540_000)),
+			adaptation_packet(pid(VIDEO + 1), Some(810_000)),
+		]
+		.concat(),
+	];
+	let now = Instant::now();
+	let run = |fail_at: Option<usize>| {
+		let mut clock = Clock::<usize>::default();
+		let mut runs = Vec::new();
+		let mut fired = false;
+		let mut alloc_budget = fail_at;
+		for (idx, chunk) in chunks.iter().enumerate() {
+			let make = || release_clock::Input::new(chunk.clone().into(), now, idx);
+			loop {
+				let input = make();
+				let res = if let Some(n) = alloc_budget.take() {
+					let (r, hit) = try_refusing(Refuse::After(n), || clock.push(input));
+					fired |= hit;
+					r
+				} else {
+					clock.push(input)
+				};
+				match res {
+					Ok(()) => break,
+					Err(Error::OutOfMemory) => continue,
+					Err(other) => panic!("unexpected push error: {other}"),
+				}
+			}
+			loop {
+				let res = if let Some(n) = alloc_budget.take() {
+					let (r, hit) = try_refusing(Refuse::After(n), || clock.next(false));
+					fired |= hit;
+					r
+				} else {
+					clock.next(false)
+				};
+				match res {
+					Ok(Some(run)) => runs.push((
+						run.payload.to_vec(),
+						run.timestamp,
+						run.restart,
+						run.after_loss,
+						run.provisional,
+						run.pcr_pid,
+						run.attached,
+					)),
+					Ok(None) => break,
+					Err(Error::OutOfMemory) => continue,
+					Err(other) => panic!("unexpected next error: {other}"),
+				}
+			}
+		}
+		clock.finish().unwrap();
+		while let Some(run) = clock.next(false).unwrap() {
+			runs.push((
+				run.payload.to_vec(),
+				run.timestamp,
+				run.restart,
+				run.after_loss,
+				run.provisional,
+				run.pcr_pid,
+				run.attached,
+			));
+		}
+		(runs, fired)
+	};
+	let (expected, _) = run(None);
+	assert!(expected.len() >= 3);
+	let mut tested = 0usize;
+	for fail_at in 0..48usize {
+		let (got, fired) = run(Some(fail_at));
+		if !fired {
+			break;
+		}
+		assert_eq!(got, expected, "OOM retry diverged at fail_at={fail_at}");
+		tested += 1;
+	}
+	assert!(tested >= 5, "expected >= 5 OOM refusal points, saw {tested}");
+}
+
+/// Every allocation point during `step::Steps::judge` lookahead (including PMT revision and
+/// PAT reassembly during lookahead) must fail cleanly with `Error::OutOfMemory` and produce
+/// identical verdicts on retry without losing lookahead state.
+#[test]
+fn step_exhaustive_oom_retry_matches_unstarved() {
+	use kodecs_mpegts::packet::Listing;
+	use kodecs_mpegts::step::{Routes, Steps, Verdict};
+	use std::collections::HashMap;
+
+	let capture = include_bytes!("../src/fuzz/captures/kyrion_mpeg2av_ac3.ts");
+	let stream = capture.repeat(4);
+	let now = Instant::now();
+
+	let run = |target: Option<(usize, usize)>| {
+		let mut demux = Demux::new(true);
+		let mut steps = Steps::default();
+		let mut identity: Option<(u16, u16)> = None;
+		let mut pmt_pid: Option<Pid> = None;
+		let mut pcr_pid: Option<Pid> = None;
+		let mut listed: HashMap<Pid, Listing> = HashMap::new();
+		let mut verdicts = Vec::new();
+		let mut fired = false;
+		let mut call_idx = 0usize;
+		let mut armed = target;
+
+		for chunk in stream.chunks(7 * 188) {
+			demux.push(chunk, now.into());
+			loop {
+				let timed = |pid: Pid| listed.get(&pid).is_some_and(|l| !l.sections);
+				let mut routes = Routes::new(&listed, &timed);
+				routes.pcr_pid = pcr_pid;
+				routes.identity = identity;
+				routes.pmt_pid = pmt_pid;
+				routes.program = identity.map(|(_, number)| number);
+				let this_call = call_idx;
+				call_idx += 1;
+				let verdict = loop {
+					let res = if let Some((want_call, skip_allocs)) = armed
+						&& this_call >= want_call
+					{
+						let (r, hit) = try_refusing(Refuse::After(skip_allocs), || steps.judge(&demux, &routes));
+						if hit {
+							fired = true;
+							armed = None;
+						}
+						r
+					} else {
+						steps.judge(&demux, &routes)
+					};
+					match res {
+						Ok(v) => break v,
+						Err(Error::OutOfMemory) => continue,
+						Err(other) => panic!("unexpected step::judge error: {other}"),
+					}
+				};
+				match verdict {
+					Verdict::Hold => break,
+					Verdict::Restart(step) => {
+						verdicts.push((u64::MAX, Verdict::Restart(step)));
+						steps = Steps::default();
+						identity = None;
+						pmt_pid = None;
+						pcr_pid = None;
+						listed.clear();
+						let rest = demux.remainder();
+						demux = Demux::new(true);
+						for (bytes, arrival) in rest {
+							demux.push(&bytes, arrival);
+						}
+						continue;
+					}
+					Verdict::Route => {
+						let Some(packet) = demux.next().unwrap() else { break };
+						verdicts.push((packet.offset, Verdict::Route));
+						if let Some(psi::PatUpdate::Changed(pat)) = &packet.pat
+							&& let Some(entry) = pat.programs.iter().find(|e| e.program_number != 0)
+						{
+							identity = Some((pat.transport_stream_id, entry.program_number));
+							pmt_pid = Some(entry.pmt_pid);
+						}
+						for pmt in packet.pmts {
+							let next_listed = Listing::table(pmt);
+							steps.revise(&listed, &next_listed);
+							listed = next_listed;
+							pcr_pid = pmt.pcr_pid;
+						}
+					}
+				}
+			}
+			demux.drain();
+		}
+		(verdicts, fired, call_idx)
+	};
+
+	let (expected, _, total_calls) = run(None);
+	assert!(expected.iter().any(|(_, v)| matches!(v, Verdict::Restart(_))));
+	let mut tested = 0usize;
+	// Probe allocating calls spread across the stream (first seen PIDs and lookahead scans).
+	for start_call in [0usize, 5, 20, 100, 155, 160, 165, 200, 320] {
+		if start_call >= total_calls {
+			break;
+		}
+		for skip in 0..8usize {
+			let (got, fired, _) = run(Some((start_call, skip)));
+			if !fired {
+				break;
+			}
+			assert_eq!(
+				got, expected,
+				"step OOM retry diverged at start={start_call} skip={skip}"
+			);
+			tested += 1;
+		}
+	}
+	assert!(tested >= 5, "expected >= 5 step OOM refusal points, saw {tested}");
+}
+
+/// Every allocation point in `schedule::Psi::new` and `schedule::Schedule::advance` (padded and
+/// unpadded) must report `schedule::Error::OutOfMemory` without aborting, and clearing the
+/// schedule must restore identical output.
+#[test]
+fn schedule_psi_and_lay_oom_handling() {
+	let table_bytes = tables();
+	let mut psi_ooms = 0usize;
+	for fail_at in 0..16usize {
+		let cloned = table_bytes.clone();
+		let (res, fired) = try_refusing(Refuse::After(fail_at), || Psi::new(cloned, pid(VIDEO)));
+		if !fired {
+			assert!(res.is_ok());
+			break;
+		}
+		assert!(
+			matches!(res, Err(schedule::Error::OutOfMemory)),
+			"Psi::new fail_at={fail_at}"
+		);
+		psi_ooms += 1;
+	}
+	assert!(psi_ooms >= 2, "expected >= 2 Psi::new OOM points, saw {psi_ooms}");
+
+	let psi = Arc::new(Psi::new(table_bytes, pid(VIDEO)).unwrap());
+	for padded in [false, true] {
+		let rate = padded.then_some(20 * schedule::PACKET);
+		let tables = || Tables::new(psi.clone(), rate);
+		let expected = {
+			let mut sched = Schedule::<u32>::new(Duration::from_millis(200));
+			sched.set_rate(rate).unwrap();
+			sched.lead(tables());
+			sched.complete(7);
+			sched.push(media()).unwrap();
+			let mut out = Vec::new();
+			while let Some(slot) = sched.advance(None, false).unwrap() {
+				out.push((slot.index, slot.packets, slot.nulls));
+			}
+			out
+		};
+		let mut lay_ooms = 0usize;
+		for fail_at in 0..24usize {
+			let mut sched = Schedule::<u32>::new(Duration::from_millis(200));
+			sched.set_rate(rate).unwrap();
+			sched.lead(tables());
+			sched.complete(7);
+			sched.push(media()).unwrap();
+			let (res, fired) = try_refusing(Refuse::After(fail_at), || sched.advance(None, false));
+			if !fired {
+				assert!(res.is_ok());
+				break;
+			}
+			assert!(
+				matches!(res, Err(schedule::Error::OutOfMemory)),
+				"advance padded={padded} fail_at={fail_at}"
+			);
+			lay_ooms += 1;
+			// Once OOM occurs, schedule stays failed until cleared, then produces identical slots.
+			assert!(matches!(sched.advance(None, false), Err(schedule::Error::OutOfMemory)));
+			sched.clear();
+			sched.set_rate(rate).unwrap();
+			sched.lead(tables());
+			sched.complete(7);
+			sched.push(media()).unwrap();
+			let mut recovered = Vec::new();
+			while let Some(slot) = sched.advance(None, false).unwrap() {
+				recovered.push((slot.index, slot.packets, slot.nulls));
+			}
+			assert_eq!(
+				recovered, expected,
+				"recovered mismatch padded={padded} fail_at={fail_at}"
+			);
+		}
+		assert!(
+			lay_ooms >= 3,
+			"expected >= 3 advance OOM points for padded={padded}, saw {lay_ooms}"
+		);
+	}
+}
+
+/// A refused allocation inside `Steps::revise` must never be silently swallowed or leave stale
+/// pre-revision timestamps/headers on a reassigned PID: the next `judge` returns `OutOfMemory`,
+/// and retrying does not compare the reassigned PID's new timestamps against the old stream.
+#[test]
+fn step_revise_oom_clears_history_and_reports_oom() {
+	use kodecs_mpegts::packet::Listing;
+	use kodecs_mpegts::step::{Routes, Steps, Verdict};
+
+	let old_pmt = psi::Pmt {
+		program_number: 1,
+		pcr_pid: Some(pid(0x100)),
+		program_info: Vec::new(),
+		streams: vec![psi::Es {
+			stream_type: 0x1b,
+			pid: pid(0x101),
+			descriptors: Vec::new(),
+		}],
+	};
+	let new_pmt = psi::Pmt {
+		program_number: 1,
+		pcr_pid: Some(pid(0x100)),
+		program_info: Vec::new(),
+		streams: vec![
+			psi::Es {
+				stream_type: 0x1b,
+				pid: pid(0x102),
+				descriptors: Vec::new(),
+			},
+			psi::Es {
+				stream_type: 0x0f,
+				pid: pid(0x101),
+				descriptors: Vec::new(),
+			},
+		],
+	};
+	let old_listed = Listing::table(&old_pmt);
+	let new_listed = Listing::table(&new_pmt);
+
+	let mut vid_pes = Vec::new();
+	pes_packets(&mut vid_pes, &PesUnit::video(pid(0x101), 900_000), &[0xaa; 16], false).unwrap();
+	let mut aud_pes = Vec::new();
+	pes_packets(&mut aud_pes, &PesUnit::audio(pid(0x101), 90_000), &[0xbb; 16], false).unwrap();
+	let pcr_pkt = kodecs_mpegts::write::adaptation_packet(pid(0x100), Some(270_000_000));
+
+	let mut saw_oom = 0usize;
+	for fail_at in 0..16usize {
+		let now = Instant::now();
+		let mut demux = Demux::new(true);
+		let mut steps = Steps::default();
+		let timed_old = |p: Pid| old_listed.get(&p).is_some_and(|l| !l.sections);
+		let mut routes_old = Routes::new(&old_listed, &timed_old);
+		routes_old.pcr_pid = Some(pid(0x100));
+
+		demux.push(&pcr_pkt, now.into());
+		demux.push(&vid_pes, now.into());
+		while matches!(steps.judge(&demux, &routes_old), Ok(Verdict::Route)) {
+			if demux.next().unwrap().is_none() {
+				break;
+			}
+		}
+		demux.drain();
+
+		let ((), fired) = try_refusing(Refuse::After(fail_at), || {
+			steps.revise(&old_listed, &new_listed);
+		});
+		if !fired {
+			break;
+		}
+		saw_oom += 1;
+
+		// Push an audio PES on reassigned PID 0x101 with an earlier PTS (90_000 < 900_000).
+		demux.push(&aud_pes, now.into());
+		let timed_new = |p: Pid| new_listed.get(&p).is_some_and(|l| !l.sections);
+		let mut routes_new: Routes<'_> = Routes::new(&new_listed, &timed_new);
+		routes_new.pcr_pid = Some(pid(0x100));
+
+		// First judge surfaces the OOM from revise rather than swallowing it.
+		assert!(
+			matches!(steps.judge(&demux, &routes_new), Err(Error::OutOfMemory)),
+			"revise OOM swallowed at fail_at={fail_at}"
+		);
+		// Retry routes cleanly with stale 0x101 history cleared (must not trigger a rewind Hold).
+		let verdict = steps.judge(&demux, &routes_new).unwrap();
+		assert_eq!(
+			verdict,
+			Verdict::Route,
+			"stale pre-revision history survived OOM at fail_at={fail_at}"
+		);
+	}
+	assert!(saw_oom >= 2, "expected >= 2 revise OOM points, saw {saw_oom}");
+}

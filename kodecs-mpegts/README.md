@@ -13,8 +13,10 @@ MIR. This includes the packet cursor, PAT and PMT routing, access-unit
 boundaries and PES timestamp ownership, conversion from picture order counts to
 presentation time, continuity verdicts and TR 101 290 timers, the packet, PES and
 section writers, section reassembly, PAT and PMT fields, SCTE-35 splice
-times, clock step votes, and the schedule including its slot lattice, transport buffers and Bsys, what
-waits on each PID, and which packets each slot takes. `specs/Allows.antt` holds the
+times, release-clock probing and run cutting, stream step lookahead and inline
+PID bitsets, and the schedule including its slot lattice, transport buffers and
+Bsys, what waits on each PID, which packets each slot takes, PSI hold validation,
+and slot wire layout. `specs/Allows.antt` holds the
 header, clock and slot arithmetic to no allocation and the rest to fallible allocation.
 
 When the allocator refuses the core, the call returns `Error::OutOfMemory` or

@@ -262,6 +262,8 @@ impl PidIndex {
     pub fn install(&mut self, table: Vec<u16>) { self.table = table; }
 
     pub fn insert(&mut self, pid: u16, idx: usize) { Self::place(&mut self.table, pid, idx); }
+
+    pub fn clear(&mut self) { self.table.clear(); }
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -363,6 +365,13 @@ impl ContinuityTable {
             }
         }
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.last_pid = 0x1fff;
+        self.last_idx = 0;
+    }
 }
 
 /// Private lookahead continuity state seeded lazily from a [`ContinuityTable`].
@@ -373,6 +382,8 @@ pub struct LookaheadCore {
 
 impl LookaheadCore {
     pub fn new() -> Self { Self { states: ContinuityTable::new() } }
+
+    pub fn clear(&mut self) { self.states.clear(); }
 
     #[inline(always)]
     pub fn observe(&mut self, base: &ContinuityTable, pid: u16, p: &[u8; 188]) -> Result<Chain, OutOfMemory> {
