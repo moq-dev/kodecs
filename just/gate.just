@@ -746,10 +746,9 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa | kodecs-mediacodec) targets+=("${widths[@]}") ;;
-			kodecs-v4l | \
-				kodecs-vkvideo) ;;
+			kodecs-v4l) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
-				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-vaapi | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
+				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-vaapi | kodecs-videotoolbox | kodecs-vkvideo | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
@@ -1023,7 +1022,8 @@ miri-crates *crates:
 				vkvideo --lib -- mock::test::a_ --skip mock::test::a_failed
 				vkvideo --lib -- mock::test::every_call
 				vkvideo --lib -- mock:: --skip mock::test::a_ --skip mock::test::every_call
-				vkvideo -- --skip mock::
+				MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" rattle kodecs-vkvideo --lib -- --skip mock::
+				rattle kodecs-vkvideo --test out_of_memory --features fuzz -- portable_core_reports_every_oom zero_alloc_validation_succeeds_under_zero_budget
 				;;
 			# Its portable half, which holds the callback context that Apple's frameworks call through.
 			# The fuzz regression replay reads its inputs from disk, which isolation refuses.

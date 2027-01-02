@@ -8,7 +8,7 @@
 //! release. See `fuzz/README.md` for the workflow.
 
 use crate::codec::{H264, H265, Stream};
-use crate::{Codec, Config, Error, FrameRate, Level, Nv12Frame, RateControl};
+use crate::{Codec, Config, Error, FrameRate, Level, Nv12Frame, RateControl, api};
 use ash::vk;
 use std::mem::MaybeUninit;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -37,6 +37,22 @@ pub(crate) const TOOLS: kodecs_h265::Tools = kodecs_h265::Tools {
 	transform_skip: false,
 	cu_qp_delta: true,
 };
+
+pub(crate) fn core_tools(tools: kodecs_h265::Tools) -> api::H265Tools {
+	api::H265Tools {
+		log2_min_cb: tools.log2_min_cb,
+		log2_ctb: tools.log2_ctb,
+		log2_min_tb: tools.log2_min_tb,
+		log2_max_tb: tools.log2_max_tb,
+		depth_inter: tools.depth_inter,
+		depth_intra: tools.depth_intra,
+		amp: tools.amp,
+		sao: tools.sao,
+		temporal_mvp: tools.temporal_mvp,
+		transform_skip: tools.transform_skip,
+		cu_qp_delta: tools.cu_qp_delta,
+	}
+}
 
 /// The input's first byte picks what the rest is.
 pub fn vkvideo(data: &[u8]) -> bool {
@@ -149,23 +165,96 @@ fn stream(codec: Codec, visible: (u32, u32), coded: (u32, u32)) -> Result<(Confi
 	let (level, _) = Level::lowest(&config, coded, u32::MAX)?;
 	let stream = match codec {
 		Codec::H264 => Stream::H264(H264::new(&config, coded, level, true)?),
-		Codec::H265 => Stream::H265(H265::new(&config, coded, level, TOOLS)?),
+		Codec::H265 => Stream::H265(H265::new(&config, coded, level, core_tools(TOOLS))?),
 	};
 	Ok((config, stream))
+}
+
+/// Builds matching H.264 SPS and PPS via `kodecs-h264` for test/fuzz fixtures.
+fn h264_sets(visible: (u32, u32), coded: (u32, u32)) -> Result<(kodecs_h264::Sps, kodecs_h264::Pps), Error> {
+	let headers = |error: &dyn std::fmt::Display| Error::Headers(error.to_string());
+	let n = |value| NonZeroU32::new(value).expect("a size above zero");
+	let config = Config::new(
+		Codec::H264,
+		n(visible.0),
+		n(visible.1),
+		FrameRate::new(n(30), NonZeroU32::MIN),
+		RateControl::cbr(NonZeroU64::MIN),
+	)?;
+	let coded_extent = vk::Extent2D {
+		width: coded.0,
+		height: coded.1,
+	};
+	let (level, _) = Level::lowest(&config, coded_extent, u32::MAX)?;
+	// Mirror the original 30 fps BT.709 fixture, including its no-reordering restriction.
+	let vui = kodecs_h264::Vui {
+		aspect_ratio: None,
+		overscan_appropriate: None,
+		video_signal: Some(kodecs_h264::VideoSignal {
+			video_format: 5,
+			full_range: config.color.full_range,
+			colour: Some(kodecs_h264::Colour {
+				primaries: 1,
+				transfer: 1,
+				matrix: 1,
+			}),
+		}),
+		chroma_loc: None,
+		timing: Some(kodecs_h264::Timing {
+			num_units_in_tick: config.framerate.denominator.get(),
+			time_scale: 60,
+			fixed_frame_rate: false,
+		}),
+		nal_hrd: None,
+		vcl_hrd: None,
+		low_delay_hrd: false,
+		pic_struct_present: false,
+		// E.2.1's inferred values, but for what a stream without reordering needs.
+		restriction: Some(kodecs_h264::Restriction {
+			motion_vectors_over_pic_boundaries: true,
+			max_bytes_per_pic_denom: 2,
+			max_bits_per_mb_denom: 1,
+			log2_max_mv_length_horizontal: 16,
+			log2_max_mv_length_vertical: 16,
+			max_num_reorder_frames: 0,
+			max_dec_frame_buffering: 1,
+		}),
+	};
+	let sps = kodecs_h264::SpsBuilder::new(kodecs_h264::Profile::Main, kodecs_h264::Level::new(level.idc))
+		.log2_max_frame_num(12)
+		.pic_order_cnt(kodecs_h264::PicOrderCnt::Lsb { log2_max_lsb: 13 })
+		.max_num_ref_frames(1)
+		.resolution(coded.0, coded.1)
+		.crop(kodecs_h264::Crop {
+			left: 0,
+			right: coded.0 - visible.0,
+			top: 0,
+			bottom: coded.1 - visible.1,
+		})
+		.vui(vui)
+		.build()
+		.map_err(|e| headers(&e))?;
+	let pps = kodecs_h264::PpsBuilder::new(&sps)
+		.entropy_coding_mode(true)
+		.deblocking_filter_control_present(true)
+		.build()
+		.map_err(|e| headers(&e))?;
+	Ok((sps, pps))
 }
 
 /// The Annex B parameter sets of a stream, as a driver would return them.
 pub(crate) fn parameter_sets(codec: Codec, visible: (u32, u32), coded: (u32, u32)) -> Result<Vec<u8>, Error> {
 	let headers = |error: &dyn std::fmt::Display| Error::Headers(error.to_string());
-	let (config, stream) = stream(codec, visible, coded)?;
-	match stream {
-		Stream::H264(stream) => {
+	let (config, _) = stream(codec, visible, coded)?;
+	match codec {
+		Codec::H264 => {
+			let (sps, pps) = h264_sets(visible, coded)?;
 			let mut out = Vec::new();
-			stream.sps.write(3, &mut out).map_err(|e| headers(&e))?;
-			stream.pps.write(3, &mut out).map_err(|e| headers(&e))?;
+			sps.write(3, &mut out).map_err(|e| headers(&e))?;
+			pps.write(3, &mut out).map_err(|e| headers(&e))?;
 			Ok(out)
 		}
-		Stream::H265(_) => {
+		Codec::H265 => {
 			let coded_extent = vk::Extent2D {
 				width: coded.0,
 				height: coded.1,
@@ -224,12 +313,82 @@ pub fn seeds() -> Vec<Seed> {
 		.collect()
 }
 
+/// Inputs for the allocation-failure sweep. Build these before arming the allocator.
+#[doc(hidden)]
+pub struct OomFixture {
+	codec: Codec,
+	sets: Vec<u8>,
+	idr: Vec<u8>,
+	predicted: Vec<u8>,
+}
+
+impl OomFixture {
+	#[doc(hidden)]
+	pub fn new(codec: Codec) -> Self {
+		Self {
+			codec,
+			sets: parameter_sets(codec, VISIBLE, CODED).unwrap(),
+			idr: decode_unit(codec, 0),
+			predicted: decode_unit(codec, 1),
+		}
+	}
+
+	/// Exercises stream construction, both picture types and driver verification.
+	#[doc(hidden)]
+	pub fn encode(&self) -> Result<(), Error> {
+		let (cfg, mut stream) = stream(self.codec, VISIBLE, CODED)?;
+		let idr = stream.plan(true)?;
+		stream.commit(idr);
+		let _ = stream.plan(false)?;
+		stream.verify(&cfg, &self.sets)
+	}
+
+	/// A failed replacement must leave the old parameter sets, DPB and POC usable.
+	/// The replacement changes resolution and reuses the same parameter-set IDs.
+	#[doc(hidden)]
+	pub fn decode(&self, arm: impl FnOnce(), replace: bool) -> Result<(), Error> {
+		macro_rules! exercise {
+			($core:ty) => {{
+				let mut core = <$core>::new();
+				let first = core.prepare(&self.idr).unwrap().picture.unwrap();
+				let _ = core.commit(first.commit).unwrap();
+				arm();
+				let unit = if replace { &self.sets } else { &self.predicted };
+				match core.prepare(unit) {
+					Err(api::DecodeError::OutOfMemory) => {
+						// The failed allocation disarms the allocator. Continue the old GOP.
+						let pic = core.prepare(&self.predicted).unwrap().picture.unwrap();
+						assert!(pic.params.is_none());
+						assert_eq!((pic.format.width, pic.format.height, pic.layer), (38, 18, 1));
+						assert_eq!(pic.refs.len(), 1);
+						assert_eq!(pic.refs[0].0, 0);
+						let _ = core.commit(pic.commit).unwrap();
+						Err(Error::OutOfMemory)
+					}
+					Err(other) => panic!("unexpected decode error {other:?}"),
+					Ok(step) => {
+						assert_eq!(step.picture.is_none(), replace);
+						if let Some(pic) = step.picture {
+							let _ = core.commit(pic.commit).unwrap();
+						}
+						let _ = core.flush();
+						Ok(())
+					}
+				}
+			}};
+		}
+		match self.codec {
+			Codec::H264 => exercise!(api::H264DecodeCore),
+			Codec::H265 => exercise!(api::H265DecodeCore),
+		}
+	}
+}
+
 #[cfg(test)]
 mod test;
 
 /// A cropped IDR or P picture. The mock driver reads headers, so a single byte stands
 /// in for the entropy-coded slice data.
-#[cfg(unix)]
 pub(crate) fn decode_unit(codec: Codec, number: u32) -> Vec<u8> {
 	let idr = number == 0;
 	let mut bytes = if idr {
@@ -240,28 +399,21 @@ pub(crate) fn decode_unit(codec: Codec, number: u32) -> Vec<u8> {
 	match codec {
 		Codec::H264 => {
 			use kodecs_h264::{NaluHeader, NaluType, SliceHeaderBuilder, SliceType};
-			let (_, Stream::H264(stream)) = stream(codec, (38, 18), (64, 32)).unwrap() else {
-				unreachable!()
-			};
+			let (sps, pps) = h264_sets((38, 18), (64, 32)).unwrap();
 			let nal = NaluHeader {
 				ref_idc: 3,
 				type_: if idr { NaluType::SliceIdr } else { NaluType::Slice },
 			};
-			let mut builder =
-				SliceHeaderBuilder::new(&stream.sps, &stream.pps, if idr { SliceType::I } else { SliceType::P })
-					.frame_num(number)
-					.pic_order_cnt_lsb(number * 2);
+			let mut builder = SliceHeaderBuilder::new(&sps, &pps, if idr { SliceType::I } else { SliceType::P })
+				.frame_num(number)
+				.pic_order_cnt_lsb(number * 2);
 			if idr {
 				builder = builder.idr_pic_id(0);
 			} else if number == 1 {
 				// One real reference plus two unused active list entries.
 				builder = builder.num_ref_idx_l0_active(3);
 			}
-			builder
-				.build(nal)
-				.unwrap()
-				.write(nal, &stream.sps, &stream.pps, &mut bytes)
-				.unwrap();
+			builder.build(nal).unwrap().write(nal, &sps, &pps, &mut bytes).unwrap();
 		}
 		Codec::H265 => {
 			use kodecs_h265::{SliceHeaderBuilder, SliceType};

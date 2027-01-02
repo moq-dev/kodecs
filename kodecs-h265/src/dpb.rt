@@ -381,7 +381,7 @@ pub struct Sequence {
 }
 
 impl Sequence {
-    pub(crate) fn new(sps: &Sps, curr_rps_idx: u8) -> Result<Sequence, Fault> {
+    pub fn new(sps: &Sps, curr_rps_idx: u8) -> Result<Sequence, Fault> {
         let i = sps.max_sub_layers_minus1 as usize;
         if i >= 7 {
             return Err(Fault::Range);

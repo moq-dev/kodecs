@@ -1,9 +1,9 @@
 //! The Vulkan Video session: its objects, and the commands that encode a picture.
 
-use crate::codec::{self, Capabilities, Coded, Header, Level, Rate, Stream};
+use crate::codec::{self, Capabilities, Coded, Level, Planned, Stream};
 use crate::device::Inner;
 use crate::resources::{Buffer, Image, RANGE, image_barrier};
-use crate::{Codec, Config, Error, Qp, check, unsupported, vk_error};
+use crate::{Codec, Config, Error, Qp, api, check, unsupported, vk_error};
 use ash::vk;
 use bytes::Bytes;
 use std::sync::Arc;
@@ -84,70 +84,89 @@ impl Session {
 		}
 		let access = caps.picture_access_granularity;
 		let (min, max) = (caps.min_coded_extent, caps.max_coded_extent);
-		let (dpb_slots, active_references) = (caps.max_dpb_slots, caps.max_active_reference_pictures);
-		let alignment = caps.min_bitstream_buffer_size_alignment.max(1);
 		let header_version = caps.std_header_version;
-
+		let dpb_slots = caps.max_dpb_slots;
+		let active_references = caps.max_active_reference_pictures;
+		let alignment = caps.min_bitstream_buffer_size_alignment;
 		let granularity = encode.encode_input_picture_granularity;
-		// Whole macroblocks, or for H.265 any minimum coding block up to 16.
-		let align = |visible: u32, min: u32, access: u32, input: u32| {
-			let step = access.max(input).max(16).checked_next_multiple_of(16)?;
-			visible.max(min).checked_next_multiple_of(step)
-		};
-		let coded = align(config.width.get(), min.width, access.width, granularity.width)
-			.zip(align(
-				config.height.get(),
-				min.height,
-				access.height,
-				granularity.height,
-			))
-			.filter(|&(width, height)| width <= max.width && height <= max.height)
-			.map(|(width, height)| vk::Extent2D { width, height })
-			.ok_or_else(|| unsupported(format!("the device codes pictures up to {}x{}", max.width, max.height)))?;
-
+		let supports_cbr = encode
+			.rate_control_modes
+			.contains(vk::VideoEncodeRateControlModeFlagsKHR::CBR);
+		let max_rate_control_layers = encode.max_rate_control_layers;
+		let supports_feedback = encode.supported_encode_feedback_flags.contains(FEEDBACK);
+		let max_bitrate = encode.max_bitrate;
 		let common = capabilities.common();
-		let cbr = vk::VideoEncodeRateControlModeFlagsKHR::CBR;
-		if !encode.rate_control_modes.contains(cbr) || encode.max_rate_control_layers < 1 {
-			return Err(unsupported("the device has no constant-bitrate control"));
-		}
-		if !encode.supported_encode_feedback_flags.contains(FEEDBACK) {
-			return Err(unsupported("the device does not report where a picture's bytes are"));
-		}
-		if dpb_slots < DPB_SLOTS || active_references < 1 || common.references < 1 {
-			return Err(unsupported("the device cannot predict from a previous picture"));
-		}
-		if common.requires_gop_remaining {
-			return Err(unsupported("the device must know each group of pictures ahead of time"));
-		}
-		let bounds = |qp: i32| qp.clamp(0, 51) as u8;
-		let device_qp = Qp::new(bounds(common.qp.0), bounds(common.qp.1))?;
-		let qp = config.rate_control.qp.unwrap_or(device_qp);
-		if qp.min() < device_qp.min() || qp.max() > device_qp.max() {
-			return Err(unsupported(format!(
-				"the device's QP range is {}..={}",
-				device_qp.min(),
-				device_qp.max()
-			)));
-		}
-		let bitrate = config.rate_control.bitrate.get();
-		if bitrate > encode.max_bitrate {
-			return Err(unsupported(format!(
+		let plan = api::encode_session_plan(
+			api::EncodeCaps {
+				min_width: min.width,
+				min_height: min.height,
+				max_width: max.width,
+				max_height: max.height,
+				access_width: access.width,
+				access_height: access.height,
+				input_width: granularity.width,
+				input_height: granularity.height,
+				dpb_slots,
+				active_references,
+				l0_references: common.references,
+				alignment,
+				supports_cbr,
+				max_rate_control_layers,
+				supports_feedback,
+				requires_gop_remaining: common.requires_gop_remaining,
+				min_qp: common.qp.0,
+				max_qp: common.qp.1,
+				max_bitrate,
+				max_level: common.max_level,
+			},
+			api::EncodeRequest {
+				codec: config.codec.to_core(),
+				width: config.width.get(),
+				height: config.height.get(),
+				fps_num: config.framerate.numerator.get(),
+				fps_den: config.framerate.denominator.get(),
+				bitrate: config.rate_control.bitrate.get(),
+				qp: config.rate_control.qp.map(|it| (it.min(), it.max())),
+				host_limit: isize::MAX as u64,
+			},
+		)
+		.map_err(|error| match error {
+			api::SessionSetupError::Extent => {
+				unsupported(format!("the device codes pictures up to {}x{}", max.width, max.height))
+			}
+			api::SessionSetupError::NoCbr => unsupported("the device has no constant-bitrate control"),
+			api::SessionSetupError::NoFeedback => unsupported("the device does not report where a picture's bytes are"),
+			api::SessionSetupError::NoReferences => unsupported("the device cannot predict from a previous picture"),
+			api::SessionSetupError::RequiresGopRemaining => {
+				unsupported("the device must know each group of pictures ahead of time")
+			}
+			api::SessionSetupError::DeviceQp => unsupported("QP range must be 0..=51 with min <= max"),
+			api::SessionSetupError::QpOutOfRange(lo, hi) => {
+				unsupported(format!("the device's QP range is {lo}..={hi}"))
+			}
+			api::SessionSetupError::BitrateExceedsDevice => unsupported(format!(
 				"the device encodes up to {} bits per second",
 				encode.max_bitrate
-			)));
-		}
-		let (level, std_level) = Level::lowest(config, coded, common.max_level)?;
+			)),
+			api::SessionSetupError::LevelExceedsDevice => {
+				unsupported("the stream needs a higher codec level than the device encodes")
+			}
+			api::SessionSetupError::BitstreamExceedsHost(size) => unsupported(format!(
+				"the aligned bitstream buffer of {size} bytes exceeds the host slice limit"
+			)),
+		})?;
+		let coded = vk::Extent2D {
+			width: plan.coded_width,
+			height: plan.coded_height,
+		};
+		let level = Level {
+			idc: plan.level.idc,
+			max_bitrate: plan.level.max_bitrate,
+		};
+		let std_level = plan.level.index;
+		let qp = Qp::new(plan.min_qp, plan.max_qp)?;
 		let stream = capabilities.stream(config, coded, level)?;
-
-		// Twice an uncompressed picture, and room for the headers.
-		let pixels = u64::from(coded.width) * u64::from(coded.height);
-		let bitstream_size = (pixels * 3 + 65_536).next_multiple_of(alignment);
-		// The level bounds the picture, but only the driver bounds the alignment.
-		if bitstream_size > isize::MAX as u64 {
-			return Err(unsupported(format!(
-				"the aligned bitstream buffer of {bitstream_size} bytes exceeds the host slice limit"
-			)));
-		}
+		let bitstream_size = plan.bitstream_size;
 		let profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
 		VideoSession::format(&device.instance, device.physical, profiles, INPUT)?;
 		VideoSession::format(
@@ -170,7 +189,7 @@ impl Session {
 			codec: config.codec,
 			coded,
 			level,
-			max_bitrate: encode.max_bitrate.min(level.max_bitrate),
+			max_bitrate: plan.max_bitrate,
 			qp,
 			headers: Bytes::new(),
 			bitstream_size,
@@ -490,8 +509,8 @@ pub(crate) struct Encode<'a> {
 	pub(crate) output: &'a Buffer,
 	pub(crate) query: vk::QueryPool,
 	/// The rate control the last picture left, or `None` for the session's first.
-	pub(crate) applied: Option<Rate>,
-	pub(crate) desired: Rate,
+	pub(crate) applied: Option<api::Rate>,
+	pub(crate) desired: api::Rate,
 }
 
 impl Encode<'_> {
@@ -501,18 +520,18 @@ impl Encode<'_> {
 	///
 	/// The command is recording, `applied` is what the previously submitted picture left, and
 	/// `picture`'s reference is in the DPB by the time this runs.
-	pub(crate) unsafe fn record(self, stream: &Stream, picture: &codec::Picture) {
-		let (current, reference) = (picture.current, picture.reference);
-		match (stream, &picture.header) {
-			(Stream::H264(stream), Header::H264(header)) => {
-				let info = codec::h264_reference(current);
+	pub(crate) unsafe fn record(self, picture: &Planned) {
+		let (current, reference) = (picture.current(), picture.reference());
+		match picture {
+			Planned::H264(step) => {
+				let info = codec::h264_reference(step.current_ref);
 				let mut setup = vk::VideoEncodeH264DpbSlotInfoKHR::default().std_reference_info(&info);
-				let info = reference.map(codec::h264_reference);
+				let info = step.ref_info.map(codec::h264_reference);
 				let mut old = info
 					.as_ref()
 					.map(|info| vk::VideoEncodeH264DpbSlotInfoKHR::default().std_reference_info(info));
-				let lists = reference.map(codec::h264_lists);
-				let (mut info, slice) = codec::h264_picture(current, &stream.pps, header);
+				let lists = step.lists.map(codec::h264_lists);
+				let (mut info, slice) = codec::h264_picture(step.picture, step.slice);
 				info.pRefLists = lists.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
 				let slice = vk::VideoEncodeH264NaluSliceInfoKHR::default().std_slice_header(&slice);
 				let mut codec = vk::VideoEncodeH264PictureInfoKHR::default()
@@ -521,17 +540,16 @@ impl Encode<'_> {
 				// SAFETY: the caller's.
 				unsafe { self.commands(current, reference, &mut setup, old.as_mut(), &mut codec) };
 			}
-			(Stream::H265(stream), Header::H265(header)) => {
-				let info = codec::h265_reference(current);
+			Planned::H265(step) => {
+				let info = codec::h265_reference(step.current_ref);
 				let mut setup = vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(&info);
-				let info = reference.map(codec::h265_reference);
+				let info = step.ref_info.map(codec::h265_reference);
 				let mut old = info
 					.as_ref()
 					.map(|info| vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(info));
-				let lists = reference.map(codec::h265_lists);
-				let rps = codec::h265_rps(&header.short_term_ref_pic_set);
-				let vps = stream.vps.video_parameter_set_id;
-				let (mut info, slice) = codec::h265_picture(current, vps, &stream.pps, header);
+				let lists = step.lists.map(codec::h265_lists);
+				let rps = codec::h265_rps(step.rps);
+				let (mut info, slice) = codec::h265_picture(step.picture, step.slice);
 				if let Some(lists) = &lists {
 					info.pRefLists = lists;
 					info.pShortTermRefPicSet = &rps;
@@ -543,7 +561,6 @@ impl Encode<'_> {
 				// SAFETY: the caller's.
 				unsafe { self.commands(current, reference, &mut setup, old.as_mut(), &mut codec) };
 			}
-			_ => unreachable!("a stream makes its own codec's headers"),
 		}
 	}
 
@@ -633,7 +650,7 @@ impl Encode<'_> {
 				&vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
 			);
 			if let Some(applied) = self.applied {
-				applied.control(session.codec, |rate| {
+				codec::rate_control(applied, session.codec, |rate| {
 					(fp.cmd_begin_video_coding_khr)(command, &begin.push_next(rate));
 				});
 			} else {
@@ -644,7 +661,7 @@ impl Encode<'_> {
 				);
 			}
 			if self.applied != Some(self.desired) {
-				self.desired.control(session.codec, |rate| {
+				codec::rate_control(self.desired, session.codec, |rate| {
 					let control = vk::VideoCodingControlInfoKHR::default()
 						.flags(vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL)
 						.push_next(rate);

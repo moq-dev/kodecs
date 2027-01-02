@@ -1,4 +1,4 @@
-use crate::{Codec, DeviceSelect, Error, check, unsupported, vk_error};
+use crate::{Codec, DeviceSelect, Error, api, check, unsupported, vk_error};
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -233,10 +233,8 @@ fn render_node(path: &std::path::Path) -> Result<(i64, i64), Error> {
 
 /// Splits a Linux `dev_t`, as `gnu_dev_major` and `gnu_dev_minor` do.
 #[cfg(target_os = "linux")]
-pub(crate) const fn split_dev(dev: u64) -> (i64, i64) {
-	let major = (dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000);
-	let minor = (dev & 0xff) | (dev >> 12 & 0xffff_ff00);
-	(major as i64, minor as i64)
+pub(crate) fn split_dev(dev: u64) -> (i64, i64) {
+	api::split_dev(dev)
 }
 
 impl Candidate {
@@ -294,11 +292,12 @@ impl Candidate {
 		// the depths in codec::tools, even if another driver advertises the same codec. AMD's firmware
 		// picks them and RADV has no way to pass them on, so later Mesa releases code the same ones.
 		if codecs.contains(&Codec::H265)
-			&& !(properties.vendor_id == 0x1002
-				&& properties.device_id == 0x7550
-				&& driver.driver_id == vk::DriverId::MESA_RADV
-				&& properties.driver_version >= vk::make_api_version(0, 26, 3, 2))
-		{
+			&& !api::check_h265_verified_driver(
+				properties.vendor_id,
+				properties.device_id,
+				driver.driver_id == vk::DriverId::MESA_RADV,
+				properties.driver_version,
+			) {
 			return refuse("has unverified H.265 transform depths (requires AMD RX 9070 with RADV 26.3.2 or later)");
 		}
 		let mut extensions = vec![ash::khr::video_queue::NAME];

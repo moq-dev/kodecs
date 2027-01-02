@@ -1,8 +1,8 @@
-use crate::codec::{Picture, Rate, Stream};
+use crate::codec::{Planned, Stream};
 use crate::device::Inner;
 use crate::resources::{Buffer, Command, Image};
 use crate::session::{Encode, Session};
-use crate::{Applied, Config, Device, Error, Nv12Frame, check, convert, unsupported};
+use crate::{Applied, Config, Device, Error, Nv12Frame, api, check, convert, unsupported};
 #[cfg(unix)]
 use crate::{ImportedImage, Timeline, convert::Conversion, convert::Pipeline, import::Import};
 use ash::vk;
@@ -29,8 +29,6 @@ pub struct EncodedFrame {
 pub struct Encoder {
 	// Dropping drains the jobs before the pipeline and session they use go.
 	jobs: Vec<Job>,
-	/// The jobs being encoded, oldest first.
-	pending: VecDeque<usize>,
 	/// What a flush drained.
 	ready: VecDeque<EncodedFrame>,
 	#[cfg(unix)]
@@ -38,12 +36,8 @@ pub struct Encoder {
 	session: Session,
 	/// As it is once every submitted picture is encoded.
 	stream: Stream,
-	/// The rate control the last submitted picture left the session with.
-	applied_rate: Option<Rate>,
-	desired_rate: Rate,
-	/// Pictures since the last IDR picture.
-	since_idr: u32,
-	failed: bool,
+	/// Portable job-slot, GOP, rate-control, and failure state machine.
+	scheduler: api::EncoderScheduler,
 	config: Config,
 	applied: Applied,
 	device: Device,
@@ -54,6 +48,17 @@ enum Source<'a> {
 	Nv12(Nv12Frame<'a>),
 	#[cfg(unix)]
 	External(&'a Arc<Import>),
+}
+
+fn schedule_error(error: api::ScheduleError, max_bitrate: u64) -> Error {
+	match error {
+		api::ScheduleError::Failed => Error::Failed,
+		api::ScheduleError::TimelineExhausted => unsupported("encode timeline exhausted"),
+		api::ScheduleError::QueueFull => Error::QueueFull,
+		api::ScheduleError::BitrateExceedsMax => unsupported(format!(
+			"the device and the stream's level allow up to {max_bitrate} bits per second"
+		)),
+	}
 }
 
 impl Encoder {
@@ -75,9 +80,17 @@ impl Encoder {
 		let jobs = (0..Self::MAX_IN_FLIGHT)
 			.map(|_| Job::new(&session))
 			.collect::<Result<_, _>>()?;
+		let desired_rate = api::Rate {
+			bitrate: config.rate_control.bitrate.get(),
+			fps_num: config.framerate.numerator.get(),
+			fps_den: config.framerate.denominator.get(),
+			gop: config.gop.get(),
+			min_qp: session.qp.min(),
+			max_qp: session.qp.max(),
+		};
+		let scheduler = api::EncoderScheduler::new(desired_rate, session.max_bitrate);
 		Ok(Self {
 			jobs,
-			pending: VecDeque::with_capacity(Self::MAX_IN_FLIGHT),
 			ready: VecDeque::new(),
 			#[cfg(unix)]
 			pipeline: None,
@@ -88,17 +101,9 @@ impl Encoder {
 				max_bitrate: session.max_bitrate,
 				qp: session.qp,
 			},
-			desired_rate: Rate {
-				bitrate: config.rate_control.bitrate.get(),
-				framerate: config.framerate,
-				gop: config.gop.get(),
-				qp: session.qp,
-			},
 			session,
 			stream,
-			applied_rate: None,
-			since_idr: 0,
-			failed: false,
+			scheduler,
 			config,
 			device: device.clone(),
 		})
@@ -182,8 +187,9 @@ impl Encoder {
 		keyframe: bool,
 	) -> Result<EncodedFrame, Error> {
 		self.expect_empty()?;
-		if handoff.is_some_and(|it| it.complete <= it.ready) {
-			return Err(Error::InvalidFrame("a handoff completes after it is ready".into()));
+		if let Some(it) = handoff {
+			api::HandoffState::check_pair(it.ready, it.complete)
+				.map_err(|_| Error::InvalidFrame("a handoff completes after it is ready".into()))?;
 		}
 		image.acquire(handoff.map(|it| it.ready))?;
 		let submitted = self.submit_imported(image, timestamp, keyframe);
@@ -191,7 +197,7 @@ impl Encoder {
 		submitted?;
 		let frame = self.receive_submitted();
 		if let Err(error) = released {
-			self.failed = true;
+			self.scheduler.mark_failed();
 			return Err(error);
 		}
 		frame
@@ -206,9 +212,22 @@ impl Encoder {
 	/// Any failure to encode it. As later pictures may predict from it, everything after then fails
 	/// with [`Error::Failed`].
 	pub fn receive(&mut self) -> Result<Option<EncodedFrame>, Error> {
-		match self.ready.pop_front() {
-			Some(frame) => Ok(Some(frame)),
-			None => self.read(),
+		match self
+			.scheduler
+			.begin_receive()
+			.map_err(|e| schedule_error(e, self.session.max_bitrate))?
+		{
+			api::ReceiveAction::TakeReady => Ok(Some(self.ready.pop_front().expect("scheduler tracks ready count"))),
+			api::ReceiveAction::Empty => Ok(None),
+			api::ReceiveAction::ReadJob {
+				job_index,
+				timestamp,
+				keyframe,
+			} => {
+				let (idle, frame) = self.jobs[job_index].read(&self.session.headers, timestamp, keyframe);
+				self.scheduler.finish_read(job_index, idle, frame.is_ok());
+				frame.map(Some)
+			}
 		}
 	}
 
@@ -219,8 +238,14 @@ impl Encoder {
 	///
 	/// As [`receive`](Self::receive).
 	pub fn flush(&mut self) -> Result<(), Error> {
-		while let Some(frame) = self.read()? {
-			self.ready.push_back(frame);
+		while let Some((job_index, timestamp, keyframe)) = self
+			.scheduler
+			.begin_flush_step()
+			.map_err(|e| schedule_error(e, self.session.max_bitrate))?
+		{
+			let (idle, frame) = self.jobs[job_index].read(&self.session.headers, timestamp, keyframe);
+			self.scheduler.finish_flush_step(job_index, idle, frame.is_ok());
+			self.ready.push_back(frame?);
 		}
 		Ok(())
 	}
@@ -231,23 +256,17 @@ impl Encoder {
 	///
 	/// [`Error::Unsupported`] above [`Applied::max_bitrate`], which changes nothing.
 	pub fn set_bitrate(&mut self, bitrate: NonZeroU64) -> Result<(), Error> {
-		if bitrate.get() > self.session.max_bitrate {
-			return Err(unsupported(format!(
-				"the device and the stream's level allow up to {} bits per second",
-				self.session.max_bitrate
-			)));
-		}
+		self.scheduler
+			.set_bitrate(bitrate.get())
+			.map_err(|e| schedule_error(e, self.session.max_bitrate))?;
 		self.config.rate_control.bitrate = bitrate;
-		self.desired_rate.bitrate = bitrate.get();
 		Ok(())
 	}
 
 	fn expect_empty(&self) -> Result<(), Error> {
-		if self.pending.is_empty() && self.ready.is_empty() {
-			Ok(())
-		} else {
-			Err(Error::QueueFull)
-		}
+		self.scheduler
+			.expect_empty()
+			.map_err(|e| schedule_error(e, self.session.max_bitrate))
 	}
 
 	fn receive_submitted(&mut self) -> Result<EncodedFrame, Error> {
@@ -255,20 +274,15 @@ impl Encoder {
 	}
 
 	fn submit(&mut self, source: Source<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
-		if self.failed {
-			return Err(Error::Failed);
-		}
-		if self.pending.len() + self.ready.len() >= Self::MAX_IN_FLIGHT {
-			return Err(Error::QueueFull);
-		}
-		let index = (0..self.jobs.len())
-			.find(|index| !self.pending.contains(index))
-			.expect("fewer frames are pending than there are jobs");
-		let idr = self.applied_rate.is_none() || keyframe || self.since_idr >= self.config.gop.get();
-		let (picture, next) = self.stream.next(idr)?;
+		let plan = self
+			.scheduler
+			.plan_submit(keyframe)
+			.map_err(|e| schedule_error(e, self.session.max_bitrate))?;
+		let planned = self.stream.plan(plan.idr)?;
 
-		let job = &mut self.jobs[index];
-		job.wait()?;
+		let job = &mut self.jobs[plan.job_index];
+		job.wait(plan.wait_phase, plan.wait_timeline)?;
+		self.scheduler.mark_job_idle(plan.job_index);
 		job.fill(
 			&self.session,
 			#[cfg(unix)]
@@ -276,45 +290,30 @@ impl Encoder {
 			&self.config,
 			source,
 		)?;
-		job.record_encode(
-			&self.session,
-			&self.stream,
-			&picture,
-			self.applied_rate,
-			self.desired_rate,
-		)?;
+		job.record_encode(&self.session, &planned, plan.applied_rate, plan.desired_rate)?;
+		let filled_value = plan.signal_timeline;
 		job.submit(
 			#[cfg(unix)]
 			source,
-			timestamp,
-			idr,
+			filled_value,
+			|| {
+				self.scheduler.mark_filled(plan.job_index, filled_value);
+			},
 		)?;
-		self.pending.push_back(index);
-		self.stream = next;
-		self.applied_rate = Some(self.desired_rate);
-		self.since_idr = if idr { 1 } else { self.since_idr + 1 };
+		self.scheduler.commit_submit(plan.job_index, timestamp, plan.idr);
+		self.stream.commit(planned);
 		Ok(())
-	}
-
-	/// Waits for the oldest job and reads what it encoded.
-	fn read(&mut self) -> Result<Option<EncodedFrame>, Error> {
-		if self.failed {
-			return Err(Error::Failed);
-		}
-		let Some(index) = self.pending.pop_front() else {
-			return Ok(None);
-		};
-		let frame = self.jobs[index].read(&self.session.headers);
-		self.failed = frame.is_err();
-		frame.map(Some)
 	}
 }
 
 impl Drop for Encoder {
 	fn drop(&mut self) {
-		// The jobs would drain themselves, but only once the others' objects started to go.
-		for job in &mut self.jobs {
-			job.drain();
+		// Drain every submission before destroying any handles. Job::drop cannot
+		// wait on its own because only the scheduler knows the submission phase.
+		for (index, job) in self.jobs.iter_mut().enumerate() {
+			let (phase, timeline) = self.scheduler.job_phase(index);
+			job.drain(phase, timeline);
+			self.scheduler.mark_job_idle(index);
 		}
 	}
 }
@@ -325,22 +324,9 @@ impl std::fmt::Debug for Encoder {
 			.field("device", &self.device)
 			.field("config", &self.config)
 			.field("applied", &self.applied)
-			.field("in_flight", &(self.pending.len() + self.ready.len()))
+			.field("in_flight", &self.scheduler.in_flight())
 			.finish_non_exhaustive()
 	}
-}
-
-/// What a job last submitted.
-#[derive(Clone, Copy)]
-enum Phase {
-	Idle,
-	/// The input image, whose timeline signals. Encoding it was not submitted.
-	Filled,
-	/// The encode as well, whose fence signals.
-	Encoding {
-		timestamp: u64,
-		keyframe: bool,
-	},
 }
 
 /// The resources one picture uses from its input to its bitstream.
@@ -360,10 +346,8 @@ struct Job {
 	external: Option<Arc<Import>>,
 	/// Orders the encode after the fill.
 	timeline: vk::Semaphore,
-	filled: u64,
 	fence: vk::Fence,
 	query: vk::QueryPool,
-	phase: Phase,
 }
 
 impl Job {
@@ -381,10 +365,8 @@ impl Job {
 			#[cfg(unix)]
 			external: None,
 			timeline: vk::Semaphore::null(),
-			filled: 0,
 			fence: vk::Fence::null(),
 			query: vk::QueryPool::null(),
-			phase: Phase::Idle,
 		};
 		let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
 		// SAFETY: the device enabled timeline semaphores, and the job owns what it creates.
@@ -464,10 +446,9 @@ impl Job {
 	fn record_encode(
 		&mut self,
 		session: &Session,
-		stream: &Stream,
-		picture: &Picture,
-		applied: Option<Rate>,
-		desired: Rate,
+		picture: &Planned,
+		applied: Option<api::Rate>,
+		desired: api::Rate,
 	) -> Result<(), Error> {
 		// SAFETY: the job is idle. The video queue runs pictures in the order they are submitted, so
 		// the one before this left `applied` and this one's reference.
@@ -482,15 +463,20 @@ impl Job {
 					applied,
 					desired,
 				}
-				.record(stream, picture);
+				.record(picture);
 			})
 		}
 	}
 
 	/// Submits both commands, the encode waiting for the fill of `source`.
-	fn submit(&mut self, #[cfg(unix)] source: Source<'_>, timestamp: u64, keyframe: bool) -> Result<(), Error> {
+	fn submit(
+		&mut self,
+		#[cfg(unix)] source: Source<'_>,
+		filled_value: u64,
+		on_filled: impl FnOnce(),
+	) -> Result<(), Error> {
 		let device = &self.device;
-		let filled = (self.timeline, self.filled + 1);
+		let filled = (self.timeline, filled_value);
 		// SAFETY: both commands were just recorded, and the job keeps what they use until it waits
 		// for them.
 		unsafe {
@@ -498,8 +484,7 @@ impl Job {
 			device
 				.compute
 				.submit(device, self.fill.raw, None, Some(filled), vk::Fence::null())?;
-			self.filled = filled.1;
-			self.phase = Phase::Filled;
+			on_filled();
 			// The fill reads the image from here on, even if submitting the encode fails.
 			#[cfg(unix)]
 			if let Source::External(import) = source {
@@ -509,30 +494,28 @@ impl Job {
 				.video
 				.submit(device, self.encode.raw, Some(filled), None, self.fence)?;
 		}
-		self.phase = Phase::Encoding { timestamp, keyframe };
 		Ok(())
 	}
 
 	/// Blocks until nothing the job submitted is pending.
-	fn wait(&mut self) -> Result<(), Error> {
+	fn wait(&mut self, phase: api::JobPhase, timeline_value: u64) -> Result<(), Error> {
 		let api = &self.device.raw;
-		match self.phase {
-			Phase::Idle => {}
-			Phase::Filled => {
+		match phase {
+			api::JobPhase::Idle => {}
+			api::JobPhase::Filled => {
 				let info = vk::SemaphoreWaitInfo::default()
 					.semaphores(std::slice::from_ref(&self.timeline))
-					.values(std::slice::from_ref(&self.filled));
+					.values(std::slice::from_ref(&timeline_value));
 				// SAFETY: the semaphore is live, and a submitted fill signals the value.
 				check("wait for a copy", unsafe { api.wait_semaphores(&info, u64::MAX) })?;
 			}
-			Phase::Encoding { .. } => {
+			api::JobPhase::Encoding { .. } => {
 				// SAFETY: the fence is live, and a submitted encode signals it.
 				check("wait for an encode", unsafe {
 					api.wait_for_fences(&[self.fence], true, u64::MAX)
 				})?;
 			}
 		}
-		self.phase = Phase::Idle;
 		#[cfg(unix)]
 		{
 			self.external = None;
@@ -540,11 +523,14 @@ impl Job {
 		Ok(())
 	}
 
-	fn read(&mut self, headers: &[u8]) -> Result<EncodedFrame, Error> {
-		let Phase::Encoding { timestamp, keyframe } = self.phase else {
-			unreachable!("only submitted jobs are pending");
-		};
-		self.wait()?;
+	fn read(&mut self, headers: &[u8], timestamp: u64, keyframe: bool) -> (bool, Result<EncodedFrame, Error>) {
+		if let Err(error) = self.wait(api::JobPhase::Encoding { timestamp, keyframe }, 0) {
+			return (false, Err(error));
+		}
+		(true, self.read_feedback(headers, timestamp, keyframe))
+	}
+
+	fn read_feedback(&mut self, headers: &[u8], timestamp: u64, keyframe: bool) -> Result<EncodedFrame, Error> {
 		// The offset and size, in the order of their feedback bits, then the status.
 		let mut results = [[0u32; 3]];
 		// SAFETY: the query's encode has finished.
@@ -557,15 +543,30 @@ impl Job {
 			)
 		})?;
 		let [[offset, size, status]] = results;
-		if status as i32 != vk::QueryResultStatusKHR::COMPLETE.as_raw() {
-			return Err(Error::EncodeStatus { status: status as i32 });
-		}
+		let (offset, len) = api::check_encode_feedback(
+			offset,
+			size,
+			status as i32,
+			vk::QueryResultStatusKHR::COMPLETE.as_raw(),
+			self.output.size,
+			isize::MAX as u64,
+		)
+		.map_err(|error| match error {
+			api::FeedbackError::Status(status) => Error::EncodeStatus { status },
+			api::FeedbackError::OutOfBounds => unsupported(format!(
+				"{size} bytes at {offset} are not within a buffer of {}",
+				self.output.size
+			)),
+			api::FeedbackError::ExceedsAddressSpace => {
+				unsupported(format!("a mapping of {size} bytes exceeds the address space"))
+			}
+		})?;
 		let headers = if keyframe { headers } else { &[] };
 		// SAFETY: the encode has finished and made its writes available to the host, the driver
 		// reports the range it wrote, and the buffer is host-visible and coherent.
 		let payload = unsafe {
 			self.output
-				.read(offset.into(), size.into(), |picture| [headers, picture].concat())
+				.read(offset, len as u64, |picture| [headers, picture].concat())
 		}?;
 		Ok(EncodedFrame {
 			timestamp,
@@ -575,21 +576,19 @@ impl Job {
 	}
 
 	/// Waits as [`wait`](Self::wait) does, or failing that for the queues.
-	fn drain(&mut self) {
-		if let Err(error) = self.wait() {
+	fn drain(&mut self, phase: api::JobPhase, timeline_value: u64) {
+		if let Err(error) = self.wait(phase, timeline_value) {
 			tracing::warn!(%error, "Vulkan encode did not drain");
 			self.device.compute.wait_idle(&self.device);
 			self.device.video.wait_idle(&self.device);
-			self.phase = Phase::Idle;
 		}
 	}
 }
 
 impl Drop for Job {
 	fn drop(&mut self) {
-		self.drain();
 		let api = &self.device.raw;
-		// SAFETY: the job's work has finished.
+		// SAFETY: `Encoder::drop` drained every job, or `Job::new` failed before submitting work.
 		unsafe {
 			api.destroy_query_pool(self.query, None);
 			api.destroy_fence(self.fence, None);

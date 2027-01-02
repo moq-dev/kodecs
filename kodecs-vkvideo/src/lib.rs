@@ -29,7 +29,9 @@
 //! ```
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
-#![forbid(unsafe_op_in_unsafe_fn)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 #[expect(unsafe_code, reason = "zeroes Standard Video structures")]
 mod codec;
@@ -95,6 +97,9 @@ pub enum Error {
 	/// Couldn't allocate host memory.
 	#[error("reserve host memory: {0}")]
 	Allocation(#[from] std::collections::TryReserveError),
+	/// Couldn't allocate host memory in the codec core.
+	#[error("out of memory")]
+	OutOfMemory,
 	/// A frame does not satisfy the configured dimensions, strides, or handoff.
 	#[error("invalid frame: {0}")]
 	InvalidFrame(String),

@@ -333,5 +333,5 @@ pub(crate) mod rgb {
 
 /// The bytes of packed NV12 of the coded size.
 pub(crate) fn packed_size(coded: vk::Extent2D) -> u64 {
-	u64::from(coded.width) * u64::from(coded.height) * 3 / 2
+	crate::api::packed_size(coded.width, coded.height)
 }

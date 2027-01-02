@@ -1,0 +1,100 @@
+//! CICP colour code points and RGB-to-Y'CbCr conversion matrices.
+
+use core::num::MaybeNan;
+
+/// The matrix between RGB and Y'CbCr.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// CICP colour primaries.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Primaries {
+    Smpte170m,
+    Bt470bg,
+    Bt709,
+    Bt2020,
+    Unspecified,
+}
+
+/// CICP transfer characteristic.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Transfer {
+    Bt709,
+    Pq,
+    Hlg,
+    Unspecified,
+}
+
+/// The colour space of encoded samples.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Color {
+    pub matrix: Matrix,
+    pub full_range: bool,
+    pub primaries: Primaries,
+    pub transfer: Transfer,
+}
+
+/// The `colour_primaries`, `transfer_characteristics`, and `matrix_coefficients` code points.
+pub fn code_points(color: Color) -> (u8, u8, u8)
+    ensures { (result.0 ≤ 9) × (result.1 ≤ 18) × (result.2 ≤ 9) }
+{
+    let primaries: u8 = match color.primaries {
+        Primaries::Smpte170m => 6,
+        Primaries::Bt470bg => 5,
+        Primaries::Bt709 => 1,
+        Primaries::Bt2020 => 9,
+        Primaries::Unspecified => 2,
+    };
+    let transfer: u8 = match color.transfer {
+        Transfer::Bt709 => 1,
+        Transfer::Pq => 16,
+        Transfer::Hlg => 18,
+        Transfer::Unspecified => 2,
+    };
+    let matrix: u8 = match color.matrix {
+        Matrix::Bt601 => 6,
+        Matrix::Bt709 => 1,
+        Matrix::Bt2020 => 9,
+    };
+    (primaries, transfer, matrix)
+}
+
+/// The Y, Cb, and Cr rows of the RGB conversion: each output sample is `[r, g, b, offset]`
+/// dotted with `(R, G, B, 1)`, all on the 0..=255 scale.
+pub fn coefficients(matrix: Matrix, full_range: bool) -> [[MaybeNan<f32>; 4]; 3] {
+    let (kr_raw, kb_raw): (f32, f32) = match matrix {
+        Matrix::Bt601 => (0.299, 0.114),
+        Matrix::Bt709 => (0.2126, 0.0722),
+        Matrix::Bt2020 => (0.2627, 0.0593),
+    };
+    let one = MaybeNan::<f32>::new(1.0);
+    let two = MaybeNan::<f32>::new(2.0);
+    let neg_one = MaybeNan::<f32>::new(-1.0);
+    let kr = MaybeNan::<f32>::new(kr_raw);
+    let kb = MaybeNan::<f32>::new(kb_raw);
+    let kg = one - kr - kb;
+    let (luma, chroma, offset) = if full_range {
+        (one, one, MaybeNan::<f32>::new(0.0))
+    } else {
+        (
+            MaybeNan::<f32>::new(219.0) / MaybeNan::<f32>::new(255.0),
+            MaybeNan::<f32>::new(224.0) / MaybeNan::<f32>::new(255.0),
+            MaybeNan::<f32>::new(16.0),
+        )
+    };
+    // Cb = (B - Y') / (2 (1 - Kb)) and Cr = (R - Y') / (2 (1 - Kr)), with Y' substituted.
+    let cb = chroma / (two * (one - kb));
+    let cr = chroma / (two * (one - kr));
+    let neg_cb = neg_one * cb;
+    let neg_cr = neg_one * cr;
+    let mid = MaybeNan::<f32>::new(128.0);
+    [
+        [luma * kr, luma * kg, luma * kb, offset],
+        [neg_cb * kr, neg_cb * kg, cb * (one - kb), mid],
+        [cr * (one - kr), neg_cr * kg, neg_cr * kb, mid],
+    ]
+}

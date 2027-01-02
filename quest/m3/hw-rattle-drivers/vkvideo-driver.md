@@ -41,10 +41,6 @@ skipping fence synchronization before resource destruction on error paths and
 - linux - run `just rattle-prove`, `just ci`, `just vkvideo`, `just sanitize`, and `just rattle-package`.
 - windows - verify Windows `vulkan-1.dll` `extern "system"` ABI and live Vulkan Video tests where available.
 
-## Required
-
-- [kodecs-vkvideo-core](/quest/m2/hw-portable-cores/kodecs-vkvideo-core.md) - extracts portable Vulkan Video codec params and session scheduling into `.rt` first
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`extern "system"` + indirect C fn-ptr FFI) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (multi-OS `#[cfg(target_os = ...)]` + `dlopen`/`LoadLibrary`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`

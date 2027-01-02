@@ -1,0 +1,2108 @@
+//! Portable Vulkan Video decode session, DPB layer allocation, Annex B slice framing,
+//! and H.264/H.265 access-unit preparation and Standard Video parameter packing.
+
+use kodecs_h264::dpb::{Core as AvcDpb, Current as AvcCurrent, DpbModification, Frame as AvcFrame, Kind as AvcKind, Mark as AvcMark, Picture as AvcDpbPicture, Slots as AvcSlots};
+use kodecs_h264::error::Error as AvcError;
+use kodecs_h264::level::{Level as AvcLevel, Limits as AvcLimits, Profile as AvcProfile};
+use kodecs_h264::nal::{Nalu as AvcNalu, NaluHeader, NaluType, split_annex_b};
+use kodecs_h264::parser::{Parser as AvcParser, Unit as AvcUnit};
+use kodecs_h264::poc::{PictureId, PocHeader, PocTracker as AvcPocTracker, PocUpdate as AvcPocUpdate};
+use kodecs_h264::pps::Pps as AvcPps;
+use kodecs_h264::scaling::Matrix as AvcMatrix;
+use kodecs_h264::slice::{Marking, Mmco, Modification, SliceHeader as AvcSliceHeader, SliceType as AvcSliceType};
+use kodecs_h264::sps::{PicOrderCnt, Sps as AvcSps};
+
+use kodecs_h265::dpb::{Core as HevcDpb, Reference as HevcReference, RefSet as HevcRefSet, Sequence as HevcSequence, Slots as HevcSlots};
+use kodecs_h265::error::ParseError as HevcError;
+use kodecs_h265::nal::Nalu as HevcNalu;
+use kodecs_h265::parser::{CheckedPps, CheckedSps, checked_pps, checked_sps, parse_slice as hevc_parse_slice, pps_syntax, reread_pps, slice_pps_id};
+use kodecs_h265::poc::{PocTracker as HevcPocTracker, PocUpdate as HevcPocUpdate};
+use kodecs_h265::pps::Pps as HevcPps;
+use kodecs_h265::scaling::ScalingLists as HevcScaling;
+use kodecs_h265::slice::SliceHeader as HevcSliceHeader;
+use kodecs_h265::sps::Sps as HevcSps;
+use kodecs_h265::vps::Vps as HevcVps;
+
+use crate::codec::{H265BufMgrParams, H265PtlParams, H265RpsParams, pack_h265_rps};
+use crate::config::Codec;
+
+const H265_PROFILE_MAIN: u32 = 1;
+const HEVC_BUDGET: usize = 800_000 * 1_100 / 8;
+
+/// Portable decode error classification.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DecodeError {
+    OutOfMemory,
+    Bitstream(&'static str),
+    Unsupported(&'static str),
+}
+
+/// Coded and cropped format of a decode sequence.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct DecodeFormat {
+    pub codec: Codec,
+    pub profile: u32,
+    pub level: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub references: u32,
+}
+
+/// Applies a luma-sample crop `[left, top, right, bottom]` to `format`.
+pub fn crop_format(mut format: DecodeFormat, crop: [u32; 4]) -> Result<DecodeFormat, DecodeError>
+    ensures {
+        (f : _) → result ≡ Ok f →
+        (0 < f.width) × (f.width % 2 ≡ 0) × (f.x + f.width ≤ f.coded_width)
+        × (0 < f.height) × (f.height % 2 ≡ 0) × (f.y + f.height ≤ f.coded_height)
+    }
+{
+    let left = crop[0];
+    let top = crop[1];
+    let right = crop[2];
+    let bottom = crop[3];
+    let w = format.coded_width.checked_sub(left).and_then(|n| n.checked_sub(right))
+        .ok_or(DecodeError::Bitstream("empty or invalid crop"))?;
+    let h = format.coded_height.checked_sub(top).and_then(|n| n.checked_sub(bottom))
+        .ok_or(DecodeError::Bitstream("empty or invalid crop"))?;
+    if w == 0 || w % 2 != 0 || h == 0 || h % 2 != 0 {
+        return Err(DecodeError::Bitstream("empty or invalid crop"));
+    }
+    format.x = left;
+    format.y = top;
+    format.width = w;
+    format.height = h;
+    Ok(format)
+}
+
+/// Allocates the lowest DPB image layer in `0..=references` not in `used`, refusing duplicates or out-of-range layers.
+pub fn vacant_layer(references: u32, used: &[u8]) -> Result<u8, DecodeError>
+    ensures bound { (layer : _) → result ≡ Ok layer → layer ≤ references }
+{
+    if references >= 31 {
+        return Err(DecodeError::Bitstream("too many active references"));
+    }
+    let mut taken = [false; 31];
+    for &layer in used {
+        let idx = layer as usize;
+        if (layer as u32) > references || idx >= 31 || taken[idx] {
+            return Err(DecodeError::Bitstream("duplicate or invalid reference layer"));
+        }
+        taken[idx] = true;
+    }
+    let limit = (references as usize) + 1;
+    for i in 0..limit {
+        if i < 31 && !taken[i] {
+            return Ok(i as u8);
+        }
+    }
+    Err(DecodeError::Bitstream("too many active references"))
+}
+
+/// Verifies an Annex B access unit fits `budget` and opens with a start code.
+pub fn check_annex_b(data: &[u8], budget: usize) -> Result<(), DecodeError>
+    ensures { result ≡ Ok tt → (length data.now ≤ budget) × (3 ≤ length data.now) }
+{
+    if data.len() > budget {
+        return Err(DecodeError::Bitstream("access unit exceeds the codec's CPB"));
+    }
+    for i in 0..data.len() {
+        if data[i] != 0 {
+            if i >= 2 && data[i] == 1 {
+                return Ok(());
+            }
+            return Err(DecodeError::Bitstream("expected an Annex B start code"));
+        }
+    }
+    Err(DecodeError::Bitstream("expected an Annex B start code"))
+}
+
+/// Accumulated slice NALs with 3-byte Annex B prefixes and strictly increasing slice addresses.
+#[derive(Drop)]
+struct Slices {
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    last: Option<u32>,
+}
+
+impl Slices {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), offsets: Vec::new(), last: None }
+    }
+
+    fn push(&mut self, address: u32, blocks: u32, raw: &[u8], budget: usize) -> Result<(), DecodeError>
+        ensures atomic {
+            (e : _) → result ≡ Err e →
+            (length self.new.bytes ≡ length self.old.bytes)
+            × (length self.new.offsets ≡ length self.old.offsets)
+            × (self.new.last ≡ self.old.last)
+        }
+    {
+        let ordered = match self.last {
+            None => address == 0,
+            Some(last) => address > last,
+        };
+        if address >= blocks || !ordered {
+            return Err(DecodeError::Bitstream("missing first slice, duplicate or unordered slice address"));
+        }
+        let added = raw.len().checked_add(3).ok_or(DecodeError::Bitstream("slice data exceeds the stream's CPB"))?;
+        let new_len = self.bytes.len().checked_add(added).ok_or(DecodeError::Bitstream("slice data exceeds the stream's CPB"))?;
+        if new_len > budget {
+            return Err(DecodeError::Bitstream("slice data exceeds the stream's CPB"));
+        }
+        let offset = u32::try_from(self.bytes.len()).map_err(|_| DecodeError::Bitstream("slice data exceeds the stream's CPB"))?;
+        let saved_bytes = self.bytes.len();
+        let saved_offsets = self.offsets.len();
+        self.offsets.try_reserve(1).map_err(|_| DecodeError::OutOfMemory)?;
+        self.bytes.try_reserve(added).map_err(|_| DecodeError::OutOfMemory)?;
+        if self.offsets.try_push(offset).is_err()
+            || self.bytes.try_extend_from_copies(&[0, 0, 1]).is_err()
+            || self.bytes.try_extend_from_copies(raw).is_err()
+        {
+            self.offsets.truncate(saved_offsets);
+            self.bytes.truncate(saved_bytes);
+            return Err(DecodeError::OutOfMemory);
+        }
+        self.last = Some(address);
+        Ok(())
+    }
+}
+
+/// Portable decode capabilities checked against a sequence format.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct DecodeCaps {
+    pub min_width: u32,
+    pub min_height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_level: u32,
+    pub max_references: u32,
+    pub alignment: u64,
+    pub distinct_output: bool,
+}
+
+/// Computes effective decode reference limit and alignment from raw Vulkan capability fields.
+pub fn check_decode_caps(
+    max_active_references: u32,
+    max_dpb_slots: u32,
+    min_alignment: u64,
+) -> Result<(u32, u64), DecodeError>
+    ensures { (it : _) → result ≡ Ok it → (0 < it.0) × (1 ≤ it.1) }
+{
+    let refs = max_active_references.min(max_dpb_slots.saturating_sub(1));
+    if refs == 0 {
+        return Err(DecodeError::Unsupported("no room for a reference and the current picture"));
+    }
+    Ok((refs, min_alignment.max(1)))
+}
+
+/// Validates a decode sequence format against device capabilities, returning `(dpb_slots, readback_bytes)`.
+pub fn check_decode_format_caps(format: DecodeFormat, caps: DecodeCaps) -> Result<(u32, u64), DecodeError>
+    ensures {
+        (it : _) → result ≡ Ok it →
+        (it.0 ≡ format.references + 1)
+        × (format.references ≤ caps.max_references)
+        × (format.level ≤ caps.max_level)
+    }
+{
+    if format.coded_width < caps.min_width
+        || format.coded_width > caps.max_width
+        || format.coded_height < caps.min_height
+        || format.coded_height > caps.max_height
+        || format.references > caps.max_references
+        || format.level > caps.max_level
+    {
+        return Err(DecodeError::Unsupported("device cannot decode this sequence format"));
+    }
+    let slots = format.references.checked_add(1).ok_or(DecodeError::Unsupported("DPB slot overflow"))?;
+    let pixels = (format.width as u64) * (format.height as u64);
+    let size = pixels.checked_add(pixels / 2).ok_or(DecodeError::Unsupported("readback buffer overflow"))?;
+    Ok((slots, size))
+}
+
+/// Whether the existing decode session can be reused or must be recreated.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DecodeSessionAction {
+    Reuse,
+    Recreate,
+}
+
+/// Checks whether a decode sequence can reuse the active session or requires a random-access restart.
+pub fn decode_session_action(
+    current: Option<DecodeFormat>,
+    next: DecodeFormat,
+    restart: bool,
+) -> Result<DecodeSessionAction, DecodeError> {
+    match current {
+        Some(existing) if existing == next => Ok(DecodeSessionAction::Reuse),
+        _ if restart => Ok(DecodeSessionAction::Recreate),
+        _ => Err(DecodeError::Bitstream("a new sequence needs a random access picture")),
+    }
+}
+
+/// Geometry of the luma and chroma readback copy regions.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct ReadbackPlanes {
+    pub layer: u32,
+    pub y_x: i32,
+    pub y_y: i32,
+    pub y_width: u32,
+    pub y_height: u32,
+    pub uv_offset: u64,
+    pub uv_x: i32,
+    pub uv_y: i32,
+    pub uv_width: u32,
+    pub uv_height: u32,
+}
+
+pub fn decode_planes(format: DecodeFormat, layer: u8) -> Result<ReadbackPlanes, DecodeError> {
+    let y_x = i32::try_from(format.x).map_err(|_| DecodeError::Bitstream("crop offset overflow"))?;
+    let y_y = i32::try_from(format.y).map_err(|_| DecodeError::Bitstream("crop offset overflow"))?;
+    Ok(ReadbackPlanes {
+        layer: layer as u32,
+        y_x,
+        y_y,
+        y_width: format.width,
+        y_height: format.height,
+        uv_offset: (format.width as u64) * (format.height as u64),
+        uv_x: y_x / 2,
+        uv_y: y_y / 2,
+        uv_width: format.width / 2,
+        uv_height: format.height / 2,
+    })
+}
+
+/// Pending GPU work for a decode session.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DecodePending {
+    Idle,
+    Decode(u64),
+    Copy,
+}
+
+/// Timeline and pending-work tracker for a decode session.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct DecodeTimeline {
+    pub value: u64,
+    pub pending: DecodePending,
+}
+
+impl DecodeTimeline {
+    pub fn new() -> Self {
+        Self { value: 0, pending: DecodePending::Idle }
+    }
+
+    pub fn is_first(&self) -> bool {
+        self.value == 0
+    }
+
+    /// Computes `(previous_wait, decode_signal, copy_done)` without mutating state.
+    pub fn plan_submit(&self) -> Result<(Option<u64>, u64, u64), DecodeError>
+        ensures { (it : _) → result ≡ Ok it → (it.1 + 1 ≡ it.2) × (self.now.value + 2 ≡ it.2) }
+    {
+        let done = self.value.checked_add(2).ok_or(DecodeError::Unsupported("decode timeline exhausted"))?;
+        let decoded = done - 1;
+        let previous = if self.value != 0 { Some(self.value) } else { None };
+        Ok((previous, decoded, done))
+    }
+
+    pub fn on_decode_submit(&mut self, submitted_or_lost: bool, decoded: u64) {
+        self.pending = if submitted_or_lost { DecodePending::Decode(decoded) } else { DecodePending::Idle };
+    }
+
+    pub fn on_copy_submit(&mut self, submitted_or_lost: bool) {
+        if submitted_or_lost {
+            self.pending = DecodePending::Copy;
+        }
+    }
+
+    pub fn on_complete(&mut self, done: u64) {
+        self.pending = DecodePending::Idle;
+        self.value = done;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H.264 Decode Core
+// ---------------------------------------------------------------------------
+
+fn avc_budget() -> usize {
+    match AvcLimits::new(AvcProfile::High, false, AvcLevel::L6_2) {
+        Ok(l) => l.max_nal_bytes,
+        Err(_) => 150_000_000,
+    }
+}
+
+fn avc_decode_err(e: AvcError) -> DecodeError {
+    match e {
+        AvcError::OutOfMemory => DecodeError::OutOfMemory,
+        AvcError::Eof => DecodeError::Bitstream("truncated H.264 syntax"),
+        AvcError::Missing => DecodeError::Bitstream("missing H.264 parameter set"),
+        AvcError::Budget => DecodeError::Bitstream("H.264 NAL exceeds byte budget"),
+        AvcError::Level => DecodeError::Bitstream("H.264 level limits exceeded"),
+        AvcError::Unsupported => DecodeError::Bitstream("unsupported H.264 syntax"),
+        _ => DecodeError::Bitstream("invalid H.264 syntax"),
+    }
+}
+
+fn h264_decode_format(sps: &AvcSps) -> Result<DecodeFormat, DecodeError> {
+    let profile = sps.profile.value() as u32;
+    if profile != 66 && profile != 77 && profile != 100 {
+        return Err(DecodeError::Unsupported("H.264 requires Baseline, Main or High"));
+    }
+    let level_idc = sps.effective_level().map_err(avc_decode_err)?.value();
+    let level = kodecs_h264::level::standard_index(level_idc)
+        .ok_or(DecodeError::Unsupported("H.264 level has no Vulkan equivalent"))?;
+    let coded_width = sps.width_mbs.checked_mul(16).ok_or(DecodeError::Bitstream("H.264 width overflow"))?;
+    let coded_height = sps.height_mbs.checked_mul(16).ok_or(DecodeError::Bitstream("H.264 height overflow"))?;
+    let refs = (sps.max_num_ref_frames as u32).max(1);
+    let crop = match sps.crop {
+        Some(c) => [c.left, c.top, c.right, c.bottom],
+        None => [0, 0, 0, 0],
+    };
+    crop_format(
+        DecodeFormat {
+            codec: Codec::H264,
+            profile,
+            level,
+            coded_width,
+            coded_height,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            references: refs,
+        },
+        crop,
+    )
+}
+
+/// Packed `StdVideoDecodeH264ReferenceInfo`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H264DecodeRef {
+    pub frame_num: u16,
+    pub pic_order_cnt: [i32; 2],
+    pub used_for_long_term: bool,
+}
+
+fn h264_decode_ref(number: u32, fields: [i32; 2], mark: AvcMark) -> Result<H264DecodeRef, DecodeError> {
+    let (index, long) = match mark {
+        AvcMark::Long(idx) => (idx, true),
+        _ => (number, false),
+    };
+    let frame_num = u16::try_from(index).map_err(|_| DecodeError::Bitstream("H.264 frame number out of range"))?;
+    Ok(H264DecodeRef { frame_num, pic_order_cnt: fields, used_for_long_term: long })
+}
+
+/// Packed `StdVideoH264ScalingLists`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H264ScalingParams {
+    pub scaling_list_present_mask: u8,
+    pub lists_4x4: [[u8; 16]; 6],
+    pub lists_8x8: [[u8; 64]; 2],
+}
+
+fn pack_h264_scaling(matrix: &AvcMatrix, transform_8x8: bool) -> H264ScalingParams {
+    let mut lists_4x4 = [[0u8; 16]; 6];
+    for i in 0..6_usize {
+        for j in 0..16_usize {
+            let idx = i * 16 + j;
+            if idx < matrix.lists_4x4.len() {
+                lists_4x4[i][j] = matrix.lists_4x4[idx];
+            }
+        }
+    }
+    let mut lists_8x8 = [[0u8; 64]; 2];
+    if transform_8x8 {
+        for i in 0..2_usize {
+            for j in 0..64_usize {
+                let idx = i * 64 + j;
+                if idx < matrix.lists_8x8.len() {
+                    lists_8x8[i][j] = matrix.lists_8x8[idx];
+                }
+            }
+        }
+    }
+    H264ScalingParams {
+        scaling_list_present_mask: if transform_8x8 { 0xff } else { 0x3f },
+        lists_4x4,
+        lists_8x8,
+    }
+}
+
+/// Packed `StdVideoH264SequenceParameterSet` + `StdVideoH264PictureParameterSet` for decoding.
+#[derive(Drop)]
+pub struct H264DecodeParams {
+    pub profile_idc: u32,
+    pub level_idc: u32,
+    pub seq_parameter_set_id: u8,
+    pub log2_max_frame_num_minus4: u8,
+    pub pic_order_cnt_type: u32,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub delta_pic_order_always_zero_flag: bool,
+    pub offset_for_non_ref_pic: i32,
+    pub offset_for_top_to_bottom_field: i32,
+    pub offset_for_ref_frame: Vec<i32>,
+    pub max_num_ref_frames: u8,
+    pub pic_width_in_mbs_minus1: u32,
+    pub pic_height_in_map_units_minus1: u32,
+    pub frame_cropping_flag: bool,
+    pub frame_crop_left_offset: u32,
+    pub frame_crop_top_offset: u32,
+    pub frame_crop_right_offset: u32,
+    pub frame_crop_bottom_offset: u32,
+    pub constraint_flags: u8,
+    pub gaps_in_frame_num_allowed: bool,
+    pub direct_8x8_inference: bool,
+    pub sps_scaling: Option<H264ScalingParams>,
+    pub pps_seq_parameter_set_id: u8,
+    pub pps_pic_parameter_set_id: u8,
+    pub num_ref_idx_l0_default_active_minus1: u8,
+    pub num_ref_idx_l1_default_active_minus1: u8,
+    pub weighted_bipred_idc: u32,
+    pub pic_init_qp_minus26: i8,
+    pub pic_init_qs_minus26: i8,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+    pub entropy_coding_mode: bool,
+    pub deblocking_filter_control_present: bool,
+    pub weighted_pred: bool,
+    pub transform_8x8_mode: bool,
+    pub constrained_intra_pred: bool,
+    pub bottom_field_pic_order_in_frame_present: bool,
+    pub redundant_pic_cnt_present: bool,
+    pub pps_scaling: Option<H264ScalingParams>,
+}
+
+fn pack_h264_decode_params(format: DecodeFormat, s: &AvcSps, p: &AvcPps) -> Result<H264DecodeParams, DecodeError> {
+    if s.log2_max_frame_num < 4 || s.width_mbs == 0 || s.height_mbs == 0
+        || p.num_ref_idx_l0_default_active == 0 || p.num_ref_idx_l1_default_active == 0
+    {
+        return Err(DecodeError::Bitstream("invalid H.264 parameter set field"));
+    }
+    let mut poc_type = 0u32;
+    let mut log2_lsb_minus4 = 0u8;
+    let mut delta_always_zero = false;
+    let mut offset_non_ref = 0i32;
+    let mut offset_top_bottom = 0i32;
+    let mut offsets = Vec::new();
+    match &s.pic_order_cnt {
+        PicOrderCnt::Lsb { log2_max_lsb } => {
+            if *log2_max_lsb < 4 { return Err(DecodeError::Bitstream("invalid H.264 POC LSB")); }
+            log2_lsb_minus4 = *log2_max_lsb - 4;
+        }
+        PicOrderCnt::Cycle {
+            delta_always_zero: daz,
+            offset_for_non_ref_pic,
+            offset_for_top_to_bottom_field,
+            offset_for_ref_frame,
+        } => {
+            poc_type = 1;
+            delta_always_zero = *daz;
+            offset_non_ref = *offset_for_non_ref_pic;
+            offset_top_bottom = *offset_for_top_to_bottom_field;
+            offsets.try_extend_from_copies(offset_for_ref_frame).map_err(|_| DecodeError::OutOfMemory)?;
+        }
+        PicOrderCnt::Decode => {
+            poc_type = 2;
+        }
+    }
+    let (crop_flag, cl, ct, cr, cb) = match s.crop {
+        Some(c) => (true, c.left / 2, c.top / 2, c.right / 2, c.bottom / 2),
+        None => (false, 0, 0, 0, 0),
+    };
+    let sps_scaling = match &s.scaling {
+        Some(m) => Some(pack_h264_scaling(m, true)),
+        None => None,
+    };
+    let pps_scaling = match &p.scaling {
+        Some(m) => Some(pack_h264_scaling(m, p.transform_8x8_mode)),
+        None => None,
+    };
+    let init_qp = p.pic_init_qp.checked_sub(26)
+        .and_then(|v| i8::try_from(v).ok())
+        .ok_or(DecodeError::Bitstream("H.264 pic_init_qp out of range"))?;
+    let init_qs = p.pic_init_qs.checked_sub(26)
+        .and_then(|v| i8::try_from(v).ok())
+        .ok_or(DecodeError::Bitstream("H.264 pic_init_qs out of range"))?;
+    let chroma_qp = i8::try_from(p.chroma_qp_index_offset)
+        .map_err(|_| DecodeError::Bitstream("H.264 chroma_qp_index_offset out of range"))?;
+    let second_chroma_qp = i8::try_from(p.second_chroma_qp_index_offset)
+        .map_err(|_| DecodeError::Bitstream("H.264 second_chroma_qp_index_offset out of range"))?;
+    Ok(H264DecodeParams {
+        profile_idc: format.profile,
+        level_idc: format.level,
+        seq_parameter_set_id: s.id,
+        log2_max_frame_num_minus4: s.log2_max_frame_num - 4,
+        pic_order_cnt_type: poc_type,
+        log2_max_pic_order_cnt_lsb_minus4: log2_lsb_minus4,
+        delta_pic_order_always_zero_flag: delta_always_zero,
+        offset_for_non_ref_pic: offset_non_ref,
+        offset_for_top_to_bottom_field: offset_top_bottom,
+        offset_for_ref_frame: offsets,
+        max_num_ref_frames: s.max_num_ref_frames,
+        pic_width_in_mbs_minus1: s.width_mbs - 1,
+        pic_height_in_map_units_minus1: s.height_mbs - 1,
+        frame_cropping_flag: crop_flag,
+        frame_crop_left_offset: cl,
+        frame_crop_top_offset: ct,
+        frame_crop_right_offset: cr,
+        frame_crop_bottom_offset: cb,
+        constraint_flags: s.constraint_flags,
+        gaps_in_frame_num_allowed: s.gaps_in_frame_num_allowed,
+        direct_8x8_inference: s.direct_8x8_inference,
+        sps_scaling,
+        pps_seq_parameter_set_id: p.sps_id,
+        pps_pic_parameter_set_id: p.id,
+        num_ref_idx_l0_default_active_minus1: p.num_ref_idx_l0_default_active - 1,
+        num_ref_idx_l1_default_active_minus1: p.num_ref_idx_l1_default_active - 1,
+        weighted_bipred_idc: p.weighted_bipred_idc as u32,
+        pic_init_qp_minus26: init_qp,
+        pic_init_qs_minus26: init_qs,
+        chroma_qp_index_offset: chroma_qp,
+        second_chroma_qp_index_offset: second_chroma_qp,
+        entropy_coding_mode: p.entropy_coding_mode,
+        deblocking_filter_control_present: p.deblocking_filter_control_present,
+        weighted_pred: p.weighted_pred,
+        transform_8x8_mode: p.transform_8x8_mode,
+        constrained_intra_pred: p.constrained_intra_pred,
+        bottom_field_pic_order_in_frame_present: p.bottom_field_pic_order_in_frame_present,
+        redundant_pic_cnt_present: p.redundant_pic_cnt_present,
+        pps_scaling,
+    })
+}
+
+/// Packed `StdVideoDecodeH264PictureInfo`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H264DecodePicInfo {
+    pub seq_parameter_set_id: u8,
+    pub pic_parameter_set_id: u8,
+    pub frame_num: u16,
+    pub idr_pic_id: u16,
+    pub pic_order_cnt: [i32; 2],
+    pub is_intra: bool,
+    pub is_idr: bool,
+    pub is_reference: bool,
+}
+
+#[derive(Drop)]
+pub struct H264DecodeCommit {
+    stored: AvcDpbPicture,
+    layer: u8,
+    fields: [i32; 2],
+    update: AvcPocUpdate,
+    new_sets: Option<(AvcSps, AvcPps)>,
+}
+
+/// Prepared H.264 decode picture ready for one Vulkan submission.
+#[derive(Drop)]
+pub struct H264DecodePicture {
+    pub format: DecodeFormat,
+    pub idr: bool,
+    pub params: Option<H264DecodeParams>,
+    pub layer: u8,
+    pub pic_info: H264DecodePicInfo,
+    pub setup_ref: H264DecodeRef,
+    pub refs: Vec<(u8, H264DecodeRef)>,
+    pub slice_bytes: Vec<u8>,
+    pub slice_offsets: Vec<u32>,
+    pub commit: H264DecodeCommit,
+}
+
+/// Result of preparing an H.264 Annex B access unit.
+#[derive(Drop)]
+pub struct H264DecodeStep {
+    pub flushed: Vec<u8>,
+    pub picture: Option<H264DecodePicture>,
+    pub ended: bool,
+}
+
+/// Portable H.264 decoder state machine (parser, POC tracker, DPB, layer and field maps).
+#[derive(Drop)]
+pub struct H264DecodeCore {
+    parser: AvcParser,
+    tracker: AvcPocTracker,
+    dpb: AvcDpb,
+    lsb: bool,
+    previous: u32,
+    active_sps: Option<AvcSps>,
+    active_pps: Option<AvcPps>,
+    layers: [u8; 17],
+    fields: [[i32; 2]; 17],
+}
+
+fn copy_marking(marking: &Option<Marking>) -> Result<Option<Marking>, DecodeError> {
+    match marking {
+        None => Ok(None),
+        Some(Marking::Idr(a, b)) => Ok(Some(Marking::Idr(*a, *b))),
+        Some(Marking::Sliding) => Ok(Some(Marking::Sliding)),
+        Some(Marking::Adaptive(ops)) => {
+            let mut out = Vec::new();
+            out.try_extend_from_copies(ops).map_err(|_| DecodeError::OutOfMemory)?;
+            Ok(Some(Marking::Adaptive(out)))
+        }
+    }
+}
+
+fn has_forget_all(marking: &Marking) -> bool {
+    match marking {
+        Marking::Adaptive(ops) => {
+            for &op in ops {
+                if op == Mmco::ForgetAll {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn push_avc_slots(out: &mut Vec<u8>, slots: &AvcSlots) -> Result<(), DecodeError> {
+    let n = slots.len.min(33);
+    out.try_reserve(n).map_err(|_| DecodeError::OutOfMemory)?;
+    for i in 0..n {
+        out.try_push(slots.slots[i]).map_err(|_| DecodeError::OutOfMemory)?;
+    }
+    Ok(())
+}
+
+fn find_avc_frame(dpb: &AvcDpb, slot: u8) -> Option<AvcFrame> {
+    for i in 0..dpb.len() {
+        if let Some(frame) = dpb.frame(i) {
+            if frame.slot == slot {
+                return Some(frame);
+            }
+        }
+    }
+    None
+}
+
+fn check_avc_list(
+    dpb: &AvcDpb,
+    kind: AvcKind,
+    current: AvcCurrent,
+    active: u8,
+    mods: &Option<Vec<Modification>>,
+) -> Result<bool, DecodeError> {
+    let mut mapped = Vec::new();
+    if let Some(list) = mods {
+        mapped.try_reserve(list.len()).map_err(|_| DecodeError::OutOfMemory)?;
+        for &m in list {
+            mapped.try_push(DpbModification { idc: m.idc, value: m.value })
+                .map_err(|_| DecodeError::OutOfMemory)?;
+        }
+    }
+    let slots = dpb.list(kind, current, active as usize, &mapped)
+        .map_err(|_| DecodeError::Bitstream("invalid H.264 reference list"))?;
+    let mut has_real = false;
+    let n = slots.len.min(33);
+    for i in 0..n {
+        if let Some(frame) = find_avc_frame(dpb, slots.slots[i]) {
+            if !frame.exists {
+                return Err(DecodeError::Bitstream("missing H.264 reference"));
+            }
+            has_real = true;
+        }
+    }
+    Ok(has_real)
+}
+
+fn collect_h264_refs(
+    dpb: &AvcDpb,
+    layers: &[u8; 17],
+    fields: &[[i32; 2]; 17],
+    max_refs: u32,
+) -> Result<(Vec<(u8, H264DecodeRef)>, u8), DecodeError> {
+    let mut refs = Vec::new();
+    let mut used = [0u8; 17];
+    let mut used_len = 0usize;
+    for i in 0..dpb.len() {
+        if let Some(frame) = dpb.frame(i) {
+            if !matches!(frame.mark, AvcMark::Unused) {
+                if !frame.exists || (frame.slot as usize) >= 17 || used_len >= 17 {
+                    return Err(DecodeError::Bitstream("inferred H.264 reference"));
+                }
+                let layer = layers[frame.slot as usize];
+                let ref_info = h264_decode_ref(frame.frame_num, fields[frame.slot as usize], frame.mark)?;
+                refs.try_push((layer, ref_info)).map_err(|_| DecodeError::OutOfMemory)?;
+                used[used_len] = layer;
+                used_len += 1;
+            }
+        }
+    }
+    if used_len > 17 {
+        return Err(DecodeError::Bitstream("inferred H.264 reference"));
+    }
+    let layer = vacant_layer(max_refs, &used[..used_len])?;
+    Ok((refs, layer))
+}
+
+impl H264DecodeCore {
+    pub fn new() -> Self {
+        Self {
+            parser: AvcParser::new(avc_budget()),
+            tracker: AvcPocTracker::seeded_h264(0, 0, 0, 0, 0, false),
+            dpb: AvcDpb::new(false),
+            lsb: false,
+            previous: 0,
+            active_sps: None,
+            active_pps: None,
+            layers: [0; 17],
+            fields: [[0; 2]; 17],
+        }
+    }
+
+    /// The codec DPB returns a fixed-size output list. Draining cannot fail to allocate.
+    pub fn flush(&mut self) -> ([u8; 33], usize)
+        ensures { result.1 ≤ 33 }
+    {
+        let slots = self.dpb.flush();
+        self.tracker.reset();
+        self.active_sps = None;
+        self.active_pps = None;
+        (slots.slots, slots.len.min(33))
+    }
+
+    /// Parses and validates an H.264 Annex B access unit in one call, returning flushed slots and the planned picture.
+    pub fn prepare(&mut self, data: &[u8]) -> Result<H264DecodeStep, DecodeError> {
+        // Only SPS/PPS NALs mutate the parser. Keep a snapshot on the first
+        // such NAL, and copy only the fixed DPB and counters for ordinary pictures.
+        let mut saved = None;
+        let before = (self.dpb.copy(), self.tracker, self.lsb, self.previous);
+        let result = self.read_unit(data, &mut saved);
+        if result.is_err() {
+            if let Some(parser) = saved { self.parser = parser; }
+            self.dpb = before.0;
+            self.tracker = before.1;
+            self.lsb = before.2;
+            self.previous = before.3;
+        }
+        result
+    }
+
+    fn read_unit(&mut self, data: &[u8], saved: &mut Option<AvcParser>) -> Result<H264DecodeStep, DecodeError> {
+        let budget = avc_budget();
+        check_annex_b(data, budget)?;
+        let mut flushed = Vec::new();
+        let mut slices = Slices::new();
+        let mut first: Option<(PictureId, NaluHeader, u32, Option<u32>, Option<Marking>, AvcSps, AvcPps, [i32; 2], AvcPocUpdate)> = None;
+        let mut intra = true;
+        let mut ended = false;
+        let mut rest = data;
+        while let Some((raw, next)) = split_annex_b(rest, budget).map_err(avc_decode_err)? {
+            let charge = rest.len().saturating_sub(next.len()).saturating_sub(3);
+            rest = next;
+            let nalu = AvcNalu::new(raw, budget).map_err(avc_decode_err)?;
+            let kind = nalu.header.type_;
+            if matches!(kind, NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc) {
+                return Err(DecodeError::Unsupported("H.264 data partitioning"));
+            }
+            if saved.is_none() && matches!(kind, NaluType::Sps | NaluType::Pps) {
+                *saved = Some(self.parser.copy().map_err(avc_decode_err)?);
+            }
+            let unit = match self.parser.parse_unit(&nalu, charge) {
+                Err(AvcError::Missing) if kind == NaluType::Pps => continue,
+                Err(e) => return Err(avc_decode_err(e)),
+                Ok(u) => u,
+            };
+            let (nal, header, sps, pps, slice_raw) = match unit {
+                AvcUnit::Slice { nal, header, sps, pps, raw } => (nal, header, sps, pps, raw),
+                AvcUnit::Unsupported { .. } if matches!(kind, NaluType::SliceExt | NaluType::SliceDepth) => continue,
+                AvcUnit::Unsupported { .. } => return Err(DecodeError::Unsupported("unsupported H.264 slice")),
+                AvcUnit::Other { nal, .. } => {
+                    ended |= matches!(nal.type_, NaluType::SeqEnd | NaluType::StreamEnd);
+                    continue;
+                }
+                _ if first.is_some() => return Err(DecodeError::Bitstream("H.264 parameter set after slice")),
+                _ => continue,
+            };
+            if ended {
+                return Err(DecodeError::Bitstream("H.264 slice after sequence end"));
+            }
+            if !matches!(header.slice_type, AvcSliceType::I | AvcSliceType::P | AvcSliceType::B)
+                || header.redundant_pic_cnt != 0
+            {
+                return Err(DecodeError::Unsupported("H.264 switching or redundant slice"));
+            }
+            let poc_hdr = PocHeader {
+                frame_num: header.frame_num,
+                pps_id: header.pps_id,
+                field_pic: header.field_pic,
+                bottom_field: header.bottom_field,
+                pic_order_cnt_lsb: header.pic_order_cnt_lsb,
+                delta_pic_order_cnt_bottom: header.delta_pic_order_cnt_bottom,
+                delta_pic_order_cnt: header.delta_pic_order_cnt,
+                idr_pic_id: header.idr_pic_id,
+            };
+            let identity = PictureId::identify(nal, poc_hdr, &sps);
+            let width_mbs = sps.width_mbs;
+            let height_mbs = sps.height_mbs;
+            let max_nal = sps.limits.max_nal_bytes;
+            if first.is_none() {
+                if let Err(e) = sps.check_decoder_scope() {
+                    return Err(match e {
+                        AvcError::OutOfMemory => DecodeError::OutOfMemory,
+                        _ => DecodeError::Unsupported("H.264 sequence outside decoder scope"),
+                    });
+                }
+                let (size, references, reorder, max_frame_num, lsb) = kodecs_h264::dpb::dpb_limits(&sps)
+                    .map_err(|_| DecodeError::Bitstream("invalid H.264 DPB limits"))?;
+                let idr = nal.type_ == NaluType::SliceIdr;
+                if idr {
+                    if matches!(header.marking, Some(Marking::Idr(true, _))) {
+                        self.dpb.clear();
+                    } else {
+                        let slots = self.dpb.flush();
+                        push_avc_slots(&mut flushed, &slots)?;
+                    }
+                    self.tracker.reset();
+                } else {
+                    let sps_matches = match &self.active_sps {
+                        Some(active) => *active == sps,
+                        None => false,
+                    };
+                    if !sps_matches {
+                        return Err(DecodeError::Bitstream("H.264 sequence must start with IDR"));
+                    }
+                    if max_frame_num == 0 {
+                        return Err(DecodeError::Bitstream("invalid H.264 max_frame_num"));
+                    }
+                    let expected_fn = ((self.previous as u64) + 1) % (max_frame_num as u64);
+                    if (header.frame_num as u64) != expected_fn {
+                        return Err(DecodeError::Unsupported("H.264 frame number gap"));
+                    }
+                }
+                self.dpb.configure(size, references, reorder, max_frame_num);
+                self.lsb = lsb;
+                let (counts, update) = self.tracker.picture(nal, poc_hdr, &sps, copy_marking(&header.marking)?)
+                    .map_err(avc_decode_err)?;
+                let top = i32::try_from(counts.top_field_order_cnt).map_err(|_| DecodeError::Bitstream("H.264 POC overflow"))?;
+                let bot = i32::try_from(counts.bottom_field_order_cnt).map_err(|_| DecodeError::Bitstream("H.264 POC overflow"))?;
+                let fields = [top, bot];
+                let first_marking = copy_marking(&header.marking)?;
+                first = Some((identity, nal, header.frame_num, header.idr_pic_id, first_marking, sps, pps, fields, update));
+            }
+            let Some((ref id, _, _, _, ref initial_marking, _, _, fields, _)) = first else {
+                return Err(DecodeError::Bitstream("missing first slice"));
+            };
+            if !id.same_picture(&identity) || *initial_marking != header.marking {
+                return Err(DecodeError::Bitstream("multiple H.264 pictures or inconsistent marking"));
+            }
+            let pic_poc = fields[0].min(fields[1]);
+            let cur = AvcCurrent { frame_num: header.frame_num, poc: pic_poc, lsb: self.lsb };
+            match header.slice_type {
+                AvcSliceType::P | AvcSliceType::Sp => {
+                    let real0 = check_avc_list(&self.dpb, AvcKind::P, cur, header.num_ref_idx_l0_active, &header.modification_l0)?;
+                    if !real0 {
+                        return Err(DecodeError::Bitstream("missing H.264 reference"));
+                    }
+                }
+                AvcSliceType::B => {
+                    let real0 = check_avc_list(&self.dpb, AvcKind::Before, cur, header.num_ref_idx_l0_active, &header.modification_l0)?;
+                    let real1 = check_avc_list(&self.dpb, AvcKind::After, cur, header.num_ref_idx_l1_active, &header.modification_l1)?;
+                    if !real0 || !real1 {
+                        return Err(DecodeError::Bitstream("missing H.264 reference"));
+                    }
+                }
+                _ => {}
+            }
+            intra &= header.slice_type == AvcSliceType::I;
+            let blocks = width_mbs.checked_mul(height_mbs).ok_or(DecodeError::Bitstream("H.264 macroblock overflow"))?;
+            slices.push(header.first_mb_in_slice, blocks, slice_raw, max_nal)?;
+        }
+        let picture = if let Some((_, nal, frame_num, idr_pic_id, marking, sps, pps, mut fields, update)) = first {
+            let format = h264_decode_format(&sps)?;
+            let idr = nal.type_ == NaluType::SliceIdr;
+            let sets_match = match (&self.active_sps, &self.active_pps) {
+                (Some(s), Some(p)) => *s == sps && *p == pps,
+                _ => false,
+            };
+            let params = if sets_match {
+                None
+            } else {
+                Some(pack_h264_decode_params(format, &sps, &pps)?)
+            };
+            let (refs, layer) = collect_h264_refs(&self.dpb, &self.layers, &self.fields, format.references)?;
+            let pic_info = H264DecodePicInfo {
+                seq_parameter_set_id: sps.id,
+                pic_parameter_set_id: pps.id,
+                frame_num: u16::try_from(frame_num)
+                    .map_err(|_| DecodeError::Bitstream("H.264 frame_num out of range"))?,
+                idr_pic_id: u16::try_from(idr_pic_id.unwrap_or(0))
+                    .map_err(|_| DecodeError::Bitstream("H.264 idr_pic_id out of range"))?,
+                pic_order_cnt: fields,
+                is_intra: intra,
+                is_idr: idr,
+                is_reference: nal.ref_idc != 0,
+            };
+            let mut stored = AvcDpbPicture {
+                frame_num,
+                poc: fields[0].min(fields[1]),
+                mark: AvcMark::Unused,
+                exists: true,
+            };
+            if nal.ref_idc != 0 {
+                let effective_marking = match marking {
+                    Some(m) => m,
+                    None => Marking::Sliding,
+                };
+                stored.mark = self.dpb.apply_marking(frame_num, &effective_marking, false)
+                    .map_err(|_| DecodeError::Bitstream("H.264 reference marking failed"))?;
+                if has_forget_all(&effective_marking) {
+                    let slots = self.dpb.flush();
+                    push_avc_slots(&mut flushed, &slots)?;
+                    fields[0] = fields[0].checked_sub(stored.poc)
+                        .ok_or(DecodeError::Bitstream("MMCO5 field count overflow"))?;
+                    fields[1] = fields[1].checked_sub(stored.poc)
+                        .ok_or(DecodeError::Bitstream("MMCO5 field count overflow"))?;
+                    stored.frame_num = 0;
+                    stored.poc = 0;
+                }
+                self.previous = stored.frame_num;
+            }
+            let setup_ref = h264_decode_ref(stored.frame_num, fields, stored.mark)?;
+            let new_sets = if sets_match { None } else { Some((sps, pps)) };
+            Some(H264DecodePicture {
+                format,
+                idr,
+                params,
+                layer,
+                pic_info,
+                setup_ref,
+                refs,
+                slice_bytes: slices.bytes,
+                slice_offsets: slices.offsets,
+                commit: H264DecodeCommit { stored, layer, fields, update, new_sets },
+            })
+        } else {
+            None
+        };
+        Ok(H264DecodeStep { flushed, picture, ended })
+    }
+
+    /// Commits a decoded H.264 picture to the DPB, returning the output slot and bumped slots.
+    pub fn commit(&mut self, commit: H264DecodeCommit) -> Result<(u8, [u8; 33], usize), DecodeError>
+        ensures slot_bound { (it : _) → result ≡ Ok it → it.0 < 17 }
+    {
+        if let Some((sps, pps)) = commit.new_sets {
+            self.active_sps = Some(sps);
+            self.active_pps = Some(pps);
+        }
+        let slot = self.dpb.vacant();
+        if (slot as usize) >= 17 {
+            return Err(DecodeError::Bitstream("H.264 DPB slot out of range"));
+        }
+        self.layers[slot as usize] = commit.layer;
+        self.fields[slot as usize] = commit.fields;
+        let (slots, stored) = self.dpb.store(commit.stored);
+        stored.map_err(|_| DecodeError::Bitstream("H.264 DPB store failed"))?;
+        self.tracker.commit(commit.update);
+        Ok((slot, slots.slots, slots.len.min(33)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H.265 Decode Core
+// ---------------------------------------------------------------------------
+
+fn hevc_decode_err(e: HevcError) -> DecodeError {
+    match e {
+        HevcError::OutOfMemory => DecodeError::OutOfMemory,
+        HevcError::Eof => DecodeError::Bitstream("truncated H.265 syntax"),
+        HevcError::MissingPps(_) => DecodeError::Bitstream("missing H.265 PPS"),
+        HevcError::MissingSps(_) => DecodeError::Bitstream("missing H.265 SPS"),
+        HevcError::Budget => DecodeError::Bitstream("H.265 NAL exceeds byte budget"),
+        HevcError::Level => DecodeError::Bitstream("H.265 level limits exceeded"),
+        HevcError::Invalid(field) => DecodeError::Bitstream(field),
+        HevcError::Unsupported(field) => DecodeError::Bitstream(field),
+        _ => DecodeError::Bitstream("invalid H.265 syntax"),
+    }
+}
+
+fn h265_decode_format(s: &HevcSps, p: &HevcPps) -> Result<(DecodeFormat, usize), DecodeError> {
+    let ptl = &s.profile_tier_level;
+    let g = &ptl.general;
+    let field_seq = match &s.vui {
+        Some(v) => v.field_seq_flag,
+        None => false,
+    };
+    if g.profile_space != 0
+        || (g.profile_idc != 1 && !g.profile_compatibility_flag[1])
+        || (g.interlaced_source_flag && !g.progressive_source_flag)
+        || s.chroma_format_idc != 1
+        || s.bit_depth_luma_minus8 != 0
+        || s.bit_depth_chroma_minus8 != 0
+        || field_seq
+        || s.extension_present_flag
+        || p.extension_present_flag
+    {
+        return Err(DecodeError::Unsupported("H.265 requires progressive 8-bit 4:2:0 Main without extensions"));
+    }
+    if s.ctb_log2_size_y < 4 || (p.tiles.is_some() && p.entropy_coding_sync_enabled_flag) {
+        return Err(DecodeError::Unsupported("H.265 Main CTB size or simultaneous tiles and wavefronts"));
+    }
+    let Some(limits) = kodecs_h265::ptl::limits(ptl.general_level_idc) else {
+        return Err(DecodeError::Unsupported("unknown H.265 level"));
+    };
+    let level = limits.index;
+    let samples = limits.luma_samples;
+    let cpb = if g.tier_flag { limits.high_cpb } else { limits.main_cpb };
+    let budget_bits = (cpb as u64)
+        .checked_mul(1_100)
+        .ok_or(DecodeError::Bitstream("H.265 CPB budget overflow"))?;
+    let budget = usize::try_from(budget_bits / 8)
+        .map_err(|_| DecodeError::Bitstream("H.265 CPB budget exceeds host address space"))?;
+    let sub_idx = s.max_sub_layers_minus1 as usize;
+    if sub_idx >= 7 {
+        return Err(DecodeError::Bitstream("H.265 sub-layer index out of range"));
+    }
+    let references = s.max_dec_pic_buffering_minus1[sub_idx];
+    let width = s.pic_width_in_luma_samples as u32;
+    let height = s.pic_height_in_luma_samples as u32;
+    let bad_tiles = match p.tiles {
+        Some(t) => (t.columns_minus1 as u32) >= limits.tile_columns || (t.rows_minus1 as u32) >= limits.tile_rows,
+        None => false,
+    };
+    let max_side = width.max(height) as u64;
+    if budget == 0
+        || (ptl.general_level_idc >= 150 && s.ctb_log2_size_y < 5)
+        || bad_tiles
+        || s.pic_size_in_samples_y > samples
+        || max_side * max_side > 8u64 * (samples as u64)
+        || (references as usize) >= s.max_dpb_size()
+    {
+        return Err(DecodeError::Bitstream("H.265 level limits exceeded"));
+    }
+    let format = DecodeFormat {
+        codec: Codec::H265,
+        profile: H265_PROFILE_MAIN,
+        level,
+        coded_width: width,
+        coded_height: height,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        references: (references as u32).max(1),
+    };
+    let crop = match s.conformance_window {
+        Some(c) => [
+            c.left.saturating_mul(2),
+            c.top.saturating_mul(2),
+            c.right.saturating_mul(2),
+            c.bottom.saturating_mul(2),
+        ],
+        None => [0, 0, 0, 0],
+    };
+    let format = crop_format(format, crop)?;
+    Ok((format, budget))
+}
+
+fn h265_same_picture(a: &HevcSliceHeader, b: &HevcSliceHeader) -> bool {
+    a.pic_parameter_set_id == b.pic_parameter_set_id
+        && a.no_output_of_prior_pics_flag == b.no_output_of_prior_pics_flag
+        && (b.dependent_slice_segment_flag
+            || (a.pic_output_flag == b.pic_output_flag
+                && a.pic_order_cnt_lsb == b.pic_order_cnt_lsb
+                && a.short_term_ref_pic_set_sps_flag == b.short_term_ref_pic_set_sps_flag
+                && a.short_term_ref_pic_set_idx == b.short_term_ref_pic_set_idx
+                && a.short_term_ref_pic_set == b.short_term_ref_pic_set
+                && a.st_rps_bits == b.st_rps_bits
+                && a.num_long_term_sps == b.num_long_term_sps
+                && a.num_long_term_pics == b.num_long_term_pics
+                && a.lt_idx_sps == b.lt_idx_sps
+                && a.poc_lsb_lt == b.poc_lsb_lt
+                && a.used_by_curr_pic_lt == b.used_by_curr_pic_lt
+                && a.delta_poc_msb_present_flag == b.delta_poc_msb_present_flag
+                && a.delta_poc_msb_cycle_lt == b.delta_poc_msb_cycle_lt))
+}
+
+/// Packed `StdVideoH265ScalingLists`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H265ScalingParams {
+    pub scaling_list_4x4: [[u8; 16]; 6],
+    pub scaling_list_8x8: [[u8; 64]; 6],
+    pub scaling_list_16x16: [[u8; 64]; 6],
+    pub scaling_list_32x32: [[u8; 64]; 2],
+    pub dc_coef_16x16: [u8; 6],
+    pub dc_coef_32x32: [u8; 2],
+}
+
+fn pack_h265_scaling(m: &HevcScaling) -> Result<H265ScalingParams, DecodeError> {
+    let mut dc16 = [0u8; 6];
+    for i in 0..6_usize {
+        let v = m.scaling_list_dc_coef_minus8_16x16[i].checked_add(8)
+            .and_then(|x| u8::try_from(x).ok())
+            .ok_or(DecodeError::Bitstream("H.265 scaling DC coefficient out of range"))?;
+        dc16[i] = v;
+    }
+    let dc32_0 = m.scaling_list_dc_coef_minus8_32x32[0].checked_add(8)
+        .and_then(|x| u8::try_from(x).ok())
+        .ok_or(DecodeError::Bitstream("H.265 scaling DC coefficient out of range"))?;
+    let dc32_3 = m.scaling_list_dc_coef_minus8_32x32[3].checked_add(8)
+        .and_then(|x| u8::try_from(x).ok())
+        .ok_or(DecodeError::Bitstream("H.265 scaling DC coefficient out of range"))?;
+    Ok(H265ScalingParams {
+        scaling_list_4x4: m.scaling_list_4x4,
+        scaling_list_8x8: m.scaling_list_8x8,
+        scaling_list_16x16: m.scaling_list_16x16,
+        scaling_list_32x32: [m.scaling_list_32x32[0], m.scaling_list_32x32[3]],
+        dc_coef_16x16: dc16,
+        dc_coef_32x32: [dc32_0, dc32_3],
+    })
+}
+
+/// Packed `StdVideoH265LongTermRefPicsSps`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H265LongTermSpsParams {
+    pub count: u8,
+    pub poc_lsb: [u32; 32],
+    pub used_by_curr_pic_lt_sps_flag: u32,
+}
+
+/// Packed `StdVideoH265VideoParameterSet` + `SequenceParameterSet` + `PictureParameterSet` for decoding.
+#[derive(Drop)]
+pub struct H265DecodeParams {
+    pub ptl: H265PtlParams,
+    pub vps_buf_mgr: H265BufMgrParams,
+    pub vps_video_parameter_set_id: u8,
+    pub vps_max_sub_layers_minus1: u8,
+    pub vps_temporal_id_nesting_flag: bool,
+    pub vps_sub_layer_ordering_info_present_flag: bool,
+    pub sps_buf_mgr: H265BufMgrParams,
+    pub pic_width_in_luma_samples: u32,
+    pub pic_height_in_luma_samples: u32,
+    pub sps_video_parameter_set_id: u8,
+    pub sps_max_sub_layers_minus1: u8,
+    pub sps_seq_parameter_set_id: u8,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub log2_min_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_luma_coding_block_size: u8,
+    pub log2_min_luma_transform_block_size_minus2: u8,
+    pub log2_diff_max_min_luma_transform_block_size: u8,
+    pub max_transform_hierarchy_depth_inter: u8,
+    pub max_transform_hierarchy_depth_intra: u8,
+    pub short_term_sets: Vec<H265RpsParams>,
+    pub long_term: Option<H265LongTermSpsParams>,
+    pub conformance_window_flag: bool,
+    pub conf_win_left_offset: u32,
+    pub conf_win_top_offset: u32,
+    pub conf_win_right_offset: u32,
+    pub conf_win_bottom_offset: u32,
+    pub pcm_enabled_flag: bool,
+    pub pcm_loop_filter_disabled_flag: bool,
+    pub pcm_sample_bit_depth_luma_minus1: u8,
+    pub pcm_sample_bit_depth_chroma_minus1: u8,
+    pub log2_min_pcm_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_pcm_luma_coding_block_size: u8,
+    pub sps_temporal_id_nesting_flag: bool,
+    pub sps_sub_layer_ordering_info_present_flag: bool,
+    pub amp_enabled_flag: bool,
+    pub sample_adaptive_offset_enabled_flag: bool,
+    pub sps_temporal_mvp_enabled_flag: bool,
+    pub strong_intra_smoothing_enabled_flag: bool,
+    pub scaling_list_enabled_flag: bool,
+    pub sps_scaling: Option<H265ScalingParams>,
+    // PPS
+    pub pps_pic_parameter_set_id: u8,
+    pub pps_seq_parameter_set_id: u8,
+    pub pps_vps_id: u8,
+    pub num_extra_slice_header_bits: u8,
+    pub num_ref_idx_l0_default_active_minus1: u8,
+    pub num_ref_idx_l1_default_active_minus1: u8,
+    pub init_qp_minus26: i8,
+    pub diff_cu_qp_delta_depth: u8,
+    pub pps_cb_qp_offset: i8,
+    pub pps_cr_qp_offset: i8,
+    pub log2_parallel_merge_level_minus2: u8,
+    pub dependent_slice_segments_enabled_flag: bool,
+    pub output_flag_present_flag: bool,
+    pub sign_data_hiding_enabled_flag: bool,
+    pub cabac_init_present_flag: bool,
+    pub constrained_intra_pred_flag: bool,
+    pub transform_skip_enabled_flag: bool,
+    pub cu_qp_delta_enabled_flag: bool,
+    pub pps_slice_chroma_qp_offsets_present_flag: bool,
+    pub weighted_pred_flag: bool,
+    pub weighted_bipred_flag: bool,
+    pub transquant_bypass_enabled_flag: bool,
+    pub entropy_coding_sync_enabled_flag: bool,
+    pub pps_loop_filter_across_slices_enabled_flag: bool,
+    pub lists_modification_present_flag: bool,
+    pub slice_segment_header_extension_present_flag: bool,
+    pub deblocking_filter_control_present_flag: bool,
+    pub deblocking_filter_override_enabled_flag: bool,
+    pub pps_deblocking_filter_disabled_flag: bool,
+    pub pps_beta_offset_div2: i8,
+    pub pps_tc_offset_div2: i8,
+    pub tiles_enabled_flag: bool,
+    pub uniform_spacing_flag: bool,
+    pub loop_filter_across_tiles_enabled_flag: bool,
+    pub num_tile_columns_minus1: u8,
+    pub num_tile_rows_minus1: u8,
+    pub column_width_minus1: [u16; 19],
+    pub row_height_minus1: [u16; 21],
+    pub pps_scaling: Option<H265ScalingParams>,
+}
+
+fn pack_h265_decode_params(format: DecodeFormat, v: &HevcVps, s: &HevcSps, p: &HevcPps) -> Result<H265DecodeParams, DecodeError> {
+    if v.max_sub_layers_minus1 < s.max_sub_layers_minus1 {
+        return Err(DecodeError::Unsupported("H.265 VPS layer configuration"));
+    }
+    let g = &s.profile_tier_level.general;
+    let ptl = H265PtlParams {
+        general_level_idc: format.level,
+        general_tier_flag: g.tier_flag,
+        general_progressive_source_flag: g.progressive_source_flag,
+        general_interlaced_source_flag: g.interlaced_source_flag,
+        general_non_packed_constraint_flag: g.non_packed_constraint_flag,
+        general_frame_only_constraint_flag: g.frame_only_constraint_flag,
+    };
+    let vps_buf_mgr = H265BufMgrParams {
+        max_latency_increase_plus1: v.max_latency_increase_plus1,
+        max_dec_pic_buffering_minus1: v.max_dec_pic_buffering_minus1,
+        max_num_reorder_pics: v.max_num_reorder_pics,
+    };
+    let sps_buf_mgr = H265BufMgrParams {
+        max_latency_increase_plus1: s.max_latency_increase_plus1,
+        max_dec_pic_buffering_minus1: s.max_dec_pic_buffering_minus1,
+        max_num_reorder_pics: s.max_num_reorder_pics,
+    };
+    let mut short_term_sets = Vec::new();
+    short_term_sets.try_reserve(s.short_term_ref_pic_set.len()).map_err(|_| DecodeError::OutOfMemory)?;
+    for r in &s.short_term_ref_pic_set {
+        let packed = pack_h265_rps(r).map_err(|_| DecodeError::Bitstream("invalid H.265 short-term RPS"))?;
+        short_term_sets.try_push(packed).map_err(|_| DecodeError::OutOfMemory)?;
+    }
+    let long_term = match s.long_term_ref_pics {
+        Some(r) => {
+            let mut flags = 0u32;
+            for i in 0..32_usize {
+                if r.used_by_curr_pic[i] {
+                    flags |= 1u32 << (i as u32);
+                }
+            }
+            Some(H265LongTermSpsParams {
+                count: r.count,
+                poc_lsb: r.poc_lsb,
+                used_by_curr_pic_lt_sps_flag: flags,
+            })
+        }
+        None => None,
+    };
+    let (win_flag, wl, wt, wr, wb) = match s.conformance_window {
+        Some(c) => (true, c.left, c.top, c.right, c.bottom),
+        None => (false, 0, 0, 0, 0),
+    };
+    let (pcm_en, pcm_lf, pcm_luma, pcm_chroma, pcm_min, pcm_diff) = match s.pcm {
+        Some(pcm) => (
+            true,
+            pcm.loop_filter_disabled_flag,
+            pcm.sample_bit_depth_luma_minus1,
+            pcm.sample_bit_depth_chroma_minus1,
+            pcm.log2_min_luma_coding_block_size_minus3,
+            pcm.log2_diff_max_min_luma_coding_block_size,
+        ),
+        None => (false, false, 0, 0, 0, 0),
+    };
+    let sps_scaling = match &s.scaling_list {
+        Some(m) => Some(pack_h265_scaling(m)?),
+        None => None,
+    };
+    let pps_scaling = match &p.scaling_list {
+        Some(m) => Some(pack_h265_scaling(m)?),
+        None => None,
+    };
+    let (db_present, db_override, db_disabled, db_beta, db_tc) = match p.deblocking_filter {
+        Some(d) => (true, d.override_enabled_flag, d.disabled_flag, d.beta_offset_div2, d.tc_offset_div2),
+        None => (false, false, false, 0, 0),
+    };
+    let mut col_w = [0u16; 19];
+    let mut row_h = [0u16; 21];
+    let (tiles_en, tiles_unif, tiles_lf, tile_cols, tile_rows) = match p.tiles {
+        Some(t) => {
+            for i in 0..19_usize {
+                col_w[i] = u16::try_from(t.column_width_minus1[i])
+                    .map_err(|_| DecodeError::Bitstream("H.265 tile column width overflow"))?;
+            }
+            for i in 0..21_usize {
+                row_h[i] = u16::try_from(t.row_height_minus1[i])
+                    .map_err(|_| DecodeError::Bitstream("H.265 tile row height overflow"))?;
+            }
+            (true, t.uniform_spacing_flag, t.loop_filter_across_tiles_enabled_flag, t.columns_minus1, t.rows_minus1)
+        }
+        None => (false, false, false, 0, 0),
+    };
+    Ok(H265DecodeParams {
+        ptl,
+        vps_buf_mgr,
+        vps_video_parameter_set_id: v.video_parameter_set_id,
+        vps_max_sub_layers_minus1: v.max_sub_layers_minus1,
+        vps_temporal_id_nesting_flag: v.temporal_id_nesting_flag,
+        vps_sub_layer_ordering_info_present_flag: v.sub_layer_ordering_info_present_flag,
+        sps_buf_mgr,
+        pic_width_in_luma_samples: format.coded_width,
+        pic_height_in_luma_samples: format.coded_height,
+        sps_video_parameter_set_id: s.video_parameter_set_id,
+        sps_max_sub_layers_minus1: s.max_sub_layers_minus1,
+        sps_seq_parameter_set_id: s.seq_parameter_set_id,
+        log2_max_pic_order_cnt_lsb_minus4: s.log2_max_pic_order_cnt_lsb_minus4,
+        log2_min_luma_coding_block_size_minus3: s.log2_min_luma_coding_block_size_minus3,
+        log2_diff_max_min_luma_coding_block_size: s.log2_diff_max_min_luma_coding_block_size,
+        log2_min_luma_transform_block_size_minus2: s.log2_min_luma_transform_block_size_minus2,
+        log2_diff_max_min_luma_transform_block_size: s.log2_diff_max_min_luma_transform_block_size,
+        max_transform_hierarchy_depth_inter: s.max_transform_hierarchy_depth_inter,
+        max_transform_hierarchy_depth_intra: s.max_transform_hierarchy_depth_intra,
+        short_term_sets,
+        long_term,
+        conformance_window_flag: win_flag,
+        conf_win_left_offset: wl,
+        conf_win_top_offset: wt,
+        conf_win_right_offset: wr,
+        conf_win_bottom_offset: wb,
+        pcm_enabled_flag: pcm_en,
+        pcm_loop_filter_disabled_flag: pcm_lf,
+        pcm_sample_bit_depth_luma_minus1: pcm_luma,
+        pcm_sample_bit_depth_chroma_minus1: pcm_chroma,
+        log2_min_pcm_luma_coding_block_size_minus3: pcm_min,
+        log2_diff_max_min_pcm_luma_coding_block_size: pcm_diff,
+        sps_temporal_id_nesting_flag: s.temporal_id_nesting_flag,
+        sps_sub_layer_ordering_info_present_flag: s.sub_layer_ordering_info_present_flag,
+        amp_enabled_flag: s.amp_enabled_flag,
+        sample_adaptive_offset_enabled_flag: s.sample_adaptive_offset_enabled_flag,
+        sps_temporal_mvp_enabled_flag: s.temporal_mvp_enabled_flag,
+        strong_intra_smoothing_enabled_flag: s.strong_intra_smoothing_enabled_flag,
+        scaling_list_enabled_flag: s.scaling_list_enabled,
+        sps_scaling,
+        pps_pic_parameter_set_id: p.pic_parameter_set_id,
+        pps_seq_parameter_set_id: p.seq_parameter_set_id,
+        pps_vps_id: v.video_parameter_set_id,
+        num_extra_slice_header_bits: p.num_extra_slice_header_bits,
+        num_ref_idx_l0_default_active_minus1: p.num_ref_idx_l0_default_active_minus1,
+        num_ref_idx_l1_default_active_minus1: p.num_ref_idx_l1_default_active_minus1,
+        init_qp_minus26: p.init_qp_minus26,
+        diff_cu_qp_delta_depth: p.diff_cu_qp_delta_depth.unwrap_or(0),
+        pps_cb_qp_offset: p.cb_qp_offset,
+        pps_cr_qp_offset: p.cr_qp_offset,
+        log2_parallel_merge_level_minus2: p.log2_parallel_merge_level_minus2,
+        dependent_slice_segments_enabled_flag: p.dependent_slice_segments_enabled_flag,
+        output_flag_present_flag: p.output_flag_present_flag,
+        sign_data_hiding_enabled_flag: p.sign_data_hiding_enabled_flag,
+        cabac_init_present_flag: p.cabac_init_present_flag,
+        constrained_intra_pred_flag: p.constrained_intra_pred_flag,
+        transform_skip_enabled_flag: p.transform_skip_enabled_flag,
+        cu_qp_delta_enabled_flag: p.diff_cu_qp_delta_depth.is_some(),
+        pps_slice_chroma_qp_offsets_present_flag: p.slice_chroma_qp_offsets_present_flag,
+        weighted_pred_flag: p.weighted_pred_flag,
+        weighted_bipred_flag: p.weighted_bipred_flag,
+        transquant_bypass_enabled_flag: p.transquant_bypass_enabled_flag,
+        entropy_coding_sync_enabled_flag: p.entropy_coding_sync_enabled_flag,
+        pps_loop_filter_across_slices_enabled_flag: p.loop_filter_across_slices_enabled_flag,
+        lists_modification_present_flag: p.lists_modification_present_flag,
+        slice_segment_header_extension_present_flag: p.slice_segment_header_extension_present_flag,
+        deblocking_filter_control_present_flag: db_present,
+        deblocking_filter_override_enabled_flag: db_override,
+        pps_deblocking_filter_disabled_flag: db_disabled,
+        pps_beta_offset_div2: db_beta,
+        pps_tc_offset_div2: db_tc,
+        tiles_enabled_flag: tiles_en,
+        uniform_spacing_flag: tiles_unif,
+        loop_filter_across_tiles_enabled_flag: tiles_lf,
+        num_tile_columns_minus1: tile_cols,
+        num_tile_rows_minus1: tile_rows,
+        column_width_minus1: col_w,
+        row_height_minus1: row_h,
+        pps_scaling,
+    })
+}
+
+/// Packed `StdVideoDecodeH265ReferenceInfo`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H265DecodeRef {
+    pub poc: i32,
+    pub used_for_long_term: bool,
+}
+
+/// Packed `StdVideoDecodeH265PictureInfo`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H265DecodePicInfo {
+    pub sps_video_parameter_set_id: u8,
+    pub pps_seq_parameter_set_id: u8,
+    pub pps_pic_parameter_set_id: u8,
+    pub poc: i32,
+    pub num_delta_pocs_of_ref_rps_idx: u8,
+    pub num_bits_for_st_ref_pic_set_in_slice: u16,
+    pub ref_pic_set_st_curr_before: [u8; 8],
+    pub ref_pic_set_st_curr_after: [u8; 8],
+    pub ref_pic_set_lt_curr: [u8; 8],
+    pub is_irap: bool,
+    pub is_idr: bool,
+    pub is_reference: bool,
+    pub short_term_ref_pic_set_sps_flag: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct H265DecodeCommit {
+    poc: i32,
+    pic_output_flag: bool,
+    layer: u8,
+    min_temporal_id: u8,
+    update: HevcPocUpdate,
+    active_sets: (u8, u64, u8, u64, u8, u64),
+}
+
+/// Prepared H.265 decode picture ready for one Vulkan submission.
+#[derive(Drop)]
+pub struct H265DecodePicture {
+    pub format: DecodeFormat,
+    pub restart: bool,
+    pub params: Option<H265DecodeParams>,
+    pub layer: u8,
+    pub pic_info: H265DecodePicInfo,
+    pub setup_poc: i32,
+    pub refs: Vec<(u8, H265DecodeRef)>,
+    pub slice_bytes: Vec<u8>,
+    pub slice_offsets: Vec<u32>,
+    pub commit: H265DecodeCommit,
+}
+
+/// Result of preparing an H.265 Annex B access unit.
+#[derive(Drop)]
+pub struct H265DecodeStep {
+    pub flushed: Vec<u8>,
+    pub picture: Option<H265DecodePicture>,
+    pub ended: bool,
+}
+
+#[derive(Drop)]
+struct StoredHevcPps {
+    checked: CheckedPps,
+    parsed: HevcPps,
+    syntax: Vec<u8>,
+    sps_id: u8,
+    sps_rev: u64,
+    rev: u64,
+}
+
+#[derive(Drop)]
+enum HevcPpsSlot {
+    Pending { sps_id: u8, payload: Vec<u8> },
+    Parsed(StoredHevcPps),
+}
+
+/// Portable H.265 decoder state machine (parameter-set store, POC tracker, DPB, layer and temporal-ID maps).
+#[derive(Drop)]
+pub struct H265DecodeCore {
+    vps: Table<(HevcVps, u64)>,
+    sps: Table<(CheckedSps, HevcSps, u64)>,
+    pps: Table<HevcPpsSlot>,
+    next_rev: u64,
+    active_sets: Option<(u8, u64, u8, u64, u8, u64)>,
+    tracker: HevcPocTracker,
+    dpb: HevcDpb,
+    layers: [u8; 17],
+    min_temporal_ids: [u8; 17],
+}
+
+/// Undo log bounded by the syntax's set IDs. Save only the first replacement
+/// of each slot, even if an access unit redefines one ID many times.
+#[derive(Drop)]
+struct Table<T: Drop> {
+    entries: Vec<Option<T>>,
+    saved: Vec<(usize, Option<T>)>,
+}
+
+impl<T: Drop> Table<T> {
+    fn new() -> Self {
+        Self { entries: Vec::new(), saved: Vec::new() }
+    }
+
+    fn set(&mut self, index: usize, value: Option<T>) -> Result<(), DecodeError> {
+        let len = self.entries.len();
+        if index >= len {
+            for _ in len..=index {
+                self.entries.try_push(None).map_err(|_| DecodeError::OutOfMemory)?;
+            }
+        }
+        let Some(slot) = self.entries.get_mut(index) else {
+            return Err(DecodeError::Bitstream("invalid parameter set index"));
+        };
+        for (i, _) in &self.saved {
+            if *i == index {
+                *slot = value;
+                return Ok(());
+            }
+        }
+        let pos = self.saved.len();
+        self.saved.try_push((index, None)).map_err(|_| DecodeError::OutOfMemory)?;
+        let Some(entry) = self.saved.get_mut(pos) else {
+            return Err(DecodeError::Bitstream("invalid parameter set update"));
+        };
+        entry.1 = core::mem::replace(slot, value);
+        Ok(())
+    }
+
+    fn finish(&mut self, success: bool, len: usize) {
+        if !success {
+            for (index, previous) in &mut self.saved {
+                if let Some(slot) = self.entries.get_mut(*index) {
+                    *slot = previous.take();
+                }
+            }
+            self.entries.truncate(len);
+        }
+        self.saved.clear();
+    }
+}
+
+fn push_hevc_slots(out: &mut Vec<u8>, slots: &HevcSlots) -> Result<(), DecodeError> {
+    let n = slots.len.min(17);
+    out.try_reserve(n).map_err(|_| DecodeError::OutOfMemory)?;
+    for i in 0..n {
+        out.try_push(slots.slots[i]).map_err(|_| DecodeError::OutOfMemory)?;
+    }
+    Ok(())
+}
+
+fn hevc_dpb_has_slot(dpb: &HevcDpb, slot: u8) -> bool {
+    for i in 0..dpb.len() {
+        if let Some(frame) = dpb.frame(i) {
+            if frame.slot == slot {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hevc_rps_layers(
+    set: &HevcRefSet,
+    ref_slots: &[u8],
+    ref_layers: &[u8],
+    ref_tids: &[u8],
+    temporal_id: u8,
+) -> Result<[u8; 8], DecodeError> {
+    if set.len > 8 {
+        return Err(DecodeError::Unsupported("H.265 reference set exceeds eight entries"));
+    }
+    let mut ids = [0xffu8; 8];
+    for i in 0..set.len {
+        let Some(target) = set.slots[i] else {
+            return Err(DecodeError::Bitstream("missing H.265 RPS entry"));
+        };
+        let mut found = false;
+        let count = ref_slots.len().min(ref_layers.len()).min(ref_tids.len());
+        for j in 0..count {
+            if ref_slots[j] == target {
+                if ref_tids[j] > temporal_id {
+                    return Err(DecodeError::Bitstream("H.265 reference unavailable to this temporal layer"));
+                }
+                ids[i] = ref_layers[j];
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(DecodeError::Bitstream("missing H.265 RPS entry"));
+        }
+    }
+    Ok(ids)
+}
+
+fn check_hevc_lists(
+    dpb: &HevcDpb,
+    rps: &kodecs_h265::dpb::RefPicSet,
+    header: &HevcSliceHeader,
+) -> Result<(), DecodeError> {
+    let lists = dpb.lists(rps, header).map_err(|_| DecodeError::Bitstream("missing H.265 reference"))?;
+    for l in 0..2_usize {
+        let n = lists[l].len.min(17);
+        for j in 0..n {
+            if !hevc_dpb_has_slot(dpb, lists[l].slots[j]) {
+                return Err(DecodeError::Bitstream("missing H.265 reference"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_hevc_refs(
+    dpb: &HevcDpb,
+    layers: &[u8; 17],
+    min_tids: &[u8; 17],
+    max_refs: u32,
+    rps: &kodecs_h265::dpb::RefPicSet,
+    tid: u8,
+) -> Result<(Vec<(u8, H265DecodeRef)>, u8, [u8; 8], [u8; 8], [u8; 8]), DecodeError> {
+    let mut refs = Vec::new();
+    let mut ref_slots = [0u8; 17];
+    let mut ref_layers = [0u8; 17];
+    let mut ref_tids = [0u8; 17];
+    let mut ref_len = 0usize;
+    for i in 0..dpb.len() {
+        if let Some(frame) = dpb.frame(i) {
+            if frame.reference != HevcReference::Unused {
+                if (frame.slot as usize) >= 17 || ref_len >= 17 {
+                    return Err(DecodeError::Bitstream("H.265 DPB slot out of range"));
+                }
+                let layer = layers[frame.slot as usize];
+                let min_tid = min_tids[frame.slot as usize];
+                ref_slots[ref_len] = frame.slot;
+                ref_layers[ref_len] = layer;
+                ref_tids[ref_len] = min_tid;
+                ref_len += 1;
+                refs.try_push((
+                    layer,
+                    H265DecodeRef {
+                        poc: frame.poc,
+                        used_for_long_term: frame.reference == HevcReference::LongTerm,
+                    },
+                )).map_err(|_| DecodeError::OutOfMemory)?;
+            }
+        }
+    }
+    if ref_len > 17 {
+        return Err(DecodeError::Bitstream("H.265 DPB slot out of range"));
+    }
+    let layer = vacant_layer(max_refs, &ref_layers[..ref_len])?;
+    let st_before = hevc_rps_layers(&rps.st_curr_before, &ref_slots[..ref_len], &ref_layers[..ref_len], &ref_tids[..ref_len], tid)?;
+    let st_after = hevc_rps_layers(&rps.st_curr_after, &ref_slots[..ref_len], &ref_layers[..ref_len], &ref_tids[..ref_len], tid)?;
+    let lt_curr = hevc_rps_layers(&rps.lt_curr, &ref_slots[..ref_len], &ref_layers[..ref_len], &ref_tids[..ref_len], tid)?;
+    Ok((refs, layer, st_before, st_after, lt_curr))
+}
+
+#[derive(Drop)]
+struct HevcFirstSlice {
+    kind: u8,
+    tid: u8,
+    is_irap: bool,
+    is_idr: bool,
+    header: HevcSliceHeader,
+    vps_id: u8,
+    vps_rev: u64,
+    sps_id: u8,
+    sps_rev: u64,
+    pps_id: u8,
+    pps_rev: u64,
+    format: DecodeFormat,
+    budget: usize,
+    poc_val: i32,
+    rps: kodecs_h265::dpb::RefPicSet,
+    update: HevcPocUpdate,
+    restart: bool,
+}
+
+impl H265DecodeCore {
+    pub fn new() -> Self {
+        Self {
+            vps: Table::new(),
+            sps: Table::new(),
+            pps: Table::new(),
+            next_rev: 1,
+            active_sets: None,
+            tracker: HevcPocTracker::new(),
+            dpb: HevcDpb::new(),
+            layers: [0; 17],
+            min_temporal_ids: [0; 17],
+        }
+    }
+
+    /// The codec DPB returns a fixed-size output list. Draining cannot fail to allocate.
+    pub fn flush(&mut self) -> ([u8; 17], usize)
+        ensures { result.1 ≤ 17 }
+    {
+        let slots = self.dpb.flush();
+        self.tracker.end_of_sequence();
+        self.active_sets = None;
+        (slots.slots, slots.len.min(17))
+    }
+
+    fn alloc_rev(&mut self) -> u64 {
+        let r = self.next_rev;
+        self.next_rev = self.next_rev.wrapping_add(1);
+        r
+    }
+
+    fn pending_bytes(&self, skip_id: u8) -> usize {
+        let mut total = 0usize;
+        for i in 0..self.pps.entries.len() {
+            if i == skip_id as usize { continue; }
+            if let Some(Some(HevcPpsSlot::Pending { payload, .. })) = self.pps.entries.get(i) {
+                total = total.saturating_add(payload.len());
+            }
+        }
+        total
+    }
+
+    fn parse_vps(&mut self, nalu: &HevcNalu<'_>) -> Result<(), DecodeError> {
+        let vps = HevcVps::parse(nalu).map_err(hevc_decode_err)?;
+        let id = vps.video_parameter_set_id as usize;
+        let rev = match self.vps.entries.get(id) {
+            Some(Some((old, rev))) if *old == vps => *rev,
+            _ => self.alloc_rev(),
+        };
+        self.vps.set(id, Some((vps, rev)))
+    }
+
+    fn parse_sps(&mut self, nalu: &HevcNalu<'_>) -> Result<(), DecodeError> {
+        let (checked, view) = checked_sps(nalu).map_err(hevc_decode_err)?;
+        let id = view.seq_parameter_set_id;
+        let id_idx = id as usize;
+        if id_idx >= 16 {
+            return Err(DecodeError::Bitstream("H.265 SPS id out of range"));
+        }
+        let rev = match self.sps.entries.get(id_idx) {
+            Some(Some((_, old, rev))) if *old == view => *rev,
+            _ => self.alloc_rev(),
+        };
+        for i in 0..self.pps.entries.len() {
+            if let Some(Some(HevcPpsSlot::Pending { sps_id, payload })) = self.pps.entries.get(i) {
+                if *sps_id == id {
+                    let stored = match checked_pps(payload, &checked) {
+                        Ok((p_checked, p_view, syntax)) => Some(HevcPpsSlot::Parsed(StoredHevcPps {
+                            checked: p_checked, parsed: p_view, syntax, sps_id: id, sps_rev: rev, rev: self.alloc_rev(),
+                        })),
+                        Err(HevcError::OutOfMemory) => return Err(DecodeError::OutOfMemory),
+                        Err(_) => None,
+                    };
+                    self.pps.set(i, stored)?;
+                }
+            }
+        }
+        self.sps.set(id_idx, Some((checked, view, rev)))
+    }
+
+    fn parse_pps(&mut self, nalu: &HevcNalu<'_>) -> Result<(), DecodeError> {
+        let id = HevcPps::peek_id(nalu).map_err(hevc_decode_err)?;
+        let id_idx = id as usize;
+        let (named, payload) = pps_syntax(nalu).map_err(hevc_decode_err)?;
+        let named_idx = named as usize;
+        let slot = match self.sps.entries.get(named_idx) {
+            Some(Some((checked_s, _, rev))) => {
+                let sps_rev = *rev;
+                let (checked, parsed, syntax) = checked_pps(&payload, checked_s).map_err(hevc_decode_err)?;
+                let rev = match self.pps.entries.get(id_idx) {
+                    Some(Some(HevcPpsSlot::Parsed(old))) if old.parsed == parsed => old.rev,
+                    _ => self.alloc_rev(),
+                };
+                HevcPpsSlot::Parsed(StoredHevcPps { checked, parsed, syntax, sps_id: named, sps_rev, rev })
+            }
+            _ => {
+                if self.pending_bytes(id).saturating_add(payload.len()) > HEVC_BUDGET {
+                    return Err(DecodeError::Bitstream("pending H.265 PPS exceeds CPB"));
+                }
+                HevcPpsSlot::Pending { sps_id: named, payload }
+            }
+        };
+        self.pps.set(id_idx, Some(slot))
+    }
+
+    fn parse_slice(&mut self, nalu: &HevcNalu<'_>) -> Result<(HevcSliceHeader, u8, u8), DecodeError> {
+        let pps_id = slice_pps_id(nalu).map_err(hevc_decode_err)?;
+        let pps_idx = pps_id as usize;
+        let Some(Some(HevcPpsSlot::Parsed(stored))) = self.pps.entries.get(pps_idx) else {
+            return Err(DecodeError::Bitstream("missing H.265 PPS or SPS"));
+        };
+        let sps_id = stored.sps_id;
+        let sps_idx = sps_id as usize;
+        let Some(Some((checked_s, _, revision))) = self.sps.entries.get(sps_idx) else {
+            return Err(DecodeError::Bitstream("missing H.265 SPS"));
+        };
+        let sps_rev = *revision;
+        if stored.sps_rev != sps_rev {
+            let (checked, parsed) = reread_pps(&stored.syntax, checked_s).map_err(hevc_decode_err)?;
+            let mut syntax = Vec::new();
+            syntax.try_extend_from_copies(&stored.syntax).map_err(|_| DecodeError::OutOfMemory)?;
+            let rev = if stored.parsed == parsed { stored.rev } else { self.alloc_rev() };
+            self.pps.set(pps_idx, Some(HevcPpsSlot::Parsed(StoredHevcPps {
+                checked, parsed, syntax, sps_id, sps_rev, rev,
+            })))?;
+        }
+        let header = match (self.sps.entries.get(sps_idx), self.pps.entries.get(pps_idx)) {
+            (Some(Some((checked_s, _, _))), Some(Some(HevcPpsSlot::Parsed(stored)))) => {
+                hevc_parse_slice(nalu, checked_s, &stored.checked).map_err(hevc_decode_err)?
+            }
+            _ => return Err(DecodeError::Bitstream("missing H.265 PPS or SPS")),
+        };
+        Ok((header, sps_id, pps_id))
+    }
+
+    fn start_hevc_picture(
+        &mut self,
+        nalu: &HevcNalu,
+        header: HevcSliceHeader,
+        sps_id: u8,
+        pps_id: u8,
+        pic_size_ctbs: u32,
+        flushed: &mut Vec<u8>,
+        slices: &mut Slices,
+    ) -> Result<HevcFirstSlice, DecodeError> {
+        if !header.first_slice_segment_in_pic_flag {
+            return Err(DecodeError::Bitstream("missing first H.265 slice"));
+        }
+        let sps_idx = sps_id as usize;
+        let pps_idx = pps_id as usize;
+        let (format, budget, vps_id, sps_rev, pps_rev, log2_poc_lsb, buffering, seq) =
+            match (self.sps.entries.get(sps_idx), self.pps.entries.get(pps_idx)) {
+                (Some(Some((_, sps, s_rev))), Some(Some(HevcPpsSlot::Parsed(stored_p)))) => {
+                    let (fmt, bud) = h265_decode_format(sps, &stored_p.parsed)?;
+                    let seq = HevcSequence::new(sps, header.curr_rps_idx)
+                        .map_err(|_| DecodeError::Bitstream("H.265 sub-layer index out of range"))?;
+                    let buf = (seq.max_dec_pic_buffering_minus1 as usize) + 1;
+                    (fmt, bud, sps.video_parameter_set_id, *s_rev, stored_p.rev, sps.log2_max_pic_order_cnt_lsb_minus4, buf, seq)
+                }
+                _ => return Err(DecodeError::Bitstream("missing H.265 SPS or PPS")),
+            };
+        let vps_idx = vps_id as usize;
+        let vps_rev = match self.vps.entries.get(vps_idx) {
+            Some(Some((_, v_rev))) => *v_rev,
+            _ => return Err(DecodeError::Bitstream("missing H.265 VPS")),
+        };
+        let (poc, update) = self.tracker.derive(nalu, &header, log2_poc_lsb).map_err(hevc_decode_err)?;
+        let restart = nalu.is_irap() && poc.no_rasl_output_flag;
+        let seq_matches = match self.active_sets {
+            Some((av, avr, as_id, asr, _, _)) => av == vps_id && avr == vps_rev && as_id == sps_id && asr == sps_rev,
+            None => false,
+        };
+        if !restart && !seq_matches {
+            return Err(DecodeError::Bitstream("H.265 sequence must start with a random access picture"));
+        }
+        self.dpb.configure(buffering, &seq).map_err(|_| DecodeError::Bitstream("H.265 DPB configure failed"))?;
+        let poc_val = i32::try_from(poc.pic_order_cnt).map_err(|_| DecodeError::Bitstream("H.265 POC overflow"))?;
+        let kind = nalu.kind();
+        let (rps, bumped) = self.dpb.prepare(kind, poc, &header, &seq)
+            .map_err(|_| DecodeError::Bitstream("H.265 DPB prepare failed"))?;
+        push_hevc_slots(flushed, &bumped)?;
+        let is_irap = nalu.is_irap();
+        let is_idr = nalu.is_idr();
+        let tid = nalu.temporal_id();
+        let first_seg = header.segment_address;
+        let first_dep = header.dependent_slice_segment_flag;
+        if !first_dep {
+            check_hevc_lists(&self.dpb, &rps, &header)?;
+        }
+        slices.push(first_seg, pic_size_ctbs, nalu.data(), budget)?;
+        Ok(HevcFirstSlice {
+            kind,
+            tid,
+            is_irap,
+            is_idr,
+            header,
+            vps_id,
+            vps_rev,
+            sps_id,
+            sps_rev,
+            pps_id,
+            pps_rev,
+            format,
+            budget,
+            poc_val,
+            rps,
+            update,
+            restart,
+        })
+    }
+
+    /// Parses and validates an H.265 Annex B access unit in one call.
+    pub fn prepare(&mut self, data: &[u8]) -> Result<H265DecodeStep, DecodeError> {
+        let dpb = self.dpb.copy();
+        let revision = self.next_rev;
+        let lengths = (self.vps.entries.len(), self.sps.entries.len(), self.pps.entries.len());
+        let result = self.read_unit(data);
+        let success = result.is_ok();
+        self.vps.finish(success, lengths.0);
+        self.sps.finish(success, lengths.1);
+        self.pps.finish(success, lengths.2);
+        if !success {
+            self.dpb = dpb;
+            self.next_rev = revision;
+        }
+        result
+    }
+
+    fn read_unit(&mut self, data: &[u8]) -> Result<H265DecodeStep, DecodeError> {
+        check_annex_b(data, HEVC_BUDGET)?;
+        let mut flushed = Vec::new();
+        let mut slices = Slices::new();
+        let mut first: Option<HevcFirstSlice> = None;
+        let mut ended = false;
+        let mut skipped = false;
+        let mut rest = data;
+        while let Some((raw, next)) = split_annex_b(rest, HEVC_BUDGET).map_err(avc_decode_err)? {
+            let charge = rest.len().saturating_sub(next.len()).saturating_sub(3);
+            rest = next;
+            let nalu = HevcNalu::new(raw, HEVC_BUDGET).map_err(hevc_decode_err)?;
+            if nalu.layer() != 0 {
+                continue;
+            }
+            if charge > HEVC_BUDGET || nalu.data().len() > HEVC_BUDGET {
+                return Err(DecodeError::Bitstream("H.265 NAL exceeds CPB"));
+            }
+            let kind = nalu.kind();
+            if kind == 32 {
+                if first.is_some() { return Err(DecodeError::Bitstream("H.265 parameter set after slice")); }
+                self.parse_vps(&nalu)?;
+                continue;
+            } else if kind == 33 {
+                if first.is_some() { return Err(DecodeError::Bitstream("H.265 parameter set after slice")); }
+                self.parse_sps(&nalu)?;
+                continue;
+            } else if kind == 34 {
+                if first.is_some() { return Err(DecodeError::Bitstream("H.265 parameter set after slice")); }
+                self.parse_pps(&nalu)?;
+                continue;
+            } else if kind == 36 || kind == 37 {
+                ended = true;
+                continue;
+            } else if !nalu.is_slice() {
+                if kind < 32 {
+                    return Err(DecodeError::Unsupported("reserved H.265 slice type"));
+                }
+                continue;
+            }
+            let (header, sps_id, pps_id) = self.parse_slice(&nalu)?;
+            let sps_idx = sps_id as usize;
+            let (max_sub, pic_size_ctbs) = match self.sps.entries.get(sps_idx) {
+                Some(Some((_, sps, _))) => (sps.max_sub_layers_minus1, sps.pic_size_in_ctbs_y),
+                _ => return Err(DecodeError::Bitstream("missing H.265 SPS")),
+            };
+            if ended || nalu.temporal_id() > max_sub {
+                return Err(DecodeError::Bitstream("H.265 slice after end or outside temporal layers"));
+            }
+            if self.dpb.should_skip_rasl(kind) && first.is_none() {
+                skipped = true;
+                continue;
+            }
+            if skipped {
+                return Err(DecodeError::Bitstream("mixed skipped and decoded pictures"));
+            }
+            if let Some(ref f) = first {
+                if kind != f.kind || nalu.temporal_id() != f.tid || !h265_same_picture(&f.header, &header) {
+                    return Err(DecodeError::Bitstream("inconsistent H.265 picture"));
+                }
+                if !header.dependent_slice_segment_flag {
+                    check_hevc_lists(&self.dpb, &f.rps, &header)?;
+                }
+                slices.push(header.segment_address, pic_size_ctbs, nalu.data(), f.budget)?;
+            } else {
+                first = Some(self.start_hevc_picture(&nalu, header, sps_id, pps_id, pic_size_ctbs, &mut flushed, &mut slices)?);
+            }
+        }
+        let picture = if let Some(f) = first {
+            let kind = f.kind;
+            let tid = f.tid;
+            let is_irap = f.is_irap;
+            let is_idr = f.is_idr;
+            let header = f.header;
+            let vps_id = f.vps_id;
+            let vps_rev = f.vps_rev;
+            let sps_id = f.sps_id;
+            let sps_rev = f.sps_rev;
+            let pps_id = f.pps_id;
+            let pps_rev = f.pps_rev;
+            let format = f.format;
+            let poc_val = f.poc_val;
+            let rps = f.rps;
+            let update = f.update;
+            let restart = f.restart;
+            let active_key = (vps_id, vps_rev, sps_id, sps_rev, pps_id, pps_rev);
+            let params_match = match self.active_sets {
+                Some(prev) => prev == active_key,
+                None => false,
+            };
+            let (params, deltas) = match (
+                self.vps.entries.get(vps_id as usize),
+                self.sps.entries.get(sps_id as usize),
+                self.pps.entries.get(pps_id as usize),
+            ) {
+                (Some(Some((vps, _))), Some(Some((_, sps, _))), Some(Some(HevcPpsSlot::Parsed(stored_p)))) => {
+                    let p = if params_match {
+                        None
+                    } else {
+                        Some(pack_h265_decode_params(format, vps, sps, &stored_p.parsed)?)
+                    };
+                    let r = header.short_term_ref_pic_set;
+                    let d = if r.inter_ref_pic_set_prediction_flag && !header.short_term_ref_pic_set_sps_flag {
+                        let idx = sps.short_term_ref_pic_set.len()
+                            .checked_sub((r.delta_idx_minus1 as usize) + 1)
+                            .ok_or(DecodeError::Bitstream("H.265 reference RPS index"))?;
+                        let ref_rps = sps.short_term_ref_pic_set.get(idx)
+                            .ok_or(DecodeError::Bitstream("H.265 reference RPS index"))?;
+                        u8::try_from(ref_rps.num_delta_pocs)
+                            .map_err(|_| DecodeError::Bitstream("H.265 reference RPS delta count overflow"))?
+                    } else {
+                        0
+                    };
+                    (p, d)
+                }
+                _ => return Err(DecodeError::Bitstream("missing H.265 parameter sets")),
+            };
+            let (refs, layer, st_before, st_after, lt_curr) =
+                collect_hevc_refs(&self.dpb, &self.layers, &self.min_temporal_ids, format.references, &rps, tid)?;
+            let st_bits = u16::try_from(header.st_rps_bits)
+                .map_err(|_| DecodeError::Bitstream("H.265 short-term RPS bit count overflow"))?;
+            let sub_layer_non_ref = !is_irap && (kind & 1 == 0);
+            let min_temporal_id = tid.saturating_add(if sub_layer_non_ref { 1 } else { 0 });
+            let pic_info = H265DecodePicInfo {
+                sps_video_parameter_set_id: vps_id,
+                pps_seq_parameter_set_id: sps_id,
+                pps_pic_parameter_set_id: pps_id,
+                poc: poc_val,
+                num_delta_pocs_of_ref_rps_idx: deltas,
+                num_bits_for_st_ref_pic_set_in_slice: st_bits,
+                ref_pic_set_st_curr_before: st_before,
+                ref_pic_set_st_curr_after: st_after,
+                ref_pic_set_lt_curr: lt_curr,
+                is_irap,
+                is_idr,
+                is_reference: true,
+                short_term_ref_pic_set_sps_flag: header.short_term_ref_pic_set_sps_flag,
+            };
+            Some(H265DecodePicture {
+                format,
+                restart,
+                params,
+                layer,
+                pic_info,
+                setup_poc: poc_val,
+                refs,
+                slice_bytes: slices.bytes,
+                slice_offsets: slices.offsets,
+                commit: H265DecodeCommit {
+                    poc: poc_val,
+                    pic_output_flag: header.pic_output_flag,
+                    layer,
+                    min_temporal_id,
+                    update,
+                    active_sets: active_key,
+                },
+            })
+        } else {
+            None
+        };
+        Ok(H265DecodeStep { flushed, picture, ended })
+    }
+
+    /// Commits a decoded H.265 picture to the DPB, returning the output slot and bumped slots.
+    pub fn commit(&mut self, commit: H265DecodeCommit) -> Result<(Option<u8>, [u8; 17], usize), DecodeError>
+        ensures slot_bound { (it : _) (s : _) → result ≡ Ok it → it.0 ≡ Some s → s < 17 }
+    {
+        self.active_sets = Some(commit.active_sets);
+        let (slot, slots) = self.dpb.store(commit.poc, commit.pic_output_flag)
+            .map_err(|_| DecodeError::Bitstream("H.265 DPB store failed"))?;
+        if (slot as usize) >= 17 {
+            return Err(DecodeError::Bitstream("H.265 DPB slot out of range"));
+        }
+        self.layers[slot as usize] = commit.layer;
+        self.min_temporal_ids[slot as usize] = commit.min_temporal_id;
+        self.tracker.commit(commit.update);
+        // The GPU still holds references for hidden pictures. Only pictures
+        // awaiting output need a host readback.
+        let output = if commit.pic_output_flag { Some(slot) } else { None };
+        Ok((output, slots.slots, slots.len.min(17)))
+    }
+}

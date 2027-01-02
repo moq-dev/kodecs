@@ -7,6 +7,8 @@
 ghost { from native.List use get_elem? };
 
 use std::marker::Model;
+use crate::slice::{Marking, Mmco};
+use crate::sps::{PicOrderCnt, Sps};
 
 /// Slots are below this, so a full buffer of 16 frames always leaves one for the current picture.
 pub const SLOTS: u8 = 17;
@@ -560,7 +562,87 @@ pub struct Core {
     ghost limits: { (1 ≤ max_references) × (max_references ≤ size) × (size ≤ 16) × (reorder ≤ size) × (shortfall ≤ 16) },
 }
 
+/// Buffer size, reference count, reordering bound (C.4.5.1, E.2.1),
+/// MaxFrameNum and whether picture order uses an LSB.
+pub fn dpb_limits(sps: &Sps) -> Result<(usize, usize, usize, u32, bool), Fault> {
+    if sps.log2_max_frame_num > 16 {
+        return Err(Fault::Range);
+    }
+    let references = (sps.max_num_ref_frames as usize).max(1);
+    let restriction = match &sps.vui {
+        Some(v) => v.restriction,
+        None => None,
+    };
+    let raw_size = match restriction {
+        Some(r) => r.max_dec_frame_buffering,
+        None => sps.max_dpb_frames,
+    };
+    let size = (raw_size as usize).max(references);
+    if size > FRAMES {
+        return Err(Fault::Range);
+    }
+    let p = sps.profile.value();
+    let intra = (p == 44 || p == 86 || p == 100 || p == 110 || p == 122 || p == 244)
+        && (sps.constraint_flags & 0x10 != 0);
+    let reorder = match (&sps.pic_order_cnt, restriction) {
+        (PicOrderCnt::Decode, _) => 0,
+        (_, Some(r)) => r.max_num_reorder_frames as usize,
+        (_, None) if intra => 0,
+        (_, None) => size,
+    };
+    let reorder = reorder.min(size);
+    let max_frame_num = 1u32 << sps.log2_max_frame_num;
+    let lsb = matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. });
+    Ok((size, references, reorder, max_frame_num, lsb))
+}
+
 impl Core {
+    /// Apply the complete reference marking in order (8.2.5). The caller
+    /// discards the working DPB on a failed command.
+    pub fn apply_marking(&mut self, frame_num: u32, marking: &Marking, joined: bool) -> Result<Mark, Fault> {
+        let ops = match marking {
+            Marking::Idr(_, long) => {
+                self.mark(frame_num, Operation::ForgetAll, joined)?;
+                if !*long {
+                    return Ok(Mark::Short);
+                }
+                self.mark(frame_num, Operation::MaxLong(1), joined)?;
+                return Ok(Mark::Long(0));
+            }
+            Marking::Sliding => {
+                self.slide(frame_num)?;
+                return Ok(Mark::Short);
+            }
+            Marking::Adaptive(ops) => ops,
+        };
+        let mut mark = Mark::Short;
+        for &op in ops {
+            let cmd = match op {
+                Mmco::ForgetShort(diff) => Operation::ForgetShort((frame_num as i64) - (diff as i64) - 1),
+                Mmco::ForgetLong(idx) => Operation::ForgetLong(idx),
+                Mmco::ShortToLong(diff, idx) => Operation::ShortToLong((frame_num as i64) - (diff as i64) - 1, idx),
+                Mmco::MaxLong(limit) => {
+                    if let Mark::Long(idx) = mark {
+                        if idx >= limit {
+                            return Err(Fault::Range);
+                        }
+                    }
+                    Operation::MaxLong(limit)
+                }
+                Mmco::ForgetAll => {
+                    mark = Mark::Short;
+                    Operation::ForgetAll
+                }
+                Mmco::CurrentToLong(idx) => {
+                    mark = Mark::Long(idx);
+                    Operation::CurrentToLong(idx)
+                }
+            };
+            self.mark(frame_num, cmd, joined)?;
+        }
+        Ok(mark)
+    }
+
     /// An empty buffer for one frame. [`Core::configure`] sets its real limits.
     pub fn new(tolerant: bool) -> Core
         ensures { result.frames ≡ [] }

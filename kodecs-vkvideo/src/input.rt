@@ -1,0 +1,140 @@
+//! NV12 frame layout validation and padded copy geometry.
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum InputError {
+    OddDimensions,
+    Overflow,
+    LengthMismatch,
+    PlaneTooShort,
+}
+
+/// Validates a tightly packed NV12 frame and returns the luma plane byte offset.
+pub fn packed_nv12(len: usize, width: usize, height: usize) -> Result<usize, InputError>
+    ensures {
+        (luma : _) → result ≡ Ok luma →
+        (width % 2 ≡ 0) × (height % 2 ≡ 0) × (luma ≤ len) × (luma + luma / 2 ≡ len)
+    }
+{
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(InputError::OddDimensions);
+    }
+    let luma = width.checked_mul(height).ok_or(InputError::Overflow)?;
+    let total = luma.checked_add(luma / 2).ok_or(InputError::Overflow)?;
+    if len != total {
+        return Err(InputError::LengthMismatch);
+    }
+    Ok(luma)
+}
+
+fn plane_holds(plane_len: usize, stride: usize, width: usize, rows: usize) -> bool {
+    if stride < width {
+        return false;
+    }
+    let Some(last_row) = rows.checked_sub(1) else {
+        return false;
+    };
+    let Some(row_bytes) = last_row.checked_mul(stride) else {
+        return false;
+    };
+    let Some(needed) = row_bytes.checked_add(width) else {
+        return false;
+    };
+    plane_len >= needed
+}
+
+/// Checks whether luma and chroma planes hold `width` by `height` NV12 samples.
+pub fn validate_nv12(
+    width: u32,
+    height: u32,
+    y_len: usize,
+    y_stride: usize,
+    uv_len: usize,
+    uv_stride: usize,
+) -> Result<(), InputError> {
+    let w = usize::try_from(width).map_err(|_| InputError::PlaneTooShort)?;
+    let h = usize::try_from(height).map_err(|_| InputError::PlaneTooShort)?;
+    if !plane_holds(y_len, y_stride, w, h) || !plane_holds(uv_len, uv_stride, w, h / 2) {
+        return Err(InputError::PlaneTooShort);
+    }
+    Ok(())
+}
+
+/// Rows before last_start advance by stride. The final row repeats to the
+/// bottom and its edge (one Y sample or one UV pair) repeats to the right.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PlanePlan {
+    pub stride: usize,
+    pub last_start: usize,
+    pub width: usize,
+    pub edge: usize,
+    pub coded_width: usize,
+}
+
+fn plane_plan(len: usize, stride: usize, width: usize, rows: usize, sample: usize, coded_width: usize)
+    -> Result<PlanePlan, InputError>
+    ensures bounds {
+        (p : _) → result ≡ Ok p →
+        (0 < p.stride) × (p.last_start + p.width ≤ len) × (p.edge < p.width)
+        × (p.edge + sample ≡ p.width) × (p.width ≤ p.coded_width)
+    }
+{
+    let bad = InputError::PlaneTooShort;
+    let edge = width.checked_sub(sample).ok_or(bad)?;
+    let last_start = rows.checked_sub(1).ok_or(bad)?.checked_mul(stride).ok_or(bad)?;
+    if sample == 0 || stride < width || width > coded_width || last_start.checked_add(width).ok_or(bad)? > len {
+        return Err(bad);
+    }
+    Ok(PlanePlan { stride, last_start, width, edge, coded_width })
+}
+
+/// Proven byte offsets for copying a visible NV12 frame into a coded-size staging buffer.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct CopyPlan {
+    pub luma_bytes: usize,
+    pub chroma_bytes: usize,
+    pub y: PlanePlan,
+    pub uv: PlanePlan,
+}
+
+/// Validates all source and destination bounds for `copy_padded` in one call.
+pub fn copy_padded_plan(
+    visible_w: usize,
+    visible_h: usize,
+    coded_w: usize,
+    coded_h: usize,
+    y_len: usize,
+    y_stride: usize,
+    uv_len: usize,
+    uv_stride: usize,
+    out_len: usize,
+) -> Result<CopyPlan, InputError>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (0 < visible_w) × (visible_w % 2 ≡ 0) × (visible_w ≤ coded_w) × (coded_w % 2 ≡ 0)
+        × (0 < visible_h) × (visible_h % 2 ≡ 0) × (visible_h ≤ coded_h) × (coded_h % 2 ≡ 0)
+        × (p.luma_bytes + p.chroma_bytes ≡ out_len)
+        × (p.y.last_start + p.y.width ≤ y_len) × (p.uv.last_start + p.uv.width ≤ uv_len)
+        × (p.y.edge + 1 ≡ p.y.width) × (p.uv.edge + 2 ≡ p.uv.width)
+    }
+{
+    if visible_w == 0 || visible_w % 2 != 0 || visible_h == 0 || visible_h % 2 != 0
+        || coded_w < visible_w || coded_w % 2 != 0 || coded_h < visible_h || coded_h % 2 != 0
+    {
+        return Err(InputError::OddDimensions);
+    }
+    let y = plane_plan(y_len, y_stride, visible_w, visible_h, 1, coded_w)?;
+    let uv = plane_plan(uv_len, uv_stride, visible_w, visible_h / 2, 2, coded_w)?;
+    let luma_bytes = coded_w.checked_mul(coded_h).ok_or(InputError::Overflow)?;
+    let chroma_bytes = luma_bytes / 2;
+    let total = luma_bytes.checked_add(chroma_bytes).ok_or(InputError::Overflow)?;
+    if out_len != total {
+        return Err(InputError::LengthMismatch);
+    }
+    Ok(CopyPlan { luma_bytes, chroma_bytes, y, uv })
+}
+
+/// Byte size of packed NV12 of coded extent `(width, height)`.
+pub fn packed_size(width: u32, height: u32) -> u64 {
+    let pixels = (width as u64) * (height as u64);
+    pixels.saturating_add(pixels / 2)
+}

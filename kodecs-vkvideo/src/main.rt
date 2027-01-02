@@ -1,0 +1,11 @@
+#![total]
+#![never_panics]
+
+pub mod color;
+pub mod config;
+pub mod input;
+pub mod session;
+pub mod codec;
+pub mod decode;
+
+fn main() -> u8 { 0 }

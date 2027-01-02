@@ -2,7 +2,7 @@
 
 use crate::device::{Device, Inner};
 use crate::resources::{Command, Image, ImportFd, image_barrier};
-use crate::{Error, check, unsupported, vk_error};
+use crate::{Error, api, check, unsupported, vk_error};
 use ash::vk;
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -85,18 +85,7 @@ pub struct Timeline {
 pub struct ImportedImage {
 	import: Arc<Import>,
 	size: (u32, u32),
-	state: State,
-	/// The last timeline value waited for or to be signalled.
-	last: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-	/// The producer's.
-	Idle,
-	Acquired,
-	/// The producer's once the fence signals.
-	Releasing,
+	handoff: api::HandoffState,
 }
 
 pub(crate) struct Import {
@@ -135,12 +124,12 @@ impl Device {
 	/// - The producer does not touch the image from then until the release completes.
 	pub unsafe fn import(&self, desc: ExternalImageDesc) -> Result<ImportedImage, Error> {
 		let size = (desc.width.get(), desc.height.get());
+		let has_timeline = desc.timeline.is_some();
 		let import = Import::new(&self.0, desc)?;
 		Ok(ImportedImage {
 			import: Arc::new(import),
 			size,
-			state: State::Idle,
-			last: 0,
+			handoff: api::HandoffState::new(has_timeline),
 		})
 	}
 }
@@ -439,11 +428,11 @@ impl ImportedImage {
 	/// [`Error::InvalidFrame`] if the image is already acquired, if `ready` is given without a
 	/// timeline or missing with one, or if it does not exceed every earlier value.
 	pub fn acquire(&mut self, ready: Option<u64>) -> Result<(), Error> {
-		if self.state == State::Acquired {
-			return Err(Error::InvalidFrame("the external image is already acquired".into()));
+		let (needs_wait, wait_val) = self.handoff.plan_acquire(ready).map_err(handoff_error)?;
+		if needs_wait {
+			self.wait_release()?;
 		}
-		let wait = self.point(ready)?;
-		self.wait_release()?;
+		let wait = self.import.semaphore.zip(wait_val);
 		let device = &self.import.device;
 		// SAFETY: the release that followed this command's last use has completed, and the import
 		// keeps both alive until the queue is idle.
@@ -452,8 +441,7 @@ impl ImportedImage {
 				.compute
 				.submit(device, self.import.acquire.raw, wait, None, vk::Fence::null())?;
 		}
-		self.last = ready.unwrap_or(self.last);
-		self.state = State::Acquired;
+		self.handoff.commit_acquire(ready);
 		Ok(())
 	}
 
@@ -465,10 +453,8 @@ impl ImportedImage {
 	/// [`Error::InvalidFrame`] if the image is not acquired, or `complete` is not as
 	/// [`acquire`](Self::acquire) describes.
 	pub fn release(&mut self, complete: Option<u64>) -> Result<(), Error> {
-		if self.state != State::Acquired {
-			return Err(Error::InvalidFrame("the external image is not acquired".into()));
-		}
-		let signal = self.point(complete)?;
+		let signal_val = self.handoff.plan_release(complete).map_err(handoff_error)?;
+		let signal = self.import.semaphore.zip(signal_val);
 		let device = &self.import.device;
 		// SAFETY: acquiring waited for the previous use of this command and fence.
 		unsafe {
@@ -477,15 +463,14 @@ impl ImportedImage {
 				.compute
 				.submit(device, self.import.release.raw, None, signal, self.import.fence)?;
 		}
-		self.last = complete.unwrap_or(self.last);
-		self.state = State::Releasing;
+		self.handoff.commit_release(complete);
 		Ok(())
 	}
 
 	/// Blocks until the last [`release`](Self::release) completes, after which the producer may
 	/// write the image again. Producers with a timeline can wait on that instead.
 	pub fn wait_release(&mut self) -> Result<(), Error> {
-		if self.state == State::Releasing {
+		if matches!(self.handoff.phase, api::HandoffPhase::Releasing) {
 			// SAFETY: the fence is live and its release submitted.
 			check("wait for a release", unsafe {
 				self.import
@@ -493,23 +478,9 @@ impl ImportedImage {
 					.raw
 					.wait_for_fences(&[self.import.fence], true, u64::MAX)
 			})?;
-			self.state = State::Idle;
+			self.handoff.commit_wait_release();
 		}
 		Ok(())
-	}
-
-	/// The semaphore and value of a handoff.
-	fn point(&self, value: Option<u64>) -> Result<Option<(vk::Semaphore, u64)>, Error> {
-		match (self.import.semaphore, value) {
-			(None, None) => Ok(None),
-			(Some(semaphore), Some(value)) if value > self.last => Ok(Some((semaphore, value))),
-			(Some(_), Some(value)) => Err(Error::InvalidFrame(format!(
-				"timeline value {value} does not exceed {}",
-				self.last
-			))),
-			(None, Some(_)) => Err(Error::InvalidFrame("the image was imported without a timeline".into())),
-			(Some(_), None) => Err(Error::InvalidFrame("the image's timeline needs a value".into())),
-		}
 	}
 
 	/// What an encoder on `device` reads.
@@ -519,19 +490,39 @@ impl ImportedImage {
 				"the external image was imported on another device".into(),
 			));
 		}
-		if self.state != State::Acquired {
+		if !matches!(self.handoff.phase, api::HandoffPhase::Acquired) {
 			return Err(Error::InvalidFrame("acquire the external image first".into()));
 		}
 		Ok(&self.import)
 	}
 }
 
+fn handoff_error(error: api::HandoffError) -> Error {
+	match error {
+		api::HandoffError::AlreadyAcquired => Error::InvalidFrame("the external image is already acquired".into()),
+		api::HandoffError::NotAcquired => Error::InvalidFrame("the external image is not acquired".into()),
+		api::HandoffError::TimelineRequired => Error::InvalidFrame("the image's timeline needs a value".into()),
+		api::HandoffError::TimelineUnexpected => {
+			Error::InvalidFrame("the image was imported without a timeline".into())
+		}
+		api::HandoffError::TimelineNotMonotonic(last) => {
+			Error::InvalidFrame(format!("timeline value does not exceed {last}"))
+		}
+		api::HandoffError::HandoffNotOrdered => Error::InvalidFrame("a handoff completes after it is ready".into()),
+	}
+}
+
 impl std::fmt::Debug for ImportedImage {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let state = match self.handoff.phase {
+			api::HandoffPhase::Idle => "Idle",
+			api::HandoffPhase::Acquired => "Acquired",
+			api::HandoffPhase::Releasing => "Releasing",
+		};
 		f.debug_struct("ImportedImage")
 			.field("size", &self.size)
-			.field("state", &self.state)
-			.field("last", &self.last)
+			.field("state", &state)
+			.field("last", &self.handoff.last)
 			.finish_non_exhaustive()
 	}
 }

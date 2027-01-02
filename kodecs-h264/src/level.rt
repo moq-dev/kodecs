@@ -310,6 +310,18 @@ pub struct MainLevel {
     pub max_bitrate: u64,
 }
 
+const STANDARD_LEVELS: [u8; 19] = [10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62];
+
+/// Zero-based Standard Video index. Level 1b has no separate enumeration value.
+pub fn standard_index(level_idc: u8) -> Option<u32>
+    ensures { (idx : _) → result ≡ Some idx → idx ≤ 18 }
+{
+    for i in 0..19_usize {
+        if STANDARD_LEVELS[i] == level_idc { return Some(i as u32); }
+    }
+    None
+}
+
 impl MainLevel {
     /// Lowest Main profile level meeting the picture size, side length, macroblock rate
     /// and optional bitrate limits for coded luma dimensions at `num / den` frames per second.
@@ -330,9 +342,8 @@ impl MainLevel {
         // Cross-multiply once. Even the largest rate limit times a u32 denominator
         // fits u64, so overflow on the demand side means no level can cover it.
         let demand = size.checked_mul(num as u64)?;
-        let levels: [u8; 19] = [10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62];
         'levels: for i in 0..19_usize {
-            let level = Level::new(levels[i]);
+            let level = Level::new(STANDARD_LEVELS[i]);
             if level.order() < floor.order() { continue; }
             let row = limits(level)?;
             let max_size = row.max_fs as u64;

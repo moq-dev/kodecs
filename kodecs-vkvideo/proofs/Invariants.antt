@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget, ⊤, length
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_vkvideo.crate.given use codec-impl-H264Stream-verify-given, codec-impl-H265Stream-verify-given, decode-impl-H264DecodeCore-read_unit-given, decode-impl-H265DecodeCore-read_unit-given
+
+abbrev pub codec-impl-H264Stream-verify {𝓁} : codec-impl-H264Stream-verify-given {𝓁, _}
+codec-impl-H264Stream-verify = record {
+  loop-rest = λ _. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub codec-impl-H265Stream-verify {𝓁} : codec-impl-H265Stream-verify-given {𝓁, _}
+codec-impl-H265Stream-verify = record {
+  loop-rest = λ _. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub decode-impl-H264DecodeCore-read_unit {𝓁} : decode-impl-H264DecodeCore-read_unit-given {𝓁, _}
+decode-impl-H264DecodeCore-read_unit = record {
+  loop-rest = λ _. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub decode-impl-H265DecodeCore-read_unit {𝓁} : decode-impl-H265DecodeCore-read_unit-given {𝓁, _}
+decode-impl-H265DecodeCore-read_unit = record {
+  loop-rest = λ _. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+}

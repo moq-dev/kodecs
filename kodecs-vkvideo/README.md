@@ -49,9 +49,10 @@ including left and top offsets.
 The decoder takes progressive 8-bit 4:2:0 H.264 Baseline, Main or High and H.265 Main.
 It decodes the base layer of layered streams. It rejects H.264 frame number gaps,
 data partitioning, redundant or switching slices, HEVC profile extensions, and
-slices outside increasing address order. An error discards all delayed frames
-and reference state. Restart with the parameter sets and a random access
-picture. Headers and references are checked on the CPU. Entropy
+slices outside increasing address order. A codec allocation failure
+(`Error::OutOfMemory`) leaves the stream unchanged. Other errors discard all
+delayed frames and reference state. Restart with the parameter sets and a
+random access picture. Headers and references are checked on the CPU. Entropy
 decoding runs only on the GPU. On queues without result-status queries, including
 the tested RADV device, the driver cannot report every damaged slice payload.
 
@@ -59,6 +60,14 @@ Decode requires Vulkan 1.3, timeline semaphores, synchronization2, the requested
 video decode extensions, and optimal NV12 with transfer-source support.
 Drivers can expose separate output and DPB images or require coincident output.
 Both modes are covered by the scripted driver.
+
+## Portable core
+
+The Rattle core validates configuration and NV12 layouts, builds Standard Video
+headers, and schedules pictures and external image handoffs. It uses the
+H.264 and H.265 cores directly. Rust owns the Vulkan objects, commands, and
+pixel buffers. Published archives include the generated Rust and build with
+Cargo alone.
 
 ## Tested hardware
 

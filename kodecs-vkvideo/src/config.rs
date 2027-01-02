@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::{Color, Error, Level, unsupported};
+use crate::{Color, Error, Level, api, unsupported};
 use std::num::{NonZeroU32, NonZeroU64};
 
 /// Video codec supported by Vulkan Video.
@@ -11,6 +11,15 @@ pub enum Codec {
 	/// H.265/HEVC Main profile. Encoder transform depths are verified only on AMD RX 9070 (1002:7550)
 	/// with Mesa RADV 26.3.2, and accepted there from that version on.
 	H265,
+}
+
+impl Codec {
+	pub(crate) fn to_core(self) -> api::Codec {
+		match self {
+			Self::H264 => api::Codec::H264,
+			Self::H265 => api::Codec::H265,
+		}
+	}
 }
 /// Frames per second, as the fraction `numerator / denominator`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,7 +48,7 @@ impl Qp {
 	///
 	/// [`Error::Unsupported`] if `min` exceeds `max`, or `max` exceeds 51.
 	pub fn new(min: u8, max: u8) -> Result<Self, Error> {
-		if min > max || max > 51 {
+		if !api::validate_qp(min, max) {
 			return Err(unsupported("QP range must be 0..=51 with min <= max"));
 		}
 		Ok(Self { min, max })
@@ -142,16 +151,13 @@ impl Config {
 	}
 	/// The fields are public, so they are checked again when an encoder opens.
 	pub(crate) fn validate(&self) -> Result<(), Error> {
-		if !self.width.get().is_multiple_of(2) || !self.height.get().is_multiple_of(2) {
-			return Err(unsupported("NV12 dimensions must be even"));
-		}
-		if self.gop.get() > crate::MAX_GOP {
-			return Err(unsupported(format!(
-				"the IDR interval may be at most {} pictures",
-				crate::MAX_GOP
-			)));
-		}
-		Ok(())
+		api::validate_config(self.width.get(), self.height.get(), self.gop.get()).map_err(|error| match error {
+			api::ConfigError::Dimensions => unsupported("NV12 dimensions must be even"),
+			api::ConfigError::Gop => {
+				unsupported(format!("the IDR interval may be at most {} pictures", crate::MAX_GOP))
+			}
+			api::ConfigError::Qp => unsupported("QP range must be 0..=51 with min <= max"),
+		})
 	}
 }
 /// What an encoder settled on after probing its device.

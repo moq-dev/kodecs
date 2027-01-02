@@ -84,6 +84,7 @@ kodecs-h265 = ["rattle/rbsp/"]
 kodecs-mpegts = ["rattle/rbsp/"]
 kodecs-rtsp = ["rattle/rbsp/"]
 kodecs-videotoolbox = ["rattle/rbsp/"]
+kodecs-vkvideo = ["rattle/rbsp/"]
 
 [tests.lint]
 tier = "gate"
@@ -260,6 +261,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vkvideo/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml"]
 cache = false
 run = "just miri kodecs-vkvideo"
 

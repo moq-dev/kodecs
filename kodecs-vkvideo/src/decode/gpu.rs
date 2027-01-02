@@ -32,13 +32,8 @@ fn profile<T>(codec: Codec, id: u32, use_profile: impl FnOnce(&vk::VideoProfileI
 }
 
 struct Caps {
-	min: vk::Extent2D,
-	max: vk::Extent2D,
-	level: u32,
-	references: u32,
-	alignment: u64,
+	portable: api::DecodeCaps,
 	header: vk::ExtensionProperties,
-	distinct: bool,
 }
 
 pub(crate) fn probe(instance: &Instance, physical: vk::PhysicalDevice, codec: Codec) -> Result<(), Error> {
@@ -75,15 +70,15 @@ fn capabilities(
 		}
 		error => return Err(vk_error("query decode capabilities", error)),
 	}
-	let references = caps
-		.max_active_reference_pictures
-		.min(caps.max_dpb_slots.saturating_sub(1));
-	if references == 0 {
-		return Err(unsupported("no room for a reference and the current picture"));
-	}
+	let (max_references, alignment) = crate::api::check_decode_caps(
+		caps.max_active_reference_pictures,
+		caps.max_dpb_slots,
+		caps.min_bitstream_buffer_size_alignment,
+	)
+	.map_err(decode_error)?;
 	let (min, max) = (caps.min_coded_extent, caps.max_coded_extent);
-	let (alignment, header) = (caps.min_bitstream_buffer_size_alignment.max(1), caps.std_header_version);
-	let level = match codec {
+	let header = caps.std_header_version;
+	let max_level = match codec {
 		Codec::H264 => avc.max_level_idc,
 		Codec::H265 => hevc.max_level_idc,
 	};
@@ -95,7 +90,7 @@ fn capabilities(
 	let coincident = decode
 		.flags
 		.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
-	let distinct = if distinct {
+	let distinct_output = if distinct {
 		match check(DPB).and_then(|()| check(OUTPUT)) {
 			Ok(()) => true,
 			Err(Error::Unsupported(_)) if coincident => false,
@@ -106,31 +101,30 @@ fn capabilities(
 	} else {
 		return Err(unsupported("neither distinct nor coincident decode output"));
 	};
-	if !distinct {
+	if !distinct_output {
 		check(DPB | OUTPUT)?;
 	}
 	Ok(Caps {
-		min,
-		max,
-		level,
-		references,
-		alignment,
+		portable: crate::api::DecodeCaps {
+			min_width: min.width,
+			min_height: min.height,
+			max_width: max.width,
+			max_height: max.height,
+			max_level,
+			max_references,
+			alignment,
+			distinct_output,
+		},
 		header,
-		distinct,
 	})
 }
 
 #[derive(Default)]
 pub(super) struct Session(Option<Resources>);
 
-enum Pending {
-	Decode(u64),
-	Copy,
-}
-
 pub(super) struct Resources {
 	video: VideoSession,
-	format: Format,
+	format: api::DecodeFormat,
 	alignment: u64,
 	dpb: Image,
 	output: Option<Image>,
@@ -139,55 +133,57 @@ pub(super) struct Resources {
 	decode: Command,
 	copy: Command,
 	timeline: vk::Semaphore,
-	value: u64,
 	fence: vk::Fence,
 	query: vk::QueryPool,
-	pending: Option<Pending>,
+	state: api::DecodeTimeline,
 }
 
 impl Session {
 	pub(super) fn obtain(
 		&mut self,
 		device: &Arc<Inner>,
-		format: Format,
+		format: api::DecodeFormat,
 		restart: bool,
 	) -> Result<&mut Resources, Error> {
-		if self.0.as_ref().is_none_or(|s| s.format != format) {
-			if !restart {
-				return Err(invalid("a new sequence needs a random access picture"));
+		let current = self.0.as_ref().map(|s| s.format);
+		match api::decode_session_action(current, format, restart).map_err(decode_error)? {
+			api::DecodeSessionAction::Reuse => {}
+			api::DecodeSessionAction::Recreate => {
+				*self = Self::default();
+				let codec = codec_from_core(format.codec);
+				self.0 = Some(profile(codec, format.profile, |p| Resources::new(device, format, p))?);
 			}
-			*self = Self::default();
-			self.0 = Some(profile(format.codec, format.profile, |p| {
-				Resources::new(device, format, p)
-			})?);
 		}
 		Ok(self.0.as_mut().expect("created above"))
 	}
 }
 
 impl Resources {
-	fn new(device: &Arc<Inner>, format: Format, p: &vk::VideoProfileInfoKHR<'_>) -> Result<Self, Error> {
-		let caps = capabilities(&device.instance, device.physical, format.codec, p)?;
-		let vk::Extent2D { width, height } = format.coded;
-		if width < caps.min.width
-			|| width > caps.max.width
-			|| height < caps.min.height
-			|| height > caps.max.height
-			|| format.references > caps.references
-			|| format.level > caps.level
-		{
-			return Err(unsupported(format!(
-				"{} cannot decode {format:?} (extent {:?}..={:?}, at most {} references, Standard Video level {})",
-				device.name, caps.min, caps.max, caps.references, caps.level
-			)));
-		}
-		let slots = format.references + 1;
+	fn new(device: &Arc<Inner>, format: api::DecodeFormat, p: &vk::VideoProfileInfoKHR<'_>) -> Result<Self, Error> {
+		let codec = codec_from_core(format.codec);
+		let caps = capabilities(&device.instance, device.physical, codec, p)?;
+		let (slots, size) = api::check_decode_format_caps(format, caps.portable).map_err(|_| {
+			unsupported(format!(
+				"{} cannot decode {format:?} (extent {}x{}..={}x{}, at most {} references, Standard Video level {})",
+				device.name,
+				caps.portable.min_width,
+				caps.portable.min_height,
+				caps.portable.max_width,
+				caps.portable.max_height,
+				caps.portable.max_references,
+				caps.portable.max_level
+			))
+		})?;
+		let coded = vk::Extent2D {
+			width: format.coded_width,
+			height: format.coded_height,
+		};
 		let info = vk::VideoSessionCreateInfoKHR::default()
 			.queue_family_index(device.decode.family)
 			.video_profile(p)
 			.picture_format(NV12)
 			.reference_picture_format(NV12)
-			.max_coded_extent(format.coded)
+			.max_coded_extent(coded)
 			.max_dpb_slots(slots)
 			.max_active_reference_pictures(format.references)
 			.std_header_version(&caps.header);
@@ -198,7 +194,7 @@ impl Resources {
 			let mut info = vk::ImageCreateInfo::default()
 				.image_type(vk::ImageType::TYPE_2D)
 				.format(NV12)
-				.extent(format.coded.into())
+				.extent(coded.into())
 				.mip_levels(1)
 				.array_layers(layers)
 				.samples(vk::SampleCountFlags::TYPE_1)
@@ -212,10 +208,15 @@ impl Resources {
 			}
 			Image::new(device, &info)
 		};
-		let dpb = image(if caps.distinct { DPB } else { DPB | OUTPUT }, slots)?;
-		let output = caps.distinct.then(|| image(OUTPUT, 1)).transpose()?;
-		// Both Annex A picture limits are at most 35,651,584 luma samples.
-		let size = u64::from(format.width) * u64::from(format.height) * 3 / 2;
+		let dpb = image(
+			if caps.portable.distinct_output {
+				DPB
+			} else {
+				DPB | OUTPUT
+			},
+			slots,
+		)?;
+		let output = caps.portable.distinct_output.then(|| image(OUTPUT, 1)).transpose()?;
 		let readback = Buffer::new(
 			device,
 			&vk::BufferCreateInfo::default()
@@ -226,7 +227,7 @@ impl Resources {
 		let mut s = Self {
 			video,
 			format,
-			alignment: caps.alignment,
+			alignment: caps.portable.alignment,
 			dpb,
 			output,
 			input: None,
@@ -234,10 +235,9 @@ impl Resources {
 			decode: Command::new(device, device.decode.family)?,
 			copy: Command::new(device, device.compute.family)?,
 			timeline: vk::Semaphore::null(),
-			value: 0,
 			fence: vk::Fence::null(),
 			query: vk::QueryPool::null(),
-			pending: None,
+			state: api::DecodeTimeline::new(),
 		};
 		let mut timeline = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
 		// SAFETY: the device has timeline semaphores and the query is enabled only on a status-capable family.
@@ -276,12 +276,11 @@ impl Resources {
 	}
 
 	fn upload(&mut self, bytes: &[u8]) -> Result<u64, Error> {
-		let size = (bytes.len() as u64)
-			.checked_next_multiple_of(self.alignment)
-			.filter(|&n| n != 0 && n <= isize::MAX as u64)
+		let size = api::check_upload_size(bytes.len() as u64, self.alignment, isize::MAX as u64)
 			.ok_or_else(|| unsupported("aligned decode bitstream exceeds the host slice limit"))?;
 		if self.input.as_ref().is_none_or(|b| b.size < size) {
-			self.input = Some(profile(self.format.codec, self.format.profile, |p| {
+			let codec = codec_from_core(self.format.codec);
+			self.input = Some(profile(codec, self.format.profile, |p| {
 				let mut profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(p));
 				let info = vk::BufferCreateInfo::default()
 					.size(size)
@@ -316,9 +315,13 @@ impl Resources {
 		let size = self.upload(bytes)?;
 		let mut data = Vec::new();
 		data.try_reserve_exact(self.readback.size as usize)?;
+		let coded = vk::Extent2D {
+			width: self.format.coded_width,
+			height: self.format.coded_height,
+		};
 		let resource = |view, layer: u8| {
 			vk::VideoPictureResourceInfoKHR::default()
-				.coded_extent(self.format.coded)
+				.coded_extent(coded)
 				.image_view_binding(view)
 				.base_array_layer(layer.into())
 		};
@@ -361,7 +364,7 @@ impl Resources {
 		let api = &device.raw;
 		let fp = device.video_queue.fp();
 		let query = self.query;
-		let first = self.value == 0;
+		let first = self.state.is_first();
 		// SAFETY: no pending work. The arrays and chains above live through recording. The
 		// session owns all referenced objects until submit has drained both commands.
 		unsafe {
@@ -460,12 +463,9 @@ impl Resources {
 	fn submit(&mut self) -> Result<(), Error> {
 		let device = &self.video.device;
 		let api = &device.raw;
-		let done = self
-			.value
-			.checked_add(2)
-			.ok_or_else(|| unsupported("decode timeline exhausted"))?;
-		let decoded = (self.timeline, done - 1);
-		let previous = (self.value != 0).then_some((self.timeline, self.value));
+		let (prev_val, decoded_val, done) = self.state.plan_submit().map_err(decode_error)?;
+		let decoded = (self.timeline, decoded_val);
+		let previous = prev_val.map(|v| (self.timeline, v));
 		// SAFETY: both commands are recorded. Once the first submission succeeds, every error
 		// destroys this session through Drop, which drains the queues before any owner drops.
 		unsafe {
@@ -479,7 +479,7 @@ impl Resources {
 			let decode = device
 				.decode
 				.submit(device, self.decode.raw, previous, Some(decoded), vk::Fence::null());
-			self.pending = submitted(&decode).then_some(Pending::Decode(decoded.1));
+			self.state.on_decode_submit(submitted(&decode), decoded.1);
 			decode?;
 			let copy = device.compute.submit(
 				device,
@@ -488,16 +488,13 @@ impl Resources {
 				Some((self.timeline, done)),
 				self.fence,
 			);
-			if submitted(&copy) {
-				self.pending = Some(Pending::Copy);
-			}
+			self.state.on_copy_submit(submitted(&copy));
 			copy?;
 			check(
 				"wait for decoded pixels",
 				api.wait_for_fences(&[self.fence], true, u64::MAX),
 			)?;
-			self.pending = None;
-			self.value = done;
+			self.state.on_complete(done);
 			if !self.query.is_null() {
 				let mut result = [0i32];
 				check(
@@ -518,33 +515,33 @@ impl Resources {
 	}
 }
 
-fn planes(format: Format, layer: u8) -> [vk::BufferImageCopy; 2] {
-	let plane = |aspect, offset, scale| {
+fn planes(format: api::DecodeFormat, layer: u8) -> [vk::BufferImageCopy; 2] {
+	let p = api::decode_planes(format, layer).expect("validated decode crop offsets fit i32");
+	let plane = |aspect, offset, x, y, width, height| {
 		vk::BufferImageCopy::default()
 			.buffer_offset(offset)
 			.image_subresource(
 				vk::ImageSubresourceLayers::default()
 					.aspect_mask(aspect)
-					.base_array_layer(layer.into())
+					.base_array_layer(p.layer)
 					.layer_count(1),
 			)
-			.image_offset(vk::Offset3D {
-				x: (format.x / scale) as i32,
-				y: (format.y / scale) as i32,
-				z: 0,
-			})
+			.image_offset(vk::Offset3D { x, y, z: 0 })
 			.image_extent(vk::Extent3D {
-				width: format.width / scale,
-				height: format.height / scale,
+				width,
+				height,
 				depth: 1,
 			})
 	};
 	[
-		plane(vk::ImageAspectFlags::PLANE_0, 0, 1),
+		plane(vk::ImageAspectFlags::PLANE_0, 0, p.y_x, p.y_y, p.y_width, p.y_height),
 		plane(
 			vk::ImageAspectFlags::PLANE_1,
-			u64::from(format.width) * u64::from(format.height),
-			2,
+			p.uv_offset,
+			p.uv_x,
+			p.uv_y,
+			p.uv_width,
+			p.uv_height,
 		),
 	]
 }
@@ -552,22 +549,22 @@ fn planes(format: Format, layer: u8) -> [vk::BufferImageCopy; 2] {
 impl Drop for Session {
 	fn drop(&mut self) {
 		let Some(resources) = self.0.take() else { return };
-		let Some(pending) = &resources.pending else { return };
 		let device = &resources.video.device;
 		// Copy waits on decode. Drain the last submitted queue, or wait on
 		// the last signal if the driver cannot perform a queue-wide wait.
-		let result = match pending {
-			Pending::Decode(value) => {
+		let result = match resources.state.pending {
+			api::DecodePending::Idle => return,
+			api::DecodePending::Decode(value) => {
 				if device.decode.wait_idle(device) {
 					return;
 				}
 				let wait = vk::SemaphoreWaitInfo::default()
 					.semaphores(std::slice::from_ref(&resources.timeline))
-					.values(std::slice::from_ref(value));
+					.values(std::slice::from_ref(&value));
 				// SAFETY: decode signals this timeline at ALL_COMMANDS.
 				unsafe { device.raw.wait_semaphores(&wait, u64::MAX) }
 			}
-			Pending::Copy => {
+			api::DecodePending::Copy => {
 				if device.compute.wait_idle(device) {
 					return;
 				}

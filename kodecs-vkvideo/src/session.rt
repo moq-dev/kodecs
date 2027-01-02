@@ -1,0 +1,416 @@
+//! Portable encoder job-slot, GOP, rate-control, feedback, and external-image handoff state machines.
+ghost { use Rattle.kodecs_vkvideo.types as types };
+
+use crate::config::{MappingError, check_mapping};
+
+/// Maximum frames in flight simultaneously.
+pub const MAX_IN_FLIGHT: usize = 2;
+
+/// Rate control as a session begins or changes it.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Rate {
+    pub bitrate: u64,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub gop: u32,
+    pub min_qp: u8,
+    pub max_qp: u8,
+}
+
+/// What a job last submitted to the GPU queues.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum JobPhase {
+    Idle,
+    /// The input fill was submitted, signalling `timeline` at `filled_values[i]`.
+    Filled,
+    /// Both fill and encode were submitted, signalling `fence`.
+    Encoding { timestamp: u64, keyframe: bool },
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ScheduleError {
+    Failed,
+    QueueFull,
+    BitrateExceedsMax,
+    TimelineExhausted,
+}
+
+/// Decision for the next picture submission before any GPU command runs.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SubmitPlan {
+    pub job_index: usize,
+    pub wait_phase: JobPhase,
+    pub wait_timeline: u64,
+    pub signal_timeline: u64,
+    pub idr: bool,
+    pub applied_rate: Option<Rate>,
+    pub desired_rate: Rate,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ReceiveAction {
+    TakeReady,
+    Empty,
+    ReadJob { job_index: usize, timestamp: u64, keyframe: bool },
+}
+
+/// Bounds and transitions of the encoder's two-slot submission queue, GOP counter, and rate control.
+#[derive(Drop)]
+pub struct EncoderScheduler {
+    pending0: usize,
+    pending1: usize,
+    pending_head: usize,
+    pending_len: usize,
+    ready_len: usize,
+    jobs: [JobPhase; 2],
+    filled_values: [u64; 2],
+    applied_rate: Option<Rate>,
+    desired_rate: Rate,
+    max_bitrate: u64,
+    since_idr: u32,
+    failed: bool,
+    ghost head_bound: { pending_head < 2 },
+    ghost pending_bound: { pending_len ≤ 2 },
+    ghost total_bound: { pending_len + ready_len ≤ 2 },
+    ghost slot0_bound: { pending0 < 2 },
+    ghost slot1_bound: { pending1 < 2 },
+}
+
+impl EncoderScheduler {
+    pub fn new(desired_rate: Rate, max_bitrate: u64) -> Self
+        ensures {
+            (result.pending_len ≡ 0) × (result.ready_len ≡ 0)
+            × (result.failed ≡ false) × (result.since_idr ≡ 0)
+        }
+    {
+        Self {
+            pending0: 0,
+            pending1: 0,
+            pending_head: 0,
+            pending_len: 0,
+            ready_len: 0,
+            jobs: [JobPhase::Idle, JobPhase::Idle],
+            filled_values: [0, 0],
+            applied_rate: None,
+            desired_rate,
+            max_bitrate,
+            since_idr: 0,
+            failed: false,
+        }
+    }
+
+    pub fn in_flight(&self) -> usize
+        ensures { result ≤ 2 }
+    {
+        self.pending_len + self.ready_len
+    }
+
+    pub fn expect_empty(&self) -> Result<(), ScheduleError>
+        ensures { result ≡ Ok tt → (self.now.pending_len ≡ 0) × (self.now.ready_len ≡ 0) }
+    {
+        if self.pending_len == 0 && self.ready_len == 0 {
+            Ok(())
+        } else {
+            Err(ScheduleError::QueueFull)
+        }
+    }
+
+    pub fn set_bitrate(&mut self, bitrate: u64) -> Result<(), ScheduleError>
+        ensures atomic { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures ok { result ≡ Ok tt → (bitrate ≤ self.old.max_bitrate) × (self.new.desired_rate.bitrate ≡ bitrate) }
+    {
+        if bitrate > self.max_bitrate {
+            return Err(ScheduleError::BitrateExceedsMax);
+        }
+        self.desired_rate.bitrate = bitrate;
+        Ok(())
+    }
+
+    fn pending_at(&self, slot: usize) -> usize
+        ensures { result < 2 }
+    {
+        if slot == 0 { self.pending0 } else { self.pending1 }
+    }
+
+    fn is_pending(&self, index: usize) -> bool {
+        if self.pending_len == 0 {
+            false
+        } else if self.pending_len == 1 {
+            self.pending_at(self.pending_head) == index
+        } else {
+            self.pending0 == index || self.pending1 == index
+        }
+    }
+
+    /// Plans the next submission without modifying state, so any later failure leaves the encoder untouched.
+    pub fn plan_submit(&self, keyframe: bool) -> Result<SubmitPlan, ScheduleError>
+        ensures bound { (p : _) → result ≡ Ok p → p.job_index < 2 }
+        ensures first_idr { (p : _) → result ≡ Ok p → self.now.applied_rate ≡ None → p.idr ≡ true }
+        ensures forced_idr { (p : _) → result ≡ Ok p → keyframe ≡ true → p.idr ≡ true }
+    {
+        if self.failed {
+            return Err(ScheduleError::Failed);
+        }
+        if self.pending_len + self.ready_len >= MAX_IN_FLIGHT {
+            return Err(ScheduleError::QueueFull);
+        }
+        let job_index = if !self.is_pending(0) { 0usize } else { 1usize };
+        let idr = self.applied_rate.is_none() || keyframe || self.since_idr >= self.desired_rate.gop;
+        Ok(SubmitPlan {
+            job_index,
+            wait_phase: self.jobs[job_index],
+            wait_timeline: self.filled_values[job_index],
+            signal_timeline: self.filled_values[job_index].checked_add(1).ok_or(ScheduleError::TimelineExhausted)?,
+
+            idr,
+            applied_rate: self.applied_rate,
+            desired_rate: self.desired_rate,
+        })
+    }
+
+    pub fn job_phase(&self, index: usize) -> (JobPhase, u64) {
+        if index < 2 {
+            (self.jobs[index], self.filled_values[index])
+        } else {
+            (JobPhase::Idle, 0)
+        }
+    }
+
+    pub fn mark_job_idle(&mut self, index: usize) {
+        if index < 2 {
+            self.jobs[index] = JobPhase::Idle;
+        }
+    }
+
+    /// Records the timeline value signalled by a submitted fill.
+    pub fn mark_filled(&mut self, index: usize, signal: u64) {
+        if index < 2 {
+            self.filled_values[index] = signal;
+            self.jobs[index] = JobPhase::Filled;
+        }
+    }
+
+    /// Commits a submitted encode job to the pending queue and advances GOP and rate-control state.
+    pub fn commit_submit(&mut self, index: usize, timestamp: u64, keyframe: bool)
+        ensures idr_resets { keyframe ≡ true → self.new.since_idr ≡ 1 }
+    {
+        if index < 2 && self.pending_len + self.ready_len < MAX_IN_FLIGHT {
+            let tail = (self.pending_head + self.pending_len) % 2;
+            if tail == 0 {
+                self.pending0 = index;
+            } else {
+                self.pending1 = index;
+            }
+            self.pending_len += 1;
+            self.jobs[index] = JobPhase::Encoding { timestamp, keyframe };
+        }
+        self.applied_rate = Some(self.desired_rate);
+        self.since_idr = if keyframe { 1 } else { self.since_idr.saturating_add(1) };
+    }
+
+    /// Decides what [`Encoder::receive`] should do next.
+    pub fn begin_receive(&mut self) -> Result<ReceiveAction, ScheduleError>
+        ensures ready_first { self.old.ready_len > 0 → result ≡ Ok types.session-ReceiveAction.TakeReady }
+    {
+        if self.ready_len > 0 {
+            self.ready_len -= 1;
+            return Ok(ReceiveAction::TakeReady);
+        }
+        if self.failed {
+            return Err(ScheduleError::Failed);
+        }
+        let Some((job_index, timestamp, keyframe)) = self.pop_pending()? else {
+            return Ok(ReceiveAction::Empty);
+        };
+        Ok(ReceiveAction::ReadJob { job_index, timestamp, keyframe })
+    }
+
+    /// Pops the oldest pending job for [`Encoder::flush`].
+    pub fn begin_flush_step(&mut self) -> Result<Option<(usize, u64, bool)>, ScheduleError> {
+        if self.failed {
+            return Err(ScheduleError::Failed);
+        }
+        self.pop_pending()
+    }
+
+    fn pop_pending(&mut self) -> Result<Option<(usize, u64, bool)>, ScheduleError> {
+        if self.pending_len == 0 {
+            return Ok(None);
+        }
+        let job_index = self.pending_at(self.pending_head);
+        let JobPhase::Encoding { timestamp, keyframe } = self.jobs[job_index] else {
+            return Err(ScheduleError::Failed);
+        };
+        self.pending_head = if self.pending_head == 0 { 1 } else { 0 };
+        self.pending_len -= 1;
+        Ok(Some((job_index, timestamp, keyframe)))
+    }
+
+    /// Records the outcome of reading back a pending job in `receive`.
+    /// `idle` is true only if the encode fence wait completed.
+    pub fn finish_read(&mut self, index: usize, idle: bool, ok: bool) {
+        if idle && index < 2 {
+            self.jobs[index] = JobPhase::Idle;
+        }
+        if !ok {
+            self.failed = true;
+        }
+    }
+
+    /// Records the outcome of reading back a pending job during `flush`.
+    /// `idle` is true only if the encode fence wait completed.
+    pub fn finish_flush_step(&mut self, index: usize, idle: bool, ok: bool) {
+        if idle && index < 2 {
+            self.jobs[index] = JobPhase::Idle;
+        }
+        if ok {
+            if self.pending_len + self.ready_len < MAX_IN_FLIGHT {
+                self.ready_len += 1;
+            }
+        } else {
+            self.failed = true;
+        }
+    }
+
+    pub fn mark_failed(&mut self)
+        ensures { self.new.failed ≡ true }
+    {
+        self.failed = true;
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum FeedbackError {
+    Status(i32),
+    OutOfBounds,
+    ExceedsAddressSpace,
+}
+
+/// Validates encode query feedback status and bitstream range against the host slice limit.
+pub fn check_encode_feedback(
+    offset: u32,
+    size: u32,
+    status: i32,
+    complete_status: i32,
+    buffer_size: u64,
+    limit: u64,
+) -> Result<(u64, usize), FeedbackError>
+    ensures { (it : _) → result ≡ Ok it → (status ≡ complete_status) × (0 < size) × (it.0 ≡ offset) }
+{
+    if status != complete_status {
+        return Err(FeedbackError::Status(status));
+    }
+    let off = offset as u64;
+    let len = check_mapping(off, size as u64, buffer_size, limit).map_err(|e| match e {
+        MappingError::OutOfBounds => FeedbackError::OutOfBounds,
+        MappingError::ExceedsAddressSpace => FeedbackError::ExceedsAddressSpace,
+    })?;
+    Ok((off, len))
+}
+
+/// Ownership state of an imported external image.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum HandoffPhase {
+    Idle,
+    Acquired,
+    Releasing,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum HandoffError {
+    AlreadyAcquired,
+    NotAcquired,
+    TimelineRequired,
+    TimelineUnexpected,
+    TimelineNotMonotonic(u64),
+    HandoffNotOrdered,
+}
+
+/// Portable ownership and monotonic timeline state of [`ImportedImage`].
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct HandoffState {
+    pub phase: HandoffPhase,
+    pub has_timeline: bool,
+    pub last: u64,
+}
+
+impl HandoffState {
+    pub fn new(has_timeline: bool) -> Self
+        ensures { (result.phase ≡ types.session-HandoffPhase.Idle) × (result.last ≡ 0) }
+    {
+        Self { phase: HandoffPhase::Idle, has_timeline, last: 0 }
+    }
+
+    /// Validates an `encode_external` handoff pair `(ready, complete)`.
+    pub fn check_pair(ready: u64, complete: u64) -> Result<(), HandoffError>
+        ensures { result ≡ Ok tt → ready < complete }
+    {
+        if complete <= ready {
+            Err(HandoffError::HandoffNotOrdered)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_point(&self, value: Option<u64>) -> Result<Option<u64>, HandoffError>
+        ensures { (v : _) → result ≡ Ok (Some v) → self.now.last < v }
+    {
+        match (self.has_timeline, value) {
+            (false, None) => Ok(None),
+            (true, Some(v)) => {
+                if v > self.last {
+                    Ok(Some(v))
+                } else {
+                    Err(HandoffError::TimelineNotMonotonic(self.last))
+                }
+            }
+            (false, Some(_)) => Err(HandoffError::TimelineUnexpected),
+            (true, None) => Err(HandoffError::TimelineRequired),
+        }
+    }
+
+    /// Validates an acquire request without changing state. Returns `(needs_wait_release, wait_value)`.
+    pub fn plan_acquire(&self, ready: Option<u64>) -> Result<(bool, Option<u64>), HandoffError>
+        ensures { (it : _) → result ≡ Ok it → self.now.phase ≢ types.session-HandoffPhase.Acquired }
+    {
+        if self.phase == HandoffPhase::Acquired {
+            return Err(HandoffError::AlreadyAcquired);
+        }
+        let wait = self.check_point(ready)?;
+        Ok((self.phase == HandoffPhase::Releasing, wait))
+    }
+
+    pub fn commit_wait_release(&mut self) {
+        if self.phase == HandoffPhase::Releasing {
+            self.phase = HandoffPhase::Idle;
+        }
+    }
+
+    pub fn commit_acquire(&mut self, ready: Option<u64>)
+        ensures { self.new.phase ≡ types.session-HandoffPhase.Acquired }
+    {
+        if let Some(v) = ready {
+            self.last = v;
+        }
+        self.phase = HandoffPhase::Acquired;
+    }
+
+    /// Validates a release request without changing state. Returns `signal_value`.
+    pub fn plan_release(&self, complete: Option<u64>) -> Result<Option<u64>, HandoffError>
+        ensures { (it : _) → result ≡ Ok it → self.now.phase ≡ types.session-HandoffPhase.Acquired }
+    {
+        if self.phase != HandoffPhase::Acquired {
+            return Err(HandoffError::NotAcquired);
+        }
+        self.check_point(complete)
+    }
+
+    pub fn commit_release(&mut self, complete: Option<u64>)
+        ensures { self.new.phase ≡ types.session-HandoffPhase.Releasing }
+    {
+        if let Some(v) = complete {
+            self.last = v;
+        }
+        self.phase = HandoffPhase::Releasing;
+    }
+}

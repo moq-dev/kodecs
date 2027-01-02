@@ -35,7 +35,9 @@ C-header build dependencies; or weakening error/Drop GPU fencing.
      across `queue_depth = 1, 2, 4` and choose the measured sweet-spot default
      (documenting latency vs throughput tradeoff; break `0.x` cleanly if
      needed).
-2. **Lift `kodecs-vkvideo` `MAX_IN_FLIGHT = 2` cap (`encoder.rs:61`)**:
+2. **Lift `kodecs-vkvideo` `MAX_IN_FLIGHT = 2` cap (`encoder.rs`, `session.rt`)**:
+   - Generalize the two job slots, pending queue and bounds in the proven
+     `EncoderScheduler` together with the Rust job array.
    - Replace the hardcoded `MAX_IN_FLIGHT = 2` constant with a caller-
      configurable queue depth (bounded only by driver/memory limits, not a
      constant of 2) exercised through the existing pipelined `submit_nv12` +
@@ -64,7 +66,3 @@ C-header build dependencies; or weakening error/Drop GPU fencing.
 ## Hosts
 
 - linux - run `just miri`, `just sanitize`, `just ci`, and live GPU benchmarks (`just nvidia`, `just vaapi`, `just vkvideo` on GPU hosts).
-
-## Related
-
-- [kodecs-vkvideo-core](/quest/m2/hw-portable-cores/kodecs-vkvideo-core.md) - portable Vulkan Video Rattle core

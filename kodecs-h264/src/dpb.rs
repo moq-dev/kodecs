@@ -46,7 +46,7 @@
 use std::fmt;
 
 use crate::api;
-use crate::syntax::{Error, Marking, Mmco, Modification, PicOrderCnt, SliceHeader, SliceType, Sps};
+use crate::syntax::{Error, Marking, Modification, SliceHeader, SliceType, Sps};
 
 #[cfg(test)]
 mod test;
@@ -80,31 +80,13 @@ impl Limits {
 	///
 	/// [`Error::Level`] if a hand-built SPS exceeds what H.264 allows, which no parsed one does.
 	pub fn new(sps: &Sps) -> Result<Self, Error> {
-		if sps.log2_max_frame_num > 16 {
-			return Err(Error::Level);
-		}
-		let restriction = sps.vui.as_ref().and_then(|vui| vui.restriction.as_ref());
-		let references = usize::from(sps.max_num_ref_frames).max(1);
-		let size = restriction.map_or(sps.max_dpb_frames, |it| it.max_dec_frame_buffering);
-		let size = usize::from(size).max(references);
-		if size > MAX_FRAMES {
-			return Err(Error::Level);
-		}
-		// The intra profiles reorder nothing with constraint_set3_flag (E.2.1).
-		let intra = matches!(sps.profile.value(), 44 | 86 | 100 | 110 | 122 | 244) && sps.constraint_flags & 0x10 != 0;
-		let reorder = match restriction {
-			// Output order is decoding order (8.2.1.3).
-			_ if matches!(sps.pic_order_cnt, PicOrderCnt::Decode) => 0,
-			Some(it) => usize::from(it.max_num_reorder_frames),
-			None if intra => 0,
-			None => size,
-		};
+		let (size, references, reorder, max_frame_num, lsb) = api::dpb_limits(sps).map_err(|_| Error::Level)?;
 		Ok(Self {
 			size,
 			references,
-			reorder: reorder.min(size),
-			max_frame_num: 1 << sps.log2_max_frame_num,
-			lsb: matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }),
+			reorder,
+			max_frame_num,
+			lsb,
 		})
 	}
 
@@ -302,11 +284,7 @@ impl<H> Dpb<H> {
 		Frame {
 			frame_num: frame.frame_num,
 			poc: frame.poc,
-			mark: match frame.mark {
-				api::Mark::Unused => Mark::Unused,
-				api::Mark::Short => Mark::Short,
-				api::Mark::Long(index) => Mark::Long(index),
-			},
+			mark: from_mark(frame.mark),
 			waiting: frame.waiting,
 			handle: self.handles[usize::from(frame.slot)].as_ref(),
 		}
@@ -360,7 +338,7 @@ impl<H> Dpb<H> {
 
 	/// Marks the references for the current picture `frame_num`, a reference itself, as its header
 	/// says (8.2.5.1), and returns the mark to [`store`](Self::store) it with. After
-	/// [`Mmco::ForgetAll`], [`flush`](Self::flush) before storing (C.4.4).
+	/// [`crate::Mmco::ForgetAll`], [`flush`](Self::flush) before storing (C.4.4).
 	///
 	/// # Errors
 	///
@@ -385,55 +363,13 @@ impl<H> Dpb<H> {
 
 	fn mark_or_restore(&mut self, frame_num: u32, marking: &Marking, joined: bool) -> Result<Mark, Error> {
 		let before = self.core.copy();
-		let marked = Self::mark_core(&mut self.core, frame_num, marking, joined);
-		if marked.is_err() {
-			*self.core = before;
-		}
-		marked.map_err(error)
-	}
-
-	fn mark_core(core: &mut api::Core, frame_num: u32, marking: &Marking, joined: bool) -> Result<Mark, api::Fault> {
-		let ops = match marking {
-			Marking::Idr(_, long) => {
-				core.mark(frame_num, api::Operation::ForgetAll, joined)?;
-				if !long {
-					return Ok(Mark::Short);
-				}
-				core.mark(frame_num, api::Operation::MaxLong(1), joined)?;
-				return Ok(Mark::Long(0));
+		match self.core.apply_marking(frame_num, marking, joined) {
+			Ok(mark) => Ok(from_mark(mark)),
+			Err(fault) => {
+				*self.core = before;
+				Err(error(fault))
 			}
-			Marking::Sliding => {
-				core.slide(frame_num)?;
-				return Ok(Mark::Short);
-			}
-			Marking::Adaptive(ops) => ops,
-		};
-		// CurrPicNum less the difference (8-39).
-		let number = |difference: u32| i64::from(frame_num) - i64::from(difference) - 1;
-		let mut mark = Mark::Short;
-		for &op in ops {
-			let op = match op {
-				Mmco::ForgetShort(difference) => api::Operation::ForgetShort(number(difference)),
-				Mmco::ForgetLong(index) => api::Operation::ForgetLong(index),
-				Mmco::ShortToLong(difference, index) => api::Operation::ShortToLong(number(difference), index),
-				Mmco::MaxLong(limit) => {
-					if matches!(mark, Mark::Long(index) if index >= limit) {
-						return Err(api::Fault::Range);
-					}
-					api::Operation::MaxLong(limit)
-				}
-				Mmco::ForgetAll => {
-					mark = Mark::Short;
-					api::Operation::ForgetAll
-				}
-				Mmco::CurrentToLong(index) => {
-					mark = Mark::Long(index);
-					api::Operation::CurrentToLong(index)
-				}
-			};
-			core.mark(frame_num, op, joined)?;
 		}
-		Ok(mark)
 	}
 
 	/// Drops the handles of the frames that left.
@@ -519,5 +455,13 @@ fn error(fault: api::Fault) -> Error {
 		api::Fault::Reference => Error::Reference,
 		api::Fault::Range => Error::Range,
 		api::Fault::Order => Error::Order,
+	}
+}
+
+fn from_mark(mark: api::Mark) -> Mark {
+	match mark {
+		api::Mark::Unused => Mark::Unused,
+		api::Mark::Short => Mark::Short,
+		api::Mark::Long(index) => Mark::Long(index),
 	}
 }

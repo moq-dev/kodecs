@@ -1,6 +1,6 @@
 //! Owners of the Vulkan objects a job uses. Whoever holds one drains its work before dropping it.
 
-use crate::{Error, check, device::Inner, unsupported};
+use crate::{Error, api, check, device::Inner, unsupported};
 use ash::vk;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -290,16 +290,16 @@ impl Buffer {
 	///
 	/// The memory is host-visible, and no other mapping of it is live.
 	unsafe fn map(&self, offset: u64, size: u64) -> Result<Mapping<'_>, Error> {
-		if size == 0 || offset.checked_add(size).is_none_or(|end| end > self.size) {
-			return Err(unsupported(format!(
+		// A slice spans at most `isize::MAX` bytes, which a 32-bit host's buffers can exceed.
+		let len = api::check_mapping(offset, size, self.size, isize::MAX as u64).map_err(|error| match error {
+			api::MappingError::OutOfBounds => unsupported(format!(
 				"{size} bytes at {offset} are not within a buffer of {}",
 				self.size
-			)));
-		}
-		// A slice spans at most `isize::MAX` bytes, which a 32-bit host's buffers can exceed.
-		let len = isize::try_from(size)
-			.map_err(|_| unsupported(format!("a mapping of {size} bytes exceeds the address space")))?
-			.unsigned_abs();
+			)),
+			api::MappingError::ExceedsAddressSpace => {
+				unsupported(format!("a mapping of {size} bytes exceeds the address space"))
+			}
+		})?;
 		// SAFETY: the caller's, and the range is not empty and within the buffer's memory.
 		let data = check("map a buffer", unsafe {
 			self.device

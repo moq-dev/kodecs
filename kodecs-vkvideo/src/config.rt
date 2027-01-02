@@ -1,0 +1,407 @@
+//! Configuration validation, codec level selection, capability checks, and addressability guards.
+
+use kodecs_h264::level::MainLevel as AvcLevel;
+use kodecs_h265::ptl::MainLevel as HevcLevel;
+
+/// The most pictures from one IDR picture to the next.
+pub const MAX_GOP: u32 = 4095;
+
+/// Video codec supported by Vulkan Video.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    H265,
+}
+
+/// Configuration validation failures.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ConfigError {
+    Dimensions,
+    Gop,
+    Qp,
+}
+
+/// A selected codec level and its Standard Video index.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Level {
+    pub idc: u8,
+    pub index: u32,
+    pub max_bitrate: u64,
+}
+
+/// Verified H.265 coding tree and transform parameters derived from Vulkan capabilities.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct H265Tools {
+    pub log2_min_cb: u32,
+    pub log2_ctb: u32,
+    pub log2_min_tb: u32,
+    pub log2_max_tb: u32,
+    pub depth_inter: u32,
+    pub depth_intra: u32,
+    pub amp: bool,
+    pub sao: bool,
+    pub temporal_mvp: bool,
+    pub transform_skip: bool,
+    pub cu_qp_delta: bool,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ToolsError {
+    NoBlockSizes,
+    DepthTooShallow,
+}
+
+/// Capabilities reported by the Vulkan physical device for encoding.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct EncodeCaps {
+    pub min_width: u32,
+    pub min_height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub access_width: u32,
+    pub access_height: u32,
+    pub input_width: u32,
+    pub input_height: u32,
+    pub dpb_slots: u32,
+    pub active_references: u32,
+    pub l0_references: u32,
+    pub alignment: u64,
+    pub supports_cbr: bool,
+    pub max_rate_control_layers: u32,
+    pub supports_feedback: bool,
+    pub requires_gop_remaining: bool,
+    pub min_qp: i32,
+    pub max_qp: i32,
+    pub max_bitrate: u64,
+    pub max_level: u32,
+}
+
+/// Encoder request checked against [`EncodeCaps`].
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct EncodeRequest {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub bitrate: u64,
+    pub qp: Option<(u8, u8)>,
+    pub host_limit: u64,
+}
+
+/// Settled session parameters after checking capabilities.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SessionPlan {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub level: Level,
+    pub max_bitrate: u64,
+    pub min_qp: u8,
+    pub max_qp: u8,
+    pub bitstream_size: u64,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SessionSetupError {
+    Extent,
+    NoCbr,
+    NoFeedback,
+    NoReferences,
+    RequiresGopRemaining,
+    DeviceQp,
+    QpOutOfRange(u8, u8),
+    BitrateExceedsDevice,
+    LevelExceedsDevice,
+    BitstreamExceedsHost(u64),
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum MappingError {
+    OutOfBounds,
+    ExceedsAddressSpace,
+}
+
+/// Validates quantizer bounds within 0..=51 with `min <= max`.
+pub fn validate_qp(min: u8, max: u8) -> bool
+    ensures { result ≡ true → (min ≤ max) × (max ≤ 51) }
+{
+    min <= max && max <= 51
+}
+
+/// Validates encoder dimensions and GOP interval.
+pub fn validate_config(width: u32, height: u32, gop: u32) -> Result<(), ConfigError>
+    ensures {
+        result ≡ Ok tt →
+        (0 < width) × (width % 2 ≡ 0) × (0 < height) × (height % 2 ≡ 0)
+        × (0 < gop) × (gop ≤ 4095)
+    }
+{
+    if width == 0 || width % 2 != 0 || height == 0 || height % 2 != 0 {
+        return Err(ConfigError::Dimensions);
+    }
+    if gop == 0 || gop > MAX_GOP {
+        return Err(ConfigError::Gop);
+    }
+    Ok(())
+}
+
+/// The lowest codec level covering coded dimensions, frame rate, and bitrate, up to `max_level`.
+pub fn lowest_level(
+    codec: Codec,
+    coded_width: u32,
+    coded_height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    bitrate: u64,
+    max_level: u32,
+) -> Option<Level>
+    ensures bound { (l : _) → result ≡ Some l → l.index ≤ max_level }
+{
+    let level = match codec {
+        Codec::H264 => {
+            let it = AvcLevel::lowest(coded_width, coded_height, fps_num, fps_den, Some(bitrate), None)?;
+            Level { idc: it.level.value(), index: it.index, max_bitrate: it.max_bitrate }
+        }
+        Codec::H265 => {
+            let it = HevcLevel::lowest(coded_width, coded_height, fps_num, fps_den, Some(bitrate), None)?;
+            Level { idc: it.level_idc, index: it.index, max_bitrate: it.max_bitrate }
+        }
+    };
+    if level.index <= max_level { Some(level) } else { None }
+}
+
+/// Selects the largest coding tree and widest transforms from Vulkan H.265 capability bitmasks.
+/// `ctb_bits`: bit 0 = 16, bit 1 = 32, bit 2 = 64.
+/// `transform_bits`: bit 0 = 4, bit 1 = 8, bit 2 = 16, bit 3 = 32.
+pub fn check_h265_tools(ctb_bits: u32, transform_bits: u32) -> Result<H265Tools, ToolsError>
+    ensures valid {
+        (t : _) → result ≡ Ok t →
+        (3 ≤ t.log2_min_cb) × (t.log2_min_cb ≤ t.log2_ctb) × (t.log2_ctb ≤ 6)
+        × (2 ≤ t.log2_min_tb) × (t.log2_min_tb < t.log2_min_cb)
+        × (t.log2_min_tb ≤ t.log2_max_tb) × (t.log2_max_tb ≤ 5) × (t.log2_max_tb ≤ t.log2_ctb)
+        × (t.depth_inter ≤ t.log2_ctb - t.log2_min_tb)
+        × (t.depth_intra ≤ t.log2_ctb - t.log2_min_tb)
+    }
+{
+    let log2_ctb = if ctb_bits & 4 != 0 {
+        6u32
+    } else if ctb_bits & 2 != 0 {
+        5u32
+    } else if ctb_bits & 1 != 0 {
+        4u32
+    } else {
+        return Err(ToolsError::NoBlockSizes);
+    };
+    let log2_min_tb = if transform_bits & 1 != 0 {
+        2u32
+    } else if transform_bits & 2 != 0 {
+        3u32
+    } else if transform_bits & 4 != 0 {
+        4u32
+    } else if transform_bits & 8 != 0 {
+        5u32
+    } else {
+        return Err(ToolsError::NoBlockSizes);
+    };
+    let raw_max_tb = if transform_bits & 8 != 0 {
+        5u32
+    } else if transform_bits & 4 != 0 {
+        4u32
+    } else if transform_bits & 2 != 0 {
+        3u32
+    } else {
+        2u32
+    };
+    // RADV leaves the SPS as given, yet the RX 9070 codes only at these depths.
+    if log2_ctb < log2_min_tb + 3 {
+        return Err(ToolsError::DepthTooShallow);
+    }
+    // Annex A allows no coding block under 8 samples, nor one as small as the least transform.
+    let log2_min_cb = if log2_min_tb + 1 > 3 { log2_min_tb + 1 } else { 3 };
+    let log2_max_tb = if raw_max_tb < log2_ctb { raw_max_tb } else { log2_ctb };
+    Ok(H265Tools {
+        log2_min_cb,
+        log2_ctb,
+        log2_min_tb,
+        log2_max_tb,
+        depth_inter: 3,
+        depth_intra: 2,
+        amp: false,
+        sao: false,
+        temporal_mvp: false,
+        transform_skip: false,
+        cu_qp_delta: true,
+    })
+}
+
+fn align_axis(visible: u32, min: u32, access: u32, input: u32) -> Option<u32>
+    ensures { (n : _) → result ≡ Some n → (visible ≤ n) × (min ≤ n) × (n % 16 ≡ 0) }
+{
+    let step = access.max(input).max(16).checked_next_multiple_of(16)?;
+    let base = visible.max(min);
+    let aligned = base.checked_next_multiple_of(step)?;
+    if aligned < visible || aligned < min || aligned % 16 != 0 {
+        return None;
+    }
+    Some(aligned)
+}
+
+/// Computes the aligned coded extent and verifies it fits within `[min, max]`.
+pub fn align_coded_extent(
+    visible_width: u32,
+    visible_height: u32,
+    min_width: u32,
+    min_height: u32,
+    max_width: u32,
+    max_height: u32,
+    access_width: u32,
+    access_height: u32,
+    input_width: u32,
+    input_height: u32,
+) -> Option<(u32, u32)>
+    ensures {
+        (e : _) → result ≡ Some e →
+        (visible_width ≤ e.0) × (e.0 ≤ max_width) × (e.0 % 16 ≡ 0)
+        × (visible_height ≤ e.1) × (e.1 ≤ max_height) × (e.1 % 16 ≡ 0)
+    }
+{
+    let w = align_axis(visible_width, min_width, access_width, input_width)?;
+    let h = align_axis(visible_height, min_height, access_height, input_height)?;
+    if w <= max_width && h <= max_height { Some((w, h)) } else { None }
+}
+
+fn clamp_qp(qp: i32) -> u8
+    ensures { result ≤ 51 }
+{
+    if qp < 0 { 0 } else if qp > 51 { 51 } else { qp as u8 }
+}
+
+/// Validates encoder capabilities against the requested configuration and computes the session plan.
+pub fn encode_session_plan(caps: EncodeCaps, req: EncodeRequest) -> Result<SessionPlan, SessionSetupError>
+    ensures bounds {
+        (p : _) → result ≡ Ok p →
+        (p.min_qp ≤ p.max_qp) × (p.max_qp ≤ 51)
+        × (p.bitstream_size ≤ req.host_limit)
+        × (p.max_bitrate ≤ caps.max_bitrate)
+        × (p.max_bitrate ≤ p.level.max_bitrate)
+        × (req.width ≤ p.coded_width) × (p.coded_width ≤ caps.max_width)
+        × (req.height ≤ p.coded_height) × (p.coded_height ≤ caps.max_height)
+    }
+{
+    let (coded_width, coded_height) = align_coded_extent(
+        req.width, req.height,
+        caps.min_width, caps.min_height,
+        caps.max_width, caps.max_height,
+        caps.access_width, caps.access_height,
+        caps.input_width, caps.input_height,
+    ).ok_or(SessionSetupError::Extent)?;
+    if !caps.supports_cbr || caps.max_rate_control_layers < 1 {
+        return Err(SessionSetupError::NoCbr);
+    }
+    if !caps.supports_feedback {
+        return Err(SessionSetupError::NoFeedback);
+    }
+    if caps.dpb_slots < 2 || caps.active_references < 1 || caps.l0_references < 1 {
+        return Err(SessionSetupError::NoReferences);
+    }
+    if caps.requires_gop_remaining {
+        return Err(SessionSetupError::RequiresGopRemaining);
+    }
+    let dev_min = clamp_qp(caps.min_qp);
+    let dev_max = clamp_qp(caps.max_qp);
+    if !validate_qp(dev_min, dev_max) {
+        return Err(SessionSetupError::DeviceQp);
+    }
+    let (min_qp, max_qp) = match req.qp {
+        Some((lo, hi)) => {
+            if !validate_qp(lo, hi) || lo < dev_min || hi > dev_max {
+                return Err(SessionSetupError::QpOutOfRange(dev_min, dev_max));
+            }
+            (lo, hi)
+        }
+        None => (dev_min, dev_max),
+    };
+    if req.bitrate > caps.max_bitrate {
+        return Err(SessionSetupError::BitrateExceedsDevice);
+    }
+    let level = lowest_level(
+        req.codec,
+        coded_width,
+        coded_height,
+        req.fps_num,
+        req.fps_den,
+        req.bitrate,
+        caps.max_level,
+    ).ok_or(SessionSetupError::LevelExceedsDevice)?;
+    let alignment = caps.alignment.max(1);
+    // Twice an uncompressed 4:2:0 picture (width * height * 3 bytes), plus room for headers.
+    let pixels = (coded_width as u64) * (coded_height as u64);
+    let raw_size = pixels.checked_mul(3).and_then(|n| n.checked_add(65_536))
+        .ok_or(SessionSetupError::BitstreamExceedsHost(u64::MAX))?;
+    let bitstream_size = raw_size.checked_next_multiple_of(alignment)
+        .ok_or(SessionSetupError::BitstreamExceedsHost(u64::MAX))?;
+    if bitstream_size > req.host_limit {
+        return Err(SessionSetupError::BitstreamExceedsHost(bitstream_size));
+    }
+    let max_bitrate = caps.max_bitrate.min(level.max_bitrate);
+    Ok(SessionPlan {
+        coded_width,
+        coded_height,
+        level,
+        max_bitrate,
+        min_qp,
+        max_qp,
+        bitstream_size,
+    })
+}
+
+/// Three frames of virtual buffer, starting two thirds full.
+pub fn rate_control_timing(fps_num: u32, fps_den: u32) -> (u32, u32) {
+    if fps_num == 0 {
+        return (u32::MAX, u32::MAX);
+    }
+    let frame_ms_u64 = (1000u64 * (fps_den as u64)).div_ceil(fps_num as u64);
+    let frame_ms = if frame_ms_u64 > u32::MAX as u64 { u32::MAX } else { frame_ms_u64 as u32 };
+    (frame_ms.saturating_mul(3), frame_ms.saturating_mul(2))
+}
+
+/// Checks that `[offset, offset + size)` is non-empty, within `capacity`, and addressable by a host slice (`<= limit`).
+pub fn check_mapping(offset: u64, size: u64, capacity: u64, limit: u64) -> Result<usize, MappingError>
+    ensures { (len : _) → result ≡ Ok len → (0 < size) × (size ≤ limit) × (offset + size ≤ capacity) }
+{
+    if size == 0 {
+        return Err(MappingError::OutOfBounds);
+    }
+    let end = offset.checked_add(size).ok_or(MappingError::OutOfBounds)?;
+    if end > capacity {
+        return Err(MappingError::OutOfBounds);
+    }
+    if size > limit {
+        return Err(MappingError::ExceedsAddressSpace);
+    }
+    let len = usize::try_from(size).map_err(|_| MappingError::ExceedsAddressSpace)?;
+    Ok(len)
+}
+
+/// Rounds a decode bitstream upload length to the driver's alignment and checks host slice addressability.
+pub fn check_upload_size(len: u64, alignment: u64, limit: u64) -> Option<u64>
+    ensures { (n : _) → result ≡ Some n → (0 < n) × (len ≤ n) × (n ≤ limit) }
+{
+    let step = alignment.max(1);
+    let aligned = len.checked_next_multiple_of(step)?;
+    if aligned == 0 || aligned > limit { None } else { Some(aligned) }
+}
+
+/// Whether a Vulkan device matches the verified AMD RX 9070 + Mesa RADV >= 26.3.2 H.265 transform hierarchy.
+pub fn check_h265_verified_driver(vendor_id: u32, device_id: u32, is_mesa_radv: bool, driver_version: u32) -> bool {
+    // VK_MAKE_API_VERSION(0, 26, 3, 2) = (26 << 22) | (3 << 12) | 2
+    let min_version: u32 = (26u32 << 22) | (3u32 << 12) | 2u32;
+    vendor_id == 0x1002 && device_id == 0x7550 && is_mesa_radv && driver_version >= min_version
+}
+
+/// Splits a Linux `dev_t` into `(major, minor)`, as `gnu_dev_major` and `gnu_dev_minor` do.
+pub fn split_dev(dev: u64) -> (i64, i64) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    (major as i64, minor as i64)
+}

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+
+use crate::api;
 /// The matrix between RGB and Y'CbCr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -72,51 +74,41 @@ impl Color {
 		transfer: Transfer::Bt709,
 	};
 
+	/// Converts to the Rattle core's colour representation.
+	pub(crate) fn to_core(self) -> api::Color {
+		api::Color {
+			matrix: match self.matrix {
+				Matrix::Bt601 => api::Matrix::Bt601,
+				Matrix::Bt709 => api::Matrix::Bt709,
+				Matrix::Bt2020 => api::Matrix::Bt2020,
+			},
+			full_range: self.full_range,
+			primaries: match self.primaries {
+				Primaries::Smpte170m => api::Primaries::Smpte170m,
+				Primaries::Bt470bg => api::Primaries::Bt470bg,
+				Primaries::Bt709 => api::Primaries::Bt709,
+				Primaries::Bt2020 => api::Primaries::Bt2020,
+				Primaries::Unspecified => api::Primaries::Unspecified,
+			},
+			transfer: match self.transfer {
+				Transfer::Bt709 => api::Transfer::Bt709,
+				Transfer::Pq => api::Transfer::Pq,
+				Transfer::Hlg => api::Transfer::Hlg,
+				Transfer::Unspecified => api::Transfer::Unspecified,
+			},
+		}
+	}
+
 	/// The `colour_primaries`, `transfer_characteristics`, and `matrix_coefficients` code points.
-	pub(crate) const fn code_points(self) -> (u8, u8, u8) {
-		let primaries = match self.primaries {
-			Primaries::Smpte170m => 6,
-			Primaries::Bt470bg => 5,
-			Primaries::Bt709 => 1,
-			Primaries::Bt2020 => 9,
-			Primaries::Unspecified => 2,
-		};
-		let transfer = match self.transfer {
-			Transfer::Bt709 => 1,
-			Transfer::Pq => 16,
-			Transfer::Hlg => 18,
-			Transfer::Unspecified => 2,
-		};
-		let matrix = match self.matrix {
-			Matrix::Bt601 => 6,
-			Matrix::Bt709 => 1,
-			Matrix::Bt2020 => 9,
-		};
-		(primaries, transfer, matrix)
+	#[cfg(test)]
+	pub(crate) fn code_points(self) -> (u8, u8, u8) {
+		api::code_points(self.to_core())
 	}
 
 	/// The Y, Cb, and Cr rows of the RGB conversion: each output sample is `[r, g, b, offset]`
 	/// dotted with `(R, G, B, 1)`, all on the 0..=255 scale.
 	#[cfg(any(unix, test))]
-	pub(crate) const fn coefficients(self) -> [[f32; 4]; 3] {
-		let (kr, kb) = match self.matrix {
-			Matrix::Bt601 => (0.299, 0.114),
-			Matrix::Bt709 => (0.2126, 0.0722),
-			Matrix::Bt2020 => (0.2627, 0.0593),
-		};
-		let kg = 1.0 - kr - kb;
-		let (luma, chroma, offset) = if self.full_range {
-			(1.0, 1.0, 0.0)
-		} else {
-			(219.0 / 255.0, 224.0 / 255.0, 16.0)
-		};
-		// Cb = (B - Y') / (2 (1 - Kb)) and Cr = (R - Y') / (2 (1 - Kr)), with Y' substituted.
-		let cb = chroma / (2.0 * (1.0 - kb));
-		let cr = chroma / (2.0 * (1.0 - kr));
-		[
-			[luma * kr, luma * kg, luma * kb, offset],
-			[-cb * kr, -cb * kg, cb * (1.0 - kb), 128.0],
-			[cr * (1.0 - kr), -cr * kg, -cr * kb, 128.0],
-		]
+	pub(crate) fn coefficients(self) -> [[f32; 4]; 3] {
+		api::coefficients(self.to_core().matrix, self.full_range)
 	}
 }
