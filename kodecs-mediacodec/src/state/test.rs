@@ -95,7 +95,7 @@ fn a_new_cut_supersedes_an_outstanding_request() {
 	assert!(key.request(false, 9).is_none());
 }
 
-/// Annex B units: each header, then a payload byte.
+/// Frames raw NAL units as Annex B.
 fn units(headers: &[&[u8]]) -> Vec<u8> {
 	headers
 		.iter()
@@ -108,15 +108,32 @@ fn output(state: &mut EncoderState, keyframe: bool, unit: &[u8]) -> Result<Vec<u
 	Ok(frame.payload.to_vec())
 }
 
+// First IDRs and their parameter sets from the parser fixtures
+// idr_64x64_blue_2f.h264 and main_64x64_weightp_8f.h265.
 const H264_AUD: &[u8] = &[0x09, 0x10];
-const H264_SPS: &[u8] = &[0x67, 0x42, 0xc0, 0x1e];
-const H264_PPS: &[u8] = &[0x68, 0xce];
-const H264_IDR: &[u8] = &[0x65, 0x88];
+const H264_SPS: &[u8] = &[
+	0x67, 0x42, 0xc0, 0x0a, 0xdc, 0x42, 0x6c, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0f, 0x03, 0xc4,
+	0x89, 0xe0,
+];
+const H264_PPS: &[u8] = &[0x68, 0xce, 0x0f, 0x2c, 0x80];
+const H264_IDR: &[u8] = &[
+	0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00, 0x0c, 0xc4, 0xc7, 0x00, 0x01, 0x7d, 0x68, 0xe0, 0x00, 0x22, 0x43,
+	0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+];
 const H265_AUD: &[u8] = &[0x46, 0x01, 0x10];
-const H265_VPS: &[u8] = &[0x40, 0x01, 0x0c];
-const H265_SPS: &[u8] = &[0x42, 0x01, 0x01];
-const H265_PPS: &[u8] = &[0x44, 0x01, 0xc1];
-const H265_IDR: &[u8] = &[0x26, 0x01, 0xaf];
+const H265_VPS: &[u8] = &[
+	0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+	0x00, 0x1e, 0x95, 0x90, 0x09,
+];
+const H265_SPS: &[u8] = &[
+	0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0,
+	0x20, 0x81, 0x05, 0x96, 0x56, 0x49, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00,
+	0x0f, 0x04,
+];
+const H265_PPS: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb6, 0x22, 0x40];
+const H265_IDR: &[u8] = &[
+	0x28, 0x01, 0xaf, 0x08, 0x60, 0xf9, 0x29, 0xe3, 0xff, 0xec, 0xb5, 0x95, 0x8b, 0xa0,
+];
 
 #[test]
 fn a_keyframe_without_parameter_sets_gets_them() {
@@ -162,18 +179,94 @@ fn parameter_sets_follow_a_leading_delimiter() {
 	);
 }
 
-/// An SPS or VPS alone does not make a keyframe decodable.
 #[test]
-fn a_keyframe_with_some_parameter_sets_gets_the_rest() {
-	let mut state = EncoderState::new(Codec::H265);
-	state
-		.add_parameter_sets(&units(&[H265_VPS, H265_SPS, H265_PPS]))
-		.unwrap();
-	let unit = units(&[H265_SPS, H265_IDR]);
+fn partial_h264_keyframes_start_a_fresh_parser() {
+	use kodecs_h264::{Parser, Unit};
+
+	for set in [H264_SPS, H264_PPS] {
+		let mut state = EncoderState::new(Codec::H264);
+		state.add_parameter_sets(&units(&[H264_SPS, H264_PPS])).unwrap();
+		let frame = output(&mut state, true, &units(&[H264_AUD, set, H264_IDR])).unwrap();
+		assert_eq!(frame, units(&[H264_AUD, H264_SPS, H264_PPS, H264_IDR]));
+
+		let mut parser = Parser::new(frame.len());
+		let mut rest = frame.as_slice();
+		let mut next = || parser.next(&mut rest).unwrap();
+		assert!(matches!(next(), Some(Unit::Other { .. })));
+		assert!(matches!(next(), Some(Unit::Sps { .. })));
+		assert!(matches!(next(), Some(Unit::Pps { .. })));
+		assert!(matches!(next(), Some(Unit::Slice { .. })));
+		assert!(next().is_none());
+	}
+}
+
+#[test]
+fn partial_h265_keyframes_start_a_fresh_parser() {
+	use kodecs_h265::{Parser, Unit};
+
+	let sets = [H265_VPS, H265_SPS, H265_PPS];
+	for present in 1..7 {
+		let mut state = EncoderState::new(Codec::H265);
+		state.add_parameter_sets(&units(&sets)).unwrap();
+		let mut unit = vec![H265_AUD];
+		for (index, set) in sets.into_iter().enumerate() {
+			if present & (1 << index) != 0 {
+				unit.push(set);
+			}
+		}
+		unit.push(H265_IDR);
+		let frame = output(&mut state, true, &units(&unit)).unwrap();
+		assert_eq!(frame, units(&[H265_AUD, H265_VPS, H265_SPS, H265_PPS, H265_IDR]));
+
+		let mut parser = Parser::new(frame.len());
+		let mut rest = frame.as_slice();
+		let mut next = || parser.next(&mut rest).unwrap();
+		assert!(matches!(next(), Some(Unit::Other { .. })));
+		assert!(matches!(next(), Some(Unit::Vps { .. })));
+		assert!(matches!(next(), Some(Unit::Sps { .. })));
+		assert!(matches!(next(), Some(Unit::Pps { .. })));
+		assert!(matches!(next(), Some(Unit::Slice { .. })));
+		assert!(next().is_none());
+	}
+}
+
+#[test]
+fn repeated_sets_move_before_sei_without_reframing_other_units() {
+	let mut state = EncoderState::new(Codec::H264);
+	let sei = [0, 0, 1, 0x06, 0x80];
+	let idr = [&[0, 0, 1], H264_IDR].concat();
+	let frame = [
+		units(&[H264_AUD, H264_PPS]),
+		sei.to_vec(),
+		units(&[H264_SPS, H264_PPS]),
+		idr.clone(),
+	]
+	.concat();
 	assert_eq!(
-		output(&mut state, true, &unit).unwrap(),
-		[units(&[H265_VPS, H265_SPS, H265_PPS]), unit].concat()
+		output(&mut state, true, &frame).unwrap(),
+		[units(&[H264_AUD, H264_SPS, H264_PPS]), sei.to_vec(), idr].concat()
 	);
+}
+
+#[test]
+fn in_band_sets_replace_stale_config_even_on_the_first_picture() {
+	let mut state = EncoderState::new(Codec::H264);
+	let stale = [0x67, 0x42, 0xc0, 0x1e];
+	state.add_parameter_sets(&units(&[&stale, H264_PPS])).unwrap();
+	let expected = units(&[H264_SPS, H264_PPS, H264_IDR]);
+	assert_eq!(
+		output(&mut state, true, &units(&[H264_SPS, H264_IDR])).unwrap(),
+		expected
+	);
+	assert_eq!(output(&mut state, true, &units(&[H264_IDR])).unwrap(), expected);
+}
+
+#[test]
+fn a_keyframe_cannot_append_leading_junk_to_the_cached_pps() {
+	let mut state = EncoderState::new(Codec::H264);
+	state.add_parameter_sets(&units(&[H264_SPS, H264_PPS])).unwrap();
+	let malformed = [&[0x80][..], IDR].concat();
+	assert!(matches!(output(&mut state, true, &malformed), Err(Error::Codec(_))));
 }
 
 #[test]

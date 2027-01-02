@@ -18,6 +18,7 @@
 //! `ABinderProcess_startThreadPool` from `libbinder_ndk.so` itself. Without them a
 //! codec takes a few pictures and then fails with [`Error::Stuck`].
 
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(unnameable_types)]
 
@@ -259,6 +260,7 @@ pub mod encode;
 
 #[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
+#[expect(unsafe_code, reason = "read the bytes initialized by fill_nv12")]
 pub mod fuzz;
 
 #[cfg(any(target_os = "android", test, feature = "fuzz"))]

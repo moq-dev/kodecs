@@ -36,14 +36,10 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
   `Maintainer (action)` without blocking on `#956` (rejected: inline fix before
   publish; blocking `0.1.0` on `#956`; bundling other unpublished crates).
 
-`kodecs-mediacodec` was verified on a Pixel 8a (`#955`, commit `18ee066c`)
-before `#960` replaced `ndk` with its own layer over `ndk-sys`, which has only
-run on an Android 15 emulator, so run the ignored device tests on the Pixel 8a
-again before publishing (`kodecs-mediacodec/README.md`, "Verified devices"). It is
-not a Rattle crate (no `snek.toml`, excluded from `rattle-package` in
-`quest.toml`), depends only on published crates (`bytes = "1"`,
-`kodecs-h264 = "0.9.0"`, `kodecs-h265 = "0.6.0"`, `ndk-sys = "0.6"`), packages cleanly (`cargo package --list --locked -p kodecs-mediacodec`),
-and is already listed in `llms.txt:43` and `just/invariants.py:28`.
+The `ndk-sys` layer from `#960` passed the ignored H.264 and H.265 device
+tests on a Pixel 8a in [#1041](https://github.com/moq-dev/kodecs/pull/1041).
+Run them again on the landed tree before publishing (`kodecs-mediacodec/README.md`,
+"Verified devices").
 
 1. **Dry-run and publish `0.1.0`**: Run
    `cargo publish --dry-run --locked -p kodecs-mediacodec` and then publish
@@ -75,15 +71,10 @@ and is already listed in `llms.txt:43` and `just/invariants.py:28`.
    - Runs `just semver kodecs-mediacodec`, `nix develop .#demo --command just site-test`,
      and `nix develop --command just ci`, and deletes this quest.
 
-## Required
-
-- [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - fixes `EncoderState::with_parameter_sets` duplication, 32-bit `isize::MAX` FFI checks, and `on_image` null guard before Pixel 8a re-verification and `0.1.0` publish
-
 ## Waiting
 
 - Maintainer (action): connect the Pixel 8a to `fedora` over USB with debugging
-  allowed, once [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md)
-  has landed, so the ignored device tests can run again; verify via
+  allowed so the ignored device tests can run again on the landed tree. Verify via
   `adb devices` on `fedora` listing it as `device`.
 
 ## Hosts

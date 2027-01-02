@@ -77,7 +77,3 @@ Decided 2027-01-01 (maintainer, `/quest-plan` 24h audit):
 ## Hosts
 
 - linux - run `just lint`, `just ci`, Android `clippy`, x86-64 `mir2rs_test_sets` check, and `just rattle-package`.
-
-## Related
-
-- [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - sibling `kodecs-mediacodec` FFI hardening

@@ -9,9 +9,10 @@ are built and tested on every host. On targets other than Android, opening a cod
 ## Encoding
 
 `encode::Encoder` accepts an `I420` picture with explicit strides and emits Annex-B `EncodedFrame`
-values. Set `keyframe` on an input to request a keyframe there. Parameter sets are cached and added to
-a keyframe that arrives without all of them, after its access unit delimiter if it has one. A keyframe
-the device never gave parameter sets for is an error.
+values. Set `keyframe` on an input to request a keyframe there. Each keyframe carries its distinct
+parameter sets in dependency order (VPS for H.265, then SPS and PPS), after any leading access unit
+delimiter. Sets in the keyframe replace cached sets of the same kind. The encoder fills missing
+kinds from the cache and returns `Error::Codec` if any required kind is still missing.
 
 ```rust,no_run
 use std::num::NonZeroU32;
@@ -69,4 +70,5 @@ MediaCodec hardware, so only a run on a device catches a runtime fault in the co
 or `AHardwareBuffer` calls. Run the device tests when you change them.
 
 The device tests need Android hardware. Link them for `aarch64-linux-android` with the NDK's
-`aarch64-linux-android28-clang`, push the test binary with `adb`, and run it with `--ignored`.
+`aarch64-linux-android28-clang`, push the test binary with `adb`, and run it with
+`--include-ignored android::` to cover both the FFI checks and the hardware tests.

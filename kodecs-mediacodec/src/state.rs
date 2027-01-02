@@ -158,7 +158,7 @@ impl TimestampQueue {
 
 /// A NAL unit as far as parameter sets are concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unit {
+pub(crate) enum Unit {
 	/// An access unit delimiter, which only ever comes first.
 	Delimiter,
 	/// A parameter set, by its index in [`SETS`].
@@ -179,7 +179,11 @@ fn required(codec: Codec) -> std::ops::Range<usize> {
 }
 
 /// Visits each NAL unit of an Annex B stream, with where it ends.
-fn visit(codec: Codec, stream: &[u8], mut each: impl FnMut(Unit, &[u8], usize)) -> Result<(), Error> {
+pub(crate) fn visit<'a>(
+	codec: Codec,
+	stream: &'a [u8],
+	mut each: impl FnMut(Unit, &'a [u8], usize),
+) -> Result<(), Error> {
 	let malformed =
 		|error: &dyn std::fmt::Display| Error::Codec(format!("MediaCodec produced a bad Annex B stream: {error}"));
 	match codec {
@@ -227,13 +231,12 @@ pub(crate) fn has_parameter_sets(codec: Codec, unit: &[u8]) -> bool {
 struct ParameterSets {
 	/// The sets of each kind, in the order they came.
 	kinds: [Vec<Bytes>; SETS],
-	/// Kinds that a picture has come since, whose next set replaces them.
+	/// Kinds whose next set starts a new group, replacing the previous one.
 	settled: [bool; SETS],
 }
 
 impl ParameterSets {
-	/// Adds a set. A codec may spread its sets over any number of buffers, but those
-	/// that follow a picture are for a new configuration.
+	/// Adds a set to the current group, which can span several config buffers.
 	fn add(&mut self, kind: usize, set: &[u8]) {
 		if std::mem::take(&mut self.settled[kind]) {
 			self.kinds[kind].clear();
@@ -296,44 +299,76 @@ impl EncoderState {
 		})
 	}
 
-	/// Adds the cached parameter sets to a keyframe that lacks any, behind the
-	/// delimiter that has to come first.
+	/// Emits the merged parameter sets in dependency order, after any leading delimiter.
 	fn with_parameter_sets(&mut self, unit: Bytes) -> Result<Bytes, Error> {
-		let (mut found, mut first, mut start) = ([false; SETS], true, 0);
+		// The splitter skips junk before the first start code. Moving that junk
+		// behind the parameter sets would append it to the final PPS.
+		let zeros = unit.iter().take_while(|&&byte| byte == 0).count();
+		if zeros < 2 || unit.get(zeros) != Some(&1) {
+			return Err(Error::Codec(
+				"MediaCodec keyframe lacks a leading Annex B start code".into(),
+			));
+		}
+
+		// A splitter stops at 00 00 01. Keep the preceding zero of a four-byte
+		// start code with that code, not with the NAL before it.
+		let before_zeros = |mut at: usize| {
+			while at > 0 && unit[at - 1] == 0 {
+				at -= 1;
+			}
+			at
+		};
+		let mut expected = required(self.codec);
+		let (mut first, mut ordered) = (true, true);
+		let (mut delimiter, mut tail) = (0, 0);
+		let mut between = Vec::new();
+		// In-band sets supersede config buffers of the same kind, even for
+		// the first picture. Keep cached sets only for the missing kinds.
+		self.sets.settled = [true; SETS];
 		visit(self.codec, &unit, |kind, set, end| {
 			match kind {
-				Unit::Delimiter if first => start = end,
+				Unit::Delimiter if first => {
+					delimiter = before_zeros(end);
+					tail = delimiter;
+				}
 				Unit::Set(kind) => {
-					found[kind] = true;
+					ordered &= expected.next() == Some(kind);
 					self.sets.add(kind, set);
+					// Skip the original set and its start code. Keep intervening
+					// non-set NALs (such as SEI) with their original framing.
+					let end = before_zeros(end);
+					let start = before_zeros(end - set.len() - 3);
+					if start > tail {
+						between.push(&unit[tail..start]);
+					}
+					tail = end;
 				}
 				_ => {}
 			}
 			first = false;
 		})?;
-		let required = required(self.codec);
-		if !found[required.clone()].contains(&false) {
+		if ordered && expected.is_empty() && between.is_empty() {
 			return Ok(unit);
 		}
-		let sets = &self.sets.kinds[required];
+		let sets = &self.sets.kinds[required(self.codec)];
 		if sets.iter().any(Vec::is_empty) {
 			return Err(Error::Codec(
 				"MediaCodec produced a keyframe without its parameter sets".into(),
 			));
 		}
 
-		// Zeros before the next start code belong to it, as a unit never ends in one.
-		while start > 0 && unit[start - 1] == 0 {
-			start -= 1;
-		}
 		let sets = sets.iter().flatten();
-		let mut out = BytesMut::with_capacity(unit.len() + sets.clone().map(|set| set.len() + 4).sum::<usize>());
-		out.put_slice(&unit[..start]);
+		let kept = delimiter + between.iter().map(|part| part.len()).sum::<usize>() + (unit.len() - tail);
+		let mut out = BytesMut::with_capacity(kept + sets.clone().map(|set| set.len() + 4).sum::<usize>());
+		out.put_slice(&unit[..delimiter]);
 		for set in sets {
 			out.put_slice(&[0, 0, 0, 1]);
 			out.put_slice(set);
 		}
-		out.put_slice(&unit[start..]);
+		for part in between {
+			out.put_slice(part);
+		}
+		out.put_slice(&unit[tail..]);
 		Ok(out.freeze())
 	}
 }

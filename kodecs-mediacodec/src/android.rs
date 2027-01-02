@@ -17,6 +17,7 @@ use crate::picture::{self, Layout, Window};
 use crate::state::{Drained, EncoderState, STUCK, Stall};
 use crate::{Config, DecodedFrame, EncodedFrame, Error, Range, Transfer};
 
+#[expect(unsafe_code, reason = "private NDK boundary")]
 mod ffi;
 
 use ffi::{Acquired, Codec, Dequeued, Format, Image, Input, Output, Reader};
@@ -249,9 +250,6 @@ pub(crate) struct RetainedImage {
 	/// The image's own buffer, valid as long as `image`.
 	buffer: NonNull<c_void>,
 }
-
-// SAFETY: `Image` is `Send`, and `buffer` is only handed out.
-unsafe impl Send for RetainedImage {}
 
 impl RetainedImage {
 	pub(crate) fn as_ptr(&self) -> NonNull<c_void> {
@@ -505,4 +503,5 @@ fn retain(image: Image) -> Result<HardwareFrame, Error> {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "start binder threads and inspect native hardware buffers")]
 mod test;

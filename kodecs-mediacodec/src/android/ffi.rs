@@ -28,6 +28,14 @@ fn owned<T>(handle: *mut T, what: &str) -> Result<NonNull<T>, Error> {
 	NonNull::new(handle).ok_or_else(|| Error::Codec(format!("failed to {what}")))
 }
 
+/// The NDK reports a size_t, but even a byte slice cannot span more than isize::MAX bytes.
+fn check_buffer_len(len: usize) -> Result<(), Error> {
+	if len > isize::MAX as usize {
+		return Err(Error::Codec(format!("MediaCodec buffer of {len} bytes is too large")));
+	}
+	Ok(())
+}
+
 /// Reads one value through an out-pointer, which `read` writes if it succeeds.
 fn get<T: Default>(what: &str, read: impl FnOnce(&mut T) -> sys::media_status_t) -> Result<T, Error> {
 	let mut value = T::default();
@@ -191,6 +199,7 @@ impl Codec {
 		// SAFETY: the handle is live, and `len` is writable.
 		let data = unsafe { sys::AMediaCodec_getInputBuffer(self.0.as_ptr(), input.0, &mut len) };
 		let filled = owned(data, "get an input buffer").and_then(|data| {
+			check_buffer_len(len)?;
 			// SAFETY: the codec gave out `len` bytes that are the client's until the buffer
 			// is queued, which takes `input`. They may be uninitialized.
 			fill(unsafe { std::slice::from_raw_parts_mut(data.as_ptr().cast(), len) })
@@ -249,6 +258,7 @@ impl Codec {
 		// SAFETY: the handle is live, and `len` is writable.
 		let data = unsafe { sys::AMediaCodec_getOutputBuffer(self.0.as_ptr(), output.index, &mut len) };
 		let data = owned(data, "get an output buffer")?;
+		check_buffer_len(len)?;
 		// SAFETY: the codec gave out `len` bytes, which it does not write until the buffer
 		// is released, and that takes `output`.
 		let data = unsafe { std::slice::from_raw_parts(data.as_ptr(), len) };
@@ -427,6 +437,9 @@ impl Drop for Reader {
 }
 
 unsafe extern "C" fn on_image(context: *mut c_void, _: *mut sys::AImageReader) {
+	if context.is_null() {
+		return;
+	}
 	// SAFETY: `Reader::new` registered its `Arrivals`, which outlive the listener and are
 	// only ever shared.
 	let arrivals = unsafe { &*context.cast_const().cast::<Arrivals>() };
@@ -449,6 +462,9 @@ pub(super) struct Image {
 // reader is `Send + Sync`. Not `Sync`: reading a plane may lock the buffer on first
 // use, which the NDK does not document as safe from two threads at once.
 unsafe impl Send for Image {}
+
+// SAFETY: `Image` is `Send`, and `buffer` is only handed out.
+unsafe impl Send for super::RetainedImage {}
 
 impl Image {
 	pub(super) fn width(&self) -> Result<i32, Error> {
@@ -531,3 +547,6 @@ impl Drop for Image {
 		unsafe { sys::AImage_delete(self.handle.as_ptr()) };
 	}
 }
+
+#[cfg(test)]
+mod test;

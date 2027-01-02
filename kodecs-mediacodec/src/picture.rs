@@ -296,4 +296,5 @@ pub(crate) fn read_i420(planes: [Plane<'_>; 3], window: Window) -> Result<Vec<u8
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "read the bytes initialized by fill_nv12")]
 mod test;

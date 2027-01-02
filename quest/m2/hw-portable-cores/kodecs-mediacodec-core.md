@@ -32,10 +32,6 @@ breaking `aarch64-linux-android` cross-compilation.
 
 - linux - run `just rattle-prove`, `just ci` (including `aarch64-linux-android` clippy), `just miri kodecs-mediacodec`, and `just rattle-package kodecs-mediacodec`.
 
-## Required
-
-- [mediacodec-post-960-fixes](/quest/m1/mediacodec-post-960-fixes.md) - lands `m1` fixes in `kodecs-mediacodec` first
-
 ## Related
 
 - [mediacodec-driver](/quest/m3/hw-rattle-drivers/mediacodec-driver.md) - Phase 2 rewrite of `android/*` into Rattle + C NDK shim

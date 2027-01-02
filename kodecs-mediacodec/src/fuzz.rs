@@ -12,7 +12,7 @@ use bytes::Bytes;
 use crate::Codec;
 use crate::encode::I420;
 use crate::picture::{self, Layout, Plane};
-use crate::state::{EncoderState, TimestampQueue, has_parameter_sets};
+use crate::state::{EncoderState, TimestampQueue, Unit, has_parameter_sets, visit};
 
 /// One fuzz target body: it returns whether the input was accepted.
 pub type Target = fn(&[u8]) -> bool;
@@ -185,15 +185,33 @@ fn access_units(input: &mut Input<'_>) -> bool {
 			assert!(keyframe);
 			continue;
 		};
-		if !keyframe || has_parameter_sets(codec, unit) {
+		if !keyframe {
 			assert_eq!(frame.payload, unit);
 			continue;
 		}
 		assert!(has_parameter_sets(codec, &frame.payload));
-		// The sets went in at one place, and the rest is as the device gave it.
-		let start = unit.iter().zip(&frame.payload).take_while(|(a, b)| a == b).count();
-		assert!((0..=start).any(|start| frame.payload.ends_with(&unit[start..])));
-		completed = true;
+		// The encoder may move sets around other NALs, but those must stay in order.
+		let mut original = Vec::new();
+		visit(codec, unit, |kind, nal, _| {
+			if !matches!(kind, Unit::Set(_)) {
+				original.push(nal);
+			}
+		})
+		.unwrap();
+		let mut original = original.into_iter();
+		let mut sets = std::collections::HashSet::new();
+		let mut last = 0;
+		visit(codec, &frame.payload, |kind, nal, _| match kind {
+			Unit::Set(index) => {
+				assert!(index >= last);
+				assert!(sets.insert(nal));
+				last = index;
+			}
+			_ => assert_eq!(original.next(), Some(nal)),
+		})
+		.unwrap();
+		assert!(original.next().is_none());
+		completed |= !has_parameter_sets(codec, unit);
 	}
 	completed
 }
