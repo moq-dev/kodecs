@@ -53,7 +53,20 @@ C-header build dependencies; or weakening error/Drop GPU fencing.
      corrupt DMA-BUF or silently reusing a failed surface); if VA-API offers
      no non-blocking decode-error query, keep `handle.sync()` and record that
      constraint in PR `## Validation`.
-4. **Verification**:
+4. **Converge `kodecs-nvenc`, `kodecs-vaapi`, and `kodecs-vkvideo` encode onto the shared hardware API convention (`0.x` break, `!`)**:
+   - Per the 2027-01-02 orchestrator decision (recorded in
+     [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md)):
+     - Flow: `submit` / `receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>>` / `flush`
+       (avoiding mandatory per-frame `Bytes` allocations on `nvenc`/`vaapi`).
+     - `Encoded`: carries `timestamp: u64` and `keyframe: bool` (plus `input`
+       where returned for buffer reuse — bringing `timestamp: u64` to
+       `kodecs-vaapi` and `kodecs-nvenc`!).
+     - Shared parameter types: `NonZeroU32` bitrate (changing `kodecs-vkvideo`
+       from `NonZeroU64`) and dimensions, `FrameRate` (replacing `nvenc`'s
+       `Framerate` and `vaapi`'s `u32` fps), `keyframe: bool` (retiring `nvenc`'s
+       `Force` enum), and `Range::{Limited, Full}`.
+   - Add a compile-time API shape test in each crate so signatures cannot drift.
+5. **Verification**:
    - Run `just miri kodecs-nvenc`, `just miri kodecs-vaapi`,
      `just miri kodecs-vkvideo`, `just sanitize`, and `just ci`.
    - Run `just nvidia`, `just vaapi`, and `just vkvideo` on hosts with the
@@ -67,6 +80,7 @@ C-header build dependencies; or weakening error/Drop GPU fencing.
 
 ## Related
 
+- [mediafoundation-api-convergence-and-session0](/quest/m2/mediafoundation-api-convergence-and-session0.md) - shared hardware video API convention across all 6 video crates
 - [kodecs-nvenc-core](/quest/m2/hw-portable-cores/kodecs-nvenc-core.md) - portable NVENC/NVDEC Rattle core
 - [kodecs-vaapi-core](/quest/m2/hw-portable-cores/kodecs-vaapi-core.md) - portable VA-API Rattle core
 - [kodecs-vkvideo-core](/quest/m2/hw-portable-cores/kodecs-vkvideo-core.md) - portable Vulkan Video Rattle core

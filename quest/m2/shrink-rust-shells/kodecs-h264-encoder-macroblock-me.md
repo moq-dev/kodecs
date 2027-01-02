@@ -64,5 +64,6 @@ or regressing `BENCHMARKS.md` encode speed or `just compression` BD-rate.
 
 ## Related
 
+- [h264-encode-multicore-scaling](/quest/m2/physics-limits/h264-encode-multicore-scaling.md) - also optimizes `encode/macroblock/high.rs` and `encode/mod.rs`
 - [kodecs-h264-encoder-rows-threads](/quest/m2/shrink-rust-shells/kodecs-h264-encoder-rows-threads.md) - ports `encode/rows.rs` once `mir2rs` supports `std::thread`
 - [kixel-ai/snek#728](https://github.com/kixel-ai/snek/issues/728) - `mir2rs` `noalias`/`inbounds` and hardware SIMD lowering for `codec-simd-mir-ops`

@@ -57,10 +57,10 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      `Debug` impls ship in `snek-v0.4.0` and collide.
 2. **Migrate root `snek.toml` to multi-root `crates = [...]` and targeted `.gitattributes`**:
    - Replace `crates-dir = "rattle"` in root `snek.toml` with
-     `crates = ["rattle/*", "kodecs-*"]`. Audit on `HEAD` confirmed 14 Rattle
-     crates (13 top-level `kodecs-*` + `rattle/rbsp`), 0 nested Rattle crates,
+     `crates = ["rattle/*", "kodecs-*"]`. Verify every Rattle crate across
+     `rattle/*` and `kodecs-*` (17+ crates as `m2/hw-portable-cores/` lands),
      0 `-` -> `_` crate-name collisions, and 0 stray `proofs/`/`specs/`/
-     `lemmas/` directories across the 15 non-Rattle `kodecs-*` directories
+     `lemmas/` directories across non-Rattle `kodecs-*` directories
      (`snek_manifest::is_rattle_part` hashes only `src/**/*.rt` and
      `{specs,lemmas,proofs}/**/*.antt`).
    - Add targeted Rattle-only `.gitattributes` rules alongside
@@ -97,6 +97,18 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
      lets `CARGO_MANIFEST_DIR` override `cwd`), removing `../just/rattle.py`
      from their `rerun-if-changed` lists so `cargo build` no longer needs
      Python.
+   - **Adopt `snek`'s `wasm32 +simd128` right-shift guard (`#1008`, `kixel-ai/snek#910`)**:
+     while updating every Rattle crate's `build.rs`, sync the std-only rustc
+     probe and `cargo::rustc-check-cfg=cfg(mir2rs_wasm_simd128_lshr_ok)` guard
+     from `snek`'s consumer `build.rs` template (zero build dependencies) so
+     affected LLVM 23 / rustc `wasm32 +simd128` builds fail closed instead of
+     silently miscompiling 8/16-bit right shifts; verify plain `wasm32` builds
+     offline, affected `+simd128` refuses cleanly, and passing compilers match
+     interpreter cases.
+   - **Adopt `snek prove --write --stale` (`kixel-ai/snek#875`)** in
+     `just rattle-prove` / `just/rattle.py` to cut cross-crate re-proving churn
+     when shared library crates (`kodecs-h264`, `kodecs-h265`) change, and
+     measure any remaining churn (filing on `kixel-ai/snek#905` only if needed).
    - Update `just/rattle.py`'s `mir/sources.sha256` prefix stripping
      from `rattle/<crate_name>/` to `<crate_dir>/` (e.g., `kodecs-aac/`).
 4. **Re-prove and verify**:
@@ -129,8 +141,12 @@ Decided 2026-12-31 (orchestrator, `/quest-import` triage of
 ## Closes
 
 - [#988](https://github.com/moq-dev/kodecs/issues/988)
+- [#1008](https://github.com/moq-dev/kodecs/issues/1008)
 
 ## Related
+
+- [kixel-ai/snek#910](https://github.com/kixel-ai/snek/pull/910) - `wasm32 +simd128` right-shift guard (`kixel-ai/snek#887`)
+- [kixel-ai/snek#875](https://github.com/kixel-ai/snek/issues/875) - `snek prove --write --stale` for cross-crate re-proving churn
 
 - [kixel-ai/snek#819](https://github.com/kixel-ai/snek/issues/819) - per-crate `release = false` exclusions and semver feature-set selection (implemented by [kixel-ai/snek#859](https://github.com/kixel-ai/snek/pull/859) for `snek-v0.4.0`)
 - [kixel-ai/snek#825](https://github.com/kixel-ai/snek/pull/825) - multi-root `crates = [...]` support in `snek`

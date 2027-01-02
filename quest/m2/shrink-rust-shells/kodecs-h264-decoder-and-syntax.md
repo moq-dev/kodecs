@@ -34,11 +34,14 @@ conformance; or regressing decode speed.
      `decode/transform.rs`, `decode/deblock*.rs`, `decode/intra.rs`) into `.rt`
      so no decode math or lookup tables remain in Rust.
 2. **Move DPB and syntax/builder orchestration into `.rt`**:
-   - Move remaining `dpb.rs` (`Dpb<H>` handle-table glue), `syntax/parser.rs`
-     (parameter-set table and `Parser::next`/`parse`), `syntax/write.rs`
-     (`SpsBuilder`/`PpsBuilder`/`SliceHeaderBuilder`), `syntax/bits.rs`,
-     `syntax/nal.rs`, and `syntax/poc.rs` logic into `.rt`, keeping `lib.rt`
-     updated for library dependents (`kodecs-h264/src/lib.rt`).
+   - Move remaining `dpb.rs` (`Dpb<H>` handle-table glue and `dpb::Limits::new`,
+     which also unblocks moving AVC `describe` into `kodecs-videotoolbox/src/framing.rt`),
+     `syntax/parser.rs` (parameter-set table and `Parser::next`/`parse`),
+     `syntax/write.rs` (`SpsBuilder`/`PpsBuilder`/`SliceHeaderBuilder`),
+     `syntax/bits.rs`, `syntax/nal.rs`, and `syntax/poc.rs` logic into `.rt`,
+     keeping `lib.rt` updated for library dependents (`kodecs-h264/src/lib.rt`).
+   - Certify `("deblock_strength", no_more)` in `kodecs-h264/specs/Allows.antt`
+     if not already added by `#1059`.
    - Keep `kodecs-h264/snek.toml` `avx2 = "leaves"` + `avx2-roots` tuned so
      x86-64 native binary size and `wasm32 +simd128` size stay within
      `scripts/size-budgets.json`.

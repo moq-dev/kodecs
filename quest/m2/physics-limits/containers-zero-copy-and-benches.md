@@ -29,7 +29,18 @@ or duplicating the Rust-shell port quests in `quest/m2/shrink-rust-shells/`.
 2. **Optimize `kodecs-mpegts` hot paths & resolve `#1039`**:
    - Isolate and fix the remaining `+2.77%` `demux[loops_4]` regression from
      `#1039` with hardware counters / `swole inspect` (confirming improvement
-     against pre-`#989` `30610b0a` on both `loops_1` and `loops_4`).
+     against pre-`#989` `30610b0a` on both `loops_1` and `loops_4`). Verified
+     hot-path suspects to measure first:
+     - `packet::frame` (`kodecs-mpegts/src/packet.rt:62-68`) calls
+       `find_byte(0x47, ...)` on every packet even when already synced instead
+       of fast-pathing `if synced && data[offset] == 0x47`.
+     - `health::continuity` (`kodecs-mpegts/src/health.rt:78`) runs a 188-byte
+       `duplicate(last, p)` equality check **before** checking `p[3] & 0x0f == cc`,
+       and `Continuity` embeds `last: [u8; 188]` inline (~196 B/PID in
+       `FxHashMap`) with a 188-byte copy on every payload packet.
+     - Per-packet Rust↔Rattle boundary chatter in `Demux::next()` (including
+       calling `engine::sample` even when `pkt[3] & 0x20 == 0` has no adaptation
+       field; coordinate with `#1057` once cohesive demux lands).
    - Eliminate triple-copy video assembly (`kodecs-mpegts/src/video.rs:106,
      168-169`: PES payload -> `self.tail` -> `self.current` -> freeze). If
      optimizing the two `self.codec.boundary()` calls (`video.rs:129, 155`),

@@ -39,6 +39,27 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
   `semver`, FFI `miri-*` and the fast manifest lint stay in `tier = "gate"`
   (rejected: moving `rattle-package` only; keeping both in the merge queue).
 
+Decided 2027-01-02 (orchestrator, `/quest-plan` audit of `#1026`/`#1050`/`#1051`):
+
+- ✅ **Split hardware-crate Miri tiering by who wrote the `unsafe` (handwritten
+  FFI/callback `unsafe` in `tier = "gate"`, `mir2rs`-only Rattle tests in
+  `tier = "nightly"` + mandatory pre-publish in `.github/workflows/release.yml`),
+  not blindly by crate or width** (rejected: keeping two-width `mir2rs` Miri in
+  `tier = "gate"` across all 9 hardware crates as `m2/hw-portable-cores/` lands,
+  which contradicts `#1020`'s handwritten-`unsafe`-only gate principle).
+  - `kodecs-alsa`: **both widths** stay in `tier = "gate"` (its `armv7` run
+    exercises handwritten FFI with 32-bit C types).
+  - `kodecs-videotoolbox`: **64-bit** stays in `tier = "gate"` (covers
+    handwritten callback `unsafe` in `src/sink.rs:44`), while `armv7` `mir2rs`
+    moves to `tier = "nightly"` + pre-publish.
+  - `kodecs-mediafoundation`: **both widths** move to `tier = "nightly"` +
+    pre-publish (zero Linux FFI compiled on Linux; already omitted from the
+    maintainer's FFI gate list).
+  - `kodecs-v4l`, `kodecs-nvenc`, `kodecs-mediacodec`, `kodecs-vaapi`,
+    `kodecs-vkvideo`, `kodecs-pipewire`: handwritten FFI/mock tests stay in
+    `tier = "gate"`; `mir2rs`-only Rattle tests run in `tier = "nightly"` +
+    pre-publish.
+
 1. **Re-tier `quest.toml` tasks and remove unnecessary `cpu_features`**:
    - Change `tier = "gate"` → `tier = "nightly"` (with `cache = true` so
      deterministic `main` Nightly passes can serve `release-gate` per
@@ -62,16 +83,19 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
      `just ci --tier nightly --all --no-cache --no-phases` (which includes
      every `gate` + `nightly` task).
    - Ensure pre-release verification in `.github/workflows/release.yml` (on
-     untagged release commits before `publish` runs) exercises both
-     `verify-rattle-package` and `miri-rattle-*` for the crates being published,
-     so a regression landed after the last Nightly can never be published to crates.io unchecked.
+     untagged release commits before `publish` runs) **mandatorily** exercises
+     both `verify-rattle-package` and all `miri-rattle-*` / hardware-Rattle
+     nightly Miri suites for the crates being published in the **same PR**
+     (essential while Nightly reliability in `#1003` is being hardened), so a
+     regression landed after the last Nightly can never publish to crates.io
+     unchecked.
 3. **Add fast packaging-manifest lint in `just lint` and update `just/invariants.py`**:
    - In `just/invariants.py` (and `just/invariants_test.py`):
-     - Update `miri_errors()`
-       (`just/invariants.py:162-186`) so FFI `miri-*` tasks require
-       `tier == "gate"` while Rattle `miri-rattle-*` tasks require
-       `tier == "nightly"`, keeping mechanical enforcement that every Rattle
-       crate stays covered by Miri.
+     - Update `miri_errors()` (`just/invariants.py:162-186`) to support the
+       handwritten-FFI (`tier == "gate"`) vs `mir2rs`-only (`tier == "nightly"`)
+       split for hardware crates with `.rt` cores (replacing the one-combined-gate
+       assumption) while keeping mechanical enforcement that every Rattle crate
+       stays covered by Miri.
      - Verify every publishable Rattle crate's `Cargo.toml` `package.include`
        (when present) includes `/snek.toml`, `/mir/rpkg.sha256`, `/specs/**`,
        `/mir/sources.sha256`, and `/proofs/**` when present (coordinate with
@@ -90,6 +114,7 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 
 ## Related
 
+- [fix-nightly-reliability-and-fail-closed-cancel](/quest/m0/fix-nightly-reliability-and-fail-closed-cancel.md) - restores reliable Nightly runs (`#1003`) alongside this PR's mandatory pre-publish gate
 - [scope-release-workflow-and-parallelize-proving](/quest/m1/scope-release-workflow-and-parallelize-proving.md) - moves `Release / verify-rattle-package` off every `main` push to release commits
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
 - [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - optimizes the remaining blocking FFI Miri gates
