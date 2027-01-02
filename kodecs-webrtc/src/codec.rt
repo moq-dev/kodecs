@@ -157,6 +157,15 @@ pub fn trim(codec: Codec, data: &[u8]) -> Result<Option<(usize,usize)>,Error> {
 
 pub fn next_sequence(previous: u16) -> u16 { previous.wrapping_add(1) }
 
+/// Validate the aggregate packetizer budget before any output allocation. The individual
+/// payloads are still borrowed by Rust, while this core owns the hostile count and size rules.
+pub fn packetize_validate(codec: Codec, units: usize, bytes: usize, max_bytes: usize) -> Result<(), Error> {
+    let nal = codec == Codec::H264 || codec == Codec::H265;
+    if units == 0 || (!nal && codec != Codec::Av1 && units != 1) { return Err(Error::Payload); }
+    if bytes > max_bytes { return Err(Error::Limit); }
+    Ok(())
+}
+
 // RFC 6716 sections 3.1 and 3.2. Validate framing without interpreting the coded audio.
 fn opus(payload: &[u8]) -> Result<(), Error> {
     let (&toc, mut data) = payload.split_first().ok_or(Error::Payload)?;

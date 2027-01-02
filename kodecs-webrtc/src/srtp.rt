@@ -206,3 +206,54 @@ impl Window {
         self.seen[(word % 16) as usize] |= 1 << (index % 64);
     }
 }
+
+#[derive(Clone, Copy, Drop)]
+pub struct ReceiverSource { ssrc: u32, rtp: Window, rtcp: Window }
+
+#[derive(Drop)]
+pub struct ReceiverState {
+    sources: Vec<ReceiverSource>,
+    limit: usize,
+}
+
+impl ReceiverState {
+    pub fn new(limit: usize) -> ReceiverState { ReceiverState { sources: Vec::new(), limit } }
+
+    fn source(&self, ssrc: u32) -> Option<usize>
+        ensures some { (at : _) → result ≡ Some at → at < length self.now.sources }
+    {
+        for i in 0..self.sources.len() {
+            if self.sources[i].ssrc == ssrc { return Some(i); }
+        }
+        None
+    }
+
+    pub fn prepare(&self, ssrc: u32, rtcp: bool, sequence: u16, index: u32) -> Result<u64, Error> {
+        let at = self.source(ssrc);
+        if at.is_none() && self.sources.len() >= self.limit { return Err(Error::Limit); }
+        let index = if rtcp { u64::from(index) } else {
+            match at {
+                Some(i) => self.sources[i].rtp.estimate(sequence)?,
+                None => Window::new().estimate(sequence)?,
+            }
+        };
+        if let Some(i) = at {
+            if rtcp { self.sources[i].rtcp.check(index)?; } else { self.sources[i].rtp.check(index)?; }
+        }
+        Ok(index)
+    }
+
+    pub fn commit(&mut self, ssrc: u32, rtcp: bool, index: u64) -> Result<(), Error> {
+        if let Some(i) = self.source(ssrc) {
+            if rtcp { self.sources[i].rtcp.accept(index); } else { self.sources[i].rtp.accept(index); }
+            return Ok(());
+        }
+        if self.sources.len() >= self.limit { return Err(Error::Limit); }
+        if self.sources.try_reserve(1).is_err() { return Err(Error::Allocation); }
+        let mut source = ReceiverSource { ssrc, rtp: Window::new(), rtcp: Window::new() };
+        if rtcp { source.rtcp.accept(index); } else { source.rtp.accept(index); }
+        self.sources.try_push(source).map_err(|_| Error::Allocation)
+    }
+
+    pub fn len(&self) -> usize { self.sources.len() }
+}

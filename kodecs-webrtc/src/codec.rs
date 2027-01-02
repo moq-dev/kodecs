@@ -41,17 +41,14 @@ impl Packetizer {
 		predicted: bool,
 		talkspurt: bool,
 	) -> Result<Vec<CodecPacket>, Error> {
-		let nal = matches!(self.codec, Codec::H264 | Codec::H265);
-		if units.is_empty() || (!nal && self.codec != Codec::Av1 && units.len() != 1) {
-			return Err(Error::Payload);
-		}
-		let mut remaining = self.max_bytes.get();
-		for unit in units {
+		let total = units.iter().try_fold(0usize, |total, unit| {
 			if unit.is_empty() {
 				return Err(Error::Payload);
 			}
-			remaining = remaining.checked_sub(unit.len()).ok_or(Error::Limit)?;
-		}
+			total.checked_add(unit.len()).ok_or(Error::Limit)
+		})?;
+		api::packetize_validate(self.codec, units.len(), total, self.max_bytes.get())?;
+		let nal = matches!(self.codec, Codec::H264 | Codec::H265);
 		let mtu = usize::from(self.mtu.get());
 		let mut packets = Vec::new();
 		let mut i = 0;

@@ -1,15 +1,14 @@
-# [M] Port kodecs-webrtc non-DTLS orchestration (ICE, SRTP state, ring, RTP/RTCP, SDP, STUN) into Rattle
+# [M] Port remaining kodecs-webrtc protocol and session state into Rattle
 
 ## Goal
 
-Move all remaining non-DTLS production Rust logic in `kodecs-webrtc`
-(`ice.rs` 437 LOC, `srtp.rs` 401 LOC non-cipher state/replay/key-derivation
-wiring, `ring.rs` 246 LOC, `rtcp.rs` 202 LOC, `codec.rs` 185 LOC, `rtp.rs`
-159 LOC, `stun.rs` 110 LOC, `sdp.rs` 102 LOC, and the ICE+SRTP state machine
-portion of `session.rs` 571 LOC) into `kodecs-webrtc`'s proven native Rattle
-core (`#![total]`, `#![never_panics]`, `specs/Allows.antt`, zero `unsafe` in
-`.rt`), leaving only DTLS (`dimpl`), X.509/P-256 (`identity.rs`), and cipher
-primitives for
+Complete the remaining non-DTLS state migration in `kodecs-webrtc` after the
+receiver and packetizer core landed in PR #1048. Move the bounded ICE/STUN/SDP
+state, RTP/RTCP and codec validation, and the ICE-to-SRTP session transitions
+into `kodecs-webrtc`'s proven native Rattle core (`#![total]`,
+`#![never_panics]`, `specs/Allows.antt`, zero `unsafe` in `.rt`), leaving only
+DTLS (`dimpl`), X.509/P-256 (`identity.rs`), cipher primitives, and byte-level
+adapters at the Rust boundary for
 [crypto-rind-and-rattle-dtls](/quest/m3/retire-rust-shells/crypto-rind-and-rattle-dtls.md).
 
 Non-goals: replacing `dimpl` DTLS, `p256`/`x509-cert`, or AES-GCM/AES-CTR/HMAC
@@ -20,21 +19,23 @@ breaking `kodecs-webrtc` public semver or `wasm32` compilation without
 
 ## Plan
 
-1. **Move ICE, STUN, SDP, RTP/RTCP, codec, and fanout-ring glue into `.rt`**:
-   - Port remaining state-machine and validation logic in `ice.rs`
-     (credentials, consent timers, candidate pair selection, `IceMux`
-     demuxing), `ring.rs` (`SharedRing` / `ViewerCursor`), `codec.rs`,
-     `rtp.rs`, `rtcp.rs`, `stun.rs`, and `sdp.rs` into `.rt`.
-   - Port `srtp.rs`'s ROC/replay-window, key-slot, and packet-framing state
-     into `.rt`, keeping only the raw AES-CTR/AES-GCM/HMAC-SHA1 cipher calls
-     at the boundary until `crypto-rind-and-rattle-dtls` moves them onto
-     `kixel-ai/rind` / Rattle crypto.
+1. **Move ICE, STUN, SDP, RTP/RTCP, and codec state into `.rt`**:
+   - Port the bounded state-machine and validation logic in `ice.rs`
+     (credentials, consent timers, candidate pair selection, and `IceMux`
+     demuxing), `codec.rs`, `rtp.rs`, `rtcp.rs`, `stun.rs`, and `sdp.rs`.
 2. **Move `session.rs`'s ICE-to-SRTP state machine into `.rt`**:
    - Extract `Session`'s peer-connection phase transitions, deadline selection,
      and transmit/input routing (`session.rs`) into `.rt`, calling `dimpl`
      through a narrow DTLS record I/O trait/boundary so swapping `dimpl` for
      native Rattle DTLS in `m3` is a clean drop-in.
-3. **Verification**:
+3. **Move the fanout ring and the SRTP sender into `.rt`**:
+   - Port `SharedRing` / `ViewerCursor` and `srtp.rs`'s sender source and
+     control bookkeeping. PR #1048 wrapped them in small exports, which added
+     Rust↔Rattle crossings to every packet and slowed fanout and sending, so it
+     left both in Rust. Use one call per packet or batch that covers lookup,
+     sequence, layout and commit together, and keep the fanout and send
+     benchmarks at parity.
+4. **Verification**:
    - Run `just rattle-prove` on Linux and commit refreshed
      `kodecs-webrtc/mir/` records.
    - Run `nix develop --command just ci` (native + `wasm32`), `just interop`

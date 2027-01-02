@@ -2,11 +2,13 @@
 //!
 //! A sender and a receiver each own their key, and a key cannot be copied. So no two senders
 //! share a key by accident, which would repeat nonces.
-use crate::{Error, Extension, SharedRing, ViewerCursor, api, rtp::push};
+use crate::{Error, Extension, SharedRing, ViewerCursor, api};
 use aes::Aes128Enc;
 use aes_gcm::{Aes128Gcm, aead::AeadInOut};
+use api::Sealed;
 pub use api::SrtpProfile;
-use api::{Sealed, Window};
+#[cfg(test)]
+use api::Window;
 use ctr::{
 	Ctr128BE,
 	cipher::{InnerIvInit, StreamCipher, StreamCipherCoreWrapper},
@@ -308,12 +310,6 @@ fn append(out: &mut [u8], at: usize, data: &[u8]) -> Result<usize, Error> {
 	Ok(end)
 }
 
-struct Source {
-	ssrc: u32,
-	rtp: Window,
-	rtcp: Window,
-}
-
 /// Opens the packets of one direction, and refuses any that was altered or came before.
 ///
 /// Only an authentic packet adds a source or moves its window. The sources never go away, so
@@ -323,15 +319,14 @@ pub struct SrtpReceiver {
 	rtp: Keys,
 	rtcp: Keys,
 	identifier: Vec<u8>,
-	sources: Vec<Source>,
-	limit: NonZeroUsize,
+	state: api::ReceiverState,
 }
 
 impl fmt::Debug for SrtpReceiver {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("SrtpReceiver")
 			.field("profile", &self.profile)
-			.field("sources", &self.sources.len())
+			.field("sources", &self.state.len())
 			.finish_non_exhaustive()
 	}
 }
@@ -344,8 +339,7 @@ impl SrtpReceiver {
 			rtp: Keys::derive(&key, false),
 			rtcp: Keys::derive(&key, true),
 			identifier: key.identifier,
-			sources: Vec::new(),
-			limit: max_sources,
+			state: api::ReceiverState::new(max_sources.get()),
 		}
 	}
 
@@ -364,35 +358,16 @@ impl SrtpReceiver {
 		if data[at.mki..at.mki_end] != self.identifier {
 			return Err(Error::Authentication);
 		}
-		let known = self.sources.iter().position(|source| source.ssrc == at.ssrc);
-		if known.is_none() && self.sources.len() >= self.limit.get() {
-			return Err(Error::Limit);
-		}
-		let mut fresh = None;
-		let source = match known {
-			Some(i) => &mut self.sources[i],
-			None => fresh.insert(Source {
-				ssrc: at.ssrc,
-				rtp: Window::new(),
-				rtcp: Window::new(),
-			}),
-		};
-		let (keys, window) = if rtcp {
-			(&self.rtcp, &mut source.rtcp)
-		} else {
-			(&self.rtp, &mut source.rtp)
-		};
 		let index = if rtcp {
-			api::read_word(&data[at.word..at.mki])?.into()
+			api::read_word(&data[at.word..at.mki])?
 		} else {
-			window.estimate(api::sequence(data)?)?
+			0
 		};
-		window.check(index)?;
+		let sequence = if rtcp { 0 } else { api::sequence(data)? };
+		let index = self.state.prepare(at.ssrc, rtcp, sequence, index)?;
+		let keys = if rtcp { &self.rtcp } else { &self.rtp };
 		keys.open(data, &at, index)?;
-		window.accept(index);
-		if let Some(source) = fresh {
-			push(&mut self.sources, source)?;
-		}
+		self.state.commit(at.ssrc, rtcp, index)?;
 		Ok(&data[..at.end])
 	}
 }

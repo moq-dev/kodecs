@@ -1,5 +1,6 @@
 -- Packets are parsed and written without allocating. Descriptions and session tables report a
--- failed allocation, and what the media path asks of them never makes one.
+-- failed allocation. SRTP reports a failed allocation when it first admits a source, then has
+-- an allocation-free steady state for that source.
 mod Allows {𝓁} where
 from Prim.Native.String use String
 from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
@@ -17,4 +18,6 @@ allowances = [
   ("ice::impl-Agent::request", fallible_allocations),
   ("mux::Mux::impl-Drop", fallible_allocations),
   ("mux::impl-Mux::insert", fallible_allocations),
+  ("srtp::ReceiverState::impl-Drop", fallible_allocations),
+  ("srtp::impl-ReceiverState::commit", fallible_allocations),
 ]

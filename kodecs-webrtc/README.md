@@ -70,7 +70,8 @@ renewal are out of scope.
 The wire formats, ring arithmetic, ICE state machine, mux policy, SDP grammar, packet
 demultiplexing, SRTP layout, packet index, nonce and replay window, and the order in which
 a session may connect are native Rattle with checked MIR records, proven to end and never
-panic. STUN, RTP, RTCP and SRTP never allocate, and SDP reports a failed allocation.
+panic. STUN, RTP and RTCP never allocate. SRTP reports a failed allocation when a new source
+is first admitted, then has an allocation-free steady state. SDP reports a failed allocation.
 
 The Rust shell has no `unsafe` code. It supplies owned buffers, codec-specific
 packetization, the `bytes::Bytes` reference-counted payload storage, and the mux's address index.
