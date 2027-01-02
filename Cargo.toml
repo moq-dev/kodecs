@@ -112,6 +112,7 @@ kodecs-rbsp-harness.opt-level = 3
 kodecs-rtmp.opt-level = 1
 kodecs-rtsp.opt-level = 2
 kodecs-srt.opt-level = 2
+kodecs-yuv.opt-level = 3
 opurs.opt-level = 3
 rawzip.opt-level = 3
 zlib-rs.opt-level = 3
