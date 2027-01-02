@@ -1,7 +1,7 @@
 //! Check the SSE2 path even on AVX2 CPUs, in a process of its own, as the choice is process-wide. Only a build with
 //! `--cfg mir2rs_test_sets`, which `just test` makes for this binary, can force it.
 
-#![cfg(all(target_arch = "x86_64", mir2rs_test_sets))]
+#![cfg(mir2rs_test_sets)]
 
 use kodecs_opus::internals::allow_avx2;
 use kodecs_opus_harness::stream::{SPECS, Spec};
@@ -10,6 +10,7 @@ use kodecs_opus_harness::{Implementation, Pattern, Version, decode};
 const REFERENCE: Implementation = Implementation::Libopus(Version::V1_6_1);
 
 #[test]
+#[cfg_attr(not(target_arch = "x86_64"), ignore = "requires x86-64, where the SSE2 path exists")]
 fn sse2_matches_libopus() {
 	assert!(!allow_avx2(false), "the runtime still runs AVX2");
 	std::thread::scope(|scope| {

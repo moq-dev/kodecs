@@ -272,12 +272,32 @@ clippy *crates:
 	# out. It needs neither the NDK nor Xcode: their bindings carry no headers, and a check never links.
 	if ! command -v cygpath > /dev/null; then
 		if selected kodecs-mediacodec; then
-			RUSTFLAGS="-D warnings" cargo check --package=kodecs-mediacodec --target aarch64-linux-android \
-				--lib --tests --all-features --locked
+			cargo clippy --package=kodecs-mediacodec --target aarch64-linux-android \
+				--lib --tests --all-features --locked -- -D warnings
 		fi
 		if selected kodecs-videotoolbox; then
 			RUSTFLAGS="-D warnings" cargo check --package=kodecs-videotoolbox --target aarch64-apple-darwin \
 				--lib --tests --all-features --locked
+		fi
+	fi
+	# On non-x86-64 hosts (including the ARM64 merge queue), `just test` skips running x86-64 SSE2
+	# tests. Cross-check the selected AVX2/SSE2 crates and harnesses with `--cfg mir2rs_test_sets`
+	# in one shared x86-64 Windows GNU clippy pass (no cross C linker needed), and check
+	# `kodecs-opus-harness`'s `sse2` test natively since its build script compiles C libopus for
+	# the host target.
+	if ! command -v cygpath > /dev/null && [[ $(uname -m) != x86_64 ]]; then
+		mir2rs_x86=()
+		for crate in kodecs-aac kodecs-aac-harness kodecs-aec kodecs-h264 kodecs-h264-harness \
+			kodecs-h265 kodecs-opus kodecs-yuv; do
+			if selected "$crate"; then mir2rs_x86+=(--package="$crate"); fi
+		done
+		if [ ${#mir2rs_x86[@]} -gt 0 ]; then
+			RUSTFLAGS="--cfg mir2rs_test_sets" cargo clippy "${mir2rs_x86[@]}" \
+				--target x86_64-pc-windows-gnu --lib --tests --examples --all-features --locked -- -D warnings
+		fi
+		if selected kodecs-opus-harness; then
+			RUSTFLAGS="--cfg mir2rs_test_sets" cargo clippy --package=kodecs-opus-harness \
+				--test=sse2 --locked -- -D warnings
 		fi
 	fi
 	# kodecs-h264's syntax alone, as kodecs-mpegts takes it, which the workspace's feature
@@ -399,9 +419,12 @@ reference-h265:
 		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
 		cargo test -p kodecs-h264-reference --test h265_decode --test h265_differential --locked
-		# Only this build can force SSE2 on a CPU that has AVX2.
+		# Only this build can force SSE2 on a CPU that has AVX2. On non-x86-64 hosts (including the
+		# ARM64 merge queue), still clippy-check `h265_sse2` so it cannot bitrot until Nightly.
 		if [[ $(uname -m) == x86_64 ]]; then
 			RUSTFLAGS="--cfg mir2rs_test_sets -D warnings" cargo test -p kodecs-h264-reference --test h265_sse2 --locked
+		else
+			RUSTFLAGS="--cfg mir2rs_test_sets" cargo clippy -p kodecs-h264-reference --test h265_sse2 --locked -- -D warnings
 		fi
 	'
 

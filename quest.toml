@@ -89,7 +89,7 @@ phase = "fast"
 paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml", "site/wasm/"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 # just/invariants.py also reads every manifest and Rust source, the demo's included.
-inputs = [".github/", ".release-plz.toml", "demo/", "quest.toml", "just/invariants.py", "just/invariants_test.py", "just/rattle.py", "just/rattle_test.py"]
+inputs = [".github/", ".release-plz.toml", "demo/", "quest.toml", "just/gate.just", "just/invariants.py", "just/invariants_test.py", "just/rattle.py", "just/rattle_test.py"]
 run = "just lint"
 
 [tests.clippy]

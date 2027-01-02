@@ -21,7 +21,17 @@ UNCERTIFIED = {
 ZERO_ALLOC = {"kodecs-aac", "kodecs-aec", "kodecs-alsa", "kodecs-flv", "kodecs-mediafoundation", "kodecs-nvenc", "kodecs-v4l", "kodecs-vaapi"}
 
 # Rattle crates that allocate only in the items they name, so their root entry stays no_more.
-ROOT_NO_MORE = {"kodecs-opus", "kodecs-pipewire", "kodecs-videotoolbox", "kodecs-vkvideo", "kodecs-yuv", "rattle/rbsp"}
+ROOT_NO_MORE = {
+    "kodecs-mediacodec",
+    "kodecs-mpegts",
+    "kodecs-opus",
+    "kodecs-pipewire",
+    "kodecs-videotoolbox",
+    "kodecs-vkvideo",
+    "kodecs-webrtc",
+    "kodecs-yuv",
+    "rattle/rbsp",
+}
 
 # Handwritten `unsafe` left in pure crates. The scan reads every source, so it needs no
 # `forbid(unsafe_code)` on each module, and sees code that `cfg` leaves out of a build.
@@ -60,16 +70,25 @@ ALLOWS = re.compile(
     re.VERBOSE,
 )
 
-# A fallible allocation whose failure `_` discards, in masked source.
-SWALLOW = re.compile(
-    r"(?:\blet\s+_\s*(?::[^=;]*)?|\b_\s*)=(?![=>])[^;]*?\btry_"
-    r"(?:push|push_str|reserve|reserve_exact|extend|extend_from_slice|extend_from_copies|append|insert"
-    r"|resize|clone|with_capacity)\b"
+# A fallible allocation call whose failure must be checked or propagated, in masked Rattle source.
+FALLIBLE_ALLOC = re.compile(
+    r"\b(?:try_(?:push|push_str|reserve|reserve_exact|extend|extend_from_slice|extend_from_copies"
+    r"|append|insert|resize|clone|with_capacity|new|from_elem|put)|error::(?:push|extend))\s*(?:::<[^<>]*>\s*)?\("
 )
 
-# A Rust test file, and the attribute on test code elsewhere.
+# A statement prefix that discards its RHS into `_` or a named `_foo` binding.
+DISCARD_LHS = re.compile(
+    r"(?:\blet\s+(?:mut\s+)?_\w*\s*(?::(?:[^=;]|\[[^\]]*\])*)?|\b_\s*)=(?![=>])"
+)
+
+# `use ...::error::{..., push, extend, ...}` or `use ...::error::push`.
+ERROR_IMPORT = re.compile(
+    r"\buse\s+(?:[\w]+::)*error::(?:(?P<one>push|extend)(?:\s+as\s+(?P<alias>\w+))?\b|\{(?P<list>[^}]*)\})"
+)
+
+# A Rust test file, and the start of a `#[cfg(...)]` attribute.
 TEST_FILE = re.compile(r"(?:.*/)?tests?(?:\.rs|/.*)")
-CFG_TEST = re.compile(r"\#\[cfg\(test\)\]")
+CFG_START = re.compile(r"\#\s*\[\s*cfg\s*\(")
 
 # A generic bound that asserts unwind safety, not an import or an impl's trait.
 UNWIND = re.compile(r"(?<!:)[:+]\s*(?:\w+::)*RefUnwindSafe\b")
@@ -140,23 +159,299 @@ def allows_errors(crate, source):
         yield 'keep the root entry ("", no_more)'
 
 
+def skip_balanced(code, start):
+    """Index right after the closing delimiter matching `code[start]`, or `len(code)`."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = [pairs[code[start]]]
+    pos = start + 1
+    while pos < len(code) and stack:
+        ch = code[pos]
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch == stack[-1]:
+            stack.pop()
+        pos += 1
+    return pos
+
+
+def imported_error_allocs(code):
+    """Bare names imported from an `error` module for `push` or `extend`."""
+    names = set()
+    for match in ERROR_IMPORT.finditer(code):
+        if match["one"]:
+            names.add(match["alias"] or match["one"])
+        else:
+            for item in match["list"].split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                parts = re.split(r"\s+as\s+", item, maxsplit=1)
+                if parts[0] in ("push", "extend"):
+                    names.add(parts[1].strip() if len(parts) == 2 else parts[0])
+    return names
+
+
+def fallible_alloc_calls(code):
+    """Matches of fallible allocation calls in masked Rattle source, including imported `error::{push, extend}`."""
+    matches = list(FALLIBLE_ALLOC.finditer(code))
+    imported = imported_error_allocs(code)
+    if imported:
+        pattern = re.compile(
+            r"\b(?:" + "|".join(re.escape(name) for name in sorted(imported)) + r")\s*(?:::<[^<>]*>\s*)?\("
+        )
+        for match in pattern.finditer(code):
+            prev = match.start() - 1
+            while prev >= 0 and code[prev].isspace():
+                prev -= 1
+            if prev >= 0 and code[prev] in ".:":
+                continue
+            word_end = prev + 1
+            while prev >= 0 and (code[prev].isalnum() or code[prev] == "_"):
+                prev -= 1
+            if code[prev + 1 : word_end] == "fn":
+                continue
+            matches.append(match)
+        matches.sort(key=lambda m: m.start())
+    return matches
+
+
+def discard_rhs_spans(code):
+    """`(lhs_start, rhs_start, rhs_end)` for each `let _... = <rhs>;` or `_ = <rhs>;` in masked source."""
+    spans = []
+    for match in DISCARD_LHS.finditer(code):
+        braces = 0
+        brackets = 0
+        parens = 0
+        rhs_end = len(code)
+        for edge in re.compile(r"[{}()\[\];]").finditer(code, match.end()):
+            ch = edge[0]
+            if ch == "{":
+                braces += 1
+            elif ch == "}":
+                braces -= 1
+                if braces < 0:
+                    rhs_end = edge.start()
+                    break
+            elif ch == "[":
+                brackets += 1
+            elif ch == "]":
+                brackets = max(0, brackets - 1)
+            elif ch == "(":
+                parens += 1
+            elif ch == ")":
+                parens = max(0, parens - 1)
+            elif ch == ";" and braces == 0 and brackets == 0 and parens == 0:
+                rhs_end = edge.start()
+                break
+        spans.append((match.start(), match.end(), rhs_end))
+    return spans
+
+
+def local_expr_start(code, limit, call_start):
+    """Start of the sub-expression immediately enclosing `call_start`, not going before `limit`."""
+    parens = 0
+    brackets = 0
+    braces = 0
+    i = call_start - 1
+    while i >= limit:
+        ch = code[i]
+        if ch == ")":
+            parens += 1
+        elif ch == "(":
+            if parens > 0:
+                parens -= 1
+        elif ch == "]":
+            brackets += 1
+        elif ch == "[":
+            if brackets > 0:
+                brackets -= 1
+        elif ch == "}":
+            braces += 1
+        elif ch == "{":
+            if braces > 0:
+                braces -= 1
+            else:
+                return i + 1
+        elif parens == 0 and brackets == 0 and braces == 0:
+            if ch in ";,":
+                return i + 1
+            if ch == ">" and i > limit and code[i - 1] == "=":
+                return i + 1
+        i -= 1
+    return limit
+
+
+def swallowed_allocations(code):
+    """1-based line numbers of fallible allocations in masked Rattle source whose failure is swallowed."""
+    seen = set()
+    discards = discard_rhs_spans(code)
+    for match in fallible_alloc_calls(code):
+        pos = skip_balanced(code, match.end() - 1)
+        propagated = False
+        swallowed = False
+        while True:
+            while pos < len(code) and code[pos].isspace():
+                pos += 1
+            if pos >= len(code):
+                break
+            if code[pos] == "?":
+                propagated = True
+                break
+            if code[pos] == ".":
+                method = re.match(r"\.\s*(\w+)", code[pos:])
+                if not method:
+                    break
+                name = method.group(1)
+                pos += method.end()
+                while pos < len(code) and code[pos].isspace():
+                    pos += 1
+                if code[pos : pos + 3] == "::<":
+                    depth = 0
+                    pos += 2
+                    while pos < len(code):
+                        if code[pos] == "<":
+                            depth += 1
+                        elif code[pos] == ">":
+                            depth -= 1
+                            if depth == 0:
+                                pos += 1
+                                break
+                        pos += 1
+                    while pos < len(code) and code[pos].isspace():
+                        pos += 1
+                if pos < len(code) and code[pos] == "(":
+                    pos = skip_balanced(code, pos)
+                if name in ("unwrap_or", "unwrap_or_else", "unwrap_or_default"):
+                    swallowed = True
+                    break
+                if name == "ok":
+                    peek = pos
+                    while peek < len(code) and code[peek].isspace():
+                        peek += 1
+                    if peek < len(code) and code[peek] == "?":
+                        propagated = True
+                        break
+                    swallowed = True
+                    break
+                continue
+            break
+
+        if propagated:
+            continue
+        if swallowed:
+            number = code.count("\n", 0, match.start()) + 1
+            if number not in seen:
+                seen.add(number)
+                yield number
+            continue
+
+        # No `?` propagated the Result; check whether an enclosing `let _... =` / `_ =` discards it.
+        enclosing = [span for span in discards if span[1] <= match.start() < span[2]]
+        if not enclosing:
+            continue
+        lhs_start, rhs_start, _ = enclosing[-1]
+        local_prefix = code[local_expr_start(code, rhs_start, match.start()) : match.start()]
+        if re.match(r"\s*(?:(?:match|if)\b|let\s+(?:mut\s+)?[a-zA-Z]\w*\b)", local_prefix):
+            continue
+        number = code.count("\n", 0, lhs_start) + 1
+        if number not in seen:
+            seen.add(number)
+            yield number
+
+
+def is_test_only_cfg(expr):
+    """Whether a `#[cfg(...)]` predicate holds only in test builds."""
+    expr = expr.strip()
+    if expr == "test":
+        return True
+    match = re.fullmatch(r"(all|any)\s*\((.*)\)", expr, re.DOTALL)
+    if not match:
+        return False
+    parts = []
+    depth = 0
+    start = 0
+    inner = match.group(2)
+    for i, ch in enumerate(inner):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            part = inner[start:i].strip()
+            if part:
+                parts.append(part)
+            start = i + 1
+    tail = inner[start:].strip()
+    if tail:
+        parts.append(tail)
+    if match.group(1) == "all":
+        return any(is_test_only_cfg(part) for part in parts)
+    return bool(parts) and all(is_test_only_cfg(part) for part in parts)
+
+
+def cfg_test_ends(code):
+    """End offsets of `#[cfg(test)]` and `#[cfg(all(test, ...))]` attributes in masked source."""
+    for match in CFG_START.finditer(code):
+        paren_close = skip_balanced(code, match.end() - 1)
+        if paren_close > len(code) or code[paren_close - 1] != ")":
+            continue
+        pos = paren_close
+        while pos < len(code) and code[pos].isspace():
+            pos += 1
+        if pos >= len(code) or code[pos] != "]":
+            continue
+        if is_test_only_cfg(code[match.end() : paren_close - 1]):
+            yield pos + 1
+
+
 def test_code(path, code):
     """The parts of a masked Rust source that only a test build compiles."""
     if TEST_FILE.fullmatch(path):
         yield code
         return
-    for match in CFG_TEST.finditer(code):
-        # The item ends at its `;`, or where its first brace closes.
-        depth = 0
-        for edge in re.compile(r"[{};]").finditer(code, match.end()):
-            depth += {"{": 1, "}": -1, ";": 0}[edge[0]]
-            if depth <= 0:
-                yield code[match.end() : edge.end()]
+    for start in cfg_test_ends(code):
+        # The item ends at a top-level `;`, or where its first brace closes.
+        braces = 0
+        brackets = 0
+        parens = 0
+        for edge in re.compile(r"[{}()\[\];]").finditer(code, start):
+            ch = edge[0]
+            if ch == "{":
+                braces += 1
+            elif ch == "}":
+                braces -= 1
+                if braces <= 0 and brackets == 0 and parens == 0:
+                    yield code[start : edge.end()]
+                    break
+            elif ch == "[":
+                brackets += 1
+            elif ch == "]":
+                brackets = max(0, brackets - 1)
+            elif ch == "(":
+                parens += 1
+            elif ch == ")":
+                parens = max(0, parens - 1)
+            elif ch == ";" and braces == 0 and brackets == 0 and parens == 0:
+                yield code[start : edge.end()]
                 break
 
 
-def miri_errors(files, tests):
-    """The Rattle and FFI crates whose Miri gate is missing from quest.toml's tests, or newly there."""
+def miri_crates_default(gate_source):
+    """The default crate list in `just/gate.just`'s `miri-crates` recipe, or None if unparseable."""
+    match = re.search(
+        r"^miri-crates\b[^\n]*\n(?:[ \t]+[^\n]*\n|\n)*?"
+        r"[ \t]+if \[\[ \$# -eq 0 \]\]; then\n"
+        r"[ \t]+set -- (?P<crates>(?:[^\n]*\\\n)*[^\n]*)",
+        gate_source,
+        re.MULTILINE,
+    )
+    if not match:
+        return None
+    return match["crates"].replace("\\\n", " ").split()
+
+
+def miri_errors(files, tests, rbsp_crates=(), gate_source=None):
+    """The Rattle and FFI crates whose Miri gate is missing, missing rbsp paths, or out of sync."""
     gates = {}
     for path in files:
         crate, _, name = path.rpartition("/")
@@ -166,6 +461,7 @@ def miri_errors(files, tests):
             gates[crate] = f"miri-{short}" if FFI.fullmatch(crate) else f"miri-rattle-{short}"
         elif name == "Cargo.toml" and FFI.fullmatch(crate) and not crate.endswith(("-harness", "-reference")):
             gates[crate] = f"miri-{short}"
+    rbsp_set = set(rbsp_crates)
     for crate, gate in sorted(gates.items()):
         task = tests.get(gate, {})
         run = f"just miri kodecs-{crate.rpartition('/')[2].removeprefix('kodecs-')}"
@@ -176,6 +472,28 @@ def miri_errors(files, tests):
         )
         if not gated:
             yield f'{crate}: add a [tests.{gate}] gate on {crate}/ that runs "{run}"'
+        elif crate in rbsp_set and "rattle/rbsp/" not in task.get("paths", []):
+            yield f"{crate}: add rattle/rbsp/ to [tests.{gate}].paths"
+    if gate_source is not None:
+        default_list = miri_crates_default(gate_source)
+        if default_list is None:
+            yield "just/gate.just: could not parse miri-crates default list"
+        else:
+            seen = set()
+            dups = sorted({crate for crate in default_list if crate in seen or seen.add(crate)})
+            for crate in dups:
+                yield f"just/gate.just: duplicate {crate} in miri-crates default list"
+            quest_crates = set()
+            for name, task in tests.items():
+                if name.startswith("miri-") and task.get("tier") == "gate":
+                    run = task.get("run", "")
+                    if run.startswith("just miri "):
+                        quest_crates.add(run.removeprefix("just miri ").strip())
+            default_set = set(default_list)
+            for crate in sorted(quest_crates - default_set):
+                yield f"just/gate.just: add {crate} to miri-crates default list to match quest.toml"
+            for crate in sorted(default_set - quest_crates):
+                yield f"just/gate.just: drop {crate} from miri-crates default list (no [tests.miri-*] gate in quest.toml)"
 
 
 def dependency_specs(table):
@@ -244,6 +562,7 @@ def check(root):
         unit_inputs = package.get("unit_inputs", {})
         rattle_crates = {path.removesuffix("/snek.toml") for path in files
                          if path.startswith("kodecs-") and path.endswith("/snek.toml")}
+        rbsp_crates = set()
         # Their builds need MIR too, so a change to only a dependent must still run the gate.
         for crate in sorted(rattle_dependents(root, rattle_crates)):
             if not any(fnmatchcase(f"{crate}/", path) for path in paths):
@@ -251,9 +570,13 @@ def check(root):
             if crate not in rattle_crates:
                 continue
             manifest = tomllib.loads(read(f"{crate}/snek.toml"))
-            if "rbsp" in manifest.get("deps", []) and "rattle/rbsp/" not in unit_inputs.get(crate, []):
-                errors.append(f"{crate}: add rattle/rbsp/ to [tests.rattle-package.unit_inputs]")
-        errors += miri_errors(files, config["tests"])
+            if "rbsp" in manifest.get("deps", []):
+                rbsp_crates.add(crate)
+                if "rattle/rbsp/" not in unit_inputs.get(crate, []):
+                    errors.append(f"{crate}: add rattle/rbsp/ to [tests.rattle-package.unit_inputs]")
+        gate = root / "just/gate.just"
+        gate_source = gate.read_text(encoding="utf-8") if gate.is_file() else None
+        errors += miri_errors(files, config["tests"], rbsp_crates=rbsp_crates, gate_source=gate_source)
 
     crates = [path.removesuffix("/snek.toml") for path in files if path.endswith("/snek.toml")]
     for crate in crates:
@@ -302,8 +625,7 @@ def check(root):
             except ValueError as error:
                 errors.append(f"{path}: {error}")
                 continue
-            for match in SWALLOW.finditer(code):
-                number = code.count("\n", 0, match.start()) + 1
+            for number in swallowed_allocations(code):
                 errors.append(f"{path}:{number}: report a failed allocation, never discard it")
         elif path.endswith(".rs"):
             source = read(path)
@@ -330,9 +652,15 @@ def check(root):
                     break
                 errors.append(f"{path}:{number(match.start())}: pure crates take no handwritten unsafe")
         elif path.rpartition("/")[2] == "Cargo.toml":
-            for name in dependencies(tomllib.loads(read(path))):
+            manifest = tomllib.loads(read(path))
+            for name in dependencies(manifest):
                 if MOQ.fullmatch(name):
                     errors.append(f"{path}: depends on {name}, but no crate here takes a MoQ crate")
+            crate = path.rpartition("/")[0]
+            if crate and (root / crate / "proofs").is_dir():
+                include = manifest.get("package", {}).get("include")
+                if include is not None and "/proofs/**" not in include:
+                    errors.append(f"{path}: add /proofs/** to package.include")
     for path in sorted(UNSAFE - allowed):
         errors.append(f"{path}: has no unsafe, so drop it from UNSAFE")
     # mir2rs implements it only for the handles whose every field it can tell about.

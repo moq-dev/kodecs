@@ -112,10 +112,12 @@ class Invariants(unittest.TestCase):
         self.write("kodecs-opus/specs/Allows.antt", allows(("", "no_more"), ("a", "fallible_allocations")))
         self.fails("kodecs-aac/specs/Allows.antt: never allocates")
         self.write("kodecs-aac/specs/Allows.antt", allows(("", "no_more")).replace("fallible_allocations, ", ""))
-        for entries in ([("", "fallible_allocations")], [("a", "no_more")],
-                        [("", "no_more"), ("", "fallible_allocations")]):
-            self.write("kodecs-opus/specs/Allows.antt", allows(*entries))
-            self.fails("kodecs-opus/specs/Allows.antt: keep the root entry")
+        for crate in ("kodecs-opus", "kodecs-mpegts", "kodecs-webrtc", "kodecs-mediacodec"):
+            for entries in ([("", "fallible_allocations")], [("a", "no_more")],
+                            [("", "no_more"), ("", "fallible_allocations")]):
+                self.write(f"{crate}/specs/Allows.antt", allows(*entries))
+                self.fails(f"{crate}/specs/Allows.antt: keep the root entry")
+            self.write(f"{crate}/specs/Allows.antt", allows(("", "no_more"), imports="no_more"))
 
     def test_allows_locks_are_stale(self):
         for name in ("snek.toml", "specs/Allows.antt"):
@@ -131,24 +133,67 @@ class Invariants(unittest.TestCase):
             self.write("kodecs-new/Cargo.toml", manifest + include)
             self.fails("kodecs-new/Cargo.toml: add /specs/**")
 
+    def test_proofs_are_packaged(self):
+        manifest = '[package]\nname = "kodecs-new"\n'
+        self.write("kodecs-new/Cargo.toml", manifest + 'include = ["/src/**", "/specs/**"]\n')
+        self.fails()
+        self.write("kodecs-new/proofs/Lib.antt", "")
+        self.fails("kodecs-new/Cargo.toml: add /proofs/**")
+        for include in ("", 'include = ["/src/**", "/specs/**", "/proofs/**"]\n'):
+            self.write("kodecs-new/Cargo.toml", manifest + include)
+            self.fails()
+        # Also enforced for crates without specs/Allows.antt (e.g. uncertified Rattle crates).
+        self.write("kodecs-srt/proofs/Lib.antt", "")
+        self.write("kodecs-srt/Cargo.toml", '[package]\nname = "kodecs-srt"\ninclude = ["/src/**"]\n')
+        self.fails("kodecs-srt/Cargo.toml: add /proofs/**")
+
     def test_discarded_allocation(self):
         self.write(
             "kodecs-new/src/a.rt",
             "// let _ = v.try_push(1);\n/* let _ = v.try_push(1); */\n"
             "let _ = v.try_from(1); v.try_push(1)?;\n"
+            "let _ = v.try_push(1)?;\n"
+            "let _ = f(v.try_clone()?);\n"
+            "let _ = v.try_extend_from_copies(p.get(at..).unwrap_or(&[])).map_err(|_| E)?;\n"
+            "storage.try_reserve_exact(1).ok()?;\n"
+            "let _ = storage.try_push(x).ok()?;\n"
             "let failed = v.try_push(1);\n"
+            "let _ = { let ok = v.try_push(1); handle(ok) };\n"
+            "let _ = match v.try_push(1) { Ok(()) => (), Err(e) => return Err(e) };\n"
+            "let _ = if v.try_push(1).is_err() { return Err(e); };\n"
+            "fn f() -> Result<(), E> { let _ = other(); v.try_push(1) }\n"
             "match v { _ => v.try_push(1)?, }\n"
             'let _ = "try_push(";\n',
         )
         self.fails()
         discards = (
             "let _ = v.try_push(1);",
+            "let _ignored = v.try_push(1);",
+            "let mut _ignored = v.try_clone();",
             "let _=v.try_extend_from_slice(s);",
             "let _ = v\n\t.try_reserve_exact(1);",
             "let _: Result<(), E> = v.try_clone();",
             "_ = v.try_append(w);",
             "let _ = Vec::try_with_capacity(1);",
+            "let _ = Vec::try_new();",
+            "let _ = Vec::try_new::<u8>();",
+            "let _ = Vec::try_from_elem(0, 4);",
+            "let _ = error::push(&mut v, 1);",
+            "let _ = error::extend(&mut v, s);",
+            "let _ = m.try_put(k, v);",
             "let _ = s.try_push_str(t);",
+            "let _ = v.try_push(1).map_err(|_| E);",
+            "let _ = if c { v.try_push(1) } else { Ok(()) };",
+            "let _ = match x { A => v.try_push(1), _ => Ok(()) };",
+            "let _ = { v.try_push(1) };",
+            "let _ = { let buf = [0u8; 4]; v.try_push(1) };",
+            "let _ = opt.map(|x| { v.try_push(x) });",
+            "let _ = foo(if c { 1 } else { 2 }).try_push(1);",
+            "v.try_push(1).ok();",
+            "let _ = v.try_push(1).ok();",
+            "v.try_clone().unwrap_or(Vec::new());",
+            "v.try_clone().unwrap_or_else(|_| Vec::new());",
+            "Vec::try_with_capacity(1).unwrap_or_default();",
         )
         for code in discards:
             self.write("kodecs-new/src/a.rt", f"\n{code}\n")
@@ -156,6 +201,26 @@ class Invariants(unittest.TestCase):
             self.write("kodecs-new/src/a.rt", "")
             self.write("kodecs-new/src/cases.rt", code)
             self.fails()
+        # Imported `crate::error::{push, extend}` helpers, excluding `fn push`/`self.push`.
+        self.write(
+            "kodecs-new/src/a.rt",
+            "use crate::error::{extend, push, Error};\n"
+            "pub fn push(v: &mut Vec<u8>) -> Result<(), Error> {\n"
+            "\tlet _ = other.push(1);\n"
+            "\tif push(v, 1).is_err() { return Err(Error::Oom); }\n"
+            "\textend(v, &[1])?;\n"
+            "\tOk(())\n"
+            "}\n",
+        )
+        self.fails()
+        for code in (
+            "use crate::error::{extend, push};\nlet _ = push(&mut v, 1);\n",
+            "use crate::error::{extend, push};\npush(&mut v, 1).ok();\n",
+            "use crate::error::extend;\nextend(&mut v, s).unwrap_or(());\n",
+            "use crate::error::push as err_push;\nlet _ignored = err_push(&mut v, 1);\n",
+        ):
+            self.write("kodecs-new/src/a.rt", code)
+            self.fails("a.rt:2: report a failed allocation")
 
     def test_miri_gates(self):
         for crate in ("kodecs-alsa", "kodecs-new-harness", "kodecs-new-reference"):
@@ -181,12 +246,38 @@ class Invariants(unittest.TestCase):
         self.write("quest.toml", RATTLE_GATES + MIRI.replace("miri-mediafoundation", "miri-rattle-mediafoundation"))
         self.fails("kodecs-mediafoundation: add a [tests.miri-mediafoundation]")
 
+    def test_miri_crates_sync(self):
+        all_crates = [f"kodecs-{c.removeprefix('kodecs-').removeprefix('rattle/')}" for c in RATTLE]
+        gate = (
+            "miri-crates *crates:\n"
+            "\t#!/usr/bin/env bash\n"
+            "\tset -euo pipefail\n"
+            "\tif [[ $# -eq 0 ]]; then\n"
+            f"\t\tset -- {' '.join(all_crates[:5])} \\\n"
+            f"\t\t\t{' '.join(all_crates[5:])}\n"
+            "\tfi\n"
+        )
+        self.write("quest.toml", RATTLE_GATES + MIRI)
+        self.write("just/gate.just", gate)
+        self.fails()
+        self.write("just/gate.just", gate.replace("kodecs-new", ""))
+        self.fails("just/gate.just: add kodecs-new to miri-crates default list")
+        self.write("just/gate.just", gate.replace("kodecs-new", "kodecs-new kodecs-stale"))
+        self.fails("just/gate.just: drop kodecs-stale from miri-crates default list")
+        self.write("just/gate.just", gate.replace("kodecs-new", "kodecs-new kodecs-new"))
+        self.fails("just/gate.just: duplicate kodecs-new in miri-crates default list")
+        self.write("just/gate.just", "miri-crates *crates:\n\techo nope\n")
+        self.fails("just/gate.just: could not parse miri-crates default list")
+
     def test_ref_unwind_safe(self):
         (self.root / "kodecs-new/src/test.rs").unlink()
         self.fails("kodecs-new: assert in a test")
         for code in (
             f"#[cfg(test)]\n#[test]\nfn a() {{\n{UNWIND}}}\n",
             f"#[cfg(test)]\nmod test {{\nfn b() {{}}\n{UNWIND}}}\n",
+            f"#[cfg(test)]\nfn a(_: [u8; 4]) -> [u8; 4] {{\n{UNWIND}[0; 4]\n}}\n",
+            f"#[cfg(all(test, not(miri)))]\nfn a(_: [u8; 4]) {{\n{UNWIND}}}\n",
+            f'#[cfg(all(feature = "x", test))]\nmod test {{\n{UNWIND}}}\n',
         ):
             self.write("kodecs-new/src/lib.rs", code)
             self.fails()
@@ -194,8 +285,11 @@ class Invariants(unittest.TestCase):
             UNWIND,
             f"// #[cfg(test)]\n{UNWIND}",
             f"#[cfg(test)]\nmod test;\n{UNWIND}",
+            f"#[cfg(test)]\nconst A: [u8; 4] = [0; 4];\n{UNWIND}",
             f"#[cfg(test)]\nmod test {{\nfn b() {{}}\n}}\n{UNWIND}",
             f"#[cfg(test)]\nmod test {{\n// {UNWIND}}}\n",
+            f'#[cfg(any(test, feature = "fuzz"))]\nfn a() {{\n{UNWIND}}}\n',
+            f"#[cfg(all(not(test), unix))]\nfn a() {{\n{UNWIND}}}\n",
             "#[cfg(test)]\nmod test {\nuse std::panic::RefUnwindSafe;\nimpl RefUnwindSafe for A {}\n}\n",
         ):
             self.write("kodecs-new/src/lib.rs", code)
@@ -246,9 +340,13 @@ class Invariants(unittest.TestCase):
         self.fails("moq-mux", "moq-net", "hang")
 
     def test_rattle_gate_scoping(self):
+        miri_with_rbsp = MIRI.replace(
+            'paths = ["kodecs-new/"]',
+            'paths = ["kodecs-new/", "rattle/rbsp/"]',
+        )
         self.write(
             "quest.toml",
-            f'{RATTLE_GATES}[tests.rattle-package.unit_inputs]\nkodecs-new = ["rattle/rbsp/"]\n{MIRI}',
+            f'{RATTLE_GATES}[tests.rattle-package.unit_inputs]\nkodecs-new = ["rattle/rbsp/"]\n{miri_with_rbsp}',
         )
         self.write("kodecs-new/snek.toml", 'deps = ["rbsp"]\n')
         self.assertEqual(invariants.check(self.root), [])
@@ -257,7 +355,11 @@ class Invariants(unittest.TestCase):
             f"[tests.rattle]\npaths = {[path for path in RATTLE_PATHS if path != 'kodecs-new/']}\n"
             f"[tests.rattle-package.unit_inputs]\n{MIRI}",
         )
-        self.fails("kodecs-new: add kodecs-new/", "kodecs-new: add rattle/rbsp/")
+        self.fails(
+            "kodecs-new: add kodecs-new/",
+            "kodecs-new: add rattle/rbsp/ to [tests.rattle-package.unit_inputs]",
+            "kodecs-new: add rattle/rbsp/ to [tests.miri-rattle-new].paths",
+        )
 
     def test_rattle_gate_covers_cargo_dependents(self):
         manifests = {

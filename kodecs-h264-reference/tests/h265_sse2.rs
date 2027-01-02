@@ -2,7 +2,7 @@
 //! the whole process's, so this is a test binary of its own. Only a build with
 //! `--cfg mir2rs_test_sets`, which `just reference` makes for it, can force SSE2.
 
-#![cfg(all(target_arch = "x86_64", mir2rs_test_sets))]
+#![cfg(mir2rs_test_sets)]
 
 mod h265_streams;
 
