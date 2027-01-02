@@ -1,8 +1,7 @@
 //! Test support, enabled by the `fuzz` feature: the fuzz target body and its seeds.
 //!
 //! `vkvideo` covers what the crate reads that it did not write: the parameter sets a driver returns,
-//! which it may have rewritten, and the planes of an NV12 frame, whose strides and lengths are the
-//! caller's.
+//! which it may have rewritten, Annex B decode streams, and caller-supplied NV12 planes.
 //!
 //! The body lives here rather than in `fuzz/fuzz_targets/` so the tests replay it on stable, and
 //! so it can reach crate-private state. It tracks the crate's internals, so it can change in any
@@ -44,7 +43,11 @@ pub fn vkvideo(data: &[u8]) -> bool {
 	let Some((&selector, data)) = data.split_first() else {
 		return false;
 	};
-	match selector % 5 {
+	match selector % if cfg!(unix) { 7 } else { 5 } {
+		#[cfg(unix)]
+		5 => crate::mock::fuzz_decode(Codec::H264, data),
+		#[cfg(unix)]
+		6 => crate::mock::fuzz_decode(Codec::H265, data),
 		0 => returned(Codec::H264, data),
 		1 => returned(Codec::H265, data),
 		2 => rewritten(Codec::H264, data),
@@ -195,15 +198,25 @@ pub fn seeds() -> Vec<Seed> {
 	let size = [(VISIBLE.0 / 2 - 1) as u8, (VISIBLE.1 / 2 - 1) as u8, 26, 14];
 	// 4x4 samples, padded by 2 and 4, in strides of 5 and 6 whose last rows stop short.
 	let frame: Vec<u8> = [1, 1, 1, 2, 5, 6, 170, 0].into_iter().chain(0..30).collect();
-	let inputs: [(u8, Vec<u8>); 5] = [
+	let inputs = [
 		(0, sets(Codec::H264)),
 		(1, sets(Codec::H265)),
 		(2, size.to_vec()),
 		(3, size.to_vec()),
 		(4, frame),
 	];
+	let inputs = inputs.into_iter();
+	#[cfg(unix)]
+	let inputs = inputs.chain([(5, Codec::H264), (6, Codec::H265)].map(|(id, codec)| {
+		let mut stream = vec![id - 5];
+		for n in 0..3 {
+			let picture = decode_unit(codec, n);
+			stream.extend_from_slice(&(picture.len() as u16).to_le_bytes());
+			stream.extend(picture);
+		}
+		(id, stream)
+	}));
 	inputs
-		.into_iter()
 		.map(|(selector, data)| Seed {
 			target: "vkvideo",
 			data: [vec![selector], data].concat(),
@@ -213,3 +226,55 @@ pub fn seeds() -> Vec<Seed> {
 
 #[cfg(test)]
 mod test;
+
+/// A cropped IDR or P picture. The mock driver reads headers, so a single byte stands
+/// in for the entropy-coded slice data.
+#[cfg(unix)]
+pub(crate) fn decode_unit(codec: Codec, number: u32) -> Vec<u8> {
+	let idr = number == 0;
+	let mut bytes = if idr {
+		parameter_sets(codec, (38, 18), (64, 32)).unwrap()
+	} else {
+		Vec::new()
+	};
+	match codec {
+		Codec::H264 => {
+			use kodecs_h264::{NaluHeader, NaluType, SliceHeaderBuilder, SliceType};
+			let (_, Stream::H264(stream)) = stream(codec, (38, 18), (64, 32)).unwrap() else {
+				unreachable!()
+			};
+			let nal = NaluHeader {
+				ref_idc: 3,
+				type_: if idr { NaluType::SliceIdr } else { NaluType::Slice },
+			};
+			let mut builder =
+				SliceHeaderBuilder::new(&stream.sps, &stream.pps, if idr { SliceType::I } else { SliceType::P })
+					.frame_num(number)
+					.pic_order_cnt_lsb(number * 2);
+			if idr {
+				builder = builder.idr_pic_id(0);
+			} else if number == 1 {
+				// One real reference plus two unused active list entries.
+				builder = builder.num_ref_idx_l0_active(3);
+			}
+			builder
+				.build(nal)
+				.unwrap()
+				.write(nal, &stream.sps, &stream.pps, &mut bytes)
+				.unwrap();
+		}
+		Codec::H265 => {
+			use kodecs_h265::{SliceHeaderBuilder, SliceType};
+			let (kind, slice) = if idr { (19, SliceType::I) } else { (1, SliceType::P) };
+			bytes.extend(
+				SliceHeaderBuilder::new(kind, slice, TOOLS)
+					.count(number)
+					.build()
+					.unwrap()
+					.into_bytes(),
+			);
+		}
+	}
+	bytes.push(0xc0);
+	bytes
+}

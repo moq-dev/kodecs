@@ -1,4 +1,7 @@
-//! Runtime-loaded Vulkan Video H.264 and H.265 encoding. [H.265](Codec::H265) requires a verified GPU and driver.
+//! Runtime-loaded Vulkan Video H.264 and H.265 encoding and decoding. [H.265](Codec::H265) encoding requires a verified GPU and driver.
+//!
+//! Use [`Device::open_for`] and a [`Decoder`] per stream to decode Annex B into cropped NV12.
+//! A device can encode and decode different codecs at the same time.
 //!
 //! Open a [`Device`], then an [`Encoder`] on it for each stream. Frames come from CPU NV12 planes,
 //! or on Unix from an RGBA or BGRA image another Vulkan device or DMA-BUF producer exported.
@@ -34,8 +37,11 @@ mod color;
 mod config;
 #[expect(unsafe_code, reason = "Vulkan calls")]
 mod convert;
+#[expect(unsafe_code, reason = "Vulkan decode commands and Standard Video bindings")]
+mod decode;
 #[expect(unsafe_code, reason = "Vulkan calls")]
 mod device;
+pub use decode::{DecodedFrame, Decoder};
 #[expect(unsafe_code, reason = "Vulkan calls")]
 mod encoder;
 #[cfg(unix)]
@@ -56,7 +62,7 @@ pub use encoder::{EncodedFrame, Encoder};
 pub use import::{DmaBufPlane, ExternalImageDesc, ExternalMemory, ImportedImage, PixelFormat, Timeline};
 pub use input::Nv12Frame;
 
-/// An error from configuration, Vulkan setup, or an encode submission.
+/// An error from configuration, Vulkan setup, or a video submission.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -77,6 +83,18 @@ pub enum Error {
 		/// The `VkQueryResultStatusKHR` value.
 		status: i32,
 	},
+	/// The driver reported an unsuccessful decode operation.
+	#[error("Vulkan decode query failed with status {status}")]
+	DecodeStatus {
+		/// The `VkQueryResultStatusKHR` value.
+		status: i32,
+	},
+	/// An access unit or one of its references is invalid.
+	#[error("invalid access unit: {0}")]
+	Bitstream(String),
+	/// Couldn't allocate host memory.
+	#[error("reserve host memory: {0}")]
+	Allocation(#[from] std::collections::TryReserveError),
 	/// A frame does not satisfy the configured dimensions, strides, or handoff.
 	#[error("invalid frame: {0}")]
 	InvalidFrame(String),
@@ -110,7 +128,7 @@ fn check<T>(operation: &'static str, result: Result<T, ash::vk::Result>) -> Resu
 #[doc(hidden)]
 #[expect(unsafe_code, reason = "reads the bytes a copy wrote")]
 pub mod fuzz;
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "fuzz"), unix))]
 #[expect(unsafe_code, reason = "stands in for the Vulkan driver")]
 mod mock;
 #[cfg(test)]

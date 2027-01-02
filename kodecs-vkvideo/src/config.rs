@@ -6,9 +6,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
-	/// H.264/AVC Main profile.
+	/// H.264/AVC. Encodes Main and decodes progressive 8-bit 4:2:0 through High.
 	H264,
-	/// H.265/HEVC Main profile. Transform depths are verified only on AMD RX 9070 (1002:7550)
+	/// H.265/HEVC Main profile. Encoder transform depths are verified only on AMD RX 9070 (1002:7550)
 	/// with Mesa RADV 26.3.2, and accepted there from that version on.
 	H265,
 }

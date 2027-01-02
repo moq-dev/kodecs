@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Runtime-loaded Vulkan Video encoding with cross-vendor H.264 and H.265 on verified AMD RADV hardware"
+description = "Runtime-loaded H.264 and H.265 encoding and decoding with Vulkan Video"
 readme = "README.md"
-keywords = ["vulkan", "vulkan-video", "h264", "h265", "encoder"]
+keywords = ["vulkan", "vulkan-video", "h264", "h265", "video"]
 categories = ["multimedia::encoding", "hardware-support"]
 
 [package.metadata.docs.rs]
@@ -28,6 +28,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 kodecs-h264 = { path = "../kodecs-h264", version = "0.10.0", default-features = false, features = ["decode"] }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.7.0", features = ["decode"] }
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

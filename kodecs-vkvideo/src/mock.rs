@@ -17,6 +17,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::os::fd::{FromRawFd, OwnedFd};
 
+#[cfg(test)]
 mod test;
 
 const COMPUTE: u32 = 0;
@@ -25,7 +26,10 @@ const VIDEO: u32 = 1;
 const IMAGE_BYTES: u64 = 4096;
 /// The only DRM format modifier, which has one plane.
 const LINEAR: u64 = 0;
-const EXTENSIONS: [&CStr; 9] = [
+const EXTENSIONS: [&CStr; 12] = [
+	ash::khr::video_decode_queue::NAME,
+	ash::khr::video_decode_h264::NAME,
+	ash::khr::video_decode_h265::NAME,
 	ash::khr::video_queue::NAME,
 	ash::khr::video_encode_queue::NAME,
 	ash::khr::video_encode_h264::NAME,
@@ -67,6 +71,17 @@ enum Op {
 	Reset,
 	/// A new bitrate.
 	Rate(u64),
+	Decode {
+		buffer: u64,
+		size: usize,
+		query: u64,
+		slots: (i32, Vec<i32>),
+		offsets: Vec<u32>,
+	},
+	Download {
+		buffer: u64,
+		size: usize,
+	},
 	Encode {
 		buffer: u64,
 		query: u64,
@@ -153,6 +168,12 @@ struct State {
 	granularity: vk::Extent2D,
 	alignment: u64,
 	ctb_sizes: vk::VideoEncodeH265CtbSizeFlagsKHR,
+	decode_caps: vk::VideoDecodeCapabilityFlagsKHR,
+	decode_status: bool,
+	decode_extent: u32,
+	decode_queue: bool,
+	lost_submission: Option<usize>,
+	fail_idle: bool,
 }
 
 /// The driver, until it is dropped.
@@ -178,19 +199,34 @@ impl Mock {
 			granularity: vk::Extent2D { width: 64, height: 16 },
 			alignment: 256,
 			ctb_sizes: vk::VideoEncodeH265CtbSizeFlagsKHR::TYPE_64,
+			decode_caps: vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT,
+			decode_status: true,
+			decode_extent: 4096,
+			decode_queue: true,
+			lost_submission: None,
+			fail_idle: false,
 		};
 		assert!(STATE.replace(Some(state)).is_none(), "one driver to a thread");
 		Self
 	}
 
+	pub(crate) fn decoder(&self, codec: Codec) -> Result<crate::Decoder, Error> {
+		// SAFETY: the driver's functions have the types their names promise.
+		let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }) };
+		let device = Device::with_entry(entry, &DeviceSelect::Auto, &[], &[codec])?;
+		crate::Decoder::new(&device, codec)
+	}
+
+	#[cfg(test)]
 	pub(crate) fn open(&self, codec: Codec) -> Result<Device, Error> {
 		self.open_codecs(&[codec])
 	}
 
+	#[cfg(test)]
 	fn open_codecs(&self, codecs: &[Codec]) -> Result<Device, Error> {
 		// SAFETY: the driver's functions have the types their names promise.
 		let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }) };
-		Device::with_entry(entry, &DeviceSelect::Auto, codecs)
+		Device::with_entry(entry, &DeviceSelect::Auto, codecs, &[])
 	}
 }
 
@@ -249,10 +285,15 @@ impl State {
 	fn assert_idle(&self, raw: u64) {
 		let busy = self.submissions.iter().any(|it| !it.done && it.uses.contains(&raw));
 		assert!(!busy, "pending work uses this {}", self.objects[&raw].kind);
+		assert!(
+			!matches!(self.objects[&raw].data, Data::Fence(Fence::Pending)),
+			"pending fence signal"
+		);
 	}
 
 	fn destroy(&mut self, raw: u64, kind: &'static str) {
 		if raw == 0 {
+			assert_ne!(kind, "VideoSessionParametersKHR", "null destroy crashes RADV 26.3.2");
 			return;
 		}
 		assert_eq!(self.object(raw).kind, kind);
@@ -316,28 +357,33 @@ impl State {
 	}
 
 	/// Finishes only what must have run for a submission to have.
-	fn finish(&mut self, last: usize) {
+	fn finish(&mut self, last: usize, fences: bool) {
 		let queue = self.submissions[last].queue;
 		for index in 0..=last {
-			if self.submissions[index].done || self.submissions[index].queue != queue {
+			if self.submissions[index].queue != queue {
 				continue;
 			}
-			// An imported timeline's producer signals what the crate waits for.
-			if let Some(wait) = self.submissions[index].wait
-				&& !matches!(self.object(wait.0).data, Data::Semaphore { fd: Some(_) })
-			{
-				let other = self.signaller(wait).expect("nothing signals the semaphore");
-				self.finish(other);
+			if !self.submissions[index].done {
+				// An imported timeline's producer signals what the crate waits for.
+				if let Some(wait) = self.submissions[index].wait
+					&& !matches!(self.object(wait.0).data, Data::Semaphore { fd: Some(_) })
+				{
+					let other = self.signaller(wait).expect("nothing signals the semaphore");
+					self.finish(other, false);
+				}
+				for op in self.submissions[index].ops.clone() {
+					self.run(&op);
+					self.log.push(op);
+				}
+				self.submissions[index].done = true;
 			}
-			for op in self.submissions[index].ops.clone() {
-				self.run(&op);
-				self.log.push(op);
-			}
-			let submission = &mut self.submissions[index];
-			submission.done = true;
-			let fence = submission.fence;
-			if fence != 0 {
-				self.object(fence).data = Data::Fence(Fence::Signalled);
+			// A timeline wait can finish all commands while the submission's
+			// subsequent fence signal is still pending.
+			if fences {
+				let fence = std::mem::take(&mut self.submissions[index].fence);
+				if fence != 0 {
+					self.object(fence).data = Data::Fence(Fence::Signalled);
+				}
 			}
 		}
 	}
@@ -356,6 +402,26 @@ impl State {
 					// SAFETY: the memory is live, and the crate wrote all of it, as Miri checks.
 					let read = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), size) };
 					self.copied.push(read.to_vec());
+				}
+			}
+			Op::Decode {
+				buffer, size, offsets, ..
+			} => {
+				let (bytes, available) = self.bytes(*buffer).expect("a host-visible bitstream");
+				assert!(*size <= available);
+				// SAFETY: the upload initialized the entire submitted range, including its padding.
+				let data = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), *size) };
+				assert_eq!(offsets.first(), Some(&0));
+				for &offset in offsets {
+					assert!(data[offset as usize..].starts_with(&[0, 0, 1]));
+				}
+			}
+			Op::Download { buffer, size } => {
+				let (bytes, available) = self.bytes(*buffer).expect("a host-visible readback");
+				assert_eq!(*size, available);
+				// SAFETY: both planes cover the whole live allocation.
+				unsafe {
+					bytes.write_bytes(0x7b, available);
 				}
 			}
 			Op::Encode { buffer, .. } => {
@@ -422,6 +488,16 @@ unsafe fn assert_profile(head: *const c_void) {
 	unsafe {
 		let profile = find::<vk::VideoProfileInfoKHR<'_>>(head).as_ref().expect("a profile");
 		assert_eq!(profile.chroma_subsampling, vk::VideoChromaSubsamplingFlagsKHR::TYPE_420);
+		if profile.video_codec_operation == vk::VideoCodecOperationFlagsKHR::DECODE_H264 {
+			let codec = &*find::<vk::VideoDecodeH264ProfileInfoKHR<'_>>(profile.p_next);
+			assert!(matches!(codec.std_profile_idc, 66 | 77 | 100));
+			return;
+		}
+		if profile.video_codec_operation == vk::VideoCodecOperationFlagsKHR::DECODE_H265 {
+			let codec = &*find::<vk::VideoDecodeH265ProfileInfoKHR<'_>>(profile.p_next);
+			assert_eq!(codec.std_profile_idc, crate::codec::H265_PROFILE);
+			return;
+		}
 		let usage = find::<vk::VideoEncodeUsageInfoKHR<'_>>(profile.p_next);
 		assert_eq!((*usage).tuning_mode, vk::VideoEncodeTuningModeKHR::LOW_LATENCY);
 		if profile.video_codec_operation == vk::VideoCodecOperationFlagsKHR::ENCODE_H264 {
@@ -608,9 +684,18 @@ unsafe extern "system" fn get_physical_device_queue_family_properties2(
 ) {
 	// SAFETY: the count is live, and the output is null or has its entries, whose chains are live.
 	unsafe {
-		count.write(2);
+		count.write(3);
 		if out.is_null() {
 			return;
+		}
+		let decode = out.add(2);
+		if state(|s| s.decode_queue) {
+			(*decode).queue_family_properties.queue_flags = vk::QueueFlags::VIDEO_DECODE_KHR;
+			let video = find::<vk::QueueFamilyVideoPropertiesKHR<'_>>(decode.cast()).cast_mut();
+			(*video).video_codec_operations =
+				vk::VideoCodecOperationFlagsKHR::DECODE_H264 | vk::VideoCodecOperationFlagsKHR::DECODE_H265;
+			let status = find::<vk::QueueFamilyQueryResultStatusPropertiesKHR<'_>>(decode.cast()).cast_mut();
+			(*status).query_result_status_support = state(|s| s.decode_status).into();
 		}
 		let (compute, encode) = (out.add(COMPUTE as usize), out.add(VIDEO as usize));
 		(*compute).queue_family_properties.queue_flags = vk::QueueFlags::COMPUTE;
@@ -701,6 +786,22 @@ unsafe extern "system" fn get_physical_device_video_capabilities(
 			caps.max_dpb_slots = 2;
 			caps.max_active_reference_pictures = 1;
 			let head = caps.p_next.cast_const();
+			if let Some(decode) = find::<vk::VideoDecodeCapabilitiesKHR<'_>>(head).cast_mut().as_mut() {
+				caps.max_dpb_slots = 17;
+				caps.max_active_reference_pictures = 16;
+				caps.max_coded_extent = vk::Extent2D {
+					width: state.decode_extent,
+					height: state.decode_extent,
+				};
+				decode.flags = state.decode_caps;
+				if let Some(avc) = find::<vk::VideoDecodeH264CapabilitiesKHR<'_>>(head).cast_mut().as_mut() {
+					avc.max_level_idc = StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2;
+				} else {
+					(*find::<vk::VideoDecodeH265CapabilitiesKHR<'_>>(head).cast_mut()).max_level_idc =
+						StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_2;
+				}
+				return;
+			}
 			let encode = find::<vk::VideoEncodeCapabilitiesKHR<'_>>(head).cast_mut();
 			(*encode).rate_control_modes = vk::VideoEncodeRateControlModeFlagsKHR::CBR;
 			(*encode).max_rate_control_layers = 1;
@@ -757,7 +858,7 @@ unsafe extern "system" fn create_device(
 		// SAFETY: the info, its chain, and the output are live.
 		unsafe {
 			chain(info.cast());
-			assert_eq!((*info).queue_create_info_count, 2);
+			assert!(matches!((*info).queue_create_info_count, 2 | 3));
 			out.write(vk::Device::from_raw(state.create("Device", &[], Data::None)));
 		}
 	})
@@ -788,11 +889,13 @@ unsafe extern "system" fn get_device_queue(_: vk::Device, family: u32, _: u32, o
 }
 
 unsafe extern "system" fn queue_wait_idle(queue: vk::Queue) -> vk::Result {
-	// It never fails, as the crate can then only warn.
+	if state(|s| std::mem::take(&mut s.fail_idle)) {
+		return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+	}
 	state(|state| {
 		let family = queue.as_raw() as u32 - 1;
 		if let Some(last) = state.submissions.iter().rposition(|it| it.queue == family) {
-			state.finish(last);
+			state.finish(last, true);
 		}
 	});
 	vk::Result::SUCCESS
@@ -804,7 +907,7 @@ unsafe extern "system" fn queue_submit2(
 	infos: *const vk::SubmitInfo2<'_>,
 	fence: vk::Fence,
 ) -> vk::Result {
-	call("queue_submit2", |state| {
+	let result = call("queue_submit2", |state| {
 		assert_eq!(count, 1);
 		// SAFETY: the info and the arrays it points to are live.
 		let (command, wait, signal) = unsafe {
@@ -855,7 +958,12 @@ unsafe extern "system" fn queue_submit2(
 			fence: fence.as_raw(),
 			done: false,
 		});
-	})
+	});
+	if result == vk::Result::SUCCESS && state(|s| s.lost_submission == Some(s.submissions.len() - 1)) {
+		// Device loss can be reported even when the command is pending.
+		return vk::Result::ERROR_DEVICE_LOST;
+	}
+	result
 }
 
 unsafe extern "system" fn create_fence(
@@ -898,8 +1006,8 @@ unsafe extern "system" fn wait_for_fences(
 		if matches!(state.object(raw).data, Data::Fence(Fence::Signalled)) {
 			return;
 		}
-		let index = state.submissions.iter().position(|it| !it.done && it.fence == raw);
-		state.finish(index.expect("nothing signals the fence"));
+		let index = state.submissions.iter().position(|it| it.fence == raw);
+		state.finish(index.expect("nothing signals the fence"), true);
 	})
 }
 
@@ -938,7 +1046,7 @@ unsafe extern "system" fn wait_semaphores(_: vk::Device, info: *const vk::Semaph
 		// SAFETY: the info and its arrays of one are live.
 		let point = unsafe { ((*(*info).p_semaphores).as_raw(), *(*info).p_values) };
 		let index = state.signaller(point).expect("nothing signals the semaphore");
-		state.finish(index);
+		state.finish(index, false);
 	})
 }
 
@@ -951,6 +1059,12 @@ unsafe extern "system" fn create_query_pool(
 	call("create_query_pool", |state| {
 		// SAFETY: the info, its chain, and the output are live.
 		unsafe {
+			if (*info).query_type == vk::QueryType::RESULT_STATUS_ONLY_KHR {
+				assert!(state.decode_status);
+				assert_profile((*info).p_next);
+				out.write(vk::QueryPool::from_raw(state.create("QueryPool", &[], Data::None)));
+				return;
+			}
 			assert_eq!((*info).query_type, vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR);
 			assert_profile((*info).p_next);
 			let feedback = find::<vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR<'_>>((*info).p_next);
@@ -972,6 +1086,14 @@ unsafe extern "system" fn get_query_pool_results(
 	_: vk::QueryResultFlags,
 ) -> vk::Result {
 	call("get_query_pool_results", |state| {
+		if (count, size) == (1, 4) {
+			state.assert_idle(pool.as_raw());
+			// SAFETY: the output has room for the status alone.
+			unsafe {
+				out.cast::<u32>().write(state.feedback[2]);
+			}
+			return;
+		}
 		assert_eq!((count, size), (1, 12));
 		state.assert_idle(pool.as_raw());
 		// SAFETY: the output has `size` bytes.
@@ -1046,7 +1168,10 @@ unsafe extern "system" fn create_buffer(
 	call("create_buffer", |state| {
 		// SAFETY: the info, its chain, and the output are live.
 		unsafe {
-			if (*info).usage.contains(vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR) {
+			if (*info)
+				.usage
+				.intersects(vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR | vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR)
+			{
 				assert_profiles(info.cast());
 				assert!((*info).size.is_multiple_of(state.alignment));
 			}
@@ -1447,7 +1572,36 @@ unsafe extern "system" fn create_video_session_parameters(
 		unsafe {
 			let h264 = find::<vk::VideoEncodeH264SessionParametersCreateInfoKHR<'_>>(info.cast());
 			let h265 = find::<vk::VideoEncodeH265SessionParametersCreateInfoKHR<'_>>(info.cast());
-			if let Some(create) = h264.as_ref() {
+			if let Some(create) = find::<vk::VideoDecodeH264SessionParametersCreateInfoKHR<'_>>(info.cast()).as_ref() {
+				let add = &*create.p_parameters_add_info;
+				let sps = &*add.p_std_sp_ss;
+				let _ = (sps.pScalingLists.as_ref(), (*add.p_std_pp_ss).pScalingLists.as_ref());
+				assert_eq!(sps.seq_parameter_set_id, (*add.p_std_pp_ss).seq_parameter_set_id);
+				if sps.num_ref_frames_in_pic_order_cnt_cycle > 0 {
+					let _ = sps.pOffsetForRefFrame.read();
+				}
+			} else if let Some(create) =
+				find::<vk::VideoDecodeH265SessionParametersCreateInfoKHR<'_>>(info.cast()).as_ref()
+			{
+				let add = &*create.p_parameters_add_info;
+				let (vps, sps) = (&*add.p_std_vp_ss, &*add.p_std_sp_ss);
+				let _ = (sps.pScalingLists.as_ref(), (*add.p_std_pp_ss).pScalingLists.as_ref());
+				assert_eq!(sps.sps_video_parameter_set_id, vps.vps_video_parameter_set_id);
+				assert_eq!(
+					sps.sps_seq_parameter_set_id,
+					(*add.p_std_pp_ss).pps_seq_parameter_set_id
+				);
+				let _ = (
+					vps.pProfileTierLevel.read(),
+					vps.pDecPicBufMgr.read(),
+					sps.pProfileTierLevel.read(),
+					sps.pDecPicBufMgr.read(),
+				);
+				if sps.num_short_term_ref_pic_sets > 0 {
+					let _ = sps.pShortTermRefPicSet.read();
+				}
+				let _ = sps.pLongTermRefPicsSps.as_ref();
+			} else if let Some(create) = h264.as_ref() {
 				let add = &*create.p_parameters_add_info;
 				let _ = (
 					(*add.p_std_sp_ss).pSequenceParameterSetVui.read(),
@@ -1511,8 +1665,8 @@ unsafe extern "system" fn cmd_end_query(command: vk::CommandBuffer, pool: vk::Qu
 		let Data::Command { ops, .. } = &mut state.object(command.as_raw()).data else {
 			unreachable!()
 		};
-		let Some(Op::Encode { query, .. }) = ops.last_mut() else {
-			panic!("the query spans no encode")
+		let Some(Op::Encode { query, .. } | Op::Decode { query, .. }) = ops.last_mut() else {
+			panic!("the query spans no video command")
 		};
 		*query = pool.as_raw();
 	});
@@ -1651,6 +1805,8 @@ unsafe extern "system" fn get_device_proc_addr(_: vk::Device, name: *const c_cha
 		PFN_vkCmdBindPipeline = cmd_bind_pipeline,
 		PFN_vkCmdControlVideoCodingKHR = cmd_control_video_coding,
 		PFN_vkCmdCopyBufferToImage = cmd_copy_buffer_to_image,
+		PFN_vkCmdCopyImageToBuffer = cmd_copy_image_to_buffer,
+		PFN_vkCmdDecodeVideoKHR = cmd_decode_video,
 		PFN_vkCmdDispatch = cmd_dispatch,
 		PFN_vkCmdEncodeVideoKHR = cmd_encode_video,
 		PFN_vkCmdEndQuery = cmd_end_query,
@@ -1731,4 +1887,134 @@ unsafe extern "system" fn get_instance_proc_addr(_: vk::Instance, name: *const c
 		PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR = get_physical_device_video_capabilities,
 		PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR = get_physical_device_video_format_properties,
 	)
+}
+
+unsafe extern "system" fn cmd_decode_video(command: vk::CommandBuffer, info: *const vk::VideoDecodeInfoKHR<'_>) {
+	// SAFETY: the command owns a live chain, its arrays and Standard Video structures.
+	unsafe {
+		let info = &*info;
+		let avc = find::<vk::VideoDecodeH264PictureInfoKHR<'_>>(info.p_next);
+		let offsets = if let Some(pic) = avc.as_ref() {
+			let _ = pic.p_std_picture_info.read();
+			std::slice::from_raw_parts(pic.p_slice_offsets, pic.slice_count as usize)
+		} else {
+			let pic = &*find::<vk::VideoDecodeH265PictureInfoKHR<'_>>(info.p_next);
+			let _ = pic.p_std_picture_info.read();
+			std::slice::from_raw_parts(pic.p_slice_segment_offsets, pic.slice_segment_count as usize)
+		};
+		let buffer = info.src_buffer.as_raw();
+		let mut uses = vec![buffer, info.dst_picture_resource.image_view_binding.as_raw()];
+		let mut slot = |slot: *const vk::VideoReferenceSlotInfoKHR<'_>| {
+			let slot = &*slot;
+			if avc.is_null() {
+				let s = &*find::<vk::VideoDecodeH265DpbSlotInfoKHR<'_>>(slot.p_next);
+				let _ = s.p_std_reference_info.read();
+			} else {
+				let s = &*find::<vk::VideoDecodeH264DpbSlotInfoKHR<'_>>(slot.p_next);
+				let _ = s.p_std_reference_info.read();
+			}
+			let picture = &*slot.p_picture_resource;
+			assert_eq!(slot.slot_index, picture.base_array_layer as i32);
+			uses.push(picture.image_view_binding.as_raw());
+			slot.slot_index
+		};
+		let current = slot(info.p_setup_reference_slot);
+		let references: Vec<_> = (0..info.reference_slot_count)
+			.map(|i| slot(info.p_reference_slots.add(i as usize)))
+			.collect();
+		assert!(!references.contains(&current));
+		let coincident = *(*info.p_setup_reference_slot).p_picture_resource;
+		state(|s| {
+			let same = info.dst_picture_resource.image_view_binding == coincident.image_view_binding;
+			assert_eq!(
+				same,
+				!s.decode_caps
+					.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT)
+			);
+			if same {
+				assert_eq!(info.dst_picture_resource.base_array_layer, coincident.base_array_layer);
+			}
+			let op = Op::Decode {
+				buffer,
+				size: info.src_buffer_range as usize,
+				query: 0,
+				slots: (current, references),
+				offsets: offsets.to_vec(),
+			};
+			s.record(command, Some(op), &uses);
+		});
+	}
+}
+
+unsafe extern "system" fn cmd_copy_image_to_buffer(
+	command: vk::CommandBuffer,
+	image: vk::Image,
+	layout: vk::ImageLayout,
+	buffer: vk::Buffer,
+	count: u32,
+	regions: *const vk::BufferImageCopy,
+) {
+	assert_eq!(layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+	assert_eq!(count, 2);
+	// SAFETY: the two regions are live for this command.
+	let (y, uv) = unsafe { (&*regions, &*regions.add(1)) };
+	assert_eq!(y.image_subresource.aspect_mask, vk::ImageAspectFlags::PLANE_0);
+	assert_eq!(uv.image_subresource.aspect_mask, vk::ImageAspectFlags::PLANE_1);
+	assert_eq!(y.image_extent.width, uv.image_extent.width * 2);
+	assert_eq!(y.image_extent.height, uv.image_extent.height * 2);
+	assert_eq!(y.image_offset.x, uv.image_offset.x * 2);
+	assert_eq!(y.image_offset.y, uv.image_offset.y * 2);
+	let luma = y.image_extent.width * y.image_extent.height;
+	assert_eq!(uv.buffer_offset, u64::from(luma));
+	let buffer = buffer.as_raw();
+	let op = Op::Download {
+		buffer,
+		size: luma as usize * 3 / 2,
+	};
+	state(|s| s.record(command, Some(op), &[image.as_raw(), buffer]));
+}
+
+/// Bound the fuzz driver's allocations to the largest coded side of its seed stream.
+/// The first byte chooses an output mode and an optional failing driver call. Each
+/// length-prefixed AU then exercises the real parser, DPB, commands and teardown.
+pub(crate) fn fuzz_decode(codec: Codec, input: &[u8]) -> bool {
+	let Some((&mode, mut input)) = input.split_first() else {
+		return false;
+	};
+	let mock = Mock::new(Vec::new());
+	state(|s| {
+		s.decode_extent = 64;
+		if mode & 1 != 0 {
+			s.decode_caps = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
+		}
+		s.fail_at = usize::from(mode >> 1).checked_sub(1);
+	});
+	let Ok(mut decoder) = mock.decoder(codec) else {
+		return false;
+	};
+	let mut count = 0;
+	let mut output = Vec::new();
+	// One DPB window plus a replacement. This also bounds the mock's submission history.
+	while !input.is_empty() && count <= kodecs_h264::dpb::MAX_FRAMES {
+		let Some((length, rest)) = input.split_first_chunk::<2>() else {
+			return false;
+		};
+		let Some((au, rest)) = rest.split_at_checked(usize::from(u16::from_le_bytes(*length))) else {
+			return false;
+		};
+		let Ok(frames) = decoder.decode(au, count as u64) else {
+			return false;
+		};
+		output.extend(frames);
+		input = rest;
+		count += 1;
+	}
+	output.extend(decoder.flush());
+	let mut tags = BTreeSet::new();
+	for f in output {
+		assert!(f.timestamp < count as u64 && tags.insert(f.timestamp));
+		assert_eq!(f.data.len(), (f.width * f.height * 3 / 2) as usize);
+		assert!(f.data.iter().all(|&byte| byte == 0x7b));
+	}
+	!tags.is_empty()
 }

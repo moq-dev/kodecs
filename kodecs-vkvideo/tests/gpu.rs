@@ -1,10 +1,13 @@
-//! Round trips through a real encoder, which `just vkvideo` runs. They fail, rather than pass, on
-//! a host without one. `KODECS_VKVIDEO_DEVICE` names a render node to test other than the first.
+//! Hardware encode and decode tests for `just vkvideo`. Missing prerequisites fail the tests.
+//! `KODECS_VKVIDEO_DEVICE` names a render node to test other than the first.
 #![cfg(target_os = "linux")]
 
 use kodecs_vkvideo::{Codec, Color, Config, Device, DeviceSelect, EncodedFrame, Encoder, Error};
 use kodecs_vkvideo::{FrameRate, Nv12Frame, RateControl, Timeline};
 use std::num::{NonZeroU32, NonZeroU64};
+
+#[path = "gpu/decode.rs"]
+mod decode;
 
 #[path = "gpu/producer.rs"]
 mod producer;
@@ -107,7 +110,12 @@ fn decode_h264(frames: &[EncodedFrame], size: (usize, usize)) -> Vec<Yuv> {
 }
 
 /// Decodes a stream with FFmpeg's software decoder, failing on anything it complains of.
-fn decode_ffmpeg(codec: Codec, frames: &[EncodedFrame], (width, height): (usize, usize)) -> Vec<Yuv> {
+fn decode_ffmpeg(codec: Codec, frames: &[EncodedFrame], size: (usize, usize)) -> Vec<Yuv> {
+	let units: Vec<&[u8]> = frames.iter().map(|f| f.payload.as_ref()).collect();
+	ffmpeg_oracle(codec, &units, size)
+}
+
+fn ffmpeg_oracle(codec: Codec, frames: &[&[u8]], (width, height): (usize, usize)) -> Vec<Yuv> {
 	use std::io::Write;
 	use std::process::{Command, Stdio};
 	let format = if codec == Codec::H264 { "h264" } else { "hevc" };
@@ -129,7 +137,7 @@ fn decode_ffmpeg(codec: Codec, frames: &[EncodedFrame], (width, height): (usize,
 		.expect("FFmpeg");
 	let mut input = ffmpeg.stdin.take().unwrap();
 	let output = std::thread::scope(|scope| {
-		let write = scope.spawn(move || frames.iter().try_for_each(|frame| input.write_all(&frame.payload)));
+		let write = scope.spawn(move || frames.iter().try_for_each(|frame| input.write_all(frame)));
 		let output = ffmpeg.wait_with_output().unwrap();
 		write.join().unwrap().unwrap();
 		output
@@ -453,7 +461,7 @@ fn external_dma_buf_round_trips() {
 	}
 }
 
-/// FFmpeg is an independent decoder for H.264, and the only one here for H.265's pixels.
+/// FFmpeg independently decodes both encoders’ output.
 #[test]
 #[ignore = "requires Vulkan Video GPU and FFmpeg"]
 fn ffmpeg_decodes_the_same_pictures() {

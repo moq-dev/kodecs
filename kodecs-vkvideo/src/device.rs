@@ -3,7 +3,7 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// A Vulkan device opened for video encoding. Clones share it, as do the encoders opened on it.
+/// A Vulkan device shared by the encoders and decoders opened on it.
 #[derive(Clone)]
 pub struct Device(pub(crate) Arc<Inner>);
 
@@ -14,13 +14,17 @@ pub(crate) struct Inner {
 	/// Copies and converts frames.
 	pub(crate) compute: Arc<Queue>,
 	pub(crate) video: Arc<Queue>,
+	pub(crate) decode: Arc<Queue>,
+	pub(crate) decode_queue: ash::khr::video_decode_queue::Device,
+	pub(crate) decode_status: bool,
+	decode_codecs: Vec<Codec>,
 	pub(crate) video_queue: ash::khr::video_queue::Device,
 	pub(crate) encode_queue: ash::khr::video_encode_queue::Device,
 	#[cfg(unix)]
 	pub(crate) max_storage_buffer_range: u32,
 	memory: vk::PhysicalDeviceMemoryProperties,
 	codecs: Vec<Codec>,
-	name: String,
+	pub(crate) name: String,
 	device_uuid: [u8; 16],
 	driver_uuid: [u8; 16],
 	#[cfg(unix)]
@@ -89,12 +93,21 @@ const fn extension(codec: Codec) -> &'static CStr {
 	}
 }
 
-/// A physical device that can encode, and what to open it with.
+pub(crate) const fn decode_operation(codec: Codec) -> vk::VideoCodecOperationFlagsKHR {
+	match codec {
+		Codec::H264 => vk::VideoCodecOperationFlagsKHR::DECODE_H264,
+		Codec::H265 => vk::VideoCodecOperationFlagsKHR::DECODE_H265,
+	}
+}
+
+/// A physical device that supports the requested operations.
 struct Candidate {
 	name: String,
 	extensions: Vec<&'static CStr>,
 	compute: u32,
 	video: u32,
+	decode: u32,
+	decode_status: bool,
 	#[cfg(unix)]
 	max_storage_buffer_range: u32,
 	device_uuid: [u8; 16],
@@ -110,18 +123,35 @@ impl Device {
 	/// device has a Vulkan 1.3 driver with a video encode queue for them. H.265 also requires a
 	/// [verified transform hierarchy](Codec::H265). It says why each device was passed over.
 	pub fn open(select: &DeviceSelect, codecs: &[Codec]) -> Result<Self, Error> {
-		if codecs.is_empty() {
-			return Err(unsupported("name at least one codec to encode"));
+		Self::open_for(select, codecs, &[])
+	}
+
+	/// Opens the first matching device supporting all requested operations. Pass an empty
+	/// slice for either direction to avoid requiring its extensions or queue.
+	///
+	/// # Errors
+	///
+	/// [`Error::Unsupported`] for an empty request or when no GPU meets it. Decode probes
+	/// progressive Main 8-bit 4:2:0 and NV12 readback. The stream's profile, dimensions and
+	/// reference requirements are checked again when its first picture arrives.
+	pub fn open_for(select: &DeviceSelect, codecs: &[Codec], decode: &[Codec]) -> Result<Self, Error> {
+		if codecs.is_empty() && decode.is_empty() {
+			return Err(unsupported("name at least one codec to encode or decode"));
 		}
 		// SAFETY: loading the system's Vulkan loader runs only its own initializers, and the entry
 		// outlives every object whose functions come from it.
 		let entry =
 			unsafe { ash::Entry::load() }.map_err(|e| unsupported(format!("the Vulkan loader is unavailable: {e}")))?;
-		Self::with_entry(entry, select, codecs)
+		Self::with_entry(entry, select, codecs, decode)
 	}
 
 	/// Opens a device as [`open`](Self::open) does, through an entry already loaded.
-	pub(crate) fn with_entry(entry: ash::Entry, select: &DeviceSelect, codecs: &[Codec]) -> Result<Self, Error> {
+	pub(crate) fn with_entry(
+		entry: ash::Entry,
+		select: &DeviceSelect,
+		codecs: &[Codec],
+		decode: &[Codec],
+	) -> Result<Self, Error> {
 		let instance = Instance::open(entry)?;
 		#[cfg(target_os = "linux")]
 		let render_node = match select {
@@ -136,10 +166,11 @@ impl Device {
 		})?;
 		let mut refused = Vec::new();
 		for physical in devices {
-			match Candidate::probe(&instance, physical, select, render_node, codecs)? {
+			match Candidate::probe(&instance, physical, select, render_node, codecs, decode)? {
 				Ok(candidate) => {
 					tracing::debug!(device = candidate.name, "opening Vulkan Video device");
-					return Inner::create(instance, physical, candidate, codecs).map(|inner| Self(Arc::new(inner)));
+					return Inner::create(instance, physical, candidate, codecs, decode)
+						.map(|inner| Self(Arc::new(inner)));
 				}
 				Err(reason) => refused.push(reason),
 			}
@@ -148,7 +179,7 @@ impl Device {
 			refused.push("there are no Vulkan devices".into());
 		}
 		Err(unsupported(format!(
-			"no Vulkan device encodes {codecs:?}: {}",
+			"no Vulkan device for encode {codecs:?}, decode {decode:?}: {}",
 			refused.join("; ")
 		)))
 	}
@@ -168,7 +199,12 @@ impl Device {
 		self.0.driver_uuid
 	}
 
-	/// Whether it was opened for `codec`.
+	/// Whether it was opened to decode `codec`.
+	pub fn decodes(&self, codec: Codec) -> bool {
+		self.0.decode_codecs.contains(&codec)
+	}
+
+	/// Whether it was opened to encode `codec`.
 	pub fn encodes(&self, codec: Codec) -> bool {
 		self.0.codecs.contains(&codec)
 	}
@@ -178,7 +214,8 @@ impl std::fmt::Debug for Device {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Device")
 			.field("name", &self.0.name)
-			.field("codecs", &self.0.codecs)
+			.field("encode", &self.0.codecs)
+			.field("decode", &self.0.decode_codecs)
 			.finish_non_exhaustive()
 	}
 }
@@ -210,6 +247,7 @@ impl Candidate {
 		select: &DeviceSelect,
 		render_node: Option<(i64, i64)>,
 		codecs: &[Codec],
+		decode_codecs: &[Codec],
 	) -> Result<Result<Self, String>, Error> {
 		let api = &instance.raw;
 		let mut id = vk::PhysicalDeviceIDProperties::default();
@@ -263,7 +301,22 @@ impl Candidate {
 		{
 			return refuse("has unverified H.265 transform depths (requires AMD RX 9070 with RADV 26.3.2 or later)");
 		}
-		let mut extensions = vec![ash::khr::video_queue::NAME, ash::khr::video_encode_queue::NAME];
+		let mut extensions = vec![ash::khr::video_queue::NAME];
+		if !codecs.is_empty() {
+			extensions.push(ash::khr::video_encode_queue::NAME);
+		}
+		if !decode_codecs.is_empty() {
+			extensions.push(ash::khr::video_decode_queue::NAME);
+			for codec in decode_codecs {
+				let name = match codec {
+					Codec::H264 => ash::khr::video_decode_h264::NAME,
+					Codec::H265 => ash::khr::video_decode_h265::NAME,
+				};
+				if !extensions.contains(&name) {
+					extensions.push(name);
+				}
+			}
+		}
 		for &codec in codecs {
 			if !extensions.contains(&extension(codec)) {
 				extensions.push(extension(codec));
@@ -316,15 +369,42 @@ impl Candidate {
 			.fold(vk::VideoCodecOperationFlagsKHR::NONE, |all, &codec| {
 				all | operation(codec)
 			});
-		let Some(encode) = (0..count).find(|&i| {
+		let encode = if codecs.is_empty() {
+			compute
+		} else if let Some(index) = (0..count).find(|&i| {
 			flags[i].contains(vk::QueueFlags::VIDEO_ENCODE_KHR)
 				&& video[i].video_codec_operations.contains(wanted)
 				// RADV reports a flag bit rather than `TRUE`.
 				&& status[i].query_result_status_support != vk::FALSE
-		}) else {
+		}) {
+			index
+		} else {
 			return refuse("has no encode queue that reports status for every codec");
 		};
+		let operations = decode_codecs
+			.iter()
+			.fold(vk::VideoCodecOperationFlagsKHR::NONE, |ops, &codec| {
+				ops | decode_operation(codec)
+			});
+		let decode = if decode_codecs.is_empty() {
+			compute
+		} else if let Some(index) = (0..count).find(|&i| {
+			flags[i].contains(vk::QueueFlags::VIDEO_DECODE_KHR) && video[i].video_codec_operations.contains(operations)
+		}) {
+			index
+		} else {
+			return refuse(&format!("has no decode queue for {decode_codecs:?}"));
+		};
+		for &codec in decode_codecs {
+			match crate::decode::probe(instance, physical, codec) {
+				Ok(()) => {}
+				Err(Error::Unsupported(reason)) => return refuse(&format!("cannot decode {codec:?}: {reason}")),
+				Err(error) => return Err(error),
+			}
+		}
 		Ok(Ok(Self {
+			decode: decode as u32,
+			decode_status: status[decode].query_result_status_support != vk::FALSE,
 			name,
 			extensions,
 			compute: compute as u32,
@@ -343,6 +423,7 @@ impl Inner {
 		physical: vk::PhysicalDevice,
 		candidate: Candidate,
 		codecs: &[Codec],
+		decode_codecs: &[Codec],
 	) -> Result<Self, Error> {
 		let api = &instance.raw;
 		let queue = |family| {
@@ -353,6 +434,9 @@ impl Inner {
 		let mut queues = vec![queue(candidate.compute)];
 		if candidate.video != candidate.compute {
 			queues.push(queue(candidate.video));
+		}
+		if candidate.decode != candidate.compute && candidate.decode != candidate.video {
+			queues.push(queue(candidate.decode));
 		}
 		let names: Vec<_> = candidate.extensions.iter().map(|name| name.as_ptr()).collect();
 		let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
@@ -390,6 +474,16 @@ impl Inner {
 			}
 		};
 		Ok(Self {
+			decode: if candidate.decode == candidate.compute {
+				compute.clone()
+			} else if candidate.decode == candidate.video {
+				video.clone()
+			} else {
+				queue(candidate.decode)
+			},
+			decode_queue: ash::khr::video_decode_queue::Device::new(api, &raw),
+			decode_codecs: decode_codecs.to_vec(),
+			decode_status: candidate.decode_status,
 			video_queue: ash::khr::video_queue::Device::new(api, &raw),
 			encode_queue: ash::khr::video_encode_queue::Device::new(api, &raw),
 			// SAFETY: the physical device belongs to this instance.
@@ -433,11 +527,17 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-	pub(crate) fn wait_idle(&self, device: &Inner) {
+	pub(crate) fn wait_idle(&self, device: &Inner) -> bool {
 		let _lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
 		// SAFETY: the lock serializes host access to the queue.
-		if let Err(error) = unsafe { device.raw.queue_wait_idle(self.raw) } {
-			tracing::warn!(%error, "Vulkan queue did not drain");
+		match unsafe { device.raw.queue_wait_idle(self.raw) } {
+			// Vulkan's Lost Device rules treat a wait reporting device loss
+			// like success for determining whether resources are in use.
+			Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => true,
+			Err(error) => {
+				tracing::warn!(%error, "Vulkan queue did not drain");
+				false
+			}
 		}
 	}
 

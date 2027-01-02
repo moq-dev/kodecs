@@ -1,7 +1,7 @@
 # Fuzzing kodecs-vkvideo
 
 Coverage-guided fuzzing of what the crate reads but did not write: the parameter sets a driver
-returns, which it may have rewritten, and the planes of a caller's NV12 frame (`vkvideo`).
+returns, which it may have rewritten, Annex B decode streams and the planes of a caller's NV12 frame (`vkvideo`).
 
 Run from the workspace root.
 
@@ -26,6 +26,11 @@ The first input byte picks one of:
   size, whatever size it is coded at.
 - An NV12 frame of any strides and plane lengths is refused exactly when a sample lies past its
   plane, and otherwise copies, padded to the coded size, as a naive model of the copy does.
+
+- On Unix, the decode cases feed length-prefixed Annex B access units through the mock
+  driver, alternating distinct and coincident output, injecting driver errors, and
+  checking slot separation, fence lifetimes, unique output tags and the readback bytes.
+  Each seed submits a cropped IDR and two dependent pictures.
 
 ## When something fails
 

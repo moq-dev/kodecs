@@ -12,9 +12,7 @@ command-buffer FFI shell (`device.rs`, `resources.rs`, `import.rs`,
 `convert.rs`) for [vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md).
 
 Non-goals: rewriting `ash` Vulkan loader/command-buffer calls (owned by
-[vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md)); adding
-Vulkan Video H.264/H.265 decode (owned by
-[vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md)); or
+[vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md)) or
 duplicating level tables/builders from `kodecs-h264`/`kodecs-h265`.
 
 ## Plan
@@ -44,4 +42,3 @@ duplicating level tables/builders from `kodecs-h264`/`kodecs-h265`.
 ## Related
 
 - [vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md) - Phase 2 rewrite of Vulkan FFI shell into Rattle + loader shim
-- [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) - `m3` decode expansion

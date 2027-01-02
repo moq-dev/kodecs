@@ -8,7 +8,7 @@ use ash::vk;
 use bytes::Bytes;
 use std::sync::Arc;
 
-const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+pub(crate) const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 const INPUT: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
 	vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
 );
@@ -19,11 +19,16 @@ const FEEDBACK: vk::VideoEncodeFeedbackFlagsKHR = vk::VideoEncodeFeedbackFlagsKH
 /// The picture being written, and the one it predicts from.
 const DPB_SLOTS: u32 = 2;
 
-pub(crate) struct Session {
+/// Both directions share ownership and memory binding of the Vulkan session.
+pub(crate) struct VideoSession {
 	pub(crate) device: Arc<Inner>,
-	raw: vk::VideoSessionKHR,
-	parameters: vk::VideoSessionParametersKHR,
+	pub(crate) raw: vk::VideoSessionKHR,
+	pub(crate) parameters: vk::VideoSessionParametersKHR,
 	memory: Vec<vk::DeviceMemory>,
+}
+
+pub(crate) struct Session {
+	video: VideoSession,
 	codec: Codec,
 	pub(crate) coded: vk::Extent2D,
 	pub(crate) level: Level,
@@ -144,8 +149,13 @@ impl Session {
 			)));
 		}
 		let profiles = vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
-		Self::format(device, profiles, INPUT)?;
-		Self::format(device, profiles, vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR)?;
+		VideoSession::format(&device.instance, device.physical, profiles, INPUT)?;
+		VideoSession::format(
+			&device.instance,
+			device.physical,
+			profiles,
+			vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR,
+		)?;
 		let info = vk::VideoSessionCreateInfoKHR::default()
 			.queue_family_index(device.video.family)
 			.video_profile(profile)
@@ -155,16 +165,8 @@ impl Session {
 			.max_dpb_slots(DPB_SLOTS)
 			.max_active_reference_pictures(1)
 			.std_header_version(&header_version);
-		let mut raw = vk::VideoSessionKHR::null();
-		// SAFETY: the driver reported this profile, extent, and these formats and slots.
-		vk_check("create a video session", unsafe {
-			(device.video_queue.fp().create_video_session_khr)(device.raw.handle(), &info, std::ptr::null(), &mut raw)
-		})?;
 		let mut session = Self {
-			device: device.clone(),
-			raw,
-			parameters: vk::VideoSessionParametersKHR::null(),
-			memory: Vec::new(),
+			video: VideoSession::new(device, &info)?,
 			codec: config.codec,
 			coded,
 			level,
@@ -174,7 +176,6 @@ impl Session {
 			bitstream_size,
 			dpb: None,
 		};
-		session.bind()?;
 		session.write_parameters(&stream, std_level)?;
 		stream.verify(config, &session.headers)?;
 		let info = session
@@ -182,93 +183,6 @@ impl Session {
 			.array_layers(DPB_SLOTS);
 		session.dpb = Some(Image::new(device, &info.push_next(&mut profiles.clone()))?);
 		Ok((session, stream))
-	}
-
-	/// Checks that an optimal NV12 image exists for `usage`.
-	fn format(
-		device: &Inner,
-		mut profiles: vk::VideoProfileListInfoKHR<'_>,
-		usage: vk::ImageUsageFlags,
-	) -> Result<(), Error> {
-		let instance = ash::khr::video_queue::Instance::new(&device.instance.entry, &device.instance.raw);
-		let query = instance.fp().get_physical_device_video_format_properties_khr;
-		let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
-			.image_usage(usage)
-			.push_next(&mut profiles);
-		let missing = || unsupported(format!("the device has no optimal NV12 image for {usage:?}"));
-		let mut count = 0;
-		// SAFETY: the count is writable, and the profile lives through the call.
-		match unsafe { query(device.physical, &info, &mut count, std::ptr::null_mut()) } {
-			vk::Result::SUCCESS => {}
-			vk::Result::ERROR_FORMAT_NOT_SUPPORTED | vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR => {
-				return Err(missing());
-			}
-			error => return Err(vk_error("count video formats", error)),
-		}
-		let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
-		// SAFETY: as above, with `count` initialized entries to write.
-		vk_check("query video formats", unsafe {
-			query(device.physical, &info, &mut count, formats.as_mut_ptr())
-		})?;
-		formats
-			.iter()
-			.take(count as usize)
-			.find(|format| {
-				format.format == NV12
-					&& format.image_tiling == vk::ImageTiling::OPTIMAL
-					&& format.image_type == vk::ImageType::TYPE_2D
-					&& format.image_usage_flags.contains(usage)
-			})
-			.map(|_| ())
-			.ok_or_else(missing)
-	}
-
-	fn bind(&mut self) -> Result<(), Error> {
-		let api = &self.device.raw;
-		let fp = self.device.video_queue.fp();
-		let query = fp.get_video_session_memory_requirements_khr;
-		let mut count = 0;
-		// SAFETY: the session is live and the count writable.
-		vk_check("count session memory", unsafe {
-			query(api.handle(), self.raw, &mut count, std::ptr::null_mut())
-		})?;
-		let mut requirements = vec![vk::VideoSessionMemoryRequirementsKHR::default(); count as usize];
-		// SAFETY: as above, with `count` initialized entries to write.
-		vk_check("query session memory", unsafe {
-			query(api.handle(), self.raw, &mut count, requirements.as_mut_ptr())
-		})?;
-		requirements.truncate(count as usize);
-		let mut bindings = Vec::with_capacity(requirements.len());
-		for requirement in &requirements {
-			let needs = requirement.memory_requirements;
-			let kind = self
-				.device
-				.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-				.or_else(|| {
-					self.device
-						.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::empty())
-				})
-				.ok_or_else(|| unsupported("no memory for a video session"))?;
-			let info = vk::MemoryAllocateInfo::default()
-				.allocation_size(needs.size)
-				.memory_type_index(kind);
-			// SAFETY: the driver named the size and type.
-			let memory = check("allocate session memory", unsafe { api.allocate_memory(&info, None) })?;
-			self.memory.push(memory);
-			bindings.push(
-				vk::BindVideoSessionMemoryInfoKHR::default()
-					.memory_bind_index(requirement.memory_bind_index)
-					.memory(memory)
-					.memory_size(needs.size),
-			);
-		}
-		if bindings.is_empty() {
-			return Ok(());
-		}
-		// SAFETY: each binding has an allocation of its own that satisfies it.
-		vk_check("bind session memory", unsafe {
-			(fp.bind_video_session_memory_khr)(api.handle(), self.raw, bindings.len() as u32, bindings.as_ptr())
-		})
 	}
 
 	/// Creates the parameter sets, and reads back the bytes the driver writes them as.
@@ -319,15 +233,7 @@ impl Session {
 		get: &vk::VideoEncodeSessionParametersGetInfoKHR<'_>,
 	) -> Result<(), Error> {
 		let device = self.device.raw.handle();
-		// SAFETY: the parameter sets and all they point to live through the call.
-		vk_check("create session parameters", unsafe {
-			(self.device.video_queue.fp().create_video_session_parameters_khr)(
-				device,
-				create,
-				std::ptr::null(),
-				&mut self.parameters,
-			)
-		})?;
+		self.video.set_parameters(create)?;
 		let read = self.device.encode_queue.fp().get_encoded_video_session_parameters_khr;
 		let get = get.video_session_parameters(self.parameters);
 		let mut feedback = vk::VideoEncodeSessionParametersFeedbackInfoKHR::default();
@@ -416,13 +322,158 @@ impl Session {
 	}
 }
 
-impl Drop for Session {
-	fn drop(&mut self) {
+impl std::ops::Deref for Session {
+	type Target = VideoSession;
+	fn deref(&self) -> &VideoSession {
+		&self.video
+	}
+}
+
+impl VideoSession {
+	pub(crate) fn new(device: &Arc<Inner>, info: &vk::VideoSessionCreateInfoKHR<'_>) -> Result<Self, Error> {
+		let mut raw = vk::VideoSessionKHR::null();
+		// SAFETY: the driver reported this profile, extent, and these formats and slots.
+		vk_check("create a video session", unsafe {
+			(device.video_queue.fp().create_video_session_khr)(device.raw.handle(), info, std::ptr::null(), &mut raw)
+		})?;
+		let mut session = Self {
+			device: device.clone(),
+			raw,
+			parameters: vk::VideoSessionParametersKHR::null(),
+			memory: Vec::new(),
+		};
+		session.bind()?;
+		Ok(session)
+	}
+
+	/// Install a new immutable set only after its creation succeeds. Both callers have
+	/// completed all commands using the old set before changing it.
+	pub(crate) fn set_parameters(&mut self, create: &vk::VideoSessionParametersCreateInfoKHR<'_>) -> Result<(), Error> {
+		let mut parameters = vk::VideoSessionParametersKHR::null();
+		// SAFETY: the codec-specific structures and all their pointers live through the call.
+		vk_check("create session parameters", unsafe {
+			(self.device.video_queue.fp().create_video_session_parameters_khr)(
+				self.device.raw.handle(),
+				create,
+				std::ptr::null(),
+				&mut parameters,
+			)
+		})?;
+		self.destroy_parameters();
+		self.parameters = parameters;
+		Ok(())
+	}
+
+	fn destroy_parameters(&mut self) {
+		// RADV 26.3.2 dereferences a null handle in vk_video_session_parameters_destroy.
+		if self.parameters != vk::VideoSessionParametersKHR::null() {
+			// SAFETY: the owner fenced all prior uses or never submitted work.
+			unsafe {
+				(self.device.video_queue.fp().destroy_video_session_parameters_khr)(
+					self.device.raw.handle(),
+					self.parameters,
+					std::ptr::null(),
+				);
+			}
+		}
+	}
+
+	/// Checks that an optimal NV12 image exists for `usage`.
+	pub(crate) fn format(
+		instance: &crate::device::Instance,
+		physical: vk::PhysicalDevice,
+		mut profiles: vk::VideoProfileListInfoKHR<'_>,
+		usage: vk::ImageUsageFlags,
+	) -> Result<(), Error> {
+		let instance = ash::khr::video_queue::Instance::new(&instance.entry, &instance.raw);
+		let query = instance.fp().get_physical_device_video_format_properties_khr;
+		let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+			.image_usage(usage)
+			.push_next(&mut profiles);
+		let missing = || unsupported(format!("the device has no optimal NV12 image for {usage:?}"));
+		let mut count = 0;
+		// SAFETY: the count is writable, and the profile lives through the call.
+		match unsafe { query(physical, &info, &mut count, std::ptr::null_mut()) } {
+			vk::Result::SUCCESS => {}
+			vk::Result::ERROR_FORMAT_NOT_SUPPORTED | vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR => {
+				return Err(missing());
+			}
+			error => return Err(vk_error("count video formats", error)),
+		}
+		let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+		// SAFETY: as above, with `count` initialized entries to write.
+		vk_check("query video formats", unsafe {
+			query(physical, &info, &mut count, formats.as_mut_ptr())
+		})?;
+		formats
+			.iter()
+			.take(count as usize)
+			.find(|format| {
+				format.format == NV12
+					&& format.image_tiling == vk::ImageTiling::OPTIMAL
+					&& format.image_type == vk::ImageType::TYPE_2D
+					&& format.image_usage_flags.contains(usage)
+			})
+			.map(|_| ())
+			.ok_or_else(missing)
+	}
+
+	fn bind(&mut self) -> Result<(), Error> {
 		let api = &self.device.raw;
 		let fp = self.device.video_queue.fp();
-		// SAFETY: the encoder drained the work using the session, or its setup failed.
+		let query = fp.get_video_session_memory_requirements_khr;
+		let mut count = 0;
+		// SAFETY: the session is live and the count writable.
+		vk_check("count session memory", unsafe {
+			query(api.handle(), self.raw, &mut count, std::ptr::null_mut())
+		})?;
+		let mut requirements = vec![vk::VideoSessionMemoryRequirementsKHR::default(); count as usize];
+		// SAFETY: as above, with `count` initialized entries to write.
+		vk_check("query session memory", unsafe {
+			query(api.handle(), self.raw, &mut count, requirements.as_mut_ptr())
+		})?;
+		requirements.truncate(count as usize);
+		let mut bindings = Vec::with_capacity(requirements.len());
+		for requirement in &requirements {
+			let needs = requirement.memory_requirements;
+			let kind = self
+				.device
+				.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+				.or_else(|| {
+					self.device
+						.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::empty())
+				})
+				.ok_or_else(|| unsupported("no memory for a video session"))?;
+			let info = vk::MemoryAllocateInfo::default()
+				.allocation_size(needs.size)
+				.memory_type_index(kind);
+			// SAFETY: the driver named the size and type.
+			let memory = check("allocate session memory", unsafe { api.allocate_memory(&info, None) })?;
+			self.memory.push(memory);
+			bindings.push(
+				vk::BindVideoSessionMemoryInfoKHR::default()
+					.memory_bind_index(requirement.memory_bind_index)
+					.memory(memory)
+					.memory_size(needs.size),
+			);
+		}
+		if bindings.is_empty() {
+			return Ok(());
+		}
+		// SAFETY: each binding has an allocation of its own that satisfies it.
+		vk_check("bind session memory", unsafe {
+			(fp.bind_video_session_memory_khr)(api.handle(), self.raw, bindings.len() as u32, bindings.as_ptr())
+		})
+	}
+}
+
+impl Drop for VideoSession {
+	fn drop(&mut self) {
+		self.destroy_parameters();
+		let api = &self.device.raw;
+		let fp = self.device.video_queue.fp();
+		// SAFETY: the owner drained the work using the session, or its setup failed.
 		unsafe {
-			(fp.destroy_video_session_parameters_khr)(api.handle(), self.parameters, std::ptr::null());
 			(fp.destroy_video_session_khr)(api.handle(), self.raw, std::ptr::null());
 			for memory in self.memory.drain(..) {
 				api.free_memory(memory, None);

@@ -39,6 +39,8 @@ macro_rules! std_video {
 	};
 }
 
+pub(crate) use std_video;
+
 fn headers(error: impl std::fmt::Display) -> Error {
 	Error::Headers(error.to_string())
 }

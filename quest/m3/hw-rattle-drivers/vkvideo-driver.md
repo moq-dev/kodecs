@@ -23,8 +23,7 @@ skipping fence synchronization before resource destruction on error paths and
      and `extern "system" fn` dispatch-table bindings loaded at runtime via
      `dlopen` (Linux) / `LoadLibraryW` (Windows) + `vkGetInstanceProcAddr`,
      recording foreign calls in `imports.axioms`.
-   - Port `Device`, `Session`, `Encoder` (and `Decoder` once
-     [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) lands),
+   - Port `Device`, `Session`, `Encoder`, `Decoder`,
      `Resources` (fence-before-free linear handle ownership), `import` (Unix
      DMA-BUF / external Vulkan image), `convert` (compute/copy NV12 upload),
      and the scripted `mock` Vulkan driver into `.rt`.
@@ -50,7 +49,3 @@ skipping fence synchronization before resource destruction on error paths and
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`extern "system"` + indirect C fn-ptr FFI) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (multi-OS `#[cfg(target_os = ...)]` + `dlopen`/`LoadLibrary`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`
 - kixel-ai/snek: [kixel-ai/snek#932](https://github.com/kixel-ai/snek/issues/932) (`mir2rs` `[foreign]` + platform-gated shim materialization) and [kixel-ai/snek#934](https://github.com/kixel-ai/snek/issues/934) (direct crate-surface emission) pinned in root `snek.toml`; verify with `gh issue view 932 934 -R kixel-ai/snek --json state` and `snek.toml`
-
-## Related
-
-- [vkvideo-h264-h265-decode](/quest/m3/vkvideo-h264-h265-decode.md) - `m3` H.264/H.265 decode expansion on `kodecs-vkvideo`

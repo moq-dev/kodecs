@@ -1,4 +1,4 @@
-//! The encoder's and imported images' lifecycles, on the scripted driver.
+//! Encoder, decoder and imported image lifecycles on the scripted driver.
 
 use super::{COMPUTE, Fence, IMAGE_BYTES, LINEAR, Mock, Op, VIDEO, chain, state};
 use crate::codec::profile;
@@ -529,4 +529,211 @@ fn a_mapping_fits_a_slice() {
 	assert!(state(|state| !state.objects.values().any(|object| {
 		matches!(object.data, super::Data::Fence(Fence::Pending))
 	})));
+}
+
+#[test]
+fn decode_reuses_only_retired_slots() {
+	for codec in [Codec::H264, Codec::H265] {
+		for distinct in [true, false] {
+			let mock = Mock::new(Vec::new());
+			state(|s| {
+				s.decode_status = distinct;
+				s.vendor_id = 0; // The verified encoder list must not gate decode.
+				if !distinct {
+					s.decode_caps = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
+				}
+			});
+			let mut decoder = mock.decoder(codec).unwrap();
+			for (i, n) in [0, 1, 2, 0].into_iter().enumerate() {
+				let frames = decoder.decode(&fuzz::decode_unit(codec, n), i as u64 + 5).unwrap();
+				assert_eq!(frames.len(), 1);
+				let f = &frames[0];
+				assert_eq!((f.width, f.height, f.timestamp), (38, 18, i as u64 + 5));
+				assert_eq!(f.data.as_ref(), &[0x7b; 38 * 18 * 3 / 2]);
+			}
+			assert!(decoder.flush().is_empty());
+			let actual: Vec<_> = state(|s| {
+				s.log
+					.iter()
+					.filter_map(|op| match op {
+						Op::Decode { slots, .. } => Some(slots.clone()),
+						_ => None,
+					})
+					.collect()
+			});
+			assert_eq!(actual, [(0, vec![]), (1, vec![0]), (0, vec![1]), (0, vec![])]);
+		}
+	}
+}
+
+#[test]
+fn decode_failure_drains_before_recovery() {
+	for codec in [Codec::H264, Codec::H265] {
+		let unit = fuzz::decode_unit(codec, 0);
+		for failure in [
+			("create_video_session_parameters", 0),
+			("queue_submit2", 0),
+			("queue_submit2", 1),
+			("wait_for_fences", 0),
+			("get_query_pool_results", 0),
+			("map_memory", 1),
+		] {
+			let mock = Mock::new(Vec::new());
+			let mut decoder = mock.decoder(codec).unwrap();
+			state(|s| s.fail = Some(failure));
+			assert!(
+				matches!(decoder.decode(&unit, 0), Err(Error::Vulkan { .. })),
+				"{failure:?}"
+			);
+			assert!(state(|s| s.submissions.iter().all(|sub| sub.done)));
+			assert_eq!(decoder.decode(&unit, 1).unwrap()[0].timestamp, 1);
+		}
+	}
+}
+
+#[test]
+fn decode_rejects_missing_capabilities_and_bad_data() {
+	for codec in [Codec::H264, Codec::H265] {
+		let mock = Mock::new(Vec::new());
+		state(|s| s.decode_queue = false);
+		assert!(matches!(mock.decoder(codec), Err(Error::Unsupported(reason)) if reason.contains("decode queue")));
+		state(|s| {
+			s.decode_queue = true;
+			s.decode_caps = vk::VideoDecodeCapabilityFlagsKHR::empty();
+		});
+		assert!(matches!(mock.decoder(codec), Err(Error::Unsupported(reason)) if reason.contains("coincident")));
+		state(|s| s.decode_caps = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+		let mut decoder = mock.decoder(codec).unwrap();
+		let idr = fuzz::decode_unit(codec, 0);
+		assert!(decoder.decode(&[], 0).is_err());
+		assert!(decoder.decode(&fuzz::decode_unit(codec, 1), 0).is_err());
+		assert!(decoder.decode(&[idr.clone(), idr.clone()].concat(), 0).is_err());
+		assert!(state(|s| s.submissions.is_empty()));
+		state(|s| s.feedback[2] = vk::QueryResultStatusKHR::ERROR.as_raw() as u32);
+		assert!(matches!(decoder.decode(&idr, 0), Err(Error::DecodeStatus { .. })));
+		state(|s| s.alignment = isize::MAX as u64 + 1);
+		assert!(matches!(decoder.decode(&idr, 0), Err(Error::Unsupported(reason)) if reason.contains("slice limit")));
+	}
+}
+
+#[test]
+fn decode_drains_submissions_even_on_device_loss() {
+	for (lost, fail_idle) in [(0, false), (1, false), (0, true), (1, true)] {
+		let mock = Mock::new(Vec::new());
+		let mut decoder = mock.decoder(Codec::H264).unwrap();
+		state(|s| {
+			s.lost_submission = Some(lost);
+			s.fail_idle = fail_idle;
+		});
+		let result = decoder.decode(&fuzz::decode_unit(Codec::H264, 0), 0);
+		assert!(matches!(result, Err(Error::Vulkan { code, .. }) if code == vk::Result::ERROR_DEVICE_LOST.as_raw()));
+		state(|s| {
+			assert_eq!(s.submissions.len(), lost + 1);
+			assert!(s.submissions.iter().all(|sub| sub.done));
+		});
+	}
+}
+
+#[test]
+fn decode_skips_enhancement_layers_but_rejects_damaged_headers() {
+	for (codec, extension, damaged) in [
+		(Codec::H264, &[0x74, 0x80][..], &[0xe8, 0x80][..]), // MVC/SVC and a forbidden PPS bit
+		(Codec::H265, &[68, 9, 0x80], &[68, 0, 0x80]),       // layer 1 PPS and a zero temporal_id_plus1
+	] {
+		let mock = Mock::new(Vec::new());
+		let mut decoder = mock.decoder(codec).unwrap();
+		let first = fuzz::decode_unit(codec, 0);
+		let next = fuzz::decode_unit(codec, 1);
+		let layered = [&first[..], &[0, 0, 1], extension].concat();
+		assert_eq!(decoder.decode(&layered, 1).unwrap()[0].timestamp, 1);
+		let broken = [&[0, 0, 1][..], damaged, &next].concat();
+		assert!(matches!(decoder.decode(&broken, 2), Err(Error::Bitstream(_))));
+		assert_eq!(state(|s| s.submissions.len()), 2);
+	}
+}
+
+#[test]
+fn avc_partition_a_is_never_submitted() {
+	let mock = Mock::new(Vec::new());
+	let mut decoder = mock.decoder(Codec::H264).unwrap();
+	decoder.decode(&fuzz::decode_unit(Codec::H264, 0), 0).unwrap();
+	let mut slice = fuzz::decode_unit(Codec::H264, 1);
+	let header = slice.iter().position(|&b| b == 1).unwrap() + 1;
+	slice[header] = (slice[header] & 0xe0) | 2;
+	assert!(matches!(decoder.decode(&slice, 1), Err(Error::Unsupported(_))));
+	assert_eq!(state(|s| s.submissions.len()), 2);
+}
+
+#[test]
+fn hevc_main_excludes_eight_sample_coding_tree_blocks() {
+	let mock = Mock::new(Vec::new());
+	let mut decoder = mock.decoder(Codec::H265).unwrap();
+	let tools = kodecs_h265::Tools {
+		log2_ctb: 3,
+		log2_max_tb: 3,
+		depth_inter: 1,
+		depth_intra: 1,
+		..fuzz::TOOLS
+	};
+	let sps = kodecs_h265::SpsBuilder::new(30, tools)
+		.resolution(64, 32, 38, 18)
+		.build()
+		.unwrap();
+	let vps = kodecs_h265::VpsBuilder::new(30).build().unwrap();
+	let pps = kodecs_h265::PpsBuilder::new(tools).build().unwrap();
+	let idr = kodecs_h265::SliceHeaderBuilder::new(19, kodecs_h265::SliceType::I, tools)
+		.build()
+		.unwrap();
+	let data = [vps.bytes(), sps.bytes(), pps.bytes(), idr.bytes(), &[0xc0]].concat();
+	let error = decoder.decode(&data, 0).unwrap_err();
+	assert!(
+		matches!(&error, Error::Unsupported(reason) if reason.contains("CTB")),
+		"{error}"
+	);
+	assert!(state(|s| s.submissions.is_empty()));
+}
+
+#[test]
+fn hevc_sub_layer_non_reference_can_predict_a_higher_layer() {
+	let mock = Mock::new(Vec::new());
+	let codec = Codec::H265;
+	let mut decoder = mock.decoder(codec).unwrap();
+	let first = fuzz::decode_unit(codec, 0);
+	let mut rest = first.as_slice();
+	let mut data = Vec::new();
+	// Add a second temporal sub-layer to the VPS and SPS. Their general
+	// profile_tier_level takes 12 bytes. Both sub-layer present flags
+	// and the remaining reserved bits are zero (H.265 7.3.3).
+	for prefix in [4, 1] {
+		let nal = kodecs_h264::split_annex_b(&mut rest, first.len()).unwrap().unwrap();
+		let mut rbsp = kodecs_h264::unescape(&nal[2..], first.len()).unwrap();
+		rbsp[if prefix == 4 { 1 } else { 0 }] |= 2;
+		rbsp.splice(prefix + 12..prefix + 12, [0, 0]);
+		data.extend_from_slice(&[0, 0, 1]);
+		data.extend_from_slice(&nal[..2]);
+		kodecs_h264::escape(&rbsp, &mut data);
+	}
+	data.extend_from_slice(rest);
+	decoder.decode(&data, 0).unwrap();
+	let mut lower = fuzz::decode_unit(codec, 1);
+	lower[4] = 0; // TRAIL_N
+	decoder.decode(&lower, 1).unwrap();
+	let mut higher = fuzz::decode_unit(codec, 2);
+	higher[5] = 2; // TemporalId = 1
+	assert_eq!(decoder.decode(&higher, 2).unwrap()[0].timestamp, 2);
+}
+
+#[test]
+fn hevc_sub_layer_non_reference_cannot_predict_its_own_layer() {
+	let codec = Codec::H265;
+	let mock = Mock::new(Vec::new());
+	let mut decoder = mock.decoder(codec).unwrap();
+	decoder.decode(&fuzz::decode_unit(codec, 0), 0).unwrap();
+	let mut non_reference = fuzz::decode_unit(codec, 1);
+	assert_eq!(non_reference[4], 2);
+	non_reference[4] = 0; // TRAIL_R -> TRAIL_N, without changing the slice header.
+	decoder.decode(&non_reference, 1).unwrap();
+	let result = decoder.decode(&fuzz::decode_unit(codec, 2), 2);
+	assert!(matches!(result, Err(Error::Bitstream(reason)) if reason.contains("temporal layer")));
+	assert_eq!(state(|s| s.submissions.len()), 4);
 }
