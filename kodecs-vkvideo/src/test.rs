@@ -133,6 +133,40 @@ fn the_lowest_level_covers_size_rate_and_bitrate() {
 }
 
 #[test]
+fn shared_levels_handle_rate_boundaries_and_invalid_inputs() {
+	use kodecs_h264::{Level, MainLevel as Avc};
+	use kodecs_h265::MainLevel as Hevc;
+
+	// Table A-1 allows 99 macroblocks at 15 fps, Table A.8 allows 36,864 samples at 15 fps.
+	for (num, index) in [(15_000, 0), (15_001, 1)] {
+		assert_eq!(Avc::lowest(176, 144, num, 1000, None, None).unwrap().index, index);
+		assert_eq!(Hevc::lowest(256, 144, num, 1000, None, None).unwrap().index, index);
+	}
+	let avc = |bitrate, floor| Avc::lowest(16, 16, 1, 1, bitrate, floor).map(|it| it.level);
+	let hevc = |bitrate, floor| Hevc::lowest(16, 16, 1, 1, bitrate, floor).map(|it| it.level_idc);
+	assert_eq!(avc(Some(64_000), None), Some(Level::L1));
+	assert_eq!(avc(Some(64_001), None), Some(Level::L1_1));
+	assert_eq!(avc(None, Some(Level::L4_1)), Some(Level::L4_1));
+	assert_eq!(hevc(Some(128_000), None), Some(30));
+	assert_eq!(hevc(Some(128_001), None), Some(60));
+	assert_eq!(hevc(None, Some(123)), Some(123));
+	assert_eq!(avc(None, Some(Level::Unknown(255))), None);
+	assert_eq!(hevc(None, Some(255)), None);
+	assert_eq!(avc(Some(u64::MAX), None), None);
+	assert_eq!(hevc(Some(u64::MAX), None), None);
+	for (w, h, num, den) in [
+		(0, 16, 30, 1),
+		(16, 0, 30, 1),
+		(16, 16, 0, 1),
+		(16, 16, 30, 0),
+		(u32::MAX, u32::MAX, u32::MAX, 1),
+	] {
+		assert_eq!(Avc::lowest(w, h, num, den, None, None), None);
+		assert_eq!(Hevc::lowest(w, h, num, den, None, None), None);
+	}
+}
+
+#[test]
 fn conversion_rows_hit_the_nominal_range() {
 	let apply = |color: Color, rgb: [f32; 3]| {
 		color

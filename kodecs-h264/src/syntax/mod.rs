@@ -10,8 +10,8 @@ mod sps;
 pub(crate) mod write;
 
 pub use crate::api::{
-	AspectRatio, Colour, Cpb, Crop, Hrd, Level, Limits, Marking, Matrix, Mmco, Modification, PicOrderCnt, Pps, Profile,
-	Restriction, SliceHeader, SliceType, Sps, SpsMetadata, Timing, VideoSignal, Vui, Weight, WeightTable,
+	AspectRatio, Colour, Cpb, Crop, Hrd, Level, Limits, MainLevel, Marking, Matrix, Mmco, Modification, PicOrderCnt,
+	Pps, Profile, Restriction, SliceHeader, SliceType, Sps, SpsMetadata, Timing, VideoSignal, Vui, Weight, WeightTable,
 };
 pub use bits::{BitReader, Error, escape, unescape, unescape_prefix};
 pub use nal::{Nalu, NaluHeader, NaluType, split_annex_b};

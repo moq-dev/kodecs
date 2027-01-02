@@ -5,7 +5,8 @@ pub from Dpb use *
 
 from Prim.Native.Nat use suc, zero, ◌%◌, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from RattleIntegers.Integer use floor_div, ltb_ℤ, magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
-from Rattle.kodecs_h264.types use Average, Put, motion-Block as Block, motion-Weights as Weights, motion-Write as Write
+from RattleGenerated.Prelude use Option, Some
+from Rattle.kodecs_h264.types use level-MainLevel, Average, Put, motion-Block as Block, motion-Weights as Weights, motion-Write as Write
 from native.Bool use eqb, ltb
 from native.List use drop, get_or, length, set, take
 from std.Bool use Bool, cond, false, not, true
@@ -221,3 +222,8 @@ abbrev pub blended : (mix : ℕ → ℕ → ℕ) (width dst_stride src_stride ro
 blended mix width dst_stride src_stride zero dst other to from = dst
 blended mix width dst_stride src_stride (suc rows) dst other to from =
     blended mix width dst_stride src_stride rows (mixed mix width dst other to from) other (to + dst_stride) (from + src_stride)
+
+-- Selection never accepts an invalid clock or a bitrate above the declared ceiling.
+abbrev pub MainLevelWithin : level-MainLevel → ℕ → ℕ → Option ℕ → Type 0
+MainLevelWithin it num den bitrate =
+    (0 < num) × (0 < den) × (it.index < 19) × ((rate : _) → bitrate ≡ Some rate → rate ≤ it.max_bitrate)

@@ -597,6 +597,10 @@ pub struct PredWeightTable {
 }
 
 impl PredWeightTable {
+    pub(crate) fn none() -> PredWeightTable {
+        PredWeightTable::new(&WeightTable::none())
+    }
+
     fn new(table: &WeightTable) -> PredWeightTable {
         let (l0, l1) = (table.l0, table.l1);
         PredWeightTable {

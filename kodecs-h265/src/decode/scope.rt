@@ -5,31 +5,7 @@ use crate::error::ParseError;
 use crate::pps::Pps;
 use crate::sps::Sps;
 
-/// The limits of table A.8 that hold for a sequence.
-#[derive(Clone, Copy, Drop)]
-struct Limits {
-    luma_samples: u32,
-    tile_rows: u32,
-    tile_columns: u32,
-}
-
-/// Those of `general_level_idc`, or `None` for one that table A.8 doesn't have, or that is above level 6.2.
-fn limits(level: u8) -> Option<Limits>
-    ensures { (it : _) → result ≡ Some it → it.luma_samples ≤ 35651584 }
-{
-    let (luma_samples, tile_rows, tile_columns) = match level {
-        30 => (36_864, 1, 1),
-        60 => (122_880, 1, 1),
-        63 => (245_760, 1, 1),
-        90 => (552_960, 2, 2),
-        93 => (983_040, 3, 3),
-        120 | 123 => (2_228_224, 5, 5),
-        150 | 153 | 156 => (8_912_896, 11, 10),
-        180 | 183 | 186 => (35_651_584, 22, 20),
-        _ => return None,
-    };
-    Some(Limits { luma_samples, tile_rows, tile_columns })
-}
+use crate::ptl::limits;
 
 /// Whether it is valid, or what isn't supported.
 fn support(supported: bool, what: &'static str) -> Result<(), ParseError>

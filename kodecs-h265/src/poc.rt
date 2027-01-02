@@ -78,7 +78,20 @@ impl PocTracker {
         header: &SliceHeader,
         log2_max_pic_order_cnt_lsb_minus4: u8,
     ) -> Result<(PocOutput, PocUpdate), ParseError> {
-        let kind = nalu.kind();
+        self.derive_picture(nalu.kind(), nalu.temporal_id(), header, log2_max_pic_order_cnt_lsb_minus4)
+    }
+
+    /// Derives picture order directly from the NAL header fields and slice syntax, before encoding.
+    pub fn derive_picture(
+        &self,
+        kind: u8,
+        temporal_id: u8,
+        header: &SliceHeader,
+        log2_max_pic_order_cnt_lsb_minus4: u8,
+    ) -> Result<(PocOutput, PocUpdate), ParseError>
+        ensures { (it : _) → result ≡ Ok it → specs.Within 2147483648 2147483647 it.0.pic_order_cnt }
+    {
+        if kind > 63 || temporal_id > 6 { return Err(ParseError::Invalid("NAL header")); }
         // An IDR or BLA picture, or a CRA picture that starts a sequence.
         let restarts = 16 <= kind && kind <= 20
             || kind == CRA && (self.first_picture_in_bitstream || self.first_picture_after_eos || self.prev.is_none());
@@ -103,7 +116,7 @@ impl PocTracker {
         };
         let pic_order_cnt = fit(msb + lsb)?;
         // Not a RADL, RASL or sub-layer non-reference picture.
-        let valid_for_prev_tid0_pic = nalu.temporal_id() == 0 && !(6 <= kind && kind <= 9 || kind <= 14 && kind % 2 == 0);
+        let valid_for_prev_tid0_pic = temporal_id == 0 && !(6 <= kind && kind <= 9 || kind <= 14 && kind % 2 == 0);
         let no_output_of_prior_pics_flag =
             restarts && !self.first_picture_in_bitstream && (kind == CRA || header.no_output_of_prior_pics_flag);
         let output = PocOutput {

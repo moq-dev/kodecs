@@ -160,6 +160,8 @@ fn unknown_holding_a_named_value() {
 	hand.write(3, &mut out).unwrap();
 	assert_eq!(Sps::parse(&out[4..], 1 << 20), Ok(sps.clone()));
 	assert_eq!(Limits::new(hand.profile, false, hand.level), Ok(sps.limits));
+	let selected = crate::MainLevel::lowest(64, 64, 30, 1, None, Some(hand.level)).unwrap();
+	assert_eq!(selected.level, Level::L4);
 }
 
 #[test]
@@ -203,4 +205,44 @@ fn builders_refuse_invalid_values() {
 	};
 	let header = SliceHeaderBuilder::new(&sps, &pps, SliceType::P).frame_num(16);
 	assert_eq!(header.build(p), Err(Error::Range));
+}
+
+#[test]
+fn crop_combines_visible_offsets_and_macroblock_padding() {
+	let builder = SpsBuilder::new(Profile::Main, Level::L3).resolution(190, 110);
+	let crop = Crop {
+		left: 4,
+		right: 20,
+		top: 2,
+		bottom: 10,
+	};
+	let sps = builder.clone().crop(crop).build().unwrap();
+	assert_eq!((sps.width_mbs, sps.height_mbs), (12, 7));
+	assert_eq!(
+		sps.crop,
+		Some(Crop {
+			right: 22,
+			bottom: 12,
+			..crop
+		})
+	);
+	let mut bytes = Vec::new();
+	sps.write(3, &mut bytes).unwrap();
+	assert_eq!(Sps::parse(&bytes[4..], bytes.len()).unwrap(), sps);
+
+	for invalid in [
+		Crop { left: 1, ..crop },
+		Crop { right: 186, ..crop },
+		Crop { bottom: 108, ..crop },
+		Crop {
+			right: u32::MAX,
+			..crop
+		},
+		Crop {
+			top: u32::MAX - 1,
+			..crop
+		},
+	] {
+		assert!(builder.clone().crop(invalid).build().is_err());
+	}
 }

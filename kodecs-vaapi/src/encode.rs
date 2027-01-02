@@ -1414,26 +1414,7 @@ fn config_attribute(
 /// so a lower one would buy nothing. Above 1080p (a 1440p or 4K screen share) a
 /// fixed level 4 would declare a stream its decoder may refuse.
 fn level(width: u32, height: u32, framerate: u32) -> Option<Level> {
-	// H.264 Table A-1: (level, MaxMBPS, MaxFS).
-	const LEVELS: [(Level, u64, u64); 8] = [
-		(Level::L4, 245_760, 8_192),
-		(Level::L4_2, 522_240, 8_704),
-		(Level::L5, 589_824, 22_080),
-		(Level::L5_1, 983_040, 36_864),
-		(Level::L5_2, 2_073_600, 36_864),
-		(Level::L6, 4_177_920, 139_264),
-		(Level::L6_1, 8_355_840, 139_264),
-		(Level::L6_2, 16_711_680, 139_264),
-	];
-	let (width_mbs, height_mbs) = (u64::from(width.div_ceil(16)), u64::from(height.div_ceil(16)));
-	let frame = width_mbs * height_mbs;
-	let rate = frame * u64::from(framerate.max(1));
-	// A.3.1 also bounds each side: PicWidthInMbs² and FrameHeightInMbs² <= 8 * MaxFS.
-	let side = width_mbs.max(height_mbs);
-	LEVELS
-		.into_iter()
-		.find(|&(_, max_rate, max_frame)| frame <= max_frame && side * side <= 8 * max_frame && rate <= max_rate)
-		.map(|(level, _, _)| level)
+	kodecs_h264::MainLevel::lowest(width, height, framerate.max(1), 1, None, Some(Level::L4)).map(|it| it.level)
 }
 
 /// Returns the HRD buffer in bits for `bitrate`: [`HRD_FRAMES`] frames of it.

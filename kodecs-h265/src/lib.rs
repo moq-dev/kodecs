@@ -36,10 +36,10 @@ include!(concat!(env!("OUT_DIR"), "/generated_shim.rs"));
 // Only tests use the translated hash to check the interpreter's answers.
 pub use api::{
 	BitstreamRestriction, ConformanceWindow, CpbSpec, DeblockingFilter, DefaultDisplayWindow, Hrd, LongTermRefPics,
-	Nalu, ParseError, PcmInfo, PocOutput, PocTracker, PocUpdate, Point, Pps, PpsRangeExtension, PpsSccExtension,
-	PredWeightTable, ProfileInfo, ProfileTierLevel, Rect, RefPicListModification, ScalingLists, ShortTermRefPicSet,
-	SliceHeader, SliceType, Sps, SpsMetadata, SpsMultilayerExtension, SpsRangeExtension, SpsSccExtension, SubLayerHrd,
-	TilesInfo, Units, VideoSignal, Vps, VpsTiming, Vui, VuiTiming, au_boundary,
+	MainLevel, Nalu, ParseError, PcmInfo, PocOutput, PocTracker, PocUpdate, Point, Pps, PpsRangeExtension,
+	PpsSccExtension, PredWeightTable, ProfileInfo, ProfileTierLevel, Rect, RefPicListModification, ScalingLists,
+	ShortTermRefPicSet, SliceHeader, SliceType, Sps, SpsMetadata, SpsMultilayerExtension, SpsRangeExtension,
+	SpsSccExtension, SubLayerHrd, TilesInfo, Units, VideoSignal, Vps, VpsTiming, Vui, VuiTiming, au_boundary,
 };
 pub(crate) use api::{
 	CheckedPps, CheckedSps, checked_pps, checked_sps, parse_slice, pps_syntax, reread_pps, slice_pps_id,

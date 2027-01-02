@@ -684,12 +684,18 @@ pub fn write_slice(slice: SliceHeader, header: NaluHeader, sps: &Sps, pps: &Pps,
 }
 
 /// Validate the builder's request against what a receiver will parse.
-pub fn build_sps(mut sps: Sps, width: u32, height: u32) -> Result<Sps, Error> {
+pub fn build_sps(mut sps: Sps, width: u32, height: u32) -> Result<Sps, Error>
+    ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
+{
+    if width % 2 != 0 || height % 2 != 0 { return Err(Error::Range); }
     sps.width_mbs = width.div_ceil(16);
     sps.height_mbs = height.div_ceil(16);
     let right = (16 - width % 16) % 16;
     let bottom = (16 - height % 16) % 16;
-    sps.crop = if right != 0 || bottom != 0 { Some(Crop { left: 0, right, top: 0, bottom }) } else { None };
+    let mut crop = sps.crop.unwrap_or(Crop { left: 0, right: 0, top: 0, bottom: 0 });
+    crop.right = crop.right.checked_add(right).ok_or(Error::Range)?;
+    crop.bottom = crop.bottom.checked_add(bottom).ok_or(Error::Range)?;
+    sps.crop = if crop.left | crop.right | crop.top | crop.bottom == 0 { None } else { Some(crop) };
     let raw = nal_bytes(0x67, &sps_rbsp(&sps)?)?;
     let built = Sps::parse(&raw, raw.len())?;
     let requested = Level::new(sps.level.value());

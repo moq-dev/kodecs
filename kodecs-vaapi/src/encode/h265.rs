@@ -556,30 +556,7 @@ pub(super) fn round(
 /// Only those limits, as for H.264: the level's maximum bitrate is not
 /// checked, since the bitrate can change while the SPS cannot.
 fn level((width, height): (u32, u32), framerate: u32) -> Option<u8> {
-	// H.265 Table A.8: (level_idc, MaxLumaPs, MaxLumaSr).
-	const LEVELS: [(u8, u64, u64); 13] = [
-		(30, 36_864, 552_960),
-		(60, 122_880, 3_686_400),
-		(63, 245_760, 7_372_800),
-		(90, 552_960, 16_588_800),
-		(93, 983_040, 33_177_600),
-		(120, 2_228_224, 66_846_720),
-		(123, 2_228_224, 133_693_440),
-		(150, 8_912_896, 267_386_880),
-		(153, 8_912_896, 534_773_760),
-		(156, 8_912_896, 1_069_547_520),
-		(180, 35_651_584, 1_069_547_520),
-		(183, 35_651_584, 2_139_095_040),
-		(186, 35_651_584, 4_278_190_080),
-	];
-	let size = u64::from(width) * u64::from(height);
-	let rate = size * u64::from(framerate.max(1));
-	// A.4.1: neither side may exceed sqrt(8 * MaxLumaPs).
-	let side = u64::from(width.max(height)).pow(2);
-	LEVELS
-		.into_iter()
-		.find(|&(_, max_size, max_rate)| size <= max_size && side <= 8 * max_size && rate <= max_rate)
-		.map(|(level, _, _)| level)
+	kodecs_h265::MainLevel::lowest(width, height, framerate.max(1), 1, None, None).map(|it| it.level_idc)
 }
 
 #[cfg(test)]

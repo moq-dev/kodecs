@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-	Error, Level, Limits, Marking, Modification, NaluHeader, PicOrderCnt, Pps, Profile, SliceHeader, SliceType, Sps,
-	Vui,
+	Crop, Error, Level, Limits, Marking, Modification, NaluHeader, PicOrderCnt, Pps, Profile, SliceHeader, SliceType,
+	Sps, Vui,
 };
 use crate::api;
 
@@ -114,6 +114,13 @@ impl SpsBuilder {
 	pub fn resolution(mut self, width: u32, height: u32) -> Self {
 		self.width = width;
 		self.height = height;
+		self
+	}
+
+	/// Further crop the requested resolution on any side, in even luma samples.
+	/// The builder also hides any padding to whole macroblocks on the right and bottom.
+	pub fn crop(mut self, crop: Crop) -> Self {
+		self.sps.crop = Some(crop);
 		self
 	}
 

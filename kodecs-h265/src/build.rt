@@ -1,0 +1,261 @@
+//! Typed forms of the low-latency headers in `write`. These need no RBSP, NAL framing or slice data.
+
+use crate::error::{ensure, ParseError};
+use crate::pps::Pps;
+use crate::ptl::{self, ProfileTierLevel};
+use crate::rps::ShortTermRefPicSet;
+use crate::slice::{PredWeightTable, RefPicListModification, SliceHeader, SliceType};
+use crate::sps::{self, ConformanceWindow, Sps};
+use crate::vps::{Vps, VpsTiming};
+use crate::vui::{BitstreamRestriction, VideoSignal, Vui, VuiTiming};
+use crate::write::{IDR_W_RADL, LOG2_MAX_POC_LSB_MINUS4, SpsFields, TRAIL_R};
+
+const BUFFERING: [u8; 7] = [1, 0, 0, 0, 0, 0, 0];
+
+pub fn build_vps(level_idc: u8, num: u32, den: u32) -> Result<Vps, ParseError>
+    ensures within { (it : _) → result ≡ Ok it → specs.VpsWithin it }
+    ensures clock { (it : _) → result ≡ Ok it → specs.VpsClock it num den }
+{
+    ensure(level_idc != 0 && num != 0 && den != 0, "VPS level or timing")?;
+    Ok(Vps {
+        video_parameter_set_id: 0,
+        base_layer_internal_flag: true,
+        base_layer_available_flag: true,
+        max_layers_minus1: 0,
+        max_sub_layers_minus1: 0,
+        temporal_id_nesting_flag: true,
+        profile_tier_level: ProfileTierLevel::main(level_idc),
+        sub_layer_ordering_info_present_flag: false,
+        max_dec_pic_buffering_minus1: BUFFERING,
+        max_num_reorder_pics: [0; 7],
+        max_latency_increase_plus1: [0; 7],
+        max_layer_id: 0,
+        num_layer_sets_minus1: 0,
+        timing: Some(VpsTiming {
+            num_units_in_tick: den,
+            time_scale: num,
+            poc_proportional_to_timing_flag: true,
+            num_ticks_poc_diff_one_minus1: 0,
+        }),
+        hrd_layer_set_idx: Vec::new(),
+        cprms_present_flag: Vec::new(),
+        hrd_parameters: Vec::new(),
+        extension_flag: false,
+    })
+}
+
+pub fn build_sps(fields: SpsFields) -> Result<Sps, ParseError>
+    ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
+    ensures clock { (it : _) → result ≡ Ok it → specs.SpsClock it fields.num fields.den }
+{
+    let SpsFields {
+        coded_width, coded_height, visible_width, visible_height, level_idc, num, den,
+        log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb, depth_inter, depth_intra,
+        amp, sao, temporal_mvp, colour_primaries, transfer_characteristics, matrix_coeffs, full_range,
+    } = fields;
+    ensure(level_idc != 0 && num != 0 && den != 0, "SPS level or timing")?;
+    // Apply the same bounds as Format::read and Blocks::read before deriving sizes.
+    ensure(visible_width > 0 && visible_width <= coded_width && coded_width <= sps::MAX_DIMENSION, "width")?;
+    ensure(visible_height > 0 && visible_height <= coded_height && coded_height <= sps::MAX_DIMENSION, "height")?;
+    let right = coded_width - visible_width;
+    let bottom = coded_height - visible_height;
+    ensure(right % 2 == 0 && bottom % 2 == 0, "conformance_window")?;
+    ensure(3 <= log2_min_cb && log2_min_cb <= log2_ctb && log2_ctb <= 6, "coding blocks")?;
+    ensure(2 <= log2_min_tb && log2_min_tb < log2_min_cb && log2_min_tb <= log2_max_tb, "minimum transform")?;
+    ensure(log2_max_tb <= 5 && log2_max_tb <= log2_ctb, "maximum transform")?;
+    ensure(depth_inter <= log2_ctb - log2_min_tb && depth_intra <= log2_ctb - log2_min_tb, "transform depth")?;
+    ensure(sps::is_whole(coded_width, log2_min_cb as u8) && sps::is_whole(coded_height, log2_min_cb as u8), "coding block alignment")?;
+    let samples = coded_width * coded_height;
+    if level_idc != 255 && samples > ptl::max_luma_samples(level_idc) { return Err(ParseError::Level); }
+    let columns = sps::split(coded_width, log2_ctb as u8);
+    let rows = sps::split(coded_height, log2_ctb as u8);
+    let mut vui = Vui::inferred()?;
+    vui.video_signal = Some(VideoSignal {
+        video_format: 5,
+        video_full_range_flag: full_range,
+        colour_description_present_flag: true,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    });
+    vui.timing = Some(VuiTiming {
+        num_units_in_tick: den,
+        time_scale: num,
+        poc_proportional_to_timing_flag: true,
+        num_ticks_poc_diff_one_minus1: 0,
+    });
+    vui.bitstream_restriction = Some(BitstreamRestriction {
+        tiles_fixed_structure_flag: false,
+        motion_vectors_over_pic_boundaries_flag: true,
+        restricted_ref_pic_lists_flag: true,
+        min_spatial_segmentation_idc: 0,
+        max_bytes_per_pic_denom: 0,
+        max_bits_per_min_cu_denom: 0,
+        log2_max_mv_length_horizontal: 15,
+        log2_max_mv_length_vertical: 15,
+    });
+    Ok(Sps {
+        video_parameter_set_id: 0,
+        max_sub_layers_minus1: 0,
+        temporal_id_nesting_flag: true,
+        profile_tier_level: ProfileTierLevel::main(level_idc),
+        seq_parameter_set_id: 0,
+        chroma_format_idc: 1,
+        separate_colour_plane_flag: false,
+        pic_width_in_luma_samples: coded_width as u16,
+        pic_height_in_luma_samples: coded_height as u16,
+        conformance_window: if right == 0 && bottom == 0 { None } else {
+            Some(ConformanceWindow { left: 0, right: right / 2, top: 0, bottom: bottom / 2 })
+        },
+        bit_depth_luma_minus8: 0,
+        bit_depth_chroma_minus8: 0,
+        log2_max_pic_order_cnt_lsb_minus4: LOG2_MAX_POC_LSB_MINUS4 as u8,
+        sub_layer_ordering_info_present_flag: false,
+        max_dec_pic_buffering_minus1: BUFFERING,
+        max_num_reorder_pics: [0; 7],
+        max_latency_increase_plus1: [0; 7],
+        log2_min_luma_coding_block_size_minus3: (log2_min_cb - 3) as u8,
+        log2_diff_max_min_luma_coding_block_size: (log2_ctb - log2_min_cb) as u8,
+        log2_min_luma_transform_block_size_minus2: (log2_min_tb - 2) as u8,
+        log2_diff_max_min_luma_transform_block_size: (log2_max_tb - log2_min_tb) as u8,
+        max_transform_hierarchy_depth_inter: depth_inter as u8,
+        max_transform_hierarchy_depth_intra: depth_intra as u8,
+        scaling_list_enabled: false,
+        scaling_list: None,
+        amp_enabled_flag: amp,
+        sample_adaptive_offset_enabled_flag: sao,
+        pcm: None,
+        short_term_ref_pic_set: Vec::new(),
+        long_term_ref_pics: None,
+        temporal_mvp_enabled_flag: temporal_mvp,
+        strong_intra_smoothing_enabled_flag: false,
+        vui: Some(vui),
+        extension_present_flag: false,
+        range: None,
+        multilayer_extension: None,
+        three_d_extension: None,
+        scc: None,
+        extension_4bits: 0,
+        min_cb_log2_size_y: log2_min_cb,
+        ctb_log2_size_y: log2_ctb,
+        ctb_size_y: sps::block_size(log2_ctb as u8),
+        pic_height_in_ctbs_y: rows,
+        pic_width_in_ctbs_y: columns,
+        pic_size_in_ctbs_y: columns * rows,
+        chroma_array_type: 1,
+        wp_offset_half_range_y: 128,
+        wp_offset_half_range_c: 128,
+        max_tb_log2_size_y: log2_max_tb,
+        pic_size_in_samples_y: samples,
+    })
+}
+
+pub fn build_pps(transform_skip: bool, cu_qp_delta: bool, depth: u32) -> Result<Pps, ParseError>
+    ensures within { (it : _) → result ≡ Ok it → specs.PpsWithin it }
+{
+    ensure(depth <= 3, "diff_cu_qp_delta_depth")?;
+    Ok(Pps {
+        pic_parameter_set_id: 0,
+        seq_parameter_set_id: 0,
+        dependent_slice_segments_enabled_flag: false,
+        output_flag_present_flag: false,
+        num_extra_slice_header_bits: 0,
+        sign_data_hiding_enabled_flag: false,
+        cabac_init_present_flag: false,
+        num_ref_idx_l0_default_active_minus1: 0,
+        num_ref_idx_l1_default_active_minus1: 0,
+        init_qp_minus26: 0,
+        constrained_intra_pred_flag: false,
+        transform_skip_enabled_flag: transform_skip,
+        diff_cu_qp_delta_depth: if cu_qp_delta { Some(depth as u8) } else { None },
+        cb_qp_offset: 0,
+        cr_qp_offset: 0,
+        slice_chroma_qp_offsets_present_flag: false,
+        weighted_pred_flag: false,
+        weighted_bipred_flag: false,
+        transquant_bypass_enabled_flag: false,
+        tiles: None,
+        entropy_coding_sync_enabled_flag: false,
+        loop_filter_across_slices_enabled_flag: true,
+        deblocking_filter: None,
+        scaling_list: None,
+        lists_modification_present_flag: false,
+        log2_parallel_merge_level_minus2: 0,
+        slice_segment_header_extension_present_flag: false,
+        extension_present_flag: false,
+        range: None,
+        scc: None,
+        extension_4bits: 0,
+        qp_bd_offset_y: 0,
+    })
+}
+
+pub fn build_slice(nal_type: u8, kind: SliceType, count: u32, temporal_mvp: bool, sao: bool) -> Result<SliceHeader, ParseError>
+    ensures within { (it : _) → result ≡ Ok it → specs.SingleSlice it }
+{
+    let idr = nal_type == IDR_W_RADL;
+    ensure((idr && kind == SliceType::I) || nal_type == TRAIL_R, "slice type")?;
+    Ok(SliceHeader {
+        first_slice_segment_in_pic_flag: true,
+        no_output_of_prior_pics_flag: false,
+        pic_parameter_set_id: 0,
+        dependent_slice_segment_flag: false,
+        segment_address: 0,
+        type_: kind,
+        pic_output_flag: true,
+        colour_plane_id: 0,
+        pic_order_cnt_lsb: if idr { 0 } else { (count % 4096) as u16 },
+        short_term_ref_pic_set_sps_flag: false,
+        short_term_ref_pic_set: if idr { ShortTermRefPicSet::empty() } else { ShortTermRefPicSet::previous() },
+        short_term_ref_pic_set_idx: 0,
+        num_long_term_sps: 0,
+        num_long_term_pics: 0,
+        lt_idx_sps: [0; 16],
+        poc_lsb_lt: [0; 16],
+        used_by_curr_pic_lt: [false; 16],
+        delta_poc_msb_present_flag: [false; 16],
+        delta_poc_msb_cycle_lt: [0; 16],
+        temporal_mvp_enabled_flag: !idr && temporal_mvp,
+        sao_luma_flag: sao,
+        sao_chroma_flag: sao,
+        num_ref_idx_active_override_flag: false,
+        num_ref_idx_l0_active_minus1: 0,
+        num_ref_idx_l1_active_minus1: 0,
+        ref_pic_list_modification: RefPicListModification {
+            ref_pic_list_modification_flag_l0: false,
+            list_entry_l0: Vec::new(),
+            ref_pic_list_modification_flag_l1: false,
+            list_entry_l1: Vec::new(),
+        },
+        mvd_l1_zero_flag: false,
+        cabac_init_flag: false,
+        collocated_from_l0_flag: true,
+        collocated_ref_idx: 0,
+        pred_weight_table: PredWeightTable::none(),
+        five_minus_max_num_merge_cand: 0,
+        use_integer_mv_flag: false,
+        qp_delta: 0,
+        cb_qp_offset: 0,
+        cr_qp_offset: 0,
+        slice_act_y_qp_offset: 0,
+        slice_act_cb_qp_offset: 0,
+        slice_act_cr_qp_offset: 0,
+        cu_chroma_qp_offset_enabled_flag: false,
+        deblocking_filter_override_flag: false,
+        deblocking_filter_disabled_flag: false,
+        beta_offset_div2: 0,
+        tc_offset_div2: 0,
+        loop_filter_across_slices_enabled_flag: false,
+        num_entry_point_offsets: 0,
+        offset_len_minus1: 0,
+        entry_point_offset_minus1: Vec::new(),
+        num_pic_total_curr: if kind == SliceType::I { 0 } else { 1 },
+        // Including alignment_bit_equal_to_one, write_slice uses 9..11 bits for an IDR and
+        // 27..32 for a TRAIL_R. Neither can have two successive zero bytes before alignment.
+        header_bit_size: if idr { 32 } else { 48 },
+        n_emulation_prevention_bytes: 0,
+        curr_rps_idx: 0,
+        // ue(1), ue(0), ue(0), used_by_curr_pic_s0_flag.
+        st_rps_bits: if idr { 0 } else { 6 },
+    })
+}

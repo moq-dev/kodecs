@@ -103,6 +103,15 @@ impl ShortTermRefPicSet {
         ShortTermRefPicSet::new(ShortTermRefPicSet::unpredicted(), Pictures::new(), Pictures::new())
     }
 
+    /// The low-latency writer references only the previous picture.
+    pub(crate) fn previous() -> ShortTermRefPicSet
+        ensures { specs.SetWithin result }
+    {
+        let mut before = Pictures::new();
+        before.push(-1, true);
+        ShortTermRefPicSet::new(ShortTermRefPicSet::unpredicted(), before, Pictures::new())
+    }
+
     fn unpredicted() -> Prediction {
         Prediction { present: false, delta_idx_minus1: 0, sign: false, abs_delta_minus1: 0 }
     }

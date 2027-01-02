@@ -23,6 +23,7 @@ avx2-roots = [
   "kodecs_h264::encode_intra::candidates4x4",
 ]
 exports = [
+  "kodecs_h264::level::impl-MainLevel::lowest",
   "kodecs_h264::decode_cabac::impl-CabacEngine-a::new",
   "kodecs_h264::decode_cabac::impl-CabacEngine-a::resume",
   "kodecs_h264::decode_cabac::impl-CabacEngine-a::save",

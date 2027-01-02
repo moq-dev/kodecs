@@ -8,15 +8,15 @@ use rbsp::escape::escape;
 
 use crate::error::{copied, ParseError};
 
-const TRAIL_R: u8 = 1;
-const IDR_W_RADL: u8 = 19;
+pub(crate) const TRAIL_R: u8 = 1;
+pub(crate) const IDR_W_RADL: u8 = 19;
 const VPS: u8 = 32;
 const SPS: u8 = 33;
 const PPS: u8 = 34;
 const SLICE_B: u8 = 0;
 const SLICE_P: u8 = 1;
 const SLICE_I: u8 = 2;
-const LOG2_MAX_POC_LSB_MINUS4: u32 = 8;
+pub(crate) const LOG2_MAX_POC_LSB_MINUS4: u32 = 8;
 
 /// Accumulates RBSP bits most-significant first.
 #[derive(Drop)]
@@ -142,9 +142,9 @@ fn ordering(w: &mut BitWriter) {
     w.ue(0);
 }
 
-fn timing(w: &mut BitWriter, framerate: u32) {
-    w.bits(32, 1);
-    w.bits(32, framerate);
+fn timing(w: &mut BitWriter, num: u32, den: u32) {
+    w.bits(32, den);
+    w.bits(32, num);
     w.bit(true);
     w.ue(0);
 }
@@ -165,8 +165,10 @@ fn profile_tier_level(w: &mut BitWriter, level_idc: u8) {
 }
 
 /// Writes the VA-API VPS for one temporal layer.
-pub fn write_vps(level_idc: u8, framerate: u32) -> Result<Vec<u8>, ParseError> {
-    if framerate == 0 { return Err(ParseError::Invalid("time_scale")); }
+pub fn write_vps(level_idc: u8, num: u32, den: u32) -> Result<Vec<u8>, ParseError>
+    ensures { (it : _) → result ≡ Ok it → specs.ValidClock num den }
+{
+    if num == 0 || den == 0 { return Err(ParseError::Invalid("time_scale")); }
     let mut w = BitWriter::new();
     w.bits(4, 0);
     w.bit(true);
@@ -181,7 +183,7 @@ pub fn write_vps(level_idc: u8, framerate: u32) -> Result<Vec<u8>, ParseError> {
     w.bits(6, 0);
     w.ue(0);
     w.bit(true);
-    timing(&mut w, framerate);
+    timing(&mut w, num, den);
     w.ue(0);
     w.bit(false);
     w.trailing();
@@ -189,29 +191,41 @@ pub fn write_vps(level_idc: u8, framerate: u32) -> Result<Vec<u8>, ParseError> {
     nal(VPS, &rbsp)
 }
 
+/// Shared inputs to the packed and typed SPS builders.
+#[derive(Clone, Copy, Drop)]
+pub struct SpsFields {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub visible_width: u32,
+    pub visible_height: u32,
+    pub level_idc: u8,
+    pub num: u32,
+    pub den: u32,
+    pub log2_min_cb: u32,
+    pub log2_ctb: u32,
+    pub log2_min_tb: u32,
+    pub log2_max_tb: u32,
+    pub depth_inter: u32,
+    pub depth_intra: u32,
+    pub amp: bool,
+    pub sao: bool,
+    pub temporal_mvp: bool,
+    pub colour_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coeffs: u8,
+    pub full_range: bool,
+}
+
 /// Writes the VA-API SPS and its colour, timing and restriction VUI.
-pub fn write_sps(
-    coded_width: u32,
-    coded_height: u32,
-    visible_width: u32,
-    visible_height: u32,
-    level_idc: u8,
-    framerate: u32,
-    log2_min_cb: u32,
-    log2_ctb: u32,
-    log2_min_tb: u32,
-    log2_max_tb: u32,
-    depth_inter: u32,
-    depth_intra: u32,
-    amp: bool,
-    sao: bool,
-    temporal_mvp: bool,
-    colour_primaries: u8,
-    transfer_characteristics: u8,
-    matrix_coeffs: u8,
-    full_range: bool,
-) -> Result<Vec<u8>, ParseError> {
-    if framerate == 0 || coded_width == 0xffff_ffff || coded_height == 0xffff_ffff
+pub fn write_sps(fields: SpsFields) -> Result<Vec<u8>, ParseError>
+    ensures { (it : _) → result ≡ Ok it → specs.ValidClock fields.num fields.den }
+{
+    let SpsFields {
+        coded_width, coded_height, visible_width, visible_height, level_idc, num, den,
+        log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb, depth_inter, depth_intra,
+        amp, sao, temporal_mvp, colour_primaries, transfer_characteristics, matrix_coeffs, full_range,
+    } = fields;
+    if num == 0 || den == 0 || coded_width == 0xffff_ffff || coded_height == 0xffff_ffff
         || depth_inter == 0xffff_ffff || depth_intra == 0xffff_ffff
         || log2_min_cb < 3 || log2_ctb < log2_min_cb
         || log2_min_tb < 2 || log2_max_tb < log2_min_tb
@@ -275,7 +289,7 @@ pub fn write_sps(
     w.bit(false);
     w.bit(false);
     w.bit(true);
-    timing(&mut w, framerate);
+    timing(&mut w, num, den);
     w.bit(false);
     w.bit(true);
     w.bit(false);

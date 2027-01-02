@@ -81,28 +81,29 @@ pub fn write_cases(bytes: &[u8]) -> u64 {
     let transform_skip = seed & 8 != 0;
     let cu_qp_delta = seed & 16 != 0;
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    let vps = crate::write::write_vps(93, seed + 1);
-    let sps = crate::write::write_sps(
-        1280,
-        736,
-        1278,
-        734,
-        93,
-        seed + 1,
-        min_cb,
-        ctb,
-        min_tb,
-        max_tb,
+    let vps = crate::write::write_vps(93, seed + 1, 1);
+    let sps = crate::write::write_sps(crate::write::SpsFields {
+        coded_width: 1280,
+        coded_height: 736,
+        visible_width: 1278,
+        visible_height: 734,
+        level_idc: 93,
+        num: seed + 1,
+        den: 1,
+        log2_min_cb: min_cb,
+        log2_ctb: ctb,
+        log2_min_tb: min_tb,
+        log2_max_tb: max_tb,
         depth_inter,
         depth_intra,
         amp,
         sao,
         temporal_mvp,
-        6,
-        1,
-        6,
-        seed & 32 != 0,
-    );
+        colour_primaries: 6,
+        transfer_characteristics: 1,
+        matrix_coeffs: 6,
+        full_range: seed & 32 != 0,
+    });
     let pps = crate::write::write_pps(transform_skip, cu_qp_delta, ctb - min_cb);
     let slice = crate::write::write_slice(1, if seed & 64 != 0 { 0 } else { 1 }, seed, temporal_mvp, sao);
     'headers: for header in [&vps, &sps, &pps, &slice] {

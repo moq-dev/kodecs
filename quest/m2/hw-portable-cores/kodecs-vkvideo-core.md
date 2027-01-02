@@ -35,10 +35,6 @@ duplicating level tables/builders from `kodecs-h264`/`kodecs-h265`.
 
 - linux - run `just rattle-prove`, `just ci`, `just miri kodecs-vkvideo`, `just rattle-package kodecs-vkvideo`, and `just vkvideo`.
 
-## Required
-
-- [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - moves level tables and parameter-set builders into `kodecs-h264`/`kodecs-h265` first
-
 ## Related
 
 - [vkvideo-driver](/quest/m3/hw-rattle-drivers/vkvideo-driver.md) - Phase 2 rewrite of Vulkan FFI shell into Rattle + loader shim

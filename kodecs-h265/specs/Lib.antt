@@ -5,7 +5,7 @@ pub from Dpb use *
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.kodecs_h265.types use
-    hrd-Hrd, hrd-SubLayerHrd, pps-Pps, rps-ShortTermRefPicSet, slice-SliceHeader, sps-Sps, sps-SpsSccExtension, vps-Vps
+    ptl-MainLevel, hrd-Hrd, hrd-SubLayerHrd, pps-Pps, rps-ShortTermRefPicSet, slice-SliceHeader, sps-Sps, sps-SpsSccExtension, vps-Vps
 from Rattle.core.specs.Sequences.Array use Each
 from Rattle.core.specs.Traits.Cmp use nat_cmp
 from Rattle.std.specs.Collections.BTree use entries, lookup
@@ -128,3 +128,23 @@ HeaderWithin sps it =
     × OrderWithin (it.num_ref_idx_l1_active_minus1 + 1) it.num_pic_total_curr it.ref_pic_list_modification.list_entry_l1
     × (it.five_minus_max_num_merge_cand ≤ 4)
     × (length it.entry_point_offset_minus1 ≡ it.num_entry_point_offsets)
+
+-- Selection never accepts an invalid clock or a bitrate above the declared ceiling.
+abbrev pub MainLevelWithin : ptl-MainLevel → ℕ → ℕ → Option ℕ → Type 0
+MainLevelWithin it num den bitrate =
+    (0 < num) × (0 < den) × (it.index < 13) × ((rate : _) → bitrate ≡ Some rate → rate ≤ it.max_bitrate)
+
+abbrev pub ValidClock : ℕ → ℕ → Type 0
+ValidClock num den = (0 < num) × (0 < den)
+
+abbrev pub VpsClock : vps-Vps → ℕ → ℕ → Type 0
+VpsClock it num den = ValidClock num den × ((clock : _) × (it.timing ≡ Some clock)
+    × (clock.time_scale ≡ num) × (clock.num_units_in_tick ≡ den))
+
+abbrev pub SpsClock : sps-Sps → ℕ → ℕ → Type 0
+SpsClock it num den = ValidClock num den × ((vui clock : _) × (it.vui ≡ Some vui)
+    × (vui.timing ≡ Some clock) × (clock.time_scale ≡ num) × (clock.num_units_in_tick ≡ den))
+
+abbrev pub SingleSlice : slice-SliceHeader → Type 0
+SingleSlice it = (it.first_slice_segment_in_pic_flag ≡ true) × (it.segment_address ≡ 0)
+    × (it.pic_order_cnt_lsb < 4096) × SetWithin it.short_term_ref_pic_set × (it.num_pic_total_curr ≤ 1)

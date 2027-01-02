@@ -8,7 +8,6 @@ use crate::{Codec, Config, Error, unsupported};
 use ash::vk::{self, native::*};
 use kodecs_h264 as h264;
 use kodecs_h265 as h265;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 /// The most pictures from one IDR picture to the next. Neither `frame_num` nor the picture order
@@ -18,7 +17,7 @@ pub const MAX_GOP: u32 = 4095;
 const LOG2_MAX_FRAME_NUM: u8 = 12;
 /// H.264 counts two fields a frame, so picture order counts need another bit.
 const LOG2_MAX_POC_LSB: u8 = LOG2_MAX_FRAME_NUM + 1;
-/// What a parameter set or a header with a byte of slice data stays well below.
+/// Upper bound for the parameter sets returned by the driver.
 const MAX_HEADER_BYTES: usize = 1 << 16;
 
 const TRAIL_R: u8 = 1;
@@ -55,82 +54,22 @@ pub struct Level {
 	pub max_bitrate: u64,
 }
 
-/// `level_idc`, then the level's limits: the longer coded side, the picture size, the sample rate,
-/// and the bitrate.
-type Limits = (u8, [u64; 4]);
-
-/// H.264 Table A-1 for the Main profile, in the order of `StdVideoH264LevelIdc` and in macroblocks:
-/// the longest side (the root of 8 * `MaxFS`), `MaxFS`, `MaxMBPS`, and `MaxBR`.
-const H264_LEVELS: [Limits; 19] = [
-	(10, [28, 99, 1_485, 64_000]),
-	(11, [56, 396, 3_000, 192_000]),
-	(12, [56, 396, 6_000, 384_000]),
-	(13, [56, 396, 11_880, 768_000]),
-	(20, [56, 396, 11_880, 2_000_000]),
-	(21, [79, 792, 19_800, 4_000_000]),
-	(22, [113, 1_620, 20_250, 4_000_000]),
-	(30, [113, 1_620, 40_500, 10_000_000]),
-	(31, [169, 3_600, 108_000, 14_000_000]),
-	(32, [202, 5_120, 216_000, 20_000_000]),
-	(40, [256, 8_192, 245_760, 20_000_000]),
-	(41, [256, 8_192, 245_760, 50_000_000]),
-	(42, [263, 8_704, 522_240, 50_000_000]),
-	(50, [420, 22_080, 589_824, 135_000_000]),
-	(51, [543, 36_864, 983_040, 240_000_000]),
-	(52, [543, 36_864, 2_073_600, 240_000_000]),
-	(60, [1_055, 139_264, 4_177_920, 240_000_000]),
-	(61, [1_055, 139_264, 8_355_840, 480_000_000]),
-	(62, [1_055, 139_264, 16_711_680, 800_000_000]),
-];
-
-/// H.265 Tables A.8 and A.9 for the Main tier, in the order of `StdVideoH265LevelIdc` and in luma
-/// samples: the longest side (the root of 8 * `MaxLumaPs`), `MaxLumaPs`, `MaxLumaSr`, and `MaxBR`.
-const H265_LEVELS: [Limits; 13] = [
-	(30, [543, 36_864, 552_960, 128_000]),
-	(60, [991, 122_880, 3_686_400, 1_500_000]),
-	(63, [1_402, 245_760, 7_372_800, 3_000_000]),
-	(90, [2_103, 552_960, 16_588_800, 6_000_000]),
-	(93, [2_804, 983_040, 33_177_600, 10_000_000]),
-	(120, [4_222, 2_228_224, 66_846_720, 12_000_000]),
-	(123, [4_222, 2_228_224, 133_693_440, 20_000_000]),
-	(150, [8_444, 8_912_896, 267_386_880, 25_000_000]),
-	(153, [8_444, 8_912_896, 534_773_760, 40_000_000]),
-	(156, [8_444, 8_912_896, 1_069_547_520, 60_000_000]),
-	(180, [16_888, 35_651_584, 1_069_547_520, 60_000_000]),
-	(183, [16_888, 35_651_584, 2_139_095_040, 120_000_000]),
-	(186, [16_888, 35_651_584, 4_278_190_080, 240_000_000]),
-];
-
 impl Level {
 	/// The lowest level covering the stream, up to the device's `max`, so that a small stream never
 	/// claims one its decoders may refuse. `max` and the second result are Standard Video's
 	/// numbers, which count levels from zero.
 	pub(crate) fn lowest(config: &Config, coded: vk::Extent2D, max: u32) -> Result<(Self, u32), Error> {
-		let (levels, unit): (&[Limits], u32) = match config.codec {
-			Codec::H264 => (&H264_LEVELS, 16),
-			Codec::H265 => (&H265_LEVELS, 1),
+		let (num, den) = (config.framerate.numerator.get(), config.framerate.denominator.get());
+		let bitrate = Some(config.rate_control.bitrate.get());
+		let level = match config.codec {
+			Codec::H264 => h264::MainLevel::lowest(coded.width, coded.height, num, den, bitrate, None)
+				.map(|it| (it.level.value(), it.max_bitrate, it.index)),
+			Codec::H265 => h265::MainLevel::lowest(coded.width, coded.height, num, den, bitrate, None)
+				.map(|it| (it.level_idc, it.max_bitrate, it.index)),
 		};
-		let (width, height) = (
-			u64::from(coded.width.div_ceil(unit)),
-			u64::from(coded.height.div_ceil(unit)),
-		);
-		let size = width * height;
-		let rate = (u128::from(size) * u128::from(config.framerate.numerator.get()))
-			.div_ceil(u128::from(config.framerate.denominator.get()));
-		let need = [
-			width.max(height),
-			size,
-			u64::try_from(rate).unwrap_or(u64::MAX),
-			config.rate_control.bitrate.get(),
-		];
-		levels
-			.iter()
-			.position(|(_, limits)| limits.iter().zip(need).all(|(limit, need)| need <= *limit))
-			.filter(|&level| level as u32 <= max)
-			.map(|level| {
-				let (idc, [.., max_bitrate]) = levels[level];
-				(Self { idc, max_bitrate }, level as u32)
-			})
+		level
+			.filter(|&(_, _, index)| index <= max)
+			.map(|(idc, max_bitrate, index)| (Self { idc, max_bitrate }, index))
 			.ok_or_else(|| unsupported("the stream needs a higher codec level than the device encodes"))
 	}
 }
@@ -316,10 +255,7 @@ pub(crate) struct H265 {
 	pub(crate) vps: Arc<h265::Vps>,
 	pub(crate) sps: Arc<h265::Sps>,
 	pub(crate) pps: Arc<h265::Pps>,
-	/// Exact, where the builders hold only whole rates.
-	framerate: (u32, u32),
 	tools: h265::Tools,
-	parser: h265::Parser,
 	dpb: h265::dpb::Dpb<u8>,
 	poc: h265::PocTracker,
 	number: u32,
@@ -390,29 +326,28 @@ impl H264 {
 				max_dec_frame_buffering: 1,
 			}),
 		};
-		let mut sps = h264::SpsBuilder::new(h264::Profile::Main, h264::Level::new(level.idc))
+		let sps = h264::SpsBuilder::new(h264::Profile::Main, h264::Level::new(level.idc))
 			.log2_max_frame_num(LOG2_MAX_FRAME_NUM)
 			.pic_order_cnt(h264::PicOrderCnt::Lsb {
 				log2_max_lsb: LOG2_MAX_POC_LSB,
 			})
 			.max_num_ref_frames(1)
 			.resolution(coded.width, coded.height)
+			.crop(h264::Crop {
+				left: 0,
+				right: coded
+					.width
+					.checked_sub(config.width.get())
+					.ok_or_else(|| headers("invalid coded width"))?,
+				top: 0,
+				bottom: coded
+					.height
+					.checked_sub(config.height.get())
+					.ok_or_else(|| headers("invalid coded height"))?,
+			})
 			.vui(vui)
 			.build()
 			.map_err(headers)?;
-		// The builder crops only to the next macroblock, and a driver may code more than that.
-		let (right, bottom) = (coded.width - config.width.get(), coded.height - config.height.get());
-		if (right, bottom) != (0, 0) {
-			sps.crop = Some(h264::Crop {
-				left: 0,
-				right,
-				top: 0,
-				bottom,
-			});
-			let mut nal = Vec::new();
-			sps.write(3, &mut nal).map_err(headers)?;
-			sps = h264::Sps::parse(&nal[4..], MAX_HEADER_BYTES).map_err(headers)?;
-		}
 		let pps = h264::PpsBuilder::new(&sps)
 			.entropy_coding_mode(cabac)
 			.deblocking_filter_control_present(true)
@@ -532,38 +467,26 @@ fn missing() -> Error {
 
 impl H265 {
 	pub(crate) fn new(config: &Config, coded: vk::Extent2D, level: Level, tools: h265::Tools) -> Result<Self, Error> {
-		let framerate = (config.framerate.numerator.get(), config.framerate.denominator.get());
-		// The nearest whole rate, at least 1. The Standard Video structures get the exact one.
-		let whole = (u64::from(framerate.0) + u64::from(framerate.1) / 2) / u64::from(framerate.1);
-		let whole = NonZeroU32::new(whole as u32).unwrap_or(NonZeroU32::MIN);
+		let (num, den) = (config.framerate.numerator, config.framerate.denominator);
 		let (primaries, transfer, matrix) = config.color.code_points();
-		let mut parser = h265::Parser::new(MAX_HEADER_BYTES);
 		let vps = h265::VpsBuilder::new(level.idc)
-			.framerate(whole)
-			.build()
+			.framerate_ratio(num, den)
+			.syntax()
 			.map_err(headers)?;
 		let sps = h265::SpsBuilder::new(level.idc, tools)
 			.resolution(coded.width, coded.height, config.width.get(), config.height.get())
-			.framerate(whole)
+			.framerate_ratio(num, den)
 			.colour(primaries, transfer, matrix, config.color.full_range)
-			.build()
+			.syntax()
 			.map_err(headers)?;
-		let pps = h265::PpsBuilder::new(tools).build().map_err(headers)?;
-		for nal in [&vps, &sps, &pps] {
-			parser.parse(&nal.bytes()[4..]).map_err(headers)?;
-		}
-		let (Some(vps), Some(sps), Some(pps)) = (parser.vps(0), parser.sps(0), parser.pps(0)) else {
-			return Err(headers("the H.265 parameter sets did not read back"));
-		};
+		let pps = h265::PpsBuilder::new(tools).syntax().map_err(headers)?;
 		let mut dpb = h265::dpb::Dpb::new();
 		dpb.configure(2, &sps).map_err(headers)?;
 		Ok(Self {
-			vps,
-			sps,
-			pps,
-			framerate,
+			vps: Arc::new(vps),
+			sps: Arc::new(sps),
+			pps: Arc::new(pps),
 			tools,
-			parser,
 			dpb,
 			poc: h265::PocTracker::new(),
 			number: 0,
@@ -578,19 +501,13 @@ impl H265 {
 		} else {
 			(TRAIL_R, h265::SliceType::P)
 		};
-		let mut bytes = h265::SliceHeaderBuilder::new(nalu_type, slice_type, self.tools)
+		let header = h265::SliceHeaderBuilder::new(nalu_type, slice_type, self.tools)
 			.count(number)
-			.build()
-			.map_err(headers)?
-			.into_bytes();
-		// The parser requires a byte of the slice data the driver writes.
-		bytes.push(0xc0);
-		let h265::Unit::Slice { nalu, header, sps, .. } = next.parser.parse(&bytes[4..]).map_err(headers)? else {
-			return Err(headers("the H.265 slice header did not read back"));
-		};
+			.syntax()
+			.map_err(headers)?;
 		let (poc, update) = self
 			.poc
-			.derive(&nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4)
+			.derive_picture(nalu_type, 0, &header, self.sps.log2_max_pic_order_cnt_lsb_minus4)
 			.map_err(headers)?;
 		let picture = h265::dpb::Picture {
 			nalu_type,
@@ -600,7 +517,10 @@ impl H265 {
 			pic_output_flag: header.pic_output_flag,
 			short_term_ref_pic_set_size_bits: 0,
 		};
-		let (rps, _) = next.dpb.prepare_picture(picture, poc, &header, &sps).map_err(headers)?;
+		let (rps, _) = next
+			.dpb
+			.prepare_picture(picture, poc, &header, &self.sps)
+			.map_err(headers)?;
 		let reference = if idr {
 			None
 		} else {
@@ -773,7 +693,6 @@ impl H265 {
 			max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1,
 			max_num_reorder_pics: sps.max_num_reorder_pics,
 		};
-		let (num, den) = self.framerate;
 		let mut video = std_video!(StdVideoH265VideoParameterSet {
 			vps_video_parameter_set_id: vps.video_parameter_set_id,
 			vps_max_sub_layers_minus1: vps.max_sub_layers_minus1,
@@ -787,15 +706,15 @@ impl H265 {
 			.flags
 			.set_vps_sub_layer_ordering_info_present_flag(vps.sub_layer_ordering_info_present_flag.into());
 		if let Some(timing) = vps.timing {
-			video.vps_num_units_in_tick = den;
-			video.vps_time_scale = num;
+			video.vps_num_units_in_tick = timing.num_units_in_tick;
+			video.vps_time_scale = timing.time_scale;
 			video.vps_num_ticks_poc_diff_one_minus1 = timing.num_ticks_poc_diff_one_minus1;
 			video.flags.set_vps_timing_info_present_flag(1);
 			video
 				.flags
 				.set_vps_poc_proportional_to_timing_flag(timing.poc_proportional_to_timing_flag.into());
 		}
-		let vui = sps.vui.as_ref().map(|vui| h265_vui(vui, self.framerate));
+		let vui = sps.vui.as_ref().map(h265_vui);
 		let mut set = std_video!(StdVideoH265SequenceParameterSet {
 			chroma_format_idc: StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420,
 			pic_width_in_luma_samples: sps.pic_width_in_luma_samples.into(),
@@ -858,7 +777,7 @@ fn h265_pps(pps: &h265::Pps, vps_id: u8) -> StdVideoH265PictureParameterSet {
 	std
 }
 
-fn h265_vui(vui: &h265::Vui, (num, den): (u32, u32)) -> StdVideoH265SequenceParameterSetVui {
+fn h265_vui(vui: &h265::Vui) -> StdVideoH265SequenceParameterSetVui {
 	let mut std = std_video!(StdVideoH265SequenceParameterSetVui {});
 	if let Some(signal) = vui.video_signal {
 		std.video_format = signal.video_format;
@@ -871,8 +790,8 @@ fn h265_vui(vui: &h265::Vui, (num, den): (u32, u32)) -> StdVideoH265SequencePara
 			.set_colour_description_present_flag(signal.colour_description_present_flag.into());
 	}
 	if let Some(timing) = vui.timing {
-		std.vui_num_units_in_tick = den;
-		std.vui_time_scale = num;
+		std.vui_num_units_in_tick = timing.num_units_in_tick;
+		std.vui_time_scale = timing.time_scale;
 		std.vui_num_ticks_poc_diff_one_minus1 = timing.num_ticks_poc_diff_one_minus1;
 		std.flags.set_vui_timing_info_present_flag(1);
 		std.flags

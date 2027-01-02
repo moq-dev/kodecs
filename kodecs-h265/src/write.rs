@@ -1,6 +1,6 @@
 //! Typed builders for the proven H.265 hardware-encoder headers.
 
-use crate::{ParseError, SliceType, api};
+use crate::{ParseError, Pps, SliceHeader, SliceType, Sps, Vps, api};
 use std::num::NonZeroU32;
 
 const TRAIL_R: u8 = 1;
@@ -92,11 +92,15 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
-	let bytes = written.map_err(|error| match error {
+fn write_error(error: ParseError) -> WriteError {
+	match error {
 		ParseError::OutOfMemory => WriteError::OutOfMemory,
 		_ => WriteError::Range,
-	})?;
+	}
+}
+
+fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteError> {
+	let bytes = written.map_err(write_error)?;
 	let bit_length = bytes.len() as u32 * 8;
 	Ok(EncodedHeader { bytes, bit_length })
 }
@@ -105,19 +109,25 @@ fn encoded(written: Result<Vec<u8>, ParseError>) -> Result<EncodedHeader, WriteE
 #[derive(Clone, Copy, Debug)]
 pub struct VpsBuilder {
 	level_idc: u8,
-	framerate: NonZeroU32,
+	framerate: (NonZeroU32, NonZeroU32),
 }
 
 impl VpsBuilder {
 	pub fn new(level_idc: u8) -> Self {
 		Self {
 			level_idc,
-			framerate: NonZeroU32::MIN,
+			framerate: (NonZeroU32::MIN, NonZeroU32::MIN),
 		}
 	}
 
-	pub fn framerate(mut self, framerate: NonZeroU32) -> Self {
-		self.framerate = framerate;
+	/// Whole frames per second.
+	pub fn framerate(self, framerate: NonZeroU32) -> Self {
+		self.framerate_ratio(framerate, NonZeroU32::MIN)
+	}
+
+	/// Signal exactly `num / den` frames per second, preserving both clock fields.
+	pub fn framerate_ratio(mut self, num: NonZeroU32, den: NonZeroU32) -> Self {
+		self.framerate = (num, den);
 		self
 	}
 
@@ -125,7 +135,14 @@ impl VpsBuilder {
 		if self.level_idc == 0 {
 			return Err(WriteError::Range);
 		}
-		encoded(api::write_vps(self.level_idc, self.framerate.get()))
+		let (num, den) = self.framerate;
+		encoded(api::write_vps(self.level_idc, num.get(), den.get()))
+	}
+
+	/// Build the typed VPS without packing a NAL unit.
+	pub fn syntax(self) -> Result<Vps, WriteError> {
+		let (num, den) = self.framerate;
+		api::build_vps(self.level_idc, num.get(), den.get()).map_err(write_error)
 	}
 }
 
@@ -133,7 +150,7 @@ impl VpsBuilder {
 #[derive(Clone, Copy, Debug)]
 pub struct SpsBuilder {
 	level_idc: u8,
-	framerate: NonZeroU32,
+	framerate: (NonZeroU32, NonZeroU32),
 	coded: (u32, u32),
 	visible: (u32, u32),
 	tools: Tools,
@@ -147,7 +164,7 @@ impl SpsBuilder {
 	pub fn new(level_idc: u8, tools: Tools) -> Self {
 		Self {
 			level_idc,
-			framerate: NonZeroU32::MIN,
+			framerate: (NonZeroU32::MIN, NonZeroU32::MIN),
 			coded: (0, 0),
 			visible: (0, 0),
 			tools,
@@ -166,8 +183,14 @@ impl SpsBuilder {
 		self
 	}
 
-	pub fn framerate(mut self, framerate: NonZeroU32) -> Self {
-		self.framerate = framerate;
+	/// Whole frames per second.
+	pub fn framerate(self, framerate: NonZeroU32) -> Self {
+		self.framerate_ratio(framerate, NonZeroU32::MIN)
+	}
+
+	/// Signal exactly `num / den` frames per second, preserving both clock fields.
+	pub fn framerate_ratio(mut self, num: NonZeroU32, den: NonZeroU32) -> Self {
+		self.framerate = (num, den);
 		self
 	}
 
@@ -180,6 +203,16 @@ impl SpsBuilder {
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
+		encoded(api::write_sps(self.fields()?))
+	}
+
+	/// Build the typed SPS without packing a NAL unit. Checks the parser's level,
+	/// transform hierarchy and picture size limits as well as the wire fields.
+	pub fn syntax(self) -> Result<Sps, WriteError> {
+		api::build_sps(self.fields()?).map_err(write_error)
+	}
+
+	fn fields(self) -> Result<api::SpsFields, WriteError> {
 		self.tools.check()?;
 		if self.level_idc == 0 {
 			return Err(WriteError::Range);
@@ -200,27 +233,29 @@ impl SpsBuilder {
 		{
 			return Err(WriteError::Dimensions);
 		}
-		encoded(api::write_sps(
-			self.coded.0,
-			self.coded.1,
-			self.visible.0,
-			self.visible.1,
-			self.level_idc,
-			self.framerate.get(),
-			self.tools.log2_min_cb,
-			self.tools.log2_ctb,
-			self.tools.log2_min_tb,
-			self.tools.log2_max_tb,
-			self.tools.depth_inter,
-			self.tools.depth_intra,
-			self.tools.amp,
-			self.tools.sao,
-			self.tools.temporal_mvp,
-			self.colour_primaries,
-			self.transfer_characteristics,
-			self.matrix_coeffs,
-			self.full_range,
-		))
+		let (num, den) = self.framerate;
+		Ok(api::SpsFields {
+			coded_width: self.coded.0,
+			coded_height: self.coded.1,
+			visible_width: self.visible.0,
+			visible_height: self.visible.1,
+			level_idc: self.level_idc,
+			num: num.get(),
+			den: den.get(),
+			log2_min_cb: self.tools.log2_min_cb,
+			log2_ctb: self.tools.log2_ctb,
+			log2_min_tb: self.tools.log2_min_tb,
+			log2_max_tb: self.tools.log2_max_tb,
+			depth_inter: self.tools.depth_inter,
+			depth_intra: self.tools.depth_intra,
+			amp: self.tools.amp,
+			sao: self.tools.sao,
+			temporal_mvp: self.tools.temporal_mvp,
+			colour_primaries: self.colour_primaries,
+			transfer_characteristics: self.transfer_characteristics,
+			matrix_coeffs: self.matrix_coeffs,
+			full_range: self.full_range,
+		})
 	}
 }
 
@@ -236,13 +271,21 @@ impl PpsBuilder {
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
+		encoded(api::write_pps(
+			self.tools.transform_skip,
+			self.tools.cu_qp_delta,
+			self.depth()?,
+		))
+	}
+
+	/// Build the typed PPS without packing a NAL unit.
+	pub fn syntax(self) -> Result<Pps, WriteError> {
+		api::build_pps(self.tools.transform_skip, self.tools.cu_qp_delta, self.depth()?).map_err(write_error)
+	}
+
+	fn depth(self) -> Result<u32, WriteError> {
 		self.tools.check()?;
-		let depth = if self.tools.cu_qp_delta {
-			self.tools.log2_ctb - self.tools.log2_min_cb
-		} else {
-			0
-		};
-		encoded(api::write_pps(self.tools.transform_skip, self.tools.cu_qp_delta, depth))
+		Ok(self.tools.log2_ctb - self.tools.log2_min_cb)
 	}
 }
 
@@ -268,6 +311,19 @@ impl SliceHeaderBuilder {
 	pub fn count(mut self, count: u32) -> Self {
 		self.count = count;
 		self
+	}
+
+	/// Build the typed header without packing a NAL unit or requiring slice data.
+	pub fn syntax(self) -> Result<SliceHeader, WriteError> {
+		self.tools.check()?;
+		api::build_slice(
+			self.nal_type,
+			self.slice_type,
+			self.count,
+			self.tools.temporal_mvp,
+			self.tools.sao,
+		)
+		.map_err(write_error)
 	}
 
 	pub fn build(self) -> Result<EncodedHeader, WriteError> {
@@ -317,24 +373,22 @@ mod tests {
 		} else {
 			(1280, 736, 1278, 734)
 		};
-		let vps = VpsBuilder::new(93)
-			.framerate(NonZeroU32::new(30).unwrap())
-			.build()
-			.unwrap();
-		let sps = SpsBuilder::new(93, tools)
+		let fps = NonZeroU32::new(30).unwrap();
+		let video = VpsBuilder::new(93).framerate(fps);
+		let sequence = SpsBuilder::new(93, tools)
 			.resolution(coded_width, coded_height, visible_width, visible_height)
-			.framerate(NonZeroU32::new(30).unwrap())
-			.colour(6, 1, 6, true)
-			.build()
-			.unwrap();
-		let pps = PpsBuilder::new(tools).build().unwrap();
-		let slice = SliceHeaderBuilder::new(nal_type, slice_type, tools)
-			.count(1)
-			.build()
-			.unwrap();
+			.framerate(fps)
+			.colour(6, 1, 6, true);
+		let picture = PpsBuilder::new(tools);
+		let segment = SliceHeaderBuilder::new(nal_type, slice_type, tools).count(1);
+		let vps = video.build().unwrap();
+		let sps = sequence.build().unwrap();
+		let pps = picture.build().unwrap();
+		let slice = segment.build().unwrap();
 		let mut parser = Parser::new(1 << 20);
 		match parser.parse(&vps.bytes()[4..]).unwrap() {
 			Unit::Vps { vps, .. } => {
+				assert_eq!(*vps, video.syntax().unwrap());
 				assert_eq!(vps.video_parameter_set_id, 0);
 				assert_eq!(vps.max_sub_layers_minus1, 0);
 				assert_eq!(vps.profile_tier_level.general_level_idc, 93);
@@ -346,6 +400,7 @@ mod tests {
 		}
 		match parser.parse(&sps.bytes()[4..]).unwrap() {
 			Unit::Sps { sps, .. } => {
+				assert_eq!(*sps, sequence.syntax().unwrap());
 				assert_eq!(sps.pic_width_in_luma_samples, coded_width as u16);
 				assert_eq!(sps.pic_height_in_luma_samples, coded_height as u16);
 				let window = sps.conformance_window.unwrap();
@@ -390,6 +445,7 @@ mod tests {
 		}
 		match parser.parse(&pps.bytes()[4..]).unwrap() {
 			Unit::Pps { pps, .. } => {
+				assert_eq!(*pps, picture.syntax().unwrap());
 				assert_eq!(pps.pic_parameter_set_id, 0);
 				assert_eq!(pps.seq_parameter_set_id, 0);
 				assert_eq!(pps.transform_skip_enabled_flag, tools.transform_skip);
@@ -406,15 +462,69 @@ mod tests {
 		slice_with_data.push(0xc0);
 		match parser.parse(&slice_with_data[4..]).unwrap() {
 			Unit::Slice { header, .. } => {
+				assert_eq!(header, segment.syntax().unwrap());
 				assert_eq!(header.type_, slice_type);
 				assert_eq!(header.pic_parameter_set_id, 0);
 				assert_eq!(header.pic_order_cnt_lsb, if nal_type == IDR_W_RADL { 0 } else { 1 });
-				assert_eq!(header.temporal_mvp_enabled_flag, tools.temporal_mvp);
+				assert_eq!(
+					header.temporal_mvp_enabled_flag,
+					nal_type != IDR_W_RADL && tools.temporal_mvp
+				);
 				assert_eq!(header.sao_luma_flag, tools.sao);
 				assert_eq!(header.sao_chroma_flag, tools.sao);
 			}
 			_ => panic!("unexpected slice parse result"),
 		}
+	}
+
+	#[test]
+	fn headers_preserve_both_clock_fields() {
+		for (num, den) in [(30_000, 1_001), (1, 2), (60, 2), (u32::MAX, u32::MAX - 1)] {
+			let (num, den) = (NonZeroU32::new(num).unwrap(), NonZeroU32::new(den).unwrap());
+			let video = VpsBuilder::new(93).framerate_ratio(num, den);
+			let sequence = SpsBuilder::new(93, tools())
+				.resolution(1280, 720, 1280, 720)
+				.framerate_ratio(num, den);
+			let mut parser = Parser::new(1 << 20);
+			let Unit::Vps { vps, .. } = parser.parse(&video.build().unwrap().bytes()[4..]).unwrap() else {
+				panic!("expected VPS");
+			};
+			let Unit::Sps { sps, .. } = parser.parse(&sequence.build().unwrap().bytes()[4..]).unwrap() else {
+				panic!("expected SPS");
+			};
+			assert_eq!(*vps, video.syntax().unwrap());
+			assert_eq!(*sps, sequence.syntax().unwrap());
+			let clock = vps.timing.unwrap();
+			assert_eq!((clock.time_scale, clock.num_units_in_tick), (num.get(), den.get()));
+			let timing = sps.vui.as_ref().unwrap().timing.unwrap();
+			assert_eq!((timing.time_scale, timing.num_units_in_tick), (num.get(), den.get()));
+			assert!(sps.conformance_window.is_none());
+		}
+	}
+
+	#[test]
+	fn typed_headers_refuse_unparseable_inputs() {
+		assert_eq!(VpsBuilder::new(0).syntax(), Err(WriteError::Range));
+		assert_eq!(
+			SpsBuilder::new(30, tools()).resolution(1280, 720, 1280, 720).syntax(),
+			Err(WriteError::Range)
+		);
+		assert_eq!(
+			SpsBuilder::new(93, tools()).resolution(1280, 720, 1281, 720).syntax(),
+			Err(WriteError::Dimensions)
+		);
+		let deep = Tools {
+			log2_min_tb: 3,
+			..tools()
+		};
+		assert_eq!(
+			SpsBuilder::new(93, deep).resolution(1280, 720, 1280, 720).syntax(),
+			Err(WriteError::Range)
+		);
+		assert_eq!(
+			SliceHeaderBuilder::new(IDR_W_RADL, SliceType::P, tools()).syntax(),
+			Err(WriteError::Range)
+		);
 	}
 
 	#[test]
@@ -456,18 +566,28 @@ mod tests {
 
 	#[test]
 	fn raw_writers_refuse_unrepresentable_fields() {
-		let sps = |width, depth| {
-			api::write_sps(
-				width, 720, 1280, 720, 93, 30, 4, 5, 2, 5, depth, 3, true, false, false, 1, 1, 1, false,
-			)
-		};
+		let fields = SpsBuilder::new(93, tools())
+			.resolution(1280, 720, 1280, 720)
+			.fields()
+			.unwrap();
 		let rejected = |written| encoded(written) == Err(WriteError::Range);
-		assert!(rejected(api::write_vps(93, 0)));
-		assert!(rejected(api::write_sps(
-			1280, 720, 1280, 720, 93, 0, 4, 5, 2, 5, 3, 3, true, false, false, 1, 1, 1, false,
-		)));
-		assert!(rejected(sps(u32::MAX, 3)));
-		assert!(rejected(sps(1280, u32::MAX)));
+		assert!(rejected(api::write_vps(93, 0, 1)));
+		assert!(rejected(api::write_vps(93, 30, 0)));
+		for invalid in [
+			api::SpsFields { num: 0, ..fields },
+			api::SpsFields { den: 0, ..fields },
+			api::SpsFields {
+				coded_width: u32::MAX,
+				..fields
+			},
+			api::SpsFields {
+				depth_inter: u32::MAX,
+				..fields
+			},
+		] {
+			assert!(rejected(api::write_sps(invalid)));
+			assert!(api::build_sps(invalid).is_err());
+		}
 		assert!(rejected(api::write_pps(false, true, u32::MAX)));
 		assert!(rejected(api::write_slice(TRAIL_R, 3, 1, false, false)));
 		assert_eq!(encoded(Err(ParseError::OutOfMemory)), Err(WriteError::OutOfMemory));
@@ -504,6 +624,9 @@ mod tests {
 							current.transform_skip = transform_skip;
 							current.cu_qp_delta = cu_qp_delta;
 							parse_all(current, SliceType::P, TRAIL_R);
+							parse_all(current, SliceType::B, TRAIL_R);
+							parse_all(current, SliceType::I, IDR_W_RADL);
+							parse_all(current, SliceType::I, TRAIL_R);
 						}
 					}
 				}

@@ -40,10 +40,6 @@ correctness.
 
 - linux - run `just rattle-prove`, `just ci`, `just miri kodecs-vaapi`, `just semver kodecs-vaapi`, `just rattle-package kodecs-vaapi`, and `just vaapi`.
 
-## Required
-
-- [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - removes duplicated level tables from `kodecs-vaapi/src/encode*.rs` first
-
 ## Related
 
 - [cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers](/quest/m1/cut-miri-vaapi-cpu-and-fix-ffi-miri-triggers.md) - `m1` Miri trigger and CPU budget fix

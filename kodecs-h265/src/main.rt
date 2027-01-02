@@ -6,6 +6,7 @@
 #![total]
 #![never_panics]
 
+pub mod build;
 pub mod cases;
 pub mod decode;
 pub mod dpb;

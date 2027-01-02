@@ -11,7 +11,7 @@ use crate::vps::Ordering;
 use crate::vui::Vui;
 
 /// Level 6.2 has no wider or higher picture.
-const MAX_DIMENSION: u32 = 16888;
+pub(crate) const MAX_DIMENSION: u32 = 16888;
 
 /// The format of the pictures.
 #[derive(Clone, Copy, Drop)]
@@ -146,7 +146,7 @@ impl Blocks {
 }
 
 /// How many blocks of 2^`log2` samples these are, where the last may be cut off.
-fn split(samples: u32, log2: u8) -> u32
+pub(crate) fn split(samples: u32, log2: u8) -> u32
     requires { (1 ≤ samples) × (samples ≤ 16888) }
     ensures { (1 ≤ result) × (result ≤ 2111) }
 {
@@ -159,7 +159,7 @@ fn split(samples: u32, log2: u8) -> u32
 }
 
 /// Whether blocks of 2^`log2` samples leave none over.
-fn is_whole(samples: u32, log2: u8) -> bool {
+pub(crate) fn is_whole(samples: u32, log2: u8) -> bool {
     match log2 {
         3 => samples % 8 == 0,
         4 => samples % 16 == 0,
@@ -969,7 +969,7 @@ fn read_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> Result<(bool, V
 }
 
 /// 2^`log2`, for a coding tree block.
-fn block_size(log2: u8) -> u32
+pub(crate) fn block_size(log2: u8) -> u32
     requires { (3 ≤ log2) × (log2 ≤ 6) }
     ensures { result ≡ 2 ^ log2 }
 {

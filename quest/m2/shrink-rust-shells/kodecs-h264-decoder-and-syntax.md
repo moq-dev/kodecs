@@ -62,5 +62,4 @@ conformance; or regressing decode speed.
 
 ## Related
 
-- [h26x-level-and-builder-dedup](/quest/m2/h26x-level-and-builder-dedup.md) - extends `SpsBuilder` and `level.rt` in the same crate
 - [retire-pure-crate-rust-shells](/quest/m3/retire-rust-shells/retire-pure-crate-rust-shells.md) - retires the remaining thin adapter once `mir2rs` feature-gated crate emission lands

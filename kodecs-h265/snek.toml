@@ -18,6 +18,7 @@ avx2-roots = [
 test-32bit = true
 # What safe Rust can call.
 exports = [
+  "kodecs_h265::ptl::impl-MainLevel::lowest",
   "kodecs_h265::nal::impl-Units-a::new",
   "kodecs_h265::nal::impl-Units-a::left",
   "kodecs_h265::nal::impl-Units-a::next",
@@ -42,6 +43,7 @@ exports = [
   "kodecs_h265::poc::impl-PocTracker::new",
   "kodecs_h265::poc::impl-PocTracker::seeded",
   "kodecs_h265::poc::impl-PocTracker::derive",
+  "kodecs_h265::poc::impl-PocTracker::derive_picture",
   "kodecs_h265::poc::impl-PocTracker::commit",
   "kodecs_h265::poc::impl-PocTracker::reset",
   "kodecs_h265::poc::impl-PocTracker::end_of_sequence",
@@ -75,6 +77,10 @@ exports = [
   "kodecs_h265::slice::impl-SliceHeader::inherit",
   "kodecs_h265::cases::stream_cases",
   "kodecs_h265::cases::write_cases",
+  "kodecs_h265::build::build_vps",
+  "kodecs_h265::build::build_sps",
+  "kodecs_h265::build::build_pps",
+  "kodecs_h265::build::build_slice",
   "kodecs_h265::write::write_vps",
   "kodecs_h265::write::write_sps",
   "kodecs_h265::write::write_pps",

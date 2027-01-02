@@ -131,6 +131,18 @@ pub struct ProfileTierLevel {
 }
 
 impl ProfileTierLevel {
+    /// One Main-profile layer, compatible with Main 10, progressive and frame-only.
+    pub(crate) fn main(level_idc: u8) -> ProfileTierLevel {
+        ProfileTierLevel {
+            general: ProfileInfo::new(0, false, 1, 0x6000_0000, [0xb0, 0, 0, 0, 0, 0]),
+            general_level_idc: level_idc,
+            sub_layer_profile_present_flag: [false; 6],
+            sub_layer_level_present_flag: [false; 6],
+            sub_layer: [ProfileInfo::absent(); 6],
+            sub_layer_level_idc: [0; 6],
+        }
+    }
+
     pub(crate) fn read(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> Result<ProfileTierLevel, ParseError> {
         let count = max_sub_layers_minus1 as usize;
         ensure(count < MAX_SUB_LAYERS, "max_sub_layers_minus1")?;
@@ -166,14 +178,86 @@ impl ProfileTierLevel {
 pub(crate) fn max_luma_samples(level: u8) -> u32
     ensures { (1 ≤ result) × (result ≤ 35651584) }
 {
-    match level {
-        30 => 36_864,
-        60 => 122_880,
-        63 => 245_760,
-        90 => 552_960,
-        93 => 983_040,
-        120 | 123 => 2_228_224,
-        150 | 153 | 156 => 8_912_896,
-        _ => 35_651_584,
+    match limits(level) {
+        Some(row) => row.luma_samples,
+        None => 35_651_584,
+    }
+}
+
+/// H.265 Tables A.8 and A.9, Main tier. Rate is in luma samples/s and bitrate in bits/s.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Limits {
+    pub(crate) luma_samples: u32,
+    pub(crate) tile_rows: u32,
+    pub(crate) tile_columns: u32,
+    sample_rate: u32,
+    max_bitrate: u32,
+}
+
+pub(crate) fn limits(level: u8) -> Option<Limits>
+    ensures { (it : _) → result ≡ Some it → (1 ≤ it.luma_samples) × (it.luma_samples ≤ 35651584) }
+{
+    let (luma_samples, tile_rows, tile_columns, sample_rate, max_bitrate) = match level {
+        30 => (36_864, 1, 1, 552_960, 128_000),
+        60 => (122_880, 1, 1, 3_686_400, 1_500_000),
+        63 => (245_760, 1, 1, 7_372_800, 3_000_000),
+        90 => (552_960, 2, 2, 16_588_800, 6_000_000),
+        93 => (983_040, 3, 3, 33_177_600, 10_000_000),
+        120 => (2_228_224, 5, 5, 66_846_720, 12_000_000),
+        123 => (2_228_224, 5, 5, 133_693_440, 20_000_000),
+        150 => (8_912_896, 11, 10, 267_386_880, 25_000_000),
+        153 => (8_912_896, 11, 10, 534_773_760, 40_000_000),
+        156 => (8_912_896, 11, 10, 1_069_547_520, 60_000_000),
+        180 => (35_651_584, 22, 20, 1_069_547_520, 60_000_000),
+        183 => (35_651_584, 22, 20, 2_139_095_040, 120_000_000),
+        186 => (35_651_584, 22, 20, 4_278_190_080, 240_000_000),
+        _ => return None,
+    };
+    Some(Limits { luma_samples, tile_rows, tile_columns, sample_rate, max_bitrate })
+}
+
+/// The Main tier level covering a stream, in Annex A order.
+#[non_exhaustive]
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct MainLevel {
+    /// The signalled `general_level_idc`.
+    pub level_idc: u8,
+    /// Zero-based index in Standard Video's level enumeration.
+    pub index: u32,
+    /// Maximum bitrate in bits per second.
+    pub max_bitrate: u64,
+}
+
+impl MainLevel {
+    /// Lowest Main tier level for coded luma dimensions at `num / den` frames per second.
+    /// `bitrate` is in bits per second. Omit it if the bitrate can change independently
+    /// of the parameter sets. `floor` sets an optional minimum. Zero dimensions or rate,
+    /// an unsupported floor or a stream beyond level 6.2 return `None`.
+    pub fn lowest(width: u32, height: u32, num: u32, den: u32, bitrate: Option<u64>, floor: Option<u8>) -> Option<MainLevel>
+        ensures covered { (it : _) → result ≡ Some it → specs.MainLevelWithin it num den bitrate }
+    {
+        if width == 0 || height == 0 || num == 0 || den == 0 { return None; }
+        let floor = floor.unwrap_or(30);
+        limits(floor)?;
+        let (w, h) = (width as u64, height as u64);
+        let size = w * h;
+        let side = w.max(h);
+        // Cross-multiply once. Even the largest rate limit times a u32 denominator
+        // fits u64, so overflow on the demand side means no level can cover it.
+        let demand = size.checked_mul(num as u64)?;
+        let levels: [u8; 13] = [30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186];
+        'levels: for i in 0..13_usize {
+            let level_idc = levels[i];
+            if level_idc < floor { continue; }
+            let row = limits(level_idc)?;
+            let max_size = row.luma_samples as u64;
+            let max_bitrate = row.max_bitrate as u64;
+            if size <= max_size && side * side <= 8 * max_size
+                && demand <= row.sample_rate as u64 * den as u64 && bitrate.unwrap_or(0) <= max_bitrate
+            {
+                return Some(MainLevel { level_idc, index: i as u32, max_bitrate });
+            }
+        }
+        None
     }
 }
