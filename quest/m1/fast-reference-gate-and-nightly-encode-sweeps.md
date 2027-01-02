@@ -83,8 +83,10 @@ audit implementing `kixel-ai/quest#3220`):
        / `x264_high` 3-preset matrix across all sources -> keep 1 representative
        source/preset per adapter to verify the FFI wrapper works without burning
        compute testing x264 itself).
-     - Wire `verify-reference` in `.github/workflows/release.yml` so releasing
-       `kodecs-h264` runs `reference-h264-heavy` before `Plz` publishes
+     - Wire `reference-h264-heavy` into both the pre-merge `release_crates`
+       check in `just ci` (so a `release-plz-*` PR bumping `kodecs-h264` fails
+       before merging onto `main` rather than wedging `release_always = false`)
+       and a `verify-reference` backstop in `.github/workflows/release.yml`
        (coordinating with
        [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md)).
    - **`[tests.reference-h265]` (`tier = "gate"`, target <60s)**:

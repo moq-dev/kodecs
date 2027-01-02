@@ -1,18 +1,21 @@
-# [S] Cut miri-vaapi and miri-vkvideo runtimes under 3 minutes
+# [S] Cut miri-vaapi and miri-vkvideo runtimes under 3 minutes and drop transitive vaapi triggers
 
 ## Goal
 
 Cut `just miri kodecs-vaapi` from **17–22 minutes** (`1031.7s` in the single
 `decode::test::bounds::` shard + `545.8s` in `decode::` on `public-linux-arm64`,
-36.0 CPU-h/wk) down to **<3 minutes**, and `just miri kodecs-vkvideo` from
+36.0 CPU-h/wk) down to **<3 minutes**, cut `just miri kodecs-vkvideo` from
 **12.5 minutes** (`685.6s` in one `mock::test` shard, including `166.2s` in
-`configurable_queue_depths_wrap_and_drain_on_drop`) down to **<2 minutes**, so
-`Nightly / Full Linux gate`, local FFI UB checks, and pre-release `verify-miri`
-no longer burn 30+ minutes interpreting redundant loop iterations.
+`configurable_queue_depths_wrap_and_drain_on_drop`) down to **<2 minutes**, and
+stop H.264/H.265 PRs from triggering `miri-vaapi` (removing `kodecs-h264/`,
+`kodecs-h265/`, and `rattle/rbsp/` from `[tests.miri-vaapi].inputs` so it
+matches the other 8 FFI Miri tasks' documented rule at `quest.toml:174`),
+keeping FFI Miri fast inside `tier = "gate"` and well within the 10-minute
+`main` merge ceiling (`kixel-ai/quest#3220`).
 
 Non-goals: weakening or skipping any FFI UB, pointer-aliasing, leak, or
-drop-sync assertion; reducing native `just test` coverage; or moving tasks
-between Quest tiers (owned by
+drop-sync assertion; reducing native `just test` coverage; or moving FFI
+`miri-*` suites out of `tier = "gate"` (they stay in `tier = "gate"` per
 [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md)).
 
 ## Plan
@@ -22,13 +25,24 @@ audit):
 
 - ✅ **Shard the two monolithic Miri binaries (`kodecs-vaapi`
   `decode::test::bounds::` / `decode::` and `kodecs-vkvideo` `mock::test`)
-  across `QUEST_WORKERS` AND bound pure-repetition loop counts under
-  `cfg!(miri)` where identical FFI/aliasing/drop paths execute on every
-  iteration** (rejected: keeping multi-depth 4×/5× sweeps running serially on
-  1 thread for 17m under Miri; skipping the tests under `cfg_attr(miri,
-  ignore)`, which would drop real UB coverage).
+  across `QUEST_WORKERS`, bound pure-repetition loop counts under `cfg!(miri)`
+  where identical FFI/aliasing/drop paths execute on every iteration, and drop
+  transitive codec `inputs` from `[tests.miri-vaapi]` (matching the other 8 FFI
+  Miri tasks, with `Nightly / Full Linux gate` covering cross-crate
+  interactions daily)** (rejected: keeping multi-depth 4×/5× sweeps running
+  serially on 1 thread for 17m under Miri; skipping the tests under
+  `cfg_attr(miri, ignore)`, which would drop real UB coverage; triggering
+  `miri-vaapi` on every H.264/H.265 PR while leaving `cache = false`).
 
-1. **Bound pure-repetition sweeps under `cfg!(miri)` while keeping full sweeps
+1. **Remove transitive codec triggers from `[tests.miri-vaapi]` (`quest.toml`)**:
+   - Change `[tests.miri-vaapi].inputs` from
+     `[".gitattributes", "just/rattle.py", "snek.toml", "kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]`
+     to `[".gitattributes", "just/rattle.py", "snek.toml"]` (matching
+     `miri-mediacodec`, `miri-mediafoundation`, `miri-nvenc`,
+     `miri-videotoolbox`, and `miri-vkvideo`, which already omit transitive
+     codec sources with `cache = false` and rely on `Nightly / Full Linux gate`
+     for cross-crate daily coverage).
+2. **Bound pure-repetition sweeps under `cfg!(miri)` while keeping full sweeps
    native**:
    - In `kodecs-vaapi/src/decode/test/bounds.rs`:
      - `h264_live_surfaces_stay_bounded` (`106.5s` under Miri) and
@@ -58,7 +72,7 @@ audit):
        and `decode_failure_drains_before_recovery` (`70.9s`) for redundant
        frame/buffer sizes under Miri without dropping any failure injection
        branch.
-2. **Split `kodecs-vaapi` and `kodecs-vkvideo` Miri invocations into balanced
+3. **Split `kodecs-vaapi` and `kodecs-vkvideo` Miri invocations into balanced
    parallel shards (`just/gate.just` or `just/miri.just`)**:
    - In `kodecs-vaapi`: split `decode::test::bounds::` (`42` tests, currently 1
      serial shard taking `1032s`) into 3–4 disjoint shards (e.g. `bounds::h264::`
@@ -71,12 +85,14 @@ audit):
      + `mock::test::mid_queue_` vs remainder) so no single shard exceeds ~90s.
    - Ensure the `rattle` (`x86_64` + `armv7`) portable-core shards stay fast
      and disjoint from the host mock shards.
-3. **Verification**:
+4. **Verification**:
    - Measure before/after wall time and CPU-seconds on Linux for
      `nix develop --command just miri kodecs-vaapi` (target **<3m** wall) and
      `nix develop --command just miri kodecs-vkvideo` (target **<2m** wall),
      verifying the total passed test count equals the baseline (zero tests
      accidentally filtered out by disjoint shard prefixes).
+   - Verify with `quest test --tier gate --json` on a synthetic `kodecs-h265/`
+     diff that `miri-vaapi` is no longer selected.
    - Run `nix develop --command just test kodecs-vaapi kodecs-vkvideo` to
      confirm full native sweeps stay intact, plus `nix develop --command just ci`.
 
@@ -86,5 +102,5 @@ audit):
 
 ## Related
 
-- [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md) - moves all Miri suites to `tier = "nightly"` + pre-release `verify-miri`
+- [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md) - keeps FFI `miri-*` in `tier = "gate"` while moving `miri-rattle-*` and `rattle-package` to `tier = "nightly"`
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - splits `just/gate.just` into `just/miri.just`
