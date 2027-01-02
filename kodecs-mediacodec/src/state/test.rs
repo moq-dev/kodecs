@@ -462,3 +462,39 @@ fn timestamp_pairing_matches_the_deque() {
 		assert_eq!(queue.len(), pending.len());
 	}
 }
+
+#[test]
+fn input_rechecks_after_one_output_wait_and_stops_on_error() {
+	// The first drain polls, a format change wakes the second and an input
+	// alone becomes available during the third. No extra poll can consume it.
+	let mut script = [
+		(Duration::ZERO, (Drained::Nothing, None)),
+		(INPUT_RECHECK, (Drained::Output, None)),
+		(INPUT_RECHECK, (Drained::Nothing, Some(7))),
+	]
+	.into_iter();
+	let slot = wait_for_input(|timeout| {
+		let (expected, reply) = script.next().unwrap();
+		assert_eq!(timeout, expected);
+		Ok(reply)
+	});
+	assert_eq!(slot, Ok(7));
+	assert!(script.next().is_none());
+
+	let full = wait_for_input::<()>(|timeout| {
+		assert_eq!(timeout, Duration::ZERO);
+		Err(Error::Full)
+	});
+	assert_eq!(full, Err(Error::Full));
+}
+
+#[test]
+fn an_input_never_returned_gets_the_whole_silence_budget() {
+	let mut waited = Duration::ZERO;
+	let result = wait_for_input::<()>(|timeout| {
+		waited += timeout;
+		Ok((Drained::Nothing, None))
+	});
+	assert_eq!(result, Err(Error::Stuck(STUCK)));
+	assert_eq!(waited, STUCK);
+}

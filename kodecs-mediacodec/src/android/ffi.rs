@@ -176,9 +176,9 @@ impl Codec {
 		.map(Format)
 	}
 
-	pub(super) fn dequeue_input(&self, timeout: Duration) -> Result<Option<Input>, Error> {
+	pub(super) fn try_input(&self) -> Result<Option<Input>, Error> {
 		// SAFETY: the handle is live.
-		let index = unsafe { sys::AMediaCodec_dequeueInputBuffer(self.0.as_ptr(), micros(timeout)) };
+		let index = unsafe { sys::AMediaCodec_dequeueInputBuffer(self.0.as_ptr(), 0) };
 		match usize::try_from(index) {
 			Ok(index) => Ok(Some(Input(index))),
 			Err(_) if index == sys::AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize => Ok(None),

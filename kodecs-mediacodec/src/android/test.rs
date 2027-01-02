@@ -1,5 +1,6 @@
 use std::ffi::{c_char, c_int};
 use std::sync::Once;
+use std::time::Instant;
 
 use ndk_sys::{AHardwareBuffer_Desc, AHardwareBuffer_describe};
 
@@ -185,11 +186,15 @@ fn full(codec: Codec) {
 	const PICTURES: u64 = 64;
 	let (width, height) = (320, 240);
 	let config = config(codec, width, height, 1_000_000);
+	let start = Instant::now();
 	let units = encode_all(config, PICTURES);
+	let encoded = start.elapsed();
 
 	let mut decoder = Decoder::new(config).unwrap();
 	let mut held = Vec::new();
-	let (mut frames, mut refused) = (0, 0);
+	let start = Instant::now();
+	let mut frames = 0;
+	let mut refused = Vec::new();
 	let mut release = |held: &mut Vec<HardwareFrame>| {
 		for frame in held.drain(..) {
 			check(&frame, width, height, frames);
@@ -198,10 +203,11 @@ fn full(codec: Codec) {
 	};
 	for unit in &units {
 		loop {
+			let attempt = Instant::now();
 			match decoder.decode(&unit.payload, unit.timestamp) {
 				Ok(()) => break,
 				Err(Error::Full) => {
-					refused += 1;
+					refused.push(attempt.elapsed());
 					hold(&mut decoder, &mut held).unwrap();
 					assert_eq!(held.len(), OUTPUT_SLOTS);
 					release(&mut held);
@@ -211,7 +217,7 @@ fn full(codec: Codec) {
 		}
 		hold(&mut decoder, &mut held).unwrap();
 	}
-	assert!(refused > 0, "decode never ran out of slots");
+	assert!(!refused.is_empty(), "decode never ran out of slots");
 
 	while let Err(error) = decoder.finish() {
 		assert!(matches!(error, Error::Full), "{error}");
@@ -224,7 +230,17 @@ fn full(codec: Codec) {
 		release(&mut held);
 	}
 	release(&mut held);
+	let decoded = start.elapsed();
 	assert_eq!(frames, PICTURES);
+	refused.sort_unstable();
+	eprintln!(
+		"{codec:?} frames={frames} encode_us={} decode_us={} full={} median_full_us={} total_full_us={}",
+		encoded.as_micros(),
+		decoded.as_micros(),
+		refused.len(),
+		refused[refused.len() / 2].as_micros(),
+		refused.iter().sum::<Duration>().as_micros(),
+	);
 }
 
 /// Ends a stream whose last pictures the caller still holds in every slot.

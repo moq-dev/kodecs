@@ -134,8 +134,11 @@ pub(crate) fn fill_nv12(
 			pair[0].write(*u);
 			pair[1].write(*v);
 		}
-		for (out, sample) in padding.iter_mut().zip([last_u, last_v].into_iter().cycle()) {
-			out.write(sample);
+		// Fill whole UV pairs together. An odd device stride ends on U.
+		let (pairs, tail) = padding.as_chunks_mut::<2>();
+		pairs.fill([MaybeUninit::new(last_u), MaybeUninit::new(last_v)]);
+		if let Some(byte) = tail.first_mut() {
+			byte.write(last_u);
 		}
 	}
 	Ok(needed)

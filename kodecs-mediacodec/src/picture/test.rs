@@ -167,6 +167,53 @@ fn padding_repeats_the_edge_and_never_keeps_stale_bytes() {
 	}
 }
 
+/// Span NEON's 8- and 16-pair stores, unrolled loops and scalar tails.
+/// Each plane stops at the last visible byte, including on the strided path.
+#[test]
+fn upload_matches_scalar_samples_at_vector_boundaries() {
+	for pairs in [7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+		let width = 2 * pairs;
+		for extra in [0, 3] {
+			let plane = |columns: usize, rows: usize, padding: usize, seed: usize| {
+				let stride = columns + padding;
+				let data: Vec<u8> = (0..stride * (rows - 1) + columns)
+					.map(|i| (i * 37 + seed) as u8)
+					.collect();
+				(data, stride)
+			};
+			let (y, stride_y) = plane(width, 4, extra, 0);
+			let (u, stride_u) = plane(pairs, 2, 2 * extra, 71);
+			let (v, stride_v) = plane(pairs, 2, 3 * extra, 123);
+			let frame = I420 {
+				y: &y,
+				u: &u,
+				v: &v,
+				stride_y,
+				stride_u,
+				stride_v,
+			};
+			let stride = width + extra;
+			let layout = Layout::new(Some(stride as i32), Some(5), width, 4).unwrap();
+			let size = 6 * stride + width;
+			let mut out = vec![MaybeUninit::uninit(); size];
+			assert_eq!(fill_nv12(&mut out, frame, width, 4, layout), Ok(size));
+			for (i, byte) in out.iter().enumerate() {
+				let (row, x) = (i / stride, i % stride);
+				let sample = (x / 2).min(pairs - 1);
+				let expected = if row < 5 {
+					y[row.min(3) * stride_y + x.min(width - 1)]
+				} else if x % 2 == 0 {
+					u[(row - 5) * stride_u + sample]
+				} else {
+					v[(row - 5) * stride_v + sample]
+				};
+				// SAFETY: fill_nv12 reported the entire buffer initialized, checked under Miri.
+				assert_eq!(unsafe { byte.assume_init() }, expected, "width={width}, byte={i}");
+			}
+		}
+	}
+}
+
 #[test]
 fn an_unknown_or_impossible_layout_is_refused() {
 	let layout = |stride, rows| Layout::new(stride, rows, 1920, 1080);

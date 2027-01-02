@@ -14,6 +14,18 @@ use crate::encode::I420;
 use crate::picture::{self, Layout, Plane};
 use crate::state::{EncoderState, TimestampQueue, Unit, has_parameter_sets, visit};
 
+/// Exercise the same upload as the Android encoder on a chosen device stride.
+pub fn upload(
+	buffer: &mut [MaybeUninit<u8>],
+	frame: I420<'_>,
+	width: usize,
+	height: usize,
+	stride: usize,
+) -> Result<usize, crate::Error> {
+	let layout = Layout::new(stride.try_into().ok(), height.try_into().ok(), width, height)?;
+	picture::fill_nv12(buffer, frame, width, height, layout)
+}
+
 /// One fuzz target body: it returns whether the input was accepted.
 pub type Target = fn(&[u8]) -> bool;
 

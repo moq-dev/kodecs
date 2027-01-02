@@ -791,6 +791,7 @@ dependencies = [
  "kodecs-h264",
  "kodecs-h265",
  "ndk-sys",
+ "swole",
 ]
 
 [[package]]

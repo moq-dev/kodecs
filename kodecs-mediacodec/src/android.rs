@@ -15,7 +15,7 @@ use crate::api::{self, Invalid, Phase, Receive};
 use crate::decode::HardwareFrame;
 use crate::encode::I420;
 use crate::picture::{self, Layout, Window};
-use crate::state::{Drained, EncoderState, STUCK, Stall};
+use crate::state::{Drained, EncoderState, STUCK, Stall, wait_for_input};
 use crate::{Config, DecodedFrame, EncodedFrame, Error, Range, Transfer};
 
 #[expect(unsafe_code, reason = "private NDK boundary")]
@@ -23,8 +23,6 @@ mod ffi;
 
 use ffi::{Acquired, Codec, Dequeued, Format, Image, Input, Output, Reader};
 
-/// One wait for an input buffer, between collections of the output that frees one.
-const INPUT_POLL: Duration = Duration::from_millis(10);
 /// One wait for the tail of a finished stream, or for a rendered picture's image.
 const DRAIN_POLL: Duration = Duration::from_millis(50);
 /// How long a picture released for rendering may take to reach the reader, counted
@@ -115,38 +113,38 @@ impl Encoder {
 		frame.validate(width, height)?;
 		let time = picture::sample_time(self.index, self.config.framerate)?;
 
-		self.drain(Duration::ZERO)?;
-		let mut stall = Stall::new(STUCK);
-		while !stall.stuck() {
-			if let Some(buffer) = self.codec.dequeue_input(INPUT_POLL)? {
-				// Asked for only now, since a drain above may have satisfied it.
-				let request = self.state.keyframe.request(keyframe, time);
-				self.codec.submit(buffer, time as u64, |buffer| {
-					let size = picture::fill_nv12(buffer, frame, width, height, self.layout)?;
-					if request.is_some() {
-						self.codec.set(KEY_REQUEST_SYNC_FRAME, 0)?;
-					}
-					Ok(size)
-				})?;
-				if let Some(request) = request {
-					self.state.keyframe = request;
-				}
-				self.state.push_timestamp(time, timestamp);
-				self.index += 1;
-				self.drain(Duration::ZERO)?;
-				return Ok(());
+		let buffer = self.input()?;
+		// Draining while acquiring input may have satisfied a pending request.
+		let request = self.state.keyframe.request(keyframe, time);
+		self.codec.submit(buffer, time as u64, |buffer| {
+			let size = picture::fill_nv12(buffer, frame, width, height, self.layout)?;
+			if request.is_some() {
+				self.codec.set(KEY_REQUEST_SYNC_FRAME, 0)?;
 			}
-			let found = self.drain(Duration::ZERO)?;
-			stall.waited(INPUT_POLL, found);
+			Ok(size)
+		})?;
+		if let Some(request) = request {
+			self.state.keyframe = request;
 		}
-		Err(Error::Stuck(STUCK))
+		self.state.push_timestamp(time, timestamp);
+		self.index += 1;
+		self.drain(Duration::ZERO)?;
+		Ok(())
 	}
 
-	/// Collects every access unit the codec has ready, waiting `timeout` for each.
-	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
+	fn input(&mut self) -> Result<Input, Error> {
+		wait_for_input(|timeout| {
+			let found = self.drain(timeout)?;
+			Ok((found, self.codec.try_input()?))
+		})
+	}
+
+	/// Collects every access unit the codec has ready, waiting only for the first.
+	fn drain(&mut self, mut timeout: Duration) -> Result<Drained, Error> {
 		let mut found = Drained::Nothing;
 		loop {
-			let output = match self.codec.dequeue_output(timeout)? {
+			let wait = std::mem::take(&mut timeout);
+			let output = match self.codec.dequeue_output(wait)? {
 				Dequeued::Buffer(output) => output,
 				Dequeued::Nothing => return Ok(found),
 				Dequeued::Changed => {
@@ -180,19 +178,11 @@ impl Encoder {
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {
 		self.check_open()?;
 		let time = picture::sample_time(self.index, self.config.framerate)?;
+		let buffer = self.input()?;
+		self.codec.end(buffer, time as u64)?;
+		self.phase = self.phase.advance(true, false, false);
 		let mut stall = Stall::new(STUCK);
 		while !stall.stuck() {
-			if self.phase.open() {
-				if let Some(buffer) = self.codec.dequeue_input(INPUT_POLL)? {
-					self.codec.end(buffer, time as u64)?;
-					self.phase = self.phase.advance(true, false, false);
-					stall = Stall::new(STUCK);
-				} else {
-					let found = self.drain(Duration::ZERO)?;
-					stall.waited(INPUT_POLL, found);
-				}
-				continue;
-			}
 			let found = self.drain(DRAIN_POLL)?;
 			if found == Drained::Ended {
 				return Ok(());
@@ -343,20 +333,17 @@ impl Decoder {
 		if !self.phase.open() {
 			return Err(Error::Codec("the decoder's stream has finished".into()));
 		}
-		self.drain(Duration::ZERO)?;
-		let mut stall = Stall::new(STUCK);
-		while !stall.stuck() {
-			if let Some(buffer) = self.codec.dequeue_input(INPUT_POLL)? {
-				return queue(&self.codec, buffer);
-			}
-			let found = self.drain(Duration::ZERO)?;
-			// Only the caller can make room, so waiting any longer is pointless.
-			if self.held() == OUTPUT_SLOTS {
+		let buffer = wait_for_input(|timeout| {
+			let found = self.drain(timeout)?;
+			let buffer = self.codec.try_input()?;
+			// A caller holding all slots can still queue into a free input
+			// (including EOS), but only the caller can make more room.
+			if buffer.is_none() && self.held() == OUTPUT_SLOTS {
 				return Err(Error::Full);
 			}
-			stall.waited(INPUT_POLL, found);
-		}
-		Err(Error::Stuck(STUCK))
+			Ok((found, buffer))
+		})?;
+		queue(&self.codec, buffer)
 	}
 
 	/// Reader slots taken by images, whether in `ready` or in the caller's frames.
@@ -364,7 +351,7 @@ impl Decoder {
 		Arc::strong_count(&self.reader) - 1
 	}
 
-	/// Renders the pictures the codec has ready, waiting `timeout` for each, and
+	/// Renders the pictures the codec has ready, waiting only for the first, and
 	/// acquires their images.
 	///
 	/// Android silently discards a picture rendered while the reader has no slot for
@@ -372,12 +359,13 @@ impl Decoder {
 	/// one not acquired yet. So each is acquired before the next is rendered, and the
 	/// first without a slot waits, with the rest behind it in the codec. Whatever needs
 	/// no slot, such as the end of the stream, is taken regardless.
-	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
+	fn drain(&mut self, mut timeout: Duration) -> Result<Drained, Error> {
 		let mut found = Drained::Nothing;
 		loop {
+			let wait = std::mem::take(&mut timeout);
 			let output = match self.waiting.take() {
 				Some(output) => output,
-				None => match self.codec.dequeue_output(timeout)? {
+				None => match self.codec.dequeue_output(wait)? {
 					Dequeued::Buffer(output) => output,
 					Dequeued::Nothing => return Ok(found),
 					Dequeued::Changed => {

@@ -72,3 +72,17 @@ or `AHardwareBuffer` calls. Run the device tests when you change them.
 The device tests need Android hardware. Link them for `aarch64-linux-android` with the NDK's
 `aarch64-linux-android28-clang`, push the test binary with `adb`, and run it with
 `--include-ignored android::` to cover both the FFI checks and the hardware tests.
+
+## Measuring upload and backpressure
+
+Run `just bench -- -p kodecs-mediacodec --features fuzz --bench upload` in the development shell.
+The benchmark uses the test hooks to write a packed I420 picture into a tight or padded NV12 slot
+at 1080p and 2160p. It checks the bytes before timing. Throughput counts submitted bytes, including
+padding up to the last visible chroma pair. Each layout has a same-size `memcpy` control.
+
+On the device, run the release test binary with
+`--ignored --exact android::test::h264_full android::test::h265_full --nocapture --test-threads=1`.
+These tests hold all eight image slots to force backpressure. They report time spent in calls
+returning `Error::Full` and check every picture after releasing slots and retrying. Input dequeue
+is nonblocking. When there is no input, the codec waits briefly for output unless the caller
+must release an image first.

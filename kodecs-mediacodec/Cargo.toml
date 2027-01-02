@@ -12,7 +12,7 @@ repository.workspace = true
 readme = "README.md"
 include = [
     "/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**",
-    "/examples/**", "/fuzz/regressions/**", "/README.md", "/CHANGELOG.md", "/LICENSE*",
+    "/benches/**", "/examples/**", "/fuzz/regressions/**", "/README.md", "/CHANGELOG.md", "/LICENSE*",
 ]
 keywords = ["android", "mediacodec", "h264", "h265", "video"]
 categories = ["multimedia::encoding", "multimedia::video", "hardware-support"]
@@ -33,11 +33,19 @@ kodecs-h265 = { path = "../kodecs-h265", version = "0.7.0" }
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 
+[dev-dependencies]
+swole = "0.6.1"
+
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
+
+[[bench]]
+name = "upload"
+harness = false
 required-features = ["fuzz"]
 
 [lints]

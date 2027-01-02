@@ -10,6 +10,30 @@ use crate::{Codec, EncodedFrame, Error};
 
 pub(crate) const STUCK: Duration = Duration::from_secs(10);
 
+/// A codec can return an input without producing output. Give the native
+/// output wait 3% of a 60 Hz frame before checking input again.
+const INPUT_RECHECK: Duration = Duration::from_micros(500);
+
+/// Drain before each nonblocking input attempt. Only a missed attempt can
+/// wait for output, and only for the first event in the next drain.
+pub(crate) fn wait_for_input<T>(
+	mut attempt: impl FnMut(Duration) -> Result<(Drained, Option<T>), Error>,
+) -> Result<T, Error> {
+	let mut stall = Stall::new(STUCK);
+	let mut timeout = Duration::ZERO;
+	loop {
+		let (found, slot) = attempt(timeout)?;
+		if let Some(slot) = slot {
+			return Ok(slot);
+		}
+		stall.waited(timeout, found);
+		if stall.stuck() {
+			return Err(Error::Stuck(STUCK));
+		}
+		timeout = INPUT_RECHECK;
+	}
+}
+
 pub(crate) struct Stall {
 	limit: u128,
 	silent: u128,
