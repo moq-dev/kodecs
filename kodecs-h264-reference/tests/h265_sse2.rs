@@ -10,6 +10,7 @@ use kodecs_h265::internals::{Vectors, each_vectors};
 
 /// SSE2 decodes every Main stream to the samples that the ITU says, and so to those of AVX2.
 #[test]
+#[cfg_attr(not(target_arch = "x86_64"), ignore = "requires x86-64, where the SSE2 path exists")]
 fn conformance() {
 	let mut forced = false;
 	each_vectors(|vectors| {

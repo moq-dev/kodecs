@@ -74,8 +74,8 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
        crate stays covered by Miri.
      - Verify every publishable Rattle crate's `Cargo.toml` `package.include`
        (when present) includes `/snek.toml`, `/mir/rpkg.sha256`, `/specs/**`,
-       `/mir/sources.sha256`, and `/proofs/**` when present (coordinate with
-       [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md)).
+       `/mir/sources.sha256`, and `/proofs/**` when present
+       (`just/invariants.py` already checks `/proofs/**`).
 4. **Verification**:
    - Run `nix develop --command just lint` (verifying `just/invariants_test.py`
      and `just/invariants.py`).
@@ -91,4 +91,3 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 ## Related
 
 - [scope-quest-invalidation-and-split-gate-recipes](/quest/m1/scope-quest-invalidation-and-split-gate-recipes.md) - cuts full-workspace invalidation frequency in `quest.toml`
-- [ci-and-invariants-hardening](/quest/m1/ci-and-invariants-hardening.md) - also touches `just/invariants.py:miri_errors()`

@@ -19,6 +19,7 @@ on:
         type: choice
         required: true
         options:
+          - azure-arm
           - fedora
           - desktop
 
@@ -30,16 +31,26 @@ jobs:
     name: Public runner canary
     if: >-
       github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' && (inputs.host == 'fedora' || inputs.host == 'desktop')
-    runs-on: [self-hosted, public, "${{ inputs.host }}"]
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.host == 'azure-arm' || inputs.host == 'fedora' || inputs.host == 'desktop')
+    # azure-arm's are the merge queue's own runners, which carry no host label.
+    runs-on: >-
+      ${{ inputs.host == 'azure-arm' && fromJSON('["self-hosted", "public-linux-arm64"]')
+      || fromJSON(format('["self-hosted", "public", "{0}"]', inputs.host)) }}
     timeout-minutes: 5
     steps:
       - name: Verify runner registration
         env:
-          EXPECTED: ${{ inputs.host }}-moq-dev-public-1
+          HOST: ${{ inputs.host }}
         run: |
-          printf 'Runner %s, expected %s\n' "$RUNNER_NAME" "$EXPECTED"
-          test "$RUNNER_NAME" = "$EXPECTED"
+          # The queue has several slots on azure-arm, and any idle one may answer.
+          case $HOST in
+            azure-arm) expected='azure-arm-moq-dev-public-linux-arm64-[1-9]' arch=ARM64 ;;
+            *) expected="$HOST-moq-dev-public-1" arch=X64 ;;
+          esac
+          printf 'Runner %s (%s), expected %s (%s)\n' "$RUNNER_NAME" "$RUNNER_ARCH" "$expected" "$arch"
+          # shellcheck disable=SC2053 # $expected is a pattern.
+          [[ $RUNNER_NAME == $expected && $RUNNER_ARCH == "$arch" ]]
 
   build:
     name: CI
