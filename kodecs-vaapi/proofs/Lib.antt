@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.List use elements
+from Rattle.kodecs_vaapi.crate.needs use hevc-index-returns-goal
+from native.List use get_elem?-eq-get_or
+
+pub ruleset default_tactic = (auto, elements)
+
+pub hevc-index-returns {𝓁} : hevc-index-returns-goal {𝓁}
+hevc-index-returns known =
+    grind (get_elem?-eq-get_or known.args.slots.now 255 {n = known.args.slot} (omega))

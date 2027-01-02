@@ -33,7 +33,7 @@ fn a_plane_larger_than_its_destination_is_refused() {
 fn packing_refuses_an_empty_or_odd_size() {
 	use crate::mock::{Mock, State};
 	use crate::testing::surface_with;
-	use crate::{image::Image, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
+	use crate::{VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, image::Image};
 
 	let (display, _mock) = Mock::open(State::default());
 	let surface = surface_with(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64), |_, _| {});
@@ -52,11 +52,11 @@ fn packing_refuses_an_empty_or_odd_size() {
 #[test]
 fn a_failed_access_unit_returns_the_pictures_due() {
 	use crate::codec::Codec;
-	use crate::decode::{probe, DecodeErrorKind, Decoder};
+	use crate::decode::{DecodeErrorKind, Decoder, probe};
 	use crate::mock::{Mock, State};
 
 	let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("../kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+		.join("tests/data/h265/main_64x64_bframes_10f.h265");
 	let stream = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
 	// The parameter sets and the IDR picture, an end of sequence that bumps it out of the DPB,
 	// then a truncated SPS that fails to parse.
@@ -129,8 +129,8 @@ fn a_probe_answers_for_one_profile() {
 #[test]
 fn av1_decode_is_refused_before_opening_a_device() {
 	use crate::{
-		mock::{Mock, State},
 		Codec,
+		mock::{Mock, State},
 	};
 	let (display, _mock) = Mock::open(State::default());
 	let probe = super::probe(&display, Codec::Av1, None).unwrap_err();
@@ -588,7 +588,7 @@ fn an_exported_frame_lends_its_layout() {
 	ignore = "runs kodecs-h264's NEON kernels, whose intrinsics Miri lacks"
 )]
 fn a_short_modified_list_matches_the_software_decoder() {
-	use super::{Unit, H264};
+	use super::{H264, Unit};
 	use crate::mock::{Mock, State};
 	use kodecs_h264::Modification;
 
@@ -644,7 +644,7 @@ fn a_short_modified_list_matches_the_software_decoder() {
 
 #[test]
 fn reset_forgets_the_previous_streams_reorder_shortfall() {
-	use super::{Held, H264};
+	use super::{H264, Held};
 	use crate::mock::{Mock, State};
 	use kodecs_h264::dpb;
 
@@ -687,7 +687,7 @@ fn reset_forgets_the_previous_streams_reorder_shortfall() {
 fn downloads_share_one_mapping_at_a_time() {
 	use crate::codec::Codec;
 	use crate::mock::{Mock, State};
-	use std::sync::{mpsc, TryLockError};
+	use std::sync::{TryLockError, mpsc};
 
 	let (display, mock) = Mock::open(State::default());
 	let mut decoder = super::Decoder::from_display(display, Codec::H264).unwrap();

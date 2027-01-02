@@ -50,7 +50,7 @@ fn a_surface_keeps_its_display_alive() {
 fn an_imported_dmabuf_hands_the_driver_its_descriptor() {
 	use std::os::fd::{AsRawFd, OwnedFd};
 
-	use crate::dmabuf::{drm, DmaBuf, Plane};
+	use crate::dmabuf::{DmaBuf, Plane, drm};
 
 	let (display, mock) = Mock::open(State::default());
 	let fd = OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null"));

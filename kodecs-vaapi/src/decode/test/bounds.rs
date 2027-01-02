@@ -3,21 +3,21 @@
 
 use super::Synthetic;
 
-/// A test stream, by its path in the workspace.
+/// A test stream, by its path in the crate.
 fn data(path: &str) -> Vec<u8> {
 	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
-	let path = root.join("..").join(path);
+	let path = root.join(path);
 	std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
 }
 
 #[test]
 fn caps_pictures_started_in_one_access_unit() {
-	use crate::decode::{probe, Decoder};
+	use crate::decode::{Decoder, probe};
 	use crate::{
-		mock::{Mock, State},
 		Codec,
+		mock::{Mock, State},
 	};
-	let stream = data("kodecs-h264/tests/data/bframes_64x64_pattern_30f.h264");
+	let stream = data("tests/data/h264/bframes_64x64_pattern_30f.h264");
 	let (display, mock) = Mock::open(State::default());
 	probe(&display, Codec::H264, None).unwrap();
 	let mut decoder = Decoder::from_display(display, Codec::H264).unwrap();
@@ -75,12 +75,12 @@ fn driver_resolution_rejection_preserves_the_status_as_a_limit() {
 
 #[test]
 fn caps_h265_pictures_started_in_one_access_unit() {
-	use crate::decode::{probe, Decoder};
+	use crate::decode::{Decoder, probe};
 	use crate::{
-		mock::{Mock, State},
 		Codec,
+		mock::{Mock, State},
 	};
-	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("tests/data/h265/main_64x64_bframes_10f.h265");
 	let (display, mock) = Mock::open(State::default());
 	probe(&display, Codec::H265, None).unwrap();
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
@@ -98,10 +98,10 @@ fn caps_h265_pictures_started_in_one_access_unit() {
 
 #[test]
 fn h265_setup_failure_can_retry_without_stale_state() {
-	use crate::decode::{probe, Decoder};
+	use crate::decode::{Decoder, probe};
 	use crate::{
-		mock::{Mock, State},
 		Codec,
+		mock::{Mock, State},
 	};
 	let (sets, pictures) = h265_pictures();
 	let stream = [sets, pictures[0].clone()].concat();
@@ -330,7 +330,7 @@ fn an_sps_change_forgets_the_previous_order_count() {
 
 /// `main_64x64_bframes_10f.h265`: its parameter sets, then its pictures in decoding order.
 fn h265_pictures() -> (Vec<u8>, Vec<Vec<u8>>) {
-	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("tests/data/h265/main_64x64_bframes_10f.h265");
 	let starts: Vec<_> = (0..stream.len() - 3)
 		.filter(|&at| stream[at..].starts_with(&[0, 0, 1]))
 		.collect();
@@ -524,8 +524,7 @@ fn h264_peak_live_surfaces(depth: usize) -> usize {
 		decoder.submit(unit, timestamp as u64).unwrap();
 		while decoder.receive(&mut out).unwrap().is_some() {}
 	}
-	let peak = mock.state().peak_live_surfaces;
-	peak
+	mock.state().peak_live_surfaces
 }
 
 /// Bounding the live surfaces syncs a picture nobody has asked for yet, whose failure must not
@@ -587,8 +586,7 @@ fn h265_peak_live_surfaces(depth: usize) -> usize {
 		}
 	}
 	while decoder.receive(&mut out).unwrap().is_some() {}
-	let peak = mock.state().peak_live_surfaces;
-	peak
+	mock.state().peak_live_surfaces
 }
 
 #[test]

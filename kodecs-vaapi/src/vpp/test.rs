@@ -7,7 +7,7 @@ use crate::{VA_FOURCC_BGRX, VA_FOURCC_NV12, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV
 fn the_parameters_point_at_nothing() {
 	let (display, _mock) = Mock::open(State::default());
 	let rgb = blank_surface(&display, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32, (64, 64));
-	let params = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709));
+	let params = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709)).unwrap();
 	assert_eq!(params.surface, rgb.id());
 	assert!(params.surface_region.is_null() && params.output_region.is_null());
 	assert!(params.filters.is_null() && params.forward_references.is_null());
@@ -19,7 +19,7 @@ fn the_parameters_point_at_nothing() {
 fn explicit_pipeline_describes_rgb_and_420_siting() {
 	let (display, _mock) = Mock::open(State::default());
 	let rgb = blank_surface(&display, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32, (64, 64));
-	let inner = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709));
+	let inner = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709)).unwrap();
 	assert_eq!(
 		inner.surface_color_standard as u8,
 		bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8
@@ -32,7 +32,7 @@ fn explicit_pipeline_describes_rgb_and_420_siting() {
 	assert_eq!(inner.output_color_properties.chroma_sample_location, 6);
 
 	let yuv = blank_surface(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64));
-	let inner = pipeline(&yuv, VA_RT_FORMAT_YUV420, Colors::Explicit, None, None);
+	let inner = pipeline(&yuv, VA_RT_FORMAT_YUV420, Colors::Explicit, None, None).unwrap();
 	assert_eq!(inner.surface_color_standard as u8, 0);
 	assert_eq!(inner.input_color_properties.chroma_sample_location, 0);
 }
@@ -300,6 +300,25 @@ fn a_refused_resize_is_told_from_a_failed_one() {
 		processor.resize(&source, (48, 48), None, None),
 		Err(Error::Driver(_))
 	));
+}
+
+#[test]
+fn a_refused_render_with_idle_sync_failure_replaces_the_context() {
+	let (display, mock) = Mock::open(State::default());
+	let processor = Processor::with_display(display).unwrap();
+	let source = nv12_surface(&processor, (64, 64));
+	let resize = || processor.resize(&source, (32, 32), None, None);
+	// Reuse a surface whose most recent completed job was a blit.
+	drop(resize().unwrap());
+	let process = VAEntrypoint::VAEntrypointVideoProc;
+	mock.state().refuse_renders = vec![process];
+	mock.state().fail_sync = vec![process];
+	assert!(matches!(resize(), Err(Error::Refused(Refusal::Conversion(_)))));
+	assert_eq!(mock.state().live_contexts(), 0);
+	mock.state().refuse_renders.clear();
+	mock.state().fail_sync.clear();
+	drop(resize().unwrap());
+	assert_eq!(mock.state().live_contexts(), 1);
 }
 
 #[test]

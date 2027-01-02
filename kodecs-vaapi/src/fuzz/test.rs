@@ -4,25 +4,14 @@ use super::*;
 /// crate's other tests they reach every unsafe call the nine do; what they miss is safe reference
 /// bookkeeping, which the DPB models check.
 const MIRI_STREAMS: [&str; 2] = [
-	"kodecs-h264/tests/data/main_64x64_yellow_5f.h264",
-	"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
+	"tests/data/h264/main_64x64_yellow_5f.h264",
+	"tests/data/h265/main_200x130_wpp_slices_5f.h265",
 ];
 
 /// Picture-aligned seeds reach the DPB and the driver. Whole-stream seeds also
 /// exercise rejection of multiple pictures in a single access unit.
 #[test]
 fn seeds_respect_access_unit_boundaries() {
-	// The published crate is built outside the workspace, with no sibling test data to read.
-	let workspace =
-		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-			.join("..");
-	if !workspace
-		.join("kodecs-h264/tests/data")
-		.try_exists()
-		.expect("could not check the test data")
-	{
-		return;
-	}
 	let seeds = seeds();
 	assert_eq!(seeds.len(), STREAMS.len() * MODES.len());
 	let mut decoded_streams = 0;
@@ -59,7 +48,7 @@ fn seeds_respect_access_unit_boundaries() {
 #[test]
 fn regressions() {
 	let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("fuzz/regressions");
+		.join("tests/data/regressions");
 
 	for (name, target) in TARGETS {
 		let dir = root.join(name);

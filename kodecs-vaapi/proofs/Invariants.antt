@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kodecs_vaapi.crate.given as given
+use Rattle.kodecs_vaapi.specs as specs
+from RattleGenerated.Prelude use length, ◌+◌, ◌≡◌, ◌-◌, ⊤
+
+-- Completing the unvisited suffix always gives the full specification.
+abbrev pub avc-compact {𝓁} : given.avc-compact-given {𝓁, _}
+avc-compact = record {
+  frames = λ now. specs.compact now.long (now.used,now.refs.old) now.frames-iterator
+      ≡ specs.compact now.long (now.args.used,now.args.refs.old) now.args.dpb.now;
+}
+
+abbrev pub avc-list {𝓁} : given.avc-list-given {𝓁, _}
+avc-list = record {
+  loop-i = λ _. ⊤; loop-i-measure = λ now. length now.weights - now.i;
+  entries = λ now. (now.at + length now.entries-iterator ≡ length now.args.frames.now)
+    × (specs.ordered now.at now.refs now.entries-iterator ≡ specs.avc now.args.frames.now);
+}
+
+abbrev pub hevc-contains {𝓁} : given.hevc-contains-given {𝓁, _}
+hevc-contains = record {
+  search = λ now. specs.member now.slot now.search-iterator ≡ specs.member now.slot now.args.slots.now;
+}
+
+abbrev pub hevc-hevc_picture {𝓁} : given.hevc-hevc_picture-given {𝓁, _}
+hevc-hevc_picture = record {
+  loop-i = λ _. ⊤; loop-i-measure = λ now. 21 - now.i;
+  loop-i-in-Some = λ _. ⊤; loop-i-in-Some-measure = λ now. 21 - now.i;
+  pictures = λ now. (now.i + length now.pictures-iterator ≡ length now.args.references.now)
+    × (specs.pack now.before.now now.after.now now.long.now now.i now.refs now.slots now.pictures-iterator
+      ≡ specs.hevc now.before.now now.after.now now.long.now now.args.references.now);
+}
+
+abbrev pub hevc-indices {𝓁} : given.hevc-indices-given {𝓁, _}
+hevc-indices = record {
+  indices = λ now. (now.i + length now.indices-iterator ≡ length now.args.list.now)
+    × (specs.translate now.slots.now now.i now.out now.indices-iterator ≡ specs.indices now.slots.now now.args.list.now);
+}

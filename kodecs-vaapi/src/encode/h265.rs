@@ -17,18 +17,14 @@
 //! Intel's low-power encoder among them) gets each P picture as a generalized
 //! B picture: a B slice whose list 1 repeats list 0.
 
-use super::{Config, Error, Reference};
+use super::{Config, Error};
+use crate::api::{self, HevcTools as Tools};
 use crate::{
-	bindings, Display, EncCodedBuffer, Picture, VAConfigAttrib, VAConfigAttribType, VAEncPackedHeaderType,
-	VAEntrypoint, VAProfile, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
-	VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
+	Display, EncCodedBuffer, Picture, VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VAConfigAttrib, VAConfigAttribType,
+	VAEncPackedHeaderType, VAEntrypoint, VAProfile, bindings,
 };
 use kodecs_h265::{PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools as WriteTools, VpsBuilder};
 use std::num::NonZeroU32;
-
-/// NAL unit types, H.265 Table 7-1.
-const TRAIL_R: u8 = 1;
-const IDR_W_RADL: u8 = 19;
 
 /// Slice types, H.265 Table 7-7.
 const SLICE_B: u8 = 0;
@@ -44,30 +40,9 @@ const INIT_QP: i32 = 26;
 /// The VA profile this encoder opens.
 pub(super) const PROFILE: VAProfile::Type = VAProfile::VAProfileHEVCMain;
 
-/// How a feature of `VAConfigAttribValEncHEVCFeatures` is offered.
-const UNSUPPORTED: u32 = 0;
-const REQUIRED: u32 = 2;
-
-/// The coding tools and block sizes a stream is written with, settled once from what the driver reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Tools {
-	log2_min_cb: u32,
-	log2_ctb: u32,
-	log2_min_tb: u32,
-	log2_max_tb: u32,
-	depth_inter: u32,
-	depth_intra: u32,
-	amp: bool,
-	sao: bool,
-	temporal_mvp: bool,
-	transform_skip: bool,
-	cu_qp_delta: bool,
-	/// Whether P pictures go out as B slices whose list 1 repeats list 0.
-	gpb: bool,
-}
-
 impl Tools {
 	/// What ffmpeg assumes of a driver too old to report its block sizes and features: the first Intel HEVC encoder's.
+	#[cfg(test)]
 	const FALLBACK: Self = Self {
 		log2_min_cb: 4,
 		log2_ctb: 5,
@@ -83,19 +58,13 @@ impl Tools {
 		gpb: false,
 	};
 
-	/// Returns the multiple, across and down, a frame is coded at: whole minimum coding blocks, and the driver's surface `alignment`.
-	fn round(&self, alignment: (u32, u32)) -> (u32, u32) {
-		let min_cb = 1 << self.log2_min_cb;
-		(min_cb.max(alignment.0), min_cb.max(alignment.1))
-	}
-
 	/// Asks `display` what its H.265 Main encoder on `entrypoint` supports.
 	///
 	/// # Errors
 	///
 	/// Fails when the driver cannot be asked, when it predicts from no
 	/// previous picture, and when it requires a tool this writer does not emit.
-	fn query(display: &Display, entrypoint: VAEntrypoint::Type) -> Result<Self, Error> {
+	pub(super) fn query(display: &Display, entrypoint: VAEntrypoint::Type) -> Result<Self, Error> {
 		let mut attrs = [
 			VAConfigAttribType::VAConfigAttribEncHEVCFeatures,
 			VAConfigAttribType::VAConfigAttribEncHEVCBlockSizes,
@@ -104,77 +73,22 @@ impl Tools {
 		]
 		.map(|type_| VAConfigAttrib { type_, value: 0 });
 		display.get_config_attributes(PROFILE, entrypoint, &mut attrs)?;
-		let reported = |index: usize| Some(attrs[index].value).filter(|&value| value != VA_ATTRIB_NOT_SUPPORTED);
-		let (features, blocks, references, direction) = (reported(0), reported(1), reported(2), reported(3));
-
-		let mut tools = Self::FALLBACK;
-		if let Some(blocks) = blocks {
-			let blocks = bindings::VAConfigAttribValEncHEVCBlockSizes { value: blocks };
-			// Safe because both members of the union are plain integers over the same 32 bits.
-			let blocks = unsafe { blocks.bits };
-			tools.log2_ctb = blocks.log2_max_coding_tree_block_size_minus3() + 3;
-			tools.log2_min_cb = blocks.log2_min_luma_coding_block_size_minus3() + 3;
-			tools.log2_min_tb = blocks.log2_min_luma_transform_block_size_minus2() + 2;
-			tools.log2_max_tb = blocks.log2_max_luma_transform_block_size_minus2() + 2;
-			tools.depth_inter = blocks.max_max_transform_hierarchy_depth_inter();
-			tools.depth_intra = blocks.max_max_transform_hierarchy_depth_intra();
-		}
-		if let Some(features) = features {
-			let features = bindings::VAConfigAttribValEncHEVCFeatures { value: features };
-			// Safe because both members of the union are plain integers over the same 32 bits.
-			let features = unsafe { features.bits };
-			tools.amp = features.amp() != UNSUPPORTED;
-			tools.sao = features.sao() != UNSUPPORTED;
-			tools.temporal_mvp = features.temporal_mvp() != UNSUPPORTED;
-			tools.transform_skip = features.transform_skip() != UNSUPPORTED;
-			tools.cu_qp_delta = features.cu_qp_delta() != UNSUPPORTED;
-			for (name, offered) in [
-				("separate colour planes", features.separate_colour_planes()),
-				("scaling lists", features.scaling_lists()),
-				("PCM", features.pcm()),
-				("strong intra smoothing", features.strong_intra_smoothing()),
-				("dependent slices", features.dependent_slices()),
-				("sign data hiding", features.sign_data_hiding()),
-				("constrained intra prediction", features.constrained_intra_pred()),
-				("weighted prediction", features.weighted_prediction()),
-				("transquant bypass", features.transquant_bypass()),
-				("a disabled deblocking filter", features.deblocking_filter_disable()),
-			] {
-				if offered == REQUIRED {
-					return Err(Error::Unsupported(format!(
-						"the driver requires {name}, which this encoder does not write"
-					)));
+		api::hevc_tools(attrs.map(|a| a.value)).map_err(|error| {
+			Error::Unsupported(
+				match error {
+					api::HevcError::Required => "driver requires an unsupported H.265 coding tool",
+					api::HevcError::Blocks => "driver reports inconsistent H.265 block sizes",
+					api::HevcError::Reference => "driver cannot predict from a previous picture",
 				}
-			}
-		}
-		if tools.log2_min_cb > tools.log2_ctb
-			|| tools.log2_min_tb > tools.log2_max_tb
-			|| tools.log2_max_tb > tools.log2_ctb.min(5)
-			|| tools.log2_min_tb >= tools.log2_min_cb
-		{
-			return Err(Error::Unsupported(format!(
-				"the driver reports inconsistent H.265 block sizes: {tools:?}"
-			)));
-		}
-
-		let (list0, list1) = match references {
-			Some(value) => (value & 0xffff, value >> 16 & 0xffff),
-			None => (1, 0),
-		};
-		if list0 == 0 {
-			return Err(Error::Unsupported(
-				"the driver's H.265 encoder predicts from no reference picture".into(),
-			));
-		}
-		tools.gpb =
-			list1 > 0 && direction.is_some_and(|direction| direction & VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0);
-		Ok(tools)
+				.into(),
+			)
+		})
 	}
 }
 
 /// An H.265 stream's settled parameters: everything per picture derives from these.
 pub(super) struct Stream {
-	tools: Tools,
+	pub(super) tools: Tools,
 	/// The coded size: the frame rounded up to whole minimum coding blocks and to the driver's surface alignment.
 	coded: (u32, u32),
 	level_idc: u8,
@@ -199,18 +113,14 @@ impl Stream {
 	}
 
 	/// `alignment` is the driver's surface alignment, in samples across and down.
-	fn with_tools(tools: Tools, alignment: (u32, u32), config: &Config) -> Result<Self, Error> {
-		let round = tools.round(alignment);
-		let coded = config
-			.width
-			.checked_next_multiple_of(round.0)
-			.zip(config.height.checked_next_multiple_of(round.1))
-			.ok_or_else(|| {
-				Error::Limit(format!(
-					"a {}x{} frame overflows once rounded up to a multiple of {}x{}",
-					config.width, config.height, round.0, round.1
-				))
-			})?;
+	fn with_tools(tools: Tools, alignment: u32, config: &Config) -> Result<Self, Error> {
+		let round = api::alignment(alignment, 1 << tools.log2_min_cb);
+		let coded = api::coded(config.width, config.height, round).ok_or_else(|| {
+			Error::Limit(format!(
+				"a {}x{} frame overflows once rounded up to a multiple of {}x{}",
+				config.width, config.height, round.0, round.1
+			))
+		})?;
 		let level_idc = level(coded, config.framerate).ok_or_else(|| {
 			Error::Limit(format!(
 				"{}x{} at {} fps exceeds every H.265 level",
@@ -225,7 +135,7 @@ impl Stream {
 		};
 		let header_tools = stream.header_tools();
 		let framerate = NonZeroU32::new(config.framerate.max(1)).unwrap_or(NonZeroU32::MIN);
-		stream.headers = [
+		let headers = [
 			VpsBuilder::new(level_idc).framerate(framerate).build()?.into_bytes(),
 			SpsBuilder::new(level_idc, header_tools)
 				.resolution(stream.coded.0, stream.coded.1, config.width, config.height)
@@ -239,8 +149,11 @@ impl Stream {
 				.build()?
 				.into_bytes(),
 			PpsBuilder::new(header_tools).build()?.into_bytes(),
-		]
-		.concat();
+		];
+		for header in headers {
+			stream.headers.try_reserve(header.len())?;
+			stream.headers.extend_from_slice(&header);
+		}
 		Ok(stream)
 	}
 
@@ -255,38 +168,15 @@ impl Stream {
 		picture_out: &mut Picture<crate::PictureNew, T>,
 		config: &Config,
 		picture: &super::PictureInfo<'_>,
-		packed: u32,
+		plan: &api::HevcEncode,
 	) -> Result<(), Error> {
-		let tools = &self.tools;
-		let poc = picture.count as i32;
-		let current = bindings::VAPictureHEVC {
-			picture_id: picture.recon,
-			pic_order_cnt: poc,
-			flags: 0,
-			va_reserved: Default::default(),
-		};
-		let reference = picture
-			.reference
-			.map(|Reference { surface, count }| bindings::VAPictureHEVC {
-				picture_id: surface,
-				pic_order_cnt: count as i32,
-				flags: VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
-				va_reserved: Default::default(),
-			});
-		let slice_type = match (reference.is_some(), tools.gpb) {
-			(false, _) => SLICE_I,
-			(true, false) => SLICE_P,
-			(true, true) => SLICE_B,
-		};
-		let nal_type = if picture.idr { IDR_W_RADL } else { TRAIL_R };
-
-		let sequence = self.sequence_parameters(config, picture.bitrate);
-		let pic = self.picture_parameters(picture.coded, current, reference.as_ref(), nal_type);
-		let slice = self.slice_parameters(slice_type, reference.as_ref());
+		let sequence = self.sequence_parameters(config, picture.bitrate, plan);
+		let pic = self.picture_parameters(picture.coded, plan);
+		let slice = self.slice_parameters(plan);
 		picture_out.add_param(&sequence)?;
 		picture_out.add_param(&pic)?;
 		picture_out.add_param(&slice)?;
-		if picture.idr && packed & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
+		if plan.sequence {
 			super::packed_header(
 				picture_out,
 				VAEncPackedHeaderType::VAEncPackedHeaderSequence,
@@ -294,8 +184,8 @@ impl Stream {
 				self.headers.len() * 8,
 			)?;
 		}
-		if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
-			let header = self.slice_header(nal_type, slice_type, picture.count)?;
+		if plan.slice {
+			let header = self.slice_header(plan.nal, plan.slice_type, picture.prepared.job.count)?;
 			super::packed_header(
 				picture_out,
 				VAEncPackedHeaderType::VAEncPackedHeaderSlice,
@@ -304,11 +194,6 @@ impl Stream {
 			)?;
 		}
 		Ok(())
-	}
-
-	fn ctb_count(&self) -> u32 {
-		let ctb = 1 << self.tools.log2_ctb;
-		self.coded.0.div_ceil(ctb) * self.coded.1.div_ceil(ctb)
 	}
 
 	fn header_tools(&self) -> WriteTools {
@@ -327,7 +212,12 @@ impl Stream {
 		}
 	}
 
-	fn sequence_parameters(&self, config: &Config, bitrate: u32) -> bindings::VAEncSequenceParameterBufferHEVC {
+	fn sequence_parameters(
+		&self,
+		config: &Config,
+		bitrate: u32,
+		plan: &api::HevcEncode,
+	) -> bindings::VAEncSequenceParameterBufferHEVC {
 		let tools = &self.tools;
 		let fields = {
 			let mut bits = bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
@@ -357,10 +247,10 @@ impl Stream {
 			pic_width_in_luma_samples: self.coded.0 as u16,
 			pic_height_in_luma_samples: self.coded.1 as u16,
 			seq_fields: fields,
-			log2_min_luma_coding_block_size_minus3: (tools.log2_min_cb - 3) as u8,
-			log2_diff_max_min_luma_coding_block_size: (tools.log2_ctb - tools.log2_min_cb) as u8,
-			log2_min_transform_block_size_minus2: (tools.log2_min_tb - 2) as u8,
-			log2_diff_max_min_transform_block_size: (tools.log2_max_tb - tools.log2_min_tb) as u8,
+			log2_min_luma_coding_block_size_minus3: plan.min_cb,
+			log2_diff_max_min_luma_coding_block_size: plan.diff_cb,
+			log2_min_transform_block_size_minus2: plan.min_tb,
+			log2_diff_max_min_transform_block_size: plan.diff_tb,
 			max_transform_hierarchy_depth_inter: tools.depth_inter as u8,
 			max_transform_hierarchy_depth_intra: tools.depth_intra as u8,
 			pcm_sample_bit_depth_luma_minus1: 0,
@@ -385,16 +275,14 @@ impl Stream {
 	fn picture_parameters(
 		&self,
 		coded: &EncCodedBuffer,
-		current: bindings::VAPictureHEVC,
-		reference: Option<&bindings::VAPictureHEVC>,
-		nal_type: u8,
+		plan: &api::HevcEncode,
 	) -> bindings::VAEncPictureParameterBufferHEVC {
 		let tools = &self.tools;
-		let idr = nal_type == IDR_W_RADL;
+
 		let fields = {
 			let mut bits = bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
-			bits.set_idr_pic_flag(idr as u32);
-			bits.set_coding_type(if reference.is_some() { 2 } else { 1 });
+			bits.set_idr_pic_flag(u32::from(plan.coding == 1));
+			bits.set_coding_type(plan.coding);
 			bits.set_reference_pic_flag(1);
 			bits.set_dependent_slice_segments_enabled_flag(0);
 			bits.set_sign_data_hiding_enabled_flag(0);
@@ -415,17 +303,15 @@ impl Stream {
 			bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1 { bits }
 		};
 		let mut references = [invalid(); 15];
-		if let Some(reference) = reference {
-			references[0] = *reference;
-		}
+		references[0] = plan.reference.into();
 		bindings::VAEncPictureParameterBufferHEVC {
-			decoded_curr_pic: current,
+			decoded_curr_pic: plan.current.into(),
 			reference_frames: references,
 			coded_buf: coded.id(),
-			collocated_ref_pic_index: if tools.temporal_mvp { 0 } else { 0xff },
+			collocated_ref_pic_index: plan.collocated,
 			last_picture: 0,
 			pic_init_qp: INIT_QP as u8,
-			diff_cu_qp_delta_depth: self.diff_cu_qp_delta_depth() as u8,
+			diff_cu_qp_delta_depth: plan.qp_depth,
 			pps_cb_qp_offset: 0,
 			pps_cr_qp_offset: 0,
 			num_tile_columns_minus1: 0,
@@ -437,7 +323,7 @@ impl Stream {
 			num_ref_idx_l0_default_active_minus1: 0,
 			num_ref_idx_l1_default_active_minus1: 0,
 			slice_pic_parameter_set_id: 0,
-			nal_unit_type: nal_type,
+			nal_unit_type: plan.nal,
 			pic_fields: fields,
 			hierarchical_level_plus1: 0,
 			va_byte_reserved: 0,
@@ -446,26 +332,18 @@ impl Stream {
 		}
 	}
 
-	fn slice_parameters(
-		&self,
-		slice_type: u8,
-		reference: Option<&bindings::VAPictureHEVC>,
-	) -> bindings::VAEncSliceParameterBufferHEVC {
+	fn slice_parameters(&self, plan: &api::HevcEncode) -> bindings::VAEncSliceParameterBufferHEVC {
 		let tools = &self.tools;
 		let mut list0 = [invalid(); 15];
 		let mut list1 = [invalid(); 15];
-		if let Some(reference) = reference {
-			list0[0] = *reference;
-			if slice_type == SLICE_B {
-				list1[0] = *reference;
-			}
-		}
+		list0[0] = plan.reference.into();
+		list1[0] = plan.backward.into();
 		let fields = {
 			let mut bits = bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
 			bits.set_last_slice_of_pic_flag(1);
 			bits.set_dependent_slice_segment_flag(0);
 			bits.set_colour_plane_id(0);
-			bits.set_slice_temporal_mvp_enabled_flag((tools.temporal_mvp && reference.is_some()) as u32);
+			bits.set_slice_temporal_mvp_enabled_flag(plan.temporal as u32);
 			bits.set_slice_sao_luma_flag(tools.sao as u32);
 			bits.set_slice_sao_chroma_flag(tools.sao as u32);
 			bits.set_num_ref_idx_active_override_flag(0);
@@ -478,8 +356,8 @@ impl Stream {
 		};
 		bindings::VAEncSliceParameterBufferHEVC {
 			slice_segment_address: 0,
-			num_ctu_in_slice: self.ctb_count(),
-			slice_type,
+			num_ctu_in_slice: plan.blocks,
+			slice_type: plan.slice_type,
 			slice_pic_parameter_set_id: 0,
 			num_ref_idx_l0_active_minus1: 0,
 			num_ref_idx_l1_active_minus1: 0,
@@ -508,13 +386,6 @@ impl Stream {
 		}
 	}
 
-	fn diff_cu_qp_delta_depth(&self) -> u32 {
-		match self.tools.cu_qp_delta {
-			true => self.tools.log2_ctb - self.tools.log2_min_cb,
-			false => 0,
-		}
-	}
-
 	fn slice_header(&self, nal_type: u8, slice_type: u8, count: u32) -> Result<kodecs_h265::EncodedHeader, Error> {
 		let slice_type = match slice_type {
 			SLICE_B => SliceType::B,
@@ -528,6 +399,17 @@ impl Stream {
 	}
 }
 
+impl From<api::HevcPic> for bindings::VAPictureHEVC {
+	fn from(pic: api::HevcPic) -> Self {
+		Self {
+			picture_id: pic.surface,
+			pic_order_cnt: pic.poc,
+			flags: pic.flags,
+			va_reserved: Default::default(),
+		}
+	}
+}
+
 /// Returns an empty reference slot.
 fn invalid() -> bindings::VAPictureHEVC {
 	bindings::VAPictureHEVC {
@@ -536,19 +418,6 @@ fn invalid() -> bindings::VAPictureHEVC {
 		flags: VA_PICTURE_HEVC_INVALID,
 		va_reserved: Default::default(),
 	}
-}
-
-/// Returns the multiple, across and down, the encoder on `display` at `entrypoint`, codes a frame's size at.
-///
-/// # Errors
-///
-/// Fails as [`Tools::query`] does.
-pub(super) fn round(
-	display: &Display,
-	entrypoint: VAEntrypoint::Type,
-	attrs: &[bindings::VASurfaceAttrib],
-) -> Result<(u32, u32), Error> {
-	Ok(Tools::query(display, entrypoint)?.round(super::alignment(attrs)))
 }
 
 /// Returns `general_level_idc` for the lowest Main tier level whose picture size and sample rate cover a `coded` picture at `framerate`.
@@ -561,6 +430,8 @@ fn level((width, height): (u32, u32), framerate: u32) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+	const IDR_W_RADL: u8 = 19;
+	const TRAIL_R: u8 = 1;
 	use super::*;
 	use kodecs_h265::{PpsBuilder, SliceHeaderBuilder, SliceType, SpsBuilder, Tools as WriteTools, VpsBuilder};
 
@@ -977,7 +848,7 @@ mod tests {
 				height,
 				..crate::testing::encode_config(640, 480, 1_000_000, 30)
 			};
-			let refused = Stream::with_tools(Tools::FALLBACK, (64, 16), &config).err();
+			let refused = Stream::with_tools(Tools::FALLBACK, 0x46, &config).err();
 			assert!(
 				matches!(refused, Some(Error::Limit(_))),
 				"{width}x{height}: {refused:?}"
@@ -992,17 +863,14 @@ mod tests {
 			codec: crate::Codec::H265,
 			..crate::testing::encode_config(852, 478, 1_000_000, 30)
 		};
-		let stream = Stream::with_tools(Tools::FALLBACK, (1, 1), &config).unwrap();
+		let stream = Stream::with_tools(Tools::FALLBACK, 0, &config).unwrap();
 		assert_eq!(stream.coded(), (864, 480));
 		let tools = Tools {
 			log2_min_cb: 3,
 			..Tools::FALLBACK
 		};
-		assert_eq!(Stream::with_tools(tools, (1, 1), &config).unwrap().coded(), (856, 480));
+		assert_eq!(Stream::with_tools(tools, 0, &config).unwrap().coded(), (856, 480));
 		// radeonsi's 64 by 16 surface alignment.
-		assert_eq!(
-			Stream::with_tools(tools, (64, 16), &config).unwrap().coded(),
-			(896, 480)
-		);
+		assert_eq!(Stream::with_tools(tools, 0x46, &config).unwrap().coded(), (896, 480));
 	}
 }

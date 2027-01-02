@@ -1,6 +1,6 @@
+use crate::UsageHint;
 use crate::mock::{Call, Mock, State};
 use crate::pool::SurfacePool;
-use crate::UsageHint;
 
 #[test]
 fn a_returned_surface_is_reused_and_one_past_capacity_destroyed() {

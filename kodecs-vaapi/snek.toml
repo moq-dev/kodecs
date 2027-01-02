@@ -1,0 +1,36 @@
+[rs]
+no-interp-reason = "The generated Rust runs against the libva mock, packed header oracles and surface history model."
+test-32bit = true
+targets = ["host", "asan", "armv7"]
+exports = [
+    "kodecs_vaapi::av1::av1_tools",
+    "kodecs_vaapi::av1::av1_level",
+    "kodecs_vaapi::av1::av1_sequence",
+    "kodecs_vaapi::avc::avc_picture",
+    "kodecs_vaapi::avc::avc_slice",
+    "kodecs_vaapi::encode::quantizers",
+    "kodecs_vaapi::encode::headers",
+    "kodecs_vaapi::encode::variable",
+    "kodecs_vaapi::encode::alignment",
+    "kodecs_vaapi::encode::coded",
+    "kodecs_vaapi::encode::coded_size",
+    "kodecs_vaapi::encode::check_size",
+    "kodecs_vaapi::encode::hevc_tools",
+    "kodecs_vaapi::encode::prepare",
+    "kodecs_vaapi::encode::rollback",
+    "kodecs_vaapi::encode::avc_config",
+    "kodecs_vaapi::encode::bounds",
+    "kodecs_vaapi::hevc::hevc_iq",
+    "kodecs_vaapi::hevc::hevc_picture",
+    "kodecs_vaapi::hevc::hevc_slice",
+    "kodecs_vaapi::surface::pool",
+    "kodecs_vaapi::surface::idle",
+    "kodecs_vaapi::surface::mapping",
+    "kodecs_vaapi::surface::plane",
+    "kodecs_vaapi::surface::retirement",
+    "kodecs_vaapi::vpp::dimensions",
+    "kodecs_vaapi::vpp::layout",
+    "kodecs_vaapi::vpp::pipeline",
+    "kodecs_vaapi::vpp::nv12_size",
+    "kodecs_vaapi::vpp::import_path",
+]

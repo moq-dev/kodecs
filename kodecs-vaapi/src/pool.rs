@@ -1,10 +1,11 @@
 //! A recycling pool of NV12 surfaces of one size, shared by the decoder's
 //! targets and the video processor's outputs.
 
+use crate::api::{Disposition, Pool, pool};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::{bindings, Display, Surface, UsageHint, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
+use crate::{Display, Surface, UsageHint, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, bindings};
 
 /// A recycling pool of NV12 surfaces.
 ///
@@ -53,7 +54,21 @@ impl SurfacePool {
 
 	/// Returns a free surface, or allocates one when none is.
 	pub(crate) fn alloc(&self) -> Result<PooledSurface, crate::VaError> {
-		let recycled = self.free.surfaces.lock().expect("poisoned").pop();
+		let recycled = {
+			let mut free = self.free.surfaces.lock().expect("poisoned");
+			match pool(free.len(), self.free.capacity, Pool::Checkout) {
+				Disposition::Reuse => free.pop(),
+				Disposition::Allocate => {
+					// Reserve on the fallible checkout path. A destructor cannot
+					// report OOM, even if every outstanding loan returns together.
+					let spare = self.free.capacity - free.len();
+					free.try_reserve_exact(spare)
+						.map_err(|_| crate::VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED))?;
+					None
+				}
+				_ => unreachable!("checkout disposition"),
+			}
+		};
 		let surface = match recycled {
 			Some(surface) => surface,
 			None => {
@@ -65,7 +80,7 @@ impl SurfacePool {
 					Some(self.hint),
 					(),
 				)?;
-				self.allocated.set(self.allocated.get() + 1);
+				self.allocated.set(self.allocated.get().saturating_add(1));
 				tracing::debug!(
 					"allocated surface {} at {}x{}",
 					self.allocated.get(),
@@ -121,18 +136,18 @@ impl Drop for PooledSurface {
 		let Some(surface) = self.surface.take() else {
 			return;
 		};
-		if surface.is_retired() {
-			// Surface::Drop cannot move its descriptor out. Forget the whole
-			// wrapper so the backing descriptor and Display remain live with DMA.
-			std::mem::forget(surface);
-			return;
-		}
-		let Some(free) = self.free.upgrade() else {
-			return;
-		};
-		let mut surfaces = free.surfaces.lock().expect("poisoned");
-		if surfaces.len() < free.capacity {
-			surfaces.push(surface);
+		let owner = self.free.upgrade();
+		let mut surfaces = owner.as_ref().map(|free| free.surfaces.lock().expect("poisoned"));
+		let capacity = owner.as_ref().map_or(0, |free| free.capacity);
+		match pool(
+			surfaces.as_ref().map_or(0, |v| v.len()),
+			capacity,
+			Pool::Return(surface.is_retired()),
+		) {
+			Disposition::Retain => std::mem::forget(surface), // descriptor may still be in use by DMA
+			Disposition::Destroy => {}
+			Disposition::Cache => surfaces.as_mut().expect("only live pools can cache").push(surface),
+			_ => unreachable!("return disposition"),
 		}
 	}
 }

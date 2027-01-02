@@ -120,6 +120,10 @@ receive or flush failure discards the failed picture and all later submissions,
 releases their input shares and forces a new IDR. After a failed flush, receive
 any pictures that completed before the failure.
 
+An output allocation failure is the exception. On `encode::Error::Allocation`,
+`receive` leaves the output unchanged and keeps every picture and DMA-BUF
+share queued. Retry `receive` with available storage before submitting again.
+
 If `vaSyncSurface` reports an error, kodecs-vaapi asks the driver for the
 surface status. `Ready` and `Skipped` confirm that DMA is idle, so the failed
 picture is discarded and the session remains usable. A busy, unknown, or

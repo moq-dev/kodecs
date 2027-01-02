@@ -5,37 +5,14 @@
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicBool;
 
-use crate::bindings;
-use crate::ffi_int;
-use crate::surface::sync_checked;
-use crate::va_check;
 use crate::Display;
 use crate::Surface;
 use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
-
-/// Checks the bounds of a strided image plane without touching its bytes.
-///
-/// The last row only needs `width` bytes, so a valid plane may end before the
-/// end of its final pitch. Callers retain their own directional copy loops.
-pub(crate) fn validate_strided_plane(
-	len: usize,
-	offset: usize,
-	pitch: usize,
-	width: usize,
-	rows: usize,
-) -> Result<(), VaError> {
-	if rows == 0 {
-		return Ok(());
-	}
-	let end = (rows - 1)
-		.checked_mul(pitch)
-		.and_then(|start| start.checked_add(offset)?.checked_add(width));
-	if pitch < width || end.is_none_or(|end| end > len) {
-		return Err(VaError::status(bindings::VA_STATUS_ERROR_INVALID_IMAGE));
-	}
-	Ok(())
-}
+use crate::bindings;
+use crate::ffi_int;
+use crate::surface::sync_checked;
+use crate::va_check;
 
 /// Copies `rows` rows of `width` bytes from tightly packed `src` into the image
 /// plane at `offset` with `pitch` bytes per row, failing when the plane does
@@ -48,10 +25,11 @@ pub(crate) fn fill_plane(
 	width: usize,
 	rows: usize,
 ) -> Result<(), VaError> {
+	let (width, rows) = crate::api::plane(dst.len(), src.len(), offset, pitch, width, rows)
+		.ok_or_else(|| VaError::status(bindings::VA_STATUS_ERROR_INVALID_IMAGE))?;
 	if width == 0 {
 		return Ok(());
 	}
-	crate::image::validate_strided_plane(dst.len(), offset, pitch, width, rows)?;
 	for (row, src) in src.chunks_exact(width).take(rows).enumerate() {
 		let start = offset + row * pitch;
 		dst[start..start + width].copy_from_slice(src);
@@ -112,11 +90,14 @@ impl Mapping {
 		// The guard unmaps and destroys the image when the driver hands back a
 		// mapping we cannot use.
 		let image = mapping.image();
-		if mapping.data.is_null()
-			|| u32::from(image.width) < display_resolution.0
-			|| u32::from(image.height) < display_resolution.1
-			|| isize::try_from(image.data_size).is_err()
-		{
+		if !crate::api::mapping(
+			!mapping.data.is_null(),
+			image.width,
+			image.height,
+			image.data_size,
+			display_resolution,
+			isize::MAX as u64,
+		) {
 			return Err(VaError::status(bindings::VA_STATUS_ERROR_INVALID_IMAGE));
 		}
 		Ok(mapping)

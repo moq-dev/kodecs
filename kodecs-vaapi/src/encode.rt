@@ -1,0 +1,344 @@
+//! Codec configuration and VA encode parameters. The shared H.26x
+//! writers own serialization of parameter sets and packed slice headers.
+#[derive(Clone, Copy, Drop)]
+pub enum Codec { Avc, Hevc, Av1 }
+ghost { use Rattle.kodecs_vaapi.specs as specs };
+
+pub fn quantizers(codec: Codec, requested: Option<(u8, u8, bool)>) -> Option<(u8, u8)>
+    ensures { (q : _) → result ≡ Some q → (q.0 ≤ q.1) × (0 < q.1) }
+{
+    let (floor, ceiling) = match codec { Codec::Av1 => (32u8, 255u8), _ => (24u8, 51u8) };
+    let (lo, hi, empty) = requested.unwrap_or((floor, ceiling, false));
+    if empty || hi == 0 || lo > hi || hi > ceiling { None } else { Some((lo, hi)) }
+}
+
+pub fn headers(codec: Codec, offered: u32) -> Option<u32>
+    ensures { (v : _) → result ≡ Some v → v ≤ 19 }
+{
+    // VA_ENC_PACKED_HEADER_{SEQUENCE,PICTURE,SLICE,RAW_DATA}.
+    match codec {
+        Codec::Avc => Some(offered & 7),
+        Codec::Hevc => if offered & 1 == 0 { None } else { Some(offered & 5) },
+        Codec::Av1 => if offered & 19 != 19 { None } else { Some(19) },
+    }
+}
+
+pub fn variable(ihd: bool, offered: u32) -> bool
+    ensures { result ≡ true → ihd ≡ true }
+{
+    ihd && offered & 4 != 0
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Rate {
+    pub target: u32, pub initial: u32, pub hrd: u32, pub framerate: u32,
+    pub reset: u32, pub window: u32,
+}
+
+pub fn rate(codec: Codec, vbr: bool, bitrate: u32, fps: u32, qp: (u8,u8), reset: bool) -> Option<Rate>
+    ensures { (r : _) → result ≡ Some r → (90 ≤ r.target) × (r.target ≤ 100) × (0 < r.initial) × (r.initial ≤ 255) × (65536 < r.framerate) }
+{
+    if fps > 65535 || qp.1 == 0 || qp.0 > qp.1 { return None; }
+    let fps = fps.max(1);
+    let target = match codec { Codec::Avc => if vbr { 90u32 } else { 100 }, _ => 100 };
+    let initial = ((qp.0 as u32 + qp.1 as u32) / 2).max(1);
+    let hrd = (bitrate as u64 * 3 / fps as u64).min(4294967295) as u32;
+    Some(Rate { target, initial, hrd, framerate: 65536 + fps, reset: reset as u32, window: 1500 })
+}
+
+pub fn alignment(attr: u32, minimum: u32) -> (u32, u32)
+    ensures { (0 < result.0) × (0 < result.1) × (minimum ≤ result.0) × (minimum ≤ result.1) }
+{
+    let minimum = minimum.max(1);
+    ((1u32 << (attr & 15)).max(minimum), (1u32 << ((attr >> 4) & 15)).max(minimum))
+}
+
+fn rounded(n: u32, unit: u32) -> Option<u32>
+    ensures { (r : _) → result ≡ Some r → n ≤ r }
+{
+    if unit == 0 { return None; }
+    let rem = n % unit;
+    if rem == 0 { Some(n) } else { n.checked_add(unit - rem) }
+}
+
+pub fn coded(w: u32, h: u32, unit: (u32, u32)) -> Option<(u32, u32)>
+    ensures { (r : _) → result ≡ Some r → (w ≤ r.0) × (h ≤ r.1) }
+{
+    Some((rounded(w, unit.0)?, rounded(h, unit.1)?))
+}
+
+pub fn coded_size(w: u32, h: u32) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → 65536 ≤ n }
+{
+    let (x, y) = coded(w, h, (16, 16))?;
+    (x as usize).checked_mul(y as usize)?.checked_mul(3)?.checked_add(65536)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Bounds {
+    pub min: (Option<u32>,Option<u32>), pub max: (Option<u32>,Option<u32>),
+    pub unit: (u32,u32), pub visible: (u32,u32), pub area: Option<u64>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Limit { Alignment, Minimum(bool,u32), Maximum(bool,u32), Area(u64), Overflow }
+
+pub fn check_size(w: u32, h: u32, caps: Bounds) -> Result<(u32,u32), Limit>
+    ensures { (s : _) → result ≡ Ok s → (w ≤ s.0) × (h ≤ s.1) }
+{
+    if caps.visible.0 == 0 || caps.visible.1 == 0 || w % caps.visible.0 != 0 || h % caps.visible.1 != 0 {
+        return Err(Limit::Alignment);
+    }
+    if let Some(max) = caps.max.0 { if w > max { return Err(Limit::Maximum(true,max)); } }
+    if let Some(max) = caps.max.1 { if h > max { return Err(Limit::Maximum(false,max)); } }
+    let (x,y) = coded(w,h,caps.unit).ok_or(Limit::Overflow)?;
+    if let Some(min) = caps.min.0 { if x < min { return Err(Limit::Minimum(true,min)); } }
+    if let Some(max) = caps.max.0 { if x > max { return Err(Limit::Maximum(true,max)); } }
+    if let Some(min) = caps.min.1 { if y < min { return Err(Limit::Minimum(false,min)); } }
+    if let Some(max) = caps.max.1 { if y > max { return Err(Limit::Maximum(false,max)); } }
+    if let Some(area) = caps.area { if x as u64 * y as u64 > area { return Err(Limit::Area(area)); } }
+    Ok((x,y))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcPic {
+    pub surface: u32, pub index: u32, pub flags: u32, pub fields: [i32;2],
+}
+pub fn invalid_avc() -> AvcPic
+    ensures { result ≡ specs.invalid }
+{
+    AvcPic { surface: 4294967295, index: 0, flags: 1, fields: [0;2] }
+}
+
+fn encoded_avc(surface: u32, count: u32) -> AvcPic
+    ensures { result.index < 2048 }
+{
+    let poc = i32::from_le_bytes(count.wrapping_mul(2).to_le_bytes());
+    AvcPic { surface, index: count % 2048, flags: 8, fields: [poc; 2] }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcEncode {
+    pub current: AvcPic, pub reference: AvcPic, pub idr: Option<u32>, pub ref_idc: u8, pub lsb: u32,
+    pub mbs: u32, pub slice_type: u8, pub l0: u8, pub l1: u8,
+    pub sequence: bool, pub picture: bool, pub slice: bool,
+}
+
+pub fn encode_avc(count: u32, idrs: u32, surface: u32, reference: Option<(u32,u32)>, packed: u32, mbs: (u32,u32), defaults: (u8,u8)) -> Option<AvcEncode>
+    ensures { (p : _) → result ≡ Some p → (p.current.index < 2048) × (p.lsb < 4096) × (p.l0 < 32) × (p.l1 < 32) }
+{
+    if defaults.0 == 0 || defaults.1 == 0 || defaults.0 > 32 || defaults.1 > 32 { return None; }
+    let key = reference.is_none();
+    let previous = match reference { Some((id, n)) => encoded_avc(id, n), None => invalid_avc() };
+    Some(AvcEncode {
+        current: encoded_avc(surface,count), reference: previous,
+        idr: if key { Some(idrs % 2) } else { None }, ref_idc: if key { 3 } else { 1 },
+        lsb: (count % 2048) * 2, mbs: mbs.0.checked_mul(mbs.1)?, slice_type: if key { 2 } else { 0 },
+        l0: defaults.0 - 1, l1: defaults.1 - 1,
+        sequence: key && packed & 1 != 0, picture: key && packed & 2 != 0, slice: packed & 4 != 0,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct HevcTools {
+    pub log2_min_cb: u32, pub log2_ctb: u32, pub log2_min_tb: u32, pub log2_max_tb: u32,
+    pub depth_inter: u32, pub depth_intra: u32,
+    pub amp: bool, pub sao: bool, pub temporal_mvp: bool, pub transform_skip: bool, pub cu_qp_delta: bool, pub gpb: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum HevcError { Required, Blocks, Reference }
+
+pub fn hevc_tools(attributes: [u32;4]) -> Result<HevcTools,HevcError>
+    ensures { (t : _) → result ≡ Ok t → (3 ≤ t.log2_min_cb) × (t.log2_min_cb ≤ t.log2_ctb) × (t.log2_ctb ≤ 6) }
+{
+    // Older drivers omit both attributes. The VA baseline is the first
+    // Intel HEVC encoder's 16/32 coding blocks, 4/32 transforms and AMP.
+    let absent = 0x80000000u32;
+    let f = if attributes[0] == absent { (1u32 << 4) | (1u32 << 22) } else { attributes[0] };
+    let b = if attributes[1] == absent { 2u32 | (1u32 << 4) | (3u32 << 6) | (3u32 << 10) | (3u32 << 14) } else { attributes[1] };
+    let refs = if attributes[2] == absent { 1u32 } else { attributes[2] };
+    let direction = attributes[3];
+    // All the other two-bit VA feature fields must permit "off".
+    const UNUSED: [u32;10] = [0,2,8,12,14,16,18,24,26,28];
+    for i in 0..10 {
+        if (f >> (UNUSED[i] & 31)) & 3 == 2 { return Err(HevcError::Required); }
+    }
+    let log2_ctb = (b & 3) + 3;
+    let log2_min_cb = ((b >> 4) & 3) + 3;
+    let log2_min_tb = ((b >> 8) & 3) + 2;
+    let log2_max_tb = ((b >> 6) & 3) + 2;
+    if log2_min_cb > log2_ctb || log2_min_tb > log2_max_tb || log2_max_tb > log2_ctb || log2_min_tb >= log2_min_cb {
+        return Err(HevcError::Blocks);
+    }
+    if refs & 65535 == 0 { return Err(HevcError::Reference); }
+    Ok(HevcTools {
+        log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb,
+        depth_inter: (b >> 10) & 3, depth_intra: (b >> 14) & 3,
+        amp: (f >> 4) & 3 != 0, sao: (f >> 6) & 3 != 0, temporal_mvp: (f >> 10) & 3 != 0,
+        transform_skip: (f >> 20) & 3 != 0, cu_qp_delta: (f >> 22) & 3 != 0,
+        gpb: refs >> 16 != 0 && direction & 4 != 0,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct HevcPic { pub surface: u32, pub poc: i32, pub flags: u32 }
+pub const INVALID_HEVC: HevcPic = HevcPic { surface: 4294967295, poc: 0, flags: 1 };
+
+#[derive(Clone, Copy, Drop)]
+pub struct HevcEncode {
+    pub current: HevcPic, pub reference: HevcPic, pub backward: HevcPic,
+    pub slice_type: u8, pub nal: u8, pub coding: u32, pub temporal: bool, pub collocated: u8,
+    pub blocks: u32, pub min_cb: u8, pub diff_cb: u8, pub min_tb: u8, pub diff_tb: u8, pub qp_depth: u8,
+    pub sequence: bool, pub slice: bool,
+}
+
+pub fn encode_hevc(tools: HevcTools, size: (u32,u32), count: u32, surface: u32, reference: Option<(u32,u32)>, packed: u32) -> Option<HevcEncode>
+    ensures { (p : _) → result ≡ Some p → (p.slice_type ≤ 2) × (p.qp_depth ≤ p.diff_cb) × (p.diff_cb ≤ 3) }
+{
+    if tools.log2_min_cb < 3 || tools.log2_ctb > 6 || tools.log2_min_cb > tools.log2_ctb ||
+        tools.log2_min_tb < 2 || tools.log2_max_tb > 5 || tools.log2_min_tb > tools.log2_max_tb ||
+        size.0 > 65535 || size.1 > 65535 { return None; }
+    let ctb = 1u32 << tools.log2_ctb;
+    let blocks = ((size.0 + ctb - 1) / ctb).checked_mul((size.1 + ctb - 1) / ctb)?;
+    let key = reference.is_none();
+    let previous = match reference {
+        Some((id,n)) => HevcPic { surface: id, poc: i32::from_le_bytes(n.to_le_bytes()), flags: 16 },
+        None => INVALID_HEVC,
+    };
+    let diff_cb = (tools.log2_ctb - tools.log2_min_cb) as u8;
+    Some(HevcEncode {
+        current: HevcPic { surface, poc: i32::from_le_bytes(count.to_le_bytes()), flags: 0 },
+        reference: previous, backward: if tools.gpb { previous } else { INVALID_HEVC },
+        slice_type: if key { 2 } else if tools.gpb { 0 } else { 1 },
+        nal: if key { 19 } else { 1 }, coding: if key { 1 } else { 2 },
+        temporal: !key && tools.temporal_mvp, collocated: if tools.temporal_mvp { 0 } else { 255 },
+        blocks, min_cb: (tools.log2_min_cb - 3) as u8, diff_cb,
+        min_tb: (tools.log2_min_tb - 2) as u8, diff_tb: (tools.log2_max_tb - tools.log2_min_tb) as u8,
+        qp_depth: if tools.cu_qp_delta { diff_cb } else { 0 },
+        sequence: key && packed & 1 != 0, slice: packed & 4 != 0,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Queue {
+    pub pending: usize, pub previous: Option<(usize,u32)>, pub count: u32,
+    pub period: u32, pub idrs: u32, pub force: bool,
+    pub vbr: bool, pub bitrate: u32, pub fps: u32, pub qp: (u8,u8), pub reset: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Syntax {
+    Avc(u32, (u32,u32), (u8,u8)),
+    Hevc(u32, HevcTools, (u32,u32)),
+    Av1(crate::av1::Av1Tools, (u32,u32), usize),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Parameters {
+    Avc(AvcEncode),
+    Hevc(HevcEncode),
+    Av1(crate::av1::Av1Frame),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Prepared {
+    pub job: crate::surface::Submit, pub params: Parameters, pub rate: Rate, pub buffers: usize,
+}
+
+// The single encode transition. Nothing commits until vaEndPicture succeeds.
+pub fn prepare(q: Queue, surfaces: &[u32], syntax: Syntax) -> Option<Prepared>
+    ensures {
+        (p : _) → result ≡ Some p → (p.job.input + 1 < length surfaces.now) ×
+        (p.job.recon < length surfaces.now) × (p.job.next ≤ q.period) × (p.buffers ≤ 12) ×
+        ((r : _) → q.previous ≡ Some r → p.job.recon ≢ r.0)
+    }
+{
+    if surfaces.len() < 2 || surfaces.len() > 9 { return None; }
+    let count = if q.force { 0 } else { q.count };
+    let job = crate::surface::submit(surfaces.len() - 1,q.pending,q.previous,count,q.period,q.idrs)?;
+    let current = surfaces[job.recon];
+    let previous = match job.reference {
+        Some((slot,n)) => {
+            if slot >= surfaces.len() { return None; }
+            Some((surfaces[slot],n))
+        }
+        None => None,
+    };
+    let (codec,params) = match syntax {
+        Syntax::Avc(packed,mbs,defaults) => (Codec::Avc, Parameters::Avc(encode_avc(job.count,q.idrs,current,previous,packed,mbs,defaults)?)),
+        Syntax::Hevc(packed,tools,size) => (Codec::Hevc, Parameters::Hevc(encode_hevc(tools,size,job.count,current,previous,packed)?)),
+        Syntax::Av1(tools,size,len) => (Codec::Av1, Parameters::Av1(crate::av1::av1_frame(size.0,size.1,job.count,previous,tools,q.qp,len)?)),
+    };
+    let rate = rate(codec,q.vbr,q.bitrate,q.fps,q.qp,q.reset)?;
+    // Three rate controls and three H.26x parameter buffers, plus
+    // a parameter/data pair for every packed header. AV1 always sends
+    // picture, tile, delimiter and frame; keyframes add the sequence.
+    let buffers = match params {
+        Parameters::Avc(a) => 6usize + 2 * (a.sequence as usize + a.picture as usize + a.slice as usize),
+        Parameters::Hevc(h) => 6usize + 2 * (h.sequence as usize + h.slice as usize),
+        Parameters::Av1(_) => if job.key { 12usize } else { 9usize },
+    };
+    Some(Prepared { job,params,rate,buffers })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Undo { pub key: bool, pub reset: bool }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Recovery {
+    pub previous: Option<(usize,u32)>, pub count: u32, pub idrs: u32, pub reset: bool,
+}
+
+// Only depth one preserves the reference of a failed P picture. Deeper
+// queues can have overwritten it; restart the entire dependent suffix.
+pub fn rollback(depth: usize, previous: Option<(usize,u32)>, count: u32, mut idrs: u32, mut reset: bool, lost: &[Undo]) -> Option<Recovery>
+    ensures { (r : _) → result ≡ Some r → (1 < depth → r.previous ≡ None) × (1 < depth → r.count ≡ 0) }
+{
+    if lost.is_empty() || lost.len() > depth || depth > 8 { return None; }
+    let restore = depth == 1 && !lost[0].key;
+    for i in 0..lost.len() {
+        idrs = idrs.wrapping_sub(lost[i].key as u32);
+        reset = reset || lost[i].reset;
+    }
+    if restore {
+        Some(Recovery { previous, count: count.checked_sub(1)?, idrs, reset })
+    } else {
+        Some(Recovery { previous: None, count: 0, idrs, reset })
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcConfig {
+    pub log_frame: u8, pub log_lsb: u8, pub time_scale: u32, pub period: u32,
+    pub crop_right: u32, pub crop_bottom: u32, pub cropped: bool, pub mv: u8,
+}
+
+pub fn avc_config(w: u32, h: u32, fps: u32) -> Option<AvcConfig>
+    ensures { (c : _) → result ≡ Some c → (0 < c.time_scale) × (c.crop_right < 8) × (c.crop_bottom < 8) }
+{
+    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || fps > 65535 { return None; }
+    let crop_right = ((16 - w % 16) % 16) / 2;
+    let crop_bottom = ((16 - h % 16) % 16) / 2;
+    Some(AvcConfig { log_frame: 11, log_lsb: 12, period: 2048, time_scale: fps.max(1) * 2,
+        crop_right, crop_bottom, cropped: crop_right != 0 || crop_bottom != 0, mv: 16 })
+}
+
+// Probe and session creation share the driver's surface granularity. HEVC
+// crops to visible samples, AV1 requires alignment even before SB padding.
+pub fn bounds(codec: Codec, attr: u32, log_cb: u32, min: (Option<u32>,Option<u32>), max: (Option<u32>,Option<u32>)) -> Option<Bounds>
+    ensures { (b : _) → result ≡ Some b → (0 < b.unit.0) × (0 < b.unit.1) × (0 < b.visible.0) × (0 < b.visible.1) }
+{
+    let one = (1u32,1u32);
+    match codec {
+        Codec::Avc => Some(Bounds { min, max, unit: one, visible: one, area: None }),
+        Codec::Hevc => {
+            if log_cb < 3 || log_cb > 6 { return None; }
+            Some(Bounds { min, max, unit: alignment(attr,1 << log_cb), visible: one, area: None })
+        }
+        Codec::Av1 => Some(Bounds {
+            min, max: (Some(max.0.unwrap_or(4096).min(4096)), max.1),
+            unit: alignment(attr,64), visible: alignment(attr,1), area: Some(4096 * 2304),
+        }),
+    }
+}

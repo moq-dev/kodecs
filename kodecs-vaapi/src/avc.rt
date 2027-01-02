@@ -1,0 +1,181 @@
+//! H.264 progressive 4:2:0 decode. VA uses stable short-then-long DPB
+//! ordering, but each slice keeps its own reordered lists (including gaps).
+ghost { use Rattle.kodecs_vaapi.specs as specs };
+use crate::encode::{AvcPic, invalid_avc};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Frame {
+    pub present: bool, pub number: u32, pub reference: bool, pub long: bool,
+    pub long_index: u32, pub poc: i32, pub backed: bool, pub surface: u32, pub fields: [i32;2],
+}
+
+fn picture(frame: Frame) -> AvcPic
+    ensures { result ≡ specs.picture frame }
+{
+    let (flags,index) = if frame.long { (16u32,frame.long_index) }
+        else if frame.reference { (8u32,frame.number) } else { (0u32,frame.number) };
+    let (surface,fields) = if frame.backed { (frame.surface,frame.fields) } else { (4294967295,[frame.poc;2]) };
+    AvcPic { surface, index, flags, fields }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Order { Lsb(u8), Cycle(bool), Decode }
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcSequence {
+    pub mbs: (u32,u32), pub order: Order, pub log_frame: u8, pub level: u8,
+    pub gaps: bool, pub amd: bool, pub max_refs: u8, pub qp: i32, pub qs: i32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcPicture {
+    pub current: AvcPic, pub refs: [AvcPic;16], pub used: usize,
+    pub width: u16, pub height: u16, pub num_refs: u8, pub frame_num: u16,
+    pub qp: i8, pub qs: i8, pub order_type: u32, pub log_lsb: u32,
+    pub zero_delta: bool, pub log_frame: u32, pub min_direct: bool,
+    pub small: [[u8;16];6], pub large: [[u8;64];2],
+}
+
+// Inverse zig-zag scans (raster index to bitstream index).
+fn raster4(list: &[u8], at: usize) -> Option<[u8;16]> {
+    if list.len() < 16 || at > list.len() - 16 { return None; }
+    Some([
+        list[at + 0], list[at + 1], list[at + 5], list[at + 6],
+        list[at + 2], list[at + 4], list[at + 7], list[at + 12],
+        list[at + 3], list[at + 8], list[at + 11], list[at + 13],
+        list[at + 9], list[at + 10], list[at + 14], list[at + 15],
+    ])
+}
+fn raster8(list: &[u8], at: usize) -> Option<[u8;64]> {
+    if list.len() < 64 || at > list.len() - 64 { return None; }
+    Some([
+        list[at + 0], list[at + 1], list[at + 5], list[at + 6], list[at + 14], list[at + 15], list[at + 27], list[at + 28],
+        list[at + 2], list[at + 4], list[at + 7], list[at + 13], list[at + 16], list[at + 26], list[at + 29], list[at + 42],
+        list[at + 3], list[at + 8], list[at + 12], list[at + 17], list[at + 25], list[at + 30], list[at + 41], list[at + 43],
+        list[at + 9], list[at + 11], list[at + 18], list[at + 24], list[at + 31], list[at + 40], list[at + 44], list[at + 53],
+        list[at + 10], list[at + 19], list[at + 23], list[at + 32], list[at + 39], list[at + 45], list[at + 52], list[at + 54],
+        list[at + 20], list[at + 22], list[at + 33], list[at + 38], list[at + 46], list[at + 51], list[at + 55], list[at + 60],
+        list[at + 21], list[at + 34], list[at + 37], list[at + 47], list[at + 50], list[at + 56], list[at + 59], list[at + 61],
+        list[at + 35], list[at + 36], list[at + 48], list[at + 49], list[at + 57], list[at + 58], list[at + 62], list[at + 63],
+    ])
+}
+
+fn compact(dpb: &[Frame], refs: &mut [AvcPic;16], mut used: usize, long: bool) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (n,refs.new) ≡ specs.compact long (used,refs.old) dpb.now }
+{
+    'frames: for &frame in dpb {
+        if frame.present && frame.reference && frame.long == long && frame.backed {
+            if used >= 16 { return None; }
+            refs[used] = picture(frame);
+            used += 1;
+        }
+    }
+    Some(used)
+}
+
+pub fn avc_picture(seq: AvcSequence, current: Frame, number: u32, dpb: &[Frame], p4: &[u8], p8: &[u8], s4: &[u8], s8: &[u8]) -> Option<AvcPicture>
+    ensures packed { (p : _) → result ≡ Some p → ((p.used,p.refs) ≡ specs.dpb dpb.now) × (p.current ≡ specs.picture current) }
+    ensures { (p : _) → result ≡ Some p → (p.used ≤ 16) × (p.num_refs ≤ 16) × (p.frame_num ≡ number) × (p.width + 1 ≡ seq.mbs.0) × (p.height + 1 ≡ seq.mbs.1) }
+{
+    if seq.mbs.0 == 0 || seq.mbs.1 == 0 || seq.mbs.0 > 65536 || seq.mbs.1 > 65536 ||
+        number > 65535 || seq.log_frame < 4 || seq.log_frame > 16 || seq.max_refs > 16 ||
+        seq.qp < 0 || seq.qp > 51 || seq.qs < 0 || seq.qs > 51 || dpb.len() > 16 { return None; }
+    let mut refs = [invalid_avc();16];
+    let short = compact(dpb,&mut refs,0,false)?;
+    let used = compact(dpb,&mut refs,short,true)?;
+    let (order_type, log_lsb, zero_delta) = match seq.order {
+        Order::Lsb(log) => {
+            if log < 4 || log > 16 { return None; }
+            (0u32, log as u32 - 4, false)
+        }
+        Order::Cycle(zero) => (1u32,0u32,zero),
+        Order::Decode => (2u32,0u32,false),
+    };
+    // A PPS inherits absent lists from the SPS. Without either, use flat 16.
+    let mut small = [[16u8;16];6];
+    let mut large = [[16u8;64];2];
+    let (a,b) = if p4.is_empty() && p8.is_empty() { (s4,s8) } else { (p4,p8) };
+    if !a.is_empty() || !b.is_empty() {
+        if a.len() != 96 || b.len() != 128 { return None; }
+        for i in 0..6 { small[i] = raster4(a,i * 16)?; }
+        for i in 0..2 { large[i] = raster8(b,i * 64)?; }
+    }
+    // radeonsi needs space for the gap, bounded by A.3.1. Keep the signalled
+    // level for A.3.3.2 even when resource admission promoted the SPS.
+    let num_refs = (seq.max_refs + (seq.amd && seq.gaps) as u8).min(16);
+    if used > 16 { return None; }
+    Some(AvcPicture {
+        current: picture(current), refs, used, width: (seq.mbs.0 - 1) as u16, height: (seq.mbs.1 - 1) as u16,
+        num_refs, frame_num: number as u16, qp: (seq.qp - 26) as i8, qs: (seq.qs - 26) as i8,
+        order_type, log_lsb, zero_delta, log_frame: seq.log_frame as u32 - 4, min_direct: seq.level >= 31, small, large,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcWeight {
+    pub weight: i32, pub offset: i32, pub chroma: [i32;2], pub delta: [i32;2],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcList {
+    pub refs: [AvcPic;32], pub weight: [i16;32], pub offset: [i16;32],
+    pub chroma: [[i16;2];32], pub delta: [[i16;2];32], pub enabled: u8, pub active: u8,
+}
+
+fn narrow(value: i32) -> Option<i16> {
+    if value < -128 || value > 128 { return None; }
+    Some(value as i16)
+}
+
+fn list(frames: &[Frame], weights: &[AvcWeight], enabled: bool, active: u8, required: bool) -> Option<AvcList>
+    ensures { (l : _) → result ≡ Some l → (l.active < 32) × (l.refs ≡ specs.avc frames.now) }
+{
+    if frames.len() > 32 || weights.len() > 32 || active > 32 { return None; }
+    let mut refs = [invalid_avc();32];
+    let mut real = false;
+    let mut at = 0usize;
+    'entries: for &frame in frames {
+        if frame.present {
+            refs[at] = picture(frame);
+            if frame.backed { real = true; }
+        }
+        at += 1;
+    }
+    if required && !real { return None; }
+    let mut weight = [0i16;32];
+    let mut offset = [0i16;32];
+    let mut chroma = [[0i16;2];32];
+    let mut delta = [[0i16;2];32];
+    for i in 0..weights.len() {
+        let w = weights[i];
+        weight[i] = narrow(w.weight)?;
+        offset[i] = narrow(w.offset)?;
+        chroma[i] = [narrow(w.chroma[0])?,narrow(w.chroma[1])?];
+        delta[i] = [narrow(w.delta[0])?,narrow(w.delta[1])?];
+    }
+    Some(AvcList { refs, weight, offset, chroma, delta, enabled: enabled as u8, active: active.saturating_sub(1) })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AvcSlice {
+    pub l0: AvcList, pub l1: AvcList, pub kind: u8, pub bits: u16, pub first: u16, pub bytes: u32,
+    pub delta: i8, pub luma: u8, pub chroma: u8,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum AvcError { Offset, Missing, Range }
+
+pub fn avc_slice(kind: u8, bytes: usize, bits: usize, first: u32, active: (u8,u8), qp: (i32,i32), denom: Option<(u8,u8)>,
+    l0: &[Frame], l1: &[Frame], w0: &[AvcWeight], w1: &[AvcWeight]) -> Result<AvcSlice,AvcError>
+    ensures references { (s : _) → result ≡ Ok s → (s.l0.refs ≡ specs.avc l0.now) × (s.l1.refs ≡ specs.avc l1.now) }
+    ensures { (s : _) → result ≡ Ok s → (s.l0.active < 32) × (s.l1.active < 32) × (s.first ≡ first) × (s.bits ≡ bits) × (s.bytes ≡ bytes) }
+{
+    if first > 65535 || bits > 65535 || bytes > 4294967295 { return Err(AvcError::Offset); }
+    if kind > 9 || qp.0 < 0 || qp.0 > 51 || qp.1 < 0 || qp.1 > 51 { return Err(AvcError::Range); }
+    let kind = kind % 5;
+    let b = kind == 1;
+    let l0 = list(l0,w0,denom.is_some(),active.0,b || kind == 0).ok_or(AvcError::Missing)?;
+    let l1 = list(l1,w1,denom.is_some() && b,active.1,b).ok_or(AvcError::Missing)?;
+    let (luma,chroma) = denom.unwrap_or((0,0));
+    Ok(AvcSlice { l0,l1,kind,bits: bits as u16,first: first as u16,bytes: bytes as u32,delta: (qp.0 - qp.1) as i8,luma,chroma })
+}

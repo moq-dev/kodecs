@@ -1,0 +1,219 @@
+//! HEVC diagonal scans, DPB slot mapping and weighted prediction (7-56).
+ghost { use Rattle.kodecs_vaapi.specs as specs };
+ghost { from native.List use get_or };
+use crate::encode::{HevcPic, INVALID_HEVC};
+fn raster4(list: &[u8;16]) -> [u8;16] {
+    [
+        list[0], list[2], list[5], list[9],
+        list[1], list[4], list[8], list[12],
+        list[3], list[7], list[11], list[14],
+        list[6], list[10], list[13], list[15],
+    ]
+}
+fn raster8(list: &[u8;64]) -> [u8;64] {
+    [
+        list[0], list[2], list[5], list[9], list[14], list[20], list[27], list[35],
+        list[1], list[4], list[8], list[13], list[19], list[26], list[34], list[42],
+        list[3], list[7], list[12], list[18], list[25], list[33], list[41], list[48],
+        list[6], list[11], list[17], list[24], list[32], list[40], list[47], list[53],
+        list[10], list[16], list[23], list[31], list[39], list[46], list[52], list[57],
+        list[15], list[22], list[30], list[38], list[45], list[51], list[56], list[60],
+        list[21], list[29], list[37], list[44], list[50], list[55], list[59], list[62],
+        list[28], list[36], list[43], list[49], list[54], list[58], list[61], list[63],
+    ]
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Scaling {
+    pub small: [[u8;16];6], pub medium: [[u8;64];6],
+    pub large: [[u8;64];6], pub largest: [[u8;64];6],
+    pub dc16: [i16;6], pub dc32: [i16;6],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Iq {
+    pub small: [[u8;16];6], pub medium: [[u8;64];6],
+    pub large: [[u8;64];6], pub largest: [[u8;64];2],
+    pub dc16: [u8;6], pub dc32: [u8;2],
+}
+
+fn dc(delta: i16) -> Option<u8> {
+    if delta < -8 || delta > 247 { return None; }
+    Some((delta + 8) as u8)
+}
+
+pub fn hevc_iq(lists: &Scaling) -> Option<Iq>
+    ensures { (q : _) → result ≡ Some q → (length q.largest ≡ 2) × (length q.large ≡ 6) }
+{
+    let mut small = [[0u8;16];6];
+    let mut medium = [[0u8;64];6];
+    let mut large = [[0u8;64];6];
+    let mut dc16 = [0u8;6];
+    for i in 0..6 {
+        small[i] = raster4(&lists.small[i]);
+        medium[i] = raster8(&lists.medium[i]);
+        large[i] = raster8(&lists.large[i]);
+        dc16[i] = dc(lists.dc16[i])?;
+    }
+    // Only luma, i.e. matrixId 0 and 3, has 32x32 coefficients.
+    let largest = [raster8(&lists.largest[0]), raster8(&lists.largest[3])];
+    let dc32 = [dc(lists.dc32[0])?, dc(lists.dc32[3])?];
+    Some(Iq { small, medium, large, largest, dc16, dc32 })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Reference { pub slot: u8, pub surface: u32, pub poc: i32, pub long: bool }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Grid { pub columns: [u32;22], pub rows: [u32;22], pub across: bool }
+
+#[derive(Clone, Copy, Drop)]
+pub struct HevcPicture {
+    pub refs: [HevcPic;15], pub count: usize, pub slots: [u8;17],
+    pub columns: [u16;19], pub rows: [u16;21], pub across: bool,
+    pub rap: bool, pub idr: bool, pub intra: bool, pub buffering: u8, pub short_sets: u8,
+}
+
+fn contains(slots: &[u8], slot: u8) -> bool
+    ensures { result ≡ specs.member slot slots.now }
+{
+    'search: for &item in slots {
+        if item == slot { return true; }
+    }
+    false
+}
+
+// Handle slots include the current picture; the VA reference array does not.
+// Build its inverse once and use it for every slice of this picture.
+pub fn hevc_picture(nal: u8, references: &[Reference], before: &[u8], after: &[u8], long: &[u8],
+    grid: Option<Grid>, ctbs: (u32,u32), buffering: [u8;7], layer: u8, short_sets: usize) -> Option<HevcPicture>
+    ensures packed { (p : _) → result ≡ Some p → (p.refs,p.slots) ≡ specs.hevc before.now after.now long.now references.now }
+    ensures { (p : _) → result ≡ Some p → (p.count ≡ length references.now) × (p.count ≤ 15) × (layer < 7) × (p.short_sets ≡ short_sets) }
+{
+    if references.len() > 15 || before.len() > 16 || after.len() > 16 || long.len() > 16 || layer >= 7 || short_sets > 64 { return None; }
+    let mut refs = [INVALID_HEVC;15];
+    let mut slots = [255u8;17];
+    let mut i = 0usize;
+    'pictures: for &entry in references {
+        let slot = entry.slot as usize;
+        if slot >= 17 || slots[slot] != 255 { return None; }
+        slots[slot] = i as u8;
+        let group = if contains(before,entry.slot) { 16u32 } else if contains(after,entry.slot) { 32 }
+            else if contains(long,entry.slot) { 64 } else { 0 };
+        let flags = group + if entry.long { 8u32 } else { 0 };
+        refs[i] = HevcPic { surface: entry.surface, poc: entry.poc, flags };
+        i += 1;
+    }
+    let mut columns = [0u16;19];
+    let mut rows = [0u16;21];
+    let across = match grid {
+        Some(g) => {
+            for i in 0..19 {
+                if g.columns[i] > 65535 { return None; }
+                columns[i] = g.columns[i] as u16;
+            }
+            for i in 0..21 {
+                if g.rows[i] > 65535 { return None; }
+                rows[i] = g.rows[i] as u16;
+            }
+            g.across
+        }
+        None => {
+            if ctbs.0 == 0 || ctbs.1 == 0 || ctbs.0 > 65536 || ctbs.1 > 65536 { return None; }
+            columns[0] = (ctbs.0 - 1) as u16;
+            rows[0] = (ctbs.1 - 1) as u16;
+            true
+        }
+    };
+    Some(HevcPicture {
+        refs, slots, count: references.len(), columns, rows, across,
+        rap: nal >= 16 && nal <= 21, idr: nal == 19 || nal == 20, intra: nal >= 16 && nal <= 23,
+        buffering: buffering[layer as usize], short_sets: short_sets as u8,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Prediction {
+    pub luma: [i16;15], pub weights: [[i8;2];15], pub offsets: [[i32;2];15],
+    pub delta: [i8;15],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Weights {
+    pub luma: [i8;15], pub chroma: [[i8;2];15],
+    pub weights: [[i8;2];15], pub delta: [i8;15],
+}
+
+// Main is 8-bit. For denom <= 7 the factor 128 is divisible by 2^denom,
+// so the normalizing 128 terms cancel exactly in 7-56.
+fn prediction(p: &Prediction, enabled: bool, denom: u8) -> Option<Weights> {
+    if denom > 7 { return None; }
+    let mut luma = [0i8;15];
+    let mut chroma = [[0i8;2];15];
+    if !enabled { return Some(Weights { luma, chroma, weights: [[0;2];15], delta: [0;15] }); }
+    let scale = 128i64 >> denom;
+    for i in 0..15 {
+        let offset = p.luma[i];
+        if offset < -128 || offset > 127 { return None; }
+        luma[i] = offset as i8;
+        for j in 0..2 {
+            let value = p.offsets[i][j] as i64 - scale * p.weights[i][j] as i64;
+            chroma[i][j] = value.clamp(-128,127) as i8;
+        }
+    }
+    Some(Weights { luma, chroma, weights: p.weights, delta: p.delta })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum HevcKind { B, P, I }
+
+#[derive(Clone, Copy, Drop)]
+pub enum SliceError { Ref, Offset, Weight }
+
+#[derive(Clone, Copy, Drop)]
+pub struct HevcSlice {
+    pub indices: [[u8;15];2], pub l0: Weights, pub l1: Weights,
+    pub collocated: u8, pub kind: u32, pub size: u32, pub offset: u32,
+    pub entries: u16, pub escapes: u16,
+}
+
+fn index(slots: &[u8;17], used: usize, slot: u8) -> Result<u8,SliceError>
+    ensures { (n : _) → result ≡ Ok n → (n < used) × (n < 15) × (slot < 17) × (n ≡ get_or slots.now slot 255) }
+{
+    if slot >= 17 { return Err(SliceError::Ref); }
+    let n = slots[slot as usize];
+    if n >= 15 || n as usize >= used { return Err(SliceError::Ref); }
+    Ok(n)
+}
+
+fn indices(slots: &[u8;17], used: usize, list: &[u8]) -> Result<[u8;15],SliceError>
+    ensures { (v : _) → result ≡ Ok v → (length list.now ≤ 15) × (v ≡ specs.indices slots.now list.now) }
+{
+    if list.len() > 15 { return Err(SliceError::Ref); }
+    let mut out = [255u8;15];
+    let mut i = 0usize;
+    'indices: for &slot in list {
+        out[i] = index(slots,used,slot)?;
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn hevc_slice(slots: &[u8;17], used: usize, first: &[u8], second: &[u8], kind: HevcKind,
+    l0: &Prediction, l1: &Prediction, denom: u8, half: u32, colocated: Option<u8>, size: usize, bits: u32,
+    entries: u32, escapes: u32) -> Result<HevcSlice,SliceError>
+    ensures refs { (s : _) → result ≡ Ok s → s.indices ≡ [ specs.indices slots.now first.now, specs.indices slots.now second.now ] }
+    ensures { (s : _) → result ≡ Ok s → (length first.now ≤ 15) × (length second.now ≤ 15) × (s.size ≡ size) × (s.entries ≡ entries) × (s.escapes ≡ escapes) }
+{
+    if size > 4294967295 || entries > 65535 || escapes > 65535 { return Err(SliceError::Offset); }
+    if half != 128 { return Err(SliceError::Weight); }
+    let kind = match kind { HevcKind::B => 0u32, HevcKind::P => 1, HevcKind::I => 2 };
+    let a = indices(slots,used,first)?;
+    let b = indices(slots,used,second)?;
+    let l0 = prediction(l0,kind != 2,denom).ok_or(SliceError::Weight)?;
+    let l1 = prediction(l1,kind == 0,denom).ok_or(SliceError::Weight)?;
+    Ok(HevcSlice {
+        indices: [a,b], l0, l1, collocated: colocated.unwrap_or(255), kind,
+        size: size as u32, offset: bits / 8, entries: entries as u16, escapes: escapes as u16,
+    })
+}

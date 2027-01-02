@@ -17,7 +17,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::codec::Codec;
-use crate::decode::{probe, Decoder, ExportedFrame};
+use crate::decode::{Decoder, ExportedFrame, probe};
 use crate::mock::{Mock, State};
 
 /// One fuzz target body: it returns whether any picture came out.
@@ -277,27 +277,15 @@ pub struct Seed {
 
 /// The decodable streams under the codec crates' `tests/data`, by target, with how many pictures each holds.
 const STREAMS: &[(&str, &str, usize)] = &[
-	(
-		"vaapi_h264",
-		"kodecs-h264/tests/data/bframes_64x64_pattern_30f.h264",
-		30,
-	),
-	("vaapi_h264", "kodecs-h264/tests/data/idr_64x64_blue_2f.h264", 2),
-	("vaapi_h264", "kodecs-h264/tests/data/main_64x64_yellow_5f.h264", 5),
-	(
-		"vaapi_h264",
-		"kodecs-h264/tests/data/main_poc0_64x64_pattern_5f.h264",
-		5,
-	),
-	("vaapi_h264", "kodecs-h264/tests/data/seq_100x66_pattern_5f.h264", 5),
-	("vaapi_h264", "kodecs-h264/tests/data/seq_64x64_pattern_5f.h264", 5),
-	(
-		"vaapi_h265",
-		"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
-		5,
-	),
-	("vaapi_h265", "kodecs-h265/tests/data/main_64x64_bframes_10f.h265", 10),
-	("vaapi_h265", "kodecs-h265/tests/data/main_64x64_weightp_8f.h265", 8),
+	("vaapi_h264", "tests/data/h264/bframes_64x64_pattern_30f.h264", 30),
+	("vaapi_h264", "tests/data/h264/idr_64x64_blue_2f.h264", 2),
+	("vaapi_h264", "tests/data/h264/main_64x64_yellow_5f.h264", 5),
+	("vaapi_h264", "tests/data/h264/main_poc0_64x64_pattern_5f.h264", 5),
+	("vaapi_h264", "tests/data/h264/seq_100x66_pattern_5f.h264", 5),
+	("vaapi_h264", "tests/data/h264/seq_64x64_pattern_5f.h264", 5),
+	("vaapi_h265", "tests/data/h265/main_200x130_wpp_slices_5f.h265", 5),
+	("vaapi_h265", "tests/data/h265/main_64x64_bframes_10f.h265", 10),
+	("vaapi_h265", "tests/data/h265/main_64x64_weightp_8f.h265", 8),
 ];
 
 /// The modes each stream is seeded in: per picture downloaded, whole and copied, per NAL unit
@@ -307,13 +295,12 @@ const MODES: [u8; 4] = [0x01, 0x04, 0x2a, 0x1d];
 /// The starting corpus: the decodable streams in kodecs-h264's and kodecs-h265's test data,
 /// each in a few modes.
 ///
-/// It reads them from the workspace this crate is built in, so it works only from a checkout.
+/// The archive carries the same streams as the workspace.
 pub fn seeds() -> Vec<Seed> {
-	let workspace =
-		PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("..");
+	let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
 	let mut seeds = Vec::new();
 	for &(target, path, _) in STREAMS {
-		let stream = std::fs::read(workspace.join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"));
+		let stream = std::fs::read(root.join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"));
 		for mode in MODES {
 			let mut data = vec![mode];
 			data.extend_from_slice(&stream);

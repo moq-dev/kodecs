@@ -46,18 +46,18 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use crate::api;
 use crate::codec::Codec;
 use crate::pool::{PooledSurface, SurfacePool};
 use crate::{
-	bindings, image::Image, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor, Picture, Surface,
-	UsageHint, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID,
-	VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-	VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
+	Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor, Picture, Surface, UsageHint, VA_FOURCC_NV12,
+	VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile, VaError,
+	bindings, image::Image,
 };
 use kodecs_h264::dpb::{self, Dpb, Late, Mark};
 use kodecs_h264::{
-	split_annex_b, Level, Limits, Marking, Matrix, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId,
-	PocTracker, PocUpdate, Pps, Profile, SliceHeader, SliceType, Sps, Unit,
+	Level, Limits, Marking, Matrix, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, PocTracker,
+	PocUpdate, Pps, Profile, SliceHeader, SliceType, Sps, Unit, split_annex_b,
 };
 
 mod h265;
@@ -114,32 +114,30 @@ impl Default for Bounds {
 }
 
 impl Bounds {
-	fn check(&self, coded: (u32, u32), level: u8) -> Result<(), Error> {
-		if let Some((w, h)) = self.size {
-			if coded.0 > w || coded.1 > h {
-				return Err(Error::Limit(format!(
-					"coded picture {}x{} exceeds {w}x{h}",
-					coded.0, coded.1
-				)));
-			}
+	fn check_size(&self, coded: (u32, u32)) -> Result<(), Error> {
+		if let Some((w, h)) = self.size
+			&& (coded.0 > w || coded.1 > h)
+		{
+			return Err(Error::Limit(format!(
+				"coded picture {}x{} exceeds {w}x{h}",
+				coded.0, coded.1
+			)));
 		}
-		if let Some(max) = self.level {
-			if level > max {
-				return Err(Error::Limit(format!("level_idc {level} exceeds {max}")));
-			}
+		Ok(())
+	}
+
+	fn check(&self, coded: (u32, u32), level: u8) -> Result<(), Error> {
+		self.check_size(coded)?;
+		if let Some(max) = self.level
+			&& level > max
+		{
+			return Err(Error::Limit(format!("level_idc {level} exceeds {max}")));
 		}
 		Ok(())
 	}
 
 	fn check_h264(&self, coded: (u32, u32), level: Level) -> Result<(), Error> {
-		if let Some((w, h)) = self.size {
-			if coded.0 > w || coded.1 > h {
-				return Err(Error::Limit(format!(
-					"coded picture {}x{} exceeds {w}x{h}",
-					coded.0, coded.1
-				)));
-			}
-		}
+		self.check_size(coded)?;
 		if let Some(max) = self.level {
 			let max = Level::new(max);
 			if h264_level_order(level) > h264_level_order(max) {
@@ -383,9 +381,9 @@ pub struct DecodeError {
 
 impl DecodeError {
 	fn stream(cause: Error) -> Self {
+		use DecodeErrorKind::*;
 		use kodecs_h264::Error as Avc;
 		use kodecs_h265::ParseError as Hevc;
-		use DecodeErrorKind::*;
 		let kind = match &cause {
 			Error::AvcSyntax(_, source) | Error::H264(source) => match source {
 				Avc::Unsupported => Unsupported,
@@ -1109,18 +1107,18 @@ impl H264 {
 		let handle = sequence.handle(timestamp)?;
 
 		let mut picture = Picture::new(Rc::clone(&sequence.context), handle.clone());
-		let references = declared_references(sps, self.radeonsi);
-		let pic_param = build_pic_param(
+
+		let (pic_param, iq) = build_pic_param(
 			&slice.header,
 			&pic,
 			handle.surface.id(),
 			&self.dpb,
 			sps,
 			pps,
-			references,
-		);
+			self.radeonsi,
+		)?;
 		picture.add_param(&pic_param)?;
-		let iq = build_iq_matrix(sps, pps);
+
 		picture.add_param(&iq)?;
 
 		tracing::trace!("starting picture POC {}", pic.poc());
@@ -1135,41 +1133,12 @@ impl H264 {
 	/// Hands the driver one slice: its parameters, its reference lists, and the
 	/// slice NAL itself.
 	fn decode_slice(&self, current: &mut CurrentPicture, slice: &Slice) -> Result<(), Error> {
-		// A VA slice parameter carries both of these in 16 bits, so refuse what
-		// would otherwise be truncated into a plausible wrong offset. Only a
-		// picture past 65536 macroblocks, which is beyond 8K, gets close.
-		if slice.header.first_mb_in_slice > u32::from(u16::MAX) {
-			return Err(Error::Limit(format!(
-				"slice starts at macroblock {}, past what a VA slice parameter addresses",
-				slice.header.first_mb_in_slice
-			)));
-		}
-		if slice.header.header_bit_size > usize::from(u16::MAX) {
-			return Err(Error::Limit(format!(
-				"slice header is {} bits long, past what a VA slice parameter addresses",
-				slice.header.header_bit_size
-			)));
-		}
-
 		let lists = self.dpb.lists(&slice.header, current.pic.poc())?;
 		for held in lists.iter().flatten().flatten().filter_map(|frame| frame.handle) {
 			held.target.check_reference()?;
 		}
 		let [list0, list1] = &lists;
-		let real = |list: &dpb::List<'_, Held>| list.iter().flatten().any(|frame| frame.handle.is_some());
-		match slice.header.slice_type {
-			SliceType::P if !real(list0) => {
-				return Err(Error::MissingReference("P slice has no real reference picture".into()))
-			}
-			SliceType::B if !real(list0) || !real(list1) => {
-				return Err(Error::MissingReference(
-					"B slice has no real reference picture in both lists".into(),
-				))
-			}
-			_ => {}
-		}
-
-		let slice_param = build_slice_param(&slice.header, slice.data.len(), list0, list1, &slice.pps);
+		let slice_param = build_slice_param(&slice.header, slice.data.len(), list0, list1, &slice.pps)?;
 		current.picture.add_param(&slice_param)?;
 		current
 			.picture
@@ -1239,7 +1208,7 @@ impl H264 {
 			self.prev_ref_frame_num = pic.frame_num;
 		}
 		self.poc_tracker.commit(poc_update);
-		retire(&self.ready, self.held(), self.bounds.depth);
+		retire(&self.ready, self.held(), self.bounds.depth)?;
 		self.health.check()
 	}
 
@@ -1249,20 +1218,12 @@ impl H264 {
 	/// The snapshot [`Self::try_update`] restores needs no sync of its own: every picture the
 	/// transaction evicted was due for output, so it is in the ready queue or already received.
 	fn rebuild_context(&mut self, failed: Handle) -> Result<(), Error> {
-		let handles: Vec<_> = self
-			.ready
-			.iter()
-			.cloned()
-			.chain(self.held().cloned())
-			.chain([failed])
-			.collect();
-		for handle in handles {
-			if let Err(error) = handle.sync() {
-				if self.health.check().is_err() {
-					return Err(error);
-				}
-				// A corrupt picture can report Ready/Skipped with a decode
-				// error. It is failed for references, but no longer owns DMA.
+		// A decoding error with Ready/Skipped still establishes DMA completion.
+		for handle in self.ready.iter().chain(self.held()).chain([&failed]) {
+			if let Err(error) = handle.sync()
+				&& self.health.check().is_err()
+			{
+				return Err(error);
 			}
 		}
 		let sequence = self
@@ -1527,7 +1488,7 @@ fn h264_format(sps: &Sps) -> Result<Format, Error> {
 		Some(crop) if crop.left != 0 || crop.top != 0 => {
 			return Err(Error::Unsupported(
 				"left and top H.264 cropping is not supported".into(),
-			))
+			));
 		}
 		Some(crop) => (crop.right, crop.bottom),
 		None => (0, 0),
@@ -1715,7 +1676,11 @@ fn run<'a>(
 	picture: Picture<crate::PictureNew, Handle>,
 	references: impl Iterator<Item = &'a Handle>,
 ) -> Result<(), RunError> {
-	let pinned = references.map(|handle| Arc::clone(&handle.surface)).collect();
+	let mut pinned = Vec::new();
+	for handle in references {
+		pinned.try_reserve(1).map_err(|e| RunError::Before(e.into()))?;
+		pinned.push(Arc::clone(&handle.surface));
+	}
 	let picture = picture
 		.begin::<()>()
 		.map_err(|e| RunError::Before(Error::Picture("picture begin", e)))?;
@@ -1734,26 +1699,41 @@ fn run<'a>(
 /// receipt, making the number of live surfaces grow quadratically on a hostile stream.
 ///
 /// Stops at an ambiguous sync, which the caller finds in the session's [`Health`].
-fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = &'a Handle>, depth: NonZeroUsize) {
-	use std::collections::HashSet;
-
-	let held: Vec<&Handle> = ready.iter().chain(dpb).collect();
-	let own: HashSet<_> = held.iter().map(|handle| handle.surface.id()).collect();
-	for oldest in &held {
-		let mut extra = HashSet::new();
-		for handle in &held {
-			let pins = handle.pending.take();
-			extra.extend(pins.iter().flatten().map(|pin| pin.id()).filter(|id| !own.contains(id)));
-			handle.pending.set(pins);
-		}
-		if extra.len() <= depth.get() {
-			return;
-		}
-		// Target::sync preserves any failure for receipt through Target::failed.
-		if oldest.sync().is_err() && oldest.sequence.health.is_ambiguous() {
-			return;
+fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = &'a Handle>, depth: NonZeroUsize) -> Result<(), Error> {
+	// Admission leaves at most depth - 1 ready. One access unit can
+	// additionally bump the previous DPB plus itself and retain one DPB.
+	const HELD: usize = 8 + 2 * dpb::MAX_FRAMES;
+	let mut handles = [None; HELD];
+	let mut loans = [api::Loan {
+		surface: 0,
+		pins: [0; 16],
+		count: 0,
+	}; HELD];
+	let mut len = 0;
+	for handle in ready.iter().chain(dpb) {
+		let loan = loans
+			.get_mut(len)
+			.ok_or_else(|| Error::Limit("too many decoded pictures".into()))?;
+		handles[len] = Some(handle);
+		len += 1;
+		loan.surface = handle.surface.id();
+		if let Some(pins) = handle.pending.take() {
+			loan.count = pins.len();
+			for (id, pin) in loan.pins.iter_mut().zip(&pins) {
+				*id = pin.id();
+			}
+			handle.pending.set(Some(pins));
 		}
 	}
+	let prefix =
+		api::retirement(&loans[..len], depth.get()).ok_or_else(|| Error::Limit("invalid reference budget".into()))?;
+	for oldest in handles[..prefix].iter().flatten() {
+		// Target::sync preserves any failure for receipt through Target::failed.
+		if oldest.sync().is_err() && oldest.sequence.health.is_ambiguous() {
+			break;
+		}
+	}
+	Ok(())
 }
 
 /// Returns `MaxFrameNum`.
@@ -1810,17 +1790,11 @@ fn read_back(
 }
 
 fn pack_nv12(image: &Image<'_>, (width, height): (u32, u32), out: &mut Vec<u8>) -> Result<(), Error> {
-	if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-		return Err(Error::Surface("NV12 dimensions must be nonzero and even"));
-	}
+	let (_, total) = api::nv12_size(width, height).ok_or(Error::Surface("invalid NV12 dimensions"))?;
 	let va_image = image.image();
 	let (width, height) = (width as usize, height as usize);
-	let total = height
-		.checked_add(height / 2)
-		.and_then(|rows| width.checked_mul(rows))
-		.ok_or(Error::Surface("NV12 dimensions overflow"))?;
+	out.try_reserve(total.saturating_sub(out.len()))?;
 	out.clear();
-	out.try_reserve(total)?;
 	for (plane, rows) in [height, height / 2].into_iter().enumerate() {
 		copy_plane(
 			out,
@@ -1843,14 +1817,8 @@ fn copy_plane(
 	width: usize,
 	rows: usize,
 ) -> Result<(), Error> {
-	crate::image::validate_strided_plane(src.len(), offset, pitch, width, rows)
-		.map_err(|_| Error::Surface("NV12 plane exceeds the mapped image"))?;
-	if rows
-		.checked_mul(width)
-		.is_none_or(|len| len > dst.capacity() - dst.len())
-	{
-		return Err(Error::Surface("NV12 destination is too small"));
-	}
+	let (width, rows) = api::plane(src.len(), dst.capacity() - dst.len(), offset, pitch, width, rows)
+		.ok_or(Error::Surface("NV12 plane exceeds the mapped image or destination"))?;
 
 	for row in 0..rows {
 		let from = offset + row * pitch;
@@ -1887,7 +1855,7 @@ pub fn probe(display: &Display, codec: Codec, profile: Option<u8>) -> Result<(),
 		],
 		(Codec::H264, Some(idc)) => match Profile::new(idc) {
 			profile @ (Profile::High10 | Profile::High422P) => {
-				return Err(Error::Unsupported(format!("{profile:?} allows more than 8-bit 4:2:0")))
+				return Err(Error::Unsupported(format!("{profile:?} allows more than 8-bit 4:2:0")));
 			}
 			profile => vec![va_profile(profile)?],
 		},
@@ -1896,7 +1864,7 @@ pub fn probe(display: &Display, codec: Codec, profile: Option<u8>) -> Result<(),
 		(Codec::H265, Some(idc)) => {
 			return Err(Error::Unsupported(format!(
 				"unsupported H.265 general_profile_idc {idc}"
-			)))
+			)));
 		}
 		(Codec::Av1, _) => vec![],
 	};
@@ -1999,99 +1967,33 @@ fn gap_extremes(pic_order_cnt: &PicOrderCnt, missing: u32) -> impl Iterator<Item
 	(0..head).chain(tail..missing)
 }
 
-/// `picture_id` is `VA_INVALID_ID` for a frame inferred from a gap in `frame_num`.
-fn va_picture(
-	picture_id: bindings::VASurfaceID,
-	frame_num: u32,
-	mark: Mark,
-	field_order_cnt: [i32; 2],
-) -> bindings::VAPictureH264 {
-	let (flags, frame_idx) = match mark {
-		Mark::Long(index) => (VA_PICTURE_H264_LONG_TERM_REFERENCE, index),
-		Mark::Short => (VA_PICTURE_H264_SHORT_TERM_REFERENCE, frame_num),
-		Mark::Unused => (0, frame_num),
-	};
-	let [top, bottom] = field_order_cnt;
-	bindings::VAPictureH264 {
-		picture_id,
-		frame_idx,
-		flags,
-		TopFieldOrderCnt: top,
-		BottomFieldOrderCnt: bottom,
-		va_reserved: Default::default(),
+// mir2rs borrows slices of plain records. Keep absence distinct from an
+// inferred gap, which carries a picture order count but no backing surface.
+const EMPTY_FRAME: api::Frame = api::Frame {
+	present: false,
+	number: 0,
+	reference: false,
+	long: false,
+	long_index: 0,
+	poc: 0,
+	backed: false,
+	surface: 0,
+	fields: [0; 2],
+};
+
+fn frame(frame: &dpb::Frame<'_, Held>) -> api::Frame {
+	let long = if let Mark::Long(i) = frame.mark { Some(i) } else { None };
+	api::Frame {
+		present: true,
+		number: frame.frame_num,
+		reference: !matches!(frame.mark, Mark::Unused),
+		long: long.is_some(),
+		long_index: long.unwrap_or_default(),
+		poc: frame.poc,
+		backed: frame.handle.is_some(),
+		surface: frame.handle.map_or(0, |h| h.target.surface.id()),
+		fields: frame.handle.map_or([0; 2], |h| h.field_order_cnt),
 	}
-}
-
-/// The driver's view of a reference frame.
-fn va_reference(frame: &dpb::Frame<'_, Held>) -> bindings::VAPictureH264 {
-	let (surface, field_order_cnt) = match frame.handle {
-		Some(held) => (held.target.surface.id(), held.field_order_cnt),
-		None => (VA_INVALID_ID, [frame.poc; 2]),
-	};
-	va_picture(surface, frame.frame_num, frame.mark, field_order_cnt)
-}
-
-/// Builds the picture used to fill the array slots there is no reference for.
-fn build_invalid_va_h264_pic() -> bindings::VAPictureH264 {
-	bindings::VAPictureH264 {
-		picture_id: VA_INVALID_ID,
-		frame_idx: 0,
-		flags: VA_PICTURE_H264_INVALID,
-		TopFieldOrderCnt: 0,
-		BottomFieldOrderCnt: 0,
-		va_reserved: Default::default(),
-	}
-}
-
-/// Ported from cros-codecs `build_iq_matrix` (BSD-3-Clause). VA-API wants the
-/// scaling lists in raster order, the parameter sets carry them zig-zag.
-fn build_iq_matrix(sps: &Sps, pps: &Pps) -> bindings::VAIQMatrixBufferH264 {
-	const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-	#[rustfmt::skip]
-	const ZIGZAG_8X8: [usize; 64] = [
-		0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-		20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-		58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-	];
-
-	// A PPS without lists uses its SPS's, and an SPS without lists is flat (7.4.2.1.1).
-	let flat = Matrix {
-		lists_4x4: vec![16; 6 * 16],
-		lists_8x8: vec![16; 2 * 64],
-	};
-	let matrix = pps.scaling.as_ref().or(sps.scaling.as_ref()).unwrap_or(&flat);
-
-	let mut scaling_list4x4 = [[0u8; 16]; 6];
-	for (list, src) in scaling_list4x4.iter_mut().zip(matrix.lists_4x4.as_chunks::<16>().0) {
-		for (i, &value) in src.iter().enumerate() {
-			list[ZIGZAG_4X4[i]] = value;
-		}
-	}
-
-	let mut scaling_list8x8 = [[0u8; 64]; 2];
-	for (list, src) in scaling_list8x8.iter_mut().zip(matrix.lists_8x8.as_chunks::<64>().0) {
-		for (i, &value) in src.iter().enumerate() {
-			list[ZIGZAG_8X8[i]] = value;
-		}
-	}
-
-	bindings::VAIQMatrixBufferH264 {
-		ScalingList4x4: scaling_list4x4,
-		ScalingList8x8: scaling_list8x8,
-		va_reserved: Default::default(),
-	}
-}
-
-/// The `num_ref_frames` the driver is told: the SPS's `max_num_ref_frames`, or one more on AMD
-/// for a stream that allows `frame_num` gaps.
-///
-/// With the SPS's own count, AMD GPUs stop writing pictures part way through MR4_TANDBERG_C and
-/// MR5_TANDBERG_C, reporting no error, until the next picture that needs no reference. Any larger
-/// count decodes them. Seen with Mesa 26.3.1 on a Radeon 610M and an RX 9070; Intel needs nothing.
-fn declared_references(sps: &Sps, radeonsi: bool) -> u8 {
-	let extra = u8::from(radeonsi && sps.gaps_in_frame_num_allowed);
-	// The most a DPB holds (A.3.1).
-	(sps.max_num_ref_frames + extra).min(16)
 }
 
 /// Ported from cros-codecs `build_pic_param` (BSD-3-Clause).
@@ -2102,23 +2004,52 @@ fn build_pic_param(
 	dpb: &Dpb<Held>,
 	sps: &Sps,
 	pps: &Pps,
-	references: u8,
-) -> bindings::VAPictureParameterBufferH264 {
-	let mark = if pic.reference { Mark::Short } else { Mark::Unused };
-	let curr_pic = va_picture(surface_id, pic.frame_num, mark, pic.field_order_cnt);
-
-	let real = || dpb.frames().filter(|frame| frame.handle.is_some());
-	let short_term = real().filter(|frame| frame.mark == Mark::Short);
-	let long_term = real().filter(|frame| matches!(frame.mark, Mark::Long(_)));
-	let mut refs = [build_invalid_va_h264_pic(); 16];
-	for (slot, frame) in refs.iter_mut().zip(short_term.chain(long_term)) {
-		*slot = va_reference(&frame);
+	amd: bool,
+) -> Result<(bindings::VAPictureParameterBufferH264, bindings::VAIQMatrixBufferH264), Error> {
+	let current = api::Frame {
+		number: pic.frame_num,
+		poc: pic.poc(),
+		present: true,
+		reference: pic.reference,
+		backed: true,
+		surface: surface_id,
+		fields: pic.field_order_cnt,
+		..EMPTY_FRAME
+	};
+	let mut frames = [current; dpb::MAX_FRAMES];
+	let entries = frames
+		.get_mut(..dpb.len())
+		.ok_or_else(|| Error::Malformed("AVC reference overflow".into()))?;
+	for (entry, source) in entries.iter_mut().zip(dpb.frames()) {
+		*entry = frame(&source);
 	}
-
-	let (pic_order_cnt_type, log2_max_lsb, delta_always_zero) = match sps.pic_order_cnt {
-		PicOrderCnt::Lsb { log2_max_lsb } => (0, log2_max_lsb, false),
-		PicOrderCnt::Cycle { delta_always_zero, .. } => (1, 4, delta_always_zero),
-		PicOrderCnt::Decode => (2, 4, false),
+	fn lists(matrix: Option<&Matrix>) -> (&[u8], &[u8]) {
+		matrix.map_or((&[][..], &[][..]), |m| (m.lists_4x4.as_slice(), m.lists_8x8.as_slice()))
+	}
+	let (p4, p8) = lists(pps.scaling.as_ref());
+	let (s4, s8) = lists(sps.scaling.as_ref());
+	let order = match sps.pic_order_cnt {
+		PicOrderCnt::Lsb { log2_max_lsb } => api::Order::Lsb(log2_max_lsb),
+		PicOrderCnt::Cycle { delta_always_zero, .. } => api::Order::Cycle(delta_always_zero),
+		PicOrderCnt::Decode => api::Order::Decode,
+	};
+	let seq = api::AvcSequence {
+		mbs: (sps.width_mbs, sps.height_mbs),
+		order,
+		log_frame: sps.log2_max_frame_num,
+		level: sps.level.value(),
+		gaps: sps.gaps_in_frame_num_allowed,
+		amd,
+		max_refs: sps.max_num_ref_frames,
+		qp: pps.pic_init_qp,
+		qs: pps.pic_init_qs,
+	};
+	let plan = api::avc_picture(seq, current, hdr.frame_num, entries, p4, p8, s4, s8)
+		.ok_or_else(|| Error::Malformed("invalid VA AVC picture parameters".into()))?;
+	let iq = bindings::VAIQMatrixBufferH264 {
+		ScalingList4x4: plan.small,
+		ScalingList8x8: plan.large,
+		va_reserved: Default::default(),
 	};
 	let seq_fields = {
 		let mut bits = bindings::_VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1::default();
@@ -2132,11 +2063,11 @@ fn build_pic_param(
 		// This flag describes the encoder's wire-level choice for the A.3.3.2
 		// sub-8x8 bi-prediction restriction. Keep the signalled level here even
 		// when resource admission promotes an understated SPS.
-		bits.set_MinLumaBiPredSize8x8((sps.level.value() >= 31) as u32);
-		bits.set_log2_max_frame_num_minus4(u32::from(sps.log2_max_frame_num - 4));
-		bits.set_pic_order_cnt_type(pic_order_cnt_type);
-		bits.set_log2_max_pic_order_cnt_lsb_minus4(u32::from(log2_max_lsb - 4));
-		bits.set_delta_pic_order_always_zero_flag(delta_always_zero as u32);
+		bits.set_MinLumaBiPredSize8x8(plan.min_direct as u32);
+		bits.set_log2_max_frame_num_minus4(plan.log_frame);
+		bits.set_pic_order_cnt_type(plan.order_type);
+		bits.set_log2_max_pic_order_cnt_lsb_minus4(plan.log_lsb);
+		bits.set_delta_pic_order_always_zero_flag(plan.zero_delta as u32);
 		bindings::_VAPictureParameterBufferH264__bindgen_ty_1 { bits }
 	};
 
@@ -2157,37 +2088,30 @@ fn build_pic_param(
 
 	// The parser bounds the frame to 1055 macroblocks a side, the quantizer
 	// parameters to -26..=25 from 26, and frame_num below 2^16.
-	bindings::VAPictureParameterBufferH264 {
-		CurrPic: curr_pic,
-		ReferenceFrames: refs,
-		picture_width_in_mbs_minus1: (sps.width_mbs - 1) as u16,
-		picture_height_in_mbs_minus1: (sps.height_mbs - 1) as u16,
-		bit_depth_luma_minus8: 0,
-		bit_depth_chroma_minus8: 0,
-		num_ref_frames: references,
-		seq_fields,
-		// FMO is not expressible in VA-API.
-		num_slice_groups_minus1: 0,
-		slice_group_map_type: 0,
-		slice_group_change_rate_minus1: 0,
-		pic_init_qp_minus26: (pps.pic_init_qp - 26) as i8,
-		pic_init_qs_minus26: (pps.pic_init_qs - 26) as i8,
-		chroma_qp_index_offset: pps.chroma_qp_index_offset as i8,
-		second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset as i8,
-		pic_fields,
-		frame_num: hdr.frame_num as u16,
-		va_reserved: Default::default(),
-	}
-}
-
-fn fill_ref_pic_list(list: &dpb::List<'_, Held>) -> [bindings::VAPictureH264; 32] {
-	let mut pics = [build_invalid_va_h264_pic(); 32];
-	for (slot, frame) in pics.iter_mut().zip(list) {
-		if let Some(frame) = frame {
-			*slot = va_reference(frame);
-		}
-	}
-	pics
+	Ok((
+		bindings::VAPictureParameterBufferH264 {
+			CurrPic: plan.current.into(),
+			ReferenceFrames: plan.refs.map(Into::into),
+			picture_width_in_mbs_minus1: plan.width,
+			picture_height_in_mbs_minus1: plan.height,
+			bit_depth_luma_minus8: 0,
+			bit_depth_chroma_minus8: 0,
+			num_ref_frames: plan.num_refs,
+			seq_fields,
+			// FMO is not expressible in VA-API.
+			num_slice_groups_minus1: 0,
+			slice_group_map_type: 0,
+			slice_group_change_rate_minus1: 0,
+			pic_init_qp_minus26: plan.qp,
+			pic_init_qs_minus26: plan.qs,
+			chroma_qp_index_offset: pps.chroma_qp_index_offset as i8,
+			second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset as i8,
+			pic_fields,
+			frame_num: plan.frame_num,
+			va_reserved: Default::default(),
+		},
+		iq,
+	))
 }
 
 /// Ported from cros-codecs `build_slice_param` (BSD-3-Clause).
@@ -2197,88 +2121,95 @@ fn build_slice_param(
 	list0: &dpb::List<'_, Held>,
 	list1: &dpb::List<'_, Held>,
 	pps: &Pps,
-) -> bindings::VASliceParameterBufferH264 {
-	let mut luma_weight_l0 = [0i16; 32];
-	let mut luma_offset_l0 = [0i16; 32];
-	let mut chroma_weight_l0 = [[0i16; 2]; 32];
-	let mut chroma_offset_l0 = [[0i16; 2]; 32];
-
-	let mut luma_weight_l1 = [0i16; 32];
-	let mut luma_offset_l1 = [0i16; 32];
-	let mut chroma_weight_l1 = [[0i16; 2]; 32];
-	let mut chroma_offset_l1 = [[0i16; 2]; 32];
-
-	// Explicit weighted prediction: the slice header carries weights for list 0
-	// of P slices and both lists of B slices when the PPS asks for them.
-	// Implicit (weighted_bipred_idc 2) is derived by the hardware. The parser
-	// bounds each weight and offset to -128..=127.
-	let weights = hdr.weights.as_ref();
-	let fill = |weights: &[kodecs_h264::Weight],
-	            luma_weight: &mut [i16; 32],
-	            luma_offset: &mut [i16; 32],
-	            chroma_weight: &mut [[i16; 2]; 32],
-	            chroma_offset: &mut [[i16; 2]; 32]| {
-		for (i, weight) in weights.iter().take(32).enumerate() {
-			luma_weight[i] = weight.luma_weight as i16;
-			luma_offset[i] = weight.luma_offset as i16;
-			chroma_weight[i] = weight.chroma_weight.map(|w| w as i16);
-			chroma_offset[i] = weight.chroma_offset.map(|o| o as i16);
+) -> Result<bindings::VASliceParameterBufferH264, Error> {
+	let frames = |list: &dpb::List<'_, Held>| {
+		let mut out = [EMPTY_FRAME; dpb::MAX_LIST];
+		let entries = out
+			.get_mut(..list.len())
+			.ok_or_else(|| Error::Malformed("too many AVC references".into()))?;
+		for (dst, src) in entries.iter_mut().zip(list) {
+			*dst = src.as_ref().map_or(EMPTY_FRAME, frame);
 		}
+		Ok::<_, Error>(out)
 	};
-	if let Some(weights) = weights {
-		fill(
-			&weights.l0,
-			&mut luma_weight_l0,
-			&mut luma_offset_l0,
-			&mut chroma_weight_l0,
-			&mut chroma_offset_l0,
-		);
-		fill(
-			&weights.l1,
-			&mut luma_weight_l1,
-			&mut luma_offset_l1,
-			&mut chroma_weight_l1,
-			&mut chroma_offset_l1,
-		);
+	let empty = api::AvcWeight {
+		weight: 0,
+		offset: 0,
+		chroma: [0; 2],
+		delta: [0; 2],
+	};
+	let mut w0 = [empty; dpb::MAX_LIST];
+	let mut w1 = [empty; dpb::MAX_LIST];
+	fn weights<'a>(out: &'a mut [api::AvcWeight], src: &[kodecs_h264::Weight]) -> Result<&'a [api::AvcWeight], Error> {
+		let dst = out
+			.get_mut(..src.len())
+			.ok_or_else(|| Error::Malformed("too many AVC weights".into()))?;
+		for (item, w) in dst.iter_mut().zip(src) {
+			*item = api::AvcWeight {
+				weight: w.luma_weight,
+				offset: w.luma_offset,
+				chroma: w.chroma_weight,
+				delta: w.chroma_offset,
+			};
+		}
+		Ok(dst)
 	}
-	let fill_l0 = weights.is_some();
-	let fill_l1 = weights.is_some() && hdr.slice_type == SliceType::B;
-
-	// The parser bounds the quantizer and the deblocking offsets to their VA
-	// fields; the caller checked the macroblock and bit offsets.
-	bindings::VASliceParameterBufferH264 {
-		slice_data_size: slice_size as u32,
+	let table = hdr.weights.as_ref();
+	let l0 = frames(list0)?;
+	let l1 = frames(list1)?;
+	let plan = api::avc_slice(
+		hdr.slice_type_raw,
+		slice_size,
+		hdr.header_bit_size,
+		hdr.first_mb_in_slice,
+		(hdr.num_ref_idx_l0_active, hdr.num_ref_idx_l1_active),
+		(hdr.slice_qp, pps.pic_init_qp),
+		table.map(|w| (w.luma_log2_denom, w.chroma_log2_denom)),
+		&l0[..list0.len()],
+		&l1[..list1.len()],
+		weights(&mut w0, table.map_or(&[], |w| w.l0.as_slice()))?,
+		weights(&mut w1, table.map_or(&[], |w| w.l1.as_slice()))?,
+	)
+	.map_err(|e| match e {
+		api::AvcError::Missing => {
+			Error::MissingReference(format!("{:?} slice has no real reference picture", hdr.slice_type))
+		}
+		api::AvcError::Offset => Error::Limit("slice offset exceeds a VA slice parameter".into()),
+		api::AvcError::Range => Error::Malformed("invalid AVC slice".into()),
+	})?;
+	Ok(bindings::VASliceParameterBufferH264 {
+		slice_data_size: plan.bytes,
 		slice_data_offset: 0,
 		slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
-		slice_data_bit_offset: hdr.header_bit_size as u16,
-		first_mb_in_slice: hdr.first_mb_in_slice as u16,
-		slice_type: hdr.slice_type_raw % 5,
+		slice_data_bit_offset: plan.bits,
+		first_mb_in_slice: plan.first,
+		slice_type: plan.kind,
 		direct_spatial_mv_pred_flag: hdr.direct_spatial_mv_pred as u8,
-		num_ref_idx_l0_active_minus1: hdr.num_ref_idx_l0_active.saturating_sub(1),
-		num_ref_idx_l1_active_minus1: hdr.num_ref_idx_l1_active.saturating_sub(1),
+		num_ref_idx_l0_active_minus1: plan.l0.active,
+		num_ref_idx_l1_active_minus1: plan.l1.active,
 		cabac_init_idc: hdr.cabac_init_idc,
-		slice_qp_delta: (hdr.slice_qp - pps.pic_init_qp) as i8,
+		slice_qp_delta: plan.delta,
 		disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
 		slice_alpha_c0_offset_div2: hdr.slice_alpha_c0_offset_div2 as i8,
 		slice_beta_offset_div2: hdr.slice_beta_offset_div2 as i8,
-		RefPicList0: fill_ref_pic_list(list0),
-		RefPicList1: fill_ref_pic_list(list1),
-		luma_log2_weight_denom: weights.map_or(0, |w| w.luma_log2_denom),
-		chroma_log2_weight_denom: weights.map_or(0, |w| w.chroma_log2_denom),
-		luma_weight_l0_flag: fill_l0 as u8,
-		luma_weight_l0,
-		luma_offset_l0,
-		chroma_weight_l0_flag: fill_l0 as u8,
-		chroma_weight_l0,
-		chroma_offset_l0,
-		luma_weight_l1_flag: fill_l1 as u8,
-		luma_weight_l1,
-		luma_offset_l1,
-		chroma_weight_l1_flag: fill_l1 as u8,
-		chroma_weight_l1,
-		chroma_offset_l1,
+		RefPicList0: plan.l0.refs.map(Into::into),
+		RefPicList1: plan.l1.refs.map(Into::into),
+		luma_log2_weight_denom: plan.luma,
+		chroma_log2_weight_denom: plan.chroma,
+		luma_weight_l0_flag: plan.l0.enabled,
+		chroma_weight_l0_flag: plan.l0.enabled,
+		luma_weight_l1_flag: plan.l1.enabled,
+		chroma_weight_l1_flag: plan.l1.enabled,
+		luma_weight_l0: plan.l0.weight,
+		luma_offset_l0: plan.l0.offset,
+		chroma_weight_l0: plan.l0.chroma,
+		chroma_offset_l0: plan.l0.delta,
+		luma_weight_l1: plan.l1.weight,
+		luma_offset_l1: plan.l1.offset,
+		chroma_weight_l1: plan.l1.chroma,
+		chroma_offset_l1: plan.l1.delta,
 		va_reserved: Default::default(),
-	}
+	})
 }
 
 /// Takes the next non-empty Annex B unit, with what it took in the stream less its start code:
@@ -2297,7 +2228,8 @@ fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> Result<Option<(Nalu
 	}
 }
 
-#[cfg(test)]
+// Cargo strips the unpublished ITU hardware harness from the archive.
+#[cfg(all(test, not(rattle_packaged)))]
 mod conformance;
 #[cfg(test)]
 mod test;

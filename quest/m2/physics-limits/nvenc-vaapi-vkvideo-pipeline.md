@@ -67,5 +67,4 @@ C-header build dependencies; or weakening error/Drop GPU fencing.
 
 ## Related
 
-- [kodecs-vaapi-core](/quest/m2/hw-portable-cores/kodecs-vaapi-core.md) - portable VA-API Rattle core
 - [kodecs-vkvideo-core](/quest/m2/hw-portable-cores/kodecs-vkvideo-core.md) - portable Vulkan Video Rattle core

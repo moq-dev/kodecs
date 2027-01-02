@@ -223,6 +223,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vaapi/"]
+inputs = [".gitattributes", "just/rattle.py", "snek.toml", "kodecs-h264/", "kodecs-h265/", "rattle/rbsp/"]
 cache = false
 run = "just miri kodecs-vaapi"
 

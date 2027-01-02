@@ -7,11 +7,11 @@
 use std::rc::Rc;
 use tracing::error;
 
+use crate::Context;
+use crate::VaError;
 use crate::bindings;
 use crate::ffi_int;
 use crate::va_check;
-use crate::Context;
-use crate::VaError;
 
 /// A libva parameter struct, tied to the one buffer type whose contents it is.
 ///
@@ -81,76 +81,88 @@ unsafe impl VaMiscParam for bindings::VAEncMiscParameterFrameRate {
 		bindings::VAEncMiscParameterType::VAEncMiscParameterTypeFrameRate;
 }
 
-/// A driver buffer owned by its context and allocated with `vaCreateBuffer`.
-pub(crate) struct Buffer {
-	context: Rc<Context>,
-	id: bindings::VABufferID,
+// The caller supplies a typed parameter, borrowed bytes or a null output
+// pointer. The returned id must be destroyed on this same display.
+fn create(
+	context: &Context,
+	kind: bindings::VABufferType::Type,
+	ptr: *mut std::ffi::c_void,
+	size: usize,
+) -> Result<bindings::VABufferID, VaError> {
+	let mut id = 0;
+	let display = context.display();
+	// Safe because libva copies the one element synchronously. Output
+	// storage is requested with a null pointer and belongs to the driver.
+	va_check(unsafe {
+		display
+			.api()
+			.vaCreateBuffer(display.handle(), context.id(), kind, ffi_int(size)?, 1, ptr, &mut id)
+	})?;
+	Ok(id)
 }
 
-impl Buffer {
-	fn create(
-		context: Rc<Context>,
+fn destroy(context: &Context, id: bindings::VABufferID) {
+	let display = context.display();
+	// Safe because only the owner of the id calls this, once, from Drop.
+	if let Err(e) = va_check(unsafe { display.api().vaDestroyBuffer(display.handle(), id) }) {
+		error!("vaDestroyBuffer failed: {e}");
+	}
+}
+
+/// All parameter buffers of one picture have the same context and lifetime.
+/// The owning array is also the argument to vaRenderPicture.
+pub(crate) struct Buffers {
+	pub(crate) context: Rc<Context>,
+	ids: Vec<bindings::VABufferID>,
+}
+
+impl Buffers {
+	pub(crate) fn new(context: Rc<Context>) -> Self {
+		Self {
+			context,
+			ids: Vec::new(),
+		}
+	}
+	pub(crate) fn reserve(&mut self, count: usize) -> Result<(), std::collections::TryReserveError> {
+		self.ids.try_reserve_exact(count)
+	}
+	pub(crate) fn ids(&mut self) -> &mut [bindings::VABufferID] {
+		&mut self.ids
+	}
+	fn add(
+		&mut self,
 		kind: bindings::VABufferType::Type,
 		ptr: *mut std::ffi::c_void,
 		size: usize,
-	) -> Result<Self, VaError> {
-		let mut buffer_id = 0;
-		let display = context.display();
-		// The context belongs to this display. For input, libva copies one element
-		// synchronously without writing through its non-const pointer. For coded
-		// output a null pointer requests driver-allocated storage.
-		va_check(unsafe {
-			display.api().vaCreateBuffer(
-				display.handle(),
-				context.id(),
-				kind,
-				ffi_int(size)?,
-				1,
-				ptr,
-				&mut buffer_id,
-			)
-		})?;
-		Ok(Self { context, id: buffer_id })
+	) -> Result<(), VaError> {
+		self.ids
+			.try_reserve(1)
+			.map_err(|_| VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED))?;
+		let id = create(&self.context, kind, ptr, size)?;
+		self.ids.push(id);
+		Ok(())
 	}
-
-	pub(crate) fn from_param<T: VaParam>(context: Rc<Context>, data: &T) -> Result<Self, VaError> {
-		Self::create(
-			context,
+	pub(crate) fn param<T: VaParam>(&mut self, data: &T) -> Result<(), VaError> {
+		self.add(
 			T::KIND,
 			std::ptr::from_ref(data).cast_mut().cast(),
 			std::mem::size_of::<T>(),
 		)
 	}
-
-	pub(crate) fn from_bytes(
-		context: Rc<Context>,
-		kind: bindings::VABufferType::Type,
-		data: &[u8],
-	) -> Result<Self, VaError> {
+	pub(crate) fn bytes(&mut self, kind: bindings::VABufferType::Type, data: &[u8]) -> Result<(), VaError> {
 		let ptr = if data.is_empty() {
 			std::ptr::null_mut()
 		} else {
 			data.as_ptr().cast_mut().cast()
 		};
-		Self::create(context, kind, ptr, data.len())
-	}
-
-	pub fn as_id_vec(buffers: &[Self]) -> Vec<bindings::VABufferID> {
-		buffers.iter().map(|buffer| buffer.id).collect()
+		self.add(kind, ptr, data.len())
 	}
 }
 
-impl Drop for Buffer {
+impl Drop for Buffers {
 	fn drop(&mut self) {
-		// Safe because this buffer was created by `vaCreateBuffer` on this context.
-		let status = va_check(unsafe {
-			self.context
-				.display()
-				.api()
-				.vaDestroyBuffer(self.context.display().handle(), self.id)
-		});
-		if let Err(e) = status {
-			error!("vaDestroyBuffer failed: {e}");
+		for &id in &self.ids {
+			destroy(&self.context, id);
 		}
 	}
 }
@@ -177,20 +189,30 @@ impl<T: VaMiscParam> MiscEncParamBuffer<T> {
 }
 
 /// Wrapper type representing a buffer created with `VAEncCodedBufferType`.
-pub struct EncCodedBuffer(Buffer);
+pub struct EncCodedBuffer {
+	context: Rc<Context>,
+	id: bindings::VABufferID,
+	size: usize,
+}
 
 impl EncCodedBuffer {
 	pub(crate) fn new(context: Rc<Context>, size: usize) -> Result<Self, VaError> {
-		Ok(Self(Buffer::create(
-			context,
+		let id = create(
+			&context,
 			bindings::VABufferType::VAEncCodedBufferType,
 			std::ptr::null_mut(),
 			size,
-		)?))
+		)?;
+		Ok(Self { context, id, size })
 	}
-
 	pub fn id(&self) -> bindings::VABufferID {
-		self.0.id
+		self.id
+	}
+}
+
+impl Drop for EncCodedBuffer {
+	fn drop(&mut self) {
+		destroy(&self.context, self.id);
 	}
 }
 
@@ -205,8 +227,8 @@ pub struct MappedCodedSegment<'s> {
 /// Borrows its buffer exclusively, so the buffer cannot be mapped twice at once, and lends
 /// segments only for as long as it is borrowed itself, so none outlives the unmap.
 pub struct MappedCodedBuffer<'p> {
-	/// Each segment's status and bytes, valid while the buffer stays mapped.
-	segments: Vec<(u32, *const u8, usize)>,
+	/// A checked immutable chain, valid until vaUnmapBuffer.
+	head: *const bindings::VACodedBufferSegment,
 	buffer: &'p mut EncCodedBuffer,
 }
 
@@ -214,43 +236,54 @@ impl<'p> MappedCodedBuffer<'p> {
 	/// Map a 'VAEncCodedBufferType' buffer.
 	pub fn new(buffer: &'p mut EncCodedBuffer) -> Result<Self, VaError> {
 		let mut addr = std::ptr::null_mut();
-		let display = buffer.0.context.display();
+		let display = buffer.context.display();
 		// Safe because `buffer` is a valid coded buffer of `display`, and the exclusive borrow
 		// means no other mapping of it is live.
 		va_check(unsafe { display.api().vaMapBuffer(display.handle(), buffer.id(), &mut addr) })?;
 		// From here on, drop unmaps the buffer, an early return included.
-		let mut mapped = Self {
-			segments: Vec::new(),
+		let mapped = Self {
+			head: addr.cast(),
 			buffer,
 		};
-
-		while !addr.is_null() {
-			// Safe since a non-null `addr` is a segment libva mapped, valid while the buffer stays mapped.
-			let segment: &bindings::VACodedBufferSegment = unsafe { &*(addr as *const bindings::VACodedBufferSegment) };
-
-			// Lossless: the crate builds only for Linux, whose `usize` holds any `u32`.
-			let size = segment.size as usize;
-			// No slice spans more than `isize::MAX` bytes, which a 32-bit target's `u32` can pass.
-			if isize::try_from(segment.size).is_err() || (size != 0 && segment.buf.is_null()) {
-				return Err(VaError::status(bindings::VA_STATUS_ERROR_INVALID_BUFFER));
+		let invalid = || VaError::status(bindings::VA_STATUS_ERROR_INVALID_BUFFER);
+		// Validate before lending any bytes. The driver's chain can contain
+		// empty segments, so a byte budget alone cannot rule out cycles.
+		let mut remaining = mapped.buffer.size;
+		{
+			let mut slow = mapped.chain();
+			for (index, segment) in mapped.chain().enumerate() {
+				let size = segment.size as usize;
+				if size > remaining || size > isize::MAX as usize || (size != 0 && segment.buf.is_null()) {
+					return Err(invalid());
+				}
+				remaining -= size;
+				if index % 2 == 1 && slow.next().is_some_and(|other| std::ptr::eq(other, segment)) {
+					return Err(invalid());
+				}
 			}
-			mapped.segments.push((segment.status, segment.buf as *const u8, size));
-
-			addr = segment.next;
 		}
-
 		Ok(mapped)
 	}
 
-	/// Returns the iterator over segments
+	fn chain(&self) -> impl Iterator<Item = &bindings::VACodedBufferSegment> + Clone {
+		// SAFETY: libva supplies null or pointers to live segment descriptors.
+		// The exclusive map keeps their links stable until this borrow ends.
+		unsafe {
+			std::iter::successors(self.head.as_ref(), |s| {
+				s.next.cast::<bindings::VACodedBufferSegment>().as_ref()
+			})
+		}
+	}
+
+	/// Returns the segments in bitstream order.
 	pub fn iter(&self) -> impl Iterator<Item = MappedCodedSegment<'_>> + Clone {
-		self.segments.iter().map(|&(status, data, size)| MappedCodedSegment {
-			status,
-			buf: match size {
+		self.chain().map(|s| MappedCodedSegment {
+			status: s.status,
+			buf: match s.size {
 				0 => &[],
-				// Safe since libva maps `size` bytes at the non-null `data` until `self` drops,
-				// and the slice borrows `self`.
-				_ => unsafe { std::slice::from_raw_parts(data, size) },
+				// SAFETY: libva owns the payload until unmap. The chain
+				// validation checked the non-null pointer and slice length.
+				n => unsafe { std::slice::from_raw_parts(s.buf.cast(), n as usize) },
 			},
 		})
 	}
@@ -258,7 +291,7 @@ impl<'p> MappedCodedBuffer<'p> {
 
 impl<'p> Drop for MappedCodedBuffer<'p> {
 	fn drop(&mut self) {
-		let display = self.buffer.0.context.display();
+		let display = self.buffer.context.display();
 		// Safe because `new` mapped the buffer, and no segment borrowed from `self` outlives it.
 		let status = va_check(unsafe { display.api().vaUnmapBuffer(display.handle(), self.buffer.id()) });
 

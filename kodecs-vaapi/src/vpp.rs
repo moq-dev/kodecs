@@ -38,8 +38,8 @@ use crate::dmabuf::{self, DmaBuf, Format};
 use crate::pool::SurfacePool;
 use crate::surface::SyncError;
 use crate::{
-	bindings, Color, Config as VaConfig, Context, Display, Picture, Surface, SurfaceMemoryDescriptor, UsageHint,
-	VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
+	Color, Config as VaConfig, Context, Display, Picture, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib,
+	VAConfigAttribType, VAEntrypoint, VAProfile, bindings,
 };
 
 /// Why the device cannot process an input. The caller may upload different pixels.
@@ -67,6 +67,9 @@ pub enum Refusal {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// Reserving parameter or context storage failed before submission.
+	#[error("reserve video processing storage: {0}")]
+	Allocation(#[from] std::collections::TryReserveError),
 	/// The device cannot process this input. Another layout may work.
 	#[error("input refused: {0}")]
 	Refused(#[from] Refusal),
@@ -152,14 +155,6 @@ impl Frame {
 	}
 }
 
-/// ITU-T H.273 code points for an explicitly described side of a blit.
-const PRIMARIES_BT709: u8 = 1;
-const TRANSFER_BT709: u8 = 1;
-const MATRIX_RGB_IDENTITY: u8 = 0;
-const MATRIX_UNSPECIFIED: u8 = 2;
-const CHROMA_SITING_420_LEFT: u8 =
-	(bindings::VA_CHROMA_SITING_HORIZONTAL_LEFT | bindings::VA_CHROMA_SITING_VERTICAL_CENTER) as u8;
-
 /// Checks that `display`'s driver offers video post-processing, which is what [`Processor`] needs of a render node.
 ///
 /// # Errors
@@ -234,8 +229,13 @@ impl Processor {
 			&mut attrs,
 		)?;
 
+		let mut destinations = Vec::new();
+		destinations.try_reserve_exact(MAX_SIZES)?;
+		let mut config_attrs = Vec::new();
+		config_attrs.try_reserve_exact(attrs.len())?;
+		config_attrs.extend(attrs);
 		let config = display.create_config(
-			attrs.to_vec(),
+			config_attrs,
 			VAProfile::VAProfileNone,
 			VAEntrypoint::VAEntrypointVideoProc,
 		)?;
@@ -249,7 +249,7 @@ impl Processor {
 			display,
 			dead: Cell::new(false),
 			colors,
-			destinations: RefCell::new(Vec::new()),
+			destinations: RefCell::new(destinations),
 			config: Some(config),
 		})
 	}
@@ -402,20 +402,25 @@ impl Processor {
 		if !input.display().ptr_eq(&self.display) || !output.display().ptr_eq(&self.display) {
 			return Err(Error::DisplayMismatch);
 		}
-		if input.rt_format == bindings::VA_RT_FORMAT_YUV420_10
-			&& output.rt_format != bindings::VA_RT_FORMAT_YUV420_10
-			&& input_color.is_none()
-		{
-			return Err(Refusal::UntaggedP010.into());
-		}
 		let size = output.size();
-		let parameters = pipeline(input, output.rt_format, self.colors, input_color, output_color);
+		let parameters = pipeline(input, output.rt_format, self.colors, input_color, output_color)?;
 		let context = self.destination(size, |destination| Rc::clone(&destination.context))?;
 		match run_blit(&context, output, parameters) {
 			Ok(()) => Ok(()),
+			Err(BlitError::Allocation(error)) => Err(error.into()),
 			Err(BlitError::Before(error)) => Err(Error::Driver(error)),
 			Err(BlitError::MidPicture(error)) => {
 				// Discard the context left mid-picture before another blit can use it.
+				if let Err(sync) = output.sync_checked()
+					&& sync.ambiguous
+				{
+					input.retire();
+					output.retire();
+					self.dead.set(true);
+					return Err(Error::Driver(sync.error));
+				}
+				// Ready or skipped confirms that DMA stopped even on a sync
+				// error. Report the original refusal and evict the begun context.
 				self.destinations.borrow_mut().retain(|kept| kept.size != size);
 				Err(Refusal::Conversion(error).into())
 			}
@@ -527,6 +532,7 @@ fn run_blit<E: SurfaceMemoryDescriptor>(
 	parameters: bindings::VAProcPipelineParameterBuffer,
 ) -> Result<(), BlitError> {
 	let mut picture = Picture::new(Rc::clone(context), output);
+	picture.reserve(1).map_err(BlitError::Allocation)?;
 	picture.add_param(&parameters).map_err(BlitError::Before)?;
 	picture
 		.begin()
@@ -539,6 +545,7 @@ fn run_blit<E: SurfaceMemoryDescriptor>(
 }
 
 enum BlitError {
+	Allocation(std::collections::TryReserveError),
 	Before(crate::VaError),
 	MidPicture(crate::VaError),
 	Sync(SyncError),
@@ -546,16 +553,20 @@ enum BlitError {
 
 /// Tightly packed (row bytes, row count) per plane, with unused trailing entries zeroed.
 fn layout(format: Format, (width, height): (u32, u32)) -> Option<[(usize, usize); 3]> {
-	dmabuf::validate_dimensions(format.drm_format(), width, height).ok()?;
-	let (w, h) = (width as usize, height as usize);
-	Some(match format {
-		Format::Nv12 => [(w, h), (w, h / 2), (0, 0)],
-		Format::P010 => [(w.checked_mul(2)?, h), (w.checked_mul(2)?, h / 2), (0, 0)],
-		Format::I420 | Format::Yv12 => [(w, h), (w / 2, h / 2), (w / 2, h / 2)],
-		Format::Yuyv if w.is_multiple_of(2) => [(w.checked_mul(2)?, h), (0, 0), (0, 0)],
-		Format::Yuyv => return None,
-		_ => [(w.checked_mul(4)?, h), (0, 0), (0, 0)],
-	})
+	crate::api::layout(format.into(), width, height)
+}
+
+impl From<Format> for crate::api::Format {
+	fn from(format: Format) -> Self {
+		use crate::api::Format as Pixel;
+		match format {
+			Format::Nv12 => Pixel::Nv12,
+			Format::P010 => Pixel::P010,
+			Format::I420 | Format::Yv12 => Pixel::Planar420,
+			Format::Yuyv => Pixel::Yuyv,
+			_ => Pixel::Rgb,
+		}
+	}
 }
 
 impl Drop for Processor {
@@ -595,67 +606,43 @@ fn pipeline<D: SurfaceMemoryDescriptor>(
 	colors: Colors,
 	input_color: Option<Color>,
 	output_color: Option<Color>,
-) -> bindings::VAProcPipelineParameterBuffer {
-	let named = input_color.is_some() || output_color.is_some() || input.rt_format == bindings::VA_RT_FORMAT_RGB32;
-	let side = |format, color: Option<Color>| {
-		let siting = match format {
-			bindings::VA_RT_FORMAT_YUV420 | bindings::VA_RT_FORMAT_YUV420_10 => CHROMA_SITING_420_LEFT,
-			_ => 0,
-		};
-		match (colors, color) {
-			(Colors::Explicit, _) if named => {
-				let (range, matrix) = if format == bindings::VA_RT_FORMAT_RGB32 {
-					(bindings::VA_SOURCE_RANGE_FULL as u8, MATRIX_RGB_IDENTITY)
-				} else {
-					color.map_or((0, MATRIX_UNSPECIFIED), |color| (color.va_range(), color.vui().2))
-				};
-				(
-					bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8,
-					bindings::VAProcColorProperties {
-						chroma_sample_location: siting,
-						color_range: range,
-						colour_primaries: PRIMARIES_BT709,
-						transfer_characteristics: TRANSFER_BT709,
-						matrix_coefficients: matrix,
-						reserved: Default::default(),
-					},
-				)
-			}
-			(_, Some(color)) => (
-				color.va_standard(),
-				bindings::VAProcColorProperties {
-					chroma_sample_location: siting,
-					color_range: color.va_range(),
-					colour_primaries: 0,
-					transfer_characteristics: 0,
-					matrix_coefficients: 0,
-					reserved: Default::default(),
-				},
-			),
-			(_, None) => (
-				0,
-				bindings::VAProcColorProperties {
-					chroma_sample_location: 0,
-					color_range: 0,
-					colour_primaries: 0,
-					transfer_characteristics: 0,
-					matrix_coefficients: 0,
-					reserved: Default::default(),
-				},
-			),
-		}
+) -> Result<bindings::VAProcPipelineParameterBuffer, Refusal> {
+	use crate::api::{Side, Tag, Target};
+	let target = |format| match format {
+		bindings::VA_RT_FORMAT_YUV420 => Target::Yuv420,
+		bindings::VA_RT_FORMAT_YUV420_10 => Target::P010,
+		bindings::VA_RT_FORMAT_RGB32 => Target::Rgb,
+		_ => Target::Other,
 	};
-	let (input_standard, input_properties) = side(input.rt_format, input_color);
-	let (output_standard, output_properties) = side(output_format, output_color);
+	let tag = |color: Color| Tag {
+		bt709: color.matrix == crate::Matrix::Bt709,
+		full: color.full_range,
+	};
+	let (src, dst) = crate::api::pipeline(
+		target(input.rt_format),
+		target(output_format),
+		input_color.map(tag),
+		output_color.map(tag),
+		colors == Colors::Explicit,
+	)
+	.ok_or(Refusal::UntaggedP010)?;
+	let properties = |s: Side| bindings::VAProcColorProperties {
+		chroma_sample_location: s.siting,
+		color_range: s.range,
+		colour_primaries: s.primaries,
+		transfer_characteristics: s.transfer,
+		matrix_coefficients: s.matrix,
+		reserved: Default::default(),
+	};
 	// libva copies the struct now, but the driver follows pointers at render
 	// time. A whole-surface blit needs no regions, filters, or other pointers.
-	bindings::VAProcPipelineParameterBuffer {
+	Ok(bindings::VAProcPipelineParameterBuffer {
 		surface: input.id(),
 		surface_region: std::ptr::null(),
-		surface_color_standard: input_standard as _,
+		surface_color_standard: src.standard as _,
 		output_region: std::ptr::null(),
 		output_background_color: 0,
-		output_color_standard: output_standard as _,
+		output_color_standard: dst.standard as _,
 		pipeline_flags: 0,
 		filter_flags: 0,
 		filters: std::ptr::null_mut(),
@@ -671,12 +658,12 @@ fn pipeline<D: SurfaceMemoryDescriptor>(
 		num_additional_outputs: 0,
 		input_surface_flag: 0,
 		output_surface_flag: 0,
-		input_color_properties: input_properties,
-		output_color_properties: output_properties,
+		input_color_properties: properties(src),
+		output_color_properties: properties(dst),
 		processing_mode: 0,
 		output_hdr_metadata: std::ptr::null_mut(),
 		va_reserved: Default::default(),
-	}
+	})
 }
 
 #[cfg(test)]

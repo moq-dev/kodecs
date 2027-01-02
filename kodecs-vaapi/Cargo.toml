@@ -1,7 +1,7 @@
 [package]
 name = "kodecs-vaapi"
 version = "0.12.0"
-edition = "2021"
+edition.workspace = true
 license = "BSD-3-Clause"
 rust-version.workspace = true
 
@@ -13,8 +13,14 @@ readme = "README.md"
 keywords = ["vaapi", "h264", "encoder", "decoder", "hardware"]
 categories = ["multimedia::encoding", "hardware-support", "external-ffi-bindings"]
 
-# Only bindgen.sh reads the wrapper header; the bindings it generates are checked in.
-exclude = ["bindgen.sh", "libva-wrapper.h"]
+# Include the materialized translation even though Git ignores src/generated.
+include = [
+    "/build.rs", "/src/**", "/mir/**", "/snek.toml", "/specs/**", "/proofs/**",
+    "/README.md", "/LICENSE", "/LICENSE.cros-codecs", "/LICENSE.libva", "/MIGRATE.md", "/CHANGELOG.md",
+    "/examples/**", "/tests/data/regressions/**",
+    "/tests/data/h264/bframes_*.h264", "/tests/data/h264/idr_*.h264", "/tests/data/h264/main_*.h264",
+    "/tests/data/h264/seq_*.h264", "/tests/data/h265/main_200x130_*.h265", "/tests/data/h265/main_64x64_*.h265",
+]
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -35,6 +41,8 @@ thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# Differential tests use the software decoder even outside the workspace.
+kodecs-h264 = { path = "../kodecs-h264", version = "0.10.0", default-features = false, features = ["decode"] }
 # The ITU H.264 streams `just vaapi` decodes. Path-only, as it is unpublished.
 kodecs-h264-harness = { path = "../kodecs-h264-harness" }
 

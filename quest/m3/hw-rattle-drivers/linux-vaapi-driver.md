@@ -41,10 +41,6 @@ import; weakening surface/buffer sync fencing on error paths and `Drop`.
 
 - linux - run `just rattle-prove`, `just ci`, `just vaapi`, `just sanitize`, `just semver`, and `just rattle-package`.
 
-## Required
-
-- [kodecs-vaapi-core](/quest/m2/hw-portable-cores/kodecs-vaapi-core.md) - extracts VA-API picture/slice packing, AV1 OBU headers, and surface-pool state into `.rt` first
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#240](https://github.com/kixel-ai/rattle/issues/240) (`union` / indirect C fn-ptr FFI) and [kixel-ai/rattle#241](https://github.com/kixel-ai/rattle/issues/241) (`#[cfg(target_os = ...)]`, `dlopen`/`dlsym`); verify with `gh issue view 240 241 -R kixel-ai/rattle --json state`

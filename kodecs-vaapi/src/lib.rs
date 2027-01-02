@@ -29,12 +29,14 @@
 )]
 #![cfg(target_os = "linux")]
 
-mod api;
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
 mod bindings;
 mod buffer;
 mod config;
 mod context;
 mod display;
+mod driver;
 mod image;
 mod picture;
 mod pool;
@@ -59,6 +61,8 @@ pub mod vpp;
 pub mod fuzz;
 #[cfg(any(test, feature = "fuzz"))]
 mod mock;
+#[cfg(test)]
+mod oracle;
 #[cfg(test)]
 mod test;
 #[cfg(test)]

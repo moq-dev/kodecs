@@ -4,11 +4,11 @@
 
 use tracing::error;
 
+use crate::VaError;
 use crate::bindings;
 use crate::display::Display;
 use crate::ffi_int;
 use crate::va_check;
-use crate::VaError;
 
 /// A configuration for a given [`Display`].
 pub struct Config {

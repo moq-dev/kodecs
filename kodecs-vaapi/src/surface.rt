@@ -1,0 +1,137 @@
+//! Plan mutations before the driver call. The shell commits only on success.
+ghost { use Rattle.kodecs_vaapi.specs as specs };
+ghost { use Rattle.kodecs_vaapi.types as types };
+
+#[derive(Clone, Copy, Drop)]
+pub struct Submit {
+    pub input: usize,
+    pub recon: usize,
+    pub reference: Option<(usize, u32)>,
+    pub key: bool,
+    pub count: u32,
+    pub next: u32,
+    pub idrs: u32,
+}
+
+// Keep one extra reconstruction for the oldest picture's reference, even
+// across adjacent IDRs. No subsequent job may overwrite that slot.
+pub fn submit(depth: usize, pending: usize, previous: Option<(usize, u32)>, count: u32, period: u32, idrs: u32) -> Option<Submit>
+    ensures {
+        (s : _) → result ≡ Some s → specs.Slots s.input s.recon depth ×
+        (s.next ≤ period) × (s.count < period) ×
+        ((p : _) → previous ≡ Some p → s.recon ≢ p.0)
+    }
+{
+    if depth == 0 || depth > 8 || pending >= depth || period == 0 { return None; }
+    let recon = match previous {
+        Some((slot, _)) => {
+            if slot > depth { return None; }
+            if slot == depth { 0 } else { slot + 1 }
+        }
+        None => 0,
+    };
+    let key = count % period == 0;
+    if !key && (previous.is_none() || count >= period) { return None; }
+    let count = if key { 0 } else { count };
+    let reference = if key { None } else { previous };
+    Some(Submit { input: pending, recon, reference, key, count, next: count + 1, idrs: idrs.wrapping_add(key as u32) })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Pool { Checkout, Return(bool) }
+#[derive(Clone, Copy, Drop)]
+pub enum Disposition { Allocate, Reuse, Cache, Destroy, Retain }
+
+pub fn pool(free: usize, capacity: usize, action: Pool) -> Disposition
+    ensures {
+        (result ≡ types.surface-Disposition.Reuse → 0 < free) ×
+        (result ≡ types.surface-Disposition.Cache → free < capacity) ×
+        (action ≡ types.surface-Pool.Return true → result ≡ types.surface-Disposition.Retain)
+    }
+{
+    match action {
+        Pool::Checkout => if free == 0 { Disposition::Allocate } else { Disposition::Reuse },
+        Pool::Return(true) => Disposition::Retain,
+        Pool::Return(false) => if free < capacity { Disposition::Cache } else { Disposition::Destroy },
+    }
+}
+
+// VASurfaceStatus is an enum, not a mask. Unknown values cannot attest completion.
+pub fn idle(status: u32) -> Option<bool>
+    ensures { result ≡ Some true → (status ≡ 4) ⊎ (status ≡ 8) }
+{
+    match status {
+        4 | 8 => Some(true),
+        1 | 2 => Some(false),
+        _ => None,
+    }
+}
+
+pub fn mapping(valid: bool, w: u16, h: u16, bytes: u32, visible: (u32, u32), limit: u64) -> bool
+    ensures { result ≡ true → (valid ≡ true) × (visible.0 ≤ w) × (visible.1 ≤ h) × (bytes ≤ limit) }
+{
+    valid && w as u32 >= visible.0 && h as u32 >= visible.1 && bytes as u64 <= limit
+}
+
+// A packed image and a mapped image share a row width. If both are
+// contiguous, transfer all rows in a single copy. Otherwise the final
+// row need not include padding. Check both spans before copying a byte.
+pub fn plane(mapped: usize, packed: usize, offset: usize, pitch: usize, width: usize, rows: usize) -> Option<(usize,usize)>
+    ensures {
+        (shape : _) → result ≡ Some shape → (shape.1 * shape.0 ≤ packed) × (shape.1 ≤ rows) ×
+        (0 < shape.1 → (width ≤ pitch) × (offset + (shape.1 - 1) * pitch + shape.0 ≤ mapped))
+    }
+{
+    if rows == 0 || width == 0 { return Some((0,0)); }
+    if pitch < width { return None; }
+    let bytes = rows.checked_mul(width)?;
+    if bytes > packed { return None; }
+    if pitch == width {
+        if offset.checked_add(bytes)? > mapped { return None; }
+        return Some((bytes,1));
+    }
+    let end = (rows - 1).checked_mul(pitch)?.checked_add(offset)?.checked_add(width)?;
+    if end > mapped { None } else { Some((width,rows)) }
+}
+
+// A decoded target pins only its immediate references. A handle can occur
+// in both the display queue and DPB; syncing the first alias clears both.
+#[derive(Clone, Copy, Drop)]
+pub struct Loan { pub surface: u32, pub pins: [u32;16], pub count: usize }
+
+fn held(loans: &[Loan], surface: u32) -> bool {
+    for i in 0..loans.len() {
+        if loans[i].surface == surface { return true; }
+    }
+    false
+}
+
+// Find the shortest prefix to sync. Scanning newest first, the first
+// reference that exceeds the budget must be released along with every
+// older job. Later jobs may still read any of the other pinned surfaces.
+pub fn retirement(loans: &[Loan], depth: usize) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (n ≤ length loans.now) × (0 < depth) × (depth ≤ 8) }
+{
+    if depth == 0 || depth > 8 || loans.len() > 40 { return None; }
+    let mut extra = [0u32;8];
+    let mut used = 0usize;
+    for i in 0..loans.len() {
+        let end = loans.len() - i;
+        let loan = loans[end - 1];
+        if loan.count > 16 { return None; }
+        if !held(&loans[..end - 1],loan.surface) {
+            for j in 0..loan.count {
+                let id = loan.pins[j];
+                if used > 8 { return None; }
+                let mut known = false;
+                for k in 0..used { if extra[k] == id { known = true; } }
+                if !known && !held(loans,id) {
+                    if used >= depth { return Some(end); }
+                    extra[used] = id;
+                    used += 1;
+                }
+            }
+        }
+    }
+    Some(0)
+}

@@ -1,13 +1,13 @@
 //! Sequence and picture boundaries on the asynchronous mock driver.
 
-use super::{flushed, long_term_limit, mocked, poisoned, Synthetic, LSB};
-use crate::decode::{gap_extremes, gap_pictures, DecodeErrorKind, Decoder, Inner, H264};
+use super::{LSB, Synthetic, flushed, long_term_limit, mocked, poisoned};
+use crate::decode::{DecodeErrorKind, Decoder, H264, Inner, gap_extremes, gap_pictures};
 use crate::mock::SurfaceStatus;
 use crate::{Codec, VAEntrypoint};
 use kodecs_h264::dpb::Mark;
 use kodecs_h264::{
 	Marking, Mmco, PicOrderCnt, PocTracker, Restriction,
-	SliceType::{Si, I, P},
+	SliceType::{I, P, Si},
 	Vui,
 };
 

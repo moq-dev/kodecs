@@ -6,8 +6,6 @@
 //! converts therefore match their label. Pixels it takes as they are (a CPU
 //! upload, a YUV buffer with no color of its own) are labelled, not converted.
 
-use crate::bindings;
-
 /// The matrix that maps RGB to Y'CbCr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Matrix {
@@ -61,22 +59,6 @@ impl Color {
 			Matrix::Bt601 => (6, 1, 6),
 			Matrix::Bt709 => (1, 1, 1),
 		}
-	}
-
-	/// Returns the `VAProcColorStandardType` of the matrix.
-	pub(crate) fn va_standard(self) -> u8 {
-		(match self.matrix {
-			Matrix::Bt601 => bindings::_VAProcColorStandardType_VAProcColorStandardBT601,
-			Matrix::Bt709 => bindings::_VAProcColorStandardType_VAProcColorStandardBT709,
-		}) as u8
-	}
-
-	/// Returns the `VA_SOURCE_RANGE_*` of the range.
-	pub(crate) fn va_range(self) -> u8 {
-		(match self.full_range {
-			true => bindings::VA_SOURCE_RANGE_FULL,
-			false => bindings::VA_SOURCE_RANGE_REDUCED,
-		}) as u8
 	}
 }
 

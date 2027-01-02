@@ -7,16 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::error;
 
-use crate::bindings;
-use crate::buffer::{Buffer, VaParam};
-use crate::display::Display;
-use crate::ffi_int;
-use crate::va_check;
 use crate::Config;
 use crate::EncCodedBuffer;
 use crate::Surface;
 use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
+use crate::bindings;
+use crate::display::Display;
+use crate::ffi_int;
+use crate::va_check;
 
 /// A VA context for a particular [`Display`].
 pub struct Context {
@@ -93,20 +92,6 @@ impl Context {
 		if let Err(e) = status {
 			error!("vaDestroyContext failed: {e}");
 		}
-	}
-
-	/// Creates a parameter buffer from a stack-borrowed libva structure.
-	pub(crate) fn create_param<T: VaParam>(self: &Rc<Self>, data: &T) -> Result<Buffer, VaError> {
-		Buffer::from_param(Rc::clone(self), data)
-	}
-
-	/// Creates a byte buffer from a borrowed slice.
-	pub(crate) fn create_bytes(
-		self: &Rc<Self>,
-		kind: bindings::VABufferType::Type,
-		data: &[u8],
-	) -> Result<Buffer, VaError> {
-		Buffer::from_bytes(Rc::clone(self), kind, data)
 	}
 
 	/// Request driver storage for coded output.

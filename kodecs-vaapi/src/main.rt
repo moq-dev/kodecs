@@ -1,0 +1,11 @@
+//! Portable VA parameters and transitions. Driver handles never cross as pointers.
+#![total]
+#![never_panics]
+
+pub mod av1;
+pub mod avc;
+pub mod hevc;
+pub mod encode;
+pub mod surface;
+pub mod vpp;
+fn main() -> u8 { 0 }

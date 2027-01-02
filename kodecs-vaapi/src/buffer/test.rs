@@ -1,8 +1,8 @@
+use crate::MappedCodedBuffer;
 use crate::bindings::{
 	VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK, VA_STATUS_ERROR_INVALID_BUFFER, VA_STATUS_ERROR_INVALID_PARAMETER,
 };
-use crate::mock::{context, Call, Segment, State};
-use crate::MappedCodedBuffer;
+use crate::mock::{Call, Segment, State, context};
 
 #[test]
 fn coded_segments_read_in_order_until_unmapped() {
@@ -80,7 +80,7 @@ fn a_segment_past_isize_max_fails_and_unmaps() {
 			}],
 			..Default::default()
 		});
-		let mut coded = context.create_enc_coded(1024).expect("create a coded buffer");
+		let mut coded = context.create_enc_coded(size as usize).expect("create a coded buffer");
 		let id = coded.id();
 		mock.take_calls();
 
@@ -112,17 +112,20 @@ fn a_failed_map_does_not_unmap() {
 #[test]
 fn a_buffer_is_destroyed_on_drop_and_only_if_created() {
 	let (_config, context, mock) = context(State::default());
-	let buffer = context
-		.create_bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1, 2, 3])
+	let mut buffer = super::Buffers::new(context.clone());
+	buffer
+		.bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1, 2, 3])
 		.expect("create a buffer");
-	let id = buffer.id;
+	let id = buffer.ids()[0];
 	drop(buffer);
 	assert_eq!(mock.take_calls(), [Call::CreateBuffer(id), Call::DestroyBuffer(id)]);
 
 	mock.state().fail_buffers = true;
-	assert!(context
-		.create_bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1])
-		.is_err());
+	assert!(
+		super::Buffers::new(context.clone())
+			.bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1])
+			.is_err()
+	);
 	assert_eq!(mock.take_calls(), []);
 }
 
@@ -140,10 +143,11 @@ fn a_size_past_u32_is_refused_before_libva() {
 fn a_buffer_keeps_its_context_alive() {
 	let (_config, context, mock) = context(State::default());
 	let context_id = context.id();
-	let buffer = context
-		.create_bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1])
+	let mut buffer = super::Buffers::new(context.clone());
+	buffer
+		.bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1])
 		.expect("create a buffer");
-	let id = buffer.id;
+	let id = buffer.ids()[0];
 	drop(context);
 	drop(buffer);
 	assert_eq!(
@@ -154,4 +158,23 @@ fn a_buffer_keeps_its_context_alive() {
 			Call::DestroyContext(context_id)
 		]
 	);
+}
+
+#[test]
+fn cycles_and_segments_exceeding_the_allocation_unmap() {
+	for cycle in [true, false] {
+		let (_config, context, mock) = context(State {
+			coded: vec![Segment::new(0, b"abcd"), Segment::new(0, b""), Segment::new(0, b"")],
+			cycle,
+			..Default::default()
+		});
+		let mut coded = context.create_enc_coded(if cycle { 4 } else { 3 }).unwrap();
+		let id = coded.id();
+		mock.take_calls();
+		assert_eq!(
+			MappedCodedBuffer::new(&mut coded).map(drop).unwrap_err().va_status(),
+			VA_STATUS_ERROR_INVALID_BUFFER as i32
+		);
+		assert_eq!(mock.take_calls(), [Call::MapBuffer(id), Call::UnmapBuffer(id)]);
+	}
 }

@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use crate::bindings;
 use crate::{
-	Color, Display, DrmPrimeSurfaceDescriptor, Surface, SurfaceMemoryDescriptor, UsageHint,
-	VADRMPRIMESurfaceDescriptor, VA_FOURCC_ARGB, VA_FOURCC_BGRA, VA_FOURCC_BGRX, VA_FOURCC_I420, VA_FOURCC_NV12,
-	VA_FOURCC_P010, VA_FOURCC_RGBA, VA_FOURCC_RGBX, VA_FOURCC_XRGB, VA_FOURCC_YUY2, VA_FOURCC_YV12, VA_RT_FORMAT_RGB32,
-	VA_RT_FORMAT_YUV420, VA_RT_FORMAT_YUV420_10, VA_RT_FORMAT_YUV422,
+	Color, Display, DrmPrimeSurfaceDescriptor, Surface, SurfaceMemoryDescriptor, UsageHint, VA_FOURCC_ARGB,
+	VA_FOURCC_BGRA, VA_FOURCC_BGRX, VA_FOURCC_I420, VA_FOURCC_NV12, VA_FOURCC_P010, VA_FOURCC_RGBA, VA_FOURCC_RGBX,
+	VA_FOURCC_XRGB, VA_FOURCC_YUY2, VA_FOURCC_YV12, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420, VA_RT_FORMAT_YUV420_10,
+	VA_RT_FORMAT_YUV422, VADRMPRIMESurfaceDescriptor,
 };
 
 /// Failure to describe or import a DMA-BUF.
@@ -356,11 +356,11 @@ impl DmaBuf {
 
 /// Validates dimensions whose chroma is sampled once for every two luma pixels and rows.
 pub(crate) fn validate_dimensions(drm_format: u32, width: u32, height: u32) -> Result<(), Error> {
-	if width == 0
-		|| height == 0
-		|| (matches!(drm_format, drm::NV12 | drm::P010 | drm::YUV420 | drm::YVU420)
-			&& (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
-	{
+	if !crate::api::dimensions(
+		width,
+		height,
+		matches!(drm_format, drm::NV12 | drm::P010 | drm::YUV420 | drm::YVU420),
+	) {
 		return Err(Error::Dimensions {
 			drm_format,
 			width,

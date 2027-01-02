@@ -6,14 +6,14 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
+use crate::SurfaceMemoryDescriptor;
+use crate::VaError;
 use crate::bindings;
-use crate::buffer::{Buffer, VaParam};
+use crate::buffer::{Buffers, VaParam};
 use crate::context::Context;
 use crate::ffi_int;
 use crate::surface::Surface;
 use crate::va_check;
-use crate::SurfaceMemoryDescriptor;
-use crate::VaError;
 
 // Use the sealed trait pattern to make sure that new states are not created in caller code. More
 // information about the sealed trait pattern can be found at
@@ -60,12 +60,9 @@ impl private::Sealed for PictureEnd {}
 
 /// Inner type for [`Picture`], that is, the part that exists in all states.
 struct PictureInner<T> {
-	/// A context associated with this picture.
-	context: Rc<Context>,
-	/// Contains the buffers used to decode the data.
-	buffers: Vec<Buffer>,
+	buffers: Buffers,
 	/// Contains the actual decoded data.
-	surface: Rc<T>,
+	surface: T,
 }
 
 /// A `Surface` that is being rendered into.
@@ -83,7 +80,7 @@ struct PictureInner<T> {
 /// generics, one of which is redundant. To avoid that we leave `T` unconstrained and instead
 /// constrain the methods that require to act on it as a [`Surface`].
 pub struct Picture<S: PictureState, T> {
-	inner: Box<PictureInner<T>>,
+	inner: PictureInner<T>,
 	phantom: std::marker::PhantomData<S>,
 }
 
@@ -94,41 +91,42 @@ impl<T> Picture<PictureNew, T> {
 		T: Borrow<Surface<D>>,
 	{
 		Self {
-			inner: Box::new(PictureInner {
-				context,
-				buffers: Default::default(),
-				surface: Rc::new(surface),
-			}),
+			inner: PictureInner {
+				buffers: Buffers::new(context),
+				surface,
+			},
 
 			phantom: PhantomData,
 		}
 	}
 
+	/// Allocate the whole encode submission before creating any VA buffer.
+	pub(crate) fn reserve(&mut self, count: usize) -> Result<(), std::collections::TryReserveError> {
+		self.inner.buffers.reserve(count)
+	}
+
 	/// Creates and adds one stack-borrowed parameter buffer.
 	pub(crate) fn add_param<U: VaParam>(&mut self, data: &U) -> Result<(), VaError> {
-		let buffer = self.inner.context.create_param(data)?;
-		self.inner.buffers.push(buffer);
-		Ok(())
+		self.inner.buffers.param(data)
 	}
 
 	/// Creates and adds one borrowed byte buffer.
 	pub(crate) fn add_bytes(&mut self, kind: bindings::VABufferType::Type, data: &[u8]) -> Result<(), VaError> {
-		let buffer = self.inner.context.create_bytes(kind, data)?;
-		self.inner.buffers.push(buffer);
-		Ok(())
+		self.inner.buffers.bytes(kind, data)
 	}
 
 	/// Wrapper around `vaBeginPicture`.
-	pub fn begin<D: SurfaceMemoryDescriptor>(self) -> Result<Picture<PictureBegin, T>, VaError>
+	pub fn begin<D: SurfaceMemoryDescriptor>(mut self) -> Result<Picture<PictureBegin, T>, VaError>
 	where
 		T: Borrow<Surface<D>>,
 	{
-		// Safe because `self.inner.context` represents a valid VAContext and
+		ffi_int::<i32, _>(self.inner.buffers.ids().len())?;
+		// Safe because `self.inner.buffers.context` represents a valid VAContext and
 		// `self.inner.surface` represents a valid VASurface.
 		let res = va_check(unsafe {
-			self.inner.context.display().api().vaBeginPicture(
-				self.inner.context.display().handle(),
-				self.inner.context.id(),
+			self.inner.buffers.context.display().api().vaBeginPicture(
+				self.inner.buffers.context.display().handle(),
+				self.inner.buffers.context.id(),
 				self.surface().id(),
 			)
 		});
@@ -142,18 +140,17 @@ impl<T> Picture<PictureNew, T> {
 
 impl<T> Picture<PictureBegin, T> {
 	/// Wrapper around `vaRenderPicture`.
-	pub fn render(self) -> Result<Picture<PictureRender, T>, VaError> {
-		// Safe because `self.inner.context` represents a valid `VAContext` and `self.inner.surface`
-		// represents a valid `VASurface`. `buffers` point to a Rust struct and the vector length is
-		// passed to the C function, so it is impossible to write past the end of the vector's
-		// storage by mistake.
+	pub fn render(mut self) -> Result<Picture<PictureRender, T>, VaError> {
+		let ids = self.inner.buffers.ids();
+		let (ptr, len) = (ids.as_mut_ptr(), ids.len() as i32);
+		let context = &self.inner.buffers.context;
+		// Safe because the buffer group owns the context and each id.
+		// Begin checked the count, and libva only reads these ids here.
 		va_check(unsafe {
-			self.inner.context.display().api().vaRenderPicture(
-				self.inner.context.display().handle(),
-				self.inner.context.id(),
-				Buffer::as_id_vec(&self.inner.buffers).as_mut_ptr(),
-				ffi_int(self.inner.buffers.len())?,
-			)
+			context
+				.display()
+				.api()
+				.vaRenderPicture(context.display().handle(), context.id(), ptr, len)
 		})
 		.map(|()| Picture {
 			inner: self.inner,
@@ -165,13 +162,12 @@ impl<T> Picture<PictureBegin, T> {
 impl<T> Picture<PictureRender, T> {
 	/// Wrapper around `vaEndPicture`.
 	pub fn end(self) -> Result<Picture<PictureEnd, T>, VaError> {
-		// Safe because `self.inner.context` represents a valid `VAContext`.
+		// Safe because `self.inner.buffers.context` represents a valid `VAContext`.
 		va_check(unsafe {
-			self.inner
-				.context
-				.display()
-				.api()
-				.vaEndPicture(self.inner.context.display().handle(), self.inner.context.id())
+			self.inner.buffers.context.display().api().vaEndPicture(
+				self.inner.buffers.context.display().handle(),
+				self.inner.buffers.context.id(),
+			)
 		})
 		.map(|()| Picture {
 			inner: self.inner,
@@ -196,6 +192,6 @@ impl<S: PictureState, T> Picture<S, T> {
 
 impl<S: PictureState, T> AsRef<T> for Picture<S, T> {
 	fn as_ref(&self) -> &T {
-		(*self.inner.surface).borrow()
+		&self.inner.surface
 	}
 }

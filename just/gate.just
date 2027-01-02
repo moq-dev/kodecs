@@ -746,10 +746,10 @@ miri-crates *crates:
 	for crate in "$@"; do
 		case $crate in
 			kodecs-alsa | kodecs-mediacodec) targets+=("${widths[@]}") ;;
-			kodecs-vaapi | kodecs-v4l | \
+			kodecs-v4l | \
 				kodecs-vkvideo) ;;
 			kodecs-aac | kodecs-aec | kodecs-flv | kodecs-h264 | kodecs-h265 | kodecs-mediafoundation | kodecs-mp4 | kodecs-mpegts | \
-				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
+				kodecs-nvenc | kodecs-opus | kodecs-pipewire | kodecs-rbsp | kodecs-rtmp | kodecs-rtsp | kodecs-srt | kodecs-vaapi | kodecs-videotoolbox | kodecs-webrtc | kodecs-yuv)
 				targets+=("${widths[@]}") ;;
 			*) echo "just miri: $crate is not an FFI or Rattle crate it runs" >&2; exit 2 ;;
 		esac
@@ -993,6 +993,7 @@ miri-crates *crates:
 				done
 				;;
 			kodecs-vaapi)
+				rattle kodecs-vaapi --lib -- oracle::
 				# The mocked display opens /dev/null, which isolation refuses. Miri runs a binary's
 				# tests one at a time, so split them. Intentional leaks run separately with
 				# isolation and leak checks disabled, as in the NVENC shard below.
@@ -1001,7 +1002,7 @@ miri-crates *crates:
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode:: --skip "$leaky"
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode::test::bounds:: --skip "$leaky"
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode:: --skip decode::test::bounds:: --skip "$leaky"
-				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode:: \
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip oracle:: --skip fuzz:: --skip encode:: \
 					--skip decode:: --skip "$leaky"
 				miri_leaks_vaapi() {
 					MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-vaapi --lib -- "$leaky" 2>&1 |

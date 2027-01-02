@@ -5,6 +5,7 @@
 //! This module implements the bindgen C FFI bindings for use within this crate
 
 #![allow(
+	unsafe_op_in_unsafe_fn,
 	missing_docs,
 	clippy::useless_transmute,
 	clippy::too_many_arguments,

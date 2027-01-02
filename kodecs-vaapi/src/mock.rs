@@ -12,21 +12,21 @@ use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::api::VaApi;
+use crate::Display;
 use crate::bindings::{
-	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigAttribType, VAConfigID, VAContextID,
-	VADRMPRIMESurfaceDescriptor, VADisplay, VAEncMiscParameterFrameRate, VAEncMiscParameterRateControl,
-	VAEncMiscParameterType, VAEncPackedHeaderParameterBuffer, VAEntrypoint, VAImage, VAImageFormat, VAImageID,
-	VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProcPipelineParameterBuffer, VAProfile,
-	VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus, VASurfaceAttrib, VASurfaceAttribType,
-	VASurfaceID, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE,
-	VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID,
-	VA_RC_CBR, VA_RT_FORMAT_YUV420, VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED,
-	VA_STATUS_ERROR_UNSUPPORTED_PROFILE, VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
+	VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID, VA_RC_CBR, VA_RT_FORMAT_YUV420,
+	VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_ERROR_UNSUPPORTED_PROFILE,
+	VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VABufferID, VABufferType, VACodedBufferSegment,
+	VAConfigAttrib, VAConfigAttribType, VAConfigID, VAContextID, VADRMPRIMESurfaceDescriptor, VADisplay,
+	VAEncMiscParameterFrameRate, VAEncMiscParameterRateControl, VAEncMiscParameterType,
+	VAEncPackedHeaderParameterBuffer, VAEntrypoint, VAImage, VAImageFormat, VAImageID, VAPictureParameterBufferH264,
+	VAPictureParameterBufferHEVC, VAProcPipelineParameterBuffer, VAProfile, VASliceParameterBufferH264,
+	VASliceParameterBufferHEVC, VAStatus, VASurfaceAttrib, VASurfaceAttribType, VASurfaceID,
 };
 use crate::buffer::MiscEncParamBuffer;
 use crate::codec::Codec;
-use crate::Display;
+use crate::driver::VaApi;
 #[cfg(test)]
 use crate::{Config, Context};
 
@@ -130,6 +130,8 @@ pub(crate) struct State {
 	pub(crate) missing: Vec<VAProfile::Type>,
 	/// The segments `vaMapBuffer` hands back, in order.
 	pub(crate) coded: Vec<Segment>,
+	/// Link the tail back to itself to simulate a corrupt driver chain.
+	pub(crate) cycle: bool,
 	/// The calls the fake saw, in order.
 	pub(crate) calls: Vec<Call>,
 	/// Every processing pipeline buffer created, as copied when it was.
@@ -140,6 +142,8 @@ pub(crate) struct State {
 	pub(crate) framerates: Vec<u32>,
 	/// The `VAEncPackedHeaderType` of every packed header parameter buffer created.
 	pub(crate) packed: Vec<u32>,
+	/// Optional capture of packed header lengths (bits) and payloads.
+	pub(crate) headers: Option<Vec<(u32, Vec<u8>)>>,
 	/// Every DRM PRIME descriptor a surface imported, as read when it was.
 	pub(crate) imports: Vec<VADRMPRIMESurfaceDescriptor>,
 	/// What the fake keeps for itself.
@@ -883,7 +887,21 @@ impl VaApi for Mock {
 			}
 			(VABufferType::VAEncPackedHeaderParameterBufferType, _) => {
 				let params = unsafe { read_one::<VAEncPackedHeaderParameterBuffer>(data, size, num_elements) };
-				state.packed.extend(params.map(|params| params.type_));
+				if let Some(params) = params {
+					state.packed.push(params.type_);
+					if let Some(headers) = &mut state.headers {
+						headers.push((params.bit_length, Vec::new()));
+					}
+				}
+				Contents::Other
+			}
+			(VABufferType::VAEncPackedHeaderDataBufferType, _) => {
+				if let Some(headers) = &mut state.headers {
+					let (_, bytes) = headers.last_mut().expect("header data follows parameters");
+					// Safe because the driver receives one complete packed header here.
+					assert_eq!(num_elements, 1);
+					bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) });
+				}
 				Contents::Other
 			}
 			(VABufferType::VAProcPipelineParameterBufferType, _) => {
@@ -942,6 +960,13 @@ impl VaApi for Mock {
 		for index in 1..mapped.len() {
 			// Safe because both indices are in bounds of `mapped`.
 			unsafe { (*base.add(index - 1)).next = base.add(index).cast() };
+		}
+		if state.cycle && !mapped.is_empty() {
+			// Safe because the nonempty chain has an in-bounds last element.
+			unsafe {
+				let tail = base.add(mapped.len() - 1);
+				(*tail).next = tail.cast();
+			}
 		}
 		let head = match mapped.is_empty() {
 			true => std::ptr::null_mut(),

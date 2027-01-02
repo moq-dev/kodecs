@@ -14,17 +14,17 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::api::VaApi;
-use crate::bindings;
-use crate::config::Config;
-use crate::context::Context;
-use crate::ffi_int;
-use crate::surface::Surface;
-use crate::va_check;
 use crate::LoadError;
 use crate::SurfaceMemoryDescriptor;
 use crate::UsageHint;
 use crate::VaError;
+use crate::bindings;
+use crate::config::Config;
+use crate::context::Context;
+use crate::driver::VaApi;
+use crate::ffi_int;
+use crate::surface::Surface;
+use crate::va_check;
 
 /// Iterates over existing DRM devices.
 ///

@@ -7,13 +7,13 @@ use std::os::fd::OwnedFd;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::UsageHint;
+use crate::VASurfaceID;
+use crate::VaError;
 use crate::bindings;
 use crate::display::Display;
 use crate::ffi_int;
 use crate::va_check;
-use crate::UsageHint;
-use crate::VASurfaceID;
-use crate::VaError;
 
 /// Trait describing a memory backing for surfaces.
 ///
@@ -352,12 +352,7 @@ fn ready(display: &Display, id: bindings::VASurfaceID) -> Result<bool, VaError> 
 	let mut status = 0;
 	// Safe because the caller passes a live surface of `display`, and status is writable.
 	va_check(unsafe { display.api().vaQuerySurfaceStatus(display.handle(), id, &mut status) })?;
-	use bindings::VASurfaceStatus as Status;
-	match status {
-		Status::VASurfaceReady | Status::VASurfaceSkipped => Ok(true),
-		Status::VASurfaceRendering | Status::VASurfaceDisplaying => Ok(false),
-		_ => Err(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED)),
-	}
+	crate::api::idle(status).ok_or_else(|| VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED))
 }
 
 /// A failed `vaSyncSurface`, with whether the surface status left DMA ownership ambiguous.

@@ -1,0 +1,106 @@
+//! Whole-surface blits. No user-provided pointer or pitch is trusted.
+#[derive(Clone, Copy, Drop)]
+pub enum Format { Nv12, P010, Planar420, Yuyv, Rgb }
+
+pub fn dimensions(w: u32, h: u32, subsampled: bool) -> bool
+    ensures { result ≡ true → (0 < w) × (0 < h) × (subsampled ≡ true → (w % 2 ≡ 0) × (h % 2 ≡ 0)) }
+{
+    w > 0 && h > 0 && (!subsampled || (w % 2 == 0 && h % 2 == 0))
+}
+
+pub fn layout(format: Format, w: u32, h: u32) -> Option<[(usize, usize); 3]>
+    ensures { (v : _) → result ≡ Some v → (0 < w) × (0 < h) }
+{
+    let subsampled = match format { Format::Yuyv | Format::Rgb => false, _ => true };
+    if !dimensions(w, h, subsampled) { return None; }
+    let (x, y) = (w as usize, h as usize);
+    let empty = (0usize, 0usize);
+    Some(match format {
+        Format::Nv12 => [(x, y), (x, y / 2), empty],
+        Format::P010 => {
+            let row = x.checked_mul(2)?;
+            [(row, y), (row, y / 2), empty]
+        }
+        Format::Planar420 => [(x, y), (x / 2, y / 2), (x / 2, y / 2)],
+        Format::Yuyv => {
+            if x % 2 != 0 { return None; }
+            [(x.checked_mul(2)?, y), empty, empty]
+        }
+        Format::Rgb => [(x.checked_mul(4)?, y), empty, empty],
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Target { Yuv420, P010, Rgb, Other }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Tag { pub bt709: bool, pub full: bool }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Side {
+    pub standard: u8, pub siting: u8, pub range: u8,
+    pub primaries: u8, pub transfer: u8, pub matrix: u8,
+}
+
+fn side(format: Target, tag: Option<Tag>, explicit: bool) -> Side
+    ensures { result.range ≤ 2 }
+{
+    // VA_CHROMA_SITING_HORIZONTAL_LEFT | VA_CHROMA_SITING_VERTICAL_CENTER.
+    let siting = match format { Target::Yuv420 | Target::P010 => 6u8, _ => 0 };
+    let (standard, range, matrix) = match tag {
+        Some(t) => (if t.bt709 { 2u8 } else { 1 }, if t.full { 2u8 } else { 1 }, if t.bt709 { 1u8 } else { 6 }),
+        None => (0u8, 0u8, 2u8),
+    };
+    if explicit {
+        // Mesa: explicit matrix with equal BT.709 primaries and transfer on both sides.
+        let (range, matrix) = match format { Target::Rgb => (2u8, 0u8), _ => (range, matrix) };
+        Side { standard: 13, siting, range, primaries: 1, transfer: 1, matrix }
+    } else {
+        Side { standard, siting: if tag.is_none() { 0 } else { siting }, range, primaries: 0, transfer: 0, matrix: 0 }
+    }
+}
+
+pub fn pipeline(src: Target, dst: Target, input: Option<Tag>, output: Option<Tag>, mesa: bool) -> Option<(Side, Side)>
+    ensures { (p : _) → result ≡ Some p → (p.0.range ≤ 2) × (p.1.range ≤ 2) }
+{
+    let rgb = match src {
+        Target::P010 => {
+            match dst {
+                Target::P010 => {}
+                _ => if input.is_none() { return None; },
+            }
+            false
+        }
+        Target::Rgb => true,
+        _ => false,
+    };
+    let explicit = mesa && (rgb || input.is_some() || output.is_some());
+    Some((side(src, input, explicit), side(dst, output, explicit)))
+}
+
+pub fn nv12_size(w: u32, h: u32) -> Option<(usize,usize)>
+    ensures { (s : _) → result ≡ Some s → (s.0 ≤ s.1) × (0 < w) × (0 < h) }
+{
+    if !dimensions(w,h,true) { return None; }
+    let y = (w as usize).checked_mul(h as usize)?;
+    Some((y,y.checked_add(y / 2)?))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Import { Direct, Convert, Rgb, Untagged }
+
+pub fn import_path(pixel: Format, source: (u32,u32), visible: (u32,u32), coded: (u32,u32), avc: bool, same: Option<bool>) -> Import {
+    match pixel {
+        Format::P010 => if same.is_some() { Import::Convert } else { Import::Untagged },
+        Format::Rgb => Import::Rgb,
+        Format::Nv12 => {
+            // Without cropping, every sample the encoder reads has to be
+            // owned by the producer, including the last macroblock.
+            let full = !avc || (visible.0 % 16 == 0 && visible.1 % 16 == 0);
+            if full && source.0 == visible.0 && source.1 == visible.1 && coded.0 == visible.0 && coded.1 == visible.1 && same.unwrap_or(true) {
+                Import::Direct
+            } else { Import::Convert }
+        }
+        _ => Import::Convert,
+    }
+}

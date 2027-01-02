@@ -1,0 +1,175 @@
+//! AV1 Main profile, a single tile and a low-delay LAST_FRAME reference.
+#[derive(Clone, Copy, Drop)]
+pub struct Av1Tools { pub size_bytes: u32, pub tx_mode: u32 }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Av1Error { Missing, Packed, Reference, Required, Filter, Transform }
+
+pub fn av1_tools(attrs: [u32; 5]) -> Result<Av1Tools, Av1Error>
+    ensures { (t : _) → result ≡ Ok t → (1 ≤ t.size_bytes) × (t.size_bytes ≤ 4) × (1 ≤ t.tx_mode) × (t.tx_mode ≤ 2) }
+{
+    for i in 0..5 {
+        if attrs[i] == 0x80000000 { return Err(Av1Error::Missing); }
+    }
+    // VA_ENC_PACKED_HEADER_RAW_DATA | SEQUENCE | PICTURE.
+    if attrs[3] & 19 != 19 { return Err(Av1Error::Packed); }
+    if attrs[4] & 65535 == 0 { return Err(Av1Error::Reference); }
+    // Each of the first thirteen two-bit attributes describes a tool we leave off.
+    for i in 0..13 {
+        if (attrs[0] >> (i * 2)) & 3 == 2 { return Err(Av1Error::Required); }
+    }
+    if attrs[1] & 1 == 0 { return Err(Av1Error::Filter); }
+    let support = attrs[2] >> 4;
+    let tx_mode = if support & 4 != 0 { 2u32 } else if support & 2 != 0 { 1 } else { return Err(Av1Error::Transform); };
+    Ok(Av1Tools { size_bytes: ((attrs[2] >> 2) & 3) + 1, tx_mode })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Av1Level { pub index: u8, pub high: bool }
+
+// Annex A.3. Display and decode rates coincide. Prefer Main tier.
+pub fn av1_level(width: u32, height: u32, fps: u32, bitrate: u32) -> Option<Av1Level>
+    ensures { (l : _) → result ≡ Some l → (16 ≤ width) × (width ≤ 4096) × (16 ≤ height) × (height ≤ 8704) × (fps ≤ 300) }
+{
+    if width < 16 || width > 4096 || height < 16 || height > 8704 || fps > 300 { return None; }
+    if ((width + 63) / 64) * ((height + 63) / 64) > 2304 { return None; }
+    let fps = fps.max(1) as u64;
+    let tile = ((width + 7) / 8) * ((height + 7) / 8) * 64;
+    if tile as u64 * fps > 588251136 { return None; }
+    let area = width * height;
+    // Index, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate, Main and High kbps.
+    const LEVELS: [(u8, u32, u32, u32, u64, u32, u32); 12] = [
+        (0, 147_456, 2048, 1152, 4_423_680, 1_500, 0),
+        (1, 278_784, 2816, 1584, 8_363_520, 3_000, 0),
+        (4, 665_856, 4352, 2448, 19_975_680, 6_000, 0),
+        (5, 1_065_024, 5504, 3096, 31_950_720, 10_000, 0),
+        (8, 2_359_296, 6144, 3456, 70_778_880, 12_000, 30_000),
+        (9, 2_359_296, 6144, 3456, 141_557_760, 20_000, 50_000),
+        (12, 8_912_896, 8192, 4352, 267_386_880, 30_000, 100_000),
+        (13, 8_912_896, 8192, 4352, 534_773_760, 40_000, 160_000),
+        (14, 8_912_896, 8192, 4352, 1_069_547_520, 60_000, 240_000),
+        (16, 35_651_584, 16384, 8704, 1_069_547_520, 60_000, 240_000),
+        (17, 35_651_584, 16384, 8704, 2_139_095_040, 100_000, 480_000),
+        (18, 35_651_584, 16384, 8704, 4_278_190_080, 160_000, 800_000),
+    ];
+    for tier in 0..2 {
+        let high = tier != 0;
+        for i in 0..12 {
+            let (index, pixels, w, h, rate, main_kbps, high_kbps) = LEVELS[i];
+            let kbps = if high { high_kbps } else { main_kbps };
+            if area <= pixels && width <= w && height <= h && area as u64 * fps <= rate
+                && (index >= 8 || fps <= 150) && bitrate as u64 <= kbps as u64 * 1000 {
+                return Some(Av1Level { index, high });
+            }
+        }
+    }
+    None
+}
+
+// The longest payload here is an inter frame with two tile flags: 115 bits
+// through trailing_one_bit. A sequence uses at most 116. Reserve one header
+// byte, at most four fixed LEB128 digits and one 128-bit word.
+#[derive(Clone, Copy, Drop)]
+pub struct Obu { pub bytes: [u8; 21], pub len: usize }
+
+fn obu(kind: u8, size: u32, bits: u128, count: u32) -> Option<Obu>
+    ensures { (o : _) → result ≡ Some o → (2 < o.len) × (o.len ≤ 21) }
+{
+    if size == 0 || size > 4 || count >= 128 { return None; }
+    let mut bytes = [0u8; 21];
+    let payload = (count / 8 + 1) as u8;
+    bytes[0] = (kind << 3) | 2;
+    bytes[1] = payload;
+    for i in 1..size as usize { bytes[i] |= 128; }
+    let word = ((bits << 1 | 1) << (127 - count)).to_be_bytes();
+    for i in 0..16 { bytes[1 + size as usize + i] = word[i]; }
+    Some(Obu { bytes, len: 1 + size as usize + payload as usize })
+}
+
+pub fn av1_sequence(w: u32, h: u32, level: Av1Level, vui: (u8, u8, u8), full: bool) -> Option<Obu>
+    ensures { (o : _) → result ≡ Some o → (2 < o.len) × (o.len ≤ 21) }
+{
+    if w < 16 || w > 4096 || h < 16 || h > 8704 || level.index > 18 { return None; }
+    let x = 32 - w.leading_zeros();
+    let y = 32 - h.leading_zeros();
+    if x == 0 || y == 0 || x > 13 || y > 14 { return None; }
+    // Profile zero, one operating point, no timing or decoder model.
+    let tier = (level.index > 7) as u32;
+    let mut bits = level.index as u128;
+    if tier == 1 { bits = bits << 1 | level.high as u128; }
+    bits = bits << 8 | (((x - 1) as u128) << 4) | (y - 1) as u128;
+    bits = bits << x | (w - 1) as u128;
+    bits = bits << y | (h - 1) as u128;
+    // 64x64 superblocks, order hints (8 bits), CDEF and color description.
+    bits = bits << 22 | 0b00000000_1_0000_111_010_001;
+    bits = bits << 24 | ((vui.0 as u128) << 16) | ((vui.1 as u128) << 8) | vui.2 as u128;
+    bits = bits << 5 | ((full as u128) << 4);
+    obu(1, 1, bits, 29 + tier + 8 + x + y + 22 + 24 + 5)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Av1Frame {
+    pub header: Obu, pub width: u16, pub height: u16, pub sb_width: u16, pub sb_height: u16,
+    pub order: u8, pub refresh: u8, pub primary: u8, pub references: [u32; 8], pub last: u8,
+    pub search: u32, pub frame_type: u32, pub qindex: u8, pub floor: u8,
+    pub q_offset: u32, pub filter_offset: u32, pub cdef_offset: u32, pub end: u32, pub byte_offset: u32,
+}
+
+pub fn av1_frame(w: u32, h: u32, count: u32, reference: Option<(u32,u32)>, tools: Av1Tools, qp: (u8,u8), sequence: usize) -> Option<Av1Frame>
+    ensures {
+        (f : _) → result ≡ Some f → (f.last < 2) × (f.header.len ≤ 21) ×
+        (f.filter_offset ≡ f.q_offset + 14) × (f.cdef_offset ≡ f.q_offset + 30) × (f.cdef_offset < f.end)
+    }
+{
+    if w == 0 || w > 4096 || h == 0 || h > 8704 || tools.size_bytes == 0 || tools.size_bytes > 4
+        || tools.tx_mode < 1 || tools.tx_mode > 2 || sequence > 21 || qp.0 > qp.1 || qp.1 == 0 { return None; }
+    let order = (count & 255) as u8;
+    let mut references = [4294967295u32; 8];
+    let inter = reference.is_some();
+    let last = match reference {
+        Some((surface, previous)) => {
+            let slot = (previous & 1) as u8;
+            references[slot as usize] = surface;
+            slot
+        }
+        None => 0,
+    };
+    let refresh = if inter { 1u8 << (count & 1) } else { 255 };
+    // show_existing_frame=0, frame_type, show_frame, optional error_resilient_mode,
+    // disable_cdf_update=0, frame_size_override=0, order_hint.
+    let (mut bits, mut n) = if inter { (0b0011000u128, 7u32) } else { (0b000100u128, 6u32) };
+    bits = bits << 8 | order as u128;
+    n += 8;
+    if inter {
+        // primary_ref_frame=0, refresh flags, no short signalling, seven refs,
+        // same render size, eight-tap filter, no motion mode switch.
+        bits = bits << 11 | refresh as u128;
+        bits = bits << 22 | (last as u128 * 0x49249);
+        bits <<= 6;
+        n += 39;
+    } else {
+        bits <<= 1;
+        n += 1;
+    }
+    // Allow CDF update, uniform tile spacing, zero tile increments.
+    let increments = (w > 64) as u32 + (h > 64) as u32;
+    bits = (bits << 2 | 1) << increments;
+    let q_offset = 8 * (1 + tools.size_bytes) + n + 2 + increments;
+    let floor = qp.0.max(1);
+    let qindex = (((qp.0 as u16 + qp.1 as u16) / 2) as u8).max(1);
+    bits = bits << 8 | qindex as u128;
+    // No deltas, matrix or segmentation, 16 loopfilter and 16 CDEF bits.
+    bits = bits << 39 | (tools.tx_mode == 2) as u128;
+    let tail = if inter { 9u32 } else { 1u32 };
+    bits <<= tail;
+    let end = q_offset + 48 + tail;
+    let header = obu(3, tools.size_bytes, bits, n + 2 + increments + 47 + tail)?;
+    Some(Av1Frame {
+        header, width: (w - 1) as u16, height: (h - 1) as u16,
+        sb_width: ((w - 1) / 64) as u16, sb_height: ((h - 1) / 64) as u16,
+        order, refresh, primary: if inter { 0 } else { 7 }, references, last,
+        search: inter as u32, frame_type: inter as u32, qindex, floor,
+        q_offset, filter_offset: q_offset + 14, cdef_offset: q_offset + 30,
+        end, byte_offset: if inter { 3 } else { 3 + sequence as u32 },
+    })
+}

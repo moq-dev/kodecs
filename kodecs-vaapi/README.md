@@ -97,9 +97,11 @@ requires the caller to recreate it before more submissions.
   fetches the headers of the libva release it pins and generates
   [`src/bindings/libva.rs`](./src/bindings/libva.rs) from them, limited to the
   functions, types, and constants the crate names. The output is
-  checked in, so building the crate needs **no libclang, no libva-dev, and no
-  build script**, and the pinned version means a system libva bump can't drift
-  the bindings. The file is portable: fixed-width C types, and any VPP struct
+  checked in, so building the crate needs **no libclang or libva-dev**.
+  For Git builds, [build.rs](./build.rs) uses Python and snek to translate the
+  Rattle core. The crates.io archive includes the generated Rust and the build
+  script verifies it offline with plain Cargo. A system libva update cannot
+  change the pinned bindings. The file is portable: fixed-width C types, and any VPP struct
   whose padding libva sizes by pointer width carries both layouts under a
   `cfg`. Its layout assertions hold the x86_64 Linux ABI, so they compile only
   in that target's tests.

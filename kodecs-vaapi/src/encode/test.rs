@@ -1,9 +1,9 @@
-use super::{coded_size, quantizers, Codec, Encoder, Error};
+use super::{Codec, Encoder, Error, coded_size, quantizers};
 use crate::dmabuf::{DmaBuf, Plane};
 use crate::mock::{Mock, Segment, State, SurfaceStatus};
-use crate::testing::encode_config;
 use crate::testing::Unit as Encoded;
-use crate::{Color, VAEntrypoint, VA_FOURCC_NV12};
+use crate::testing::encode_config;
+use crate::{Color, VA_FOURCC_NV12, VAEntrypoint};
 
 #[test]
 fn probe_distinguishes_missing_encode_support_from_a_failed_query() {
@@ -35,7 +35,7 @@ fn surface_attribute_integer_helper_ignores_other_types() {
 	);
 	assert_eq!(super::surface_attrib_i32(&[float], VASurfaceAttribMinWidth), None);
 	assert_eq!(super::surface_attrib_i32(&[integer], VASurfaceAttribMinHeight), None);
-	assert_eq!(super::alignment(&[integer]), (1, 1));
+	assert_eq!(super::alignment(&[integer]), 0);
 }
 
 #[test]
@@ -194,6 +194,7 @@ fn only_the_packed_headers_the_driver_takes_are_sent() {
 			.collect();
 		let (display, mock) = Mock::open(State {
 			coded: vec![Segment::new(0, &[7])],
+			headers: Some(Vec::new()),
 			packed_headers: Some(offered.iter().fold(0, |bits, (bit, _)| bits | bit)),
 			..State::default()
 		});
@@ -201,12 +202,31 @@ fn only_the_packed_headers_the_driver_takes_are_sent() {
 			Encoder::from_display(encode_config(64, 64, 2_000_000, 100), (24, 51), display).expect("open");
 		for idr in [true, false] {
 			mock.state().packed.clear();
+			mock.state().headers.as_mut().unwrap().clear();
 			assert_eq!(encoder.encode_nv12(&picture, false).expect("encode"), coded(idr));
 			let expected: Vec<_> = (offered.iter())
 				.map(|&(_, kind)| kind)
 				.filter(|&kind| idr || kind == VAEncPackedHeaderSlice)
 				.collect();
 			assert_eq!(mock.state().packed, expected, "IDR {idr}, driver takes {offered:?}");
+			// Exact EBSP and valid bit counts captured from the pre-port
+			// encoder at ab8f004b for 64x64, 30 fps, 2 Mbps, GOP 100.
+			let bytes: Vec<_> = expected
+				.iter()
+				.map(|&kind| match kind {
+					k if k == VAEncPackedHeaderSequence => (
+						256,
+						vec![
+							0, 0, 0, 1, 103, 77, 0, 40, 136, 137, 66, 19, 96, 45, 65, 128, 65, 144, 0, 0, 3, 0, 16, 0,
+							0, 3, 3, 192, 218, 8, 132, 106,
+						],
+					),
+					k if k == VAEncPackedHeaderPicture => (64, vec![0, 0, 0, 1, 104, 238, 60, 128]),
+					_ if idr => (75, vec![0, 0, 0, 1, 101, 184, 0, 128, 1, 224]),
+					_ => (74, vec![0, 0, 0, 1, 33, 224, 4, 0, 135, 192]),
+				})
+				.collect();
+			assert_eq!(mock.state().headers.as_ref().unwrap(), &bytes);
 		}
 	}
 }
@@ -714,4 +734,30 @@ fn three_in_flight_round_trip_in_order() {
 		assert_eq!(index, frames.len());
 		assert!(decoder.receive(&mut out).unwrap().is_none());
 	}
+}
+
+#[test]
+fn allocation_failure_does_not_commit_a_forced_idr() {
+	let (mut encoder, _mock) = fake_encoder(60);
+	let pixels = [128; 6144];
+	assert!(encoder.encode_nv12(&pixels, false).unwrap().keyframe);
+	for error in [
+		Error::Allocation(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err()),
+		crate::vpp::Error::Allocation(Vec::<u32>::new().try_reserve(usize::MAX).unwrap_err()).into(),
+		Error::H264(kodecs_h264::Error::OutOfMemory),
+		Error::H265(kodecs_h265::WriteError::OutOfMemory),
+	] {
+		let before = (encoder.counter, encoder.idrs, encoder.reference, encoder.pending);
+		encoder
+			.request(true, |_, plan| {
+				assert!(plan.job.key);
+				Err(error)
+			})
+			.unwrap_err();
+		assert_eq!(
+			before,
+			(encoder.counter, encoder.idrs, encoder.reference, encoder.pending)
+		);
+	}
+	assert!(!encoder.encode_nv12(&pixels, false).unwrap().keyframe);
 }

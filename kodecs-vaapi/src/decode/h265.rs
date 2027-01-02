@@ -17,13 +17,9 @@ use std::sync::Arc;
 use kodecs_h265::dpb::{Dpb, Entry as DpbEntry, Picture as PictureData, RefPicSet, Reference};
 use kodecs_h265::{Nalu, ParseError, Parser, Pps, ScalingLists, SliceHeader, SliceType, Sps, Unit};
 
-use super::{run, Bounds, Error, Format, Handle, Health, Sequence};
+use super::{Bounds, Error, Format, Handle, Health, Sequence, run};
 use crate::codec::Codec;
-use crate::{
-	bindings, Display, Picture, VAProfile, VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_LONG_TERM_REFERENCE,
-	VA_PICTURE_HEVC_RPS_LT_CURR, VA_PICTURE_HEVC_RPS_ST_CURR_AFTER, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
-	VA_SLICE_DATA_FLAG_ALL,
-};
+use crate::{Display, Picture, VA_SLICE_DATA_FLAG_ALL, VAProfile, api, bindings};
 
 /// The most pictures a DPB holds (A.4.2).
 const MAX_DPB_SIZE: usize = 16;
@@ -108,6 +104,7 @@ struct CurrentPicture<'a> {
 	/// The DPB's reference pictures, in the order the picture parameters list
 	/// them, which is what a slice's reference lists index into.
 	references: Vec<DpbEntry<Handle>>,
+	slots: [u8; 17],
 	handle: Handle,
 	picture: Picture<crate::PictureNew, Handle>,
 	/// The last slice's parameters and data, held back one slice so the final
@@ -318,10 +315,8 @@ impl Decoder {
 			(None, None) => false,
 			_ => true,
 		};
-		if sequence_changed {
-			if let Rollback::Restore { sequence_changed, .. } = rollback {
-				*sequence_changed = true;
-			}
+		if sequence_changed && let Rollback::Restore { sequence_changed, .. } = rollback {
+			*sequence_changed = true;
 		}
 
 		let (poc, poc_update) =
@@ -357,10 +352,10 @@ impl Decoder {
 		let handle = sequence.handle(timestamp)?;
 
 		let mut picture = Picture::new(Rc::clone(&sequence.context), handle.clone());
-		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, pps);
+		let (pic_param, slots) = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, pps)?;
 		picture.add_param(&pic_param)?;
 		if let Some(lists) = scaling_lists(&sps, pps) {
-			let iq = build_iq_matrix(&lists);
+			let iq = build_iq_matrix(&lists)?;
 			picture.add_param(&iq)?;
 		}
 
@@ -376,6 +371,7 @@ impl Decoder {
 			sps,
 			rps,
 			references,
+			slots,
 			handle,
 			picture,
 			last_slice: None,
@@ -401,25 +397,15 @@ impl Decoder {
 			));
 		}
 
-		let [list0, list1] = self.dpb.lists(&current.rps, &slice.header).map_err(|error| {
-			Error::MissingReference(format!("list names a missing H.265 reference picture: {error}"))
-		})?;
-		for (name, list) in [("list0", &list0[..]), ("list1", &list1[..])] {
-			for entry in list {
-				let Some(entry) = entry else {
-					return Err(Error::MissingReference(format!(
-						"{name} names a missing H.265 reference picture"
-					)));
-				};
-				entry.handle.check_reference()?;
-				if !current.references.iter().any(|reference| reference.slot == entry.slot) {
-					return Err(Error::MissingReference(format!(
-						"{name} names a reference outside the active H.265 DPB"
-					)));
-				}
-			}
-		}
-		let slice_param = build_slice_param(slice, sps, &list0, &list1, &current.references)?;
+		// Only inter slices carry reference lists (8.3.4). Don't translate
+		// an entire slice header into the shared DPB for an empty pair.
+		let [list0, list1] = match slice.header.type_ {
+			SliceType::I => [Vec::new(), Vec::new()],
+			SliceType::P | SliceType::B => self.dpb.lists(&current.rps, &slice.header).map_err(|error| {
+				Error::MissingReference(format!("list names a missing H.265 reference picture: {error}"))
+			})?,
+		};
+		let slice_param = build_slice_param(slice, sps, &list0, &list1, &current.slots, current.references.len())?;
 
 		if let Some((param, nalu)) = current.last_slice.take() {
 			add_slice(&mut current.picture, &param, nalu.data())?;
@@ -468,9 +454,9 @@ impl Decoder {
 
 		super::retire(
 			&self.ready,
-			self.dpb.entries().iter().map(|entry| &entry.handle),
+			self.dpb.frames().filter_map(|frame| frame.handle),
 			self.bounds.depth,
-		);
+		)?;
 		self.health.check()
 	}
 
@@ -483,21 +469,19 @@ impl Decoder {
 			Rollback::Restore { dpb, .. } => dpb.entries(),
 			Rollback::None | Rollback::Drain => Vec::new(),
 		};
-		let handles: Vec<_> = self
+		// A decoding error with Ready/Skipped still establishes DMA completion.
+		for handle in self
 			.ready
 			.iter()
 			.cloned()
 			.chain(self.dpb.entries().into_iter().map(|entry| entry.handle))
 			.chain(restored.into_iter().map(|entry| entry.handle))
 			.chain([failed])
-			.collect();
-		for handle in handles {
-			if let Err(error) = handle.sync() {
-				if self.health.check().is_err() {
-					return Err(error);
-				}
-				// A corrupt picture may report Ready/Skipped with a decode
-				// error. It is failed for references, but its DMA is idle.
+		{
+			if let Err(error) = handle.sync()
+				&& self.health.check().is_err()
+			{
+				return Err(error);
 			}
 		}
 		let sequence = self
@@ -621,7 +605,11 @@ fn format(sps: &Sps) -> Result<Format, Error> {
 	// What the level allows, or what the stream says it needs if that is more,
 	// so a stream that understates its level still fits.
 	let highest = usize::from(sps.max_sub_layers_minus1);
-	let buffering = usize::from(sps.max_dec_pic_buffering_minus1[highest]) + 1;
+	let buffering = usize::from(
+		*sps.max_dec_pic_buffering_minus1
+			.get(highest)
+			.ok_or_else(|| Error::Malformed("invalid H.265 sublayer".into()))?,
+	) + 1;
 	let max_dpb_frames = sps.max_dpb_size().max(buffering).min(MAX_DPB_SIZE);
 
 	Ok(Format {
@@ -648,29 +636,6 @@ fn add_slice(
 
 /// Describes a DPB picture to the driver, flagged with the part of the current
 /// reference picture set it is in.
-fn va_picture(entry: &DpbEntry<Handle>, rps: &RefPicSet) -> bindings::VAPictureHEVC {
-	let contains = |list: &[Option<u8>]| list.iter().flatten().any(|&slot| slot == entry.slot);
-
-	let mut flags = 0;
-	if matches!(entry.reference, Reference::LongTerm) {
-		flags |= VA_PICTURE_HEVC_LONG_TERM_REFERENCE;
-	}
-	if contains(&rps.st_curr_before) {
-		flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
-	} else if contains(&rps.st_curr_after) {
-		flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
-	} else if contains(&rps.lt_curr) {
-		flags |= VA_PICTURE_HEVC_RPS_LT_CURR;
-	}
-
-	bindings::VAPictureHEVC {
-		picture_id: entry.handle.surface.id(),
-		pic_order_cnt: entry.poc,
-		flags,
-		va_reserved: Default::default(),
-	}
-}
-
 fn build_pic_param(
 	pic: &PictureData,
 	surface_id: crate::VASurfaceID,
@@ -678,17 +643,53 @@ fn build_pic_param(
 	rps: &RefPicSet,
 	sps: &Sps,
 	pps: &Pps,
-) -> bindings::VAPictureParameterBufferHEVC {
-	let mut reference_frames = [bindings::VAPictureHEVC {
-		picture_id: VA_INVALID_ID,
-		pic_order_cnt: 0,
-		flags: VA_PICTURE_HEVC_INVALID,
-		va_reserved: Default::default(),
+) -> Result<(bindings::VAPictureParameterBufferHEVC, [u8; 17]), Error> {
+	let mut entries = [api::Reference {
+		slot: 0,
+		surface: 0,
+		poc: 0,
+		long: false,
 	}; MAX_VA_REFERENCES];
-	for (slot, entry) in reference_frames.iter_mut().zip(references) {
-		*slot = va_picture(entry, rps);
+	let entries = entries
+		.get_mut(..references.len())
+		.ok_or_else(|| Error::Malformed("too many HEVC references".into()))?;
+	for (entry, r) in entries.iter_mut().zip(references) {
+		*entry = api::Reference {
+			slot: r.slot,
+			surface: r.handle.surface.id(),
+			poc: r.poc,
+			long: matches!(r.reference, Reference::LongTerm),
+		};
 	}
-
+	let grid = pps.tiles.as_ref().map(|t| api::Grid {
+		columns: t.column_width_minus1,
+		rows: t.row_height_minus1,
+		across: t.loop_filter_across_tiles_enabled_flag,
+	});
+	// A missing RPS entry cannot match any valid DPB slot (0..=16).
+	fn slots(src: &[Option<u8>]) -> Result<[u8; 16], Error> {
+		let mut out = [u8::MAX; 16];
+		let dst = out
+			.get_mut(..src.len())
+			.ok_or_else(|| Error::Malformed("too many HEVC slots".into()))?;
+		for (d, s) in dst.iter_mut().zip(src) {
+			*d = s.unwrap_or(u8::MAX);
+		}
+		Ok(out)
+	}
+	let plan = api::hevc_picture(
+		pic.nalu_type,
+		entries,
+		&slots(&rps.st_curr_before)?,
+		&slots(&rps.st_curr_after)?,
+		&slots(&rps.lt_curr)?,
+		grid,
+		(sps.pic_width_in_ctbs_y, sps.pic_height_in_ctbs_y),
+		sps.max_dec_pic_buffering_minus1,
+		sps.max_sub_layers_minus1,
+		sps.short_term_ref_pic_set.len(),
+	)
+	.ok_or_else(|| Error::Malformed("invalid HEVC reference slots, tile grid or sublayer".into()))?;
 	let pic_fields = {
 		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
 		bits.set_chroma_format_idc(u32::from(sps.chroma_format_idc));
@@ -707,11 +708,7 @@ fn build_pic_param(
 		bits.set_tiles_enabled_flag(u32::from(pps.tiles.is_some()));
 		bits.set_entropy_coding_sync_enabled_flag(u32::from(pps.entropy_coding_sync_enabled_flag));
 		bits.set_pps_loop_filter_across_slices_enabled_flag(u32::from(pps.loop_filter_across_slices_enabled_flag));
-		bits.set_loop_filter_across_tiles_enabled_flag(u32::from(
-			pps.tiles
-				.as_ref()
-				.is_none_or(|it| it.loop_filter_across_tiles_enabled_flag),
-		));
+		bits.set_loop_filter_across_tiles_enabled_flag(u32::from(plan.across));
 		bits.set_pcm_loop_filter_disabled_flag(u32::from(
 			sps.pcm.as_ref().is_some_and(|it| it.loop_filter_disabled_flag),
 		));
@@ -721,7 +718,7 @@ fn build_pic_param(
 	};
 
 	// RapPicFlag: BLA_W_LP through CRA_NUT, the IRAP pictures less the reserved types.
-	let rap_pic_flag = (16..=21).contains(&pic.nalu_type);
+
 	let slice_parsing_fields = {
 		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::default();
 		bits.set_lists_modification_present_flag(u32::from(pps.lists_modification_present_flag));
@@ -743,76 +740,61 @@ fn build_pic_param(
 		bits.set_slice_segment_header_extension_present_flag(u32::from(
 			pps.slice_segment_header_extension_present_flag,
 		));
-		bits.set_RapPicFlag(u32::from(rap_pic_flag));
-		bits.set_IdrPicFlag(u32::from(matches!(pic.nalu_type, 19 | 20)));
-		bits.set_IntraPicFlag(u32::from((16..=23).contains(&pic.nalu_type)));
+		bits.set_RapPicFlag(u32::from(plan.rap));
+		bits.set_IdrPicFlag(u32::from(plan.idr));
+		bits.set_IntraPicFlag(u32::from(plan.intra));
 		bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2 { bits }
 	};
 
-	bindings::VAPictureParameterBufferHEVC {
-		CurrPic: va_current_picture(pic, surface_id),
-		ReferenceFrames: reference_frames,
-		pic_width_in_luma_samples: sps.pic_width_in_luma_samples,
-		pic_height_in_luma_samples: sps.pic_height_in_luma_samples,
-		pic_fields,
-		sps_max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1[usize::from(sps.max_sub_layers_minus1)],
-		bit_depth_luma_minus8: sps.bit_depth_luma_minus8,
-		bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
-		pcm_sample_bit_depth_luma_minus1: sps.pcm.as_ref().map_or(0, |it| it.sample_bit_depth_luma_minus1),
-		pcm_sample_bit_depth_chroma_minus1: sps.pcm.as_ref().map_or(0, |it| it.sample_bit_depth_chroma_minus1),
-		log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
-		log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
-		log2_min_transform_block_size_minus2: sps.log2_min_luma_transform_block_size_minus2,
-		log2_diff_max_min_transform_block_size: sps.log2_diff_max_min_luma_transform_block_size,
-		log2_min_pcm_luma_coding_block_size_minus3: sps
-			.pcm
-			.as_ref()
-			.map_or(0, |it| it.log2_min_luma_coding_block_size_minus3),
-		log2_diff_max_min_pcm_luma_coding_block_size: sps
-			.pcm
-			.as_ref()
-			.map_or(0, |it| it.log2_diff_max_min_luma_coding_block_size),
-		max_transform_hierarchy_depth_intra: sps.max_transform_hierarchy_depth_intra,
-		max_transform_hierarchy_depth_inter: sps.max_transform_hierarchy_depth_inter,
-		init_qp_minus26: pps.init_qp_minus26,
-		diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth.unwrap_or(0),
-		pps_cb_qp_offset: pps.cb_qp_offset,
-		pps_cr_qp_offset: pps.cr_qp_offset,
-		log2_parallel_merge_level_minus2: pps.log2_parallel_merge_level_minus2,
-		num_tile_columns_minus1: pps.tiles.as_ref().map_or(0, |it| it.columns_minus1),
-		num_tile_rows_minus1: pps.tiles.as_ref().map_or(0, |it| it.rows_minus1),
-		column_width_minus1: std::array::from_fn(|i| {
-			pps.tiles.as_ref().map_or(
-				if i == 0 {
-					sps.pic_width_in_ctbs_y.saturating_sub(1) as u16
-				} else {
-					0
-				},
-				|it| it.column_width_minus1[i] as u16,
-			)
-		}),
-		row_height_minus1: std::array::from_fn(|i| {
-			pps.tiles.as_ref().map_or(
-				if i == 0 {
-					sps.pic_height_in_ctbs_y.saturating_sub(1) as u16
-				} else {
-					0
-				},
-				|it| it.row_height_minus1[i] as u16,
-			)
-		}),
-		slice_parsing_fields,
-		log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
-		num_short_term_ref_pic_sets: sps.short_term_ref_pic_set.len() as u8,
-		num_long_term_ref_pic_sps: sps.long_term_ref_pics.as_ref().map_or(0, |it| it.count),
-		num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
-		num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
-		pps_beta_offset_div2: pps.deblocking_filter.as_ref().map_or(0, |it| it.beta_offset_div2),
-		pps_tc_offset_div2: pps.deblocking_filter.as_ref().map_or(0, |it| it.tc_offset_div2),
-		num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
-		st_rps_bits: pic.short_term_ref_pic_set_size_bits,
-		va_reserved: Default::default(),
-	}
+	Ok((
+		bindings::VAPictureParameterBufferHEVC {
+			CurrPic: va_current_picture(pic, surface_id),
+			ReferenceFrames: plan.refs.map(Into::into),
+			pic_width_in_luma_samples: sps.pic_width_in_luma_samples,
+			pic_height_in_luma_samples: sps.pic_height_in_luma_samples,
+			pic_fields,
+			sps_max_dec_pic_buffering_minus1: plan.buffering,
+			bit_depth_luma_minus8: sps.bit_depth_luma_minus8,
+			bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
+			pcm_sample_bit_depth_luma_minus1: sps.pcm.as_ref().map_or(0, |it| it.sample_bit_depth_luma_minus1),
+			pcm_sample_bit_depth_chroma_minus1: sps.pcm.as_ref().map_or(0, |it| it.sample_bit_depth_chroma_minus1),
+			log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
+			log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
+			log2_min_transform_block_size_minus2: sps.log2_min_luma_transform_block_size_minus2,
+			log2_diff_max_min_transform_block_size: sps.log2_diff_max_min_luma_transform_block_size,
+			log2_min_pcm_luma_coding_block_size_minus3: sps
+				.pcm
+				.as_ref()
+				.map_or(0, |it| it.log2_min_luma_coding_block_size_minus3),
+			log2_diff_max_min_pcm_luma_coding_block_size: sps
+				.pcm
+				.as_ref()
+				.map_or(0, |it| it.log2_diff_max_min_luma_coding_block_size),
+			max_transform_hierarchy_depth_intra: sps.max_transform_hierarchy_depth_intra,
+			max_transform_hierarchy_depth_inter: sps.max_transform_hierarchy_depth_inter,
+			init_qp_minus26: pps.init_qp_minus26,
+			diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth.unwrap_or(0),
+			pps_cb_qp_offset: pps.cb_qp_offset,
+			pps_cr_qp_offset: pps.cr_qp_offset,
+			log2_parallel_merge_level_minus2: pps.log2_parallel_merge_level_minus2,
+			num_tile_columns_minus1: pps.tiles.as_ref().map_or(0, |it| it.columns_minus1),
+			num_tile_rows_minus1: pps.tiles.as_ref().map_or(0, |it| it.rows_minus1),
+			column_width_minus1: plan.columns,
+			row_height_minus1: plan.rows,
+			slice_parsing_fields,
+			log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
+			num_short_term_ref_pic_sets: plan.short_sets,
+			num_long_term_ref_pic_sps: sps.long_term_ref_pics.as_ref().map_or(0, |it| it.count),
+			num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
+			num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
+			pps_beta_offset_div2: pps.deblocking_filter.as_ref().map_or(0, |it| it.beta_offset_div2),
+			pps_tc_offset_div2: pps.deblocking_filter.as_ref().map_or(0, |it| it.tc_offset_div2),
+			num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
+			st_rps_bits: pic.short_term_ref_pic_set_size_bits,
+			va_reserved: Default::default(),
+		},
+		plan.slots,
+	))
 }
 
 /// Describes the picture being decoded, which is in no reference picture set
@@ -834,69 +816,25 @@ fn scaling_lists(sps: &Sps, pps: &Pps) -> Option<ScalingLists> {
 	pps.scaling_lists(sps)
 }
 
-/// 6.5.3: the up-right diagonal scan of a `ROWS` by `ROWS` block, as raster
-/// positions.
-const fn up_right_diagonal<const N: usize, const ROWS: usize>() -> [usize; N] {
-	let mut scan = [0; N];
-	let mut i = 0;
-	let mut x = 0i32;
-	let mut y = 0i32;
-	while i < N {
-		while y >= 0 {
-			if x < ROWS as i32 && y < ROWS as i32 {
-				scan[i] = (x + ROWS as i32 * y) as usize;
-				i += 1;
-			}
-			y -= 1;
-			x += 1;
-		}
-		y = x;
-		x = 0;
-	}
-	scan
-}
-
-const UP_RIGHT_DIAGONAL_4X4: [usize; 16] = up_right_diagonal::<16, 4>();
-const UP_RIGHT_DIAGONAL_8X8: [usize; 64] = up_right_diagonal::<64, 8>();
-
-/// Reorders a list coded in up-right diagonal scan into raster order, which is
-/// how VA takes it.
-fn raster<const N: usize>(list: &[u8; N], scan: &[usize; N]) -> [u8; N] {
-	let mut out = [0; N];
-	for (&value, &position) in list.iter().zip(scan) {
-		out[position] = value;
-	}
-	out
-}
-
-fn build_iq_matrix(lists: &ScalingLists) -> bindings::VAIQMatrixBufferHEVC {
-	// VA carries the 32x32 lists for luma only: matrixId 0 (intra) and 3
-	// (inter) of the six the syntax indexes.
-	bindings::VAIQMatrixBufferHEVC {
-		ScalingList4x4: lists.scaling_list_4x4.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_4X4)),
-		ScalingList8x8: lists.scaling_list_8x8.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_8X8)),
-		ScalingList16x16: lists
-			.scaling_list_16x16
-			.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_8X8)),
-		ScalingList32x32: [0, 3].map(|id| raster(&lists.scaling_list_32x32[id], &UP_RIGHT_DIAGONAL_8X8)),
-		ScalingListDC16x16: lists.scaling_list_dc_coef_minus8_16x16.map(|dc| (dc + 8) as u8),
-		ScalingListDC32x32: [0, 3].map(|id| (lists.scaling_list_dc_coef_minus8_32x32[id] + 8) as u8),
+fn build_iq_matrix(lists: &ScalingLists) -> Result<bindings::VAIQMatrixBufferHEVC, Error> {
+	let iq = api::hevc_iq(&api::Scaling {
+		small: lists.scaling_list_4x4,
+		medium: lists.scaling_list_8x8,
+		large: lists.scaling_list_16x16,
+		largest: lists.scaling_list_32x32,
+		dc16: lists.scaling_list_dc_coef_minus8_16x16,
+		dc32: lists.scaling_list_dc_coef_minus8_32x32,
+	})
+	.ok_or_else(|| Error::Malformed("HEVC scaling coefficient out of range".into()))?;
+	Ok(bindings::VAIQMatrixBufferHEVC {
+		ScalingList4x4: iq.small,
+		ScalingList8x8: iq.medium,
+		ScalingList16x16: iq.large,
+		ScalingList32x32: iq.largest,
+		ScalingListDC16x16: iq.dc16,
+		ScalingListDC32x32: iq.dc32,
 		va_reserved: Default::default(),
-	}
-}
-
-/// Maps a slice's reference list onto indices into the picture parameters'
-/// reference frames, the way VA takes it.
-fn va_ref_pic_list(list: &[Option<DpbEntry<Handle>>], references: &[DpbEntry<Handle>]) -> [u8; MAX_VA_REFERENCES] {
-	let mut indices = [0xff; MAX_VA_REFERENCES];
-	for (index, entry) in indices.iter_mut().zip(list) {
-		if let Some(entry) = entry {
-			if let Some(position) = references.iter().position(|reference| reference.slot == entry.slot) {
-				*index = position as u8;
-			}
-		}
-	}
-	indices
+	})
 }
 
 fn build_slice_param(
@@ -904,19 +842,68 @@ fn build_slice_param(
 	sps: &Sps,
 	list0: &[Option<DpbEntry<Handle>>],
 	list1: &[Option<DpbEntry<Handle>>],
-	references: &[DpbEntry<Handle>],
+	slots: &[u8; 17],
+	used: usize,
 ) -> Result<bindings::VASliceParameterBufferHEVC, Error> {
 	let hdr = &slice.header;
 
+	let mut a = [0; MAX_VA_REFERENCES];
+	let mut b = [0; MAX_VA_REFERENCES];
+	fn ids<'a>(dst: &'a mut [u8], src: &[Option<DpbEntry<Handle>>], name: &str) -> Result<&'a [u8], Error> {
+		let dst = dst
+			.get_mut(..src.len())
+			.ok_or_else(|| Error::Malformed("oversized HEVC reference list".into()))?;
+		for (slot, entry) in dst.iter_mut().zip(src) {
+			let entry = entry
+				.as_ref()
+				.ok_or_else(|| Error::MissingReference(format!("{name} names a missing H.265 reference picture")))?;
+			entry.handle.check_reference()?;
+			*slot = entry.slot;
+		}
+		Ok(dst)
+	}
+	let pwt = &hdr.pred_weight_table;
+	let kind = match hdr.type_ {
+		SliceType::B => api::HevcKind::B,
+		SliceType::P => api::HevcKind::P,
+		SliceType::I => api::HevcKind::I,
+	};
+	let plan = api::hevc_slice(
+		slots,
+		used,
+		ids(&mut a, list0, "list0")?,
+		ids(&mut b, list1, "list1")?,
+		kind,
+		&api::Prediction {
+			luma: pwt.luma_offset_l0,
+			weights: pwt.delta_chroma_weight_l0,
+			offsets: pwt.delta_chroma_offset_l0,
+			delta: pwt.delta_luma_weight_l0,
+		},
+		&api::Prediction {
+			luma: pwt.luma_offset_l1,
+			weights: pwt.delta_chroma_weight_l1,
+			offsets: pwt.delta_chroma_offset_l1,
+			delta: pwt.delta_luma_weight_l1,
+		},
+		pwt.chroma_log2_weight_denom,
+		sps.wp_offset_half_range_c,
+		hdr.temporal_mvp_enabled_flag.then_some(hdr.collocated_ref_idx),
+		slice.nalu.data().len(),
+		hdr.header_bit_size,
+		hdr.num_entry_point_offsets,
+		hdr.n_emulation_prevention_bytes,
+	)
+	.map_err(|e| match e {
+		api::SliceError::Ref => Error::MissingReference("reference outside the active H.265 DPB".into()),
+		api::SliceError::Offset => Error::Malformed("HEVC slice offsets exceed VA limits".into()),
+		api::SliceError::Weight => Error::Malformed("invalid VA prediction weights".into()),
+	})?;
 	let long_slice_flags = {
 		let mut bits = bindings::_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
 		bits.set_LastSliceOfPic(0);
 		bits.set_dependent_slice_segment_flag(u32::from(hdr.dependent_slice_segment_flag));
-		bits.set_slice_type(match hdr.type_ {
-			SliceType::B => 0,
-			SliceType::P => 1,
-			SliceType::I => 2,
-		});
+		bits.set_slice_type(plan.kind);
 		bits.set_color_plane_id(u32::from(hdr.colour_plane_id));
 		bits.set_slice_sao_luma_flag(u32::from(hdr.sao_luma_flag));
 		bits.set_slice_sao_chroma_flag(u32::from(hdr.sao_chroma_flag));
@@ -929,61 +916,15 @@ fn build_slice_param(
 		bindings::_VASliceParameterBufferHEVC__bindgen_ty_1 { fields: bits }
 	};
 
-	let collocated_ref_idx = if hdr.temporal_mvp_enabled_flag {
-		hdr.collocated_ref_idx
-	} else {
-		0xff
-	};
-
-	// 7-56: VA takes the derived chroma offsets, not the deltas the slice codes.
-	let pwt = &hdr.pred_weight_table;
-	let half_range = sps.wp_offset_half_range_c as i32;
-	let chroma_offset = |delta_weight: i8, delta_offset: i32| {
-		let weight = (1 << pwt.chroma_log2_weight_denom) + i32::from(delta_weight);
-		let offset = half_range + delta_offset - ((half_range * weight) >> pwt.chroma_log2_weight_denom);
-		offset.clamp(-half_range, half_range - 1) as i8
-	};
-	let b = matches!(hdr.type_, SliceType::B);
-	let mut chroma_offset_l0 = [[0; 2]; MAX_VA_REFERENCES];
-	let mut chroma_offset_l1 = [[0; 2]; MAX_VA_REFERENCES];
-	for i in 0..MAX_VA_REFERENCES {
-		for j in 0..2 {
-			chroma_offset_l0[i][j] = chroma_offset(pwt.delta_chroma_weight_l0[i][j], pwt.delta_chroma_offset_l0[i][j]);
-			if b {
-				chroma_offset_l1[i][j] =
-					chroma_offset(pwt.delta_chroma_weight_l1[i][j], pwt.delta_chroma_offset_l1[i][j]);
-			}
-		}
-	}
-	// An 8-bit picture's luma offsets lie in -128..=127 (7.4.7.3); VA holds no more.
-	let luma_offset = |offsets: [i16; MAX_VA_REFERENCES]| -> Result<[i8; MAX_VA_REFERENCES], Error> {
-		let mut out = [0; MAX_VA_REFERENCES];
-		for (out, offset) in out.iter_mut().zip(offsets) {
-			*out =
-				i8::try_from(offset).map_err(|_| Error::Malformed("luma offset out of range for a VA slice".into()))?;
-		}
-		Ok(out)
-	};
-	let (delta_luma_weight_l1, luma_offset_l1, delta_chroma_weight_l1) = if b {
-		(
-			pwt.delta_luma_weight_l1,
-			luma_offset(pwt.luma_offset_l1)?,
-			pwt.delta_chroma_weight_l1,
-		)
-	} else {
-		Default::default()
-	};
-
 	Ok(bindings::VASliceParameterBufferHEVC {
-		slice_data_size: u32::try_from(slice.nalu.data().len())
-			.map_err(|_| Error::Malformed("slice NAL unit too large".into()))?,
+		slice_data_size: plan.size,
 		slice_data_offset: 0,
 		slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
-		slice_data_byte_offset: hdr.header_bit_size / 8,
+		slice_data_byte_offset: plan.offset,
 		slice_segment_address: hdr.segment_address,
-		RefPicList: [va_ref_pic_list(list0, references), va_ref_pic_list(list1, references)],
+		RefPicList: plan.indices,
 		LongSliceFlags: long_slice_flags,
-		collocated_ref_idx,
+		collocated_ref_idx: plan.collocated,
 		num_ref_idx_l0_active_minus1: hdr.num_ref_idx_l0_active_minus1,
 		num_ref_idx_l1_active_minus1: hdr.num_ref_idx_l1_active_minus1,
 		slice_qp_delta: hdr.qp_delta,
@@ -993,20 +934,18 @@ fn build_slice_param(
 		slice_tc_offset_div2: hdr.tc_offset_div2,
 		luma_log2_weight_denom: pwt.luma_log2_weight_denom,
 		delta_chroma_log2_weight_denom: pwt.delta_chroma_log2_weight_denom,
-		delta_luma_weight_l0: pwt.delta_luma_weight_l0,
-		luma_offset_l0: luma_offset(pwt.luma_offset_l0)?,
-		delta_chroma_weight_l0: pwt.delta_chroma_weight_l0,
-		ChromaOffsetL0: chroma_offset_l0,
-		delta_luma_weight_l1,
-		luma_offset_l1,
-		delta_chroma_weight_l1,
-		ChromaOffsetL1: chroma_offset_l1,
+		delta_luma_weight_l0: plan.l0.delta,
+		luma_offset_l0: plan.l0.luma,
+		delta_chroma_weight_l0: plan.l0.weights,
+		ChromaOffsetL0: plan.l0.chroma,
+		delta_luma_weight_l1: plan.l1.delta,
+		luma_offset_l1: plan.l1.luma,
+		delta_chroma_weight_l1: plan.l1.weights,
+		ChromaOffsetL1: plan.l1.chroma,
 		five_minus_max_num_merge_cand: hdr.five_minus_max_num_merge_cand,
-		num_entry_point_offsets: u16::try_from(hdr.num_entry_point_offsets)
-			.map_err(|_| Error::Malformed("too many entry points for a VA slice".into()))?,
+		num_entry_point_offsets: plan.entries,
 		entry_offset_to_subset_array: 0,
-		slice_data_num_emu_prevn_bytes: u16::try_from(hdr.n_emulation_prevention_bytes)
-			.map_err(|_| Error::Malformed("too many emulation prevention bytes for a VA slice".into()))?,
+		slice_data_num_emu_prevn_bytes: plan.escapes,
 		va_reserved: Default::default(),
 	})
 }
@@ -1031,9 +970,11 @@ mod tests {
 		assert_eq!(ok.len(), 1);
 		assert_eq!(ok[0].kind(), 34);
 
-		assert!(nalus(&[good.clone(), pps, sei].concat())
-			.unwrap()
-			.any(|nalu| nalu.is_err()));
+		assert!(
+			nalus(&[good.clone(), pps, sei].concat())
+				.unwrap()
+				.any(|nalu| nalu.is_err())
+		);
 		// forbidden_zero_bit must not hide the NAL type of a damaged PPS or slice.
 		for kind in [34, 1, 20] {
 			let damaged = unit([0x80 | (kind << 1), 1]);
@@ -1115,17 +1056,25 @@ mod tests {
 
 	#[test]
 	fn the_diagonal_scan_matches_the_specification() {
-		// 6.5.3, worked by hand for a 4x4 block.
-		assert_eq!(
-			UP_RIGHT_DIAGONAL_4X4,
-			[0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15]
-		);
-		let mut sorted = UP_RIGHT_DIAGONAL_8X8;
+		let mut lists = api::Scaling {
+			small: [[0; 16]; 6],
+			medium: [[0; 64]; 6],
+			large: [[0; 64]; 6],
+			largest: [[0; 64]; 6],
+			dc16: [0; 6],
+			dc32: [0; 6],
+		};
+		lists.small[0] = std::array::from_fn(|i| i as u8);
+		lists.medium[0] = std::array::from_fn(|i| i as u8);
+		let iq = api::hevc_iq(&lists).unwrap();
+		for (i, pos) in [0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15]
+			.into_iter()
+			.enumerate()
+		{
+			assert_eq!(iq.small[0][pos], i as u8);
+		}
+		let mut sorted = iq.medium[0];
 		sorted.sort_unstable();
-		assert_eq!(
-			sorted,
-			std::array::from_fn(|i| i),
-			"the 8x8 scan visits each position once"
-		);
+		assert_eq!(sorted, std::array::from_fn(|i| i as u8));
 	}
 }

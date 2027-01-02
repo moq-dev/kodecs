@@ -1,0 +1,71 @@
+pub mod Allows
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use Bool, true, false, not, cond, eqb, pos, ◌+◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from native.List use set, replicate, get_or
+from Rattle.kodecs_vaapi.types use avc-Frame as Frame, encode-AvcPic as Avc, hevc-Reference as Reference, encode-HevcPic as Hevc
+
+-- A queued picture owns one input and a distinct reconstruction slot.
+abbrev pub Slots : (input recon depth : ℕ) → Type 0
+Slots input recon depth = (input < depth) × (recon ≤ depth) × (depth ≤ 8)
+
+-- Empty VA entries have the invalid flag, unlike an AVC gap, which
+-- has a frame number and POC but no backing surface.
+abbrev pub invalid : Avc
+invalid = record { surface = 4294967295; index = 0; flags = 1; fields = replicate 2 (pos 0) }
+
+abbrev pub picture : Frame → Avc
+picture f = record {
+  surface = cond f.backed f.surface 4294967295;
+  index = cond f.long f.long_index f.number;
+  flags = cond f.long 16 (cond f.reference 8 0);
+  fields = cond f.backed f.fields (replicate 2 f.poc)
+}
+
+-- Picture references compact the backed frames, stable within each class.
+abbrev pub selected : Bool → Frame → Bool
+selected long f = f.present && f.reference && (cond long f.long (not f.long)) && f.backed
+
+abbrev pub compact : Bool → (ℕ × List Avc) → List Frame → ℕ × List Avc
+compact _ state [] = state
+compact long state (f ∷ fs) = compact long
+    (cond (selected long f) (state.0 + 1, set state.1 state.0 (picture f)) state) fs
+
+abbrev pub dpb : List Frame → ℕ × List Avc
+dpb fs = compact true (compact false (0, replicate 16 invalid) fs) fs
+
+-- Slice list positions are preserved, including gaps and absent entries.
+abbrev pub ordered : ℕ → List Avc → List Frame → List Avc
+ordered _ out [] = out
+ordered i out (f ∷ fs) = ordered (i + 1) (cond f.present (set out i (picture f)) out) fs
+
+abbrev pub avc : List Frame → List Avc
+avc = ordered 0 (replicate 32 invalid)
+
+abbrev pub member : ℕ → List ℕ → Bool
+member _ [] = false
+member n (i ∷ rest) = cond (eqb i n) true (member n rest)
+
+abbrev pub reference : List ℕ → List ℕ → List ℕ → Reference → Hevc
+reference before after long r = record {
+  surface = r.surface; poc = r.poc;
+  flags = (cond (member r.slot before) 16 (cond (member r.slot after) 32 (cond (member r.slot long) 64 0))) + (cond r.long 8 0)
+}
+
+-- The same ordinal names a picture in the VA array and in the inverse
+-- table keyed by the shared DPB slot. All absent slots retain 255.
+abbrev pub pack : List ℕ → List ℕ → List ℕ → ℕ → List Hevc → List ℕ → List Reference → List Hevc × List ℕ
+pack _ _ _ _ refs slots [] = (refs, slots)
+pack b a l i refs slots (r ∷ rs) =
+    pack b a l (i + 1) (set refs i (reference b a l r)) (set slots r.slot i) rs
+
+abbrev pub hevc : List ℕ → List ℕ → List ℕ → List Reference → List Hevc × List ℕ
+hevc b a l = pack b a l 0 (replicate 15 (record { surface = 4294967295; poc = pos 0; flags = 1 })) (replicate 17 255)
+
+abbrev pub translate : List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+translate _ _ out [] = out
+translate slots i out (slot ∷ rest) = translate slots (i + 1) (set out i (get_or slots slot 255)) rest
+
+abbrev pub indices : List ℕ → List ℕ → List ℕ
+indices slots = translate slots 0 (replicate 15 255)
