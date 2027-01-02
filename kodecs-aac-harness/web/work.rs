@@ -7,6 +7,11 @@ use std::hint::black_box;
 #[path = "../../kodecs-aac/tests/data/he.rs"]
 mod he;
 
+/// One encode iteration already covers 48 frames.
+pub fn iterations(stage: &str) -> usize {
+	if stage.starts_with("enc") { 32 } else { 1024 }
+}
+
 pub struct Work {
 	unit: Vec<u8>,
 	decoder: Decoder,

@@ -106,8 +106,16 @@ fn quads(data: &[u8], position: u32, index: usize, is_signed: bool, lines: &mut 
     let end = 8 * data.len() as u32;
     let mut position = position;
     let mut at = 0;
+    // A fresh word has at least 57 useful bits. Keep enough for
+    // a 16-bit prefix plus every sign before looking up the next one.
+    let mut bits = 0u64;
+    let mut left = 0u32;
     'groups: while lines.len() - at >= 4 {
-        let word = ahead(data, position);
+        if left < 20 {
+            bits = ahead(data, position);
+            left = 57;
+        }
+        let word = bits;
         let (numbers, length) = codeword(index, word);
         let (a, b, c, d) = (numbers & 3, numbers >> 2 & 3, numbers >> 4 & 3, numbers >> 6 & 3);
         let (a, b, c, d) = (a as i16, b as i16, c as i16, d as i16);
@@ -125,6 +133,8 @@ fn quads(data: &[u8], position: u32, index: usize, is_signed: bool, lines: &mut 
         if used > end - position {
             return Err(Error::Truncated);
         }
+        bits <<= used;
+        left = left.saturating_sub(used);
         position += used;
         *core::slice::chunk_at_mut(lines, at) = group;
         at += 4;
@@ -152,15 +162,31 @@ fn pairs(data: &[u8], position: u32, index: usize, kind: Pairs, lines: &mut [i16
     let end = 8 * data.len() as u32;
     let mut position = position;
     let mut at = 0;
+    // A fresh word has at least 57 useful bits. Keep enough for
+    // a 16-bit prefix plus every sign before looking up the next one.
+    let mut bits = 0u64;
+    let mut left = 0u32;
     'groups: while lines.len() - at >= 2 {
-        let word = ahead(data, position);
+        if left < 20 {
+            bits = ahead(data, position);
+            left = 57;
+        }
+        let word = bits;
         let (numbers, length) = codeword(index, word);
         let (a, b) = ((numbers & 31) as i16, (numbers >> 5 & 31) as i16);
         let mut used = if let Pairs::Signed = kind { length } else { length + (numbers >> 10 & 3) as u32 };
         let group = if let Pairs::Signed = kind {
             [a - 4, b - 4]
         } else {
-            let mut word = word << length;
+            if let Pairs::Escaped = kind {
+                // Two escapes can take another 42 bits. Only the
+                // escape symbol itself needs the whole lookahead.
+                if left < 57 && (a == 16 || b == 16) {
+                    bits = ahead(data, position);
+                    left = 57;
+                }
+            }
+            let mut word = bits << length;
             let a = signed(a, &mut word);
             let b = signed(b, &mut word);
             if let Pairs::Escaped = kind {
@@ -173,6 +199,8 @@ fn pairs(data: &[u8], position: u32, index: usize, kind: Pairs, lines: &mut [i16
         if used > end - position {
             return Err(Error::Truncated);
         }
+        bits <<= used;
+        left = left.saturating_sub(used);
         position += used;
         *core::slice::chunk_at_mut(lines, at) = group;
         at += 2;

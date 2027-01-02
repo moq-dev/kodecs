@@ -1,40 +1,14 @@
 //! Run with swole sim --report report.json -- -p kodecs-aac-harness --bench decode.
 #![forbid(unsafe_code)]
 
-use kodecs_aac::{AdtsConfig, AdtsDecoder, parse_adts};
 use swole::bench;
 
-const ADTS: &[u8] = include_bytes!("../../kodecs-aac/tests/data/tones.aac");
+#[path = "../web/lc.rs"]
+mod lc;
 
-struct Input {
-	decoder: AdtsDecoder,
-	samples: [f32; 2048],
-	planar: bool,
-}
-
-fn setup(planar: bool) -> Input {
-	Input {
-		decoder: AdtsDecoder::new(AdtsConfig::parse(ADTS).unwrap()),
-		samples: [0.0; 2048],
-		planar,
-	}
-}
-
-#[bench(args = [true, false], setup = setup)]
-fn decode(input: &mut Input) -> f32 {
-	let mut data = ADTS;
-	while !data.is_empty() {
-		let frame = usize::from(parse_adts(data).unwrap().frame_bytes);
-		let (packet, rest) = data.split_at(frame);
-		if input.planar {
-			let (l, r) = input.samples.split_at_mut(1024);
-			input.decoder.decode_planar(packet, &mut [l, r]).unwrap();
-		} else {
-			input.decoder.decode_interleaved(packet, &mut input.samples).unwrap();
-		}
-		data = rest;
-	}
-	input.samples[0]
+#[bench(args = [true, false], setup = lc::setup)]
+fn decode(input: &mut lc::Decode) -> f32 {
+	lc::run(input)
 }
 
 fn main() {
@@ -64,13 +38,15 @@ fn ps_filters(work: &mut Work) {
 // per batch. No JS clock or per-frame host call enters the measurement.
 fn wasm_cases() -> Vec<&'static str> {
 	if std::env::var_os("AAC_WASM_BENCH").is_some() {
-		vec!["sbr", "ps", "v1", "v2"]
+		vec![
+			"lc", "planar", "sbr", "ps20", "ps", "v1", "v20", "v2", "enc1", "enc2", "enc6",
+		]
 	} else {
 		Vec::new()
 	}
 }
 
-#[bench(args = wasm_cases(), items = |_| 1024)]
+#[bench(args = wasm_cases(), items = work::iterations)]
 fn wasm(stage: &str) {
 	let root = std::path::PathBuf::from(std::env::var_os("AAC_WASM_BENCH").unwrap());
 	let status = std::process::Command::new("node")

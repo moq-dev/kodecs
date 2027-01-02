@@ -1,6 +1,7 @@
 //! Parametric Stereo synthesis (ISO/IEC 14496-3, 8.6). Process one
 //! hybrid time slot at a time. The first five bands need six past and
 //! six future QMF slots, the latter already available from SBR.
+use std::simd::prelude::*;
 use crate::bands::{real, sample};
 use crate::error::Error;
 use crate::he_tables as t;
@@ -80,15 +81,27 @@ fn parameter(i: usize) -> usize
 fn analyze(state: &Stereo, mono: &[C; 64], slot: usize, row: &mut [C; 91])
     requires { slot < 32 }
 {
-    let (split, first, offset) = if state.wide { (32usize, 10usize, 27usize) } else { (10, 0, 7) };
-    for k in 0..split {
+    // The 12/8/4-way splits share a QMF sample across four adjacent
+    // bands. In the narrow bank each pair shares one. The last two
+    // padding lanes there are overwritten by the unsplit channels.
+    let (split, first, offset, groups, base) = if state.wide { (32usize, 10usize, 27usize, 8usize, 3usize) }
+        else { (10, 0, 7, 3, 0) };
+    for group in 0..groups {
+        let k = 4 * group;
         let p = qmf(first + k);
-        let mut sum = ZERO;
+        let q = qmf(first + (k + 2).min(split - 1));
+        let (mut re, mut im) = (f32x4::splat(0.0), f32x4::splat(0.0));
         for i in 0..13 {
-            let tap = complex(t::HYBRID[13 * (first + k) + i]);
-            sum = sum.plus(tap.times(state.low[slot + i][p]));
+            let [r, t] = t::HYBRID[13 * (base + group) + i];
+            let (r, t) = (f32x4::from_array(r), f32x4::from_array(t));
+            let (a, b) = (state.low[slot + i][p], state.low[slot + i][q]);
+            let x = f32x4::from_array([a.re, a.re, b.re, b.re]);
+            let y = f32x4::from_array([a.im, a.im, b.im, b.im]);
+            re = re + (r * x - t * y);
+            im = im + (r * y + t * x);
         }
-        row[k] = sum;
+        let (re, im) = (re.to_array(), im.to_array());
+        for i in 0..4 { row[k + i] = C { re: re[i], im: im[i] }; }
     }
     for k in split..64 + offset { row[k] = mono[k - offset]; }
 }

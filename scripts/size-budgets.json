@@ -9,8 +9,8 @@
 			"h265-decode": 787000,
 			"opus-decode": 283000,
 			"opus-decode-encode": 771000,
-			"aac-decode": 332000,
-			"aac-decode-encode": 458000,
+			"aac-decode": 255000,
+			"aac-decode-encode": 347000,
 			"aec-process": 205000,
 			"mp4": 173000,
 			"webrtc": 235000

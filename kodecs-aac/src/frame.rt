@@ -6,6 +6,7 @@ use crate::config::{Config, Layout, Signal, program};
 use crate::error::Error;
 use crate::ics::{self, Channel};
 use crate::{stereo, tns};
+use std::simd::{num::*, prelude::*};
 
 fn align(bits: &mut BitReader<'_>) -> Result<(), Error> {
     let used = bits.position() % 8;
@@ -73,9 +74,10 @@ fn store(ch: &mut Channel, index: usize, windows: &mut [u8], spectra: &mut [f32]
     if index >= 8 || index >= windows.len() || (index + 1) * 1024 > spectra.len() { return Err(Error::Changed); }
     if windows[index] != 255 { return Err(Error::Invalid); }
     tns::apply(&ch.filters, &mut ch.spectrum)?;
-    for line in &ch.spectrum {
-        // Also refuses infinity and NaN.
-        if !(line.abs() <= LOUDEST) { return Err(Error::Invalid); }
+    for group in 0..128usize {
+        // An ordered comparison also refuses infinity and NaN.
+        let lines = crate::lanes::load::<8>(&ch.spectrum, 8 * group);
+        if !lines.abs().simd_le(f32x8::splat(LOUDEST)).all() { return Err(Error::Invalid); }
     }
     windows[index] = ch.info.window;
     spectra[index * 1024..(index + 1) * 1024].copy_from_slice(&ch.spectrum);

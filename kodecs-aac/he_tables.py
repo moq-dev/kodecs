@@ -96,7 +96,12 @@ base = list(split("G0_Q8", [[6], [7], [0], [1], [2, 5], [3, 4]]))
 base += list(split("G12_Q2", [[1], [0]])) + list(split("G12_Q2", direct(2)))
 wide = list(split("G0_Q12", direct(12))) + list(split("G1_Q8", direct(8)))
 wide += list(split("G234_Q4", direct(4))) * 3
-array("HYBRID", "(f32, f32)", base + wide, 3)
+# Four adjacent bands per vector. Pad the narrow bank from ten to
+# twelve bands. The unsplit channels overwrite both padding lanes.
+taps = base + [(0.0, 0.0)] * 26 + wide
+groups = [[list(lane) for lane in zip(*taps[i + t:i + 52:13])]
+          for i in range(0, len(taps), 52) for t in range(13)]
+array("HYBRID", "[[f32; 4]; 2]", groups, 1)
 array("QMF", "u8", [0]*6 + [1]*2 + [2]*2 + [0]*12 + [1]*8 + [2]*4 + [3]*4 + [4]*4)
 array("PARAM", "u8", table("ps_map", "B_K_20") + table("ps_map", "B_K_34"), 16)
 

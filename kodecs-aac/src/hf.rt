@@ -1,4 +1,5 @@
 //! High-frequency generation and adjustment (4.6.18.6–7).
+use std::simd::prelude::*;
 use crate::bands::{gain, real, sample};
 use crate::error::Error;
 use crate::he_tables::NOISE;
@@ -107,19 +108,69 @@ fn chirp(state: &mut High, side: &Side) {
     }
 }
 
-fn predict(low: &[[C; 32]; 40], p: usize) -> (C, C)
-    requires { p < 32 }
-{
-    let (mut ab, mut ac, mut bc) = (ZERO, ZERO, ZERO);
-    let (mut bb, mut cc) = (0.0f32, 0.0f32);
-    for i in 2..40 {
-        let (a, b, c) = (low[i][p], low[i - 1][p], low[i - 2][p]);
-        ab = ab.plus(a.times(b.conj()));
-        ac = ac.plus(a.times(c.conj()));
-        bc = bc.plus(b.times(c.conj()));
-        bb = sample(real(bb) + real(b.energy()));
-        cc = sample(real(cc) + real(c.energy()));
+/// Four neighboring source bands. A lane follows the same time order as
+/// the scalar predictor, including the separate rounding of each product.
+#[derive(Clone, Copy)]
+struct Four {
+    re: f32x4,
+    im: f32x4,
+}
+
+impl Four {
+    #[inline(always)]
+    fn load(row: &[C; 32], p: usize) -> Four
+        requires { p + 4 ≤ 32 }
+    {
+        let [a, b, c, d] = core::slice::copy_chunk_at(row, p);
+        Four {
+            re: f32x4::from_array([a.re, b.re, c.re, d.re]),
+            im: f32x4::from_array([a.im, b.im, c.im, d.im]),
+        }
     }
+
+    #[inline(always)]
+    fn lane(self, i: usize) -> C
+        requires { i < 4 }
+    {
+        C { re: self.re.to_array()[i], im: self.im.to_array()[i] }
+    }
+
+    #[inline(always)]
+    fn correlate(self, a: Four, b: Four) -> Four {
+        Four {
+            re: self.re + (a.re * b.re + a.im * b.im),
+            im: self.im + (a.im * b.re - a.re * b.im),
+        }
+    }
+
+    #[inline(always)]
+    fn energy(self) -> f32x4 { self.re * self.re + self.im * self.im }
+}
+
+fn predict(low: &[[C; 32]; 40], p: usize, lpc: &mut [(C, C); 32])
+    requires { p + 4 ≤ 32 }
+{
+    let zero = f32x4::splat(0.0);
+    let empty = Four { re: zero, im: zero };
+    let (mut ab, mut ac, mut bc) = (empty, empty, empty);
+    let (mut bb, mut cc) = (zero, zero);
+    let (mut c, mut b) = (Four::load(&low[0], p), Four::load(&low[1], p));
+    for i in 2..40 {
+        let a = Four::load(&low[i], p);
+        ab = ab.correlate(a, b);
+        ac = ac.correlate(a, c);
+        bc = bc.correlate(b, c);
+        bb = bb + b.energy();
+        cc = cc + c.energy();
+        c = b;
+        b = a;
+    }
+    for i in 0..4 {
+        lpc[p + i] = solve(ab.lane(i), ac.lane(i), bc.lane(i), bb.to_array()[i], cc.to_array()[i]);
+    }
+}
+
+fn solve(ab: C, ac: C, bc: C, bb: f32, cc: f32) -> (C, C) {
     let det = sample(real(bb) * real(cc) - real(bc.energy()) / real(1.000001));
     let y = if det != 0.0 { ab.times(bc).minus(ac.scale(bb)).scale(sample(real(1.0) / real(det))) } else { ZERO };
     let x = if bb != 0.0 { ab.plus(y.times(bc.conj())).scale(sample(-real(1.0) / real(bb))) } else { ZERO };
@@ -131,16 +182,17 @@ fn predict(low: &[[C; 32]; 40], p: usize) -> (C, C)
 fn generate(state: &High, frame: &SbrFrame, start: usize, end: usize, out: &mut Matrix) -> Result<(), Error> {
     let b = &frame.bands;
     if start > end || end > 38 || b.n > 64 || b.high[b.n] > 64 { return Err(Error::Invalid); }
-    let mut computed = [false; 32];
+    let mut computed = [false; 8];
     let mut lpc = [(ZERO, ZERO); 32];
     for k in b.high[0] as usize..b.high[b.n] as usize {
         let p = b.source[k] as usize;
         if p == 32 { continue; }
         let q = b.noise[k] as usize;
         if p > 32 || q >= 5 { return Err(Error::Invalid); }
-        if !computed[p] {
-            lpc[p] = predict(&state.low, p);
-            computed[p] = true;
+        let group = p / 4;
+        if !computed[group] {
+            predict(&state.low, 4 * group, &mut lpc);
+            computed[group] = true;
         }
         let bw = state.bw[q];
         let a = lpc[p].0.scale(bw);

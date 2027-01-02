@@ -110,7 +110,12 @@ print("//! Made by tables.py. Each number is the nearest `f32`.")
 for size in (512, 128, 64, 32, 16, 8, 4):
     turns = [[it for j in (1, 2, 3) for it in (math.cos(-2 * math.pi * j * p / size), math.sin(-2 * math.pi * j * p / size))]
              for p in range(size // 4)]
-    rows(f"TURNS_{size}", turns, f"The powers 1 to 3 of `exp(-2πip/{size})`, for each p.")
+    if size in (512, 64, 32, 16):
+        # The first pass reads up to eight adjacent turns at a time, one vector per component.
+        blocks = [row for i in range(0, len(turns), 8) for row in zip(*turns[i:i + 8])]
+        rows(f"FIRST_{size}", blocks, f"The first-pass turns of the {size}-point FFT in lane order.")
+    if size not in (512, 64):
+        rows(f"TURNS_{size}", turns, f"The powers 1 to 3 of `exp(-2πip/{size})`, for each p.")
 for count in (1024, 128, 64, 32):
     angles = [math.pi * (8 * k + 1) / (8 * count) for k in range(count // 2)]
     table(f"COS_{count}", [math.cos(it) for it in angles], f"`cos(π(8k + 1) / {8 * count})`")

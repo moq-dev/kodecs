@@ -2,6 +2,7 @@
 //! Copyright (c) 2026 Karpelès Lab Inc. See LICENSE.
 
 use std::num::MaybeNan;
+use std::simd::{num::*, prelude::*};
 use std::num::casts::FloatCast;
 use crate::bits::BitReader;
 use crate::error::Error;
@@ -149,14 +150,18 @@ pub fn gain(n: i32) -> f32 {
 
 /// Sign(x) * |x|^(4/3). Dividing the biased exponent and mantissa by
 /// three gives a starting cube root for three Newton steps.
-pub fn inverse(value: i16) -> MaybeNan<f32> {
-    if value == 0 { return real(0.0); }
-    let signed = real(value as f32);
+pub fn inverse(values: [i16; 4]) -> f32x4 {
+    let signed = i16x4::from_array(values).cast::<f32>();
     let x = signed.abs();
-    let mut root = real(f32::from_bits(x.to_bits() / 3 + 0x2a55_5555));
-    for _i in 0..3 {
-        root = (root * 2.0 + x / (root * root)) / 3.0;
+    let mut initial = [0.0; 4];
+    for i in 0..4 {
+        initial[i] = f32::from_bits(x.to_array()[i].to_bits() / 3 + 0x2a55_5555);
     }
+    let mut root = f32x4::from_array(initial);
+    for _i in 0..3 {
+        root = (root * f32x4::splat(2.0) + x / (root * root)) / f32x4::splat(3.0);
+    }
+    // A zero lane also has a finite, positive root approximation.
     signed * root
 }
 

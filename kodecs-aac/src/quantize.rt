@@ -1,6 +1,7 @@
 //! Scalefactors, quantized lines, codebooks, and what they cost.
 
 use std::num::casts::FloatCast;
+use std::simd::prelude::*;
 use crate::bands::{real, sample};
 use crate::codes::{CODES, PAIRS, QUADS, SCALES, SIGNED_PAIRS, SIGNED_QUADS, STARTS};
 use crate::grid::{CELLS, Grid};
@@ -56,26 +57,39 @@ const MOVED: [u32; 2 * PLAY + 1] = [127, 92, 61, 36, 17, 4, 0, 5, 21, 50, 94, 15
 fn smooth(track: &mut Track, grid: &Grid) {
     let mut paths = [[0u8; 13]; CELLS];
     let mut costs = [0u32; 13];
-    let mut last = -1i32;
+    let mut last = -1i16;
     for cell in 0..grid.cells() {
         let scale = track.scale[cell] as i32;
         if scale < 0 { continue; }
         let (from, to) = grid.span(cell);
         let count = (to - from) as u32;
-        let mut next = [0u32; 13];
-        for k in 0..13usize {
-            let (mut best, mut path) = (u32::MAX, 0u8);
-            for j in 0..13usize {
-                let step = scale.saturating_sub(last).saturating_add(k as i32 - j as i32).clamp(-REACH, REACH) + REACH;
-                let bits = if last < 0 { 0 } else { SCALES[step as usize] & 31 };
-                let cost = costs[j].saturating_add(256 * bits);
-                if cost < best { (best, path) = (cost, j as u8); }
+        // Transition j -> k depends only on k - j. Form those 25 lengths
+        // once, then slide two overlapping vectors across them for k=0..12.
+        let mut lengths = [0u32; 25];
+        if last >= 0 {
+            for i in 0..25usize {
+                let step = (scale - last as i32 + i as i32 - 12).clamp(-REACH, REACH) + REACH;
+                lengths[i] = (SCALES[step as usize] & 31) << 12;
             }
-            next[k] = best.saturating_add(count * MOVED[k]);
-            paths[cell][k] = path;
         }
-        costs = next;
-        last = scale;
+        // Put j below the cost so unsigned min breaks ties toward the
+        // first predecessor. Even 127 cells of (1024 * 241 + 31 * 256)
+        // each fit in 25 cost bits, leaving room for the four path bits.
+        let mut low = u32x8::splat(u32::MAX);
+        let mut high = low;
+        for j in 0..13usize {
+            let cost = u32x8::splat((costs[j] << 4) | j as u32);
+            low = low.simd_min(cost + u32x8::from_array(core::slice::copy_chunk_at(&lengths, 12 - j)));
+            high = high.simd_min(cost + u32x8::from_array(core::slice::copy_chunk_at(&lengths, 17 - j)));
+        }
+        let mut best = [0u32; 13];
+        *core::slice::chunk_at_mut(&mut best, 0) = low.to_array();
+        *core::slice::chunk_at_mut(&mut best, 5) = high.to_array();
+        for k in 0..13usize {
+            costs[k] = (best[k] >> 4).saturating_add(count * MOVED[k]);
+            paths[cell][k] = (best[k] & 15) as u8;
+        }
+        last = scale as i16;
     }
     let mut at = 0usize;
     for k in 1..13usize { if costs[k] < costs[at.min(12)] { at = k; } }

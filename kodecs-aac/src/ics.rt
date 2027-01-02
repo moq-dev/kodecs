@@ -1,9 +1,10 @@
 //! Individual channel streams (ISO/IEC 14496-3, 4.4.2).
-use crate::bands::{delta, gain, inverse, noise, offsets, real, sample};
+use crate::bands::{delta, gain, inverse, noise, offsets};
 use crate::bits::BitReader;
 use crate::error::Error;
 use crate::huffman::spectral;
 use crate::tns::{self, Filter};
+use std::simd::prelude::*;
 
 #[derive(Clone, Copy, Drop)]
 pub struct Info {
@@ -199,8 +200,13 @@ fn reconstruct(ch: &mut Channel, swb: &[u16], q: &[i16; 1024], seed: &mut u32) -
                 if band.book == 13 {
                     noise(seed, &mut ch.spectrum[from..to], band.scale);
                 } else if band.book != 0 && band.book <= 11 {
-                    for i in from..to {
-                        ch.spectrum[i] = sample(inverse(q[i]) * real(band.scale));
+                    // All scalefactor bands contain whole groups of four lines.
+                    if (to - from) % 4 != 0 { return Err(Error::Invalid); }
+                    let scale = f32x4::splat(band.scale);
+                    for group in 0..(to - from) / 4 {
+                        let at = from + 4 * group;
+                        let x = inverse(core::slice::copy_chunk_at(q, at));
+                        crate::lanes::store(&mut ch.spectrum, at, x * scale);
                     }
                 }
             }

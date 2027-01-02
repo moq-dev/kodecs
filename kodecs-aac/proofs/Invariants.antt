@@ -19,12 +19,6 @@ huffman-pairs = record {
   groups-measure = λ now. length now.lines - now.at;
 }
 
-abbrev pub fft-first {𝓁} : given.fft-first-given {𝓁, _}
-fft-first = record {
-  points = λ now. now.at ≤ now.quarter;
-  points-measure = λ now. now.quarter - now.at;
-}
-
 abbrev pub fft-pass {𝓁} : (g : _) → given.fft-pass-given {𝓁, _} g
 fft-pass g = record {
   turns = λ now. now.from ≤ now.quarter;

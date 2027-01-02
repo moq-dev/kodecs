@@ -77,9 +77,10 @@ decorrelator and mixing. Both stage measurements exclude final synthesis.
 
 `bench.sh` includes native and WebAssembly timings and reports stripped
 module sizes. Each WebAssembly measurement includes Node startup and module
-instantiation once per 1024 blocks. Each module includes the fixture and a
-complete decoder for setup. Use `swole sim` on x86-64 Linux for native
-allocation counts.
+instantiation once per batch. A batch runs 1024 iterations of the native
+LC or HE decode case, or 32 iterations of the 48-frame encode case at
+1, 2 or 6 channels. The modules include the same fixtures as native.
+Use `swole sim` on x86-64 Linux for native allocation counts.
 
 To regenerate the small stereo fixture used by replay and allocation tests,
 run the following command with FFmpeg 9.0.3.

@@ -7,7 +7,7 @@ mkdir -p "$AAC_WASM_BENCH"
 target=wasm32-unknown-unknown
 dir=${CARGO_TARGET_DIR:-target}/$target/release
 RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release -p kodecs-aac --features internals --target "$target"
-for stage in sbr ps v1 v2; do
+for stage in lc planar sbr ps20 ps v1 v20 v2 enc1 enc2 enc6; do
     AAC_STAGE=$stage rustc --edition 2024 -O --target "$target" -C target-feature=+simd128 -C strip=symbols \
         --extern kodecs_aac="$dir/libkodecs_aac.rlib" -L "dependency=$dir/deps" \
         -L "dependency=${CARGO_TARGET_DIR:-target}/release/deps" \

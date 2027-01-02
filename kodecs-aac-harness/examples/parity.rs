@@ -85,7 +85,47 @@ fn packet_hash() -> u64 {
 	hash
 }
 
+// Compare buffering across a whole section to starting fresh at every group.
+fn spectral_sections() {
+	let mut data = [0u8; 96];
+	let mut seed = 0x78ab_cdef_u32;
+	for byte in &mut data {
+		seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+		*byte = (seed >> 24) as u8;
+	}
+	for book in 1..=11 {
+		let width = if book <= 4 { 4 } else { 2 };
+		for start in 0..8 {
+			for len in [0, 1, 7, 8, 9, 17, 31, data.len()] {
+				let bytes = &data[..len];
+				let mut groups = [0; 96];
+				let expected = groups
+					.chunks_exact_mut(width)
+					.try_fold(start, |at, group| huffman::spectral(bytes, at, book, group));
+				let mut lines = [0; 96];
+				let end = huffman::spectral(bytes, start, book, &mut lines);
+				assert_eq!(end, expected, "book {book}, start {start}, bytes {len}");
+				if end.is_ok() {
+					assert_eq!(lines, groups);
+				}
+			}
+		}
+	}
+
+	// Book 11. Six zero pairs leave only 33 bits in the first lookahead.
+	// The next pair needs 49 bits (00100, signs 10, two 21-bit escapes).
+	let data = [0, 0, 0, 0x25, 0xfe, 0xff, 0xff, 0xf7, 0xff, 0x80, 0];
+	let mut lines = [0; 18];
+	assert_eq!(huffman::spectral(&data, 0, 11, &mut lines), Ok(81));
+	assert_eq!(lines, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -8191, 8191, 0, 0, 0, 0]);
+	assert_eq!(
+		huffman::spectral(&data[..9], 0, 11, &mut lines),
+		Err(error::Error::Truncated)
+	);
+}
+
 fn replay() {
+	spectral_sections();
 	assert_eq!(packet_hash(), 16_544_061_687_387_780_677);
 	for function in [
 		"config_cases",

@@ -2,7 +2,7 @@
 //! parts are in slices of their own.
 
 use crate::lanes::{load, store};
-use crate::tables::{TURNS_4, TURNS_8, TURNS_16, TURNS_32, TURNS_64, TURNS_128, TURNS_512};
+use crate::tables::{FIRST_16, FIRST_32, FIRST_64, FIRST_512, TURNS_4, TURNS_8, TURNS_16, TURNS_32, TURNS_128};
 use std::simd::{LaneCount, Simd, SupportedLaneCount, prelude::*};
 
 /// Two buffers for the points, which each pass reads from one of and writes to the other.
@@ -84,47 +84,47 @@ where
     [read(re, im, at), read(re, im, at + quarter), read(re, im, at + 2 * quarter), read(re, im, at + 3 * quarter)]
 }
 
-/// The first pass, over four neighbors at a time. It writes the four results of each beside each other.
+/// Eight adjacent butterflies (four for the 16-point FFT), with turns in lane order.
 #[inline]
-fn first(turns: &[[f32; 6]], re: &[f32], im: &[f32], to_re: &mut [f32], to_im: &mut [f32])
+fn first<const W: usize>(turns: &[[f32; W]], re: &[f32], im: &[f32], to_re: &mut [f32], to_im: &mut [f32])
+where
+    LaneCount<W>: SupportedLaneCount,
     requires {
-        (length re.now ≡ 4 * length turns.now) × (length im.now ≡ 4 * length turns.now)
-        × (length to_re.old ≡ 4 * length turns.now) × (length to_im.old ≡ 4 * length turns.now)
+        ((W ≡ 4) ⊎ (W ≡ 8)) × (length re.now ≡ 4 * W * (length turns.now / 6)) × (length im.now ≡ length re.now)
+        × (length to_re.old ≡ length re.now) × (length to_im.old ≡ length re.now)
     }
     ensures { (length to_re.new ≡ length to_re.old) × (length to_im.new ≡ length to_im.old) }
 {
-    let quarter = turns.len();
-    let mut at = 0;
-    'points: while quarter - at >= 4 {
-        let [a, b, c, d] = four(read_four::<4>(re, im, at, quarter));
-        let (s, t, u, v) = (turns[at], turns[at + 1], turns[at + 2], turns[at + 3]);
-        let b = product(b, Complex { re: lanes(s, t, u, v, 0), im: lanes(s, t, u, v, 1) });
-        let c = product(c, Complex { re: lanes(s, t, u, v, 2), im: lanes(s, t, u, v, 3) });
-        let d = product(d, Complex { re: lanes(s, t, u, v, 4), im: lanes(s, t, u, v, 5) });
-        store_turned(to_re, 4 * at, a.re, b.re, c.re, d.re);
-        store_turned(to_im, 4 * at, a.im, b.im, c.im, d.im);
-        at += 4;
+    let groups = turns.len() / 6;
+    for i in 0..groups {
+        let [a, b, c, d] = four(read_four::<W>(re, im, W * i, W * groups));
+        let j = 6 * i;
+        let b = product(b, Complex { re: Simd::from_array(turns[j]), im: Simd::from_array(turns[j + 1]) });
+        let c = product(c, Complex { re: Simd::from_array(turns[j + 2]), im: Simd::from_array(turns[j + 3]) });
+        let d = product(d, Complex { re: Simd::from_array(turns[j + 4]), im: Simd::from_array(turns[j + 5]) });
+        store_turned(to_re, 4 * W * i, a.re, b.re, c.re, d.re);
+        store_turned(to_im, 4 * W * i, a.im, b.im, c.im, d.im);
     }
 }
 
+/// Interleave pairs, then interleave the pairs to write a,b,c,d per butterfly.
 #[inline(always)]
-fn lanes(s: [f32; 6], t: [f32; 6], u: [f32; 6], v: [f32; 6], at: usize) -> f32x4
-    requires { at < 6 }
-{
-    f32x4::from_array([s[at], t[at], u[at], v[at]])
-}
-
-/// Stores the first lanes of all, then the second, and so on.
-#[inline(always)]
-fn store_turned(to: &mut [f32], at: usize, a: f32x4, b: f32x4, c: f32x4, d: f32x4)
-    requires { at + 16 ≤ length to.old }
+fn store_turned<const W: usize>(
+    to: &mut [f32], at: usize, a: Simd<f32, W>, b: Simd<f32, W>, c: Simd<f32, W>, d: Simd<f32, W>,
+)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { ((W ≡ 4) ⊎ (W ≡ 8)) × (at + 4 * W ≤ length to.old) }
     ensures { length to.new ≡ length to.old }
 {
-    let (a, b, c, d) = (a.to_array(), b.to_array(), c.to_array(), d.to_array());
-    store(to, at, f32x4::from_array([a[0], b[0], c[0], d[0]]));
-    store(to, at + 4, f32x4::from_array([a[1], b[1], c[1], d[1]]));
-    store(to, at + 8, f32x4::from_array([a[2], b[2], c[2], d[2]]));
-    store(to, at + 12, f32x4::from_array([a[3], b[3], c[3], d[3]]));
+    let (ac, ac_high) = a.interleave(c);
+    let (bd, bd_high) = b.interleave(d);
+    let (first, second) = ac.interleave(bd);
+    let (third, fourth) = ac_high.interleave(bd_high);
+    store(to, at, first);
+    store(to, at + W, second);
+    store(to, at + 2 * W, third);
+    store(to, at + 3 * W, fourth);
 }
 
 /// A later pass, of `span` points for each of the turns, which it takes `W` at a time.
@@ -199,7 +199,7 @@ fn last(re: &[f32], im: &[f32], to_re: &mut [f32], to_im: &mut [f32])
 /// Each leaves the transform of `re` and `im` in `next_re` and `next_im`, and anything in the former.
 pub fn fft512(points: &mut Points<512>) {
     let Points { re, im, next_re, next_im } = points;
-    first(&TURNS_512, re, im, next_re, next_im);
+    first(&FIRST_512, re, im, next_re, next_im);
     pass::<4>(&TURNS_128, 4, next_re, next_im, re, im);
     pass::<8>(&TURNS_32, 16, re, im, next_re, next_im);
     pass::<8>(&TURNS_8, 64, next_re, next_im, re, im);
@@ -208,14 +208,14 @@ pub fn fft512(points: &mut Points<512>) {
 
 pub fn fft64(points: &mut Points<64>) {
     let Points { re, im, next_re, next_im } = points;
-    first(&TURNS_64, re, im, next_re, next_im);
+    first(&FIRST_64, re, im, next_re, next_im);
     pass::<4>(&TURNS_16, 4, next_re, next_im, re, im);
     pass::<8>(&TURNS_4, 16, re, im, next_re, next_im);
 }
 
 pub fn fft32(points: &mut Points<32>) {
     let Points { re, im, next_re, next_im } = points;
-    first(&TURNS_32, re, im, next_re, next_im);
+    first(&FIRST_32, re, im, next_re, next_im);
     pass::<4>(&TURNS_8, 4, next_re, next_im, re, im);
     last(re, im, next_re, next_im);
 }
@@ -223,6 +223,6 @@ pub fn fft32(points: &mut Points<32>) {
 /// Unlike the others, it leaves the transform in `re` and `im`.
 pub fn fft16(points: &mut Points<16>) {
     let Points { re, im, next_re, next_im } = points;
-    first(&TURNS_16, re, im, next_re, next_im);
+    first(&FIRST_16, re, im, next_re, next_im);
     pass::<4>(&TURNS_4, 4, next_re, next_im, re, im);
 }

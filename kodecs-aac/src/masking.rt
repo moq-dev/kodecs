@@ -3,6 +3,8 @@
 //! Noise Criteria, 1988).
 
 use std::num::casts::FloatCast;
+use std::simd::{num::*, prelude::*};
+use crate::lanes::{load, store};
 use crate::bands::{real, sample};
 use crate::grid::{CELLS, Grid};
 use crate::levels::{Real, decibels, exp2, log2};
@@ -91,7 +93,22 @@ fn measure_cell(track: &mut Track, grid: &Grid, cell: usize)
 {
     let (from, to) = grid.span(cell);
     let (mut energy, mut form, mut peak) = (real(0.0), real(0.0), real(0.0));
-    for i in from..to {
+    // Preserve the reduction order for scalefactors close to a threshold.
+    let groups = (to - from) / 4;
+    for group in 0..groups {
+        let i = from + 4 * group;
+        let size = load::<4>(&track.lines, i).abs();
+        let root = size.sqrt();
+        let power = root * root.sqrt();
+        store(&mut track.roots, i, power);
+        let squares = (size * size).to_array();
+        for j in 0..4 {
+            energy += real(squares[j]);
+            form += real(root.to_array()[j]);
+            peak = peak.max(real(power.to_array()[j]));
+        }
+    }
+    for i in from + 4 * groups..to {
         let size = real(track.lines[i]).abs();
         let root = size.sqrt();
         let power = root * root.sqrt();
