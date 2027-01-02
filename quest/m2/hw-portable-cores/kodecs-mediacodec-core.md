@@ -35,4 +35,3 @@ breaking `aarch64-linux-android` cross-compilation.
 ## Related
 
 - [mediacodec-driver](/quest/m3/hw-rattle-drivers/mediacodec-driver.md) - Phase 2 rewrite of `android/*` into Rattle + C NDK shim
-- [kodecs-mediacodec-trusted-publisher](/quest/m1/kodecs-mediacodec-trusted-publisher.md) - `0.1.0` publish
