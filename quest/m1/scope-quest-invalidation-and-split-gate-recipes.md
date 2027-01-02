@@ -98,5 +98,4 @@ Decided 2027-01-01 (orchestrator, `/quest-plan` CPU-first CI audit):
 ## Related
 
 - [async-gate-tiers-miri-rattle-package](/quest/m1/async-gate-tiers-miri-rattle-package.md) - moves heavy zero-catch tasks to `tier = "nightly"`
-- [split-reference-gate-and-trim-redundant-builds](/quest/m1/split-reference-gate-and-trim-redundant-builds.md) - splits `reference` and trims redundant parity/clippy builds
 - [bump-snek-v0-4-0-multi-root](/quest/m2/rattle-advanced-features/bump-snek-v0-4-0-multi-root.md) - retires `build.rs` `just/rattle.py emit`, enabling `just/rattle.py` removal from `invalidate_all` later
